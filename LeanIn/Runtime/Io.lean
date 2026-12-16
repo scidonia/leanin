@@ -7748,18 +7748,19 @@ private def closeOnRefusal (c : ConnImpl) (what : String) : IO Unit := do
 enqueues the resume for a carrier; a connection without one resumes inline on the loop thread (the legacy and
 client shape). The bytes arrive by the same `read`/`readDone` shim path; only the delivery differs. -/
 private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
-    (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
+    (resume : Except IO.Error (Option ByteArray) → IO Unit)
+    (what : String := "Io.recvRaw") : IO Unit := do
   let ci := c.toImpl
   let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (resume (match r with
     | .ok (.read d) => .ok d
-    | .ok _         => .error (.userError "Io.recvRaw: the loop delivered a mismatched completion")
+    | .ok _         => .error (.userError s!"{what}: the loop delivered a mismatched completion")
     | .error e      => .error e))
   if ci.ctx == 0 then
     registerRawCtx ci.ctx ci.id .read ticket complete
     unless (← npUvReadT ci.id size ticket) != 0 do
       withdrawRawTicket ci.id .read ticket
       closeOnRefusal ci "a refused read submission"
-      c.deliverForeign (resume (.error (.userError "Io.recvRaw: the loop refused a read submission")))
+      c.deliverForeign (resume (.error (.userError s!"{what}: the loop refused a read submission")))
   else
     match ← carrierLoopForCtx? ci.ctx with
     | none =>
@@ -7779,6 +7780,26 @@ def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArr
   | some ticket => recvRawTicket c size ticket resume
   | none =>
       c.deliverForeign (resume (.error (.userError "Io.recvRaw: the registration-ticket space is exhausted")))
+
+/-- **Receive, raw, with withdrawal**: like `recvRaw`, but returns the action that drops this operation's exact
+ticketed registration without completing it. The action is idempotent and never invokes `resume`; a native
+completion that already took the ticket still delivers its result (the caller's first-wins guard arbitrates
+with cancellation), and a late completion after withdrawal finds no registration and is ignored.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def recvWithdrawable (c : Conn) (size : UInt64)
+    (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO (IO Unit) := do
+  let ci := c.toImpl
+  match ← freshTicket with
+  | some ticket =>
+      recvRawTicket c size ticket resume (what := "Io.recvWithdrawable")
+      let withdraw : IO Unit := do
+        if ci.ctx == 0 then withdrawRawTicket ci.id .read ticket
+        else withdrawRawCtx ci.ctx ci.id .read ticket
+      return withdraw
+  | none =>
+      c.deliverForeign (resume (.error
+        (.userError "Io.recvWithdrawable: the registration-ticket space is exhausted")))
+      return (do pure ())
 
 /-- **Read with a swept stall bound**: register the read, record the slot, and let the driver expire it. The
 resume type matches `recvTimeoutRaw`'s, so a caller's match is unchanged.
@@ -7903,6 +7924,29 @@ def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO 
     closeOnRefusal ci "a refused write submission"
     c.deliverForeign (resume (.error (.userError "Io.sendRaw: the loop refused a write submission")))
 
+/-- **Send, raw, with withdrawal**: like `sendRaw`, but returns the action that drops this operation's exact
+ticketed write registration without completing it. The action is idempotent and never invokes `resume`.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def sendWithdrawable (c : Conn) (data : ByteArray)
+    (resume : Except IO.Error Unit → IO Unit) : IO (IO Unit) := do
+  let ci := c.toImpl
+  match ← freshTicket with
+  | some ticket =>
+      registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (resume (match r with
+        | .ok _    => .ok ()
+        | .error e => .error e)))
+      unless (← npUvCtxWriteT ci.ctx ci.id data ticket) != 0 do
+        withdrawRawCtx ci.ctx ci.id .write ticket
+        closeOnRefusal ci "a refused write submission"
+        c.deliverForeign (resume (.error
+          (.userError "Io.sendWithdrawable: the loop refused a write submission")))
+      let withdraw : IO Unit := withdrawRawCtx ci.ctx ci.id .write ticket
+      return withdraw
+  | none =>
+      c.deliverForeign (resume (.error
+        (.userError "Io.sendWithdrawable: the registration-ticket space is exhausted")))
+      return (do pure ())
+
 /-- **Sleep, raw**: resume after `d` on the clock's `schedule` (passed in so this file does not import the
 clock seam — the same seam `recvTimeoutRaw` arms through). One timer, one resume, on the thread the clock's
 timer fires on; the `Cancel` is made here so the deadline can be cancelled by the clock's own machinery, but
@@ -7964,6 +8008,60 @@ def recvTimeoutRaw (c : Conn)
     let first ← won.atomically do
       if ← get then pure false else do set true; pure true
     if first then resume (some r))
+
+/-- **Receive with a deadline, raw, with withdrawal**: like `recvTimeoutRaw`, but returns an action that removes
+this operation's exact ticketed read, sets the timer's cancellation token, and runs the timer retirement the
+clock returned so the wheel or harness entry is actually dropped. The action is idempotent and never invokes
+`resume`; a read completion or timer fire that already won the first-wins guard delivers once, and the two late
+completions after withdrawal are inert. A normal read completion still cancels and retires the timer and resumes
+`some result` once; a normal timer fire still withdraws the read and resumes `none` once.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def recvTimeoutWithdrawable (c : Conn)
+    (scheduleCancel : Std.Time.Millisecond.Offset → Task.Cancel → IO Unit → IO Unit → IO (IO Unit))
+    (d : Std.Time.Millisecond.Offset) (size : UInt64)
+    (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO (IO Unit) := do
+  let ci := c.toImpl
+  match ← freshTicket with
+  | none =>
+      c.deliverForeign (resume (some (.error
+        (.userError "Io.recvTimeoutWithdrawable: the registration-ticket space is exhausted"))))
+      return (do pure ())
+  | some ticket =>
+      let won ← Std.Mutex.new false
+      let claim : IO Bool := won.atomically do
+        if ← get then return false
+        set true
+        return true
+      let abandonRead : IO Unit := do
+        if ci.ctx == 0 then withdrawRawTicket ci.id .read ticket
+        else withdrawRawCtx ci.ctx ci.id .read ticket
+      let timerCancel ← Task.Cancel.new
+      let timerRetireRef ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let retireTimer : IO Unit := do
+        let retire ← timerRetireRef.atomically do get
+        retire
+      let fire : IO Unit := do
+        if ← claim then
+          abandonRead
+          c.deliverForeign (resume none)
+      let retire ← scheduleCancel d timerCancel fire (pure ())
+      timerRetireRef.atomically do set retire
+      let finishRead : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
+        Task.Cancel.set timerCancel
+        retireTimer
+        if ← claim then resume (some r)
+      try
+        recvRawTicket c size ticket finishRead (what := "Io.recvTimeoutWithdrawable")
+      catch e =>
+        Task.Cancel.set timerCancel
+        retireTimer
+        throw e
+      let withdraw : IO Unit := do
+        let _ ← claim
+        Task.Cancel.set timerCancel
+        retireTimer
+        abandonRead
+      return withdraw
 
 /-- **Submit one raw read and report the admission outcome.** The two admission paths are `recvRawTicket`'s:
 the default context registers through `registerRawCtx` and submits with `npUvReadT` (withdrawing and closing on
@@ -8069,6 +8167,30 @@ def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error U
     withdrawRawCtx ci.ctx ci.id .write ticket
     closeOnRefusal ci "a refused write submission"
     c.deliverForeign (resume (.error (.userError "Io.sendAllRaw: the loop refused a write submission")))
+
+/-- **Send all chunks, raw, with withdrawal**: like `sendAllRaw`, but returns the action that drops this
+operation's exact ticketed vectored-write registration without completing it. The action is idempotent and
+never invokes `resume`.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def sendAllWithdrawable (c : Conn) (chunks : Array ByteArray)
+    (resume : Except IO.Error Unit → IO Unit) : IO (IO Unit) := do
+  let ci := c.toImpl
+  match ← freshTicket with
+  | some ticket =>
+      registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (resume (match r with
+        | .ok _    => .ok ()
+        | .error e => .error e)))
+      unless (← npUvCtxWritevT ci.ctx ci.id chunks ticket) != 0 do
+        withdrawRawCtx ci.ctx ci.id .write ticket
+        closeOnRefusal ci "a refused write submission"
+        c.deliverForeign (resume (.error
+          (.userError "Io.sendAllWithdrawable: the loop refused a write submission")))
+      let withdraw : IO Unit := withdrawRawCtx ci.ctx ci.id .write ticket
+      return withdraw
+  | none =>
+      c.deliverForeign (resume (.error
+        (.userError "Io.sendAllWithdrawable: the registration-ticket space is exhausted")))
+      return (do pure ())
 
 /-- **Send one buffer**, awaiting its completion. The bytes are copied into memory the write request owns at the
 submission, so the caller's buffer can go away before the write finishes.

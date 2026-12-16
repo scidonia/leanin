@@ -273,8 +273,15 @@ inductive VMOf (ε : Type) (α : Type) where
   `bind` at another type could not rebuild it, whereas here the type appears only in continuation positions,
   exactly as it does for the other effects. The raise continuation is `ε`-typed, so it lets a `bind` thread a
   `tryE`'s catch through the leaf, and the abort continuation is what lets an abort raised in the leaf's
-  continuation stay an abort instead of being caught as a raise. -/
+  continuation stay an abort instead of being caught as a raise. A public leaf is wrapped by the interpreter
+  with a delivery-vs-cancellation first-wins guard and one scope wait; a leaf that suspends may register its
+  own idempotent withdrawal with `Scope.addWait`. -/
   | ioLeaf (act : Option Scope → (α → IO Unit) → (ε → IO Unit) → (IO.Error → IO Unit) → IO Unit)
+  /-- An internal structural node emitted by `VMOf.bind` for the `tryE`/`tryAbortE`/`scopeE` wrapper encodings,
+  with the same stored-action shape as `ioLeaf`. It is not a client effect: the interpreter runs it without an
+  outer guard or scope wait so the inner machine's own catches, abort handlers and scopes receive cancellation
+  with the correct continuations. -/
+  | leafBlock (act : Option Scope → (α → IO Unit) → (ε → IO Unit) → (IO.Error → IO Unit) → IO Unit)
   /-- A raise, and its catch. A connection loop answers a failed handler rather than dying with it. -/
   | throwE (err : ε)
   | tryE (body : VMOf ε α) (handler : ε → VMOf ε α)
@@ -307,6 +314,44 @@ end VM
 
 namespace VMOf
 
+/-- First-wins claim of a parking effect's delivery-vs-cancellation guard. -/
+private def claimGate (won : Std.Mutex Bool) : IO Bool :=
+  won.atomically do
+    if ← get then return false
+    set true
+    return true
+
+/-- Whether a guard was already claimed, without claiming it. -/
+private def gateTaken (won : Std.Mutex Bool) : IO Bool := won.atomically do get
+
+/-- Read a late-bound retirement/removal action stored behind a mutex. -/
+private def readRetire (cell : Std.Mutex (IO Unit)) : IO (IO Unit) :=
+  cell.atomically do get
+
+/-- Register one cancellation wait for a parking effect under `scope`. The wait action takes the same first-wins
+guard as the effect's delivery path, removes its own registration, runs the effect's withdrawal, and hands the
+abort to `kab` through `Scope.claimCancel` at most once. The registration is installed with `Scope.addWait`; a
+cancellation that outpaced it is reconciled by the post-registration `cancelled?` check, and a delivery that
+already claimed the guard drops the now-unneeded registration. -/
+private def installGateWait (scope : Option Scope) (won : Std.Mutex Bool)
+    (unreg : Std.Mutex (IO Unit)) (withdraw : IO Unit) (reason : IO.Error)
+    (kab : IO.Error → IO Unit) : IO Unit := do
+  match scope with
+  | none => (Pure.pure () : IO Unit)
+  | some s =>
+      let waitAct : IO Unit := do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          withdraw
+          if ← s.claimCancel then kab reason
+      let rem ← s.addWait waitAct
+      unreg.atomically do set rem
+      if ← s.cancelled? then waitAct
+      if ← gateTaken won then
+        let remove ← readRetire unreg
+        remove
+
 /-- **The incremental interpreter**, in three-continuation form: `kok` takes the final value, `kerr` takes a
 raise to the innermost catch a `tryE` opened, and `kab` takes an abort. All three travel in every effect's
 callback — and, because `ioLeaf`'s stored action receives *all three*, through a `bind`'s rewritten `IO`
@@ -328,25 +373,66 @@ partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : �
   | none => (Pure.pure () : IO Unit)
   match m with
   | .pure v => kok v
-  | .recvE c kk => Io.recvRaw c 65536 (fun
-    | .ok d    => runK scope (kk d) kok kerr kab
-    | .error e => kerr (IntoRaise.ofIOError e))
-  | .sendE c bs kk => Io.sendRaw c bs (fun
-    | .ok _    => runK scope kk kok kerr kab
-    | .error e => kerr (IntoRaise.ofIOError e))
-  | .sendAllE c cs kk => Io.sendAllRaw c cs (fun
-    | .ok _    => runK scope kk kok kerr kab
-    | .error e => kerr (IntoRaise.ofIOError e))
-  | .recvTimeoutE c cl d kk => Io.recvTimeoutRaw c cl.schedule d 65536 (fun
-    | none            => runK scope (kk none) kok kerr kab
-    | some (.ok d)    => runK scope (kk (some d)) kok kerr kab
-    | some (.error e) => kerr (IntoRaise.ofIOError e))
+  | .recvE c kk => do
+      let won ← Std.Mutex.new false
+      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let onResult : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          match r with
+          | .ok d    => runK scope (kk d) kok kerr kab
+          | .error e => kerr (IntoRaise.ofIOError e)
+      let withdraw ← Io.recvWithdrawable c 65536 onResult
+      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .sendE c bs kk => do
+      let won ← Std.Mutex.new false
+      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let onResult : Except IO.Error Unit → IO Unit := fun r => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          match r with
+          | .ok _    => runK scope kk kok kerr kab
+          | .error e => kerr (IntoRaise.ofIOError e)
+      let withdraw ← Io.sendWithdrawable c bs onResult
+      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .sendAllE c cs kk => do
+      let won ← Std.Mutex.new false
+      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let onResult : Except IO.Error Unit → IO Unit := fun r => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          match r with
+          | .ok _    => runK scope kk kok kerr kab
+          | .error e => kerr (IntoRaise.ofIOError e)
+      let withdraw ← Io.sendAllWithdrawable c cs onResult
+      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .recvTimeoutE c cl d kk => do
+      let won ← Std.Mutex.new false
+      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let onResult : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun r => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          match r with
+          | none            => runK scope (kk none) kok kerr kab
+          | some (.ok d)    => runK scope (kk (some d)) kok kerr kab
+          | some (.error e) => kerr (IntoRaise.ofIOError e)
+      let withdraw ← Io.recvTimeoutWithdrawable c cl.scheduleCancel d 65536 onResult
+      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
   | .sleepE cl d kk =>
     match scope with
     | some s =>
-        let fire : IO Unit := runK scope kk kok kerr kab
+        let won ← Std.Mutex.new false
+        let fire : IO Unit := do
+          if ← claimGate won then
+            runK scope kk kok kerr kab
         let onCancel : IO Unit := do
-          if ← s.claimCancel then kab (.userError "VM: the sleep was cancelled by its scope")
+          if ← claimGate won then
+            if ← s.claimCancel then
+              kab (.userError "VM: the sleep was cancelled by its scope")
         s.scheduleCancel cl d fire onCancel
     | none =>
         let cancel ← Task.Cancel.new
@@ -358,7 +444,35 @@ partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : �
       runK scope kk kok kerr kab
     else
       kerr (IntoRaise.ofIOError (.userError "Io.closeRaw: the loop refused a close submission"))
-  | .ioLeaf act => act scope kok kerr kab
+  | .ioLeaf act => do
+      let won ← Std.Mutex.new false
+      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+      let guardedKok : α → IO Unit := fun v => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          kok v
+      let guardedKerr : ε → IO Unit := fun e => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          kerr e
+      let guardedKab : IO.Error → IO Unit := fun r => do
+        if ← claimGate won then
+          let remove ← readRetire unreg
+          remove
+          kab r
+      installGateWait scope won unreg (Pure.pure ()) (.userError "VM: the scope was cancelled") kab
+      if ← gateTaken won then
+        (Pure.pure () : IO Unit)
+      else
+        try
+          act scope guardedKok guardedKerr guardedKab
+        catch e =>
+          let remove ← readRetire unreg
+          remove
+          throw e
+  | .leafBlock act => act scope kok kerr kab
   | .throwE e => kerr e
   | .tryE b h => runK scope b kok (fun e => runK scope (h e) kok kerr kab) kab
   | .abortE r => kab r
@@ -390,22 +504,25 @@ protected partial def bind [IntoRaise ε] : VMOf ε α → (α → VMOf ε β) �
   | .ioLeaf act, f =>
     .ioLeaf (fun scope kok kerr kab =>
       act scope (fun v => VMOf.runK scope (f v) kok kerr kab) kerr kab)
+  | .leafBlock act, f =>
+    .leafBlock (fun scope kok kerr kab =>
+      act scope (fun v => VMOf.runK scope (f v) kok kerr kab) kerr kab)
   | .throwE e, _ => .throwE e
   | .tryE b h, f =>
-      .ioLeaf (fun scope kok kerr kab =>
+      .leafBlock (fun scope kok kerr kab =>
         runK scope b
           (fun v => runK scope (f v) kok kerr kab)
           (fun e => runK scope (h e) (fun v => runK scope (f v) kok kerr kab) kerr kab)
           kab)
   | .abortE r, _ => .abortE r
   | .tryAbortE b h, f =>
-      .ioLeaf (fun scope kok kerr kab =>
+      .leafBlock (fun scope kok kerr kab =>
         runK scope b
           (fun v => runK scope (f v) kok kerr kab)
           kerr
           (fun r => runK scope (h r) (fun v => runK scope (f v) kok kerr kab) kerr kab))
   | .scopeE on body, f =>
-      .ioLeaf (fun scope kok kerr kab =>
+      .leafBlock (fun scope kok kerr kab =>
         runK scope (.scopeE on body) (fun v => runK scope (f v) kok kerr kab) kerr kab)
   | .empty, _ => .empty
 

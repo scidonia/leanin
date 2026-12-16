@@ -13909,6 +13909,875 @@ private def parkedLanePK4 : IO UInt32 := do
       IO.println s!"parkedlane|case=PK4|setupError={parkedLaneField err}"
       return 2
 
+/-! ## Cancellation-handler scoped VM observations (CH2)
+
+Each phase runs one `Runtime.VM` machine through `VM.runAsyncScoped scope (VM.requestScope machine)` on a
+fresh carrier loop, cancels it from outside with the public `Scope.cancelNow` from a dedicated thread, probes
+the request outcome synchronously at cancellation, supplies the natural release twice, and repeats the
+cancellation and `Scope.exit`. Only public operations are used; every observation is one
+`record:cancelhandler|case=CH2|...` line and the shell fixture owns the assertions. -/
+
+private def chField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def chBool (b : Bool) : String := if b then "yes" else "no"
+
+private def ch2ErrText (e : IO.Error) : String :=
+  match e with
+  | .userError m => s!"userError:{m}"
+  | _ => chField (toString e)
+
+private def ch2OutcomeKind (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error _) => "error"
+  | some (.aborted _) => "aborted"
+
+private def ch2OutcomeText (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error e) => s!"error:{ch2ErrText e}"
+  | some (.aborted r) => s!"aborted:{ch2ErrText r}"
+
+private def ch2OutcomeReason (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "-"
+  | some (.ok _) => "-"
+  | some (.error e) => ch2ErrText e
+  | some (.aborted r) => ch2ErrText r
+
+/-- A never-firing fake clock for the timer phases: `scheduleCancel` records a pending timer and returns a
+retirement action that removes that exact entry and runs the clock's token-selected continuation. -/
+private structure Ch2FakeClockState where
+  nextId : Nat := 0
+  timers : List (Nat × LeanIn.Task.Cancel × IO Unit × IO Unit) := []
+  fires : Nat := 0
+  retires : Nat := 0
+
+private structure Ch2FakeClock where
+  state : Std.Mutex Ch2FakeClockState
+
+private def Ch2FakeClock.new : IO Ch2FakeClock :=
+  return { state := ← Std.Mutex.new {} }
+
+private def Ch2FakeClock.pending (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).timers.length
+
+private def Ch2FakeClock.fires (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).fires
+
+private def Ch2FakeClock.retires (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).retires
+
+private def Ch2FakeClock.fireAll (c : Ch2FakeClock) : IO Nat := do
+  let ts ← c.state.atomically do
+    let s ← get
+    set { s with timers := [] }
+    pure s.timers
+  let mut fired := 0
+  for (_, cancel, fire, onCancel) in ts do
+    if ← LeanIn.Task.Cancel.isSet cancel then
+      onCancel
+    else
+      fired := fired + 1
+      c.state.atomically do modify (fun s => { s with fires := s.fires + 1 })
+      fire
+  return fired
+
+private def Ch2FakeClock.clock (c : Ch2FakeClock) : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => Runtime.Time.never
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ cancel fire onCancel => do
+      let id ← c.state.atomically do
+        let s ← get
+        let id := s.nextId
+        set { s with nextId := id + 1, timers := s.timers ++ [(id, cancel, fire, onCancel)] }
+        pure id
+      let retire : IO Unit := do
+        let taken ← c.state.atomically do
+          let s ← get
+          let hit := s.timers.filter (fun t => t.1 == id)
+          let rest := s.timers.filter (fun t => t.1 != id)
+          set { s with timers := rest, retires := s.retires + (if hit.isEmpty then 0 else 1) }
+          pure hit
+        for (_, cancel, fire, onCancel) in taken do
+          if ← LeanIn.Task.Cancel.isSet cancel then onCancel else fire
+      return retire
+  , swept := false }
+
+private structure Ch2Refs where
+  stage : Std.Mutex Bool
+  postSteps : Std.Mutex Nat
+  leafWithdraws : Std.Mutex Nat
+  leafCallback : Std.Mutex (Option (Unit → IO Unit))
+
+private def Ch2Refs.new : IO Ch2Refs := do
+  return { stage := ← Std.Mutex.new false,
+           postSteps := ← Std.Mutex.new (0 : Nat),
+           leafWithdraws := ← Std.Mutex.new (0 : Nat),
+           leafCallback := ← Std.Mutex.new (none : Option (Unit → IO Unit)) }
+
+private def Ch2Refs.step {α : Type} (refs : Ch2Refs) (effect : Runtime.VM α) : Runtime.VM Unit := do
+  monadLift (show IO Unit from refs.stage.atomically do set true)
+  let _ ← effect
+  monadLift (show IO Unit from refs.postSteps.atomically do modify (· + 1))
+
+private structure Ch2Setup where
+  machine : Runtime.VM Unit
+  cleanup : IO Bool
+  release : LeanIn.Task.EAsync IO.Error String
+  pendingTimers : IO Nat
+  timerFires : IO Nat
+  timerRetires : IO Nat
+  leafWithdraw : Bool
+
+private def ch2AdoptCleanup (lp : Runtime.Io.CarrierLoop) :
+    LeanIn.Task.EAsync IO.Error Runtime.Conn := do
+  let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+  let conn ← LeanIn.Net.Pipe.End.adopt left lp
+  monadLift (LeanIn.Net.Pipe.End.dispose right : IO Unit)
+  pure conn
+
+private def ch2AdoptPair (lp : Runtime.Io.CarrierLoop) :
+    LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn) := do
+  let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+  let a ← LeanIn.Net.Pipe.End.adopt left lp
+  let b ← LeanIn.Net.Pipe.End.adopt right lp
+  pure (a, b)
+
+private def ch2RunPhase (lp : Runtime.Io.CarrierLoop) (e : Runtime.Executor 256)
+    (form variant : String)
+    (make : Runtime.Io.CarrierLoop → Ch2Refs → LeanIn.Task.EAsync IO.Error Ch2Setup) : IO String := do
+  let refs ← Ch2Refs.new
+  let setupRes ← Runtime.runOn lp e (make lp refs)
+  let setup ← match setupRes with
+    | .ok s => pure s
+    | .error err => throw (IO.userError s!"CH2 {form}: setup failed: {toString err}")
+  let scope ← Runtime.Scope.new
+  let exitCount ← Std.Mutex.new (0 : Nat)
+  let closeOk ← Std.Mutex.new false
+  Runtime.Scope.onExit scope (do
+    exitCount.atomically do modify (· + 1)
+    let ok ← setup.cleanup
+    closeOk.atomically do set ok)
+  let outcomeRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let resolutions ← Std.Mutex.new (0 : Nat)
+  let stageRef ← Std.Mutex.new false
+  let outcomeAtStageRef ← Std.Mutex.new "pending"
+  let pendingBeforeRef ← Std.Mutex.new (0 : Nat)
+  let pendingAfterRef ← Std.Mutex.new (0 : Nat)
+  let outcomeBeforeRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let outcomeAfterRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let resAtCancelRef ← Std.Mutex.new (0 : Nat)
+  let resAfterRef ← Std.Mutex.new (0 : Nat)
+  let postStepsRef ← Std.Mutex.new (0 : Nat)
+  let exitBeforeRef ← Std.Mutex.new (0 : Nat)
+  let exitAfterRef ← Std.Mutex.new (0 : Nat)
+  let lateTextRef ← Std.Mutex.new "-"
+  let lateFiresRef ← Std.Mutex.new (0 : Nat)
+  let timerRetiresRef ← Std.Mutex.new (0 : Nat)
+  let leafWithdrawsRef ← Std.Mutex.new (0 : Nat)
+  let go ← CsEvent.new
+  let cancelDone ← CsEvent.new
+  let cancelErr ← Std.Mutex.new (none : Option String)
+  let cancelTask ← IO.asTask (do
+    CsEvent.wait go
+    try
+      Runtime.Scope.cancelNow scope
+    catch e =>
+      cancelErr.atomically do set (some (toString e))
+    CsEvent.signal cancelDone) _root_.Task.Priority.dedicated
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let launch : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx => do
+        Runtime.VM.runAsyncScoped scope (Runtime.VM.requestScope setup.machine)
+          (fun o => do
+            resolutions.atomically do modify (· + 1)
+            outcomeRef.atomically do set (some o))
+        k (.ok ()) ctx⟩
+    let _ ← launch
+    let stage ← monadLift (show IO Bool from refs.stage.atomically do get)
+    monadLift (show IO Unit from stageRef.atomically do set stage)
+    let outcomeAtStage ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeAtStageRef.atomically do set (ch2OutcomeKind outcomeAtStage))
+    let pendingBefore ← monadLift setup.pendingTimers
+    monadLift (show IO Unit from pendingBeforeRef.atomically do set pendingBefore)
+    monadLift (show IO Unit from CsEvent.signal go)
+    monadLift (show IO Unit from CsEvent.wait cancelDone)
+    let _ ← monadLift (show IO (Except IO.Error Unit) from IO.wait cancelTask)
+    match ← monadLift (show IO (Option String) from cancelErr.atomically do get) with
+    | some msg => monadLift (throw (IO.userError s!"CH2 {form}: cancel failed: {msg}") : IO Unit)
+    | none => pure ()
+    let outcomeBefore ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeBeforeRef.atomically do set outcomeBefore)
+    let resBefore ← monadLift (show IO Nat from resolutions.atomically do get)
+    monadLift (show IO Unit from resAtCancelRef.atomically do set resBefore)
+    let pendingAfter ← monadLift setup.pendingTimers
+    monadLift (show IO Unit from pendingAfterRef.atomically do set pendingAfter)
+    monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+    let late1 ← setup.release
+    let _ ← setup.release
+    monadLift (show IO Unit from lateTextRef.atomically do set late1)
+    let lateFires ← monadLift setup.timerFires
+    monadLift (show IO Unit from lateFiresRef.atomically do set lateFires)
+    let timerRetires ← monadLift setup.timerRetires
+    monadLift (show IO Unit from timerRetiresRef.atomically do set timerRetires)
+    let outcomeAfter ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeAfterRef.atomically do set outcomeAfter)
+    let resAfter ← monadLift (show IO Nat from resolutions.atomically do get)
+    monadLift (show IO Unit from resAfterRef.atomically do set resAfter)
+    let postSteps ← monadLift (show IO Nat from refs.postSteps.atomically do get)
+    monadLift (show IO Unit from postStepsRef.atomically do set postSteps)
+    let leafWithdraws ← monadLift (show IO Nat from refs.leafWithdraws.atomically do get)
+    monadLift (show IO Unit from leafWithdrawsRef.atomically do set leafWithdraws)
+    let exits ← monadLift (show IO Nat from exitCount.atomically do get)
+    monadLift (show IO Unit from exitBeforeRef.atomically do set exits)
+    monadLift (Runtime.Scope.exit scope : IO Unit)
+    let exitsAfter ← monadLift (show IO Nat from exitCount.atomically do get)
+    monadLift (show IO Unit from exitAfterRef.atomically do set exitsAfter)
+    pure ()
+  let outcome ← Runtime.runOn lp e program
+  let _ ← match outcome with
+    | .error err => throw (IO.userError s!"CH2 {form}: phase failed: {toString err}")
+    | .ok () => pure ()
+  let stage ← stageRef.atomically do get
+  let outcomeAtStage ← outcomeAtStageRef.atomically do get
+  let pendingBefore ← pendingBeforeRef.atomically do get
+  let pendingAfter ← pendingAfterRef.atomically do get
+  let outcomeBefore ← outcomeBeforeRef.atomically do get
+  let outcomeAfter ← outcomeAfterRef.atomically do get
+  let resAtCancel ← resAtCancelRef.atomically do get
+  let resAfter ← resAfterRef.atomically do get
+  let postSteps ← postStepsRef.atomically do get
+  let exits ← exitBeforeRef.atomically do get
+  let exitsAfter ← exitAfterRef.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let lateFires ← lateFiresRef.atomically do get
+  let timerRetires ← timerRetiresRef.atomically do get
+  let leafWithdraws ← leafWithdrawsRef.atomically do get
+  let closed ← closeOk.atomically do get
+  let beforeText := ch2OutcomeText outcomeBefore
+  let afterText := ch2OutcomeText outcomeAfter
+  let lateIgnored := (beforeText == afterText) && resAtCancel == 1 && resAfter == 1 && postSteps == 0
+  let variantField := if variant.isEmpty then "" else s!"|variant={variant}"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH2|form={form}{variantField}" ++
+    s!"|stage={chBool stage}|outcomeAtStage={outcomeAtStage}" ++
+    s!"|outcomeBefore={ch2OutcomeKind outcomeBefore}|reasonBefore={chField (ch2OutcomeReason outcomeBefore)}" ++
+    s!"|settledAtCancel={chBool outcomeBefore.isSome}" ++
+    s!"|outcomeAfter={ch2OutcomeKind outcomeAfter}|sameOutcome={chBool (beforeText == afterText)}" ++
+    s!"|resolutionsAtCancel={resAtCancel}|resolutionsAfter={resAfter}" ++
+    s!"|postSteps={postSteps}" ++
+    s!"|exitCount={exits}|exitAfterRepeat={exitsAfter}" ++
+    s!"|pendingTimersBefore={pendingBefore}|pendingTimersAfter={pendingAfter}" ++
+    s!"|timerRetires={timerRetires}|timerFiresLate={lateFires}|cleanupClose={chBool closed}" ++
+    s!"|lateRelease={chField lateText}|lateIgnored={chBool lateIgnored}" ++
+    s!"|leafWithdraw={chBool setup.leafWithdraw}|leafWithdrawCount={leafWithdraws}"
+  return recordLine
+
+/-- **CH2 observation mode.** One fresh phase per scoped VM parking effect (`recvE`, `recvTimeoutE`, `sendE`,
+`sendAllE`, `sleepE`, and `ioLeaf` both with and without a leaf-registered withdrawal). Every record is a
+`record:cancelhandler|case=CH2|...` line; the shell fixture owns the assertions. -/
+private def cancelHandlerCH2 : IO UInt32 := do
+  let payload : ByteArray := ByteArray.mk (Array.replicate (1024 * 1024) (0 : UInt8))
+  let chunk : ByteArray := ByteArray.mk (Array.replicate 65536 (0 : UInt8))
+  let chunks : Array ByteArray := Array.replicate 16 chunk
+  let lateBytes : ByteArray := "late".toUTF8
+  let runOne (form variant : String)
+      (make : Runtime.Io.CarrierLoop → Ch2Refs → LeanIn.Task.EAsync IO.Error Ch2Setup) : IO Unit := do
+    let rec' ← Runtime.withCarrierLoop fun lp => do
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      ch2RunPhase lp e form variant make
+    IO.println rec'
+  runOne "recvE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.recv conn)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let r ← try
+          let _ ← LeanIn.Runtime.Io.send peer lateBytes
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      pure r
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "recvTimeoutE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let clockState ← monadLift (Ch2FakeClock.new : IO Ch2FakeClock)
+    let clock := Ch2FakeClock.clock clockState
+    let effect : Runtime.VM Unit := do
+      let _ ← Runtime.VM.recvTimeout conn clock (Std.Time.Millisecond.Offset.ofNat 60000)
+      pure ()
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      let r ← try
+          let _ ← LeanIn.Runtime.Io.send peer lateBytes
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      pure s!"clockFires={fired},peer={r}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release,
+           pendingTimers := (Ch2FakeClock.pending clockState : IO Nat),
+           timerFires := (Ch2FakeClock.fires clockState : IO Nat),
+           timerRetires := (Ch2FakeClock.retires clockState : IO Nat),
+           leafWithdraw := false })
+  runOne "sendE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.send conn payload)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let drained ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      let closed ← monadLift (LeanIn.Runtime.Io.closeRaw conn : IO Bool)
+      let after ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      pure s!"{drained};close={chBool closed};{after}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "sendAllE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.sendAll conn chunks)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let drained ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      let closed ← monadLift (LeanIn.Runtime.Io.closeRaw conn : IO Bool)
+      let after ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      pure s!"{drained};close={chBool closed};{after}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "sleepE" "" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let clockState ← monadLift (Ch2FakeClock.new : IO Ch2FakeClock)
+    let clock := Ch2FakeClock.clock clockState
+    let machine := Ch2Refs.step refs
+      (Runtime.VM.sleep clock (Std.Time.Millisecond.Offset.ofNat 60000))
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      pure s!"clockFires={fired}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release,
+           pendingTimers := (Ch2FakeClock.pending clockState : IO Nat),
+           timerFires := (Ch2FakeClock.fires clockState : IO Nat),
+           timerRetires := (Ch2FakeClock.retires clockState : IO Nat),
+           leafWithdraw := false })
+  runOne "ioLeaf" "no-withdraw" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let effect : Runtime.VM Unit := Runtime.VM.ioE fun kok _kerr => do
+      refs.leafCallback.atomically do set (some (fun (_ : Unit) => kok ()))
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := ⟨fun k ctx => do
+      match ← refs.leafCallback.atomically do get with
+      | some cb => cb ()
+      | none => pure ()
+      k (.ok "callback") ctx⟩
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "ioLeaf" "with-withdraw" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let effect : Runtime.VM Unit := .ioLeaf fun scope kok _kerr _kab => do
+      match scope with
+      | some s =>
+          let _ ← Runtime.Scope.addWait s (do
+            refs.leafWithdraws.atomically do modify (· + 1))
+          pure ()
+      | none => pure ()
+      refs.leafCallback.atomically do set (some (fun (_ : Unit) => kok ()))
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := ⟨fun k ctx => do
+      match ← refs.leafCallback.atomically do get with
+      | some cb => cb ()
+      | none => pure ()
+      k (.ok "callback") ctx⟩
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := true })
+  return 0
+
+/-! ## Cancellation-handler ordering, cleanup and ParkedLane composition (CH3)
+
+Phase (a) mirrors delivery-before-retirement on a scoped VM read: completion delivered before cancellation in
+one run, cancellation before late completion in the other. Phase (b) withdraws a raw timed read first and
+supplies late peer bytes and a clock advance. Phase (c) probes a gated counted cleanup on a cancelled task
+before and after release, for `Async.finally` and for `Task.onCancel` including cleanup-failure separation.
+Phase (d) composes `ParkedLane.Home.cancel` with a gated in-flight step cleanup on a one-carrier metered
+executor. Every observation is a `record:cancelhandler|case=CH3|...` line. -/
+
+private def ch3OutcomeKind {α : Type} : Option (Runtime.Outcome α) → String
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error _) => "error"
+  | some (.aborted _) => "aborted"
+
+private def ch3OutcomeBytes : Option (Runtime.Outcome (Option ByteArray)) → Nat
+  | some (.ok (some bs)) => bs.size
+  | _ => 0
+
+private def ch3ExceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "otherError"
+
+private def ch3ExceptText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error (.userError m) => s!"userError:{m}"
+  | .error _ => "-"
+
+private def ch3PhaseA (completionFirst : Bool) : IO String := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let scope ← Runtime.Scope.new
+  let exitCount ← Std.Mutex.new (0 : Nat)
+  Runtime.Scope.onExit scope (exitCount.atomically do modify (· + 1))
+  let outcomeRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let resolutions ← Std.Mutex.new (0 : Nat)
+  let postSteps ← Std.Mutex.new (0 : Nat)
+  let stage ← Std.Mutex.new false
+  let stageOkRef ← Std.Mutex.new false
+  let atStageRef ← Std.Mutex.new "pending"
+  let beforeCancelRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let afterCancelRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let afterReleaseRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let lateTextRef ← Std.Mutex.new "-"
+  let exitRef ← Std.Mutex.new (0 : Nat)
+  Runtime.withCarrierLoop fun lp => do
+    let pairRes ← Runtime.runOn lp e (do
+      let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+      let conn ← LeanIn.Net.Pipe.End.adopt left lp
+      let peer ← LeanIn.Net.Pipe.End.adopt right lp
+      pure (conn, peer) : LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn))
+    let (conn, peer) ← match pairRes with
+      | .ok p => pure p
+      | .error err => throw (IO.userError s!"CH3 phase a: pipe setup failed: {toString err}")
+    let machine : Runtime.VM (Option ByteArray) := do
+      monadLift (show IO Unit from stage.atomically do set true)
+      let d ← Runtime.VM.recv conn
+      monadLift (show IO Unit from postSteps.atomically do modify (· + 1))
+      pure d
+    let program : LeanIn.Task.EAsync IO.Error Unit := do
+      let launch : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx => do
+          Runtime.VM.runAsyncScoped scope (Runtime.VM.requestScope machine)
+            (fun o => do
+              resolutions.atomically do modify (· + 1)
+              outcomeRef.atomically do set (some o))
+          k (.ok ()) ctx⟩
+      let _ ← launch
+      let st ← monadLift (show IO Bool from stage.atomically do get)
+      monadLift (show IO Unit from stageOkRef.atomically do set st)
+      let atStage ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+        from outcomeRef.atomically do get)
+      monadLift (show IO Unit from atStageRef.atomically do set (ch3OutcomeKind atStage))
+      if completionFirst then
+        let sent ← try
+            let _ ← LeanIn.Runtime.Io.send peer "data".toUTF8
+            pure "sent"
+          catch e => pure s!"send-error:{ch2ErrText e}"
+        monadLift (show IO Unit from lateTextRef.atomically do set sent)
+        let beforeCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from beforeCancelRef.atomically do set beforeCancel)
+        monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+        let afterCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterCancelRef.atomically do set afterCancel)
+        let _ ← try
+            let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+            pure ()
+          catch _ => pure ()
+        let afterRelease ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterReleaseRef.atomically do set afterRelease)
+      else
+        monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+        let beforeCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from beforeCancelRef.atomically do set beforeCancel)
+        let _ ← try
+            let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+            pure ()
+          catch _ => pure ()
+        let afterRelease ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterReleaseRef.atomically do set afterRelease)
+        monadLift (show IO Unit from afterCancelRef.atomically do set afterRelease)
+        monadLift (show IO Unit from lateTextRef.atomically do set "late-sent")
+      monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+      let exits ← monadLift (show IO Nat from exitCount.atomically do get)
+      monadLift (show IO Unit from exitRef.atomically do set exits)
+      monadLift (Runtime.Scope.exit scope : IO Unit)
+      pure ()
+    let outcome ← Runtime.runOn lp e program
+    let _ ← match outcome with
+      | .error err => throw (IO.userError s!"CH3 phase a: phase failed: {toString err}")
+      | .ok () => pure ()
+  let stageOk ← stageOkRef.atomically do get
+  let atStage ← atStageRef.atomically do get
+  let beforeCancel ← beforeCancelRef.atomically do get
+  let afterCancel ← afterCancelRef.atomically do get
+  let afterRelease ← afterReleaseRef.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let postStepsV ← postSteps.atomically do get
+  let resolutionsV ← resolutions.atomically do get
+  let exits ← exitRef.atomically do get
+  let beforeKind := ch3OutcomeKind beforeCancel
+  let afterCancelKind := ch3OutcomeKind afterCancel
+  let afterReleaseKind := ch3OutcomeKind afterRelease
+  let bytes := ch3OutcomeBytes afterRelease
+  let same := beforeKind == afterCancelKind && beforeKind == afterReleaseKind
+  let phase := if completionFirst then "a-completion-first" else "a-cancellation-first"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase={phase}|stage={chBool stageOk}" ++
+    s!"|outcomeAtStage={atStage}|outcomeBeforeCancel={beforeKind}" ++
+    s!"|outcomeAfterCancel={afterCancelKind}|outcomeAfterRelease={afterReleaseKind}" ++
+    s!"|sameOutcome={chBool same}|deliveredBytes={bytes}" ++
+    s!"|postSteps={postStepsV}|resolutions={resolutionsV}" ++
+    s!"|exitCount={exits}|lateRelease={lateText}"
+  pure recordLine
+
+private def ch3PhaseB : IO String := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let callbacks ← Std.Mutex.new (0 : Nat)
+  let callbackText ← Std.Mutex.new "-"
+  let clockState ← Ch2FakeClock.new
+  let clock := Ch2FakeClock.clock clockState
+  let pendingBeforeRef ← Std.Mutex.new (0 : Nat)
+  let pendingAfterRef ← Std.Mutex.new (0 : Nat)
+  let retiresRef ← Std.Mutex.new (0 : Nat)
+  let lateFiresRef ← Std.Mutex.new (0 : Nat)
+  let lateTextRef ← Std.Mutex.new "-"
+  Runtime.withCarrierLoop fun lp => do
+    let pairRes ← Runtime.runOn lp e (do
+      let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+      let conn ← LeanIn.Net.Pipe.End.adopt left lp
+      let peer ← LeanIn.Net.Pipe.End.adopt right lp
+      pure (conn, peer) : LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn))
+    let (conn, peer) ← match pairRes with
+      | .ok p => pure p
+      | .error err => throw (IO.userError s!"CH3 phase b: pipe setup failed: {toString err}")
+    let program : LeanIn.Task.EAsync IO.Error Unit := do
+      let withdraw ← monadLift (LeanIn.Runtime.Io.recvTimeoutWithdrawable conn clock.scheduleCancel
+        (Std.Time.Millisecond.Offset.ofNat 60000) 64 fun r => do
+          callbacks.atomically do modify (· + 1)
+          let t := match r with
+            | none => "none"
+            | some (.ok (some bs)) => s!"bytes:{bs.size}"
+            | some (.ok none) => "eof"
+            | some (.error e) => s!"error:{ch2ErrText e}"
+          callbackText.atomically do set t)
+      let pb ← monadLift (Ch2FakeClock.pending clockState : IO Nat)
+      monadLift (show IO Unit from pendingBeforeRef.atomically do set pb)
+      monadLift (withdraw : IO Unit)
+      monadLift (withdraw : IO Unit)
+      let pa ← monadLift (Ch2FakeClock.pending clockState : IO Nat)
+      monadLift (show IO Unit from pendingAfterRef.atomically do set pa)
+      let rf ← monadLift (Ch2FakeClock.retires clockState : IO Nat)
+      monadLift (show IO Unit from retiresRef.atomically do set rf)
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      monadLift (show IO Unit from lateFiresRef.atomically do set fired)
+      let sent ← try
+          let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      let _ ← try
+          let _ ← LeanIn.Runtime.Io.send peer "late2".toUTF8
+          pure ()
+        catch _ => pure ()
+      monadLift (show IO Unit from lateTextRef.atomically do set sent)
+      pure ()
+    let outcome ← Runtime.runOn lp e program
+    let _ ← match outcome with
+      | .error err => throw (IO.userError s!"CH3 phase b: phase failed: {toString err}")
+      | .ok () => pure ()
+  let pendingBefore ← pendingBeforeRef.atomically do get
+  let pendingAfter ← pendingAfterRef.atomically do get
+  let retires ← retiresRef.atomically do get
+  let lateFires ← lateFiresRef.atomically do get
+  let lateCallbacks ← callbacks.atomically do get
+  let cbText ← callbackText.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=b|registered={chBool (pendingBefore == 1)}" ++
+    s!"|pendingTimersBefore={pendingBefore}|pendingTimersAfter={pendingAfter}" ++
+    s!"|timerRetires={retires}|lateClockFires={lateFires}" ++
+    s!"|lateCallbacks={lateCallbacks}|callbackAfterWithdraw={cbText}" ++
+    s!"|lateRelease={chField lateText}|withdrawCalls=2"
+  pure recordLine
+
+private def ch3PhaseCFinalizer : LeanIn.Task.Async String := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupCount ← monadLift (IO.mkRef (0 : Nat))
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal bodyStarted
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal cleanupEntered
+      cfTaskWait cleanupGate
+      monadLift (cleanupCount.modify (· + 1) : IO Unit)))
+  cfTaskWait bodyStarted
+  let cancelThread ← monadLift (IO.asTask (do
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "ch3: c-finalizer cancelled") : Except IO.Error Unit)
+    catch e => cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"ch3: c-finalizer cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  cfTaskSignal cleanupGate
+  let _ ← LeanIn.Task.Async.await probe
+  let cleanupRes ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let handleRes ← LeanIn.Task.Async.await h
+  let cleanupCountV ← monadLift (cleanupCount.get : IO Nat)
+  let cleanupKind := match cleanupRes with
+    | some r => ch3ExceptKind r
+    | none => "pending"
+  let cleanupText := match cleanupRes with
+    | some r => ch3ExceptText r
+    | none => "-"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=c-finalizer-ok" ++
+    s!"|cellBeforeRelease={if cellBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupBeforeRelease={if probeBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupCount={cleanupCountV}|cleanupOutcome={cleanupKind}|cleanupError={chField cleanupText}" ++
+    s!"|handleOutcome={ch3ExceptKind handleRes}|handleError={chField (ch3ExceptText handleRes)}" ++
+    s!"|lateCleanupCount={cleanupCountV}"
+  pure recordLine
+
+private def ch3PhaseCOnCancel : LeanIn.Task.Async String := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupCount ← monadLift (IO.mkRef (0 : Nat))
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal bodyStarted
+    let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+    pure (Except.ok () : Except IO.Error Unit))
+  cfTaskWait bodyStarted
+  let cleanup : LeanIn.Task.Async Unit := do
+    cfTaskSignal cleanupEntered
+    cfTaskWait cleanupGate
+    monadLift (cleanupCount.modify (· + 1) : IO Unit)
+    monadLift (throw (IO.userError "ch3: cleanup failed") : IO Unit)
+  let accepted ← LeanIn.Task.Task.onCancel h cleanup
+  let cancelThread ← monadLift (IO.asTask (do
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "ch3: c-oncancel cancelled") : Except IO.Error Unit)
+    catch e => cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"ch3: c-oncancel cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  cfTaskSignal cleanupGate
+  let _ ← LeanIn.Task.Async.await probe
+  let cleanupRes ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let handleRes ← LeanIn.Task.Async.await h
+  let cleanupCountV ← monadLift (cleanupCount.get : IO Nat)
+  let cleanupKind := match cleanupRes with
+    | some r => ch3ExceptKind r
+    | none => "pending"
+  let cleanupText := match cleanupRes with
+    | some r => ch3ExceptText r
+    | none => "-"
+  let separation := ch3ExceptKind handleRes == "userError" && cleanupKind == "userError"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=c-oncancel-fail|accepted={chBool accepted}" ++
+    s!"|cellBeforeRelease={if cellBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupBeforeRelease={if probeBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupCount={cleanupCountV}|cleanupOutcome={cleanupKind}|cleanupError={chField cleanupText}" ++
+    s!"|handleOutcome={ch3ExceptKind handleRes}|handleError={chField (ch3ExceptText handleRes)}" ++
+    s!"|separation={chBool separation}|lateCleanupCount={cleanupCountV}"
+  pure recordLine
+
+private def ch3PhaseD : IO String := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let lineRef ← IO.mkRef "-"
+  let stepStarted ← parkedLaneNewGate
+  let cleanupEntered ← parkedLaneNewGate
+  let cleanupGate ← parkedLaneNewGate
+  let cleanupDone ← parkedLaneNewGate
+  let cancelGo ← parkedLaneNewGate
+  let cancelDone ← parkedLaneNewGate
+  let watcherStarted ← parkedLaneNewGate
+  let exitDone ← parkedLaneNewGate
+  let cleanups ← IO.mkRef (0 : Nat)
+  let exitResult ← Std.Mutex.new (none : Option (Runtime.ParkedLane.Exit Nat))
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : LeanIn.Task.Task Unit → Nat →
+        LeanIn.Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a =>
+        LeanIn.Task.Async.«finally»
+          (do
+            if a == 1 then
+              monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) stepStarted : BaseIO Unit)
+              let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+              pure ()
+            pure (Except.ok (Runtime.ParkedLane.Step.continue a) :
+              Except IO.Error (Runtime.ParkedLane.Step Nat Nat)))
+          (do
+            monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cleanupEntered : BaseIO Unit)
+            let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupGate
+            monadLift (cleanups.modify (· + 1) : IO Unit)
+            monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cleanupDone : BaseIO Unit))
+    let lane ← Runtime.ParkedLane.attach h step
+    let r1 ← LeanIn.Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered r1 "CH3 phase d setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks stepStarted
+    let exitWatcher : LeanIn.Task.Async Unit := do
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) watcherStarted : BaseIO Unit)
+      let ex ← Runtime.ParkedLane.Lane.awaitExit lane
+      monadLift (exitResult.atomically do set (some ex) : IO Unit)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) exitDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 exitWatcher)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks watcherStarted
+    let reason : IO.Error := .userError "ch3-cancel-reason"
+    let canceller : LeanIn.Task.Async Unit := do
+      let _ ← Runtime.Leaf.awaitPromiseE hooks cancelGo
+      monadLift (Runtime.ParkedLane.Home.cancel h reason : IO Unit)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 canceller)
+    monadLift (parkedLaneResolve cancelGo : IO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelDone
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupEntered
+    let t1Obs ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let exitBefore ← monadLift (show IO Bool from exitResult.atomically do return (← get).isNone)
+    let cleanupsBefore ← monadLift (show IO Nat from cleanups.get)
+    monadLift (parkedLaneResolve cleanupGate : IO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupDone
+    let _ ← Runtime.Leaf.awaitPromiseE hooks exitDone
+    let exitObs ← monadLift (show IO (Option (Runtime.ParkedLane.Exit Nat))
+      from exitResult.atomically do get)
+    let exitText := match exitObs with
+      | some ex => parkedLaneExitText ex
+      | none => "pending"
+    let reasonObserved := exitText.contains "ch3-cancel-reason"
+    monadLift (Runtime.ParkedLane.Home.cancel h (.userError "ch3-second-cancel") : IO Unit)
+    let exitAgain ← monadLift (show IO (Option (Runtime.ParkedLane.Exit Nat))
+      from exitResult.atomically do get)
+    let exitAgainText := match exitAgain with
+      | some ex => parkedLaneExitText ex
+      | none => "pending"
+    let t1Again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let cleanupsAfter ← monadLift (show IO Nat from cleanups.get)
+    let t1Text := parkedLaneTicketText t1Obs
+    let recordLine :=
+      s!"record:cancelhandler|case=CH3|phase=d" ++
+      s!"|cleanupEntered=yes|cleanupsBeforeRelease={cleanupsBefore}" ++
+      s!"|exitPendingBeforeRelease={chBool exitBefore}" ++
+      s!"|ticketBeforeRelease={chField t1Text}|ticketKind={parkedLaneTicketKind t1Obs}" ++
+      s!"|exit={chField exitText}|exitHasReason={chBool reasonObserved}" ++
+      s!"|exitAgain={chField exitAgainText}|exitSame={chBool (exitText == exitAgainText)}" ++
+      s!"|ticketRepeatSame={chBool (t1Text == parkedLaneTicketText t1Again)}" ++
+      s!"|cleanupCount={cleanupsAfter}"
+    monadLift (show IO Unit from lineRef.set recordLine)
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ => throw (IO.userError s!"CH3 phase d: carrier join failed: {je}")
+  | none, .error err => throw (IO.userError s!"CH3 phase d: phase failed: {err}")
+  | none, .ok () => lineRef.get
+
+/-- **CH3 observation mode.** Prints phase (a) mirrored delivery/retirement, phase (b) raw withdrawal and late
+completion, phase (c) gated counted cleanup and failure separation, and phase (d) ParkedLane cancellation
+composition, each as a `record:cancelhandler|case=CH3|...` line. -/
+private def cancelHandlerCH3 : IO UInt32 := do
+  IO.println (← ch3PhaseA true)
+  IO.println (← ch3PhaseA false)
+  IO.println (← ch3PhaseB)
+  let e1 ← Sched.Executor.new LeanIn.Task.Item 256 1
+  IO.println (← Runtime.run e1 (ch3PhaseCFinalizer : LeanIn.Task.Async String))
+  let e2 ← Sched.Executor.new LeanIn.Task.Item 256 1
+  IO.println (← Runtime.run e2 (ch3PhaseCOnCancel : LeanIn.Task.Async String))
+  IO.println (← ch3PhaseD)
+  return 0
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -13976,8 +14845,10 @@ def runMode (args : List String) : IO UInt32 := do
   | "--cancel-handler" :: rest =>
     match rest with
     | [] | "CH1" :: _ => return ← cancelHandlerCH1
+    | "CH2" :: _ => return ← cancelHandlerCH2
+    | "CH3" :: _ => return ← cancelHandlerCH3
     | _ =>
-        IO.eprintln "controls --cancel-handler takes CH1"
+        IO.eprintln "controls --cancel-handler takes CH1, CH2 or CH3"
         return 2
   | "--cancel-shared" :: rest => return ← cancelSharedControl rest
   | "--cancel-model" :: rest => return ← cancelModel rest

@@ -313,7 +313,11 @@ classifier and has no declaration.
 | Name | Class | Route |
 | --- | --- | --- |
 | `LeanIn.Runtime.Io.recvTimeoutAfterSubmitWithCompletion` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
+| `LeanIn.Runtime.Io.recvTimeoutWithdrawable` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
+| `LeanIn.Runtime.Io.recvWithdrawable` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
 | `LeanIn.Runtime.Io.registerWithCompletion` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
+| `LeanIn.Runtime.Io.sendAllWithdrawable` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
+| `LeanIn.Runtime.Io.sendWithdrawable` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |
 
 #### io
 
