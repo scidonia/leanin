@@ -38,6 +38,7 @@ This introduction opens a twelve-page series. The chapters build on each other, 
 1. [09 — Proofs](design/09-proofs.md): the model, the bridge and the current proof status.
 1. [10 — Using](design/10-using.md): the caller-owned serving entry point.
 1. [11 — Signals](design/11-signals.md): the re-armable per-delivery signal watcher family and the bounded-channel wrapper — carrier-local placement, the two documented lies, stop-path retirement and signal dispositions.
+1. [12 — The machine spec](design/12-machine-spec.md): the emission contract for `async def`, machine-to-machine composition, context-independent await, and the migration from the reference CPS form.
 
 ## Where the detail lives
 
