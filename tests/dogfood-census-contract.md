@@ -47,10 +47,10 @@ The ten added M3a lines landed after the pin on two of the four post-pin feature
 `LeanIn/Exe/LoopBoundaryDriver.lean` (`:84`) and was merged through `c694478`. The other two named post-pin
 commits, `d21827f` and `2260f6a`, added no M3a lines on the measured scope. Measured on 2026-12-16.
 
-### Re-pin (2026-12-16) — M1 pairing-oracle slice
+### Re-pin (2026-12-16) — M1 pairing-oracle additions
 
-The M1 reference-CPS pairing-oracle slice re-pinned the four totals on 2026-12-16, measured on base
-`335275db0d2047f8f732cf7fc52d538a5bfe8083` plus the Slice 1 reference-CPS pairing additions dated
+The M1 reference-CPS pairing-oracle additions re-pinned the four totals on 2026-12-16, measured on base
+`335275db0d2047f8f732cf7fc52d538a5bfe8083` plus the reference-CPS pairing additions dated
 2026-12-16. Old → new values: M1 117 → 119, M2 102 → 103, M3a 450 → 461, M3b 221 → 223, sum 890 → 906.
 
 Only `LeanIn/Test/TracePairing.lean` adds marker lines; `LeanIn/Exe/TracePairing.lean` adds no marker lines.
