@@ -14,6 +14,8 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PH2   # pinned host resolver failure
 #   nix develop -c bash tests/tcp-client-contract.sh PH3   # pinned host deadline, lookup + attempt
 #   nix develop -c bash tests/tcp-client-contract.sh PH4   # pinned host empty resolution
+#   nix develop -c bash tests/tcp-client-contract.sh PHC1  # pinned host connect, resolver order
+#   nix develop -c bash tests/tcp-client-contract.sh PHC2  # pinned host connect, DNS-inclusive budget
 #   nix develop -c bash tests/tcp-client-contract.sh PS1   # pinned transport recvSized?
 #   nix develop -c bash tests/tcp-client-contract.sh PS2   # pinned stream dictionary recv? data/deadline
 #   nix develop -c bash tests/tcp-client-contract.sh PS3   # pinned stream dictionary recv? stop-first
@@ -1810,6 +1812,240 @@ s.close()
   note "PRS2|ok|$output"
 }
 
+# --- PHC pinned-host resolver order and DNS-inclusive budget ---------------------------------------
+
+# Stop the current fixture process and clear server_pid. A setup_error exits before this runs and leaves
+# the pid to the exit trap; a scenario failure calls this after its own assertions have finished.
+phc_stop_fixture() {
+  if [ -n "$server_pid" ]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    server_pid=""
+  fi
+}
+
+# Parse one record line with the PB key=value rules. An absent/repeated line or a malformed/repeated field
+# is a setup condition (exit 2), not the scenario's own Then.
+phc_parse_record_once() { # <output> <prefix> <what>
+  local output="$1" prefix="$2" what="$3"
+  case "$output" in
+    '' | *$'\n'*)
+      setup_error "$what: absent or repeated record line" "stdout: [$output]" ;;
+  esac
+  if ! pb_parse_record "$output" "$prefix" "$what"; then
+    setup_error "$what: malformed or repeated record" "stdout: [$output]"
+  fi
+}
+
+phc1_detect() { # <record> <arm> <what>
+  local rec="$1" arm="$2" what="$3" exp_order exp_expect exp_match expected
+  local got_order got_ce got_recv got_sb got_expect got_match
+  if [ "$arm" = order ]; then
+    exp_order=a; exp_expect=b; exp_match=yes
+  else
+    exp_order=b; exp_expect=a; exp_match=no
+  fi
+  phc_parse_record_once "$rec" 'tcpClient|phc1|' "$what"
+  got_order="${PB_FIELDS[order]-<missing>}"
+  got_ce="${PB_FIELDS[connectError]-<missing>}"
+  got_recv="${PB_FIELDS[received]-<missing>}"
+  got_sb="${PB_FIELDS[servedBy]-<missing>}"
+  got_expect="${PB_FIELDS[expect]-<missing>}"
+  got_match="${PB_FIELDS[match]-<missing>}"
+  if [ "$arm" = control ] && [ "$got_match" = yes ]; then
+    setup_error "PHC1 affirmative control did not fire: control arm reported match=yes" \
+      "expected: servedBy=b, expect=a, match=no" "record: [$rec]"
+  fi
+  expected="tcpClient|phc1|order=$exp_order|connectError=none|received=B:hello|servedBy=b|expect=$exp_expect|match=$exp_match"
+  if [ "$rec" != "$expected" ] || [ "$got_order" != "$exp_order" ] || [ "$got_ce" != none ] ||
+     [ "$got_recv" != B:hello ] || [ "$got_sb" != b ] || [ "$got_expect" != "$exp_expect" ] ||
+     [ "$got_match" != "$exp_match" ]; then
+    note "$what mismatch: order expected [$exp_order] got [$got_order]; connectError expected [none] got [$got_ce]; received expected [B:hello] got [$got_recv]; servedBy expected [b] got [$got_sb]; expect expected [$exp_expect] got [$got_expect]; match expected [$exp_match] got [$got_match]; expected record [$expected] got record [$rec]"
+    return 1
+  fi
+  return 0
+}
+
+phc2_detect() { # <record> <arm> <budgetMs> <dnsMs> <what>
+  local rec="$1" arm="$2" budget_arg="$3" dns_arg="$4" what="$5"
+  local got_ce got_e got_b got_d e b lower upper expected numeric_bad=0 exp_ce exp_elapsed
+  phc_parse_record_once "$rec" 'tcpClient|phc2|' "$what"
+  got_ce="${PB_FIELDS[connectError]-<missing>}"
+  got_e="${PB_FIELDS[elapsedMs]-<missing>}"
+  got_b="${PB_FIELDS[budgetMs]-<missing>}"
+  got_d="${PB_FIELDS[dnsMs]-<missing>}"
+  if [ "$arm" = budget ]; then
+    exp_ce=deadline; exp_elapsed='[budgetMs-100, budgetMs+100]'
+  else
+    exp_ce=connect; exp_elapsed='<= 700'
+  fi
+  if [ "$arm" = control ] && [ "$got_ce" = deadline ]; then
+    setup_error "PHC2 affirmative control did not fire: control arm reported connectError=deadline" \
+      "expected: connectError=connect with elapsedMs <= 700" "record: [$rec]"
+  fi
+  case "$got_e" in '' | *[!0-9]*) numeric_bad=1 ;; esac
+  case "$got_b" in '' | *[!0-9]*) numeric_bad=1 ;; esac
+  case "$got_d" in '' | *[!0-9]*) numeric_bad=1 ;; esac
+  if [ "$numeric_bad" -eq 1 ]; then
+    note "$what mismatch: connectError expected [$exp_ce] got [$got_ce]; elapsedMs expected [$exp_elapsed] got [$got_e]; budgetMs expected [$budget_arg] got [$got_b]; dnsMs expected [$dns_arg] got [$got_d]; record [$rec]"
+    return 1
+  fi
+  e=$((10#$got_e))
+  b=$((10#$got_b))
+  lower=$((b - 100))
+  upper=$((b + 100))
+  if [ "$arm" = control ] && [ "$e" -ge "$lower" ] && [ "$e" -le "$upper" ]; then
+    setup_error "PHC2 affirmative control did not fire: control arm elapsedMs is inside the budget band" \
+      "band [$lower, $upper] elapsedMs [$got_e] budgetMs [$got_b]" "record: [$rec]"
+  fi
+  if [ "$arm" = budget ]; then
+    expected="tcpClient|phc2|connectError=deadline|elapsedMs=$got_e|budgetMs=$budget_arg|dnsMs=$dns_arg"
+    if [ "$rec" != "$expected" ] || [ "$got_ce" != deadline ] || [ "$got_b" != "$budget_arg" ] ||
+       [ "$got_d" != "$dns_arg" ] || [ "$e" -lt "$lower" ] || [ "$e" -gt "$upper" ]; then
+      note "$what mismatch: connectError expected [deadline] got [$got_ce]; elapsedMs expected in [$lower, $upper] got [$got_e]; budgetMs expected [$budget_arg] got [$got_b]; dnsMs expected [$dns_arg] got [$got_d]; expected record [$expected] got record [$rec]"
+      return 1
+    fi
+  else
+    expected="tcpClient|phc2|connectError=connect|elapsedMs=$got_e|budgetMs=$budget_arg|dnsMs=$dns_arg"
+    if [ "$rec" != "$expected" ] || [ "$got_ce" != connect ] || [ "$got_b" != "$budget_arg" ] ||
+       [ "$got_d" != "$dns_arg" ] || [ "$e" -gt 700 ]; then
+      note "$what mismatch: connectError expected [connect] got [$got_ce]; elapsedMs expected [<= 700] got [$got_e]; budgetMs expected [$budget_arg] got [$got_b]; dnsMs expected [$dns_arg] got [$got_d]; budget band [$lower, $upper]; expected record [$expected] got record [$rec]"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+phc1() {
+  local passes=5 arm first pass ports refuse_port serve_port output rc errfile
+  for arm in order control; do
+    if [ "$arm" = order ]; then first=a; else first=b; fi
+    for pass in $(seq 1 "$passes"); do
+      # One fixture process per pass: port A is bound and closed so connects refuse, and port B is a
+      # tagging echo listener that answers one exchange with B: + the received bytes.
+      python3 -u -c '
+import socket
+a = socket.socket()
+a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+a.bind(("127.0.0.1", 0))
+refuse_port = a.getsockname()[1]
+a.close()
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+print(refuse_port, s.getsockname()[1], flush=True)
+c, _ = s.accept()
+data = c.recv(4096)
+c.sendall(b"B:" + data)
+c.close()
+s.close()
+' >"$tmp/phc1.$arm.$pass.ports" 2>"$tmp/phc1.$arm.$pass.fixture.err" &
+      server_pid=$!
+      ports="$(echo_port "$tmp/phc1.$arm.$pass.ports")" || setup_error "the PHC1 fixture did not report its ports"
+      read -r refuse_port serve_port <<<"$ports"
+      if [ -z "$refuse_port" ] || [ -z "$serve_port" ]; then
+        setup_error "the PHC1 fixture reported malformed ports: [$ports]"
+      fi
+      errfile="$tmp/phc1.$arm.$pass.err"
+      output="$(bounded "$EXE" phc1 "$refuse_port" "$serve_port" "$first" 2>"$errfile")"
+      rc=$?
+      if [ "$rc" -eq 124 ]; then
+        setup_error "PHC1 $arm arm pass $pass outlived the watchdog" \
+          "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$errfile")]" \
+          "fixture: [$(tr '\n' ' ' <"$tmp/phc1.$arm.$pass.fixture.err")]"
+      fi
+      if ! phc1_detect "$output" "$arm" "PHC1 $arm arm pass $pass"; then
+        phc_stop_fixture
+        return 1
+      fi
+      if [ "$rc" -ne 0 ]; then
+        note "PHC1 $arm arm pass $pass expected exit 0, got [$rc] stdout=[$output] stderr=[$(tr '\n' ' ' <"$errfile")]"
+        phc_stop_fixture
+        return 1
+      fi
+      phc_stop_fixture
+    done
+  done
+  note "PHC1|ok|order=5|control=5"
+}
+
+phc2() {
+  local passes=5 budget_ms=1000 dns_ms=300 pass port output rc errfile closed_port
+  if [ "$dns_ms" -ge $((budget_ms - 200)) ]; then
+    setup_error "PHC2 staging guard failed: dnsMs [$dns_ms] must be less than budgetMs [$budget_ms] - 200"
+  fi
+  for pass in $(seq 1 "$passes"); do
+    # The PH3 filled-accept-queue staging: listen(0) with the backlog filled by nonblocking connects,
+    # staying alive across the bounded pass so the attempt stalls until its native timer fires.
+    python3 -u -c '
+import socket, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(0)
+port = s.getsockname()[1]
+held = []
+for _ in range(24):
+    c = socket.socket()
+    c.setblocking(False)
+    try:
+        c.connect_ex(("127.0.0.1", port))
+    except OSError:
+        pass
+    held.append(c)
+print(port, flush=True)
+time.sleep(8)
+' >"$tmp/phc2.$pass.port" 2>"$tmp/phc2.$pass.fixture.err" &
+    server_pid=$!
+    port="$(echo_port "$tmp/phc2.$pass.port")" || setup_error "the PHC2 hang fixture did not report its port"
+    errfile="$tmp/phc2.budget.$pass.err"
+    output="$(bounded "$EXE" phc2 "$port" "$budget_ms" "$dns_ms" 2>"$errfile")"
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+      setup_error "PHC2 budget arm pass $pass outlived the watchdog" \
+        "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$errfile")]" \
+        "fixture: [$(tr '\n' ' ' <"$tmp/phc2.$pass.fixture.err")]"
+    fi
+    if ! phc2_detect "$output" budget "$budget_ms" "$dns_ms" "PHC2 budget arm pass $pass"; then
+      phc_stop_fixture
+      return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+      note "PHC2 budget arm pass $pass expected exit 0, got [$rc] stdout=[$output] stderr=[$(tr '\n' ' ' <"$errfile")]"
+      phc_stop_fixture
+      return 1
+    fi
+    phc_stop_fixture
+  done
+  closed_port="$(python3 -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+p = s.getsockname()[1]
+s.close()
+print(p)
+')" || setup_error "PHC2 could not obtain an unused port"
+  [ -n "$closed_port" ] || setup_error "PHC2 could not obtain an unused port"
+  for pass in $(seq 1 "$passes"); do
+    errfile="$tmp/phc2.control.$pass.err"
+    output="$(bounded "$EXE" phc2 "$closed_port" "$budget_ms" "$dns_ms" 2>"$errfile")"
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+      setup_error "PHC2 control arm pass $pass outlived the watchdog" \
+        "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$errfile")]"
+    fi
+    if ! phc2_detect "$output" control "$budget_ms" "$dns_ms" "PHC2 control arm pass $pass"; then
+      return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+      note "PHC2 control arm pass $pass expected exit 0, got [$rc] stdout=[$output] stderr=[$(tr '\n' ' ' <"$errfile")]"
+      return 1
+    fi
+  done
+  note "PHC2|ok|budget=5|control=5"
+}
+
 for id in "$@"; do
   case "$id" in
     TC1) tc1 || failures=$((failures + 1)) ;;
@@ -1825,6 +2061,8 @@ for id in "$@"; do
     PH2) ph2 || failures=$((failures + 1)) ;;
     PH3) ph3 || failures=$((failures + 1)) ;;
     PH4) ph4 || failures=$((failures + 1)) ;;
+    PHC1) phc1 || failures=$((failures + 1)) ;;
+    PHC2) phc2 || failures=$((failures + 1)) ;;
     PS1) ps1 || failures=$((failures + 1)) ;;
     PS2) ps2 || failures=$((failures + 1)) ;;
     PS3) ps3 || failures=$((failures + 1)) ;;
@@ -1834,11 +2072,11 @@ for id in "$@"; do
     PB4) pb4 || failures=$((failures + 1)) ;;
     PRS1) prs1 || failures=$((failures + 1)) ;;
     PRS2) prs2 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4, PRS1, PRS2" ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1, PRS2" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PS1-PS3, PB1-PB4, PRS1, PRS2"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1, PRS2"
 fi
 exit "$failures"

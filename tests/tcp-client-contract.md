@@ -208,6 +208,58 @@ and exits 0. The detail binds the unpinned `connectHost` family's message shape 
 
 **Limits:** the resolver returns the empty result directly and no address is attempted, so no fixture is needed.
 
+## PHC1 — a pinned host connect tries addresses in resolver order
+
+**Actor:** the `tcpClient` executable in its `phc1` mode, on one carrier (`Runtime.withCarrierLoop` + `Runtime.runOn`, the `runCarrierTyped` idiom), calling public `Tcp.PinnedClient.connectHost` with a scripted in-process `Resolver` record literal. Requirement source: sc-http-lean #88 (failover-order half), co-owned per leanin #201's implemented-already disposition: the resolver seam exists and this claim was never pinned.
+
+**When:** the order arm invokes `phc1 <refusePort> <servePort> a`; the scripted resolver returns `[A, B]` as two `Resolved.ofAddress` loopback records, where A is a closed loopback port (an immediate typed refusal) and B is the local Python tagging echo fixture, and the mode connects to `pinned.test` with the default 10000 ms budget, sends `hello`, and reads the reply. The affirmative-control arm invokes `phc1 <refusePort> <servePort> b`; its resolver returns the reversed `[B, A]` order, so B serves the same exchange while the second scripted entry is A. Each arm runs five consecutive passes against fresh loopback fixtures.
+
+**Then:** the order arm prints exactly
+
+```
+tcpClient|phc1|order=a|connectError=none|received=B:hello|servedBy=b|expect=b|match=yes
+```
+
+and the control arm prints exactly
+
+```
+tcpClient|phc1|order=b|connectError=none|received=B:hello|servedBy=b|expect=a|match=no
+```
+
+and both exit 0. The shell parses each record with the PB key=value rules, rejecting a field without `key=value` form, an empty or malformed key, a repeated key, and any unexpected field, and binds every named field: `order` is the scripted first entry (`a` or `b`); `connectError=none` binds a successful connect; `received=B:hello` is the fixture B echo of the bytes the mode sent, tagged with B's `B:` prefix; `servedBy=b` is the driver's classification of that tag; `expect` is the second scripted entry; and `match` is `yes` exactly when `servedBy` equals `expect`. The order arm pins the claim: with A refusing and B listening, the exchange can succeed only through the resolver's later entry B, and the record reports `servedBy=b`, `expect=b`, `match=yes`. The control arm's deliberately reversed order makes B the first entry and A the second, so its correct record has `expect=a` and `match=no`; a control run reporting `match=yes` proves the byte-comparison detector did not fire and is reported as a failed affirmative control (exit 2). A wrong field value in either arm is the scenario's own `Then` failure (exit 1); an absent or repeated record line or field is a setup error (exit 2).
+
+**Limits:** the order arm observes that the resolver's serving address served the exchange and that the record detector discriminates the two scripted orderings; it cannot observe A's refusal attempt directly because the pinned path emits no resolver trace events. `servedBy` binds the serving fixture's port identity through its `B:` byte tag because only B listens on loopback. No budget arithmetic is asserted here (PHC2 owns the DNS-inclusive budget claim); loopback only, no DNS, no live-clock assertion, and a watchdog bounds a hang and is not an assertion.
+
+**Base observation and affirmative control:** at `c7d0742`, the intended external boundary — a multi-address pinned host-connect ordering scenario — is genuinely absent under any name: the contract files carry no `PHC1` id and `LeanIn/Exe/TcpClient.lean` has no `phc1` mode or dispatch arm; the same search finds the existing `PH1`, `PH3` and `PH4` ids and the `pinnedhost*` dispatch entries. More narrowly, the two claims themselves are unpinned at that base, not merely a missing scenario id: the pinned host scenarios present there use single-address or failing resolvers, and the only multi-address A/AAAA resolution scenario is `TC5`, on the unpinned route. `PH1` and `PH3` pass at base, showing the pinned connect seam works; the same-run reversed-order control arm demonstrates that the order detector fires on a record whose order claim is wrong. The base observation therefore records that nothing pinned the resolver-order claim before `PHC1`.
+
+**Why:** a consumer depending on sc-http-lean #88's failover behavior needs a pinned hostname connect to try the resolver's returned addresses in order, so a refused first address falls through to the next listener rather than failing at the first entry or silently reordering the addresses.
+
+## PHC2 — the pinned host connect budget is DNS-inclusive and expires typed `.deadline`
+
+**Actor:** the `tcpClient` executable in its `phc2` mode, on one carrier (`runCarrierTyped`), calling public `Tcp.PinnedClient.connectHostWithClock` with an injected `Runtime.Clock.live` clock; its scripted `Resolver` record literal closes over that same clock and first sleeps `dnsMs` on it before returning one `Resolved.ofAddress` loopback record for the target port. Requirement source: sc-http-lean #88 (DNS-inclusive budget half), co-owned per leanin #201's implemented-already disposition: the clock seam exists and this claim was never pinned.
+
+**When:** the budget arm invokes `phc2 <hangPort> 1000 300` against the local filled-accept-queue hang fixture (a listener with `listen(0)` whose backlog is filled with nonblocking connects, the PH3 staging shape), with a 1000 ms total budget and a 300 ms lookup delay on the same live clock. The affirmative-control arm invokes the same mode and arguments against a closed loopback port (`phc2 <closedPort> 1000 300`) so the lookup delay is followed by an immediate typed refusal instead of a stalled attempt. Each arm runs five consecutive passes.
+
+**Then:** the budget arm prints exactly
+
+```
+tcpClient|phc2|connectError=deadline|elapsedMs=<n>|budgetMs=1000|dnsMs=300
+```
+
+and exits 0, and the control arm prints exactly
+
+```
+tcpClient|phc2|connectError=connect|elapsedMs=<n>|budgetMs=1000|dnsMs=300
+```
+
+and exits 0. The shell parses the record with the PB key=value rules, rejects malformed, repeated or unexpected fields, and binds every named field: `connectError` is the typed `Net.Error` constructor name (`deadline` for the budget arm, `connect` for the control arm); `elapsedMs` is the mode's monotonic elapsed milliseconds around the connect call; `budgetMs=1000` and `dnsMs=300` bind the invocation arguments. The band arithmetic lives in the shell detector, not in the mode's self-report: from the record's own `budgetMs` it computes `[budgetMs − 100, budgetMs + 100]` and requires `900 ≤ elapsedMs ≤ 1100` for the budget arm, so an implementation that restarts the full budget after the lookup fires at `dnsMs + budgetMs = 1300` ms and fails outside the band. The control arm requires `connectError=connect` and `elapsedMs ≤ 700`, below and outside the budget band; a control record reporting `connectError=deadline` or an elapsed time inside the band proves the typed-deadline or band detector did not fire and is reported as a failed affirmative control (exit 2). A wrong field value or out-of-band elapsed in either arm is the scenario's own `Then` failure (exit 1); an absent or repeated record is a setup error (exit 2). A staging guard requires `dnsMs < budgetMs − 200` (300 < 800 holds).
+
+**Limits:** `Clock.live` is the injected clock because the attempt phase measures the remaining budget on the monotonic clock and arms each attempt's own native timer (`LeanIn/Net/Tcp.lean:2657-2666`); a `HarnessClock` would decouple the lookup clock from the native attempt timescale and make the real elapsed assertion meaningless. PH3's lookup-stall producer remains the virtual-time harness idiom for its own claim. The control arm is the same-run affirmative control for both the typed `.deadline` assertion and the shell band; `tests/clock-seam-contract.md`'s `CS1` pins the same budget shape on the unpinned route only. Per-address budget accounting and pinned-path trace events are out of scope. The filled accept queue leaves no established peer socket, so the shim's internal cleanup of the abandoned attempt is outside what this scenario observes; loopback only, no external network, and the watchdog bounds a hang rather than asserting timing.
+
+**Base observation and affirmative control:** at `c7d0742`, the intended external boundary — a pinned host connect with a DNS-inclusive total budget and a typed `.deadline` result asserted by elapsed band — is genuinely absent under any name: the contract files carry no `PHC2` id and `LeanIn/Exe/TcpClient.lean` has no `phc2` mode or dispatch arm; the same search finds the existing `PH1`, `PH3` and `PH4` ids and the `pinnedhoststall` dispatch entry. The claim itself is unpinned at that base: no scenario asserts DNS-inclusive budget arithmetic, and `PH3`'s Limits sentence states that its deadline producer "asserts the typed error name, never an elapsed time"; `clock-seam-contract.md`'s `CS1` pins the same total-budget shape on the unpinned route only. `PH1` and `PH3` pass at base, showing the pinned host producers and typed deadline seam work; the same-run control arm returns `connectError=connect` with `elapsedMs` ≈ `dnsMs` (≤ 700 ms, outside the band), showing both the typed-deadline detector and the shell band detector fire on the wrong record. The base observation therefore records that nothing pinned the DNS-inclusive budget claim before `PHC2`.
+
+**Why:** callers of sc-http-lean #88 rely on one total connect deadline measured from before hostname resolution, covering both lookup and attempts and reporting the typed `.deadline`; a deadline that starts only after resolution would overrun the caller's bound by the lookup duration.
+
 ## PS1 — the pinned transport advertises a sized read with prefix, retained suffix, stop and deadline
 
 **Actor:** the `tcpClient` executable in its `ps1` mode, on its own scheduler (`Sched.Executor.new LeanIn.Task.Item 256 2`, one carrier started via `Runtime.startCarriers e 1`), driving `Tcp.PinnedClient.transport` through public `Transport.recv?`, `Transport.recvSized?` and `Transport.recv` over three fresh pinned connections, and driving `Tcp.transport` through the same operations over one fresh unpinned connection opened with `Tcp.connectAddr`, to the local Python fixture. The fixture sends the fixed 12-byte payload `ABCDEFGHIJKL` as one small write on branches 1, 2 and 4, and stays silent on branch 3.
@@ -496,6 +548,8 @@ nix develop -c bash tests/tcp-client-contract.sh PH1
 nix develop -c bash tests/tcp-client-contract.sh PH2
 nix develop -c bash tests/tcp-client-contract.sh PH3
 nix develop -c bash tests/tcp-client-contract.sh PH4
+nix develop -c bash tests/tcp-client-contract.sh PHC1
+nix develop -c bash tests/tcp-client-contract.sh PHC2
 nix develop -c bash tests/tcp-client-contract.sh PS1
 nix develop -c bash tests/tcp-client-contract.sh PS2
 nix develop -c bash tests/tcp-client-contract.sh PS3
