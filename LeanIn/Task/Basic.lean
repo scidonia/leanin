@@ -1842,6 +1842,12 @@ def Join.value? (j : Join α) : IO (Option α) := do
   let cell := j.valueCell
   joinValueAcquire cell
 
+/-- Read-only count of waiter entries currently registered on a Join cell. It reads the cell's waiter list
+length under its existing mutex and changes no resolution, delivery or cancellation behavior.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def Join.waiterCount {α : Type} (j : Join α) : IO Nat :=
+  j.waiters.atomically do return (← get).length
+
 /-- **Await.** If the value is already there, `k` is called now and the step does not yield: awaiting a
 finished handle is an acquire load of the published value, with no lock and no scheduling round, which is what
 a `JoinHandle` polled as ready does. Otherwise the continuation left behind is **delivered as an item** when

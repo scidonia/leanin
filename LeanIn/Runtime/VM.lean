@@ -221,6 +221,186 @@ def deadlineCell (push : LeanIn.Task.Item → BaseIO Unit) (c : Clock)
       RawCell.resolve cell (some v))))
   return cell
 
+
+/-- What one native select call's shared claim has decided so far. `pendingWin` records the winner during the
+registration barrier without settling the result cell; a terminal completion changes it to `won` before
+withdrawing losers, and cancellation changes an unclaimed select to `cancelled`. -/
+private inductive SelectOutcome (ρ : Type) where
+  | pending
+  | pendingWin (value : ρ) (route : Task.Item → BaseIO Unit) (armId : Nat)
+  | won
+  | cancelled
+
+/-- The private claim state of one `select` call: the registration barrier, the shared first-wins outcome and
+the per-arm withdrawal actions recorded as registration proceeds, all under one mutex. -/
+private structure SelectState (ρ : Type) where
+  barrierOpen : Bool := true
+  outcome : SelectOutcome ρ := .pending
+  pendingTimer : Option (ρ × (Task.Item → BaseIO Unit) × Nat) := none
+  withdrawals : List (Nat × IO Unit) := []
+
+/-- What the registration pass must do after it closes the barrier. -/
+private inductive SelectClose (ρ : Type) where
+  | proceed
+  | settle (withdrawals : List (Nat × IO Unit)) (winnerId : Nat)
+      (route : Task.Item → BaseIO Unit) (value : ρ)
+  | withdraw (withdrawals : List (Nat × IO Unit))
+
+/-- One arm of a native heterogeneous select: a completion cell mapped into the common result type,
+or a one-shot timer that produces its value on fire. -/
+inductive SelectArm (ρ : Type) where
+  | cell {α : Type} (cell : Task.Join α) (onValue : α → ρ)
+  | timer (clock : Clock) (delay : Std.Time.Millisecond.Offset) (onFire : ρ)
+
+/-- First-ready native select over one or more heterogeneous arms. No child task is spawned.
+Among cell arms already resolved at the call, list order wins; while waiting, the first completion
+to take the shared first-wins claim wins. Timer arms become ready only when their executor-delivered
+fire runs, so an already-resolved later cell arm wins over an earlier timer arm. On selection, every
+losing cell waiter and every losing timer wheel entry is withdrawn synchronously before the winning
+continuation runs. The select withdraws only its own registrations; it does not cancel producers.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.Async ρ :=
+  ⟨fun k ctx => do
+    let result ← (Task.Join.new : IO (Task.Join ρ))
+    let state ← Std.Mutex.new ({} : SelectState ρ)
+    let watchIdCell ← Std.Mutex.new (none : Option Nat)
+    let readWatchId : IO (Option Nat) := watchIdCell.atomically do get
+    let unwatchSelect : IO Unit := do
+      match ← readWatchId with
+      | some id => Task.Cancel.unwatch ctx.cancel id
+      | none    => pure ()
+    let settleWin (ws : List (Nat × IO Unit)) (winnerId : Nat)
+        (route : Task.Item → BaseIO Unit) (value : ρ) : IO Unit := do
+      unwatchSelect
+      for p in ws do
+        if p.1 != winnerId then p.2
+      let _ ← Task.Join.resolveFirst? result route value
+      pure ()
+    let cancelAct : IO Unit := do
+      let ws? ← state.atomically do
+        let s : SelectState ρ ← get
+        match s.outcome with
+        | .pending | .pendingWin _ _ _ =>
+            set ({ s with outcome := .cancelled, pendingTimer := none } : SelectState ρ)
+            if s.barrierOpen then
+              return (none : Option (List (Nat × IO Unit)))
+            else
+              return (some s.withdrawals)
+        | _ => return (none : Option (List (Nat × IO Unit)))
+      match ws? with
+      | none   => pure ()
+      | some ws => do
+          unwatchSelect
+          for p in ws do p.2
+    let watchId ← Task.Cancel.watch ctx.cancel cancelAct
+    watchIdCell.atomically do set watchId
+    let rec go (rest : List (SelectArm ρ)) (nextId : Nat) : IO Unit := do
+      match rest with
+      | [] => pure ()
+      | a :: rest' => do
+          let stillPending ← state.atomically do
+            let s : SelectState ρ ← get
+            return s.barrierOpen && match s.outcome with
+              | .pending => true
+              | _ => false
+          if !stillPending then
+            pure ()
+          else
+            match a with
+            | .cell (α := α) cell onValue => do
+                let id := nextId
+                let armToken ← Task.Cancel.new
+                let wrapper : Task.Ctx := { ctx with cancel := armToken }
+                Task.Join.onReady cell wrapper (fun (v : α) (armCtx : Task.Ctx) => do
+                  let value := onValue v
+                  let route := armCtx.resume
+                  let ws? ← state.atomically do
+                    let s : SelectState ρ ← get
+                    match s.outcome with
+                    | .pending =>
+                        if s.barrierOpen then
+                          set ({ s with outcome := .pendingWin value route id } : SelectState ρ)
+                          return (none : Option (List (Nat × IO Unit)))
+                        else
+                          set ({ s with outcome := .won } : SelectState ρ)
+                          return (some s.withdrawals)
+                    | _ => return (none : Option (List (Nat × IO Unit)))
+                  match ws? with
+                  | none    => pure ()
+                  | some ws => settleWin ws id route value)
+                let withdraw : IO Unit := Task.Cancel.cancel armToken
+                state.atomically do
+                  let s : SelectState ρ ← get
+                  set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
+                go rest' (nextId + 1)
+            | .timer clock delay onFire => do
+                let id := nextId
+                let timerToken ← Task.Cancel.new
+                let fireItem : IO Unit := do
+                  if ← Task.Cancel.isSet timerToken then
+                    pure ()
+                  else do
+                    let ws? ← state.atomically do
+                      let s : SelectState ρ ← get
+                      match s.outcome with
+                      | .pending =>
+                          if s.barrierOpen then
+                            match s.pendingTimer with
+                            | some _ => return (none : Option (List (Nat × IO Unit)))
+                            | none =>
+                                set ({ s with pendingTimer := some (onFire, ctx.resumeShared, id) } : SelectState ρ)
+                                return (none : Option (List (Nat × IO Unit)))
+                          else
+                            set ({ s with outcome := .won } : SelectState ρ)
+                            return (some s.withdrawals)
+                      | _ => return (none : Option (List (Nat × IO Unit)))
+                    match ws? with
+                    | none    => pure ()
+                    | some ws => settleWin ws id ctx.resumeShared onFire
+                let fire : IO Unit := do
+                  ctx.resumeShared (Task.Item.ofAction fireItem)
+                let retire ← clock.scheduleCancel delay timerToken fire (pure ())
+                let withdraw : IO Unit := do
+                  Task.Cancel.set timerToken
+                  retire
+                state.atomically do
+                  let s : SelectState ρ ← get
+                  set ({ s with withdrawals := s.withdrawals ++ [(id, withdraw)] } : SelectState ρ)
+                go rest' (nextId + 1)
+    go (arm :: arms) 0
+    let close ← state.atomically do
+      let s : SelectState ρ ← get
+      match s.outcome with
+      | .cancelled =>
+          set ({ s with barrierOpen := false, pendingTimer := none } : SelectState ρ)
+          return (SelectClose.withdraw s.withdrawals)
+      | .pendingWin value route winnerId =>
+          set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+          return (SelectClose.settle s.withdrawals winnerId route value)
+      | .pending =>
+          match s.pendingTimer with
+          | some (value, route, winnerId) =>
+              set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+              return (SelectClose.settle s.withdrawals winnerId route value)
+          | none =>
+              set ({ s with barrierOpen := false } : SelectState ρ)
+              return (SelectClose.proceed : SelectClose ρ)
+      | .won =>
+          set ({ s with barrierOpen := false } : SelectState ρ)
+          return (SelectClose.proceed : SelectClose ρ)
+    let deliverStep : IO Unit := do
+      match ← Task.Join.value? result with
+      | some w => k w ctx
+      | none   => Task.Join.onReady result ctx k
+    match close with
+    | .proceed => deliverStep
+    | .settle ws winnerId route value => do
+        settleWin ws winnerId route value
+        deliverStep
+    | .withdraw ws => do
+        unwatchSelect
+        for p in ws do p.2⟩
+
 /-- **How a machine ended under its scope.** The request boundary gets an ordinary raise and a transport abort
 as *values*, so it can distinguish them: an ordinary raise is answered, an abort is only closed. The raise
 carries the machine's `ε`; the abort reason stays `IO.Error` at every `ε`. -/

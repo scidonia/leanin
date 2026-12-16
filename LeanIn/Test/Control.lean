@@ -15833,6 +15833,692 @@ private def drainDR8 : IO UInt32 := do
       IO.println s!"draincombinator|case=DR8|setupError={parkedLaneField (toString err)}"
       return 2
 
+/-! ## Native select contract (`--select-contract SL1|SL2|SL3|SL4|SL5`) -/
+
+private def selectContractBool (b : Bool) : String := if b then "yes" else "no"
+
+private def selectContractEsc (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def selectContractOptNat : Option Nat → String
+  | some n => s!"some:{n}"
+  | none => "none"
+
+private inductive SelectBytesOutcome where
+  | read (bytes : ByteArray)
+  | wake (n : Nat)
+  | idle
+
+private def selectBytesTag : SelectBytesOutcome → String
+  | .read _ => "read"
+  | .wake _ => "wake"
+  | .idle => "idle"
+
+private def selectBytesHex (bytes : ByteArray) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out := ""
+  for b in bytes.toList do
+    out := (out.push digits[(b.toNat / 16)]!).push digits[(b.toNat % 16)]!
+  return out
+
+private def selectBytesValue : SelectBytesOutcome → String
+  | .read b => selectBytesHex b
+  | .wake n => toString n
+  | .idle => "idle"
+
+private inductive SelectNatOutcome where
+  | read (n : Nat)
+  | wake (n : Nat)
+  | idle
+  | cell (n : Nat)
+
+private def selectNatTag : SelectNatOutcome → String
+  | .read _ => "read"
+  | .wake _ => "wake"
+  | .idle => "idle"
+  | .cell _ => "cell"
+
+private def selectNatValue : SelectNatOutcome → String
+  | .read n => toString n
+  | .wake n => toString n
+  | .idle => "idle"
+  | .cell n => toString n
+
+/-- Await a Join cell through its public value?/onReady operations. -/
+private def selectAwaitJoin {α : Type} (cell : Task.Join α) : Task.Async α :=
+  ⟨fun k ctx => do
+    match ← Task.Join.value? cell with
+    | some v => k v ctx
+    | none => Task.Join.onReady cell ctx k⟩
+
+/-- **SL1 — three-arm heterogeneous select.** Already-ready later wake arm wins by list order, a
+parked select wakes on the wake cell, and a parked select wins on the harness timer arm; each
+continuation records the losing waiter counts and timer pending at its entry. -/
+private def selectContractSL1 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let readA ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeA ← monadLift (Task.Join.resolved (α := Nat) 7)
+    let outA ← Runtime.select
+      (Runtime.SelectArm.cell readA (fun b => SelectBytesOutcome.read b))
+      [ Runtime.SelectArm.cell wakeA (fun n => SelectBytesOutcome.wake n),
+        Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+    let readAWaiters ← monadLift (Task.Join.waiterCount readA)
+    let pendingA ← monadLift (Runtime.HarnessClock.pending hc)
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childB ← Task.Async.spawn (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readB (fun b => SelectBytesOutcome.read b))
+        [ Runtime.SelectArm.cell wakeB (fun n => SelectBytesOutcome.wake n),
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readB)
+      let ww ← monadLift (Task.Join.waiterCount wakeB)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateB
+    let preBRead ← monadLift (Task.Join.waiterCount readB)
+    let preBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let preBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let pushB ← Task.Async.push
+    monadLift (Task.Join.resolve wakeB pushB 42)
+    let (outB, rwB, wwB, pendB) ← Task.Async.await childB
+
+    let readC ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeC ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateC ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childC ← Task.Async.spawn (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateC childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readC (fun b => SelectBytesOutcome.read b))
+        [ Runtime.SelectArm.cell wakeC (fun n => SelectBytesOutcome.wake n),
+          Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readC)
+      let ww ← monadLift (Task.Join.waiterCount wakeC)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateC
+    let preCRead ← monadLift (Task.Join.waiterCount readC)
+    let preCWake ← monadLift (Task.Join.waiterCount wakeC)
+    let preCPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let advC ← monadLift (Runtime.HarnessClock.advance hc)
+    let (outC, rwC, wwC, pendC) ← Task.Async.await childC
+    let record :=
+      s!"record:selectcontract|case=SL1" ++
+      s!"|readyTag={selectBytesTag outA}|readyValue={selectBytesValue outA}" ++
+      s!"|readyReadWaiters={readAWaiters}|readyPending={pendingA}" ++
+      s!"|parkedPreReadWaiters={preBRead}|parkedPreWakeWaiters={preBWake}|parkedPrePending={preBPend}" ++
+      s!"|parkedTag={selectBytesTag outB}|parkedValue={selectBytesValue outB}" ++
+      s!"|parkedReadWaiters={rwB}|parkedWakeWaiters={wwB}|parkedPending={pendB}" ++
+      s!"|timerPreReadWaiters={preCRead}|timerPreWakeWaiters={preCWake}|timerPrePending={preCPend}" ++
+      s!"|timerAdvance={selectContractBool advC}" ++
+      s!"|timerTag={selectBytesTag outC}|timerValue={selectBytesValue outC}" ++
+      s!"|timerReadWaiters={rwC}|timerWakeWaiters={wwC}|timerPending={pendC}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL1|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL2 — timer-as-effect winner and loser retirement.** A parked timer arm wins on harness
+advance; a cell winner retires the timer wheel entry synchronously so `HarnessClock.pending` is
+zero at the continuation checkpoint and a later advance finds nothing to fire. -/
+private def selectContractSL2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let cellA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateA ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childA ← Task.Async.spawn (show Task.Async (SelectNatOutcome × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateA childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell cellA SelectNatOutcome.cell)
+        [ Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let cw ← monadLift (Task.Join.waiterCount cellA)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, cw, pend))
+    let _ ← selectAwaitJoin gateA
+    let prePendA ← monadLift (Runtime.HarnessClock.pending hc)
+    let preCwA ← monadLift (Task.Join.waiterCount cellA)
+    let advA ← monadLift (Runtime.HarnessClock.advance hc)
+    let (outA, cwA, pendA) ← Task.Async.await childA
+    let postPendA ← monadLift (Runtime.HarnessClock.pending hc)
+
+    let cellB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let idleCont ← Std.Mutex.new (0 : Nat)
+    let childB ← Task.Async.spawn (show Task.Async (SelectNatOutcome × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell cellB SelectNatOutcome.cell)
+        [ Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let cw ← monadLift (Task.Join.waiterCount cellB)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      monadLift (match out with
+        | .idle => show IO Unit from idleCont.atomically do set ((← get) + 1)
+        | _ => pure ())
+      pure (out, cw, pend))
+    let _ ← selectAwaitJoin gateB
+    let prePendB ← monadLift (Runtime.HarnessClock.pending hc)
+    let preCwB ← monadLift (Task.Join.waiterCount cellB)
+    let pushB ← Task.Async.push
+    monadLift (Task.Join.resolve cellB pushB 11)
+    let (outB, cwB, pendB) ← Task.Async.await childB
+    let lateAdv ← monadLift (Runtime.HarnessClock.advance hc)
+    let idleLater ← monadLift (show IO Nat from idleCont.atomically do get)
+    let latePend ← monadLift (Runtime.HarnessClock.pending hc)
+    let record :=
+      s!"record:selectcontract|case=SL2" ++
+      s!"|timerPrePending={prePendA}|timerPreCellWaiters={preCwA}" ++
+      s!"|timerAdvance={selectContractBool advA}" ++
+      s!"|timerTag={selectNatTag outA}|timerValue={selectNatValue outA}" ++
+      s!"|timerPostCellWaiters={cwA}|timerPostPending={pendA}|timerPostAdvancePending={postPendA}" ++
+      s!"|cellPrePending={prePendB}|cellPreCellWaiters={preCwB}" ++
+      s!"|cellTag={selectNatTag outB}|cellValue={selectNatValue outB}" ++
+      s!"|cellPostCellWaiters={cwB}|cellPostPending={pendB}" ++
+      s!"|cellLateAdvance={selectContractBool lateAdv}" ++
+      s!"|cellIdleContinuations={idleLater}|cellLatePending={latePend}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL2|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL3 — atomic loser retirement and cancellation withdrawal.** A read winner withdraws both
+awaiting cell registrations and the timer before its continuation; a cancelled selecting task
+withdraws the same registrations and runs no continuation. -/
+private def selectContractSL3 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let readA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateA ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let contA ← Std.Mutex.new (0 : Nat)
+    let childA ← Task.Async.spawn
+        (show Task.Async (SelectNatOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateA childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readA SelectNatOutcome.read)
+        [ Runtime.SelectArm.cell wakeA SelectNatOutcome.wake,
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readA)
+      let ww ← monadLift (Task.Join.waiterCount wakeA)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      monadLift (show IO Unit from contA.atomically do set ((← get) + 1))
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateA
+    let preARead ← monadLift (Task.Join.waiterCount readA)
+    let preAWake ← monadLift (Task.Join.waiterCount wakeA)
+    let preAPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let push ← Task.Async.push
+    monadLift (Task.Join.resolve readA push 17)
+    let (outA, rwA, wwA, pendA) ← Task.Async.await childA
+    monadLift (Task.Join.resolve wakeA push 23)
+    let wakeValue ← monadLift (Task.Join.value? wakeA)
+    let flushGate ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let flushChild ← Task.Async.spawn (show Task.Async Unit from do
+      let flushPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst flushGate flushPush ())
+      pure ())
+    let _ ← selectAwaitJoin flushGate
+    let _ ← Task.Async.await flushChild
+    let contTotal ← monadLift (show IO Nat from contA.atomically do get)
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let contB ← Std.Mutex.new (0 : Nat)
+    let childB ← Task.Async.spawn (show Task.Async Unit from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let _ ← Runtime.select
+        (Runtime.SelectArm.cell readB SelectNatOutcome.read)
+        [ Runtime.SelectArm.cell wakeB SelectNatOutcome.wake,
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      monadLift (show IO Unit from contB.atomically do set ((← get) + 1))
+      pure ())
+    let _ ← selectAwaitJoin gateB
+    let preBRead ← monadLift (Task.Join.waiterCount readB)
+    let preBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let preBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    monadLift (Task.Task.cancel childB push ())
+    let _ ← Task.Async.await childB
+    let postBRead ← monadLift (Task.Join.waiterCount readB)
+    let postBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let postBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let contBTotal ← monadLift (show IO Nat from contB.atomically do get)
+    let record :=
+      s!"record:selectcontract|case=SL3" ++
+      s!"|readWinPreReadWaiters={preARead}|readWinPreWakeWaiters={preAWake}" ++
+      s!"|readWinPrePending={preAPend}" ++
+      s!"|readWinTag={selectNatTag outA}|readWinValue={selectNatValue outA}" ++
+      s!"|readWinReadWaiters={rwA}|readWinWakeWaiters={wwA}|readWinPending={pendA}" ++
+      s!"|readWinContinuations={contTotal}" ++
+      s!"|readWinWakeValue={selectContractOptNat wakeValue}" ++
+      s!"|cancelPreReadWaiters={preBRead}|cancelPreWakeWaiters={preBWake}" ++
+      s!"|cancelPrePending={preBPend}" ++
+      s!"|cancelReadWaiters={postBRead}|cancelWakeWaiters={postBWake}" ++
+      s!"|cancelPending={postBPend}|cancelContinuations={contBTotal}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL3|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL4 — homogeneous select-cancels-nothing and producer non-cancellation.** `Task.select`
+returns the resolved second handle and leaves the first awaitable with its later value; the new
+select withdraws its read registration on wake win and leaves the read cell's value available. -/
+private def selectContractSL4 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let cell1 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let cell2 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let tok1 ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let tok2 ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let h1 : Task.Task Nat := ⟨cell1, tok1⟩
+    let h2 : Task.Task Nat := ⟨cell2, tok2⟩
+    let push ← Task.Async.push
+    monadLift (Task.Join.resolve cell2 push 20)
+    let winner ← Task.select h1 [h2]
+    let homIndex := winner.1
+    let homValue := winner.2
+    monadLift (Task.Join.resolve cell1 push 10)
+    let homLoserValue ← Task.Async.await h1
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeB ← monadLift (Task.Join.resolved (α := Nat) 7)
+    let outB ← Runtime.select
+      (Runtime.SelectArm.cell readB SelectNatOutcome.read)
+      [ Runtime.SelectArm.cell wakeB SelectNatOutcome.wake ]
+    let readBWaiters ← monadLift (Task.Join.waiterCount readB)
+    monadLift (Task.Join.resolve readB push 17)
+    let readBValue ← monadLift (Task.Join.value? readB)
+    let tokB ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let hB : Task.Task Nat := ⟨readB, tokB⟩
+    let newReadAwait ← Task.Async.await hB
+    let record :=
+      s!"record:selectcontract|case=SL4" ++
+      s!"|homIndex={homIndex}|homValue={homValue}|homLoserValue={homLoserValue}" ++
+      s!"|newTag={selectNatTag outB}|newValue={selectNatValue outB}" ++
+      s!"|newReadWaiters={readBWaiters}" ++
+      s!"|newReadValue={selectContractOptNat readBValue}|newReadAwait={newReadAwait}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL4|setupError={selectContractEsc err}"
+      return 2
+
+private structure SelectCtrlObs where
+  found : Bool := false
+  rounds : Nat := 0
+  prePending : Nat := 0
+  preRead : Nat := 0
+  preWake : Nat := 0
+  advance : Bool := false
+  afterPending : Nat := 0
+
+private structure SelectStepCheck where
+  outcome : Option SelectNatOutcome := none
+  readWaiters : Nat := 0
+  wakeWaiters : Nat := 0
+  pending : Nat := 0
+
+/-- Bounded parked fence for SL5: poll the public timer pending count and both cell waiter
+counts until the three-arm select is parked with its timer armed. The bound turns a stall into a
+setup error; no clock is read and no sleep is taken. -/
+private def selectPollParked (hc : Runtime.HarnessClock) (readCell wakeCell : Task.Join Nat) :
+    IO (Bool × Nat × Nat × Nat × Nat) := do
+  let mut rounds := 0
+  while rounds < 2000000 do
+    let p ← Runtime.HarnessClock.pending hc
+    let rw ← Task.Join.waiterCount readCell
+    let ww ← Task.Join.waiterCount wakeCell
+    if p == 1 && rw == 1 && ww == 1 then
+      return (true, rounds + 1, p, rw, ww)
+    rounds := rounds + 1
+  let p ← Runtime.HarnessClock.pending hc
+  let rw ← Task.Join.waiterCount readCell
+  let ww ← Task.Join.waiterCount wakeCell
+  return (false, rounds, p, rw, ww)
+
+/-- **SL5 — ParkedLane step three-arm select and idle reaping.** An attached step selects over a
+read cell, a wake cell and a harness timer; a controller actor on worker 1 observes the parked
+fence, advances the clock, and the idle winner's continuation sees both waiters and timer pending
+withdrawn before the ticket and lane exit deliver `900`. -/
+private def selectContractSL5 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let readCell ← (Task.Join.new : IO (Task.Join Nat))
+  let wakeCell ← (Task.Join.new : IO (Task.Join Nat))
+  let checkCell ← Std.Mutex.new ({} : SelectStepCheck)
+  let ctrlCell ← Std.Mutex.new ({} : SelectCtrlObs)
+  let line ← IO.mkRef ""
+  let controller : Task.Async Unit := do
+    let (found, rounds, preP, preRw, preWw) ← Task.Async.ofIO (selectPollParked hc readCell wakeCell)
+    let adv ← Task.Async.ofIO (if found then Runtime.HarnessClock.advance hc else pure false)
+    let afterP ← Task.Async.ofIO (Runtime.HarnessClock.pending hc)
+    monadLift (show IO Unit from ctrlCell.atomically do
+      set ({ found := found, rounds := rounds, prePending := preP, preRead := preRw,
+             preWake := preWw, advance := adv, afterPending := afterP } : SelectCtrlObs))
+  let program : Task.EAsync IO.Error Unit := do
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 1)
+    let step : Task.Task Unit → Nat →
+        Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ _ => do
+        let out ← Task.EAsync.ofAsync (Runtime.select
+          (Runtime.SelectArm.cell readCell SelectNatOutcome.read)
+          [ Runtime.SelectArm.cell wakeCell SelectNatOutcome.wake,
+            Runtime.SelectArm.timer clock (10 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ])
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let ww ← monadLift (Task.Join.waiterCount wakeCell)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        monadLift (show IO Unit from checkCell.atomically do
+          set (({ outcome := some out, readWaiters := rw, wakeWaiters := ww, pending := pend } :
+            SelectStepCheck)))
+        match out with
+        | .idle => return Runtime.ParkedLane.Step.exit 900 900
+        | .read n => return Runtime.ParkedLane.Step.continue n
+        | .wake n => return Runtime.ParkedLane.Step.continue n
+        | .cell n => return Runtime.ParkedLane.Step.continue n
+    let lane ← Runtime.ParkedLane.attach h step
+    let offered ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let ticket ← parkedLaneRequireOffered offered "SL5 setup: offer 1"
+    let ctrlHandle ← monadLift (parkedLaneStartOn e 1 controller)
+    let _ ← Task.EAsync.ofAsync (Task.Async.await ctrlHandle)
+    let ctrlNow ← monadLift (show IO SelectCtrlObs from ctrlCell.atomically do get)
+    unless ctrlNow.found do
+      throw (IO.userError
+        s!"SL5 setup: no parked three-arm select within {ctrlNow.rounds} rounds")
+    let ticketValue ← Runtime.ParkedLane.Ticket.await ticket
+    let exitValue ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let finalRead ← monadLift (Task.Join.waiterCount readCell)
+    let finalWake ← monadLift (Task.Join.waiterCount wakeCell)
+    let finalPending ← monadLift (Runtime.HarnessClock.pending hc)
+    let check ← monadLift (show IO SelectStepCheck from checkCell.atomically do get)
+    let winnerTag := match check.outcome with
+      | some o => selectNatTag o
+      | none => "missing"
+    let winnerValue := match check.outcome with
+      | some o => selectNatValue o
+      | none => "missing"
+    let record :=
+      s!"record:selectcontract|case=SL5" ++
+      s!"|prePending={ctrlNow.prePending}|preReadWaiters={ctrlNow.preRead}" ++
+      s!"|preWakeWaiters={ctrlNow.preWake}" ++
+      s!"|fenceFound={selectContractBool ctrlNow.found}|fenceRounds={ctrlNow.rounds}" ++
+      s!"|advance={selectContractBool ctrlNow.advance}" ++
+      s!"|postAdvancePending={ctrlNow.afterPending}" ++
+      s!"|checkpointWinner={winnerTag}|checkpointValue={winnerValue}" ++
+      s!"|checkpointReadWaiters={check.readWaiters}|checkpointWakeWaiters={check.wakeWaiters}" ++
+      s!"|checkpointPending={check.pending}" ++
+      s!"|ticket={ticketValue}|exit={parkedLaneExitText exitValue}" ++
+      s!"|finalReadWaiters={finalRead}|finalWakeWaiters={finalWake}|finalPending={finalPending}"
+    monadLift (show IO Unit from line.set record)
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"record:selectcontract|case=SL5|setupError={selectContractEsc je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"record:selectcontract|case=SL5|setupError={selectContractEsc err}"
+      return 2
+
+/-! ## Persistent-read probe (`--persistent-read-probe PR1|PR2`) -/
+
+/-- Live payload count read from the public `Join.value?` observable: 0 when unresolved, 1 when
+resolved. -/
+private def persistentReadLive {α : Type} (cell : Task.Join α) : IO Nat := do
+  match ← Task.Join.value? cell with
+  | some _ => pure 1
+  | none => pure 0
+
+/-- A select outcome rendered as `tag:value` for the repeated-cycle winner sequence. -/
+private def persistentReadWinner : SelectBytesOutcome → String
+  | .read b => s!"read:{selectBytesHex b}"
+  | .wake n => s!"wake:{n}"
+  | .idle => "idle"
+
+/-- **PR1 — pre-resolution quiescent checkpoint.** One persistent read cell stays unresolved while a
+child select parks on read, wake and harness timer arms; checkpoint A records one read waiter, zero
+live payloads, zero read deliveries and one pending timer (affirmative controls); resolving the wake
+cell makes the child's continuation checkpoint record the read waiter retired, the timer retired at
+zero pending, and the wake winner; resolving the read cell once makes a final single-arm select
+return the exact payload with one read delivery and one live payload. -/
+private def persistentReadPR1 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload : ByteArray := "pr1-persistent-read-payload".toUTF8
+  let wakeNum : Nat := 11
+  let program : Task.Async String := do
+    let readCell ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeCell ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let entered ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let ledger ← monadLift (Std.Mutex.new (0 : Nat))
+    let bumpIfRead (out : SelectBytesOutcome) : IO Unit :=
+      match out with
+      | .read _ => ledger.atomically do set ((← get) + 1)
+      | _ => pure ()
+    let child ← Task.Async.spawn
+      (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat × Nat) from do
+        let childPush ← Task.Async.push
+        monadLift (Task.Join.resolveFirst entered childPush ())
+        let out ← Runtime.select
+          (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+          [ Runtime.SelectArm.cell wakeCell (fun n => SelectBytesOutcome.wake n),
+            Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+        monadLift (bumpIfRead out)
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let lv ← monadLift (persistentReadLive readCell)
+        let led ← monadLift (show IO Nat from ledger.atomically do get)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        pure (out, rw, lv, led, pend))
+    let _ ← selectAwaitJoin entered
+    let cpW ← monadLift (Task.Join.waiterCount readCell)
+    let cpLv ← monadLift (persistentReadLive readCell)
+    let cpLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let cpPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let wakePush ← Task.Async.push
+    monadLift (Task.Join.resolve wakeCell wakePush wakeNum)
+    let (outB, rwB, lvB, ledB, pendB) ← Task.Async.await child
+    let readPush ← Task.Async.push
+    monadLift (Task.Join.resolve readCell readPush payload)
+    let finalOut ← Runtime.select
+      (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+      []
+    monadLift (bumpIfRead finalOut)
+    let finalRw ← monadLift (Task.Join.waiterCount readCell)
+    let finalCell ← monadLift (Task.Join.value? readCell)
+    let finalLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let finalLv ← monadLift (persistentReadLive readCell)
+    let finalPayload := match finalOut with
+      | .read b => selectBytesHex b
+      | _ => "none"
+    let finalCellValue := match finalCell with
+      | some b => selectBytesHex b
+      | none => "none"
+    let payloadOk := match finalOut, finalCell with
+      | .read b, some b2 => b == payload && b2 == payload
+      | _, _ => false
+    let record :=
+      s!"record:persistentread|case=PR1" ++
+      s!"|controlWaiters={cpW}|controlLivePayloads={cpLv}" ++
+      s!"|controlReadDeliveries={cpLed}|controlTimerPending={cpPend}" ++
+      s!"|postWaiterCount={rwB}|postLivePayloads={lvB}" ++
+      s!"|postReadDeliveries={ledB}|postTimerPending={pendB}" ++
+      s!"|winnerTag={selectBytesTag outB}|winnerValue={selectBytesValue outB}" ++
+      s!"|finalTag={selectBytesTag finalOut}|finalPayload={finalPayload}" ++
+      s!"|finalCellValue={finalCellValue}|payloadMatches={selectContractBool payloadOk}" ++
+      s!"|finalReadWaiterCount={finalRw}|livePayloadsAfterResolution={finalLv}" ++
+      s!"|finalReadDeliveries={finalLed}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:persistentread|case=PR1|setupError={selectContractEsc err}"
+      return 2
+
+/-- **PR2 — repeated losing cycles against one persistent read cell.** Cycle 1 starts with a parked
+child select and records the pre-resolution affirmative controls (one read waiter, zero live
+payloads, one pending timer), then loses to wake value 1001. Cycles 2–64 each select the read arm
+against a fresh pre-resolved wake cell and a timer arm so both loser registrations retire before the
+continuation; every cycle checkpoint records zero read waiters, zero live payloads and zero pending
+timers. The persistent read cell stays unresolved for all 64 cycles and is then resolved once, with
+a final select returning the exact payload. -/
+private def persistentReadPR2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload : ByteArray := "pr2-persistent-read-payload".toUTF8
+  let program : Task.Async String := do
+    let readCell ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let ledger ← monadLift (Std.Mutex.new (0 : Nat))
+    let bumpIfRead (out : SelectBytesOutcome) : IO Unit :=
+      match out with
+      | .read _ => ledger.atomically do set ((← get) + 1)
+      | _ => pure ()
+    let wake1 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let entered ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let child1 ← Task.Async.spawn
+      (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat × Nat) from do
+        let childPush ← Task.Async.push
+        monadLift (Task.Join.resolveFirst entered childPush ())
+        let out ← Runtime.select
+          (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+          [ Runtime.SelectArm.cell wake1 (fun n => SelectBytesOutcome.wake n),
+            Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+        monadLift (bumpIfRead out)
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let lv ← monadLift (persistentReadLive readCell)
+        let led ← monadLift (show IO Nat from ledger.atomically do get)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        pure (out, rw, lv, led, pend))
+    let _ ← selectAwaitJoin entered
+    let cpW ← monadLift (Task.Join.waiterCount readCell)
+    let cpLv ← monadLift (persistentReadLive readCell)
+    let cpLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let cpPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let push1 ← Task.Async.push
+    monadLift (Task.Join.resolve wake1 push1 1001)
+    let (out1, rw1, lv1, led1, pend1) ← Task.Async.await child1
+    let seq1 := persistentReadWinner out1
+    let rec runCycles (remaining wakeVal : Nat) (seq : String)
+        (maxW maxLv maxLed maxPend cnt nonRead : Nat) :
+        Task.Async (String × Nat × Nat × Nat × Nat × Nat × Nat) := do
+      match remaining with
+      | 0 => pure (seq, maxW, maxLv, maxLed, maxPend, cnt, nonRead)
+      | n + 1 => do
+          let wake ← monadLift (Task.Join.resolved (α := Nat) wakeVal)
+          let out ← Runtime.select
+            (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+            [ Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle,
+              Runtime.SelectArm.cell wake (fun n => SelectBytesOutcome.wake n) ]
+          monadLift (bumpIfRead out)
+          let rw ← monadLift (Task.Join.waiterCount readCell)
+          let lv ← monadLift (persistentReadLive readCell)
+          let led ← monadLift (show IO Nat from ledger.atomically do get)
+          let pend ← monadLift (Runtime.HarnessClock.pending hc)
+          runCycles n (wakeVal + 1) (seq ++ "," ++ persistentReadWinner out)
+            (max maxW rw) (max maxLv lv) (max maxLed led) (max maxPend pend)
+            (cnt + 1) (if selectBytesTag out == "read" then nonRead else nonRead + 1)
+    let (seqAll, maxW, maxLv, maxLed, maxPend, cycleCount, nonReadCount) ←
+      runCycles 63 1002 seq1 (max cpW rw1) (max cpLv lv1) (max cpLed led1) pend1 1
+        (if selectBytesTag out1 == "read" then 0 else 1)
+    let retainedAfter ← monadLift (Task.Join.waiterCount readCell)
+    let timerPendingAfter ← monadLift (Runtime.HarnessClock.pending hc)
+    let readPush ← Task.Async.push
+    monadLift (Task.Join.resolve readCell readPush payload)
+    let finalOut ← Runtime.select
+      (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+      []
+    monadLift (bumpIfRead finalOut)
+    let finalRw ← monadLift (Task.Join.waiterCount readCell)
+    let finalCell ← monadLift (Task.Join.value? readCell)
+    let finalLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let finalLv ← monadLift (persistentReadLive readCell)
+    let finalPayload := match finalOut with
+      | .read b => selectBytesHex b
+      | _ => "none"
+    let finalCellValue := match finalCell with
+      | some b => selectBytesHex b
+      | none => "none"
+    let payloadOk := match finalOut, finalCell with
+      | .read b, some b2 => b == payload && b2 == payload
+      | _, _ => false
+    let record :=
+      s!"record:persistentread|case=PR2" ++
+      s!"|controlWaiters={cpW}|controlLivePayloads={cpLv}" ++
+      s!"|controlReadDeliveries={cpLed}|controlTimerPending={cpPend}" ++
+      s!"|cycle1Winner={persistentReadWinner out1}" ++
+      s!"|cycle1PostWaiters={rw1}|cycle1PostLivePayloads={lv1}" ++
+      s!"|cycle1PostReadDeliveries={led1}|cycle1PostTimerPending={pend1}" ++
+      s!"|cycleCount={cycleCount}|winnerNonReadCount={nonReadCount}" ++
+      s!"|winnerSequence={seqAll}" ++
+      s!"|maxRetainedWaiters={maxW}|retainedAfterCycles={retainedAfter}" ++
+      s!"|maxLivePayloadsBeforeResolution={maxLv}" ++
+      s!"|maxReadDeliveriesBeforeResolution={maxLed}" ++
+      s!"|timerPendingAfterCycle={timerPendingAfter}" ++
+      s!"|maxTimerPendingAfterCycle={maxPend}" ++
+      s!"|finalTag={selectBytesTag finalOut}|finalPayload={finalPayload}" ++
+      s!"|finalCellValue={finalCellValue}|payloadMatches={selectContractBool payloadOk}" ++
+      s!"|finalReadWaiterCount={finalRw}|livePayloadsAfterResolution={finalLv}" ++
+      s!"|finalReadDeliveries={finalLed}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:persistentread|case=PR2|setupError={selectContractEsc err}"
+      return 2
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -15957,6 +16643,23 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --udp-contract takes UD1, UD2 or UD3"
       return 2
+  | "--select-contract" :: rest =>
+    match rest with
+    | [] | "SL1" :: _ => return ← selectContractSL1
+    | "SL2" :: _ => return ← selectContractSL2
+    | "SL3" :: _ => return ← selectContractSL3
+    | "SL4" :: _ => return ← selectContractSL4
+    | "SL5" :: _ => return ← selectContractSL5
+    | _ =>
+        IO.eprintln "controls --select-contract takes SL1, SL2, SL3, SL4 or SL5"
+        return 2
+  | "--persistent-read-probe" :: rest =>
+    match rest with
+    | [] | "PR1" :: _ => return ← persistentReadPR1
+    | "PR2" :: _ => return ← persistentReadPR2
+    | _ =>
+        IO.eprintln "controls --persistent-read-probe takes PR1 or PR2"
+        return 2
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1

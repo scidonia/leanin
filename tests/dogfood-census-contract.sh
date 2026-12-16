@@ -157,7 +157,7 @@ fi
 check_needle "needle (a) LeanIn/Exe/DefuncEcho.lean:113 names cpsEcho" "$cps_name" 1
 
 check_needle "needle (b) LeanIn/Test/Control.lean M1" \
-  "${m1_count["LeanIn/Test/Control.lean"]:-missing}" 47
+  "${m1_count["LeanIn/Test/Control.lean"]:-missing}" 48
 
 typed_lines_expected="411 463 499 504 567 574 583 713 779 811"
 typed_lines_found="$(lines_matching 1 "$m3a_pat|$m3b_pat" LeanIn/Test/AwaitControl.lean)"
@@ -180,10 +180,10 @@ if [ "${#needle_failures[@]}" -ne 0 ]; then
 fi
 
 # --- Pinned totals -----------------------------------------------------------------------------------------
-check_equal "total M1" "$total_m1" 130
+check_equal "total M1" "$total_m1" 131
 check_equal "total M2" "$total_m2" 134
-check_equal "total M3a" "$total_m3a" 512
-check_equal "total M3b" "$total_m3b" 245
+check_equal "total M3a" "$total_m3a" 513
+check_equal "total M3b" "$total_m3b" 253
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
 arm() { # <file> <marker-class> <expected>
