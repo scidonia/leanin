@@ -5133,7 +5133,7 @@ LEAN
 }
 
 check_sc31() {
-  local tmp=/tmp/sc31 out status line dw bw markers
+  local tmp=/tmp/sc31 out status line dw bw sw sdw markers
   local -a recs
   rm -rf "$tmp"; mkdir -p "$tmp"
   cat >"$tmp/caller.lean" <<'LEAN'
@@ -5202,9 +5202,50 @@ def runClause (timeoutMs : Nat) (childMs : Nat) : IO Unit := do
   let _res ← Runtime.runVirtual hc e
     (amTimeoutBody () push hc clock wonAtRef pendingRef timeoutMs childMs)
 
+-- The bounded sleep suspension: the body is a `LeanIn.Runtime.Io.sleepRaw` arm — no child, no marker;
+-- the record's childMs slot names the sleep's stated offset.
+async def amTimeoutSleepBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (wonAtRef : Std.Mutex (Option Nat)) (pendingRef : Std.Mutex (Option Nat))
+    (timeoutMs : Nat) (sleepMs : Nat) : Option Unit := do
+  let res : Option Unit :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset timeoutMs)
+      (LeanIn.Runtime.Io.sleepRaw clock.schedule (offset sleepMs)))
+  (do
+    let wonAt ← Runtime.HarnessClock.now hc
+    let pending ← Runtime.HarnessClock.pending hc
+    wonAtRef.atomically do set (some wonAt)
+    pendingRef.atomically do set (some pending))
+  let _grace : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 30)
+  let outcomeText :=
+    match res with
+    | none => "none"
+    | some _ => "some:unit"
+  let clause := if sleepMs > timeoutMs then "sleepDeadlineWins" else "sleepWins"
+  (do
+    let wonAtOpt ← wonAtRef.atomically do get
+    let pendingOpt ← pendingRef.atomically do get
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc31|clause={clause}|outcome={outcomeText}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs={sleepMs}"
+    (← IO.getStdout).flush)
+  return res
+
+-- One sleep-body clause on its own executor, harness clock and virtual driver.
+def runClauseSleep (timeoutMs : Nat) (sleepMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  let wonAtRef ← Std.Mutex.new (none : Option Nat)
+  let pendingRef ← Std.Mutex.new (none : Option Nat)
+  let _res ← Runtime.runVirtual hc e
+    (amTimeoutSleepBody () push hc clock wonAtRef pendingRef timeoutMs sleepMs)
+
 def run : IO UInt32 := do
   runClause 5 20
   runClause 5 2
+  runClauseSleep 5 2
+  runClauseSleep 5 20
   return 0
 
 end Sc31Caller
@@ -5228,8 +5269,8 @@ LEAN
       "childDone markers: $markers, expected 2 (one child per clause)" \
       "a doubled marker is a second settle of a raced child; a missing one is a loser that never settled via its own path"
   mapfile -t recs < <(grep '^sc31|clause=' <<<"$out")
-  [ "${#recs[@]}" -eq 2 ] ||
-    setup_error "SC31: the clause records are not exactly two sc31| records" \
+  [ "${#recs[@]}" -eq 4 ] ||
+    setup_error "SC31: the clause records are not exactly four sc31| records" \
       "saw ${#recs[@]}" "a defect of the invocation, not the SC31 Then"
   for line in "${recs[@]}"; do
     w="$(field clause "$line")" ||
@@ -5237,11 +5278,13 @@ LEAN
     case "$w" in
       deadlineWins) dw="$line" ;;
       bodyWins) bw="$line" ;;
+      sleepWins) sw="$line" ;;
+      sleepDeadlineWins) sdw="$line" ;;
       *) setup_error "SC31: a clause record names an unexpected clause" "record: [$line]" ;;
     esac
   done
-  [ -n "$dw" ] && [ -n "$bw" ] ||
-    setup_error "SC31: the deadlineWins or bodyWins record is missing" "records: ${recs[*]}"
+  [ -n "$dw" ] && [ -n "$bw" ] && [ -n "$sw" ] && [ -n "$sdw" ] ||
+    setup_error "SC31: a clause record is missing" "records: ${recs[*]}"
   # O1: the deadline wins at its instant; the loser is not interrupted (its sleep entry still pending at
   # the deadline instant), nothing withdrawn, and the body continued through the stated grace.
   [ "$(field outcome "$dw")" = "none" ] ||
@@ -5264,11 +5307,37 @@ LEAN
   [ "$(field pendingAfter "$bw")" = "0" ] ||
     fail "SC31 Then (O2): the timer's wheel entry was not retired eagerly by the body win" \
       "record: [$bw] — pendingAfter is read before the timer's 5 ms due"
-  # Control: the outcomes differ, and the asserted instants are distinct numbers.
+  # O4: the sleep-body clauses — the sleep arm wins at its stated instant with the timer retired before
+  # its due; the deadline arm wins at its instant with the sleep entry still pending (nothing withdrawn,
+  # the sleep firing later inertly).
+  [ "$(field outcome "$sw")" = "some:unit" ] ||
+    fail "SC31 Then (O4): the sleep-wins clause did not read some:unit" "record: [$sw]"
+  [ "$(field wonAt "$sw")" = "2000000" ] ||
+    fail "SC31 Then (O4): the sleep-wins clause did not return at the sleep's stated instant" \
+      "record: [$sw] — the harness clock's nanoseconds for the 2 ms sleep"
+  [ "$(field pendingAfter "$sw")" = "0" ] ||
+    fail "SC31 Then (O4): the timer's wheel entry was not retired eagerly by the sleep win" \
+      "record: [$sw] — pendingAfter is read before the timer's 5 ms due"
+  [ "$(field outcome "$sdw")" = "none" ] ||
+    fail "SC31 Then (O4): the deadline-wins sleep clause did not read none" "record: [$sdw]"
+  [ "$(field wonAt "$sdw")" = "5000000" ] ||
+    fail "SC31 Then (O4): the deadline-wins sleep clause did not return at the deadline's stated instant" \
+      "record: [$sdw] — the harness clock's nanoseconds for the 5 ms offset"
+  [ "$(field pendingAfter "$sdw")" = "1" ] ||
+    fail "SC31 Then (O4): the sleep entry was not still pending at the deadline instant" \
+      "record: [$sdw] — the loser sleep is not interrupted and its registration is not withdrawn"
+  [ "$(field now "$sdw")" = "35000000" ] ||
+    fail "SC31 Then (O4): the body did not continue through the stated grace past the sleep's later inert fire" \
+      "record: [$sdw] — the grace ends at 35 ms, the harness clock's nanoseconds"
+  # Control: the outcomes differ, and the two winning outcomes are different payloads — the outcome field
+  # reads the body's own result, not a constant.
   [ "$(field outcome "$dw")" != "$(field outcome "$bw")" ] ||
-    fail "SC31 Then (control): both clauses read the same outcome, so the outcome field is not a reading" \
+    fail "SC31 Then (control): both machine-call clauses read the same outcome, so the outcome field is not a reading" \
       "deadlineWins: [$dw] bodyWins: [$bw]"
-  printf 'SC31 ok: deadline-wins read none at wonAt=5000000 with the loser'"'"'s sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); one childDone marker per clause\n'
+  [ "$(field outcome "$bw")" != "$(field outcome "$sw")" ] ||
+    fail "SC31 Then (control): the machine-call and sleep-body wins read the same outcome" \
+      "bodyWins: [$bw] sleepWins: [$sw]"
+  printf 'SC31 ok: deadline-wins read none at wonAt=5000000 with the loser'"'"'s sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep-wins read some:unit at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep deadline-wins read none at wonAt=5000000 with the sleep entry still pending (pendingAfter=1) through the grace to now=35000000; one childDone marker per machine-call clause, none for the sleep bodies\n'
 }
 
 case "${1:-}" in
