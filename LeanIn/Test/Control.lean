@@ -15142,16 +15142,17 @@ private def cancelHandlerCH3 : IO UInt32 := do
   IO.println (← ch3PhaseD)
   return 0
 
-/-! ## Drain combinator (`--drain-combinator DR1|DR2|DR3|DR4|DR5|DR6`)
+/-! ## Drain combinator (`--drain-combinator DR1|DR2|DR3|DR4|DR5|DR6|DR7|DR8`)
 
-Public-boundary observations of `LeanIn.Runtime.Drain` and its `ParkedLane` composition. DR1 covers
-stop-accept, refusal, duplicate settlement, the close wait and idempotent close; DR2 the completion branch of
-the timeout policy with a `HarnessClock` and timer retirement; DR3 the deadline branch with a cancel action
-settling outside the lock; DR4 abort with refusal and cancel-failure accounting; DR5 a captured-lane
-close-drain composition; and DR6 a captured-lane timeout composition with `Home.cancel` as the registered
-cancel action. Each invocation prints one `record:draincombinator|case=<DRn>|...` line with fixed field order;
-all actors use public APIs, local executors, `IO.Promise`/channel gates and `HarnessClock` only, with no live
-clock or network. -/
+Public-boundary observations of `LeanIn.Runtime.Drain` and its `ParkedLane` and `Service` compositions. DR1
+covers stop-accept, refusal, duplicate settlement, the close wait and idempotent close; DR2 the completion
+branch of the timeout policy with a `HarnessClock` and timer retirement; DR3 the deadline branch with a cancel
+action settling outside the lock; DR4 abort with refusal and cancel-failure accounting; DR5 a captured-lane
+close-drain composition; DR6 a captured-lane timeout composition with `Home.cancel` as the registered cancel
+action; DR7 `Service.drainWith` timeout cancellation of a stop-aware handler beside a complete fast request;
+and DR8 `Service.drainWith` waiting for an uncancellable publication after the deadline. Each invocation prints
+one `record:draincombinator|case=<DRn>|...` line with fixed field order; all actors use public APIs, local
+executors, `IO.Promise`/channel gates and `HarnessClock` only, with no live clock or network. -/
 
 private def drainKindText : Runtime.Drain.CloseKind → String
   | .closed => "closed"
@@ -15638,6 +15639,200 @@ private def drainDR6 : IO UInt32 := do
       IO.println s!"draincombinator|case=DR6|setupError={parkedLaneField err}"
       return 2
 
+private def drainNatLogText (xs : List Nat) : String :=
+  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+
+private def drainNewTask (α : Type) : IO (Task.Task α) := do
+  let cell ← Task.Join.new (α := α)
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+private def drainFaultTag : LeanIn.Async.Service.Fault IO.Error → String
+  | .handler _ => "handler"
+  | .publish _ => "publish"
+
+/-- The DR7 handler body: request 1 answers immediately; request 2 signals its start, parks on its entry's
+stop handle, and after cancellation resumes one post-await step and returns (which the cancelled entry drops). -/
+async def drainDR7StopHandler (u : Unit) (push : Task.Item → BaseIO Unit)
+    (stop : Task.Task Unit) (heldStarted : IO.Promise (Except IO.Error Unit))
+    (heldPostSteps : Std.Mutex Nat) (payload : Nat) : Nat := do
+  if payload == 2 then
+    let _started : Unit := await (LeanIn.Async.awaitOp push (Task.Async.ofIO (parkedLaneResolve heldStarted)))
+    let _stopped : Unit := await (LeanIn.Async.awaitOp push (Task.Async.await stop))
+    let _post : Unit := await (LeanIn.Async.awaitOp push (Task.Async.ofIO (do
+      heldPostSteps.atomically do modify (· + 1))))
+    return 202
+  else
+    return 101
+
+/-- **DR7 — `Service.drainWith` timeout cancellation of a stop-aware handler beside a completed request.**
+A service accepts one fast request and one stop-aware request parked on its stop handle; after the fast answer
+publishes and the held handler is observed waiting, `drainWith (.cancelAfter clock 10)` arms the harness timer
+and the clock advances to its deadline. The timeout invokes the entry's registered `Entry.cancel`: the held
+handler resumes, returns and publishes nothing, the fast request remains published once, and the report counts
+two accepted and settled entries with one requested cancellation. -/
+private def drainDR7 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let hooks ← Runtime.Hooks.new
+  let published ← Std.Mutex.new ([] : List Nat)
+  let faults ← Std.Mutex.new ([] : List String)
+  let heldPostSteps ← Std.Mutex.new (0 : Nat)
+  let heldRetired ← Std.Mutex.new false
+  let fastPublished ← parkedLaneNewGate
+  let heldStarted ← parkedLaneNewGate
+  let heldRetiredPromise ← parkedLaneNewGate
+  let handler : LeanIn.Async.Service.Handler Nat Nat :=
+    LeanIn.Async.Service.Handler.machine fun push acc shellDone =>
+      let payload := acc.payload.payload
+      let completion : LeanIn.Async.Completion Nat :=
+        { done := fun v => do
+            shellDone.done v
+            if payload == 2 then
+              heldRetired.atomically do set true
+              parkedLaneResolve heldRetiredPromise
+          fail := fun err => shellDone.fail err }
+      drainDR7StopHandler.run () push acc.payload.stop heldStarted heldPostSteps payload completion
+  let publish : Nat → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      published.atomically do set ((← get) ++ [res])
+      if res == 101 then parkedLaneResolve fastPublished
+      pure ())
+  let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+    faults.atomically do set ((← get) ++ [drainFaultTag f])
+  let svc ← LeanIn.Async.Service.new handler publish onFault (Runtime.sharedPush e) 4
+  let program : LeanIn.Task.EAsync IO.Error String := do
+    let acceptReq (n : Nat) : LeanIn.Task.EAsync IO.Error LeanIn.Async.Service.Entry := do
+      match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.accept svc n) with
+      | .accepted entry => pure entry
+      | .full => throw (IO.userError s!"DR7 setup: accept {n} was refused as full")
+      | .closed => throw (IO.userError s!"DR7 setup: accept {n} was refused as closed")
+    let _ ← acceptReq 1
+    let _ ← acceptReq 2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks fastPublished
+    let _ ← Runtime.Leaf.awaitPromiseE hooks heldStarted
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (LeanIn.Async.Service.drainWith svc
+          (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let report ← Task.MonadAwait.await closeHandle
+    let _ ← Runtime.Leaf.awaitPromiseE hooks heldRetiredPromise
+    let postSteps ← monadLift (parkedLaneGet heldPostSteps)
+    let retired ← monadLift (parkedLaneGet heldRetired)
+    let pubs ← monadLift (parkedLaneGet published)
+    let faultList ← monadLift (parkedLaneGet faults)
+    let out ← monadLift (LeanIn.Async.Service.outstanding svc)
+    return (s!"record:draincombinator|case=DR7" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|heldPostSteps={postSteps}" ++
+      s!"|heldRetired={parkedLaneBoolText retired}" ++
+      s!"|published={drainNatLogText pubs}" ++
+      s!"|outstanding={out}" ++
+      s!"|faults={faultList.length}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR7|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR8 — `Service.drainWith` with an uncancellable publication.** A service handler completes and its
+publication starts but is held at a gate; `drainWith (.cancelAfter clock 10)` arms the harness timer and the
+clock advances to its deadline. The timeout requests cancellation of the publishing entry once (the report's
+`cancelRequested` is 1, while a direct `Entry.cancel` returns `false`), but the entry stays uncancellable and
+the close remains unresolved while the publication is held. Releasing the publication gate publishes the
+answer once, settles the entry and returns the `.timedOut` report. -/
+private def drainDR8 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let hooks ← Runtime.Hooks.new
+  let published ← Std.Mutex.new ([] : List Nat)
+  let faults ← Std.Mutex.new ([] : List String)
+  let handlerCompleted ← Std.Mutex.new false
+  let pubStartedRef ← Std.Mutex.new false
+  let pubStarted ← parkedLaneNewGate
+  let pubGate ← drainNewTask Unit
+  let handler : LeanIn.Async.Service.Handler Nat Nat :=
+    LeanIn.Async.Service.Handler.machine fun _push _acc shellDone => do
+      handlerCompleted.atomically do set true
+      shellDone.done 808
+  let publish : Nat → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+    LeanIn.Task.EAsync.ofAsync do
+      LeanIn.Task.Async.ofIO (do
+        parkedLaneSet pubStartedRef true
+        parkedLaneResolve pubStarted)
+      let _ ← LeanIn.Task.Async.await pubGate
+      LeanIn.Task.Async.ofIO (do
+        published.atomically do set ((← get) ++ [res]))
+  let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+    faults.atomically do set ((← get) ++ [drainFaultTag f])
+  let svc ← LeanIn.Async.Service.new handler publish onFault (Runtime.sharedPush e) 4
+  let program : LeanIn.Task.EAsync IO.Error String := do
+    let entry ← match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.accept svc 8) with
+      | .accepted entry => pure entry
+      | .full => throw (IO.userError "DR8 setup: the accept was refused as full")
+      | .closed => throw (IO.userError "DR8 setup: the accept was refused as closed")
+    let _ ← Runtime.Leaf.awaitPromiseE hooks pubStarted
+    let handlerDone ← monadLift (parkedLaneGet handlerCompleted)
+    let started ← monadLift (parkedLaneGet pubStartedRef)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (LeanIn.Async.Service.drainWith svc
+          (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let closePending ← monadLift (show IO Bool from do
+      return (← Task.Join.value? closeHandle.cell).isNone)
+    let entryCancel ← monadLift (LeanIn.Async.Service.Entry.cancel svc entry)
+    let publishedBefore ← monadLift (parkedLaneGet published)
+    monadLift (Task.Join.resolve pubGate.cell (Runtime.sharedPush e) () : IO Unit)
+    let report ← Task.MonadAwait.await closeHandle
+    let pubs ← monadLift (parkedLaneGet published)
+    let out ← monadLift (LeanIn.Async.Service.outstanding svc)
+    let faultList ← monadLift (parkedLaneGet faults)
+    return (s!"record:draincombinator|case=DR8" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|handlerCompleted={parkedLaneBoolText handlerDone}" ++
+      s!"|pubStarted={parkedLaneBoolText started}" ++
+      s!"|closeBeforeRelease={parkedLaneBoolText closePending}" ++
+      s!"|entryCancelResult={parkedLaneBoolText entryCancel}" ++
+      s!"|publishedBeforeRelease={drainNatLogText publishedBefore}" ++
+      s!"|published={drainNatLogText pubs}" ++
+      s!"|outstanding={out}" ++
+      s!"|faults={faultList.length}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR8|setupError={parkedLaneField (toString err)}"
+      return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -15779,8 +15974,10 @@ def runMode (args : List String) : IO UInt32 := do
     | "DR4" :: _ => return ← drainDR4
     | "DR5" :: _ => return ← drainDR5
     | "DR6" :: _ => return ← drainDR6
+    | "DR7" :: _ => return ← drainDR7
+    | "DR8" :: _ => return ← drainDR8
     | _ =>
-        IO.eprintln "controls --drain-combinator takes DR1, DR2, DR3, DR4, DR5 or DR6"
+        IO.eprintln "controls --drain-combinator takes DR1, DR2, DR3, DR4, DR5, DR6, DR7 or DR8"
         return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

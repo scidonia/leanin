@@ -21,23 +21,27 @@ the registered cancel actions run outside the lock, so an action may settle its 
 waits until every accepted ticket has settled; every returned report satisfies `settled == accepted`, and
 its fields bind the episode's admitted, settled, cancel-requested and cancel-failed counts.
 
-This page pins six public-boundary scenarios over the `controls --drain-combinator <scenario>` record mode:
+This page pins eight public-boundary scenarios over the `controls --drain-combinator <scenario>` record mode:
 DR1 — stop-accept, refusal, duplicate settlement, close wait and idempotent close; DR2 — timeout policy
 completion branch and timer retirement; DR3 — timeout policy cancellation branch with the cancel action
 settling outside the lock; DR4 — abort path, refusal and cancel-failure accounting; DR5 — ParkedLane
-close-drain composition on a captured lane; and DR6 — ParkedLane timeout composition with `Home.cancel` as the
-registered cancel action.
+close-drain composition on a captured lane; DR6 — ParkedLane timeout composition with `Home.cancel` as the
+registered cancel action; DR7 — Service timeout drain cancelling a stop-aware running handler beside a
+completed request; and DR8 — Service timeout drain waiting for an uncancellable publication.
 
 ## Interface boundary
 
 Every scenario drives only public operations through the public `controls` executable's
 `--drain-combinator <scenario>` mode: `LeanIn.Runtime.Drain` (`new`, `admit`, `stopAccepting`, `close`,
 `Ticket.settle`, `Admission`, `Policy`, `CloseKind`, `Report`), `LeanIn.Runtime.ParkedLane` (`Home.new`,
-`Home.tryOffer`, `Home.close`, `Home.cancel`, `Ticket.await`, `attach`, `Lane.awaitExit`, `Step`), the
-`Task`/`Task.Sync` primitives, `Runtime.HarnessClock`, and `Runtime`/`Sched` execution entry points. No
-scenario reads a private field, a lock or a queue internally, and the control adds no test-only seam. In DR5
-and DR6 the attached step records its own thread id, input and output, and the shell asserts those operands
-against the captured owner lane and the input-to-output rule.
+`Home.tryOffer`, `Home.close`, `Home.cancel`, `Ticket.await`, `attach`, `Lane.awaitExit`, `Step`),
+`LeanIn.Async.Service` (`Service.new`, `Service.accept`, `Service.drainWith`, `Service.Entry.cancel`,
+`Service.outstanding`, `Handler.machine`, `Fault`), the `Task`/`Task.Sync` primitives, `Runtime.HarnessClock`,
+and `Runtime`/`Sched` execution entry points. No scenario reads a private field, a lock or a queue internally,
+and the control adds no test-only seam. In DR5 and DR6 the attached step records its own thread id, input and
+output, and the shell asserts those operands against the captured owner lane and the input-to-output rule. In
+DR7 and DR8 the mutex logs, promise gates and channel-marker fences bind the handler, publication and close
+ordering; the shell asserts the recorded counts, flags and published values.
 
 ## Running
 
@@ -51,6 +55,8 @@ nix develop -c bash tests/drain-combinator-contract.sh DR3
 nix develop -c bash tests/drain-combinator-contract.sh DR4
 nix develop -c bash tests/drain-combinator-contract.sh DR5
 nix develop -c bash tests/drain-combinator-contract.sh DR6
+nix develop -c bash tests/drain-combinator-contract.sh DR7
+nix develop -c bash tests/drain-combinator-contract.sh DR8
 ```
 
 The selector names the scenario; a missing or unknown selector is a setup error. The fixture runs
@@ -447,6 +453,242 @@ accepted items and both cancel requests without losing an accepted item.
 
 **Reachability / Base observation.** `new surface` at `b5d23e7`; shared base observation above. No red.
 
+## Shared base observation (Reachability: new surface, DR7–DR8)
+
+The base revision is `31ad2b35d015efce1324ae0ff4563c716b381783`. The intended external boundary —
+`LeanIn.Async.Service.drainWith`, `LeanIn.Async.Service.LocalService.drainWith`, and a drain-gated Service
+lifecycle returning a counted `Drain.Report` — is genuinely absent at that base under any name. The base
+observation was taken from an isolated copy extracted with
+`git archive 31ad2b35d015efce1324ae0ff4563c716b381783 | tar -x -C <fresh temporary directory outside the repository>`
+(exit `0`). The base observation was taken from the isolated archive of the base revision, not the working
+tree.
+
+In that isolated base copy, `nix develop -c lake build LeanIn.Async.Service` exited `0` (34 jobs), and
+`nix develop -c lake build LeanIn.Runtime.AtomicUInt64 netuv 'LeanIn.Runtime.AtomicUInt64:o.export'` exited
+`0` (5 jobs). A base interpreter loader was linked with
+`cc -shared -fPIC -o <base loader> .lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export .lake/build/lib/libnetuv.a -luv`
+(exit `0`). The compile probes below load the base loader, as existing compile probes do. The observation
+carries two separately named roles on the same detectors:
+
+### Absence evidence (compile probe)
+
+Probe file in the isolated base copy:
+
+```lean
+import LeanIn.Async.Service
+
+#check LeanIn.Async.Service.drainWith
+#check LeanIn.Async.Service.LocalService.drainWith
+```
+
+Command:
+
+```bash
+nix develop -c lake env lean --load-dynlib=<base loader> <absence probe.lean>
+```
+
+Exit status `1`; relevant output:
+
+```text
+<absence probe.lean>:3:7: error(lean.unknownIdentifier): Unknown identifier `LeanIn.Async.Service.drainWith`
+<absence probe.lean>:4:7: error(lean.unknownIdentifier): Unknown constant `LeanIn.Async.Service.LocalService.drainWith`
+```
+
+Neither Service drain entry point resolves from the base `LeanIn.Async.Service` import. This is absence
+evidence, not a detector-validity control.
+
+### Absence evidence (declaration search)
+
+Literal searches over the isolated base tree:
+
+```bash
+for pat in 'drainWith' 'Drain.Policy' 'Drain.Report' 'LeanIn.Runtime.Drain' 'gate :'; do
+  printf 'Service.lean %s %s\n' "$pat" "$(grep -cF -- "$pat" LeanIn/Async/Service.lean)"
+done
+for pat in 'DR7' 'DR8' 'drainDR7' 'drainDR8'; do
+  printf 'Control.lean %s %s\n' "$pat" "$(grep -cF -- "$pat" LeanIn/Test/Control.lean)"
+done
+```
+
+Output:
+
+```text
+Service.lean drainWith 0
+Service.lean Drain.Policy 0
+Service.lean Drain.Report 0
+Service.lean LeanIn.Runtime.Drain 0
+Service.lean gate : 0
+Control.lean DR7 0
+Control.lean DR8 0
+Control.lean drainDR7 0
+Control.lean drainDR8 0
+```
+
+The base `Service.lean` has only `drain` (closes the accepted channel and waits the `WaitGroup`, returning
+`Unit`) and `Entry.cancel`; the base `Control.lean` contains no DR7/DR8 selector or observation driver.
+
+### Detector-validity control (same compile probe, separately named)
+
+The same compile probe and same `LeanIn.Async.Service` import on the same isolated base run, checking
+existing public declarations, exits `0`:
+
+```lean
+import LeanIn.Async.Service
+
+#check LeanIn.Async.Service.drain
+#check LeanIn.Async.Service.Entry.cancel
+#check LeanIn.Async.Service.accept
+#check LeanIn.Async.Service.LocalService.drain
+#check LeanIn.Runtime.Drain.close
+```
+
+Command:
+
+```bash
+nix develop -c lake env lean --load-dynlib=<base loader> <control probe.lean>
+```
+
+Exit status `0`; relevant output:
+
+```text
+LeanIn.Async.Service.drain {Req Res ε : Type} (s : LeanIn.Async.Service.Service Req Res ε) : LeanIn.Task.Async Unit
+LeanIn.Async.Service.Entry.cancel {Req Res ε : Type} (s : LeanIn.Async.Service.Service Req Res ε)
+  (e : LeanIn.Async.Service.Entry) : IO Bool
+LeanIn.Async.Service.accept {Req Res ε : Type} (s : LeanIn.Async.Service.Service Req Res ε) (req : Req) :
+  LeanIn.Task.Async LeanIn.Async.Service.AcceptResult
+LeanIn.Async.Service.LocalService.drain {Req Res ε : Type} (s : LeanIn.Async.Service.LocalService Req Res ε) :
+  LeanIn.Task.Async Unit
+LeanIn.Runtime.Drain.close (d : LeanIn.Runtime.Drain) (policy : LeanIn.Runtime.Drain.Policy) :
+  LeanIn.Task.Async LeanIn.Runtime.Drain.Report
+```
+
+The detector therefore reads present base declarations as present and the absent `drainWith` names as
+unknown, and `LeanIn.Runtime.Drain` resolves at this revision while the Service integration does not. This
+control is not evidence for the absence role.
+
+### Detector-validity control (same declaration search, separately named)
+
+The same literal declaration search over the isolated base tree finds present declarations with nonzero hits:
+
+```text
+grep -nF -- 'def drain' LeanIn/Async/Service.lean          -> 2 hits, lines 1015 and 1087
+grep -nF -- 'def Entry.cancel' LeanIn/Async/Service.lean   -> 1 hit, line 672
+grep -nF -- 'def accept' LeanIn/Async/Service.lean         -> 2 hits, lines 992 and 1075
+grep -cF -- '--parked-lane' LeanIn/Test/Control.lean       -> 5 hits
+grep -cF -- '--drain-combinator' LeanIn/Test/Control.lean  -> 3 hits
+grep -cF -- 'DR1' LeanIn/Test/Control.lean                 -> 11 hits
+grep -cF -- 'DR6' LeanIn/Test/Control.lean                 -> 13 hits
+```
+
+This control is not evidence for the absence role; it shows the same literal search detector reports present
+declarations and selector names as nonzero while `drainWith`, `Drain.Policy`, `Drain.Report`,
+`LeanIn.Runtime.Drain`, `gate :`, `DR7`, `DR8`, `drainDR7` and `drainDR8` remain `0`.
+
+### Equivalent-exposure check
+
+No base public Service verb combines a Drain admission gate, accepted-item counting, an explicit timeout/cancel
+policy, and a counted close report:
+
+- `LeanIn.Async.Service.drain` at `LeanIn/Async/Service.lean:1015` closes the accepted channel and waits the
+  `WaitGroup`, returns `Task.Async Unit`, takes no `Drain.Policy` and returns no `Drain.Report`.
+- `Service.accept` at `LeanIn/Async/Service.lean:992` delegates to `acceptWith`, which has no `Drain` admission
+  gate; the base `Service` has no drain gate field.
+- `Entry.cancel` at `LeanIn/Async/Service.lean:672` is a per-entry cancellation call returning `IO Bool`; it
+  has no admission/timeout drain policy or counted report.
+- `LocalService.drain` at `LeanIn/Async/Service.lean:1087` only delegates to `Service.drain`.
+- `LeanIn.Runtime.Drain` exists at this revision (the control probe resolves `LeanIn.Runtime.Drain.close`) as
+  the generic combinator, but no Service path uses it: `drainWith`, `Drain.Policy`, `Drain.Report`,
+  `LeanIn.Runtime.Drain` and `gate :` all return `0` hits in base `LeanIn/Async/Service.lean`.
+
+No reconstructed cut is used.
+
+## Mock shape common to DR7–DR8
+
+No network service, socket, live clock, language model or external filesystem is reached. Each invocation
+runs on a fresh single-carrier executor `Sched.Executor.new LeanIn.Task.Item 256 1` with a fresh
+`Runtime.HarnessClock` and `Runtime.runVirtual hc e program`; DR7's handler is a compiled `async def` wrapped
+by `Handler.machine`, DR8's handler completes immediately and its publication parks on a scripted task gate.
+Determinism is by `IO.Promise` gates, channel-marker fences and mutex logs, not elapsed time. Each scenario
+prints one exact record; a setup failure prints a `setupError` marker and exits `2`.
+
+## DR7 — Service timeout drain cancels a stop-aware running handler beside a completed request
+
+**Actor.** Public caller driving `LeanIn.Runtime.Drain` through `LeanIn.Async.Service.Service.drainWith` on a
+fresh single-carrier executor and fresh `HarnessClock`.
+
+**Boundary.** `nix develop -c bash tests/drain-combinator-contract.sh DR7` → `lake exe controls
+--drain-combinator DR7`. Public operations only: `Service.new`, `Service.accept`, `Service.drainWith`,
+`Service.Entry.cancel` (via the service's Drain cancel action), `Service.outstanding`, `Handler.machine`,
+`HarnessClock`/`runVirtual`, `Runtime.Leaf.awaitPromiseE`, `IO.Promise` gates.
+
+**Given.** Fresh executor/clock; mutex `published` (`List Nat`), `faults` (`List String`), `heldPostSteps`,
+`heldRetired`; `IO.Promise` gates `fastPublished`, `heldStarted`, `heldRetiredPromise`; `publish` appends
+result and resolves `fastPublished` for 101; handler completion wrapper calls `shellDone.done v` then for
+payload 2 sets `heldRetired=true` and resolves `heldRetiredPromise`; compiled handler body for payload 1
+returns 101, for payload 2 resolves `heldStarted`, awaits `stop` via `awaitOp`, increments `heldPostSteps`,
+returns 202; service capacity 4; program accepts 1 and 2, awaits `fastPublished` and `heldStarted`, spawns
+marker then `drainWith svc (.cancelAfter clock 10)` child, waits gate, reads `HarnessClock.pending`, advances
+clock, reads `HarnessClock.now`, awaits close report, awaits `heldRetiredPromise`, reads
+post-steps/retired/published/faults/outstanding.
+
+**When.** Single record `record:draincombinator|case=DR7|` with fields in order: `timerArmed`, `advanced`,
+`clockNow`, `heldPostSteps`, `heldRetired`, `published`, `outstanding`, `faults`, `kind`, `accepted`,
+`settled`, `cancelRequested`, `cancelFailures`.
+
+**Then.** `timerArmed=yes`, `advanced=yes`, `clockNow=10000000` (10 ms harness nanoseconds), `heldPostSteps=1`
+(the stopped handler resumed and ran its post-await step, proving the stop handle resolved and the handler
+actually retired), `heldRetired=yes`, `published=[101]` (only the completed request published; the cancelled
+entry's later 202 was dropped), `outstanding=0`, `faults=0`, `kind=timedOut`, `accepted=2`, `settled=2`,
+`cancelRequested=1`, `cancelFailures=0`. The `published=[101]` absence of 202 is controlled by the completed
+request's own `101` in the same log and by `heldRetired=yes`/`heldPostSteps=1`.
+
+**Why.** A timeout drain must cancel a running stop-aware handler once, let its stop handle resolve and the
+handler retire, wait for counted settlement, drop its late result without publication, and leave the already
+completed request published exactly once with no faults or outstanding units.
+
+**Reachability / Base observation.** `new surface` at `31ad2b35`; shared absence evidence,
+detector-validity controls and equivalent-exposure check above. No red to reconstruct.
+
+## DR8 — Service timeout drain waits for an uncancellable publication
+
+**Actor.** Public caller driving `Service.drainWith` on a fresh single-carrier executor and fresh
+`HarnessClock` with a handler that completes and a publication held at a scripted gate.
+
+**Boundary.** `nix develop -c bash tests/drain-combinator-contract.sh DR8` → `lake exe controls
+--drain-combinator DR8`. Public operations only: `Service.new`, `Service.accept`, `Service.drainWith`,
+`Service.Entry.cancel`, `Service.outstanding`, `Handler.machine`, `HarnessClock`/`runVirtual`,
+`Runtime.Leaf.awaitPromiseE`, task/`IO.Promise` gates.
+
+**Given.** Fresh executor/clock; mutex `published` (`List Nat`), `faults` (`List String`), `handlerCompleted`,
+`pubStartedRef`; promise gate `pubStarted`; task gate `pubGate`; handler sets `handlerCompleted=true` and calls
+`shellDone.done 808`; publication sets `pubStartedRef=true`, resolves `pubStarted`, awaits `pubGate`, then
+appends result; service capacity 4; program accepts 8, awaits `pubStarted`, reads handlerCompleted/pubStartedRef,
+spawns marker then `drainWith svc (.cancelAfter clock 10)` child, waits gate, reads `HarnessClock.pending`,
+advances clock, reads `HarnessClock.now`, reads close handle cell pending, calls `Service.Entry.cancel svc entry`
+(records bool), reads `published`, resolves `pubGate` through shared push, awaits close report, reads
+published/outstanding/faults.
+
+**When.** Single record `record:draincombinator|case=DR8|` with fields in order: `timerArmed`, `advanced`,
+`clockNow`, `handlerCompleted`, `pubStarted`, `closeBeforeRelease`, `entryCancelResult`,
+`publishedBeforeRelease`, `published`, `outstanding`, `faults`, `kind`, `accepted`, `settled`,
+`cancelRequested`, `cancelFailures`.
+
+**Then.** `timerArmed=yes`, `advanced=yes`, `clockNow=10000000`; `handlerCompleted=yes`, `pubStarted=yes` (the
+publication really started and was the uncancellable phase); `closeBeforeRelease=yes` (drain did not return
+while the publication was held); `entryCancelResult=no` (a direct `Entry.cancel` refused in `.publishing`,
+matching the timeout's failed cancellation); `publishedBeforeRelease=[]` (the affirmative control is
+`published=[808]` after release); after release `published=[808]`, `outstanding=0`, `faults=0`,
+`kind=timedOut`, `accepted=1`, `settled=1`, `cancelRequested=1`, `cancelFailures=0`. The single cancel
+request and `closeBeforeRelease=yes` bind that the timeout requested cancellation without withdrawing or
+losing the accepted entry, and the report returns only after its real settlement.
+
+**Why.** A timeout drain must request cancellation once of a running or publishing entry, keep waiting for an
+already-publishing answer it cannot withdraw, publish that answer exactly once after release, count the entry's
+settlement, and return the `.timedOut` report with no faults or outstanding units.
+
+**Reachability / Base observation.** `new surface` at `31ad2b35`; shared base observation above. No red to
+reconstruct.
+
 ## Limits
 
 - No scenario uses a live clock, real sleep, wall-clock assertion, network service, socket, language model or
@@ -463,3 +705,8 @@ accepted items and both cancel requests without losing an accepted item.
   a hang and turns it into a setup failure; it is not a check result.
 - The shell fixture carries none of the census marker patterns and is measured under DC1 with the rest of
   `tests/*.sh`.
+- DR7 and DR8 use only public `Service` operations and the supplied `HarnessClock`; handler cancellation is
+  cooperative through the entry stop handle, and a publication already in progress is uncancellable:
+  `Entry.cancel` returns `false` while `.publishing`, so `cancelRequested` counts the timeout's request while
+  `closeBeforeRelease=yes` and `published=[808]` bind that the accepted entry remains counted, awaited and
+  published once after release.

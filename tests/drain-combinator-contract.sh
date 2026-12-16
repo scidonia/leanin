@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Drain combinator contract: public LeanIn.Runtime.Drain admission/refusal, exactly-once counted settlement,
-# close policies and reports, and public ParkedLane composition (DR1–DR6). See tests/drain-combinator-contract.md.
+# close policies and reports, public ParkedLane composition and Service drain integration (DR1–DR8). See
+# tests/drain-combinator-contract.md.
 #
 # Select one scenario, from the repository root, after building the controls executable once:
 #
@@ -12,6 +13,8 @@
 #   nix develop -c bash tests/drain-combinator-contract.sh DR4
 #   nix develop -c bash tests/drain-combinator-contract.sh DR5
 #   nix develop -c bash tests/drain-combinator-contract.sh DR6
+#   nix develop -c bash tests/drain-combinator-contract.sh DR7
+#   nix develop -c bash tests/drain-combinator-contract.sh DR8
 #
 # The shell drives `lake exe controls --drain-combinator <scenario>`, which uses public operations, local
 # executors, IO.Promise/channel gates and HarnessClock only, and prints the baseline header and one raw
@@ -50,9 +53,9 @@ then_failed() {
 
 scenario="${1:-}"
 case "$scenario" in
-  DR1 | DR2 | DR3 | DR4 | DR5 | DR6) ;;
+  DR1 | DR2 | DR3 | DR4 | DR5 | DR6 | DR7 | DR8) ;;
   *)
-    setup_error "usage: $0 DR1|DR2|DR3|DR4|DR5|DR6"
+    setup_error "usage: $0 DR1|DR2|DR3|DR4|DR5|DR6|DR7|DR8"
     ;;
 esac
 
@@ -173,6 +176,12 @@ expected_fields() {
       ;;
     DR6)
       printf '%s\n' 'case timerArmed advanced inFlightTicket queuedTicket ticketsHaveReason drainSettleFirst drainSettleAgain stepInputs stepValues cancelCalls exit exitAgain exitSame reasonPresent kind accepted settled cancelRequested cancelFailures'
+      ;;
+    DR7)
+      printf '%s\n' 'case timerArmed advanced clockNow heldPostSteps heldRetired published outstanding faults kind accepted settled cancelRequested cancelFailures'
+      ;;
+    DR8)
+      printf '%s\n' 'case timerArmed advanced clockNow handlerCompleted pubStarted closeBeforeRelease entryCancelResult publishedBeforeRelease published outstanding faults kind accepted settled cancelRequested cancelFailures'
       ;;
     *)
       setup_error "unknown scenario: $1"
@@ -544,6 +553,63 @@ check_DR6() {
     "$(field "$rec" exit)" "$(field "$rec" exitSame)"
 }
 
+check_DR7() {
+  local rec="$1" f
+  for f in clockNow heldPostSteps outstanding faults accepted settled cancelRequested cancelFailures; do
+    require_count DR7 "$rec" "$f"
+  done
+  expect_field DR7 "$rec" timerArmed yes
+  expect_field DR7 "$rec" advanced yes
+  expect_field DR7 "$rec" clockNow 10000000
+  expect_field DR7 "$rec" heldPostSteps 1
+  expect_field DR7 "$rec" heldRetired yes
+  expect_field DR7 "$rec" published '[101]'
+  expect_field DR7 "$rec" outstanding 0
+  expect_field DR7 "$rec" faults 0
+  expect_field DR7 "$rec" kind timedOut
+  expect_field DR7 "$rec" accepted 2
+  expect_field DR7 "$rec" settled 2
+  expect_field DR7 "$rec" cancelRequested 1
+  expect_field DR7 "$rec" cancelFailures 0
+  printf 'DR7 Then holds — timerArmed=%s advanced=%s clockNow=%s heldPostSteps=%s heldRetired=%s published=%s outstanding=%s faults=%s kind=%s accepted=%s settled=%s cancelRequested=%s cancelFailures=%s\n' \
+    "$(field "$rec" timerArmed)" "$(field "$rec" advanced)" "$(field "$rec" clockNow)" \
+    "$(field "$rec" heldPostSteps)" "$(field "$rec" heldRetired)" "$(field "$rec" published)" \
+    "$(field "$rec" outstanding)" "$(field "$rec" faults)" "$(field "$rec" kind)" \
+    "$(field "$rec" accepted)" "$(field "$rec" settled)" "$(field "$rec" cancelRequested)" \
+    "$(field "$rec" cancelFailures)"
+}
+
+check_DR8() {
+  local rec="$1" f
+  for f in clockNow outstanding faults accepted settled cancelRequested cancelFailures; do
+    require_count DR8 "$rec" "$f"
+  done
+  expect_field DR8 "$rec" timerArmed yes
+  expect_field DR8 "$rec" advanced yes
+  expect_field DR8 "$rec" clockNow 10000000
+  expect_field DR8 "$rec" handlerCompleted yes
+  expect_field DR8 "$rec" pubStarted yes
+  expect_field DR8 "$rec" closeBeforeRelease yes
+  expect_field DR8 "$rec" entryCancelResult no
+  expect_field DR8 "$rec" publishedBeforeRelease '[]'
+  expect_field DR8 "$rec" published '[808]'
+  expect_field DR8 "$rec" outstanding 0
+  expect_field DR8 "$rec" faults 0
+  expect_field DR8 "$rec" kind timedOut
+  expect_field DR8 "$rec" accepted 1
+  expect_field DR8 "$rec" settled 1
+  expect_field DR8 "$rec" cancelRequested 1
+  expect_field DR8 "$rec" cancelFailures 0
+  printf 'DR8 Then holds — timerArmed=%s advanced=%s clockNow=%s handlerCompleted=%s pubStarted=%s closeBeforeRelease=%s entryCancelResult=%s publishedBeforeRelease=%s published=%s outstanding=%s faults=%s kind=%s accepted=%s settled=%s cancelRequested=%s cancelFailures=%s\n' \
+    "$(field "$rec" timerArmed)" "$(field "$rec" advanced)" "$(field "$rec" clockNow)" \
+    "$(field "$rec" handlerCompleted)" "$(field "$rec" pubStarted)" \
+    "$(field "$rec" closeBeforeRelease)" "$(field "$rec" entryCancelResult)" \
+    "$(field "$rec" publishedBeforeRelease)" "$(field "$rec" published)" \
+    "$(field "$rec" outstanding)" "$(field "$rec" faults)" "$(field "$rec" kind)" \
+    "$(field "$rec" accepted)" "$(field "$rec" settled)" \
+    "$(field "$rec" cancelRequested)" "$(field "$rec" cancelFailures)"
+}
+
 run_case "$scenario"
 rec="$(record_of "$scenario")"
 case "$scenario" in
@@ -553,5 +619,7 @@ case "$scenario" in
   DR4) check_DR4 "$rec" ;;
   DR5) check_DR5 "$rec" ;;
   DR6) check_DR6 "$rec" ;;
+  DR7) check_DR7 "$rec" ;;
+  DR8) check_DR8 "$rec" ;;
 esac
 exit 0
