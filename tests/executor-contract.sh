@@ -5133,7 +5133,7 @@ LEAN
 }
 
 check_sc31() {
-  local tmp=/tmp/sc31 out status line dw bw sw sdw markers
+  local tmp=/tmp/sc31 out status line dw bw sw sdw saw jw chw markers
   local -a recs
   rm -rf "$tmp"; mkdir -p "$tmp"
   cat >"$tmp/caller.lean" <<'LEAN'
@@ -5241,11 +5241,170 @@ def runClauseSleep (timeoutMs : Nat) (sleepMs : Nat) : IO Unit := do
   let _res ← Runtime.runVirtual hc e
     (amTimeoutSleepBody () push hc clock wonAtRef pendingRef timeoutMs sleepMs)
 
+-- Clause five's child: sleeps the stated delay, reports its terminal step, returns the payload; the
+-- spawn-await body starts it through the executor's inject.
+async def sc31SAChild (c : Unit) (clock : LeanIn.Runtime.Clock) (childMs : Nat)
+    (payload : ByteArray) : ByteArray := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule (offset childMs))
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc31|childDone={tid}"
+    (← IO.getStdout).flush)
+  return payload
+
+-- Clause five's body: a spawn-await suspension — the child starts through the executor's inject and the
+-- parent parks on its direct-continuation resume.
+async def amTimeoutSpawnAwaitBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (wonAtRef : Std.Mutex (Option Nat)) (pendingRef : Std.Mutex (Option Nat))
+    (timeoutMs : Nat) (childMs : Nat) : Option (Except IO.Error ByteArray) := do
+  let res : Option (Except IO.Error ByteArray) :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset timeoutMs)
+      (sc31SAChild.spawnAwait push () clock childMs "PAYLOAD".toUTF8))
+  (do
+    let wonAt ← Runtime.HarnessClock.now hc
+    let pending ← Runtime.HarnessClock.pending hc
+    wonAtRef.atomically do set (some wonAt)
+    pendingRef.atomically do set (some pending))
+  let _grace : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 30)
+  let outcomeText :=
+    match res with
+    | none => "none"
+    | some (.ok bs) => if bs == "PAYLOAD".toUTF8 then "some:PAYLOAD" else s!"some:other:{bs.size}"
+    | some (.error e) => s!"error:{e}"
+  (do
+    let wonAtOpt ← wonAtRef.atomically do get
+    let pendingOpt ← pendingRef.atomically do get
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc31|clause=spawnAwaitDeadlineWins|outcome={outcomeText}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs={childMs}"
+    (← IO.getStdout).flush)
+  return res
+
+-- Clause six's child: the same shape, started through the typed spawn spelling; its later completion
+-- resolves the spawn cell the deadline-won join body had registered on.
+async def sc31JoinChild (c : Unit) (clock : LeanIn.Runtime.Clock) (childMs : Nat)
+    (payload : ByteArray) : ByteArray := do
+  let _tick : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule (offset childMs))
+  (do
+    let tid ← IO.getTID
+    IO.println s!"sc31|childDone={tid}"
+    (← IO.getStdout).flush)
+  return payload
+
+-- Clause six's body: a join suspension over the spawn cell of a child that sleeps past the deadline.
+async def amTimeoutJoinBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (wonAtRef : Std.Mutex (Option Nat)) (pendingRef : Std.Mutex (Option Nat))
+    (timeoutMs : Nat) (childMs : Nat) : Option (Except IO.Error ByteArray) := do
+  let childCell := await (sc31JoinChild.spawn push () clock childMs "PAYLOAD".toUTF8)
+  let res : Option (Except IO.Error ByteArray) :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset timeoutMs)
+      (LeanIn.Runtime.RawCell.await childCell))
+  (do
+    let wonAt ← Runtime.HarnessClock.now hc
+    let pending ← Runtime.HarnessClock.pending hc
+    wonAtRef.atomically do set (some wonAt)
+    pendingRef.atomically do set (some pending))
+  let _grace : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 30)
+  let outcomeText :=
+    match res with
+    | none => "none"
+    | some (.ok bs) => if bs == "PAYLOAD".toUTF8 then "some:PAYLOAD" else s!"some:other:{bs.size}"
+    | some (.error e) => s!"error:{e}"
+  (do
+    let wonAtOpt ← wonAtRef.atomically do get
+    let pendingOpt ← pendingRef.atomically do get
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc31|clause=joinDeadlineWins|outcome={outcomeText}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs={childMs}"
+    (← IO.getStdout).flush)
+  return res
+
+-- Render a receive result and a raced receive result (the channel clause's outcome field).
+def recvText (r : LeanIn.Task.Sync.RecvResult Nat) : String :=
+  match r with
+  | .value v => s!"value:{v}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+def recvOutcomeText (r : Option (LeanIn.Task.Sync.RecvResult Nat)) : String :=
+  match r with
+  | none => "none"
+  | some v => s!"some:{recvText v}"
+
+-- Clause seven's body: a channel receive suspension with no sender at arm time. After the deadline
+-- wins, the still-parked loser waiter consumes a later send (the AR2 idiom), witnessed by a follow-up
+-- receive that is answered by the second send — had the loser's registration been withdrawn, the first
+-- send would have queued and the follow-up receive would have read value:41.
+async def amTimeoutChannelBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (ch : LeanIn.Task.Sync.Channel Nat)
+    (wonAtRef : Std.Mutex (Option Nat)) (pendingRef : Std.Mutex (Option Nat))
+    (timeoutMs : Nat) : Option (LeanIn.Task.Sync.RecvResult Nat) := do
+  let res : Option (LeanIn.Task.Sync.RecvResult Nat) :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset timeoutMs)
+      (LeanIn.Async.awaitOp push (Channel.recv ch)))
+  (do
+    let wonAt ← Runtime.HarnessClock.now hc
+    let pending ← Runtime.HarnessClock.pending hc
+    wonAtRef.atomically do set (some wonAt)
+    pendingRef.atomically do set (some pending))
+  let _sent1 := await (LeanIn.Async.awaitOp push (Channel.send ch 41))
+  let again : LeanIn.Task.Sync.RecvResult Nat := await (LeanIn.Async.awaitOp push (Channel.recv ch))
+  let sent2 := await (LeanIn.Async.awaitOp push (Channel.send ch 42))
+  let sent2Text :=
+    match sent2 with
+    | .sent => "sent"
+    | .full => "full"
+    | .closed => "closed"
+  (do
+    let wonAtOpt ← wonAtRef.atomically do get
+    let pendingOpt ← pendingRef.atomically do get
+    let now ← Runtime.HarnessClock.now hc
+    IO.println s!"sc31|clause=channelDeadlineWins|outcome={recvOutcomeText res}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs=0"
+    IO.println s!"sc31witness|clause=channelDeadlineWins|followUpRecv={recvText again}|send2={sent2Text}"
+    (← IO.getStdout).flush)
+  return res
+
+-- One clause on its own executor, harness clock and virtual driver (spawn-await / join bodies).
+def runClauseSpawnAwait (timeoutMs : Nat) (childMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  let wonAtRef ← Std.Mutex.new (none : Option Nat)
+  let pendingRef ← Std.Mutex.new (none : Option Nat)
+  let _res ← Runtime.runVirtual hc e
+    (amTimeoutSpawnAwaitBody () push hc clock wonAtRef pendingRef timeoutMs childMs)
+
+def runClauseJoin (timeoutMs : Nat) (childMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  let wonAtRef ← Std.Mutex.new (none : Option Nat)
+  let pendingRef ← Std.Mutex.new (none : Option Nat)
+  let _res ← Runtime.runVirtual hc e
+    (amTimeoutJoinBody () push hc clock wonAtRef pendingRef timeoutMs childMs)
+
+def runClauseChannel (timeoutMs : Nat) : IO Unit := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let push := Runtime.sharedPush e
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let wonAtRef ← Std.Mutex.new (none : Option Nat)
+  let pendingRef ← Std.Mutex.new (none : Option Nat)
+  let _res ← Runtime.runVirtual hc e
+    (amTimeoutChannelBody () push hc clock ch wonAtRef pendingRef timeoutMs)
+
 def run : IO UInt32 := do
   runClause 5 20
   runClause 5 2
   runClauseSleep 5 2
   runClauseSleep 5 20
+  runClauseSpawnAwait 5 20
+  runClauseJoin 5 20
+  runClauseChannel 5
   return 0
 
 end Sc31Caller
@@ -5260,17 +5419,18 @@ LEAN
       "output: $(printf '%s' "$out" | head -c 800)"
   fi
   [ "$status" -eq 0 ] ||
-    setup_error "SC31: the caller exited $status before producing both clause records" \
+    setup_error "SC31: the caller exited $status before producing the clause records" \
       "output: $(printf '%s' "$out" | head -c 800)"
-  # The loser-path markers: one child per clause, each completing exactly once.
+  # The loser-path markers: one child per completing clause (one, two, five, six), each completing exactly
+  # once; the sleep and channel bodies have no child.
   markers="$(grep -c '^sc31|childDone=' <<<"$out")"
-  [ "$markers" -eq 2 ] ||
+  [ "$markers" -eq 4 ] ||
     fail "SC31 Then (O3): the children did not each complete exactly once" \
-      "childDone markers: $markers, expected 2 (one child per clause)" \
+      "childDone markers: $markers, expected 4 (one child per completing child — clauses one, two, five and six; the sleep and channel bodies have no child)" \
       "a doubled marker is a second settle of a raced child; a missing one is a loser that never settled via its own path"
   mapfile -t recs < <(grep '^sc31|clause=' <<<"$out")
-  [ "${#recs[@]}" -eq 4 ] ||
-    setup_error "SC31: the clause records are not exactly four sc31| records" \
+  [ "${#recs[@]}" -eq 7 ] ||
+    setup_error "SC31: the clause records are not exactly seven sc31| records" \
       "saw ${#recs[@]}" "a defect of the invocation, not the SC31 Then"
   for line in "${recs[@]}"; do
     w="$(field clause "$line")" ||
@@ -5280,10 +5440,14 @@ LEAN
       bodyWins) bw="$line" ;;
       sleepWins) sw="$line" ;;
       sleepDeadlineWins) sdw="$line" ;;
+      spawnAwaitDeadlineWins) saw="$line" ;;
+      joinDeadlineWins) jw="$line" ;;
+      channelDeadlineWins) chw="$line" ;;
       *) setup_error "SC31: a clause record names an unexpected clause" "record: [$line]" ;;
     esac
   done
-  [ -n "$dw" ] && [ -n "$bw" ] && [ -n "$sw" ] && [ -n "$sdw" ] ||
+  [ -n "$dw" ] && [ -n "$bw" ] && [ -n "$sw" ] && [ -n "$sdw" ] &&
+    [ -n "$saw" ] && [ -n "$jw" ] && [ -n "$chw" ] ||
     setup_error "SC31: a clause record is missing" "records: ${recs[*]}"
   # O1: the deadline wins at its instant; the loser is not interrupted (its sleep entry still pending at
   # the deadline instant), nothing withdrawn, and the body continued through the stated grace.
@@ -5329,6 +5493,52 @@ LEAN
   [ "$(field now "$sdw")" = "35000000" ] ||
     fail "SC31 Then (O4): the body did not continue through the stated grace past the sleep's later inert fire" \
       "record: [$sdw] — the grace ends at 35 ms, the harness clock's nanoseconds"
+  # O5: the spawn-await body — the deadline wins at its instant; the child's sleep entry is still pending
+  # (nothing withdrawn); the child settles via its own path in the grace with no second resume.
+  [ "$(field outcome "$saw")" = "none" ] ||
+    fail "SC31 Then (O5): the spawn-await deadline-wins clause did not read none" "record: [$saw]"
+  [ "$(field wonAt "$saw")" = "5000000" ] ||
+    fail "SC31 Then (O5): the spawn-await deadline-wins clause did not return at the deadline's stated instant" \
+      "record: [$saw] — the harness clock's nanoseconds for the 5 ms offset"
+  [ "$(field pendingAfter "$saw")" = "1" ] ||
+    fail "SC31 Then (O5): the spawn-awaited child's sleep entry was not still pending at the deadline instant" \
+      "record: [$saw] — the loser child is not interrupted and its registration is not withdrawn"
+  [ "$(field now "$saw")" = "35000000" ] ||
+    fail "SC31 Then (O5): the body did not continue through the stated grace past the child's own-path settle" \
+      "record: [$saw] — the grace ends at 35 ms, the harness clock's nanoseconds"
+  # O6: the join body — the same protocol over the spawn cell of a child that sleeps past the deadline;
+  # the child's later completion resolves the cell, but the resolved race makes it a no-op.
+  [ "$(field outcome "$jw")" = "none" ] ||
+    fail "SC31 Then (O6): the join deadline-wins clause did not read none" "record: [$jw]"
+  [ "$(field wonAt "$jw")" = "5000000" ] ||
+    fail "SC31 Then (O6): the join deadline-wins clause did not return at the deadline's stated instant" \
+      "record: [$jw] — the harness clock's nanoseconds for the 5 ms offset"
+  [ "$(field pendingAfter "$jw")" = "1" ] ||
+    fail "SC31 Then (O6): the join child's sleep entry was not still pending at the deadline instant" \
+      "record: [$jw] — the loser child is not interrupted and its registration is not withdrawn"
+  [ "$(field now "$jw")" = "35000000" ] ||
+    fail "SC31 Then (O6): the body did not continue through the stated grace past the child's own-path settle" \
+      "record: [$jw] — the grace ends at 35 ms, the harness clock's nanoseconds"
+  # O7: the channel body — the deadline wins at its instant; the parked receiver stays live and consumes
+  # the later send (the AR2 idiom), witnessed by the follow-up receive reading the second message.
+  [ "$(field outcome "$chw")" = "none" ] ||
+    fail "SC31 Then (O7): the channel deadline-wins clause did not read none" "record: [$chw]"
+  [ "$(field wonAt "$chw")" = "5000000" ] ||
+    fail "SC31 Then (O7): the channel deadline-wins clause did not return at the deadline's stated instant" \
+      "record: [$chw] — the harness clock's nanoseconds for the 5 ms offset"
+  [ "$(field pendingAfter "$chw")" = "0" ] ||
+    fail "SC31 Then (O7): the channel clause left a timer pending at the record" \
+      "record: [$chw] — the parked receiver is a channel registration, not a clock entry; its liveness is witnessed by the follow-up receive, not the pending count"
+  local -a witness
+  mapfile -t witness < <(grep '^sc31witness|clause=channelDeadlineWins' <<<"$out")
+  [ "${#witness[@]}" -eq 1 ] ||
+    setup_error "SC31: the channel clause's witness record is not exactly one sc31witness| record" \
+      "saw ${#witness[@]}" "a defect of the invocation, not the SC31 Then"
+  [ "$(field followUpRecv "${witness[0]}")" = "value:42" ] ||
+    fail "SC31 Then (O7): the loser waiter did not consume the later send" \
+      "witness: [${witness[0]}] — the follow-up receive must read value:42; value:41 would mean the loser's registration was withdrawn and the first send queued"
+  [ "$(field send2 "${witness[0]}")" = "sent" ] ||
+    fail "SC31 Then (O7): the follow-up send did not commit" "witness: [${witness[0]}]"
   # Control: the outcomes differ, and the two winning outcomes are different payloads — the outcome field
   # reads the body's own result, not a constant.
   [ "$(field outcome "$dw")" != "$(field outcome "$bw")" ] ||
@@ -5337,7 +5547,7 @@ LEAN
   [ "$(field outcome "$bw")" != "$(field outcome "$sw")" ] ||
     fail "SC31 Then (control): the machine-call and sleep-body wins read the same outcome" \
       "bodyWins: [$bw] sleepWins: [$sw]"
-  printf 'SC31 ok: deadline-wins read none at wonAt=5000000 with the loser'"'"'s sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep-wins read some:unit at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep deadline-wins read none at wonAt=5000000 with the sleep entry still pending (pendingAfter=1) through the grace to now=35000000; one childDone marker per machine-call clause, none for the sleep bodies\n'
+  printf 'SC31 ok: deadline-wins read none at wonAt=5000000 with the loser'"'"'s sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep-wins read some:unit at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep deadline-wins read none at wonAt=5000000 with the sleep entry still pending (pendingAfter=1) through the grace to now=35000000; spawn-await, join and channel deadline-wins each read none at wonAt=5000000 with the loser'"'"'s suspension alive (pendingAfter=1) through the grace to now=35000000, the channel loser consuming the later send (follow-up recv value:42); childDone markers one per completing child (clauses one, two, five, six)\n'
 }
 
 case "${1:-}" in
