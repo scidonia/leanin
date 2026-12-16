@@ -187,10 +187,10 @@ Only `LeanIn/Test/Control.lean` adds marker lines; `LeanIn/Exe/Controls.lean` ad
 `--machine-inlining` dispatch only and `LeanIn/Async.lean` lies outside the measured scope. The two
 added M3a lines are the typed reference CPS declarations:
 
-- M3a +1: `LeanIn/Test/Control.lean:13364` — the signature line
+- M3a +1: `LeanIn/Test/Control.lean:13371` — the signature line
   `(rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do` of `miReapRefBody`, the reference
   Process.reap-shaped sequence helper.
-- M3a +1: `LeanIn/Test/Control.lean:13406` — the signature line
+- M3a +1: `LeanIn/Test/Control.lean:13413` — the signature line
   `(rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do` of `miTwoWrapperRef`, the
   hand-written two-wrapper reference CPS body.
 
