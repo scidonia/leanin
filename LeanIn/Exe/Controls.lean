@@ -21,6 +21,7 @@ def main (args : List String) : IO UInt32 :=
   | "--self-stdio" :: rest => LeanIn.Exe.SelfStdioDriver.run rest
   | "--loop-boundary" :: rest => LeanIn.Exe.LoopBoundaryDriver.run rest
   | "--vm-errors-raise-pair" :: rest => LeanIn.Test.vmErrorsRaisePair rest
+  | "--machine-composition" :: rest => LeanIn.Test.machineComposition rest
   | _ => LeanIn.Test.main args
 
 end
