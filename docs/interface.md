@@ -404,6 +404,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.serveGroupCarriersShared` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.serveShared` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Join.value?` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Task.Join.waiterCount` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.close` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.new` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Task.Sync.Channel.tryRecv` | io | synchronous IO action; not machine-awaitable. |
@@ -499,6 +500,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Leaf.unwatchCancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Leaf.watchCancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.ParkedLane.Lane.awaitExit` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.select` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.PinnedTask.awaitCleanup` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Scope.addWait` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Scope.cancelNow` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
