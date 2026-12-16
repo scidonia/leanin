@@ -5350,20 +5350,23 @@ async def amTimeoutChannelBody (u : Unit) (push : LeanIn.Task.Item → BaseIO Un
     let pending ← Runtime.HarnessClock.pending hc
     wonAtRef.atomically do set (some wonAt)
     pendingRef.atomically do set (some pending))
-  let _sent1 := await (LeanIn.Async.awaitOp push (Channel.send ch 41))
-  let again : LeanIn.Task.Sync.RecvResult Nat := await (LeanIn.Async.awaitOp push (Channel.recv ch))
-  let sent2 := await (LeanIn.Async.awaitOp push (Channel.send ch 42))
-  let sent2Text :=
-    match sent2 with
+  let sent1 := await (LeanIn.Async.awaitOp push (Channel.send ch 41))
+  let sent1Text :=
+    match sent1 with
     | LeanIn.Task.Sync.SendResult.sent => "sent"
     | LeanIn.Task.Sync.SendResult.full => "full"
     | LeanIn.Task.Sync.SendResult.closed => "closed"
+  -- a send enqueues and wakes every registered receiver through its recorded route (a receiver dequeues
+  -- only inside its own step), so the loser waiter's wake is an executor item: the settle sleep lets the
+  -- driver serve it and the loser's retry dequeue the value before this body probes the queue
+  let _settle : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 10)
   (do
+    let queueProbe ← LeanIn.Task.Sync.Channel.tryRecv ch push
     let wonAtOpt ← wonAtRef.atomically do get
     let pendingOpt ← pendingRef.atomically do get
     let now ← Runtime.HarnessClock.now hc
     IO.println s!"sc31|clause=channelDeadlineWins|outcome={recvOutcomeText res}|wonAt={wonAtOpt.getD 0}|pendingAfter={pendingOpt.getD 0}|now={now}|timeoutMs={timeoutMs}|childMs=0"
-    IO.println s!"sc31witness|clause=channelDeadlineWins|followUpRecv={recvText again}|send2={sent2Text}"
+    IO.println s!"sc31witness|clause=channelDeadlineWins|send1={sent1Text}|queueProbe={recvText queueProbe}"
     (← IO.getStdout).flush)
   return res
 
@@ -5536,11 +5539,11 @@ LEAN
   [ "${#witness[@]}" -eq 1 ] ||
     setup_error "SC31: the channel clause's witness record is not exactly one sc31witness| record" \
       "saw ${#witness[@]}" "a defect of the invocation, not the SC31 Then"
-  [ "$(field followUpRecv "${witness[0]}")" = "value:42" ] ||
+  [ "$(field queueProbe "${witness[0]}")" = "empty" ] ||
     fail "SC31 Then (O7): the loser waiter did not consume the later send" \
-      "witness: [${witness[0]}] — the follow-up receive must read value:42; value:41 would mean the loser's registration was withdrawn and the first send queued"
-  [ "$(field send2 "${witness[0]}")" = "sent" ] ||
-    fail "SC31 Then (O7): the follow-up send did not commit" "witness: [${witness[0]}]"
+      "witness: [${witness[0]}] — the queue probe must read empty: the send enqueued the value and woke the loser waiter through its recorded route, and only the loser's own retry could dequeue it while this body was parked on the settle sleep; value:41 would mean the loser's registration was withdrawn and nothing consumed the send"
+  [ "$(field send1 "${witness[0]}")" = "sent" ] ||
+    fail "SC31 Then (O7): the later send did not commit" "witness: [${witness[0]}]"
   # Control: the outcomes differ, and the two winning outcomes are different payloads — the outcome field
   # reads the body's own result, not a constant.
   [ "$(field outcome "$dw")" != "$(field outcome "$bw")" ] ||
