@@ -11,6 +11,7 @@ nix develop -c bash tests/vm-errors-contract.sh VE3
 nix develop -c bash tests/vm-errors-contract.sh VE5
 nix develop -c bash tests/vm-errors-contract.sh VE6
 nix develop -c bash tests/vm-errors-contract.sh VE7
+nix develop -c bash tests/vm-errors-contract.sh VE11
 ```
 
 Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's own Then does not hold; `2` a setup error before the assertion (the library or the interpreter loader did not build, the scratch directory could not be created, the bounded invocation did not finish, or the detector's own controls do not hold).
@@ -130,6 +131,44 @@ and the fixture reads each value from its own named field: the close-tail throw 
 where both numbers are the probe's own executed-arm counts (the value-Except form's counted boundaries are the five effect decodes, the five per-step dispatches, and the top-level cell decode; the raise form's are the drain attempt-outcome decode, the teardown attempt-outcome decode, and the session spawn-cell decode). The fixture reads each field from its own named field and asserts that `raise < value` strictly with both positive counts, `traces-equal=yes`, `refusals-caught=2` (settlement and teardown, each matched by its constructor), `recovery=1`, and `abort=aborted:IO.Error`; it also checks that the number of boundary detail lines per form equals the record's count for that form, that the expected boundary names are present, and that the probe's printed value-form and raise-form traces are identical and nonempty (the expected tokens are `submit:submitted`, `settle:refused:SessionError.settlementRefused:recovered`, `parse:parsed`, `drain:aborted:IO.Error`, `teardown:refused:ConverseError.teardownWithOpenStretch`).
 
 **Why.** The consumer's motivating claim is that the raise channel removes the defunctionalized `Except` plumbing: the same typed-error driver needs strictly fewer explicit `.ok`/`.error` match arms when errors raise and are caught at policy boundaries than when every effect threads an `Except` value, while the typed refusals, recovery, transport-abort tag, and semantic trace are unchanged. The counts are read from the probe's own runtime record, not grepped from source, so the collapse relation is bound to what actually ran.
+
+### VE11 — every generated state threads the distinct internal abort destination
+
+**Actor.** A client driver module written into the fixture's own scratch directory (`$tmp/VmErrorsProbeVE11.lean` plus the surface and visibility companion modules), elaborated through `nix develop -c lake env lean`; it declares its own `SessionError` raise type with `IntoRaise`/`OutOfRaise` instances and `async def` machines at the public/generated boundary. The shell fixture `tests/vm-errors-contract.sh` is the observer.
+
+**Boundary.** One invocation `nix develop -c bash tests/vm-errors-contract.sh VE11` from the repository root: build the LeanIn library (`lake build LeanIn`, setup-only under the build watchdog; timeout or failure exits `2`), write the temporary Lean module(s) under the fixture's own `mktemp` scratch directory outside the tracked tree, elaborate them with `lake env lean` (no loader, no network, no clock, no model), capture the generated-declaration `#print` dump and the surface-elaboration result, and assert the parsed structure. No tracked probe files are added and no non-owned file is edited.
+
+**Given.** The temporary dump module declares `SessionError` (constructors `failed` and `other`) with its `IntoRaise`/`OutOfRaise` instances and:
+- `ve11Callee (c : Unit) : Unit raises SessionError` — a direct typed `throw SessionError.failed`;
+- `ve11Caller (c : Unit) : Unit raises SessionError` — `try await (ve11Callee.run c); return () catch e => let _observed := e; return ()`;
+- `ve11ThrowInTry (u : Unit) : Unit raises SessionError` — `try throw SessionError.failed catch e => let _observed := e; return ()`;
+- `ve11CloseTail (c : LeanIn.Runtime.Conn) : Unit raises SessionError` — `try let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c); if accepted then throw SessionError.failed else throw SessionError.other catch e => let _observed := e; return ()`;
+- a `private async def ve11Private (c : Unit) : Unit raises SessionError` for the visibility half.
+
+The dump module only `#print`s declarations existing at base (`St`, `step` and its `_unsafe_rec` companion where `step` is partial, `run`, and `LeanIn.Async.CompletionOf`) so it elaborates at pre-item base `c121fa59` and prints the base structure. A companion surface module (run after the dump assertion holds) names and ascribes `LeanIn.Async.AbortDestination`, `AbortDestination.unscoped`, `ve11Caller.run` and `ve11Caller.runWithAbort`; a visibility module imports the dump module to check public `runWithAbort` access and the expected unknown-identifier refusal for `ve11Private.runWithAbort`.
+
+**When.** The fixture first runs its detector self-controls, then elaborates the dump module and parses the generated declarations, then elaborates the surface and visibility modules.
+
+**Then.** The fixture asserts these parsed/generated structure relations (not mere token presence):
+1. `LeanIn.Async.AbortDestination` is the abbrev `IO.Error → IO Unit`, and `AbortDestination.unscoped : AbortDestination` elaborates.
+2. `#print LeanIn.Async.CompletionOf` has exactly two fields in order: `done : α → IO Unit`, `fail : ε → IO Unit`; no abort field.
+3. Every generated state constructor of every fixture machine carries exactly one `__asyncDone : LeanIn.Async.CompletionOf SessionError Unit` and one `__asyncAbort : LeanIn.Async.AbortDestination` field with those names and types, and state patterns/jumps bind and pass both in the constructor's field order.
+4. Public `ve11Caller.run` (and the other fixture machines' `run`) keeps the completion parameter `(__asyncDone : LeanIn.Async.CompletionOf SessionError Unit) : IO Unit` with no `AbortDestination` parameter, and its state-0 construction passes `__asyncDone` and `LeanIn.Async.AbortDestination.unscoped` in state 0's field order (the final two arguments for these machines' state 0).
+5. Generated `ve11Caller.runWithAbort` (and each fixture machine's) exists with `[LeanIn.Runtime.IntoRaise SessionError] [LeanIn.Runtime.OutOfRaise SessionError]`, type `(c : Unit) (__asyncDone : CompletionOf SessionError Unit) (__asyncAbort : LeanIn.Async.AbortDestination) : IO Unit`, and the authored declaration's visibility: public for the `public section` machines (accessible from the importing temp module), and hidden for `ve11Private` (its reference refused with an unknown-identifier diagnostic). Its state-0 construction passes `__asyncDone` then `__asyncAbort` in state 0's field order.
+6. `ve11Caller.step` state 0's direct machine-call branch invokes `VmErrorsProbeVE11.ve11Callee.runWithAbort` — not `ve11Callee.run` — passing the caller's typed completion record `({ done := …, fail := … } : LeanIn.Async.CompletionOf SessionError _)` whose fail slot routes to the catch entry state carrying the typed error, and the caller state's `__asyncAbort` as the final argument bound to the callee's `AbortDestination` parameter; the abort argument is the state pattern's `__asyncAbort`, not `AbortDestination.unscoped`.
+7. `ve11ThrowInTry.step` state 0's typed throw jumps to the catch entry state carrying `SessionError.failed`; it does not emit `__asyncDone.fail` directly.
+8. `ve11CloseTail.step`'s two close-tail branches still deliver `__asyncDone.fail SessionError.failed` and `__asyncDone.fail SessionError.other` directly (no catch jump, no `__asyncAbort` delivery), with the catch entry state present in the step match but unreached from both close-tail branches.
+9. No native abort source or observer is present in the emitted lowering: in the fixture machines' generated `step`/`run`/`runWithAbort` declarations `__asyncAbort` is only a threaded field/parameter and a value passed to a callee's `runWithAbort`, never applied/invoked as a function and never used in a fail path. VE11 asserts the emitted structure only; VE3 covers the model abort channel and M3A/#204 owns the native source/observer/acceptance.
+
+The dump detector's own controls accept a canonical well-formed synthetic dump and reject near misses: missing/wrong `__asyncAbort` field, wrong field type/order, `CompletionOf` with a third field or swapped fields, `ve11Callee.run` instead of `runWithAbort`, `runWithAbort` called without the caller's `__asyncAbort` or with `AbortDestination.unscoped`, `run` without the unscoped seed, `__asyncAbort` applied in a step, and close-tail jumping to catch or failing without the typed error. A detector control failure is a setup error (exit `2`), never the scenario's Then (exit `1`).
+
+**Why.** A transport abort's reason is an `IO.Error` at every machine raise type, distinct from the typed `completion.fail` channel; the generated lowering must thread that destination through every state, inherit it across a direct machine call, keep typed raises on the catch-state route, keep close-tail throws terminal, and leave the public runner's completion signature unchanged.
+
+**Reachability: `red`.** Base observation at pre-item base `c121fa5926b935b466d2160f9a281941951feb81`: the elaboration boundary exists at base (async-def lowering, typed raises, try/catch, close-tail and machine-call await all exist after M1); the base dump module elaborates and prints generated `St`/`step`/`run` with `__asyncDone : CompletionOf SessionError Unit` and a call to `ve11Callee.run`, but with no `__asyncAbort` field, no `AbortDestination`/`runWithAbort` declaration and no unscoped seed. Expected failure: VE11's own structural assertion (exit `1`, message `VE11 Then:` naming the missing `__asyncAbort : LeanIn.Async.AbortDestination` state field, the direct call to `ve11Callee.run` instead of `ve11Callee.runWithAbort`, and the absent unscoped seed; the surface module would also refuse `Unknown identifier LeanIn.Async.AbortDestination` / `runWithAbort`). Not `new surface`, because the boundary exists at base under the same generated declaration names; no staged cut.
+
+**Mock/fake shape.** No external system, network, live clock or model; pure elaboration dump from the temporary Lean module under the fixture's own scratch directory; `lake build LeanIn` is setup-only under the watchdog (timeout/failure exits `2`); the scratch directory is removed on exit; no non-owned file is edited.
+
+**Focused command.** `nix develop -c bash tests/vm-errors-contract.sh VE11`
 
 ## Base observations at 2383ea7
 
@@ -692,3 +731,173 @@ probe-full.lean:617:4: error(lean.unknownIdentifier): Unknown identifier `LeanIn
 ```
 
 The same elaboration also reports the VE4/VE5 cases' base refusals (`async: unsupported do-item: (Term.doTry ...)` for the VE5 machines) and a cascading `Application type mismatch` at the raise form's result cell (`Except IO.Error ?m.12` against `Except SessionError (List String)`). No `vmerrors|case=VE7|` record line, boundary detail line or trace line is printed, so VE7's Then fails at the record-line assertion on unfixed production (neither count nor trace equality exists before the boundary).
+
+## Base observations at c121fa59
+
+### VE11 — the base dump elaborates and fails the structural assertion
+
+Fresh throwaway extraction of the pre-item base `c121fa5926b935b466d2160f9a281941951feb81` outside the repository (leaving the item worktree untouched):
+
+```sh
+base=$(mktemp -d /tmp/ve11-base.XXXXXX)
+git -C /home/maren/.omp/wt/dag-0.20.0-9440fe8-run/worktrees/M2 archive c121fa5926b935b466d2160f9a281941951feb81 | tar -x -C "$base"
+cp /home/maren/.omp/wt/dag-0.20.0-9440fe8-run/worktrees/M2/tests/vm-errors-contract.sh "$base/tests/vm-errors-contract.sh"
+cd "$base"
+nix develop -c bash tests/vm-errors-contract.sh VE11
+```
+
+Exit status: `1`. The temporary dump module elaborated at base (it printed every `St`/`step`/`run` and `LeanIn.Async.CompletionOf` declaration; there is no `setup error:` and no elaboration failure), the detector's self-controls held, and VE11's own structural assertion fired at `VE11 Then:`. The complete output was:
+
+```text
+"/nix/store/.links/17p45ksdx8h39gg1911gifc45p04y8d9l0zjfnnykyjf52as4n1j" has maximum number of links
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+VE11 control: the detector accepted a well-formed generated dump and rejected 14 near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting or substituting the caller abort, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error
+VE11 Then: the generated declarations do not carry the distinct abort-destination relations
+  missing __asyncAbort : LeanIn.Async.AbortDestination state field
+  direct call to ve11Callee.run instead of ve11Callee.runWithAbort
+  absent AbortDestination.unscoped seed in public run
+  generated declaration dump:
+  structure LeanIn.Async.CompletionOf (ε α : Type) : Type
+number of parameters: 2
+fields:
+  LeanIn.Async.CompletionOf.done : α → IO Unit
+  LeanIn.Async.CompletionOf.fail : ε → IO Unit
+constructor:
+  LeanIn.Async.CompletionOf.mk {ε α : Type} (done : α → IO Unit) (fail : ε → IO Unit) : LeanIn.Async.CompletionOf ε α
+inductive VmErrorsProbeVE11.ve11Callee.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11Callee.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit →
+  VmErrorsProbeVE11.ve11Callee.St
+def VmErrorsProbeVE11.ve11Callee.step : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Callee.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone => do
+    __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+    pure ()
+def VmErrorsProbeVE11.ve11Callee.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Callee.step c (VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone)
+inductive VmErrorsProbeVE11.ve11Caller.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11Caller.St.s1 : VmErrorsProbeVE11.SessionError →
+  LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → VmErrorsProbeVE11.ve11Caller.St
+VmErrorsProbeVE11.ve11Caller.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit →
+  VmErrorsProbeVE11.ve11Caller.St
+opaque VmErrorsProbeVE11.ve11Caller.step : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Caller.St → IO Unit
+partial def VmErrorsProbeVE11.ve11Caller.step._unsafe_rec : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Caller.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Caller.St.s1 __asyncErr1 __asyncDone =>
+    let _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone =>
+    VmErrorsProbeVE11.ve11Callee.run c
+      {
+        done := fun v => do
+          __asyncDone.done ()
+          pure (),
+        fail := fun __asyncFail1 =>
+          VmErrorsProbeVE11.ve11Caller.step._unsafe_rec c
+            (VmErrorsProbeVE11.ve11Caller.St.s1 __asyncFail1 __asyncDone) }
+def VmErrorsProbeVE11.ve11Caller.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Caller.step c (VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone)
+inductive VmErrorsProbeVE11.ve11ThrowInTry.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11ThrowInTry.St.s1 : VmErrorsProbeVE11.SessionError →
+  LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → VmErrorsProbeVE11.ve11ThrowInTry.St
+VmErrorsProbeVE11.ve11ThrowInTry.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit →
+  VmErrorsProbeVE11.ve11ThrowInTry.St
+opaque VmErrorsProbeVE11.ve11ThrowInTry.step : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11ThrowInTry.St → IO Unit
+partial def VmErrorsProbeVE11.ve11ThrowInTry.step._unsafe_rec : [LeanIn.Runtime.IntoRaise
+      VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11ThrowInTry.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    u st =>
+  match st with
+  | VmErrorsProbeVE11.ve11ThrowInTry.St.s1 __asyncErr1 __asyncDone =>
+    let _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone =>
+    VmErrorsProbeVE11.ve11ThrowInTry.step._unsafe_rec u
+      (VmErrorsProbeVE11.ve11ThrowInTry.St.s1 VmErrorsProbeVE11.SessionError.failed __asyncDone)
+def VmErrorsProbeVE11.ve11ThrowInTry.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    u __asyncDone =>
+  VmErrorsProbeVE11.ve11ThrowInTry.step u (VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone)
+inductive VmErrorsProbeVE11.ve11CloseTail.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11CloseTail.St.s1 : VmErrorsProbeVE11.SessionError →
+  LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → VmErrorsProbeVE11.ve11CloseTail.St
+VmErrorsProbeVE11.ve11CloseTail.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit →
+  VmErrorsProbeVE11.ve11CloseTail.St
+def VmErrorsProbeVE11.ve11CloseTail.step : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    LeanIn.Runtime.Conn → VmErrorsProbeVE11.ve11CloseTail.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11CloseTail.St.s1 __asyncErr1 __asyncDone =>
+    have _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11CloseTail.St.s0 __asyncDone => do
+    let accepted ← LeanIn.Runtime.Io.closeRaw c
+    if accepted = true then do
+        __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+        pure ()
+      else do
+        __asyncDone.fail VmErrorsProbeVE11.SessionError.other
+        pure ()
+def VmErrorsProbeVE11.ve11CloseTail.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    LeanIn.Runtime.Conn → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11CloseTail.step c (VmErrorsProbeVE11.ve11CloseTail.St.s0 __asyncDone)
+private inductive VmErrorsProbeVE11.ve11Private.St : Type
+number of parameters: 0
+constructors:
+_private.VmErrorsProbeVE11.0.VmErrorsProbeVE11.ve11Private.St.s0 : LeanIn.Async.CompletionOf
+    VmErrorsProbeVE11.SessionError Unit →
+  VmErrorsProbeVE11.ve11Private.St
+private def VmErrorsProbeVE11.ve11Private.step : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Private.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone => do
+    __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+    pure ()
+private def VmErrorsProbeVE11.ve11Private.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Private.step c (VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone)
+```
+
+The base constructors carry only `__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit` (and the catch state's `VmErrorsProbeVE11.SessionError`), the caller step invokes `VmErrorsProbeVE11.ve11Callee.run c` with no abort argument, and every public `run` constructs state 0 with only `__asyncDone` and no `AbortDestination.unscoped` seed. The surface module was not reached because the dump assertion fails first; at base it would also refuse `LeanIn.Async.AbortDestination`, `AbortDestination.unscoped`, and `runWithAbort` as unknown identifiers. Reachability observed: `red`; classification: assertion red at VE11's own Then; no staged cut.

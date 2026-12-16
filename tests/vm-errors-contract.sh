@@ -18,7 +18,7 @@
 # before the assertion (the library or loader did not build, the scratch directory could not be
 # created, the bounded invocation did not finish, or the detector's own controls do not hold).
 #
-# Usage, from the repository root:
+# Usage, from the repository root (VE1–VE7 and VE11):
 #   nix develop -c bash tests/vm-errors-contract.sh VE1
 #   nix develop -c bash tests/vm-errors-contract.sh VE2
 #   nix develop -c bash tests/vm-errors-contract.sh VE3
@@ -37,9 +37,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  VE1 | VE2 | VE3 | VE4 | VE5 | VE6 | VE7) ;;
+  VE1 | VE2 | VE3 | VE4 | VE5 | VE6 | VE7 | VE11) ;;
   *)
-    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6|VE7\n' "$0" >&2
+    printf 'usage: %s VE1|VE2|VE3|VE4|VE5|VE6|VE7|VE11\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1049,6 +1049,976 @@ check_ve2() {
     "$vmof_line" "$vmb_line"
 }
 
+# --- VE11 helpers ----------------------------------------------------------
+
+# ve11_block <header-regex> <text> — print one top-level declaration block from a '#print' dump,
+# from its header line through the line before the next top-level declaration.
+ve11_block() {
+  local pat="$1" text="$2"
+  printf '%s\n' "$text" | awk -v pat="$pat" '
+    function is_header(l) {
+      return l ~ /^(private )?(structure|inductive|def|partial def|opaque|theorem) / ||
+        l ~ /^@\[[^]]*\][ ]+def /
+    }
+    {
+      if (is_header($0)) {
+        if (on) exit
+        if ($0 ~ pat) { on = 1; print; next }
+      }
+      if (on) print
+    }
+  '
+}
+
+# ve11_trim <text> — strip leading and trailing whitespace.
+ve11_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# ve11_flat <text> — collapse newlines and runs of spaces to one line with one space between tokens.
+ve11_flat() {
+  printf '%s\n' "$1" | tr '\n' ' ' | tr -s ' ' | sed 's/^ //; s/ $//'
+}
+
+# ve11_parts <type-text> — print the trimmed alternatives of an arrow type, one per line.
+ve11_parts() {
+  printf '%s\n' "$1" | sed 's/ → /\n/g' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# ve11_ctor_line <flattened-constructor-signature> — print one constructor as state<TAB>type...
+ve11_ctor_line() {
+  local sig="$1" name state rest t
+  local -a types=()
+  name="${sig%% : *}"
+  state="${name##*.St.}"
+  rest="${sig#* : }"
+  mapfile -t types < <(ve11_parts "$rest")
+  printf '%s' "$state"
+  for t in "${types[@]}"; do printf '\t%s' "$(ve11_trim "$t")"; done
+  printf '\n'
+}
+
+# ve11_ctors <st-block> — print each constructor signature as state<TAB>type..., joining a wrapped
+# constructor line back onto one line.
+ve11_ctors() {
+  local st="$1" cur="" line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="$(ve11_trim "$line")"
+    if [[ "$line" =~ [.]St[.]s([0-9]+)[[:space:]]*: ]]; then
+      if [ -n "$cur" ]; then ve11_ctor_line "$cur"; fi
+      cur="$line"
+    elif [ -n "$cur" ] && [ -n "$line" ]; then
+      cur="$cur $line"
+    fi
+  done < <(printf '%s\n' "$st")
+  if [ -n "$cur" ]; then ve11_ctor_line "$cur"; fi
+}
+
+ve11_st_block() { # <machine> <dump>
+  ve11_block "^(private )?inductive VmErrorsProbeVE11[.]$1[.]St([ ]|\$)" "$2"
+}
+
+ve11_step_block() { # <machine> <dump>
+  local m="$1" dump="$2" b=""
+  b="$(ve11_block "^partial def VmErrorsProbeVE11[.]${m}[.]step[.]_unsafe_rec([ ]|\$)" "$dump")"
+  if [ -z "$b" ]; then
+    b="$(ve11_block "^(private )?def VmErrorsProbeVE11[.]${m}[.]step([ ]|\$)" "$dump")"
+  fi
+  printf '%s' "$b"
+}
+
+ve11_run_block() { # <machine> <dump>
+  ve11_block "^(private )?def VmErrorsProbeVE11[.]$1[.]run([ ]|\$)" "$2"
+}
+
+ve11_arm() { # <state> <step-block>
+  local state="$1" block="$2"
+  printf '%s\n' "$block" | awk -v state="$state" '
+    /^  \| / {
+      if ($0 ~ ("[.]St[.]" state "([ ]|$)")) { on = 1; print; next }
+      on = 0
+    }
+    on { print }
+  '
+}
+
+ve11_arm_vars() { # <state> <arm>
+  local state="$1" arm="$2" line rest vars
+  line="${arm%%$'\n'*}"
+  rest="${line#*| }"
+  case "$rest" in
+    *".St.${state} "*) vars="${rest#*.St.$state }" ;;
+    *) return 1 ;;
+  esac
+  case "$vars" in
+    *"=>"*) ;;
+    *) return 1 ;;
+  esac
+  vars="${vars%%=>*}"
+  vars="$(ve11_flat "$vars")"
+  [ -n "$vars" ] || return 1
+  printf '%s' "$vars"
+}
+
+ve11_arm_body() { # <arm>
+  local flat
+  flat="$(ve11_flat "$1")" || return 1
+  case "$flat" in
+    *" => "*) printf '%s' "${flat#* => }" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ve11_completion_ok <block> — CompletionOf has exactly the done and fail fields, in that order.
+ve11_completion_ok() {
+  local block="$1"
+  local -a fields=()
+  local -a want=(
+    "LeanIn.Async.CompletionOf.done : α → IO Unit"
+    "LeanIn.Async.CompletionOf.fail : ε → IO Unit"
+  )
+  mapfile -t fields < <(printf '%s\n' "$block" | awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    { line = trim($0) }
+    line == "fields:" { on = 1; next }
+    on && line == "constructor:" { on = 0; next }
+    on && line != "" { print line }
+  ')
+  [ "${#fields[@]}" -eq 2 ] || return 1
+  [ "${fields[0]}" = "${want[0]}" ] || return 1
+  [ "${fields[1]}" = "${want[1]}" ] || return 1
+}
+
+# ve11_state0_args_ok <machine> <flattened-body> <arg1> <arg2> — the St.s0 construction passes
+# exactly the two named arguments in field order.
+ve11_state0_args_ok() {
+  local m="$1" body="$2" a1="$3" a2="$4" target after argstr
+  local -a args=()
+  target="VmErrorsProbeVE11.$m.St.s0"
+  case "$body" in
+    *"$target "*) ;;
+    *) return 1 ;;
+  esac
+  after="${body#*"$target "}"
+  case "$after" in
+    *")"*) argstr="$(printf '%s' "$after" | cut -d')' -f1)" ;;
+    *) return 1 ;;
+  esac
+  read -r -a args <<<"$(ve11_trim "$argstr")"
+  [ "${#args[@]}" -eq 2 ] || return 1
+  [ "${args[0]}" = "$a1" ] && [ "${args[1]}" = "$a2" ] || return 1
+}
+
+# ve11_call_args <target> <flattened-text> — print each argument of the target application on its
+# own line, respecting balanced brace/paren groups.
+ve11_call_args() {
+  local target="$1" flat="$2"
+  printf '%s\n' "$flat" | awk -v target="$target" '
+    function skip_ws(s, i, n) { while (i <= n && substr(s, i, 1) == " ") i++; return i }
+    function skip_group(s, i, n, op, cl, depth, c) {
+      depth = 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == op) depth++
+        else if (c == cl) {
+          depth--
+          if (depth == 0) return i + 1
+        }
+        i++
+      }
+      return 0
+    }
+    {
+      s = $0; n = length(s); pos = 0; search = 1
+      while (search <= n) {
+        idx = index(substr(s, search), target)
+        if (idx == 0) break
+        cand = search + idx - 1
+        before = (cand > 1) ? substr(s, cand - 1, 1) : ""
+        after = substr(s, cand + length(target), 1)
+        if (before !~ /[A-Za-z0-9_.]/ && after !~ /[A-Za-z0-9_]/) { pos = cand; break }
+        search = cand + length(target)
+      }
+      if (pos == 0) exit 1
+      i = skip_ws(s, pos + length(target), n)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "{" || c == "(" || c == "[") {
+          cl = (c == "{") ? "}" : (c == "(") ? ")" : "]"
+          j = skip_group(s, i, n, c, cl)
+          if (j == 0) exit 2
+          print substr(s, i, j - i)
+          i = j
+        } else {
+          start = i
+          while (i <= n && substr(s, i, 1) != " ") i++
+          print substr(s, start, i - start)
+        }
+        i = skip_ws(s, i, n)
+      }
+    }
+  '
+}
+
+# ve11_run_ok <machine> <run-block> <conn-type> — the public runner keeps the completion parameter
+# with no AbortDestination parameter and seeds state 0 with __asyncDone and the unscoped destination.
+ve11_run_ok() {
+  local m="$1" block="$2" conn_ty="$3" flat prefix sigbody sig body
+  local -a parts=()
+  local done_ty="LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit"
+  flat="$(ve11_flat "$block")"
+  [ -n "$flat" ] || return 1
+  prefix="${flat%% : *}"
+  case "$prefix" in
+    "def VmErrorsProbeVE11.$m.run" | "private def VmErrorsProbeVE11.$m.run") ;;
+    *) return 1 ;;
+  esac
+  sigbody="${flat#* : }"
+  case "$sigbody" in
+    *" := "*) ;;
+    *) return 1 ;;
+  esac
+  sig="${sigbody%% := *}"
+  body="${sigbody#* := }"
+  mapfile -t parts < <(ve11_parts "$sig")
+  [ "${#parts[@]}" -eq 5 ] || return 1
+  [ "${parts[0]}" = "[LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError]" ] || return 1
+  [ "${parts[1]}" = "[LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]" ] || return 1
+  [ "${parts[2]}" = "$conn_ty" ] || return 1
+  [ "${parts[3]}" = "$done_ty" ] || return 1
+  [ "${parts[4]}" = "IO Unit" ] || return 1
+  case "$body" in
+    *"__asyncAbort"*) return 1 ;;
+    *"__asyncDone =>"*) ;;
+    *) return 1 ;;
+  esac
+  ve11_state0_args_ok "$m" "$body" "__asyncDone" "LeanIn.Async.AbortDestination.unscoped"
+}
+
+# ve11_abort_usage_ok <declaration-block> — __asyncAbort is never applied as a function and never
+# delivered to the typed fail channel or a directly failing completion record.
+ve11_abort_usage_ok() {
+  local block="$1"
+  if printf '%s\n' "$block" | grep -Eq '__asyncAbort[[:space:]]+[A-Za-z_(]'; then return 1; fi
+  if printf '%s\n' "$block" | grep -Eq '__asyncAbort[.]'; then return 1; fi
+  if printf '%s\n' "$block" | grep -Eq '__asyncDone[.]fail.*__asyncAbort'; then return 1; fi
+  if printf '%s\n' "$block" | grep -Eq 'fail := __asyncAbort|fail := fun [A-Za-z_][A-Za-z0-9_]* => __asyncAbort'; then return 1; fi
+}
+
+# ve11_st_step_ok <machine> <st-block> <step-block> — every generated state constructor carries
+# exactly one completion field and one abort-destination field in order; every step arm binds them
+# in field order; every in-step constructor jump passes both in field order.
+ve11_st_step_ok() {
+  local m="$1" st="$2" step="$3" ctline state ret done_ty abort_ty nparts nfields idx f arm_count
+  local -a parts=()
+  local -A counts=()
+  done_ty="LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit"
+  abort_ty="LeanIn.Async.AbortDestination"
+  while IFS= read -r ctline; do
+    [ -n "$ctline" ] || continue
+    IFS=$'\t' read -r -a parts <<<"$ctline"
+    state="${parts[0]}"
+    [ -n "$state" ] || return 1
+    [ -z "${counts[$state]+x}" ] || return 1
+    nparts=${#parts[@]}
+    [ "$nparts" -ge 4 ] || return 1
+    ret="${parts[$((nparts - 1))]}"
+    [ "$ret" = "VmErrorsProbeVE11.$m.St" ] || return 1
+    nfields=$((nparts - 2))
+    [ "$nfields" -ge 2 ] && [ "$nfields" -le 3 ] || return 1
+    [ "${parts[$((nparts - 3))]}" = "$done_ty" ] || return 1
+    [ "${parts[$((nparts - 2))]}" = "$abort_ty" ] || return 1
+    for ((idx = 1; idx <= nparts - 4; idx++)); do
+      f="${parts[$idx]}"
+      [ "$f" != "$done_ty" ] && [ "$f" != "$abort_ty" ] || return 1
+      [ "$f" = "VmErrorsProbeVE11.SessionError" ] || return 1
+    done
+    counts["$state"]="$nfields"
+  done < <(ve11_ctors "$st")
+  [ "${#counts[@]}" -ge 1 ] || return 1
+  case "$m" in
+    ve11Caller | ve11ThrowInTry | ve11CloseTail)
+      [ -n "${counts[s1]+x}" ] || return 1
+      ;;
+  esac
+  arm_count="$(printf '%s\n' "$step" | grep -Ec '^  \| .*[.]St[.]s[0-9]+ ' || true)"
+  [ "$arm_count" -eq "${#counts[@]}" ] || return 1
+  local arm vars body rest jstate jafter jargstr
+  local -a varr=() jargs=()
+  for state in "${!counts[@]}"; do
+    arm="$(ve11_arm "$state" "$step")"
+    [ -n "$arm" ] || return 1
+    vars="$(ve11_arm_vars "$state" "$arm")" || return 1
+    read -r -a varr <<<"$vars"
+    [ "${#varr[@]}" -eq "${counts[$state]}" ] || return 1
+    [ "${varr[${#varr[@]}-2]}" = "__asyncDone" ] || return 1
+    [ "${varr[${#varr[@]}-1]}" = "__asyncAbort" ] || return 1
+    if [ "${counts[$state]}" -eq 3 ]; then
+      [ "${varr[0]}" != "__asyncDone" ] && [ "${varr[0]}" != "__asyncAbort" ] || return 1
+    fi
+    body="$(ve11_arm_body "$arm")" || return 1
+    rest="$body"
+    while [[ "$rest" == *".St."* ]]; do
+      rest="${rest#*".St."}"
+      jstate="${rest%% *}"
+      [[ "$jstate" =~ ^s[0-9]+$ ]] || return 1
+      [ -n "${counts[$jstate]+x}" ] || return 1
+      jafter="${rest#"$jstate"}"
+      case "$jafter" in
+        *")"*) jargstr="$(printf '%s' "$jafter" | cut -d')' -f1)" ;;
+        *) return 1 ;;
+      esac
+      read -r -a jargs <<<"$(ve11_trim "$jargstr")"
+      [ "${#jargs[@]}" -eq "${counts[$jstate]}" ] || return 1
+      [ "${jargs[${#jargs[@]}-2]}" = "__asyncDone" ] || return 1
+      [ "${jargs[${#jargs[@]}-1]}" = "__asyncAbort" ] || return 1
+      rest="${jafter#*")"}"
+    done
+  done
+}
+
+# ve11_caller_step_ok <step-block> — ve11Caller state 0 invokes ve11Callee.runWithAbort, passes a
+# typed completion record whose fail slot jumps to the catch state carrying the typed error and the
+# caller's completion and abort fields, and passes the caller's __asyncAbort as the final argument.
+ve11_caller_step_ok() {
+  local step="$1" arm body target rec done_part fail_part err expr c
+  local -a args=()
+  arm="$(ve11_arm s0 "$step")"
+  [ -n "$arm" ] || return 1
+  body="$(ve11_arm_body "$arm")" || return 1
+  if printf '%s\n' "$body" | grep -Eq 'VmErrorsProbeVE11[.]ve11Callee[.]run([^A-Za-z0-9_]|$)'; then
+    return 1
+  fi
+  target="VmErrorsProbeVE11.ve11Callee.runWithAbort"
+  case "$body" in
+    *"$target "*) ;;
+    *) return 1 ;;
+  esac
+  mapfile -t args < <(ve11_call_args "$target" "$body") || return 1
+  [ "${#args[@]}" -eq 3 ] || return 1
+  c="${args[0]}"
+  [[ "$c" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  [ "$c" != "__asyncAbort" ] && [ "$c" != "__asyncDone" ] || return 1
+  [ "${args[2]}" = "__asyncAbort" ] || return 1
+  rec="${args[1]}"
+  case "$rec" in
+    "{ done := "*" }"*) ;;
+    *) return 1 ;;
+  esac
+  case "$rec" in
+    *", fail := fun "*) ;;
+    *) return 1 ;;
+  esac
+  done_part="${rec%%", fail := fun "*}"
+  fail_part="${rec#*", fail := fun "}"
+  case "$done_part" in
+    "{ done := "*) ;;
+    *) return 1 ;;
+  esac
+  case "$fail_part" in
+    *" }") fail_part="${fail_part%" }"}" ;;
+    *) return 1 ;;
+  esac
+  case "$fail_part" in
+    *" => "*) ;;
+    *) return 1 ;;
+  esac
+  err="${fail_part%% => *}"
+  expr="${fail_part#* => }"
+  [[ "$err" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  [ "$err" != "__asyncDone" ] && [ "$err" != "__asyncAbort" ] || return 1
+  if printf '%s\n' "$expr" | grep -Eq '__asyncDone[.]fail'; then return 1; fi
+  printf '%s\n' "$expr" | grep -Eq "^VmErrorsProbeVE11[.]ve11Caller[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* \(VmErrorsProbeVE11[.]ve11Caller[.]St[.]s1 ${err} __asyncDone __asyncAbort\)\$"
+}
+
+# ve11_throw_step_ok <step-block> — ve11ThrowInTry state 0 jumps to its catch state carrying
+# SessionError.failed instead of emitting __asyncDone.fail directly.
+ve11_throw_step_ok() {
+  local step="$1" arm body
+  arm="$(ve11_arm s0 "$step")"
+  [ -n "$arm" ] || return 1
+  body="$(ve11_arm_body "$arm")" || return 1
+  if printf '%s\n' "$body" | grep -Eq '__asyncDone[.]fail'; then return 1; fi
+  printf '%s\n' "$body" | grep -Eq "^VmErrorsProbeVE11[.]ve11ThrowInTry[.]step([.]_unsafe_rec)? [A-Za-z_][A-Za-z0-9_]* \(VmErrorsProbeVE11[.]ve11ThrowInTry[.]St[.]s1 VmErrorsProbeVE11[.]SessionError[.]failed __asyncDone __asyncAbort\)\$"
+}
+
+# ve11_close_step_ok <step-block> — both close-tail branches fail directly with the typed
+# constructors while the catch state is present but unreached from state 0.
+ve11_close_step_ok() {
+  local step="$1" arm catch_arm body count
+  arm="$(ve11_arm s0 "$step")"
+  catch_arm="$(ve11_arm s1 "$step")"
+  [ -n "$arm" ] && [ -n "$catch_arm" ] || return 1
+  body="$(ve11_arm_body "$arm")" || return 1
+  case "$body" in
+    *"__asyncDone.fail VmErrorsProbeVE11.SessionError.failed"*) ;;
+    *) return 1 ;;
+  esac
+  case "$body" in
+    *"__asyncDone.fail VmErrorsProbeVE11.SessionError.other"*) ;;
+    *) return 1 ;;
+  esac
+  count="$(printf '%s\n' "$body" | grep -o '__asyncDone[.]fail' | wc -l | tr -d ' ')"
+  [ "$count" -eq 2 ] || return 1
+  case "$body" in
+    *".St.s1"* | *"__asyncAbort"* | *"ve11CloseTail.step"*) return 1 ;;
+  esac
+}
+
+# ve11_dump_ok <dump> — the generated-declaration detector for the VE11 relations.
+ve11_dump_ok() {
+  local dump="$1" comp st step run m
+  local -a machines=(ve11Callee ve11Caller ve11ThrowInTry ve11CloseTail ve11Private)
+  local -A conn=(
+    [ve11Callee]=Unit
+    [ve11Caller]=Unit
+    [ve11ThrowInTry]=Unit
+    [ve11CloseTail]=LeanIn.Runtime.Conn
+    [ve11Private]=Unit
+  )
+  comp="$(ve11_block '^structure LeanIn[.]Async[.]CompletionOf([ ]|$)' "$dump")"
+  [ -n "$comp" ] || return 1
+  ve11_completion_ok "$comp" || return 1
+  for m in "${machines[@]}"; do
+    st="$(ve11_st_block "$m" "$dump")"
+    step="$(ve11_step_block "$m" "$dump")"
+    run="$(ve11_run_block "$m" "$dump")"
+    [ -n "$st" ] && [ -n "$step" ] && [ -n "$run" ] || return 1
+    ve11_st_step_ok "$m" "$st" "$step" || return 1
+    ve11_run_ok "$m" "$run" "${conn[$m]}" || return 1
+    ve11_abort_usage_ok "$step" || return 1
+    ve11_abort_usage_ok "$run" || return 1
+  done
+  ve11_caller_step_ok "$(ve11_step_block ve11Caller "$dump")" || return 1
+  ve11_throw_step_ok "$(ve11_step_block ve11ThrowInTry "$dump")" || return 1
+  ve11_close_step_ok "$(ve11_step_block ve11CloseTail "$dump")" || return 1
+}
+
+# ve11_dump_diagnose <dump> — name the missing relations observed in a failing generated dump.
+ve11_dump_diagnose() {
+  local dump="$1"
+  if ! printf '%s\n' "$dump" | grep -q '__asyncAbort'; then
+    printf '%s\n' "missing __asyncAbort : LeanIn.Async.AbortDestination state field"
+  fi
+  if printf '%s\n' "$dump" | grep -Eq 'VmErrorsProbeVE11[.]ve11Callee[.]run([^A-Za-z0-9_]|$)' &&
+    ! printf '%s\n' "$dump" | grep -q 've11Callee.runWithAbort'; then
+    printf '%s\n' "direct call to ve11Callee.run instead of ve11Callee.runWithAbort"
+  fi
+  if ! printf '%s\n' "$dump" | grep -q 'AbortDestination.unscoped'; then
+    printf '%s\n' "absent AbortDestination.unscoped seed in public run"
+  fi
+}
+
+# ve11_check_record <name> <surface-output> — print the flattened '#check <name>' record.
+ve11_check_record() {
+  local name="$1" out="$2"
+  printf '%s\n' "$out" | awk -v name="$name" '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function flush() { if (on) { print buf; on = 0; buf = "" } }
+    {
+      raw = $0; line = trim(raw)
+      if (on) {
+        if (raw ~ /^[ \t]/) { buf = buf " " line; next }
+        else flush()
+      }
+      if (index(raw, name " ") == 1) { on = 1; buf = line; next }
+    }
+    END { flush() }
+  '
+}
+
+# ve11_run_with_abort_ok <machine> <block> <conn-type> <visibility> — a generated runWithAbort has
+# the two raise instances, the completion parameter, the abort-destination parameter, the expected
+# visibility, and seeds state 0 with __asyncDone then __asyncAbort.
+ve11_run_with_abort_ok() {
+  local m="$1" block="$2" conn_ty="$3" vis="$4" flat prefix sigbody sig body flat_sig
+  local -a parts=()
+  local done_ty="LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit"
+  flat="$(ve11_flat "$block")"
+  [ -n "$flat" ] || return 1
+  prefix="${flat%% : *}"
+  case "$vis:$prefix" in
+    "public:def VmErrorsProbeVE11.$m.runWithAbort") ;;
+    "private:private def VmErrorsProbeVE11.$m.runWithAbort") ;;
+    *) return 1 ;;
+  esac
+  sigbody="${flat#* : }"
+  case "$sigbody" in
+    *" := "*) ;;
+    *) return 1 ;;
+  esac
+  sig="${sigbody%% := *}"
+  body="${sigbody#* := }"
+  mapfile -t parts < <(ve11_parts "$sig")
+  [ "${#parts[@]}" -eq 6 ] || return 1
+  [ "${parts[0]}" = "[LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError]" ] || return 1
+  [ "${parts[1]}" = "[LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]" ] || return 1
+  [ "${parts[2]}" = "$conn_ty" ] || return 1
+  [ "${parts[3]}" = "$done_ty" ] || return 1
+  [ "${parts[4]}" = "LeanIn.Async.AbortDestination" ] || return 1
+  [ "${parts[5]}" = "IO Unit" ] || return 1
+  case "$body" in
+    *"__asyncDone __asyncAbort =>"*) ;;
+    *) return 1 ;;
+  esac
+  case "$body" in
+    *"AbortDestination.unscoped"*) return 1 ;;
+  esac
+  ve11_abort_usage_ok "$block" || return 1
+  ve11_state0_args_ok "$m" "$body" "__asyncDone" "__asyncAbort"
+}
+
+# ve11_surface_ok <surface-output> — the surface module's #print/#check output establishes the
+# AbortDestination abbrev, the unscoped destination's type, the runner signatures, and each
+# machine's runWithAbort signature and state-0 construction.
+ve11_surface_ok() {
+  local out="$1" block flat m check rec conn_binder
+  local -a machines=(ve11Caller ve11Callee ve11ThrowInTry ve11CloseTail)
+  block="$(ve11_block '^@.*def LeanIn[.]Async[.]AbortDestination([ ]|$)' "$out")"
+  [ -n "$block" ] || return 1
+  flat="$(ve11_flat "$block")"
+  case "$flat" in
+    *"[reducible"*"def LeanIn.Async.AbortDestination : Type := IO.Error → IO Unit"*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$out" | grep -Fxq 'LeanIn.Async.AbortDestination.unscoped : LeanIn.Async.AbortDestination' ||
+    return 1
+  rec="$(ve11_check_record "VmErrorsProbeVE11.ve11Caller.run" "$out")"
+  [ "$rec" = "VmErrorsProbeVE11.ve11Caller.run [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] (c : Unit) (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) : IO Unit" ] ||
+    return 1
+  for m in "${machines[@]}"; do
+    case "$m" in
+      ve11CloseTail) conn_binder="(c : LeanIn.Runtime.Conn)" ;;
+      ve11ThrowInTry) conn_binder="(u : Unit)" ;;
+      *) conn_binder="(c : Unit)" ;;
+    esac
+    check="VmErrorsProbeVE11.$m.runWithAbort [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] $conn_binder (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) (__asyncAbort : LeanIn.Async.AbortDestination) : IO Unit"
+    rec="$(ve11_check_record "VmErrorsProbeVE11.$m.runWithAbort" "$out")"
+    [ "$rec" = "$check" ] || return 1
+    block="$(ve11_block "^(private )?def VmErrorsProbeVE11[.]${m}[.]runWithAbort([ ]|\$)" "$out")"
+    [ -n "$block" ] || return 1
+    case "$m" in
+      ve11CloseTail) conn="LeanIn.Runtime.Conn" ;;
+      *) conn="Unit" ;;
+    esac
+    ve11_run_with_abort_ok "$m" "$block" "$conn" "public" || return 1
+  done
+  block="$(ve11_block '^(private )?def VmErrorsProbeVE11[.]ve11Private[.]runWithAbort([ ]|$)' "$out")"
+  [ -n "$block" ] || return 1
+  ve11_run_with_abort_ok ve11Private "$block" Unit private || return 1
+}
+
+ve11_detector_controls() {
+  local good near checks=0
+  good="$(sed 's/@STEP@/step/g' <<'EOF'
+structure LeanIn.Async.CompletionOf (ε α : Type) : Type
+number of parameters: 2
+fields:
+  LeanIn.Async.CompletionOf.done : α → IO Unit
+  LeanIn.Async.CompletionOf.fail : ε → IO Unit
+constructor:
+  LeanIn.Async.CompletionOf.mk {ε α : Type} (done : α → IO Unit) (fail : ε → IO Unit) : LeanIn.Async.CompletionOf ε α
+inductive VmErrorsProbeVE11.ve11Callee.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11Callee.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Callee.St
+def VmErrorsProbeVE11.ve11Callee.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Callee.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone __asyncAbort => do
+    __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+    pure ()
+def VmErrorsProbeVE11.ve11Callee.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Callee.@STEP@ c
+    (VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+inductive VmErrorsProbeVE11.ve11Caller.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11Caller.St.s1 : VmErrorsProbeVE11.SessionError → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Caller.St
+VmErrorsProbeVE11.ve11Caller.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Caller.St
+partial def VmErrorsProbeVE11.ve11Caller.@STEP@._unsafe_rec : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Caller.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Caller.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
+    let _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone __asyncAbort =>
+    VmErrorsProbeVE11.ve11Callee.runWithAbort c
+      {
+        done := fun v => do
+          __asyncDone.done ()
+          pure (),
+        fail := fun __asyncFail1 =>
+          VmErrorsProbeVE11.ve11Caller.@STEP@._unsafe_rec c
+            (VmErrorsProbeVE11.ve11Caller.St.s1 __asyncFail1 __asyncDone __asyncAbort) }
+      __asyncAbort
+def VmErrorsProbeVE11.ve11Caller.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Caller.@STEP@ c
+    (VmErrorsProbeVE11.ve11Caller.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+inductive VmErrorsProbeVE11.ve11ThrowInTry.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11ThrowInTry.St.s1 : VmErrorsProbeVE11.SessionError → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11ThrowInTry.St
+VmErrorsProbeVE11.ve11ThrowInTry.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11ThrowInTry.St
+partial def VmErrorsProbeVE11.ve11ThrowInTry.@STEP@._unsafe_rec : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11ThrowInTry.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    u st =>
+  match st with
+  | VmErrorsProbeVE11.ve11ThrowInTry.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
+    let _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone __asyncAbort =>
+    VmErrorsProbeVE11.ve11ThrowInTry.@STEP@._unsafe_rec u
+      (VmErrorsProbeVE11.ve11ThrowInTry.St.s1 VmErrorsProbeVE11.SessionError.failed __asyncDone __asyncAbort)
+def VmErrorsProbeVE11.ve11ThrowInTry.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    u __asyncDone =>
+  VmErrorsProbeVE11.ve11ThrowInTry.@STEP@ u
+    (VmErrorsProbeVE11.ve11ThrowInTry.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+inductive VmErrorsProbeVE11.ve11CloseTail.St : Type
+number of parameters: 0
+constructors:
+VmErrorsProbeVE11.ve11CloseTail.St.s1 : VmErrorsProbeVE11.SessionError → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11CloseTail.St
+VmErrorsProbeVE11.ve11CloseTail.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11CloseTail.St
+def VmErrorsProbeVE11.ve11CloseTail.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    LeanIn.Runtime.Conn → VmErrorsProbeVE11.ve11CloseTail.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11CloseTail.St.s1 __asyncErr1 __asyncDone __asyncAbort =>
+    have _observed := __asyncErr1;
+    do
+    __asyncDone.done ()
+    pure ()
+  | VmErrorsProbeVE11.ve11CloseTail.St.s0 __asyncDone __asyncAbort => do
+    let accepted ← LeanIn.Runtime.Io.closeRaw c
+    if accepted = true then do
+        __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+        pure ()
+      else do
+        __asyncDone.fail VmErrorsProbeVE11.SessionError.other
+        pure ()
+def VmErrorsProbeVE11.ve11CloseTail.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    LeanIn.Runtime.Conn → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11CloseTail.@STEP@ c
+    (VmErrorsProbeVE11.ve11CloseTail.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+private inductive VmErrorsProbeVE11.ve11Private.St : Type
+number of parameters: 0
+constructors:
+_private.VmErrorsProbeVE11.0.VmErrorsProbeVE11.ve11Private.St.s0 : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → LeanIn.Async.AbortDestination → VmErrorsProbeVE11.ve11Private.St
+private def VmErrorsProbeVE11.ve11Private.@STEP@ : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] → Unit → VmErrorsProbeVE11.ve11Private.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c st =>
+  match st with
+  | VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone __asyncAbort => do
+    __asyncDone.fail VmErrorsProbeVE11.SessionError.failed
+    pure ()
+private def VmErrorsProbeVE11.ve11Private.run : [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] →
+  [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError] →
+    Unit → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise VmErrorsProbeVE11.SessionError] [LeanIn.Runtime.OutOfRaise VmErrorsProbeVE11.SessionError]
+    c __asyncDone =>
+  VmErrorsProbeVE11.ve11Private.@STEP@ c
+    (VmErrorsProbeVE11.ve11Private.St.s0 __asyncDone LeanIn.Async.AbortDestination.unscoped)
+EOF
+)"
+  ve11_dump_ok "$good" ||
+    setup_error "VE11: the detector rejected a well-formed generated dump" \
+      "the detector's own control, not the VE11 Then"
+
+  # Missing __asyncAbort field on a state constructor.
+  near="$(printf '%s\n' "$good" | sed '/^VmErrorsProbeVE11\.ve11Callee\.St\.s0 : /s/ → LeanIn\.Async\.AbortDestination//')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a state constructor missing the abort-destination field" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Wrong __asyncAbort field type.
+  near="$(printf '%s\n' "$good" | sed '/^VmErrorsProbeVE11\.ve11Callee\.St\.s0 : /s/LeanIn\.Async\.AbortDestination/VmErrorsProbeVE11.SessionError/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a state constructor with the abort-destination field mistyped" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Wrong field order in a state constructor.
+  near="$(printf '%s\n' "$good" | sed 's/^\(VmErrorsProbeVE11\.ve11Callee\.St\.s0 : \)LeanIn\.Async\.CompletionOf VmErrorsProbeVE11\.SessionError Unit → LeanIn\.Async\.AbortDestination/\1LeanIn.Async.AbortDestination → LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a state constructor with the completion and abort fields reordered" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # State pattern binding the two fields in the wrong order.
+  near="$(printf '%s\n' "$good" | sed 's/^  | VmErrorsProbeVE11\.ve11Caller\.St\.s0 __asyncDone __asyncAbort =>/  | VmErrorsProbeVE11.ve11Caller.St.s0 __asyncAbort __asyncDone =>/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a state pattern binding the completion and abort fields out of order" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # CompletionOf with a third field.
+  near="$(printf '%s\n' "$good" | sed '/^  LeanIn\.Async\.CompletionOf\.fail : /a\  LeanIn.Async.CompletionOf.abort : ε → IO Unit')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a CompletionOf with a third field" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # CompletionOf with the done and fail fields swapped.
+  near="$(printf '%s\n' "$good" | awk '/^  LeanIn\.Async\.CompletionOf\.done : /{d=$0; next} /^  LeanIn\.Async\.CompletionOf\.fail : /{print $0; print d; next} {print}')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a CompletionOf with the done and fail fields swapped" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Callee invoked through run instead of runWithAbort.
+  near="$(printf '%s\n' "$good" | sed 's/VmErrorsProbeVE11\.ve11Callee\.runWithAbort/VmErrorsProbeVE11.ve11Callee.run/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a callee call through run instead of runWithAbort" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # runWithAbort call with no caller's __asyncAbort argument.
+  near="$(printf '%s\n' "$good" | sed '/^      __asyncAbort$/d')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a runWithAbort call with no abort-destination argument" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # runWithAbort call substituting the unscoped destination for the caller's __asyncAbort.
+  near="$(printf '%s\n' "$good" | sed 's/^      __asyncAbort$/      LeanIn.Async.AbortDestination.unscoped/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a runWithAbort call substituting the unscoped destination" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Public run without the unscoped seed.
+  near="$(printf '%s\n' "$good" | sed 's/VmErrorsProbeVE11\.ve11Callee\.St\.s0 __asyncDone LeanIn\.Async\.AbortDestination\.unscoped/VmErrorsProbeVE11.ve11Callee.St.s0 __asyncDone __asyncAbort/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a public run without the unscoped seed" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # __asyncAbort applied as a function in a step.
+  near="$(printf '%s\n' "$good" | sed '0,/^    __asyncDone\.fail VmErrorsProbeVE11\.SessionError\.failed$/s//    __asyncAbort VmErrorsProbeVE11.SessionError.failed/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted an __asyncAbort applied as a function in a step" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Close-tail branch jumping to the catch state.
+  near="$(printf '%s\n' "$good" | sed 's/^        __asyncDone\.fail VmErrorsProbeVE11\.SessionError\.other$/        VmErrorsProbeVE11.ve11CloseTail.step._unsafe_rec c (VmErrorsProbeVE11.ve11CloseTail.St.s1 VmErrorsProbeVE11.SessionError.other __asyncDone __asyncAbort)/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a close-tail branch jumping to the catch state" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  # Close-tail branch failing without the typed error.
+  near="$(printf '%s\n' "$good" | sed 's/^        __asyncDone\.fail VmErrorsProbeVE11\.SessionError\.other$/        __asyncDone.fail ()/')"
+  if ve11_dump_ok "$near"; then
+    setup_error "VE11: the detector accepted a close-tail branch failing without the typed error" \
+      "the detector's own control, not the VE11 Then"
+  fi
+  checks=14
+  printf 'VE11 control: the detector accepted a well-formed generated dump and rejected %s near misses: missing, mistyped or reordered abort-destination field, out-of-order state pattern bind, a third or swapped CompletionOf field, ve11Callee.run instead of runWithAbort, a runWithAbort call omitting or substituting the caller abort, a public run without the unscoped seed, an applied __asyncAbort in a step, and close-tail branches jumping to catch or failing without the typed error\n' "$checks"
+}
+
+ve11_emit_decls() {
+  cat <<'LEAN'
+public section
+
+namespace VmErrorsProbeVE11
+
+inductive SessionError where
+  | failed
+  | other
+
+instance : LeanIn.Runtime.IntoRaise SessionError where
+  ofIOError _ := .other
+
+instance : LeanIn.Runtime.OutOfRaise SessionError where
+  toIOError
+    | .failed => .userError "SessionError.failed"
+    | .other => .userError "SessionError.other"
+
+async def ve11Callee (c : Unit) : Unit raises SessionError := do
+  throw SessionError.failed
+
+async def ve11Caller (c : Unit) : Unit raises SessionError := do
+  try
+    await (ve11Callee.run c)
+    return ()
+  catch e =>
+    let _observed := e
+    return ()
+
+async def ve11ThrowInTry (u : Unit) : Unit raises SessionError := do
+  try
+    throw SessionError.failed
+  catch e =>
+    let _observed := e
+    return ()
+
+async def ve11CloseTail (c : LeanIn.Runtime.Conn) : Unit raises SessionError := do
+  try
+    let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+    if accepted then
+      throw SessionError.failed
+    else
+      throw SessionError.other
+  catch e =>
+    let _observed := e
+    return ()
+
+private async def ve11Private (c : Unit) : Unit raises SessionError := do
+  throw SessionError.failed
+
+end VmErrorsProbeVE11
+
+end
+LEAN
+}
+
+check_ve11() {
+  local status=0 dump_out="" surface_out="" vis_out="" m
+  local dump_file="$tmp/VmErrorsProbeVE11.lean"
+  local surface_file="$tmp/VmErrorsProbeVE11Surface.lean"
+  local vis_file="$tmp/VmErrorsProbeVE11Visibility.lean"
+
+  ve11_detector_controls
+  build_library VE11
+
+  {
+    printf '%s\n' 'module' '' 'public import LeanIn' 'public import LeanIn.Async' ''
+    ve11_emit_decls
+    printf '%s\n' \
+      '#print LeanIn.Async.CompletionOf' \
+      '#print VmErrorsProbeVE11.ve11Callee.St' \
+      '#print VmErrorsProbeVE11.ve11Callee.step' \
+      '#print VmErrorsProbeVE11.ve11Callee.run' \
+      '#print VmErrorsProbeVE11.ve11Caller.St' \
+      '#print VmErrorsProbeVE11.ve11Caller.step' \
+      '#print VmErrorsProbeVE11.ve11Caller.step._unsafe_rec' \
+      '#print VmErrorsProbeVE11.ve11Caller.run' \
+      '#print VmErrorsProbeVE11.ve11ThrowInTry.St' \
+      '#print VmErrorsProbeVE11.ve11ThrowInTry.step' \
+      '#print VmErrorsProbeVE11.ve11ThrowInTry.step._unsafe_rec' \
+      '#print VmErrorsProbeVE11.ve11ThrowInTry.run' \
+      '#print VmErrorsProbeVE11.ve11CloseTail.St' \
+      '#print VmErrorsProbeVE11.ve11CloseTail.step' \
+      '#print VmErrorsProbeVE11.ve11CloseTail.run' \
+      '#print VmErrorsProbeVE11.ve11Private.St' \
+      '#print VmErrorsProbeVE11.ve11Private.step' \
+      '#print VmErrorsProbeVE11.ve11Private.run'
+  } >"$dump_file"
+
+  status=0
+  dump_out="$(timeout "$build_watchdog_seconds" lake env lean -R "$tmp" \
+    -o "$tmp/VmErrorsProbeVE11.olean" "$dump_file" 2>&1)" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "VE11: the temporary dump module elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "VE11 Then: the temporary dump module did not elaborate against the public async def surface" \
+      "$(tail -n 60 <<<"$dump_out")"
+  fi
+  if ! ve11_dump_ok "$dump_out"; then
+    local -a diag=()
+    mapfile -t diag < <(ve11_dump_diagnose "$dump_out")
+    if [ "${#diag[@]}" -eq 0 ]; then
+      diag=("the generated declaration structure does not satisfy the VE11 relations")
+    fi
+    then_failed "VE11 Then: the generated declarations do not carry the distinct abort-destination relations" \
+      "${diag[@]}" \
+      "generated declaration dump:" \
+      "$dump_out"
+  fi
+  printf 'VE11 dump ok: every generated state constructor carries __asyncDone and __asyncAbort; state patterns and jumps bind and pass them in field order; the direct call invokes ve11Callee.runWithAbort with the caller abort and catch-state fail route; the typed throw jumps to catch; the close-tail branches fail directly with the typed errors; public run keeps one CompletionOf parameter and seeds the unscoped destination; CompletionOf keeps done and fail\n'
+
+  {
+    printf '%s\n' 'module' '' 'public import LeanIn' 'public import LeanIn.Async' ''
+    ve11_emit_decls
+    printf '%s\n' \
+      '#print LeanIn.Async.AbortDestination' \
+      '#check (LeanIn.Async.AbortDestination.unscoped : LeanIn.Async.AbortDestination)' \
+      'example : LeanIn.Async.AbortDestination = (IO.Error → IO Unit) := rfl' \
+      '#check VmErrorsProbeVE11.ve11Caller.run' \
+      'example : (c : Unit) → (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) → IO Unit := VmErrorsProbeVE11.ve11Caller.run' \
+      'example : (c : Unit) → (__asyncDone : LeanIn.Async.CompletionOf VmErrorsProbeVE11.SessionError Unit) → (__asyncAbort : LeanIn.Async.AbortDestination) → IO Unit := VmErrorsProbeVE11.ve11Caller.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11Callee.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11Caller.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11ThrowInTry.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11CloseTail.runWithAbort' \
+      '#print VmErrorsProbeVE11.ve11Callee.runWithAbort' \
+      '#print VmErrorsProbeVE11.ve11Caller.runWithAbort' \
+      '#print VmErrorsProbeVE11.ve11ThrowInTry.runWithAbort' \
+      '#print VmErrorsProbeVE11.ve11CloseTail.runWithAbort' \
+      '#print VmErrorsProbeVE11.ve11Private.runWithAbort'
+  } >"$surface_file"
+
+  status=0
+  surface_out="$(timeout "$build_watchdog_seconds" lake env lean "$surface_file" 2>&1)" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "VE11: the surface module elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "VE11 Then: the surface module did not elaborate the AbortDestination and runWithAbort surface" \
+      "$(tail -n 60 <<<"$surface_out")"
+  fi
+  if ! ve11_surface_ok "$surface_out"; then
+    then_failed "VE11 Then: the surface declarations do not carry the AbortDestination abbrev, the unscoped destination, or the runWithAbort signatures and state-0 seeds" \
+      "surface output (tail): $(tail -n 80 <<<"$surface_out")"
+  fi
+  printf 'VE11 surface ok: AbortDestination is the abbrev IO.Error → IO Unit, AbortDestination.unscoped has type AbortDestination, and each runWithAbort carries both raise instances, the completion and abort parameters, and passes __asyncDone then __asyncAbort to state 0\n'
+
+  {
+    printf '%s\n' 'module' '' 'public import VmErrorsProbeVE11' '' 'public section' ''
+    printf '%s\n' \
+      '#check VmErrorsProbeVE11.ve11Caller.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11Callee.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11ThrowInTry.runWithAbort' \
+      '#check VmErrorsProbeVE11.ve11CloseTail.runWithAbort' \
+      '' \
+      '/--' \
+      'error: Unknown identifier `VmErrorsProbeVE11.ve11Private.runWithAbort`' \
+      '-/' \
+      '#guard_msgs in' \
+      '#check VmErrorsProbeVE11.ve11Private.runWithAbort' \
+      '' \
+      'end'
+  } >"$vis_file"
+
+  status=0
+  vis_out="$(LEAN_PATH="$tmp${LEAN_PATH:+:$LEAN_PATH}" timeout "$build_watchdog_seconds" \
+    lake env lean "$vis_file" 2>&1)" || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "VE11: the visibility module elaboration did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    then_failed "VE11 Then: the importing visibility module did not elaborate with the expected unknown-identifier refusal for the private runWithAbort" \
+      "$(tail -n 40 <<<"$vis_out")"
+  fi
+  for m in ve11Callee ve11Caller ve11ThrowInTry ve11CloseTail; do
+    if ! printf '%s\n' "$vis_out" | grep -Eq "^VmErrorsProbeVE11[.]${m}[.]runWithAbort \["; then
+      then_failed "VE11 Then: the importing module did not see the public runWithAbort of $m" \
+        "visibility output: $(tail -n 40 <<<"$vis_out")"
+    fi
+  done
+  printf 'VE11 ok: every generated state threads __asyncDone and __asyncAbort; the direct call inherits the caller abort through runWithAbort; typed raises jump to catch; close-tail throws stay direct; public run seeds the unscoped destination; CompletionOf keeps done and fail; public runWithAbort is accessible from an importing module and the private one is refused as an unknown identifier\n'
+}
+
 case "$scenario" in
   VE1) check_ve1 ;;
   VE2) check_ve2 ;;
@@ -1057,4 +2027,5 @@ case "$scenario" in
   VE5) check_ve5 ;;
   VE6) check_ve6 ;;
   VE7) check_ve7 ;;
+  VE11) check_ve11 ;;
 esac
