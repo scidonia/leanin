@@ -4,7 +4,17 @@
 #   nix develop -c bash tests/queue-scaling.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
-lake build queueScaling >/dev/null || { echo "queue-scaling: setup: build failed"; exit 2; }
+# Capture the build's combined output on failure: this Lake version prints errors to stdout,
+# and discarding it (>/dev/null) made CI setup failures undiagnosable (#203). The retry policy
+# in ci.yml absorbs a first-attempt setup failure; this fixture still says why when both fail.
+lake_build_log=$(mktemp)
+if ! lake build queueScaling >"$lake_build_log" 2>&1; then
+  echo "queue-scaling: setup: build failed; lake output follows:"
+  cat "$lake_build_log"
+  rm -f "$lake_build_log"
+  exit 2
+fi
+rm -f "$lake_build_log"
 out=$(lake exe queueScaling)
 status=$?
 echo "$out"

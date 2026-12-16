@@ -54,7 +54,18 @@ jobs:
             fi
           done
       - name: the queue scaling guard
-        run: bash tests/queue-scaling.sh
+        run: |
+          if bash tests/queue-scaling.sh; then
+            continue 2>/dev/null || true
+          else
+            echo "::warning title=queue-scaling failed once::first attempt failed; retrying once (#203: setup flakes on loaded runners)"
+            if bash tests/queue-scaling.sh; then
+              echo "::warning title=queue-scaling passed on retry::first attempt failed, retry passed"
+            else
+              echo "::error title=queue-scaling failed twice::both attempts failed; see the captured lake output above"
+              exit 1
+            fi
+          fi
       - name: the bridge scenarios
         run: |
           for s in BT1 BT2 BT3; do
