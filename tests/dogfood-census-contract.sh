@@ -181,7 +181,7 @@ fi
 
 # --- Pinned totals -----------------------------------------------------------------------------------------
 check_equal "total M1" "$total_m1" 126
-check_equal "total M2" "$total_m2" 114
+check_equal "total M2" "$total_m2" 123
 check_equal "total M3a" "$total_m3a" 485
 check_equal "total M3b" "$total_m3b" 228
 
