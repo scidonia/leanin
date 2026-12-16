@@ -415,6 +415,7 @@ classifier and has no declaration.
 
 | Name | Class | Route |
 | --- | --- | --- |
+| `LeanIn.Runtime.Pinned.attachLane` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
 | `LeanIn.Runtime.Pinned.await` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
 | `LeanIn.Runtime.Pinned.awaitShared` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |
 | `LeanIn.Runtime.Pinned.bind` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |

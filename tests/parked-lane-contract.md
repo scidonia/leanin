@@ -11,19 +11,22 @@ returns `.offered ticket` or `.closed`; `Home.close` stops acceptance and drains
 as a typed `userError` carrying the supplied reason, and exits `.cancelled reason`. Every accepted item has one
 first-wins completion path whose settled value is stable across repeated awaits.
 
-This page pins two public-boundary scenarios over the `controls --parked-lane <scenario>` record mode: PK1 —
-repeated park, execute, return, re-arm and typed exit on one lane — and PK3 — close drain, cancellation typed
-exit, and exactly-once ticket settlement.
+This page pins three public-boundary scenarios over the `controls --parked-lane <scenario>` record mode: PK1 —
+repeated park, execute, return, re-arm and typed exit on one lane; PK2 — one-read-at-a-time and captured-route
+owner checks through the attach loop, with a `Pinned`-body `Pinned.attachLane` owner attach; and PK3 — close
+drain, cancellation typed exit, and exactly-once ticket settlement.
 
 ## Interface boundary
 
 Every scenario drives the public `LeanIn.Runtime.ParkedLane` surface through the public `controls` executable's
 `--parked-lane <scenario>` mode: `Home.new`, `Home.offer`, `Home.tryOffer`, `Home.close`, `Home.cancel`,
 `Ticket.await`, `attach`, `Lane.awaitExit`, the stop handle (`Task.Task Unit`) passed to the attached step, and
-the public `Exit`/`Step`/`OfferResult` constructors. No scenario reads queue state, route internals, a waiter
-list, the stop registration table, or any private field; the control adds no test-only seam. The step and the
-off-lane offerer/canceller actors record their own thread ids and per-item inputs and outputs, and the shell
-asserts those raw operands against the owner thread id and the input→output rule.
+the public `Exit`/`Step`/`OfferResult` constructors. PK2 additionally drives public `LeanIn.Runtime.Pinned.attachLane`,
+public `LeanIn.Net.Tcp.PinnedClient` (`connect`, `recv?`, `close`) and public `Runtime.connectPinned`. No
+scenario reads queue state, route internals, a waiter list, the stop registration table, or any private field;
+the control adds no test-only seam. The step and the off-lane offerer/canceller actors record their own thread
+ids and per-item inputs and outputs, and the shell asserts those raw operands against the owner thread id and
+the input→output rule.
 
 ## Running
 
@@ -32,6 +35,7 @@ From the repository root, through the pinned dev shell, after building the `cont
 ```bash
 nix develop -c lake build controls
 nix develop -c bash tests/parked-lane-contract.sh PK1
+nix develop -c bash tests/parked-lane-contract.sh PK2
 nix develop -c bash tests/parked-lane-contract.sh PK3
 ```
 
@@ -55,8 +59,10 @@ The control writes three kinds of line, and only the first is a record:
 - **Stage marker.** Exactly `parkedlane|case=<scenario>|stage=<name>`, with `<name>` matching
   `[A-Za-z][A-Za-z0-9-]*`, flushed when the control reaches the named stage. It is progress, not an assertion,
   and it is never selected as a record. PK1 flushes `start`, `attach`, `offer1`, `parked-offer`, `fence`,
-  `await` and `record`. PK3 flushes `phase1-start`, `phase1-offer`, `phase1-close`, `phase2-start`,
-  `phase2-offer`, `phase2-cancel` and `record`.
+  `await` and `record`. PK2 flushes `connect`, `attach`, `first-read-parked`, `attach-controls`, `ctx-captured`,
+  `unbound-attach-refused`, `foreign-attach-refused`, `double-home-new`, `double-attach-first`,
+  `double-attach-refused`, `double-attach-exit`, `release-first`, `pinned-attach` and `record`. PK3 flushes
+  `phase1-start`, `phase1-offer`, `phase1-close`, `phase2-start`, `phase2-offer`, `phase2-cancel` and `record`.
 - **Setup failure marker.** Exactly `parkedlane|case=<scenario>|setupError=<text>` when the control could not
   complete the scenario. It is not a record — no `Then` was observed — so the driver reports setup (`2`) and
   prints the marker, never a red or a pass.
@@ -118,18 +124,73 @@ roles on the same detector:
   loop or ticket settlement. No public verb at the base combines a bounded per-lane home, a captured-lane
   attach loop, per-item completion and a typed exit. No reconstructed cut is used.
 
+## PK2 base observation (Reachability: new surface)
+
+The base revision for PK2 is `bfde279a334bdc34ded0eb90850ca4f5da5e5025`. The intended new external boundary is
+`LeanIn.Runtime.Pinned.attachLane`; it is absent under any name at that base. The base observation was taken
+from an isolated checkout extracted with
+`git archive bfde279a334bdc34ded0eb90850ca4f5da5e5025 | tar -x -C <fresh temporary directory outside the repository>`.
+In that copy the base modules and interpreter loader were built with
+`nix develop -c lake build LeanIn.Runtime.Net LeanIn.Net.Tcp` (exit `0`, 33 jobs),
+`nix develop -c lake build LeanIn.Runtime.AtomicUInt64:c.o.export netuv` (exit `0`), and a shared interpreter
+loader linked from those base objects with `cc -shared -fPIC ... -luv` (exit `0`). The observation carries two
+separately named roles on the same detector:
+
+- **Absence evidence (compile probe).** The same environment/`#check` probe on the isolated base copy:
+
+  ```
+  printf 'import LeanIn.Runtime.Net\n#check LeanIn.Runtime.Pinned.attachLane\n' | nix develop -c lake env lean --load-dynlib=<base loader> --stdin
+  ```
+
+  exits `1` and reports:
+
+  ```
+  <stdin>:2:7: error(lean.unknownIdentifier): Unknown constant `LeanIn.Runtime.Pinned.attachLane`
+  ```
+
+  The public `Pinned.attachLane` boundary does not resolve at the base.
+- **Absence evidence (declaration search).** Over the isolated base tree, literal searches for
+  `Pinned.attachLane`, `def attachLane` and `attachLane` each return `0` hits.
+- **Detector-validity control (same compile probe, separately named).** The same probe and same import path on
+  the same base run, checking existing public declarations, exits `0`:
+
+  ```
+  printf 'import LeanIn.Runtime.Net\n#check LeanIn.Runtime.Pinned.placeOn\n#check LeanIn.Runtime.ParkedLane.attach\n' | nix develop -c lake env lean --load-dynlib=<base loader> --stdin
+  ```
+
+  prints `LeanIn.Runtime.Pinned.placeOn {α : Type} (worker : Nat) (policy : ...) (body : ...) : LeanIn.Runtime.Pinned (Except IO.Error α)`
+  and `LeanIn.Runtime.ParkedLane.attach {α β δ : Type} (h : ...Home α β) (step : ...) : LeanIn.Task.EAsync IO.Error (LeanIn.Runtime.ParkedLane.Lane δ)`.
+  This control is not evidence for the absence role.
+- **Detector-validity control (same declaration search, separately named).** The same literal declaration
+  search over the base tree finds `def placeOn` (1 hit at `LeanIn/Runtime/Net.lean:1005`) and
+  `ParkedLane.attach` (7 hits, with `namespace ParkedLane` at `LeanIn/Runtime/Net.lean:3856` and the public
+  `def attach` at `LeanIn/Runtime/Net.lean:4385`; S1's Task-layer entry is present at this base), while
+  `Pinned.attachLane` and `def attachLane` remain `0`. This control is not evidence for the absence role.
+- **Equivalent-exposure check.** `LeanIn.Runtime.Pinned.placeOn` at `LeanIn/Runtime/Net.lean:1005` places one
+  `Task.EAsync` computation once on a worker's pinned lane inside a `Pinned` body and has no mailbox home,
+  persistent re-arm, per-item ticket or typed lane exit. `ParkedLane.attach` at
+  `LeanIn/Runtime/Net.lean:4385` is a Task-layer `Task.EAsync` entry taking `Task.Task Unit → α → Task.EAsync ...`
+  and requiring a runtime step's owner-stop capability and captured lane route; `PinnedEnv` is a private
+  structure (`LeanIn/Runtime/Net.lean:301`) with private `Pinned.ofRun` (line 391) and private `Pinned.run`
+  (line 396), so there is no public `Pinned` constructor or `Task.EAsync`→`Pinned` lift that lets it be called
+  from a `Pinned` body. `Pinned.spawn` (line 840), `Pinned.await` (line 864) and `Pinned.cancel` (line 916)
+  handle pinned child tasks, not a parked-lane home loop. `connectPinned` (line 2738) and `PinnedConn` supply
+  a `Pinned` body route but no home attach. No public verb at the base attaches a parked-lane home loop from a
+  `Pinned` body, and the base `LeanIn/Test/Control.lean` carries `0` occurrences of `PK2`/`parkedLanePK2`. No
+  reconstructed cut is used.
+
 ## Shared mock shape
 
 No external system is reached: no network service, socket, language model, live clock or filesystem outside the
-control's own in-process state. Each scenario runs on one fresh two-worker metered executor
+control's own in-process state. PK1 and PK3 each run on one fresh two-worker metered executor
 (`Runtime.Executor.newMetered 256 2`) with a worker-1 carrier started by `Runtime.startCarriersFrom e 1 1`, and
 the owner program runs through `Runtime.runFresh` on worker 0's lane. The off-lane offer and canceller actors
 are placed on worker 1's pinned lane by the public `Sched.Executor.tryPushPinnedRaw` root-item helper used by
 the control. Synchronization is one-shot `IO.Promise` gates awaited through `Runtime.Leaf.awaitPromiseE` and
-mutex-protected cells; no assertion depends on elapsed time. The stop handle's observation is a real flag set by
+mutex-protected cells; no assertion depends on elapsed time. PK3's stop handle observation is a real flag set by
 a spawned waiter when `Task.Async.await stop` completes and read at a deterministic owner-lane ordering point;
 an unresolved stop records `no` and fails the scenario's `Then` as exit `1` rather than causing a hang or
-watchdog.
+watchdog. PK2's executors, loopback peer and gates are stated with PK2 below.
 
 ## PK1 — repeated park, execute, return, re-arm and typed exit on one lane
 
@@ -254,6 +315,111 @@ cancellation must carry its reason in `.cancelled`, resolve the stop handle, can
 cleanup once, and settle every ticket exactly once with no lost accepted item.
 
 **Base observation.** New surface at base `335275d`; see the shared base observation.
+
+## PK2 — one-read-at-a-time and captured-route owner checks through the attach loop, with `Pinned.attachLane` owner attach
+
+**Actor.** The owner loop on worker 0's lane of a fresh metered two-worker executor `e` (the owner program
+drives `Runtime.runFresh` on worker 0), holding a `Tcp.PinnedClient` connected to a same-host loopback peer; a
+second computation on worker 0's lane started by `Runtime.Spawn.spawnCallerLane e`; a foreign worker-1 actor on
+`e`'s worker 1 pinned lane; a foreign-executor worker-0 actor on a second metered one-worker executor `e2`'s
+worker 0 lane; a pinned connection body entered through public `Runtime.connectPinned e addr` on its connection
+owner lane; and the off-lane test controller driving gates.
+
+**Boundary.** Public `LeanIn.Runtime.ParkedLane` (`Home`, `Ticket`, `Lane`, `Home.new/offer/close`,
+`Ticket.await`, `attach`, `Lane.awaitExit`), public `LeanIn.Runtime.Pinned.attachLane`, public
+`LeanIn.Net.Tcp.PinnedClient` (`connect`, `recv?`, `close`), and public `Runtime.connectPinned`, observed
+through `controls --parked-lane PK2`. No queue, route or slot internals, waiter list, or private field is read.
+
+**Mock shape.** No external system: same-process loopback only. Executors: `e` fresh metered two-worker executor
+with worker-1 carrier (`Runtime.startCarriersFrom e 1 1`), `e2` fresh metered one-worker executor with worker-0
+carrier (`Runtime.startCarriers e2 1`), and the owner program through `Runtime.runFresh e`. Loopback peer: an
+in-process dedicated task using public `Runtime.Listener.bind (loopback 0)` / `Listener.accept` / `Conn.send` /
+`Conn.shutdown` on an ephemeral loopback port, releasing fixed payloads `pk2-first-read` (14 bytes) and
+`pk2-next-read` (13 bytes) behind one-shot `IO.Promise` gates; a second accepted loopback connection serves
+`connectPinned`'s dial. A fresh `Task.Join Unit` cell is resolved by a worker-1 actor to stage the off-lane
+sub-completion inside the pinned step. Synchronization is one-shot `IO.Promise` gates and mutex-protected cells;
+`Runtime.Clock.live ownerHooks` is passed as the clock argument to `PinnedClient.recv?` with `deadline = none`
+(no timer is armed and no assertion reads elapsed time). No language model and no network outside same-host
+loopback.
+
+**Given.** A `Tcp.PinnedClient` connected to the loopback peer on owner worker 0; a capacity-2 home `h`
+attached on owner worker 0 with a step that records `(cmd, value, tid, kind, text)` and calls
+`PinnedClient.recv? pc ownerHooks clock stop none`; offer 1 is in flight and its read is parked; the peer has
+not yet sent either payload. The second worker-0 computation, worker-1 actor and `e2` worker-0 actor each
+attempt `PinnedClient.recv?` on the same handle. Controls: an unbound `Task.Ctx`, a forged `Task.Ctx` with
+`executorToken := some (ownerToken e)` but no registered-lane identity, a foreign `Task.Ctx` with
+`executorToken := some (ownerToken e2)`, and a fresh home double-attach on the owner context. A fresh home `hP`
+is attached from a `Pinned` body through `Pinned.attachLane hP stepP` inside `Runtime.connectPinned e addr` on
+the connection owner lane. `stepP` handles item 1 by recording its entry tid, awaiting a public
+`Task.Join Unit` cell (`Task.Async.await` on a fresh `Task.Task Unit` handle) whose resolution is performed by a
+worker-1 actor via `Join.resolveFirst cell Task.Async.push ()`, recording the post-await resume tid, and
+returning `Step.continue (1 * 10 + 1)`; it handles item 2 by recording its entry tid and returning
+`Step.exit (2 * 10 + 1) 77`.
+
+**When.** The controller lets the second worker-0 read attempt complete while the first read is parked; lets
+the worker-1 and `e2`-worker-0 handle operations complete; attempts the unbound/forged/foreign/double Task-level
+attaches; releases payload 1, awaits ticket 1, offers item 2, releases payload 2, awaits ticket 2, closes `h`
+and observes `Lane.awaitExit`; closes the client; then enters `connectPinned`, calls `Pinned.attachLane`, offers
+item 1 to `hP`, waits for the step to signal it is at the await, releases the worker-1 resolver to resolve the
+`Task.Join` cell on worker 1's lane, awaits ticket 1, offers item 2, awaits ticket 2 and the lane exit.
+
+**Then.** Exactly one `record:parkedlane|case=PK2|...` record exists, and its named fields and raw operands hold:
+
+- Owner-lane loop and tickets: `capacity=2`; `stepCount=2`; `maxConcurrentSteps=1`; parsed `stepInputs` is
+  `1,2`; `stepKinds` is `data,data`; parsed `stepTexts` is `pk2-first-read,pk2-next-read`; parsed `stepValues`
+  is `14,13` and each `stepValues[i]` equals the byte length of `stepTexts[i]`; every parsed `stepTids[i]`
+  equals `ownerTid`; `ticketsMatch=yes`; raw `ticket1` equals `read1Len` (14) and `read2Len` (13) equals raw
+  `ticket2`; `read1Kind=data`, `read1Len=14`, `read1Text=pk2-first-read`, raw `read1Tid == ownerTid`,
+  `read1Match=yes`; `read2Kind=data`, `read2Len=13`, `read2Text=pk2-next-read`, raw `read2Tid == ownerTid`,
+  `read2Match=yes`; `exit=closed` after `Home.close` drains the two accepted items. (`closeKind` is recorded as
+  a teardown diagnostic and is not a `Then` relation.)
+- One read at a time on the owning lane: the second worker-0 computation's concurrent read is refused as busy —
+  `secondReadKind=busy`, `secondReadDetail=busy`, `secondReadIsBusy=yes`; parsed `secondReadTid` equals
+  `ownerTid` and `secondReadOwnerTid=yes` (proving the second call was on the owner lane, so the refusal is the
+  read-admission `.busy` and not an owner refusal). No bytes were delivered to the second read (its record is
+  the typed refusal, not data).
+- Captured-route owner checks on `PinnedClient`: the worker-1 actor is refused with `foreignWorkerKind=io`,
+  `foreignWorkerDetail=PinnedClient: operation is not on its owning carrier`, `foreignWorkerOwnerRefusal=yes`;
+  parsed `foreignWorkerTid` equals `worker1CarrierTid`, `foreignWorkerCarrierMatch=yes`, and
+  `worker1CarrierTid != ownerTid`. The `e2` worker-0 actor is refused with `foreignExecKind=io`,
+  `foreignExecDetail=PinnedClient: operation is not on its owning carrier`, `foreignExecOwnerRefusal=yes`;
+  parsed `foreignExecTid` equals `foreignExecCarrierTid`, `foreignExecCarrierMatch=yes`. The owner-lane reads
+  above succeeded with the peer's bytes as the affirmative control.
+- Task-entry `ParkedLane.attach` refusals are typed and name the verb: `unboundAttachKind=userError`,
+  `unboundAttachNamesAttach=yes`; `forgedAttachKind=userError`, `forgedAttachNamesAttach=yes`;
+  `foreignAttachKind=userError`, `foreignAttachNamesAttach=yes`; `doubleAttachKind=userError`,
+  `doubleAttachNamesAttach=yes`.
+- `Pinned.attachLane` owner-success and off-lane-sub-completion return phase: `pinnedAttachLane=ok`; parsed
+  `pinnedStepInputs` is `1,2`; parsed `pinnedStepValues` is `11,21`; parsed `pinnedStepTids` has two tids, both
+  equal to `ownerTid` (the first step enters on the owner lane; the second step runs on the owner lane after the
+  first step's awaited sub-completion landed off-lane and the loop continuation was committed back to the
+  captured lane); parsed `pinnedResumeTid` equals `worker1CarrierTid` and is distinct from `ownerTid` (the first
+  step's post-await continuation really ran on the resolver worker's lane); raw `pinnedTicket1` equals `11` and
+  raw `pinnedTicket2` equals `21`, matching the step values for inputs 1 and 2; `pinnedAttachExit=done:77` (the
+  `Step.exit` typed value from the second item carried through `Lane.awaitExit`).
+
+**Why.** A persistent loop that carries a connection's one-read-at-a-time admission and captured-route owner
+checks must keep those refusals intact while the loop runs, and a `Pinned` connection body needs a way to
+attach a parked-lane home loop on its owner lane without exposing a `Pinned` constructor or a task-to-pinned
+lift; an off-lane awaited sub-completion must return the loop continuation to the captured owner lane and wake
+the owner.
+
+**Limit — `Pinned.attachLane` foreign-firing-lane refusal is not publicly stageable.** Every public pinned
+entry (`serveGroupCarriers`, `Conn.servePinned`, `Runtime.connectPinned`, `Unix.connectPinned`,
+`servePinnedJoin`) constructs `PinnedEnv` from the accepting or connecting lane and runs the pinned body there;
+no public `Pinned` constructor or `Task.EAsync`→`Pinned` lift exists to make a `Pinned` body fire on a foreign
+lane, and no test hook or private `Pinned.run` is added. The guard is therefore recorded as a stated scenario
+limit with focused source review and typecheck evidence rather than a scenario: `LeanIn.Runtime.Pinned.attachLane`
+reads the opaque current firing-lane identity via `stepOwnerLane?` and refuses through the pinned error channel
+with `laneRefusal "Pinned.attachLane"` unless `laneOwns lane? env.executorToken env.owner` holds
+(`LeanIn/Runtime/Net.lean:4528-4548`; `laneOwns` at `LeanIn/Runtime/Net.lean:598`). The build typechecks the
+guard against the same `laneOwns` predicate existing `Pinned.spawn`/`Pinned.await`/`Pinned.cancel` use; absent
+or foreign identities are refused before any attach engine call, and no path reaches `attachWithRoute` without
+that check. This page states the limit (normal-path owner success plus focused guard review) without adding a
+test hook.
+
+**Base observation.** `new surface` for `LeanIn.Runtime.Pinned.attachLane` at base `bfde279`; see the PK2 base
+observation.
 
 ## Limits
 

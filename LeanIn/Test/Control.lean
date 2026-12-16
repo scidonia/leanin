@@ -12719,6 +12719,422 @@ private def parkedLanePK3 : IO UInt32 := do
       IO.println s!"parkedlane|case=PK3|setupError={parkedLaneField err}"
       return 2
 
+private def parkedLaneCapture {ε α : Type} (a : Task.EAsync ε α) :
+    Task.EAsync IO.Error (Except ε α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def parkedLaneNetKind : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _ => "dns"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io _ => "io"
+
+private def parkedLaneNetDetail : LeanIn.Net.Error → String
+  | .connect m => m
+  | .dns m => m
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io m => m
+
+private def parkedLaneNetOutcomeKind {α : Type} : Except LeanIn.Net.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneNetKind e
+
+private def parkedLaneNetOutcomeDetail {α : Type} : Except LeanIn.Net.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneField (parkedLaneNetDetail e)
+
+private def parkedLaneIOErrorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "other"
+
+private def parkedLaneConnectFailureText : LeanIn.Runtime.Io.ConnectFailure → String
+  | .timedOut => "timedOut"
+  | .failed m => s!"failed:{parkedLaneField m}"
+  | .local m => s!"local:{parkedLaneField m}"
+
+private def parkedLaneIOErrorKindOf {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneIOErrorKind e
+
+private def parkedLaneIOErrorNamesAttach {α : Type} : Except IO.Error α → Bool
+  | .ok _ => false
+  | .error e => (toString e).contains "ParkedLane.attach"
+
+private def parkedLaneCurrentCtx : Task.Async Task.Ctx :=
+  ⟨fun k ctx => k ctx ctx⟩
+
+private def parkedLaneRunInCtx {α : Type} (runCtx : Task.Ctx) (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k outerCtx => a.step (fun r _ => k (.ok r) outerCtx) runCtx⟩
+
+private def parkedLaneNeverStop : IO (Task.Task Unit) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+private structure ParkedLanePk2Step where
+  cmd : Nat
+  value : Nat
+  tid : Nat
+  kind : String
+  text : String
+
+private def parkedLanePk2Append (log : Std.Mutex (List ParkedLanePk2Step))
+    (entry : ParkedLanePk2Step) : IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+/-- **PK2 — one-read-at-a-time and captured-route owner checks through the attach loop.** The owner loop runs on
+worker 0 over a `Tcp.PinnedClient` to a same-host loopback peer. A second worker-0 computation issues a
+concurrent read while the first is parked; a worker-1 actor and a second executor's worker-0 actor issue handle
+reads; unbound/forged/foreign/double Task-level attach and a Pinned-body `Pinned.attachLane` owner attach are
+observed. No external network, no live-clock assertion; the peer's bytes are released by one-shot promises. -/
+private def parkedLanePK2 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers1 ← Runtime.startCarriersFrom e 1 1
+  let e2 ← Runtime.Executor.newMetered 256 1
+  let carriers2 ← Runtime.startCarriers e2 1
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let addr ← Runtime.Listener.sockName listener
+  let peerHooks ← Runtime.Hooks.new
+  let ownerHooks ← Runtime.Hooks.new
+  let peerE ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload1 : ByteArray := "pk2-first-read".toUTF8
+  let payload2 : ByteArray := "pk2-next-read".toUTF8
+  let peerAccepted ← parkedLaneNewGate
+  let peerGate1 ← parkedLaneNewGate
+  let peerGate2 ← parkedLaneNewGate
+  let peerCloseGate ← parkedLaneNewGate
+  let peer2Accepted ← parkedLaneNewGate
+  let peer2Gate ← parkedLaneNewGate
+  let peer2Done ← parkedLaneNewGate
+  let peerProg : Task.EAsync IO.Error Unit := do
+    let c ← Runtime.Listener.accept listener peerHooks
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peerAccepted : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerGate1
+    let _ ← Runtime.Conn.send c peerHooks payload1
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerGate2
+    let _ ← Runtime.Conn.send c peerHooks payload2
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerCloseGate
+    let _ ← (try Runtime.Conn.shutdown c peerHooks catch _ => pure ())
+    let c2 ← Runtime.Listener.accept listener peerHooks
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peer2Accepted : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peer2Gate
+    let _ ← (try Runtime.Conn.shutdown c2 peerHooks catch _ => pure ())
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peer2Done : BaseIO Unit)
+  let peerTask ← IO.asTask (Runtime.run peerE peerProg) _root_.Task.Priority.dedicated
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List ParkedLanePk2Step)
+  let stepCounters ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let secondReadRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let foreignWorkerRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let foreignExecRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let unboundAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let forgedAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let foreignAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let doubleAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let pinnedStepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let pinnedResumeRef ← Std.Mutex.new (none : Option Nat)
+  let pinnedAtAwait ← parkedLaneNewGate
+  let pinnedResolveGo ← parkedLaneNewGate
+  let read1Gate ← parkedLaneNewGate
+  let secondDone ← parkedLaneNewGate
+  let foreignWorkerDone ← parkedLaneNewGate
+  let foreignExecDone ← parkedLaneNewGate
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK2" "connect")
+    let pcRes ← parkedLaneCapture (LeanIn.Net.Tcp.PinnedClient.connect addr)
+    let pc ← match pcRes with
+      | .ok pc => pure pc
+      | .error err =>
+          throw (IO.userError
+            s!"PK2 setup: connect failed: {parkedLaneNetKind err}: {parkedLaneNetDetail err}")
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peerAccepted
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let clock := Runtime.Clock.live ownerHooks
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop cmd => do
+        monadLift (parkedLaneStepEnter stepCounters)
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        if cmd == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) read1Gate : BaseIO Unit)
+        let r ← parkedLaneCapture
+          (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+        let (kind, len, text) :=
+          match r with
+          | .ok (some (some bytes)) =>
+              ("data", bytes.size, parkedLaneField (String.fromUTF8! bytes))
+          | .ok (some none) => ("eof", 0, "")
+          | .ok none => ("stop", 0, "")
+          | .error err => (parkedLaneNetKind err, 0, parkedLaneField (parkedLaneNetDetail err))
+        monadLift (parkedLanePk2Append stepLog ⟨cmd, len, tid, kind, text⟩)
+        monadLift (parkedLaneStepLeave stepCounters)
+        return Runtime.ParkedLane.Step.continue len
+    monadLift (parkedLaneStage "PK2" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    let offer1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered offer1 "PK2 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks read1Gate
+    monadLift (parkedLaneStage "PK2" "first-read-parked")
+    let secondProg : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet secondReadRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) secondDone : BaseIO Unit)
+    let _ ← monadLift (Runtime.Spawn.spawnCallerLane e secondProg)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks secondDone
+    let foreignWorkerActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet foreignWorkerRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) foreignWorkerDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 foreignWorkerActor)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks foreignWorkerDone
+    let foreignExecActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet foreignExecRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) foreignExecDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e2 0 foreignExecActor)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks foreignExecDone
+    monadLift (parkedLaneStage "PK2" "attach-controls")
+    let ownerCtx ← Task.EAsync.ofAsync parkedLaneCurrentCtx
+    monadLift (parkedLaneStage "PK2" "ctx-captured")
+    let idStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => pure (Runtime.ParkedLane.Step.continue a)
+    let hU ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let unboundToken ← monadLift Task.Cancel.new
+    let unboundCtx : Task.Ctx :=
+      { Task.Ctx.unbound unboundToken (fun _ => pure ()) with worker := 0, workerKnown := true }
+    let rU ← parkedLaneRunInCtx unboundCtx (Runtime.ParkedLane.attach hU idStep)
+    monadLift (parkedLaneSet unboundAttachRef
+      (some (parkedLaneIOErrorKindOf rU, parkedLaneIOErrorNamesAttach rU)))
+    monadLift (parkedLaneStage "PK2" "unbound-attach-refused")
+    let hForged ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let forgedCtx : Task.Ctx := { unboundCtx with executorToken := some (Sched.Executor.ownerToken e) }
+    let rForged ← parkedLaneRunInCtx forgedCtx (Runtime.ParkedLane.attach hForged idStep)
+    monadLift (parkedLaneSet forgedAttachRef
+      (some (parkedLaneIOErrorKindOf rForged, parkedLaneIOErrorNamesAttach rForged)))
+    let hF ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let foreignCtx : Task.Ctx := { ownerCtx with executorToken := some (Sched.Executor.ownerToken e2) }
+    let rF ← parkedLaneRunInCtx foreignCtx (Runtime.ParkedLane.attach hF idStep)
+    monadLift (parkedLaneSet foreignAttachRef
+      (some (parkedLaneIOErrorKindOf rF, parkedLaneIOErrorNamesAttach rF)))
+    monadLift (parkedLaneStage "PK2" "foreign-attach-refused")
+    let hD ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    monadLift (parkedLaneStage "PK2" "double-home-new")
+    let laneDRes ← parkedLaneRunInCtx ownerCtx (Runtime.ParkedLane.attach hD idStep)
+    monadLift (parkedLaneStage "PK2" "double-attach-first")
+    let laneD ← match laneDRes with
+      | .ok l => pure l
+      | .error e => throw e
+    let rD ← parkedLaneRunInCtx ownerCtx (Runtime.ParkedLane.attach hD idStep)
+    monadLift (parkedLaneSet doubleAttachRef
+      (some (parkedLaneIOErrorKindOf rD, parkedLaneIOErrorNamesAttach rD)))
+    monadLift (parkedLaneStage "PK2" "double-attach-refused")
+    monadLift (Runtime.ParkedLane.Home.close hD)
+    let _ ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneD)
+    monadLift (parkedLaneStage "PK2" "double-attach-exit")
+    monadLift (parkedLaneStage "PK2" "release-first")
+    monadLift (parkedLaneResolve peerGate1)
+    let v1 ← Runtime.ParkedLane.Ticket.await t1
+    let offer2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 2)
+    let t2 ← parkedLaneRequireOffered offer2 "PK2 setup: offer 2"
+    monadLift (parkedLaneResolve peerGate2)
+    let v2 ← Runtime.ParkedLane.Ticket.await t2
+    monadLift (Runtime.ParkedLane.Home.close h)
+    let laneExit ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let pcClose ← parkedLaneCapture (LeanIn.Net.Tcp.PinnedClient.close pc)
+    let closeKind := parkedLaneNetOutcomeKind pcClose
+    monadLift (parkedLaneResolve peerCloseGate)
+    monadLift (parkedLaneStage "PK2" "pinned-attach")
+    let hP ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let offCell ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let offToken ← monadLift Task.Cancel.new
+    let offHandle : Task.Task Unit := ⟨offCell, offToken⟩
+    let stepP : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (show IO Unit from pinnedStepLog.atomically do
+          set ((← get) ++ [(a, out, tid)]))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait : BaseIO Unit)
+          let _ ← Task.EAsync.ofAsync (Task.Async.await offHandle)
+          let resumeTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+          monadLift (parkedLaneSet pinnedResumeRef (some resumeTid))
+          return Runtime.ParkedLane.Step.continue out
+        else
+          return Runtime.ParkedLane.Step.exit out 77
+    let pinnedBody : Runtime.PinnedConn →
+        Runtime.Pinned (Except IO.Error (Runtime.ParkedLane.Lane Nat)) :=
+      fun _ => do
+        let laneP ← Runtime.Pinned.attachLane hP stepP
+        pure (.ok laneP)
+    let pRes ← parkedLaneCapture (Runtime.connectPinned e addr 10000 pinnedBody)
+    let (pinnedAttachKind, pinnedLane?) :=
+      match pRes with
+      | .error cf => (s!"connectFailure:{parkedLaneConnectFailureText cf}", none)
+      | .ok (.done laneP) => ("ok", some laneP)
+      | .ok (.lost err) => (s!"lost:{parkedLaneIOErrorKind err}", none)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peer2Accepted
+    monadLift (parkedLaneResolve peer2Gate)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peer2Done
+    let resolver : Task.EAsync IO.Error Unit := do
+      let _ ← Runtime.Leaf.awaitPromiseE ownerHooks pinnedResolveGo
+      let push ← Task.EAsync.ofAsync Task.Async.push
+      monadLift (Task.Join.resolveFirst offCell push ())
+    let (pinnedTicket1, pinnedTicket2, pinnedExit) ← match pinnedLane? with
+      | some laneP =>
+          let _ ← monadLift (parkedLaneStartOn e 1 resolver)
+          let offerP1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hP 1)
+          let tP1 ← parkedLaneRequireOffered offerP1 "PK2 setup: pinned offer 1"
+          let _ ← Runtime.Leaf.awaitPromiseE ownerHooks pinnedAtAwait
+          monadLift (parkedLaneResolve pinnedResolveGo)
+          let ticketP1 ← Runtime.ParkedLane.Ticket.await tP1
+          let offerP2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hP 2)
+          let tP2 ← parkedLaneRequireOffered offerP2 "PK2 setup: pinned offer 2"
+          let ticketP2 ← Runtime.ParkedLane.Ticket.await tP2
+          let exP ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneP)
+          pure (ticketP1, ticketP2, parkedLaneExitText exP)
+      | none => pure (0, 0, "-")
+    let logs : List ParkedLanePk2Step ← monadLift (parkedLaneGet stepLog)
+    let stepInputs := logs.map (fun o => o.cmd)
+    let stepValues := logs.map (fun o => o.value)
+    let stepTids := logs.map (fun o => o.tid)
+    let stepKinds := logs.map (fun o => o.kind)
+    let stepTexts := logs.map (fun o => o.text)
+    let read1 := logs.find? (fun o => o.cmd == 1)
+    let read2 := logs.find? (fun o => o.cmd == 2)
+    let step1Tid := read1.map (fun o => o.tid) |>.getD 0
+    let step2Tid := read2.map (fun o => o.tid) |>.getD 0
+    let step1Kind := read1.map (fun o => o.kind) |>.getD "-"
+    let step2Kind := read2.map (fun o => o.kind) |>.getD "-"
+    let step1Len := read1.map (fun o => o.value) |>.getD 0
+    let step2Len := read2.map (fun o => o.value) |>.getD 0
+    let step1Text := read1.map (fun o => o.text) |>.getD "-"
+    let step2Text := read2.map (fun o => o.text) |>.getD "-"
+    let ticketMatch := v1 == step1Len && v2 == step2Len
+    let allStepTidsOwner := stepTids.all (fun t => t == ownerTid)
+    let stepCountersNow : Nat × Nat ← monadLift (parkedLaneGet stepCounters)
+    let maxConcurrentSteps := stepCountersNow.2
+    let secondEntry ← monadLift (parkedLaneGet secondReadRef)
+    let (secondKind, secondDetail, secondTid) :=
+      match secondEntry with
+      | some x => x
+      | none => ("-", "-", 0)
+    let fwEntry ← monadLift (parkedLaneGet foreignWorkerRef)
+    let (fwKind, fwDetail, fwTid) := match fwEntry with | some x => x | none => ("-", "-", 0)
+    let feEntry ← monadLift (parkedLaneGet foreignExecRef)
+    let (feKind, feDetail, feTid) := match feEntry with | some x => x | none => ("-", "-", 0)
+    let unboundEntry ← monadLift (parkedLaneGet unboundAttachRef)
+    let (unboundKind, unboundNames) := match unboundEntry with | some x => x | none => ("-", false)
+    let forgedEntry ← monadLift (parkedLaneGet forgedAttachRef)
+    let (forgedKind, forgedNames) := match forgedEntry with | some x => x | none => ("-", false)
+    let foreignEntry ← monadLift (parkedLaneGet foreignAttachRef)
+    let (foreignKind, foreignNames) := match foreignEntry with | some x => x | none => ("-", false)
+    let doubleEntry ← monadLift (parkedLaneGet doubleAttachRef)
+    let (doubleKind, doubleNames) := match doubleEntry with | some x => x | none => ("-", false)
+    let pinnedLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet pinnedStepLog)
+    let pinnedInputs := pinnedLogs.map (fun r => r.1)
+    let pinnedValues := pinnedLogs.map (fun r => r.2.1)
+    let pinnedTids := pinnedLogs.map (fun r => r.2.2)
+    let pinnedResume ← monadLift (parkedLaneGet pinnedResumeRef)
+    let pinnedResumeTid := pinnedResume.getD 0
+    let worker1CarrierTid ← monadLift (show IO Nat from do
+      let cs : List LeanIn.Sched.CarrierCounters := (← e.metrics).getD []
+      return ((cs[1]?.map (fun (c : LeanIn.Sched.CarrierCounters) => c.tid)).getD 0).toNat)
+    let foreignExecCarrierTid ← monadLift (show IO Nat from do
+      let cs : List LeanIn.Sched.CarrierCounters := (← e2.metrics).getD []
+      return ((cs[0]?.map (fun (c : LeanIn.Sched.CarrierCounters) => c.tid)).getD 0).toNat)
+    let read1Payload := parkedLaneField (String.fromUTF8! payload1)
+    let read2Payload := parkedLaneField (String.fromUTF8! payload2)
+    let read1Match := step1Kind == "data" && step1Text == read1Payload &&
+      step1Len == payload1.size && step1Tid == ownerTid
+    let read2Match := step2Kind == "data" && step2Text == read2Payload &&
+      step2Len == payload2.size && step2Tid == ownerTid
+    let secondBusy := secondKind == "busy"
+    let fwOwnerRefusal := fwKind == "io" && fwDetail == "PinnedClient: operation is not on its owning carrier"
+    let feOwnerRefusal := feKind == "io" && feDetail == "PinnedClient: operation is not on its owning carrier"
+    let lineText :=
+      s!"record:parkedlane|case=PK2|capacity=2|ownerTid={ownerTid}" ++
+      s!"|worker1CarrierTid={worker1CarrierTid}|foreignExecCarrierTid={foreignExecCarrierTid}" ++
+      s!"|stepCount={logs.length}|maxConcurrentSteps={maxConcurrentSteps}" ++
+      s!"|stepInputs={parkedLaneNatList stepInputs}|stepValues={parkedLaneNatList stepValues}" ++
+      s!"|stepKinds={String.intercalate "," stepKinds}" ++
+      s!"|stepTids={parkedLaneNatList stepTids}|allStepTidsOwner={parkedLaneBoolText allStepTidsOwner}" ++
+      s!"|stepTexts={String.intercalate "," stepTexts}" ++
+      s!"|ticket1={v1}|ticket2={v2}|ticketsMatch={parkedLaneBoolText ticketMatch}" ++
+      s!"|read1Kind={step1Kind}|read1Len={step1Len}|read1Tid={step1Tid}" ++
+      s!"|read1Text={step1Text}|read1Match={parkedLaneBoolText read1Match}" ++
+      s!"|read2Kind={step2Kind}|read2Len={step2Len}|read2Tid={step2Tid}" ++
+      s!"|read2Text={step2Text}|read2Match={parkedLaneBoolText read2Match}" ++
+      s!"|secondReadKind={secondKind}|secondReadDetail={secondDetail}|secondReadTid={secondTid}" ++
+      s!"|secondReadIsBusy={parkedLaneBoolText secondBusy}" ++
+      s!"|secondReadOwnerTid={parkedLaneBoolText (secondTid == ownerTid)}" ++
+      s!"|foreignWorkerKind={fwKind}|foreignWorkerDetail={fwDetail}|foreignWorkerTid={fwTid}" ++
+      s!"|foreignWorkerOwnerRefusal={parkedLaneBoolText fwOwnerRefusal}" ++
+      s!"|foreignWorkerCarrierMatch={parkedLaneBoolText (fwTid == worker1CarrierTid)}" ++
+      s!"|foreignExecKind={feKind}|foreignExecDetail={feDetail}|foreignExecTid={feTid}" ++
+      s!"|foreignExecOwnerRefusal={parkedLaneBoolText feOwnerRefusal}" ++
+      s!"|foreignExecCarrierMatch={parkedLaneBoolText (feTid == foreignExecCarrierTid)}" ++
+      s!"|unboundAttachKind={unboundKind}|unboundAttachNamesAttach={parkedLaneBoolText unboundNames}" ++
+      s!"|forgedAttachKind={forgedKind}|forgedAttachNamesAttach={parkedLaneBoolText forgedNames}" ++
+      s!"|foreignAttachKind={foreignKind}|foreignAttachNamesAttach={parkedLaneBoolText foreignNames}" ++
+      s!"|doubleAttachKind={doubleKind}|doubleAttachNamesAttach={parkedLaneBoolText doubleNames}" ++
+      s!"|pinnedAttachLane={pinnedAttachKind}|pinnedStepInputs={parkedLaneNatList pinnedInputs}" ++
+      s!"|pinnedStepValues={parkedLaneNatList pinnedValues}" ++
+      s!"|pinnedStepTids={parkedLaneNatList pinnedTids}" ++
+      s!"|pinnedResumeTid={pinnedResumeTid}|pinnedTicket1={pinnedTicket1}" ++
+      s!"|pinnedTicket2={pinnedTicket2}|pinnedAttachExit={pinnedExit}|closeKind={closeKind}" ++
+      s!"|exit={parkedLaneExitText laneExit}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK2" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    parkedLaneResolve pinnedResolveGo
+    parkedLaneResolve pinnedAtAwait
+  catch _ => pure ()
+  try
+    carriers1.stop
+    carriers1.join
+    carriers2.stop
+    carriers2.join
+    match outcome with
+    | .ok () => let _ ← IO.wait peerTask
+    | .error _ => pure ()
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK2|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK2|setupError={parkedLaneField err}"
+      return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -12838,9 +13254,10 @@ def runMode (args : List String) : IO UInt32 := do
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1
+    | "PK2" :: _ => return ← parkedLanePK2
     | "PK3" :: _ => return ← parkedLanePK3
     | _ =>
-      IO.eprintln "controls --parked-lane takes PK1 or PK3"
+      IO.eprintln "controls --parked-lane takes PK1, PK2 or PK3"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 #
 # The public parked-lane attach contract: repeated park, execute, return, re-arm and typed exit on one lane
-# (PK1), and close drain, cancellation typed exit and exactly-once ticket settlement (PK3). See
-# tests/parked-lane-contract.md.
+# (PK1), one-read-at-a-time and captured-route owner checks through the attach loop with a Pinned-body
+# `Pinned.attachLane` owner attach (PK2), and close drain, cancellation typed exit and exactly-once ticket
+# settlement (PK3). See tests/parked-lane-contract.md.
 #
 # Select one scenario, from the repository root, after building the controls executable once:
 #
 #   nix develop -c lake build controls
 #   nix develop -c bash tests/parked-lane-contract.sh PK1
+#   nix develop -c bash tests/parked-lane-contract.sh PK2
 #   nix develop -c bash tests/parked-lane-contract.sh PK3
 #
 # The fixture drives the public `controls --parked-lane <scenario>` record mode. The control prints stage
@@ -570,8 +572,273 @@ check_pk3() {
     "$(field "$rec" cancelInFlightTicket)" "$exitText"
 }
 
+check_pk2() {
+  local rec
+  rec="$(record_of PK2)"
+  local key
+  for key in capacity ownerTid worker1CarrierTid foreignExecCarrierTid stepCount \
+    maxConcurrentSteps stepInputs stepValues stepKinds stepTids stepTexts \
+    ticket1 ticket2 ticketsMatch read1Kind read1Len read1Tid read1Text read1Match \
+    read2Kind read2Len read2Tid read2Text read2Match \
+    secondReadKind secondReadDetail secondReadTid secondReadIsBusy secondReadOwnerTid \
+    foreignWorkerKind foreignWorkerDetail foreignWorkerTid foreignWorkerOwnerRefusal \
+    foreignWorkerCarrierMatch foreignExecKind foreignExecDetail foreignExecTid \
+    foreignExecOwnerRefusal foreignExecCarrierMatch \
+    unboundAttachKind unboundAttachNamesAttach forgedAttachKind forgedAttachNamesAttach \
+    foreignAttachKind foreignAttachNamesAttach doubleAttachKind doubleAttachNamesAttach \
+    pinnedAttachLane pinnedStepInputs pinnedStepValues pinnedStepTids \
+    pinnedResumeTid pinnedTicket1 pinnedTicket2 pinnedAttachExit exit; do
+    require_field PK2 "$rec" "$key"
+  done
+
+  require_count PK2 "$rec" capacity
+  require_count PK2 "$rec" stepCount
+  require_count PK2 "$rec" maxConcurrentSteps
+  require_nat_field PK2 "$rec" ownerTid
+  require_nat_field PK2 "$rec" worker1CarrierTid
+  require_nat_field PK2 "$rec" foreignExecCarrierTid
+  require_nat_field PK2 "$rec" ticket1
+  require_nat_field PK2 "$rec" ticket2
+  require_nat_field PK2 "$rec" read1Len
+  require_nat_field PK2 "$rec" read2Len
+  require_nat_field PK2 "$rec" read1Tid
+  require_nat_field PK2 "$rec" read2Tid
+  require_nat_field PK2 "$rec" secondReadTid
+  require_nat_field PK2 "$rec" foreignWorkerTid
+  require_nat_field PK2 "$rec" foreignExecTid
+  require_nat_field PK2 "$rec" pinnedResumeTid
+  require_nat_field PK2 "$rec" pinnedTicket1
+  require_nat_field PK2 "$rec" pinnedTicket2
+  require_nat_list PK2 "$rec" stepInputs
+  require_nat_list PK2 "$rec" stepValues
+  require_nat_list PK2 "$rec" stepTids
+  require_nat_list PK2 "$rec" pinnedStepInputs
+  require_nat_list PK2 "$rec" pinnedStepValues
+  require_nat_list PK2 "$rec" pinnedStepTids
+
+  # Owner-lane loop and tickets.
+  expect_field PK2 "$rec" capacity 2
+  expect_field PK2 "$rec" stepCount 2
+  expect_field PK2 "$rec" maxConcurrentSteps 1
+  expect_field PK2 "$rec" stepKinds data,data
+  expect_field PK2 "$rec" stepTexts pk2-first-read,pk2-next-read
+  expect_field PK2 "$rec" ticketsMatch yes
+  expect_field PK2 "$rec" read1Kind data
+  expect_field PK2 "$rec" read1Len 14
+  expect_field PK2 "$rec" read1Text pk2-first-read
+  expect_field PK2 "$rec" read1Match yes
+  expect_field PK2 "$rec" read2Kind data
+  expect_field PK2 "$rec" read2Len 13
+  expect_field PK2 "$rec" read2Text pk2-next-read
+  expect_field PK2 "$rec" read2Match yes
+  expect_field PK2 "$rec" exit closed
+
+  local ownerTid worker1CarrierTid foreignExecCarrierTid
+  ownerTid="$(field "$rec" ownerTid)"
+  worker1CarrierTid="$(field "$rec" worker1CarrierTid)"
+  foreignExecCarrierTid="$(field "$rec" foreignExecCarrierTid)"
+
+  local -a inputs=() values=() tids=() texts=()
+  load_list inputs "$(field "$rec" stepInputs)"
+  load_list values "$(field "$rec" stepValues)"
+  load_list tids "$(field "$rec" stepTids)"
+  local rawTexts
+  rawTexts="$(field "$rec" stepTexts)"
+  if [ -n "$rawTexts" ]; then
+    IFS=',' read -r -a texts <<<"$rawTexts"
+  fi
+
+  if [ "${#inputs[@]}" -ne 2 ]; then
+    fail "PK2 Then: stepInputs has length ${#inputs[@]}, expected 2" "stepInputs=$(field "$rec" stepInputs)" \
+      "record=[$rec]"
+  fi
+  if [ "${#values[@]}" -ne 2 ]; then
+    fail "PK2 Then: stepValues has length ${#values[@]}, expected 2" "stepValues=$(field "$rec" stepValues)" \
+      "record=[$rec]"
+  fi
+  if [ "${#tids[@]}" -ne 2 ]; then
+    fail "PK2 Then: stepTids has length ${#tids[@]}, expected 2" "stepTids=$(field "$rec" stepTids)" \
+      "record=[$rec]"
+  fi
+  if [ "${#texts[@]}" -ne 2 ]; then
+    fail "PK2 Then: stepTexts has length ${#texts[@]}, expected 2" "stepTexts=$(field "$rec" stepTexts)" \
+      "record=[$rec]"
+  fi
+
+  local i inp val tid text textLen
+  for i in 0 1; do
+    inp="${inputs[$i]}"
+    val="${values[$i]}"
+    tid="${tids[$i]}"
+    text="${texts[$i]}"
+    if [ "$((10#$inp))" -ne "$((i + 1))" ]; then
+      fail "PK2 Then: stepInputs[${i}]=${inp}, expected $((i + 1))" \
+        "stepInputs=$(field "$rec" stepInputs)" "record=[$rec]"
+    fi
+    if [ "$tid" != "$ownerTid" ]; then
+      fail "PK2 Then: stepTids[${i}]=${tid} is not ownerTid=${ownerTid}; the loop step must run on the owner lane" \
+        "stepTids=$(field "$rec" stepTids)" "record=[$rec]"
+    fi
+    textLen="${#text}"
+    if [ "$((10#$val))" -ne "$textLen" ]; then
+      fail "PK2 Then: stepValues[${i}]=${val} does not equal the byte length ${textLen} of stepTexts[${i}]=${text}" \
+        "stepValues=$(field "$rec" stepValues)" "stepTexts=$(field "$rec" stepTexts)" "record=[$rec]"
+    fi
+  done
+
+  local expectedValue
+  if [ "${values[0]}" != "14" ] || [ "${values[1]}" != "13" ]; then
+    fail "PK2 Then: parsed stepValues is ${values[0]},${values[1]}, expected 14,13" \
+      "stepValues=$(field "$rec" stepValues)" "record=[$rec]"
+  fi
+  if [ "${texts[0]}" != "pk2-first-read" ] || [ "${texts[1]}" != "pk2-next-read" ]; then
+    fail "PK2 Then: parsed stepTexts is ${texts[0]},${texts[1]}, expected pk2-first-read,pk2-next-read" \
+      "stepTexts=$(field "$rec" stepTexts)" "record=[$rec]"
+  fi
+
+  local ticket1 ticket2 read1Len read2Len
+  ticket1="$(field "$rec" ticket1)"
+  ticket2="$(field "$rec" ticket2)"
+  read1Len="$(field "$rec" read1Len)"
+  read2Len="$(field "$rec" read2Len)"
+  if [ "$ticket1" != "$read1Len" ]; then
+    fail "PK2 Then: ticket1=${ticket1} does not equal read1Len=${read1Len}" "record=[$rec]"
+  fi
+  if [ "$ticket2" != "$read2Len" ]; then
+    fail "PK2 Then: ticket2=${ticket2} does not equal read2Len=${read2Len}" "record=[$rec]"
+  fi
+  if [ "$(field "$rec" read1Tid)" != "$ownerTid" ]; then
+    fail "PK2 Then: read1Tid=$(field "$rec" read1Tid) is not ownerTid=${ownerTid}" "record=[$rec]"
+  fi
+  if [ "$(field "$rec" read2Tid)" != "$ownerTid" ]; then
+    fail "PK2 Then: read2Tid=$(field "$rec" read2Tid) is not ownerTid=${ownerTid}" "record=[$rec]"
+  fi
+
+  # One read at a time on the owning lane.
+  expect_field PK2 "$rec" secondReadKind busy
+  expect_field PK2 "$rec" secondReadDetail busy
+  expect_field PK2 "$rec" secondReadIsBusy yes
+  expect_field PK2 "$rec" secondReadOwnerTid yes
+  if [ "$(field "$rec" secondReadTid)" != "$ownerTid" ]; then
+    fail "PK2 Then: secondReadTid=$(field "$rec" secondReadTid) is not ownerTid=${ownerTid}; the concurrent read must fire on the owner lane" \
+      "record=[$rec]"
+  fi
+
+  # Captured-route owner checks on PinnedClient.
+  local owner_refusal='PinnedClient: operation is not on its owning carrier'
+  expect_field PK2 "$rec" foreignWorkerKind io
+  expect_field PK2 "$rec" foreignWorkerDetail "$owner_refusal"
+  expect_field PK2 "$rec" foreignWorkerOwnerRefusal yes
+  expect_field PK2 "$rec" foreignWorkerCarrierMatch yes
+  if [ "$(field "$rec" foreignWorkerTid)" != "$worker1CarrierTid" ]; then
+    fail "PK2 Then: foreignWorkerTid=$(field "$rec" foreignWorkerTid) is not worker1CarrierTid=${worker1CarrierTid}" \
+      "record=[$rec]"
+  fi
+  if [ "$worker1CarrierTid" = "$ownerTid" ]; then
+    fail "PK2 Then: worker1CarrierTid=${worker1CarrierTid} equals ownerTid=${ownerTid}; the foreign worker actor must be on worker 1" \
+      "record=[$rec]"
+  fi
+  expect_field PK2 "$rec" foreignExecKind io
+  expect_field PK2 "$rec" foreignExecDetail "$owner_refusal"
+  expect_field PK2 "$rec" foreignExecOwnerRefusal yes
+  expect_field PK2 "$rec" foreignExecCarrierMatch yes
+  if [ "$(field "$rec" foreignExecTid)" != "$foreignExecCarrierTid" ]; then
+    fail "PK2 Then: foreignExecTid=$(field "$rec" foreignExecTid) is not foreignExecCarrierTid=${foreignExecCarrierTid}" \
+      "record=[$rec]"
+  fi
+
+  # Task-entry ParkedLane.attach refusals.
+  expect_field PK2 "$rec" unboundAttachKind userError
+  expect_field PK2 "$rec" unboundAttachNamesAttach yes
+  expect_field PK2 "$rec" forgedAttachKind userError
+  expect_field PK2 "$rec" forgedAttachNamesAttach yes
+  expect_field PK2 "$rec" foreignAttachKind userError
+  expect_field PK2 "$rec" foreignAttachNamesAttach yes
+  expect_field PK2 "$rec" doubleAttachKind userError
+  expect_field PK2 "$rec" doubleAttachNamesAttach yes
+
+  # Pinned.attachLane owner-success and off-lane-sub-completion return phase.
+  expect_field PK2 "$rec" pinnedAttachLane ok
+  expect_field PK2 "$rec" pinnedAttachExit done:77
+
+  local -a pinnedInputs=() pinnedValues=() pinnedTids=()
+  load_list pinnedInputs "$(field "$rec" pinnedStepInputs)"
+  load_list pinnedValues "$(field "$rec" pinnedStepValues)"
+  load_list pinnedTids "$(field "$rec" pinnedStepTids)"
+  if [ "${#pinnedInputs[@]}" -ne 2 ]; then
+    fail "PK2 Then: pinnedStepInputs has length ${#pinnedInputs[@]}, expected 2" \
+      "pinnedStepInputs=$(field "$rec" pinnedStepInputs)" "record=[$rec]"
+  fi
+  if [ "${#pinnedValues[@]}" -ne 2 ]; then
+    fail "PK2 Then: pinnedStepValues has length ${#pinnedValues[@]}, expected 2" \
+      "pinnedStepValues=$(field "$rec" pinnedStepValues)" "record=[$rec]"
+  fi
+  if [ "${#pinnedTids[@]}" -ne 2 ]; then
+    fail "PK2 Then: pinnedStepTids has length ${#pinnedTids[@]}, expected 2" \
+      "pinnedStepTids=$(field "$rec" pinnedStepTids)" "record=[$rec]"
+  fi
+
+  local pi expectedPinnedValue
+  for pi in 0 1; do
+    if [ "$((10#${pinnedInputs[$pi]}))" -ne "$((pi + 1))" ]; then
+      fail "PK2 Then: pinnedStepInputs[${pi}]=${pinnedInputs[$pi]}, expected $((pi + 1))" \
+        "pinnedStepInputs=$(field "$rec" pinnedStepInputs)" "record=[$rec]"
+    fi
+    expectedPinnedValue="$((10#${pinnedInputs[$pi]} * 10 + 1))"
+    if [ "$((10#${pinnedValues[$pi]}))" -ne "$expectedPinnedValue" ]; then
+      fail "PK2 Then: pinnedStepValues[${pi}]=${pinnedValues[$pi]} for input ${pinnedInputs[$pi]}, expected ${expectedPinnedValue} (input * 10 + 1)" \
+        "pinnedStepInputs=$(field "$rec" pinnedStepInputs)" \
+        "pinnedStepValues=$(field "$rec" pinnedStepValues)" "record=[$rec]"
+    fi
+    if [ "${pinnedTids[$pi]}" != "$ownerTid" ]; then
+      fail "PK2 Then: pinnedStepTids[${pi}]=${pinnedTids[$pi]} is not ownerTid=${ownerTid}; both pinned step entries must run on the connection owner lane" \
+        "pinnedStepTids=$(field "$rec" pinnedStepTids)" "record=[$rec]"
+    fi
+  done
+  if [ "$((10#${pinnedValues[0]}))" -ne 11 ] || [ "$((10#${pinnedValues[1]}))" -ne 21 ]; then
+    fail "PK2 Then: parsed pinnedStepValues is ${pinnedValues[0]},${pinnedValues[1]}, expected 11,21" \
+      "pinnedStepValues=$(field "$rec" pinnedStepValues)" "record=[$rec]"
+  fi
+
+  local pinnedResumeTid pinnedTicket1 pinnedTicket2
+  pinnedResumeTid="$(field "$rec" pinnedResumeTid)"
+  pinnedTicket1="$(field "$rec" pinnedTicket1)"
+  pinnedTicket2="$(field "$rec" pinnedTicket2)"
+  if [ "$pinnedResumeTid" != "$worker1CarrierTid" ]; then
+    fail "PK2 Then: pinnedResumeTid=${pinnedResumeTid} is not worker1CarrierTid=${worker1CarrierTid}; the first step's post-await continuation must run on the resolver worker's lane" \
+      "record=[$rec]"
+  fi
+  if [ "$pinnedResumeTid" = "$ownerTid" ]; then
+    fail "PK2 Then: pinnedResumeTid=${pinnedResumeTid} equals ownerTid=${ownerTid}; the post-await resume must be distinct from the owner lane" \
+      "record=[$rec]"
+  fi
+  if [ "$pinnedTicket1" != "11" ]; then
+    fail "PK2 Then: pinnedTicket1=${pinnedTicket1}, expected 11" "record=[$rec]"
+  fi
+  if [ "$pinnedTicket2" != "21" ]; then
+    fail "PK2 Then: pinnedTicket2=${pinnedTicket2}, expected 21" "record=[$rec]"
+  fi
+  if [ "$pinnedTicket1" != "${pinnedValues[0]}" ]; then
+    fail "PK2 Then: pinnedTicket1=${pinnedTicket1} does not equal the pinned step value for input 1 (${pinnedValues[0]})" \
+      "pinnedStepValues=$(field "$rec" pinnedStepValues)" "record=[$rec]"
+  fi
+  if [ "$pinnedTicket2" != "${pinnedValues[1]}" ]; then
+    fail "PK2 Then: pinnedTicket2=${pinnedTicket2} does not equal the pinned step value for input 2 (${pinnedValues[1]})" \
+      "pinnedStepValues=$(field "$rec" pinnedStepValues)" "record=[$rec]"
+  fi
+
+  printf 'PK2 Then holds — ownerTid=%s worker1CarrierTid=%s foreignExecCarrierTid=%s stepInputs=%s stepValues=%s stepTexts=%s ticket1=%s ticket2=%s secondReadKind=%s foreignWorkerKind=%s foreignExecKind=%s pinnedAttachLane=%s pinnedStepInputs=%s pinnedStepValues=%s pinnedStepTids=%s pinnedResumeTid=%s pinnedTicket1=%s pinnedTicket2=%s pinnedAttachExit=%s exit=%s\n' \
+    "$ownerTid" "$worker1CarrierTid" "$foreignExecCarrierTid" \
+    "$(field "$rec" stepInputs)" "$(field "$rec" stepValues)" "$(field "$rec" stepTexts)" \
+    "$ticket1" "$ticket2" "$(field "$rec" secondReadKind)" "$(field "$rec" foreignWorkerKind)" \
+    "$(field "$rec" foreignExecKind)" "$(field "$rec" pinnedAttachLane)" \
+    "$(field "$rec" pinnedStepInputs)" "$(field "$rec" pinnedStepValues)" \
+    "$(field "$rec" pinnedStepTids)" "$pinnedResumeTid" "$pinnedTicket1" "$pinnedTicket2" \
+    "$(field "$rec" pinnedAttachExit)" "$(field "$rec" exit)"
+}
+
 if [ "$#" -ne 1 ]; then
-  setup_error "usage: bash tests/parked-lane-contract.sh PK1|PK3 (exactly one scenario selector)"
+  setup_error "usage: bash tests/parked-lane-contract.sh PK1|PK2|PK3 (exactly one scenario selector)"
 fi
 
 scenario="$1"
@@ -580,12 +847,16 @@ case "$scenario" in
     run_case PK1
     check_pk1
     ;;
+  PK2)
+    run_case PK2
+    check_pk2
+    ;;
   PK3)
     run_case PK3
     check_pk3
     ;;
   *)
-    setup_error "unknown scenario '${scenario}'; select PK1 or PK3"
+    setup_error "unknown scenario '${scenario}'; select PK1, PK2 or PK3"
     ;;
 esac
 

@@ -4142,11 +4142,21 @@ def awaitExit {δ : Type} (l : Lane δ) : Task.Async (Exit δ) :=
     | none => Task.Join.onReady cell ctx (fun e ctx' => k e ctx')⟩
 end Lane
 
+/-- The captured owner-lane route: the foreign-safe pinned-lane dispatch, the fallback delivery route, and the
+owner-stop registration/commit/cancel arbitration the loop's root, park wake, completion and re-arm use. -/
+private structure LaneRoute where
+  dispatch : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  fallback : Task.Item → BaseIO Unit
+  registerOp : Task.Item → BaseIO (Option Nat)
+  commitOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  commitOwnerOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  cancelOp : Nat → IO Unit
+  ownerOrigin : Option Task.Ctx → BaseIO Bool
+
 /-- The loop's captured route and typed environment. -/
 private structure LoopEnv (α β δ : Type) where
   home : HomeImpl α β
-  cap : Sched.Executor.OwnerStop Task.Item
-  dispatch : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  route : LaneRoute
   routePush : Task.Item → BaseIO Unit
   laneCtx : Task.Ctx
   exitCell : Task.Join (Exit δ)
@@ -4169,20 +4179,15 @@ registration is retired and the item queued either lane-only (`commitOwner`, whe
 through the foreign commit with its wake. -/
 private def commitToLane {α β δ : Type} (env : LoopEnv α β δ) (origin : Option Task.Ctx)
     (item : Task.Item) : IO Bool := do
-  match ← Sched.Executor.OwnerStop.register env.cap item with
+  match ← env.route.registerOp item with
   | none => pure false
   | some id =>
-      match origin with
-      | some c =>
-          match ← c.matchesCurrentOwnerStop env.cap with
-          | some true =>
-              let _ ← Sched.Executor.OwnerStop.commitOwner env.cap id item
-              pure true
-          | _ =>
-              let _ ← Sched.Executor.OwnerStop.commit env.cap id item
-              pure true
-      | none =>
-          let _ ← Sched.Executor.OwnerStop.commitOwner env.cap id item
+      match ← env.route.ownerOrigin origin with
+      | true =>
+          let _ ← env.route.commitOwnerOp id item
+          pure true
+      | false =>
+          let _ ← env.route.commitOp id item
           pure true
 
 /-- One loop event fired on the captured lane. -/
@@ -4375,6 +4380,104 @@ private partial def runLoop {α β δ : Type} (env : LoopEnv α β δ)
           publishExit env .closed
           retireWatchOf env.home
 
+/-- The shared attach engine: claim the home's single attach slot, build the typed loop environment, register
+the executor-close watcher, enqueue the loop root through the captured route, and return the attached lane. -/
+private def attachWithRoute {α β δ : Type} (h : Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ))
+    (route : LaneRoute) : Task.EAsync IO.Error (Lane δ) :=
+  ⟨fun k ctx => do
+    let impl := Home.toImpl h
+    let claimed ← impl.control.atomically do
+      let c ← get
+      if c.attached then return false
+      else
+        set { c with attached := true }
+        return true
+    if !claimed then
+      k (.error (attachRefusal "the home already has an attached lane; one loop may attach")) ctx
+    else
+      let exitCell ← (Task.Join.new : IO (Task.Join (Exit δ)))
+      let stopCell ← (Task.Join.new : IO (Task.Join Unit))
+      let stopToken ← Task.Cancel.new
+      let stopTask : Task.Task Unit := ⟨stopCell, stopToken⟩
+      let loopToken ← Task.Cancel.new
+      let laneCtx : Task.Ctx := { ctx with cancel := loopToken }
+      let routePush : Task.Item → BaseIO Unit := fun item => do
+        match ← route.dispatch item with
+        | .accepted => pure ()
+        | .refused => route.fallback item
+      let publishCancelled : IO.Error → IO Unit := fun reason => do
+        let _ ← Task.Join.resolveFirst? exitCell routePush (.cancelled reason)
+        pure ()
+      let env : LoopEnv α β δ := {
+        home := impl, route := route, routePush := routePush,
+        laneCtx := laneCtx, exitCell := exitCell, stopTask := stopTask, step := step }
+      impl.control.atomically do
+        let c ← get
+        set { c with stopTask := some stopTask, stopPush := some routePush,
+                     publishCancelled := some publishCancelled }
+      let termAfterSetup ← impl.control.atomically do return (← get).terminal
+      let lane : Lane δ := Lane.ofImpl ⟨exitCell⟩
+      match termAfterSetup with
+      | some t =>
+          let _ ← Task.Task.cancel stopTask routePush ()
+          match t with
+          | .cancelled reason => publishCancelled reason
+          | .closed => publishExit env .closed
+          | .failed cause => publishExit env (.failed cause)
+          | .done => pure ()
+          retireWatchOf impl
+          k (.ok lane) ctx
+      | none =>
+          let stopItem : Task.Item :=
+            Task.Item.ofDeferred laneCtx (fun c => runLoop env .executorStop c)
+          match ← route.registerOp stopItem with
+          | none =>
+              let prior ← impl.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some t => return some t
+                | none => set { c with terminal := some .closed }; return none
+              match prior with
+              | some t =>
+                  match t with
+                  | .cancelled reason => publishCancelled reason
+                  | .closed => publishExit env .closed
+                  | .failed cause => publishExit env (.failed cause)
+                  | .done => pure ()
+              | none =>
+                  closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                  publishExit env .closed
+              retireWatchOf impl
+              k (.ok lane) ctx
+          | some watchId =>
+              let retire : IO Unit := route.cancelOp watchId
+              impl.control.atomically do
+                let c ← get
+                set { c with retireWatch := some retire }
+              let rootItem : Task.Item :=
+                Task.Item.ofDeferred laneCtx (fun c => runLoop env .pump c)
+              match ← route.dispatch rootItem with
+              | .accepted => k (.ok lane) ctx
+              | .refused =>
+                  let prior ← impl.control.atomically do
+                    let c ← get
+                    match c.terminal with
+                    | some t => return some t
+                    | none => set { c with terminal := some .closed }; return none
+                  match prior with
+                  | some t =>
+                      match t with
+                      | .cancelled reason => publishCancelled reason
+                      | .closed => publishExit env .closed
+                      | .failed cause => publishExit env (.failed cause)
+                      | .done => pure ()
+                  | none =>
+                      closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                      publishExit env .closed
+                  retireWatchOf impl
+                  k (.ok lane) ctx⟩
+
 /-- **Attach one loop to a home on the calling step's captured owner lane.** The calling step must carry the
 opaque current firing identity, an owner-stop capability matching it, the runtime's registered-lane check, and
 the recorded owner-wake route; otherwise the call is refused with a typed error naming `ParkedLane.attach` and
@@ -4394,102 +4497,57 @@ def attach {α β δ : Type} (h : Home α β)
       | some true =>
         match ctx.currentOwnerLane?, ctx.ownerWake with
         | some (_, worker), some table =>
-            let dispatch : Task.Item → BaseIO Sched.Executor.PinnedAdmission := fun it => table worker it
-            let impl := Home.toImpl h
-            let claimed ← impl.control.atomically do
-              let c ← get
-              if c.attached then return false
-              else
-                set { c with attached := true }
-                return true
-            if !claimed then
-              fail "the home already has an attached lane; one loop may attach"
-            else
-              let exitCell ← (Task.Join.new : IO (Task.Join (Exit δ)))
-              let stopCell ← (Task.Join.new : IO (Task.Join Unit))
-              let stopToken ← Task.Cancel.new
-              let stopTask : Task.Task Unit := ⟨stopCell, stopToken⟩
-              let loopToken ← Task.Cancel.new
-              let laneCtx : Task.Ctx := { ctx with cancel := loopToken }
-              let routePush : Task.Item → BaseIO Unit := fun item => do
-                match ← dispatch item with
-                | .accepted => pure ()
-                | .refused => laneCtx.resumeShared item
-              let publishCancelled : IO.Error → IO Unit := fun reason => do
-                let _ ← Task.Join.resolveFirst? exitCell routePush (.cancelled reason)
-                pure ()
-              let env : LoopEnv α β δ := {
-                home := impl, cap := cap, dispatch := dispatch, routePush := routePush,
-                laneCtx := laneCtx, exitCell := exitCell, stopTask := stopTask, step := step }
-              impl.control.atomically do
-                let c ← get
-                set { c with stopTask := some stopTask, stopPush := some routePush,
-                             publishCancelled := some publishCancelled }
-              let termAfterSetup ← impl.control.atomically do return (← get).terminal
-              let lane : Lane δ := Lane.ofImpl ⟨exitCell⟩
-              match termAfterSetup with
-              | some t =>
-                  let _ ← Task.Task.cancel stopTask routePush ()
-                  match t with
-                  | .cancelled reason => publishCancelled reason
-                  | .closed => publishExit env .closed
-                  | .failed cause => publishExit env (.failed cause)
-                  | .done => pure ()
-                  retireWatchOf impl
-                  k (.ok lane) ctx
-              | none =>
-                  let stopItem : Task.Item :=
-                    Task.Item.ofDeferred laneCtx (fun c => runLoop env .executorStop c)
-                  match ← Sched.Executor.OwnerStop.register cap stopItem with
-                  | none =>
-                      let prior ← impl.control.atomically do
-                        let c ← get
-                        match c.terminal with
-                        | some t => return some t
-                        | none => set { c with terminal := some .closed }; return none
-                      match prior with
-                      | some t =>
-                          match t with
-                          | .cancelled reason => publishCancelled reason
-                          | .closed => publishExit env .closed
-                          | .failed cause => publishExit env (.failed cause)
-                          | .done => pure ()
-                      | none =>
-                          closeAndSettleQueued impl (ticketErrorForTerminal .closed)
-                          publishExit env .closed
-                      retireWatchOf impl
-                      k (.ok lane) ctx
-                  | some watchId =>
-                      let retire : IO Unit := Sched.Executor.OwnerStop.cancel cap watchId
-                      impl.control.atomically do
-                        let c ← get
-                        set { c with retireWatch := some retire }
-                      let rootItem : Task.Item :=
-                        Task.Item.ofDeferred laneCtx (fun c => runLoop env .pump c)
-                      match ← dispatch rootItem with
-                      | .accepted => k (.ok lane) ctx
-                      | .refused =>
-                          let prior ← impl.control.atomically do
-                            let c ← get
-                            match c.terminal with
-                            | some t => return some t
-                            | none => set { c with terminal := some .closed }; return none
-                          match prior with
-                          | some t =>
-                              match t with
-                              | .cancelled reason => publishCancelled reason
-                              | .closed => publishExit env .closed
-                              | .failed cause => publishExit env (.failed cause)
-                              | .done => pure ()
-                          | none =>
-                              closeAndSettleQueued impl (ticketErrorForTerminal .closed)
-                              publishExit env .closed
-                          retireWatchOf impl
-                          k (.ok lane) ctx
+            let route : LaneRoute :=
+              { dispatch := fun it => table worker it
+                fallback := ctx.resumeShared
+                registerOp := Sched.Executor.OwnerStop.register cap
+                commitOp := Sched.Executor.OwnerStop.commit cap
+                commitOwnerOp := Sched.Executor.OwnerStop.commitOwner cap
+                cancelOp := fun id => Sched.Executor.OwnerStop.cancel cap id
+                ownerOrigin := fun origin? => do
+                  match origin? with
+                  | some c =>
+                      match ← c.matchesCurrentOwnerStop cap with
+                      | some true => pure true
+                      | _ => pure false
+                  | none => pure true }
+            (attachWithRoute h step route).step k ctx
         | _, _ => fail "the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured"
       | _ => fail "the calling step is not firing on its recorded owner lane"⟩
 
 end ParkedLane
+
+namespace Pinned
+
+/-- **Attach one parked-lane loop on the connection owner's carrier from a pinned body.** Captures the same
+immutable lane identity from `PinnedEnv` — owner worker, executor token, foreign-safe pinned-lane dispatch, and
+the captured owner-stop registration/commit/cancel verbs — and refuses a firing lane that is absent or not the
+`PinnedEnv` owner through the pinned error channel. The loop runs the same engine as `ParkedLane.attach`; no
+`Pinned` monad lift of `Task.EAsync` is added.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def attachLane {α β δ : Type} (h : ParkedLane.Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (ParkedLane.Step β δ)) :
+    Pinned (ParkedLane.Lane δ) :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner then
+      let route : ParkedLane.LaneRoute :=
+        { dispatch := fun it => env.pinnedPush env.owner it
+          fallback := env.cleanupPush
+          registerOp := env.onStopItem
+          commitOp := env.commitStop
+          commitOwnerOp := env.commitStopOwner
+          cancelOp := env.cancelStop
+          -- PinnedEnv exposes no OwnerStop capability for an origin check, so every Pinned-route commit
+          -- uses the foreign-safe commit `env.commitStop` with readiness/wake; off-lane sub-completions
+          -- (a child completion callback fired on the resolver's lane) must wake the captured lane, and the
+          -- owner-only no-wake commit is only for proven owner origin.
+          ownerOrigin := fun _ => pure false }
+      ParkedLane.attachWithRoute h step route
+    else
+      throw (laneRefusal "Pinned.attachLane" lane? env.owner)
+
+end Pinned
 
 end LeanIn.Runtime
 
