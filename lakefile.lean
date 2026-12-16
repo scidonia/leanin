@@ -169,3 +169,7 @@ lean_exe bufWriterTest where
 lean_exe selfStdioLineTest where
   root := `LeanIn.Exe.SelfStdioLineDriver
   moreLinkArgs := netuvLinkArgs
+
+lean_exe tracePair where
+  root := `LeanIn.Exe.TracePairing
+  moreLinkArgs := netuvLinkArgs
