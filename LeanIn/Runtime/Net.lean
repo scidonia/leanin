@@ -3578,8 +3578,8 @@ first listener on its own loop and publishes the address; every other worker joi
 single bind, so fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share
 one counter. When it reaches zero, every sibling's parked accept is aborted and each loop closes its own listener.
 Both group routes return the first handler's typed `IO.Error`, and the unbounded form stops accepting after that error.
-Active-sibling drain is not asserted at the public boundary; the public routes make no promise about when already
-accepted sibling bodies complete or are cancelled relative to route return. `forceHandoff` selects the single-acceptor
+Both close through `LeanIn.Runtime.Drain` with `Policy.settle`: each listener closes after its accept loop stops, then every paired body handle is awaited to its actual terminal (after connection close and counted cleanup) and its ticket settles once before route release; a connection refused by the count or a stopped admission is closed with no body. `serveGroupCarriersWithReport` returns the same pair plus the counted `Drain.Report`.
+`forceHandoff` selects the single-acceptor
 fallback for a test or a platform without TCP SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT
 listener. If the platform or kernel refuses reuseport, worker 0 owns the only listener and dispatches accepted sockets
 to the other workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
@@ -3609,8 +3609,8 @@ def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std
   return (carriers, outcome)
 
 /-- The pinned group route with its terminal drain report beside the existing pair. Same parameters as
-`serveGroupCarriers`; the returned third component is the `LeanIn.Runtime.Drain.Report` recorded for this
-group episode.
+`serveGroupCarriers`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriersWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
     (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
@@ -3621,7 +3621,7 @@ def serveGroupCarriersWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
 
 /-- **The shared counterpart of `serveGroupCarriers`.** The same carrier-local accept loops and startup
 protocol; each accepted connection's handler is spawned on the shared inject instead of being pinned to the
-accepting worker, and no delivery route is installed. Any failure from `waitCarriers` is returned in the
+accepting worker, and no delivery route is installed. It carries the same `Drain` (`Policy.settle`) closure and report route as the pinned route. Any failure from `waitCarriers` is returned in the
 existing inner `.error` instead of being thrown; this includes raw carrier exit, `c.stop` failure, and a carrier
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
@@ -3637,8 +3637,8 @@ def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr
   return (carriers, outcome)
 
 /-- The shared group route with its terminal drain report beside the existing pair. Same parameters as
-`serveGroupCarriersShared`; the returned third component is the `LeanIn.Runtime.Drain.Report` recorded for this
-group episode.
+`serveGroupCarriersShared`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriersSharedWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
     (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
