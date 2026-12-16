@@ -32,9 +32,9 @@ The four totals over the scope are:
 | M1 | 131 |
 | M2 | 125 |
 | M3a | 502 |
-| M3b | 251 |
+| M3b | 253 |
 
-Sum of the four marker-line counts: 1009.
+Sum of the four marker-line counts: 1011.
 
 ### Re-pin (2026-12-16) — merged M3C and A189 additions
 
@@ -190,6 +190,32 @@ affirmative needles, ported-file arms and known non-source M2 rules are unchange
 This measurement is on the worktree base plus the select controls above, before the new select contract
 shell fixtures land; re-measure DC1 when those fixtures are added.
 
+### Re-pin (2026-12-16) — persistent-read probe observation additions
+
+The persistent-read probe additions re-pinned the four totals on 2026-12-16, measured on the current tree
+base `b5d23e7d5781085198bfaa452b1230e7310e7d54` plus the native-select and persistent-read probe controls in
+`LeanIn/Test/Control.lean`, including the `tests/select-contract.sh` fixture from slice S1 (which has 0
+matches in all four marker classes) and all other shell fixtures in scope. Old → new values: M1 131 → 131,
+M2 125 → 125, M3a 502 → 502, M3b 251 → 253, sum 1009 → 1011. The old M3b and sum values remain recorded
+above as withdrawn rather than erased. Affirmative needle (b) (`LeanIn/Test/Control.lean` M1) stays 48.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; `tests/select-contract.sh` and
+`tests/dogfood-census-contract.sh` add no marker lines in any class (each measured 0/0/0/0). The added
+marker lines in `LeanIn/Test/Control.lean` are:
+
+- M1 +0: the persistent-read probe helpers and drivers use no continuation lambda;
+- M2 +0: the persistent-read probe helpers and drivers use no direct `.step ` invocation;
+- M3a +0: the persistent-read probe helpers and drivers declare no typed `Task.EAsync` program;
+- M3b +2: typed `Task.Async` program declarations at `:15646` (`persistentReadPR1`) and `:15729`
+  (`persistentReadPR2`), each `let program : Task.Async String := do`.
+
+The persistent-read probe observation drivers and their `persistentReadLive`/`persistentReadWinner`
+helpers are public-API scripts over a fresh `HarnessClock` and in-process `Join` cells; the repeated-cycle
+driver's local `runCycles` recursion declares no additional typed marker line, and the two added
+declarations are genuine typed `Task.Async` programs, not aliases or spellings distorted to avoid the
+census. The detector, affirmative needles, ported-file arms and known non-source M2 rules are unchanged
+and all still hold. Measured on 2026-12-16.
+
 ### Ported-file arms
 
 The ported programs are fully machine-form, so their files carry no CPS markers; `HandlerService.lean` keeps its residue programs (`HS2`/`HS3`/`HS6`/`HS7` and the helpers they consume), so its arm is a pinned nonzero.
@@ -247,7 +273,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 131`, `M2 = 125`, `M3a = 502`, `M3b = 251`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 131`, `M2 = 125`, `M3a = 502`, `M3b = 253`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
