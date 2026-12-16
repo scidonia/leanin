@@ -6,7 +6,7 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
 
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
@@ -386,6 +386,47 @@ Evidence that observes behavior states the revision it observed. Native abort (#
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "A195 parked-lane controls add six continuation-lambda census markers in Control.lean; authorize measured DC1 re-pin of totals and needle counts with provenance",
+      "changes": [
+        {
+          "item": "A195",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.20.0",
@@ -544,7 +585,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/parked-lane-contract.md",
         "tests/parked-lane-contract.sh",
         "docs/interface.md",
-        "docs/async-guide.md"
+        "docs/async-guide.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh"
       ],
       "overlap": "advisory",
       "overlapNote": "Runtime/Net.lean, Runtime/Io.lean, Control.lean and interface.md are shared with the runtime and delivery items; attach lands before its consumers.",
