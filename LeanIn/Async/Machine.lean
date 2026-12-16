@@ -30,7 +30,7 @@ namespace LeanIn.Async
 
 /-- The two terminal channels of a compiled machine: a successful result and a raise of the machine's
 raise type `ε`. The callback syntax exposes this continuation directly; a result-bearing `async def`
-hides it behind the public entry its backend generates. -/
+hides it behind the entry its backend generates. -/
 structure CompletionOf (ε : Type) (α : Type) where
   /-- Deliver the machine's result. -/
   done : α → IO Unit
