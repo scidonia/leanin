@@ -6,7 +6,7 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M5 re-pins the migrated-surface census at cutover.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5.
 
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
@@ -40,6 +40,41 @@ Evidence that observes behavior states the revision it observed. Native abort (#
             "lakefile.lean",
             "tests/dogfood-census-contract.md",
             "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "M1 oracle changes reader-facing trace-pairing and machine-spec status pages; authorize AGENTS.md and the shared machine spec status/oracle limits",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
           ],
           "basis": "shared-surface"
         }
@@ -143,7 +178,9 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/trace-harness/records",
         "lakefile.lean",
         "tests/dogfood-census-contract.md",
-        "tests/dogfood-census-contract.sh"
+        "tests/dogfood-census-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "overlapNote": "TracePairing.lean and lakefile.lean are shared with the compiler chain; the oracle lands first.",
