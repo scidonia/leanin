@@ -12217,6 +12217,508 @@ private def udpContractUD3 : IO UInt32 := do
       else IO.println rec
   return 0
 
+/-! ## Parked-lane attach (`--parked-lane PK1|PK3`) -/
+
+private def parkedLaneStage (caseId name : String) : IO Unit := do
+  IO.println s!"parkedlane|case={caseId}|stage={name}"
+  (← IO.getStdout).flush
+
+private def parkedLaneField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def parkedLaneNatList (xs : List Nat) : String :=
+  String.intercalate "," (xs.map toString)
+
+private def parkedLaneBoolText (b : Bool) : String := if b then "yes" else "no"
+
+private def parkedLaneExitText : Runtime.ParkedLane.Exit Nat → String
+  | .done v => s!"done:{v}"
+  | .closed => "closed"
+  | .cancelled r => s!"cancelled:{parkedLaneField (toString r)}"
+  | .failed c => s!"failed:{parkedLaneField (toString c)}"
+
+private def parkedLaneOfferKind {β : Type} : Runtime.ParkedLane.OfferResult β → String
+  | .offered _ => "offered"
+  | .full => "full"
+  | .closed => "closed"
+
+private def parkedLaneRequireOffered {β : Type} (r : Runtime.ParkedLane.OfferResult β)
+    (what : String) : Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match r with
+  | .offered t => pure t
+  | _ => throw (IO.userError s!"{what}: the offer was refused")
+
+private def parkedLaneEntryOf {β : Type}
+    (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat)) :
+    Option (String × Bool × Nat) :=
+  match entry with
+  | some (res, released, tid) => some (parkedLaneOfferKind res, released, tid)
+  | none => none
+
+private def parkedLaneTicketOfEntry {β : Type} (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat))
+    (what : String) : Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match entry with
+  | some (.offered t, _, _) => pure t
+  | _ => throw (IO.userError s!"{what}: the parked offer did not return a ticket")
+
+private def parkedLaneRequireEntry {β : Type}
+    (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat))
+    (what : String) : Task.EAsync IO.Error (String × Bool × Nat) :=
+  match parkedLaneEntryOf entry with
+  | some v => pure v
+  | none => throw (IO.userError s!"{what}: no parked-offer result")
+
+/-- Observe an EAsync outcome as an `Except` value instead of short-circuiting the surrounding EAsync. -/
+private def parkedLaneObserve {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def parkedLaneTicketText (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok v => s!"ok:{v}"
+  | .error e => s!"error:{parkedLaneField (toString e)}"
+
+private def parkedLaneTicketKind : Except IO.Error Nat → String
+  | .ok _ => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "other"
+
+private def parkedLaneStepEnter (state : Std.Mutex (Nat × Nat)) : IO Unit :=
+  state.atomically do
+    let (active, peak) ← get
+    let next := active + 1
+    set (next, max peak next)
+
+private def parkedLaneStepLeave (state : Std.Mutex (Nat × Nat)) : IO Unit :=
+  state.atomically do
+    let (active, peak) ← get
+    set ((if active > 0 then active - 1 else 0), peak)
+
+private def parkedLaneNewGate : IO (IO.Promise (Except IO.Error Unit)) :=
+  (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+
+private def parkedLaneResolve (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  IO.Promise.resolve (.ok () : Except IO.Error Unit) p
+
+private def parkedLaneAppendLog (log : Std.Mutex (List (Nat × Nat × Nat))) (entry : Nat × Nat × Nat) :
+    IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+private def parkedLaneGet {α : Type} (m : Std.Mutex α) : IO α :=
+  m.atomically do return (← get)
+
+private def parkedLaneSet {α : Type} (m : Std.Mutex α) (v : α) : IO Unit :=
+  m.atomically do set v
+
+/-- Wait, bounded by rounds, until at least `atLeast` carriers are parked in the executor's own observation.
+No clock is read: the bound turns a setup stall into a setup error. -/
+private def parkedLaneWaitParked (e : Runtime.Executor 256) (atLeast : Nat) : IO Unit := do
+  let mut parked := 0
+  let mut rounds := 0
+  while parked < atLeast && rounds < 2000000 do
+    let (_, pk) ← e.observe
+    parked := pk
+    rounds := rounds + 1
+  if parked < atLeast then
+    throw (IO.userError
+      s!"controls --parked-lane: no carrier parked within {rounds} rounds")
+
+/-- Start one actor on a chosen worker's pinned lane through the public executor primitive. -/
+private def parkedLaneStartOn (e : Runtime.Executor 256) (worker : Nat)
+    (prog : Task.Async α) : IO (Task.Task α) := do
+  let cell ← Task.Join.new
+  let cancel ← Task.Cancel.new
+  let it := Task.Item.ofIndexed (some cancel)
+    (fun i => Runtime.fired cancel e prog
+      (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v) i)
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker (Task.Item.sendable it).val with
+  | .accepted => pure ⟨cell, cancel⟩
+  | .refused =>
+      throw (IO.userError
+        s!"controls --parked-lane: worker {worker}'s pinned lane refused the actor")
+
+/-- **PK1 — repeated park, execute, return, re-arm and typed exit on one lane.** The owner attaches on worker 0's
+pinned lane of a metered two-worker executor; an off-lane actor on worker 1 makes the offer that parks while the
+capacity-2 home is full. The step records its own tid and per-item input/output and blocks item 1 until released;
+item 4 exits `.done 900`. -/
+private def parkedLanePK1 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let stepCounters ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let zeroCapVoice ← Std.Mutex.new (none : Option String)
+  let step1Started ← parkedLaneNewGate
+  let step1Release ← parkedLaneNewGate
+  let offerEntered ← parkedLaneNewGate
+  let offerDone ← parkedLaneNewGate
+  let offerRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let releaseFlag ← Std.Mutex.new false
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK1" "start")
+    let zeroErr? ← monadLift (show IO (Option String) from do
+      try
+        let _ ← Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 0
+        pure none
+      catch err => pure (some (toString err)))
+    monadLift (parkedLaneSet zeroCapVoice zeroErr?)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        monadLift (parkedLaneStepEnter stepCounters)
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step1Started : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks step1Release
+          pure ()
+        else pure ()
+        monadLift (parkedLaneStepLeave stepCounters)
+        if a == 4 then
+          return Runtime.ParkedLane.Step.exit out 900
+        else
+          return Runtime.ParkedLane.Step.continue out
+    monadLift (parkedLaneStage "PK1" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    let doubleErr? ← try
+        let _ ← Runtime.ParkedLane.attach h step
+        pure (none : Option IO.Error)
+      catch e => pure (some e)
+    let doubleRefused := doubleErr?.isSome
+    let doubleAttachKind := match doubleErr? with
+      | some (.userError _) => "userError"
+      | some _ => "other"
+      | none => "none"
+    let doubleAttachNamesAttach := match doubleErr? with
+      | some e => (toString e).contains "ParkedLane.attach"
+      | none => false
+    monadLift (parkedLaneStage "PK1" "offer1")
+    let r1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered r1 "PK1 setup: the first offer"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks step1Started
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 2)
+    let t2 ← parkedLaneRequireOffered r2 "PK1 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 3)
+    let t3 ← parkedLaneRequireOffered r3 "PK1 setup: offer 3"
+    let rFull ← monadLift (Runtime.ParkedLane.Home.tryOffer h 4)
+    let tryFullText := parkedLaneOfferKind rFull
+    monadLift (parkedLaneStage "PK1" "parked-offer")
+    let actor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) offerEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 4)
+      let released ← monadLift (parkedLaneGet releaseFlag)
+      monadLift (parkedLaneSet offerRef (some (res, released, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) offerDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 actor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks offerEntered
+    monadLift (parkedLaneStage "PK1" "fence")
+    monadLift (parkedLaneWaitParked e 1)
+    monadLift (parkedLaneSet releaseFlag true)
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step1Release : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks offerDone
+    let entry ← monadLift (parkedLaneGet offerRef)
+    let (parkedOfferText, parkedResumed, offerTid) ← parkedLaneRequireEntry entry "PK1 setup"
+    let t4 ← parkedLaneTicketOfEntry entry "PK1 setup: the parked offer"
+    monadLift (parkedLaneStage "PK1" "await")
+    let v1 ← Runtime.ParkedLane.Ticket.await t1
+    let v2 ← Runtime.ParkedLane.Ticket.await t2
+    let v3 ← Runtime.ParkedLane.Ticket.await t3
+    let v4 ← Runtime.ParkedLane.Ticket.await t4
+    let v2again ← Runtime.ParkedLane.Ticket.await t2
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let tids := logs.map (fun r => r.2.2)
+    let outOf (a : Nat) : Option Nat := (logs.find? (fun r => r.1 == a)).map (fun r => r.2.1)
+    let ticketsMatch := outOf 1 == some v1 && outOf 2 == some v2 &&
+      outOf 3 == some v3 && outOf 4 == some v4
+    let allOnOwner := tids.all (fun t => t == ownerTid)
+    let stepCounterState : Nat × Nat ← monadLift (parkedLaneGet stepCounters)
+    let maxConcurrentSteps := stepCounterState.2
+    let zeroVoice : Option String ← monadLift (parkedLaneGet zeroCapVoice)
+    let zeroText := zeroVoice.getD ""
+    let zeroRefused := !zeroText.isEmpty
+    let zeroNamesCap := zeroText.contains "capacity 0"
+    let lineText :=
+      s!"record:parkedlane|case=PK1|capacity=2|cycles=4" ++
+      s!"|zeroCapacityRefused={parkedLaneBoolText zeroRefused}" ++
+      s!"|zeroCapacityNamesCapacity={parkedLaneBoolText zeroNamesCap}" ++
+      s!"|doubleAttachRefused={parkedLaneBoolText doubleRefused}" ++
+      s!"|doubleAttachKind={doubleAttachKind}|doubleAttachNamesAttach={parkedLaneBoolText doubleAttachNamesAttach}" ++
+      s!"|maxConcurrentSteps={maxConcurrentSteps}" ++
+      s!"|stepInputs={parkedLaneNatList inputs}|stepValues={parkedLaneNatList outs}" ++
+      s!"|stepTids={parkedLaneNatList tids}|ownerTid={ownerTid}" ++
+      s!"|allStepTidsOwner={parkedLaneBoolText allOnOwner}" ++
+      s!"|offerTid={offerTid}|offerOffLane={parkedLaneBoolText (offerTid != ownerTid)}" ++
+      s!"|tryFull={tryFullText}|parkedOffer={parkedOfferText}" ++
+      s!"|parkedOfferResumedAfterRoom={parkedLaneBoolText parkedResumed}" ++
+      s!"|ticketValues={v1},{v2},{v3},{v4}|ticketsMatch={parkedLaneBoolText ticketsMatch}" ++
+      s!"|ticketRepeat={v2again}|ticketRepeatSame={parkedLaneBoolText (v2again == v2)}" ++
+      s!"|exit={parkedLaneExitText ex1}|exitAgain={parkedLaneExitText ex2}" ++
+      s!"|exitSame={parkedLaneBoolText (parkedLaneExitText ex1 == parkedLaneExitText ex2)}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK1" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK1|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK1|setupError={parkedLaneField err}"
+      return 2
+
+/-- **PK3 — close drain, cancellation typed exit, and exactly-once ticket settlement.** Phase 1 closes a full
+capacity-2 home with a parked off-lane offerer and accepted items, drains the accepted items, and exits `.closed`.
+Phase 2 gate-parks an in-flight step, has an off-lane canceller call `Home.cancel` with a supplied reason, observes
+the step's stop handle, the parked offerer/new offer `.closed`, the cancellation error on every ticket, the
+in-flight cleanup count, and the `.cancelled reason` exit. -/
+private def parkedLanePK3 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  -- phase 1: close drain
+  let closeLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let closeStarted ← parkedLaneNewGate
+  let closeRelease ← parkedLaneNewGate
+  let closeOfferEntered ← parkedLaneNewGate
+  let closeOfferDone ← parkedLaneNewGate
+  let closeOfferRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let closeCalled ← Std.Mutex.new false
+  -- phase 2: cancellation
+  let cancelLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelStarted ← parkedLaneNewGate
+  let cancelStopSeen ← Std.Mutex.new false
+  let cancelReleaseGate ← parkedLaneNewGate
+  let cancelOfferEntered ← parkedLaneNewGate
+  let cancelOfferDone ← parkedLaneNewGate
+  let cancelGo ← parkedLaneNewGate
+  let cancelDone ← parkedLaneNewGate
+  let cancelOfferRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let cancelCalled ← Std.Mutex.new false
+  let cleanups ← IO.mkRef (0 : Nat)
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK3" "phase1-start")
+    let closeStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 100 + 1
+        monadLift (parkedLaneAppendLog closeLog (a, out, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeStarted : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks closeRelease
+          pure ()
+        else pure ()
+        return Runtime.ParkedLane.Step.continue out
+    let hClose ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let laneClose ← Runtime.ParkedLane.attach hClose closeStep
+    monadLift (parkedLaneStage "PK3" "phase1-offer")
+    let r1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hClose 1)
+    let c1 ← parkedLaneRequireOffered r1 "PK3 phase1 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeStarted
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 2)
+    let c2 ← parkedLaneRequireOffered r2 "PK3 phase1 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 3)
+    let c3 ← parkedLaneRequireOffered r3 "PK3 phase1 setup: offer 3"
+    let closeFull ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 4)
+    let closeTryFull := parkedLaneOfferKind closeFull
+    let closeActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeOfferEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hClose 4)
+      let called ← monadLift (parkedLaneGet closeCalled)
+      monadLift (parkedLaneSet closeOfferRef (some (res, called, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeOfferDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 closeActor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeOfferEntered
+    monadLift (parkedLaneWaitParked e 1)
+    monadLift (parkedLaneSet closeCalled true)
+    monadLift (parkedLaneStage "PK3" "phase1-close")
+    monadLift (Runtime.ParkedLane.Home.close hClose)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeOfferDone
+    let closeEntry ← monadLift (parkedLaneGet closeOfferRef)
+    let (closeParkedOffer, closeResumed, closeOfferTid) ←
+      parkedLaneRequireEntry closeEntry "PK3 phase1 setup"
+    let closeNewOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 5)
+    let closeNewOfferText := parkedLaneOfferKind closeNewOffer
+    monadLift (parkedLaneResolve closeRelease)
+    let cv1 ← Runtime.ParkedLane.Ticket.await c1
+    let cv2 ← Runtime.ParkedLane.Ticket.await c2
+    let cv3 ← Runtime.ParkedLane.Ticket.await c3
+    let cv2again ← Runtime.ParkedLane.Ticket.await c2
+    let cex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneClose)
+    let cex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneClose)
+    let closeLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet closeLog)
+    let closeInputs := closeLogs.map (fun r => r.1)
+    let closeOuts := closeLogs.map (fun r => r.2.1)
+    let closeTids := closeLogs.map (fun r => r.2.2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let closeOutOf (a : Nat) : Option Nat :=
+      (closeLogs.find? (fun r => r.1 == a)).map (fun r => r.2.1)
+    let closeTicketsMatch := closeOutOf 1 == some cv1 && closeOutOf 2 == some cv2 &&
+      closeOutOf 3 == some cv3
+    let closeAllOwner := closeTids.all (fun t => t == ownerTid)
+    let closeFields :=
+      s!"record:parkedlane|case=PK3|closeCapacity=2" ++
+      s!"|ownerTid={ownerTid}" ++
+      s!"|closeTryFull={closeTryFull}" ++
+      s!"|closeParkedOffer={closeParkedOffer}" ++
+      s!"|closeParkedResumedAfterClose={parkedLaneBoolText closeResumed}" ++
+      s!"|closeNewOffer={closeNewOfferText}" ++
+      s!"|closeStepInputs={parkedLaneNatList closeInputs}" ++
+      s!"|closeStepValues={parkedLaneNatList closeOuts}" ++
+      s!"|closeStepTids={parkedLaneNatList closeTids}|closeOfferTid={closeOfferTid}" ++
+      s!"|closeTicketValues={cv1},{cv2},{cv3}" ++
+      s!"|closeTicketsMatch={parkedLaneBoolText closeTicketsMatch}" ++
+      s!"|closeTicketRepeat={cv2again}|closeTicketRepeatSame={parkedLaneBoolText (cv2again == cv2)}" ++
+      s!"|closeAllStepTidsOwner={parkedLaneBoolText closeAllOwner}" ++
+      s!"|closeOfferOffLane={parkedLaneBoolText (closeOfferTid != ownerTid)}" ++
+      s!"|closeExit={parkedLaneExitText cex1}|closeExitAgain={parkedLaneExitText cex2}" ++
+      s!"|closeExitSame={parkedLaneBoolText (parkedLaneExitText cex1 == parkedLaneExitText cex2)}"
+
+    monadLift (parkedLaneStage "PK3" "phase2-start")
+    let cancelCore : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 100 + 1
+        monadLift (parkedLaneAppendLog cancelLog (a, out, tid))
+        if a == 10 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelStarted : BaseIO Unit)
+          let _ ← Task.MonadAsync.spawn (show Task.EAsync IO.Error Unit from do
+            let _ ← Task.EAsync.ofAsync (Task.Async.await stop)
+            monadLift (parkedLaneSet cancelStopSeen true))
+          let _ ← Runtime.Leaf.awaitPromiseE hooks cancelReleaseGate
+          pure ()
+        else pure ()
+        return Runtime.ParkedLane.Step.continue out
+    let cancelStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop a =>
+        Task.Async.«finally» (cancelCore stop a)
+          (Task.Async.ofIO (cleanups.modify (· + 1)))
+    let hCancel ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let laneCancel ← Runtime.ParkedLane.attach hCancel cancelStep
+    monadLift (parkedLaneStage "PK3" "phase2-offer")
+    let r10 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hCancel 10)
+    let d10 ← parkedLaneRequireOffered r10 "PK3 phase2 setup: offer 10"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelStarted
+    let r11 ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 11)
+    let d11 ← parkedLaneRequireOffered r11 "PK3 phase2 setup: offer 11"
+    let r12 ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 12)
+    let d12 ← parkedLaneRequireOffered r12 "PK3 phase2 setup: offer 12"
+    let cancelFull ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 13)
+    let cancelTryFull := parkedLaneOfferKind cancelFull
+    let cancelOfferActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelOfferEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hCancel 13)
+      let called ← monadLift (parkedLaneGet cancelCalled)
+      monadLift (parkedLaneSet cancelOfferRef (some (res, called, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelOfferDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 cancelOfferActor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelOfferEntered
+    monadLift (parkedLaneWaitParked e 1)
+    let cancelReason : IO.Error := .userError "pk3-cancel-reason"
+    let canceller : Task.EAsync IO.Error Unit := do
+      let _ ← Runtime.Leaf.awaitPromiseE hooks cancelGo
+      monadLift (parkedLaneSet cancelCalled true)
+      monadLift (Runtime.ParkedLane.Home.cancel hCancel cancelReason)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 canceller)
+    monadLift (parkedLaneStage "PK3" "phase2-cancel")
+    monadLift (parkedLaneResolve cancelGo)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelDone
+    let cancelNewOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 14)
+    let cancelNewOfferText := parkedLaneOfferKind cancelNewOffer
+    monadLift (parkedLaneResolve cancelReleaseGate)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelOfferDone
+    let cancelEntry ← monadLift (parkedLaneGet cancelOfferRef)
+    let (cancelParkedOffer, cancelResumed, cancelOfferTid) ←
+      parkedLaneRequireEntry cancelEntry "PK3 phase2 setup"
+    let t10 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d10)
+    let t11 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d11)
+    let t12 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d12)
+    let t10again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d10)
+    let t11again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d11)
+    let xex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneCancel)
+    let xex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneCancel)
+    -- The stop watcher item (when the stop handle resolved) is queued on the captured pinned lane before the
+    -- in-flight child cancellation and the loop exit, so awaiting the exit is the deterministic order point:
+    -- a resolved stop has run its watcher cell by here, and an unreached stop reads false instead of hanging.
+    let stopObservedNow ← monadLift (parkedLaneGet cancelStopSeen)
+    let cleanupCount ← monadLift (show IO Nat from cleanups.get)
+    let cancelLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet cancelLog)
+    let cancelInputs := cancelLogs.map (fun r => r.1)
+    let cancelOuts := cancelLogs.map (fun r => r.2.1)
+    let cancelTids := cancelLogs.map (fun r => r.2.2)
+    let cancelAllOwner := cancelTids.all (fun t => t == ownerTid)
+    let t10Text := parkedLaneTicketText t10
+    let t11Text := parkedLaneTicketText t11
+    let t12Text := parkedLaneTicketText t12
+    let xex1Text := parkedLaneExitText xex1
+    let cancelFields :=
+      s!"|cancelCapacity=2|cancelTryFull={cancelTryFull}" ++
+      s!"|cancelParkedOffer={cancelParkedOffer}" ++
+      s!"|cancelParkedResumedAfterCancel={parkedLaneBoolText cancelResumed}" ++
+      s!"|cancelNewOffer={cancelNewOfferText}" ++
+      s!"|cancelReasonObserved={parkedLaneBoolText (xex1Text.contains "pk3-cancel-reason")}" ++
+      s!"|cancelStopObserved={parkedLaneBoolText stopObservedNow}" ++
+      s!"|cancelStepInputs={parkedLaneNatList cancelInputs}" ++
+      s!"|cancelStepValues={parkedLaneNatList cancelOuts}" ++
+      s!"|cancelStepTids={parkedLaneNatList cancelTids}|cancelOfferTid={cancelOfferTid}" ++
+      s!"|cancelInFlightTicket={t10Text}|cancelInFlightTicketKind={parkedLaneTicketKind t10}" ++
+      s!"|cancelInFlightTicketAgain={parkedLaneTicketText t10again}" ++
+      s!"|cancelInFlightTicketSame={parkedLaneBoolText (t10Text == parkedLaneTicketText t10again)}" ++
+      s!"|cancelPendingTicket={t11Text}|cancelPendingTicketKind={parkedLaneTicketKind t11}" ++
+      s!"|cancelPendingTicketAgain={parkedLaneTicketText t11again}" ++
+      s!"|cancelPendingTicketSame={parkedLaneBoolText (t11Text == parkedLaneTicketText t11again)}" ++
+      s!"|cancelSecondPendingTicket={t12Text}" ++
+      s!"|cancelSecondPendingTicketKind={parkedLaneTicketKind t12}" ++
+      s!"|cancelCleanupCount={cleanupCount}" ++
+      s!"|cancelAllStepTidsOwner={parkedLaneBoolText cancelAllOwner}" ++
+      s!"|cancelOfferOffLane={parkedLaneBoolText (cancelOfferTid != ownerTid)}" ++
+      s!"|cancelExit={xex1Text}|cancelExitAgain={parkedLaneExitText xex2}" ++
+      s!"|cancelExitSame={parkedLaneBoolText (xex1Text == parkedLaneExitText xex2)}"
+    monadLift (show IO Unit from line.set (closeFields ++ cancelFields))
+    monadLift (parkedLaneStage "PK3" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK3|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK3|setupError={parkedLaneField err}"
+      return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -12332,6 +12834,13 @@ def runMode (args : List String) : IO UInt32 := do
     | "UD3" :: _ => return ← udpContractUD3
     | _ =>
       IO.eprintln "controls --udp-contract takes UD1, UD2 or UD3"
+      return 2
+  | "--parked-lane" :: rest =>
+    match rest with
+    | [] | "PK1" :: _ => return ← parkedLanePK1
+    | "PK3" :: _ => return ← parkedLanePK3
+    | _ =>
+      IO.eprintln "controls --parked-lane takes PK1 or PK3"
       return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

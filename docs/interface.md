@@ -252,6 +252,9 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Io.signalChannel` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Io.udpBind` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Listener.accept` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.ParkedLane.Home.offer` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.ParkedLane.Ticket.await` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Runtime.ParkedLane.attach` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.never` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.sleep` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Time.withDeadline` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -386,6 +389,10 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Listener.routeOf` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Listener.sockName` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Listener.tryAccept` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.ParkedLane.Home.cancel` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.ParkedLane.Home.close` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.ParkedLane.Home.new` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.ParkedLane.Home.tryOffer` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.peerAddr` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.pending` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.pendingFor` | io | synchronous IO action; not machine-awaitable. |
@@ -486,6 +493,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Leaf.race` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Leaf.unwatchCancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Leaf.watchCancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
+| `LeanIn.Runtime.ParkedLane.Lane.awaitExit` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.PinnedTask.awaitCleanup` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Runtime.Scope.addWait` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.Scope.cancelNow` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
