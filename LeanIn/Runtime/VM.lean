@@ -236,6 +236,7 @@ the per-arm withdrawal actions recorded as registration proceeds, all under one 
 private structure SelectState (ρ : Type) where
   barrierOpen : Bool := true
   outcome : SelectOutcome ρ := .pending
+  pendingTimer : Option (ρ × (Task.Item → BaseIO Unit) × Nat) := none
   withdrawals : List (Nat × IO Unit) := []
 
 /-- What the registration pass must do after it closes the barrier. -/
@@ -279,8 +280,8 @@ def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.
       let ws? ← state.atomically do
         let s : SelectState ρ ← get
         match s.outcome with
-        | .pending =>
-            set ({ s with outcome := .cancelled } : SelectState ρ)
+        | .pending | .pendingWin _ _ _ =>
+            set ({ s with outcome := .cancelled, pendingTimer := none } : SelectState ρ)
             if s.barrierOpen then
               return (none : Option (List (Nat × IO Unit)))
             else
@@ -344,8 +345,11 @@ def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.
                       match s.outcome with
                       | .pending =>
                           if s.barrierOpen then
-                            set ({ s with outcome := .pendingWin onFire ctx.resumeShared id } : SelectState ρ)
-                            return (none : Option (List (Nat × IO Unit)))
+                            match s.pendingTimer with
+                            | some _ => return (none : Option (List (Nat × IO Unit)))
+                            | none =>
+                                set ({ s with pendingTimer := some (onFire, ctx.resumeShared, id) } : SelectState ρ)
+                                return (none : Option (List (Nat × IO Unit)))
                           else
                             set ({ s with outcome := .won } : SelectState ρ)
                             return (some s.withdrawals)
@@ -367,15 +371,20 @@ def select {ρ : Type} (arm : SelectArm ρ) (arms : List (SelectArm ρ)) : Task.
     let close ← state.atomically do
       let s : SelectState ρ ← get
       match s.outcome with
-      | .pending =>
-          set ({ s with barrierOpen := false } : SelectState ρ)
-          return (SelectClose.proceed : SelectClose ρ)
-      | .pendingWin value route winnerId =>
-          set ({ s with barrierOpen := false, outcome := .won } : SelectState ρ)
-          return (SelectClose.settle s.withdrawals winnerId route value)
       | .cancelled =>
-          set ({ s with barrierOpen := false } : SelectState ρ)
+          set ({ s with barrierOpen := false, pendingTimer := none } : SelectState ρ)
           return (SelectClose.withdraw s.withdrawals)
+      | .pendingWin value route winnerId =>
+          set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+          return (SelectClose.settle s.withdrawals winnerId route value)
+      | .pending =>
+          match s.pendingTimer with
+          | some (value, route, winnerId) =>
+              set ({ s with barrierOpen := false, outcome := .won, pendingTimer := none } : SelectState ρ)
+              return (SelectClose.settle s.withdrawals winnerId route value)
+          | none =>
+              set ({ s with barrierOpen := false } : SelectState ρ)
+              return (SelectClose.proceed : SelectClose ρ)
       | .won =>
           set ({ s with barrierOpen := false } : SelectState ρ)
           return (SelectClose.proceed : SelectClose ρ)
