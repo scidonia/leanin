@@ -6,7 +6,7 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; M5 re-pins the migrated-surface census at cutover. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; A189 and M3C share the same two census files for their measured totals under that rule; M5 re-pins the migrated-surface census at cutover. A189 carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/05-cancellation.md` for the cancellation contract changes its wiki stage creates; M3C carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` alongside its machine-target pages. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
 
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
@@ -427,6 +427,89 @@ Evidence that observes behavior states the revision it observed. Native abort (#
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "M3C and A189 add census markers and reader-facing contract changes; pre-assign the census files and affected doc pages as shared surfaces",
+      "changes": [
+        {
+          "item": "A189",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.20.0",
@@ -662,7 +745,12 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/cancel-handler-contract.md",
         "tests/cancel-handler-contract.sh",
         "tests/cancel-finalizer-contract.md",
-        "tests/cancel-finalizer-contract.sh"
+        "tests/cancel-finalizer-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md"
       ],
       "overlap": "advisory",
       "overlapNote": "Runtime/Scope.lean, Runtime/Io.lean, Task/Basic.lean and Control.lean are shared with the teardown, select and delivery items; cancellation lands after attach.",
@@ -699,7 +787,12 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "tests/machine-composition-contract.sh",
         "tests/machine-composition",
         "AGENTS.md",
-        "docs/design/12-machine-spec.md"
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md"
       ],
       "overlap": "advisory",
       "overlapNote": "LeanIn/Async.lean, Process.lean and Control.lean are shared with the compiler chain; composition follows M2.",
