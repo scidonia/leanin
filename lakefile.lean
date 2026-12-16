@@ -165,3 +165,7 @@ lean_exe pipeTest where
 lean_exe bufWriterTest where
   root := `LeanIn.Exe.BufWriterTest
   moreLinkArgs := netuvLinkArgs
+
+lean_exe selfStdioLineTest where
+  root := `LeanIn.Exe.SelfStdioLineDriver
+  moreLinkArgs := netuvLinkArgs
