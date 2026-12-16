@@ -4507,10 +4507,10 @@ def attach {α β δ : Type} (h : Home α β)
                 ownerOrigin := fun origin? => do
                   match origin? with
                   | some c =>
-                      match ← c.matchesCurrentOwnerStop cap with
-                      | some true => pure true
-                      | _ => pure false
-                  | none => pure true }
+                    match ← c.matchesCurrentOwnerStop cap with
+                    | some true => pure true
+                    | _ => pure false
+                  | none => pure false }
             (attachWithRoute h step route).step k ctx
         | _, _ => fail "the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured"
       | _ => fail "the calling step is not firing on its recorded owner lane"⟩
