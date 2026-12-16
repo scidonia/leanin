@@ -29,8 +29,8 @@ handoff is a POSIX-descriptor route, not a Windows fallback, and Windows is unsu
 A connection is accepted on, and submits to, the loop that owns its listener; `Conn.acceptedLoopId?` reports
 that loop per connection. With a count, one shared counter stops every sibling acceptor, each loop closes its
 own listener. Both group APIs return the first handler's typed `IO.Error`; in the unbounded route, that error stops
-accepting before another request is served. Active-sibling drain is not asserted at the public boundary; the APIs
-make no promise about when already accepted sibling bodies finish or are cancelled relative to route return. The
+accepting before another request is served. Both group APIs close through `LeanIn.Runtime.Drain` with
+`Policy.settle`, awaiting each accepted body's actual terminal after connection close and counted cleanup and settling its ticket once before route return; a refused connection is closed with no body, and `serveGroupCarriersWithReport`/`serveGroupCarriersSharedWithReport` return the counted `Drain.Report`. The
 pinned default keeps the
 connection on its carrier: its accept loop and each body's first step are enqueued on the accepting worker's
 owner-only pinned lane, and the connection's delivery route is installed before the body starts, so a socket

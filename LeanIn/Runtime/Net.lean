@@ -3062,25 +3062,115 @@ private def groupAcquire (e : Executor cap) (worker p : Nat) (addr : Std.Net.Soc
           | none => pure ()
           pure (.error e)
 
+/-- The group's admission state: the finite reservation left (if any) and how many accepted connections were
+refused. One lock guards both, and the quota check, `Drain.admit`, the slot reservation and the terminal
+`stopAccepting` for the last slot happen under it. The lock order is this state's mutex then the drain's. -/
+private structure GroupAdmissionState where
+  remaining : Option Nat
+  refusals : Nat := 0
+
+private structure GroupAdmission where
+  state : Std.Mutex GroupAdmissionState
+
+private def GroupAdmission.new (count? : Option Nat) : IO GroupAdmission :=
+  return ⟨← Std.Mutex.new { remaining := count?, refusals := 0 }⟩
+
+private inductive GroupAdmitResult where
+  | admitted (ticket : Drain.Ticket) (exhausted : Bool)
+  | refused
+
+/-- Admit one accepted connection atomically against the group's finite quota and its drain episode. The
+cancel action closes the connection when an abort policy ever requests cancellation; `.settle` does not run it. -/
+private def GroupAdmission.admit (a : GroupAdmission) (drain : Drain) (onCancel : IO Unit) :
+    IO GroupAdmitResult :=
+  a.state.atomically do
+    let st ← get
+    match st.remaining with
+    | some 0 =>
+        set { st with refusals := st.refusals + 1 }
+        return .refused
+    | _ =>
+        let admission ← liftM (Drain.admit drain onCancel : IO Drain.Admission)
+        match admission with
+        | .refused =>
+            set { st with refusals := st.refusals + 1 }
+            return .refused
+        | .accepted ticket =>
+            match st.remaining with
+            | none => return .admitted ticket false
+            | some n =>
+                let n' := n - 1
+                set { st with remaining := some n' }
+                if n' == 0 then
+                  liftM (Drain.stopAccepting drain)
+                  return .admitted ticket true
+                else
+                  return .admitted ticket false
+
+private def GroupAdmission.isExhausted (a : GroupAdmission) : IO Bool :=
+  a.state.atomically do
+    let st ← get
+    return match st.remaining with
+      | some 0 => true
+      | _ => false
+
+/-- One listener's accepted connections, each paired with its admitted drain ticket. Handles are kept newest
+first, the order `Task.Registry.joinAllFirstError` used for the same pin. -/
+private structure GroupTicketHandles where
+  state : Std.Mutex (List (Drain.Ticket × Task.Task (Except IO.Error Unit)))
+
+private def GroupTicketHandles.new : IO GroupTicketHandles :=
+  return ⟨← Std.Mutex.new ([] : List (Drain.Ticket × Task.Task (Except IO.Error Unit)))⟩
+
+private def GroupTicketHandles.add (p : GroupTicketHandles) (ticket : Drain.Ticket)
+    (h : Task.Task (Except IO.Error Unit)) : IO Unit :=
+  p.state.atomically do
+    set ((ticket, h) :: (← get))
+
+private def GroupTicketHandles.take (p : GroupTicketHandles) :
+    IO (List (Drain.Ticket × Task.Task (Except IO.Error Unit))) :=
+  p.state.atomically do
+    let xs ← get
+    set ([] : List (Drain.Ticket × Task.Task (Except IO.Error Unit)))
+    return xs
+
+/-- Await every paired body handle to its terminal, settle its ticket once after that terminal is observed,
+and keep the first body error in the list's order. Every handle is awaited even after a failure. -/
+private def drainGroupTicketHandles (p : GroupTicketHandles) :
+    Task.EAsync IO.Error (Option IO.Error) := do
+  let hs ← monadLift p.take
+  hs.foldlM (fun first entry => do
+    let (ticket, h) := entry
+    let outcome ← Task.EAsync.ofAsync (Task.Async.await h)
+    let _ ← monadLift (Drain.Ticket.settle ticket)
+    match outcome with
+    | .ok () => pure first
+    | .error bodyError => pure (if first.isNone then some bodyError else first))
+    (none : Option IO.Error)
+
+/-- Close one accepted connection best effort, reporting a close failure as a value. -/
+private def closeAcceptedConnection (c : Conn) : IO (Option IO.Error) := do
+  try
+    Io.close c
+    pure none
+  catch closeError => pure (some closeError)
+
 /-- Accept until the group's shared count reaches zero, or without a bound when `count?` is `none`. A stopped
 accept is how this loop learns the group is finished, but only when the stop was deliberate; an operational
 accept failure stops the siblings and is rethrown so the group reports it instead of returning a short run as
-a clean finish. The bodies it already launched stay in `reg` and are drained by the caller.
+a clean finish. The bodies it already launched are paired with their drain tickets in `pairs` and drained by
+the caller.
 
 The loop's own continuation is delivered on the accepting worker's pinned lane, so it cannot be stolen off
 that carrier. The `launch` closure is what places the body: the pinned route installs the connection's owner
 delivery before the body's first step and enqueues that step on the same lane; the shared route spawns it on
 the shared inject. -/
 private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Listener)
-    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
-  let finished : Bool ← match count? with
-    | none => pure false
-    | some _ =>
-        let n ← monadLift (remaining.get : IO Nat)
-        pure (n == 0)
-  if finished then
+    (pairs : GroupTicketHandles) : Task.EAsync IO.Error Unit := do
+  let exhausted ← monadLift admission.isExhausted
+  if exhausted then
     monadLift (group.abortAccepts e (some worker))
   else
     let accepted : Except IO.Error Conn ←
@@ -3097,6 +3187,7 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
           return
         else
           monadLift (group.recordTerminalError acceptError)
+          monadLift (Drain.stopAccepting drain)
           monadLift (group.abortAccepts e (some worker))
           throw acceptError
     | .ok c =>
@@ -3107,69 +3198,126 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
         unless owner? == expected? do
           throw (IO.userError
             "Runtime.serveGroupCarriers: the accepted connection belongs to another loop")
-        let take : Bool ← match count? with
-          | none => pure true
-          | some _ => monadLift ((remaining.modifyGet fun n =>
-              if n == 0 then (false, n) else (true, n - 1)) : IO Bool)
-        if take then
-          let h ← launch worker c
-          monadLift (Task.Registry.add reg h)
-        else
-          monadLift (Io.close c)
-        let nowDone : Bool ← match count? with
-          | none => pure false
-          | some _ =>
-              let n ← monadLift (remaining.get : IO Nat)
-              pure (n == 0)
-        if nowDone then monadLift (group.abortAccepts e (some worker))
-        groupAcceptLoop e worker l count? remaining group launch reg
+        let admitted ← monadLift (admission.admit drain (Io.close c))
+        match admitted with
+        | .refused =>
+            let closeFailure? ← monadLift (closeAcceptedConnection c)
+            match closeFailure? with
+            | none => pure ()
+            | some closeError =>
+                monadLift (group.recordTerminalError closeError)
+                monadLift (Drain.stopAccepting drain)
+            monadLift (group.abortAccepts e (some worker))
+            groupAcceptLoop e worker l group admission drain launch pairs
+        | .admitted ticket exhaustedNow =>
+            let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+              try pure (.ok (← launch worker c))
+              catch launchError => pure (.error launchError)
+            match launched with
+            | .ok h =>
+                monadLift (pairs.add ticket h)
+                if exhaustedNow then
+                  monadLift (group.abortAccepts e (some worker))
+                groupAcceptLoop e worker l group admission drain launch pairs
+            | .error launchError =>
+                monadLift (group.recordTerminalError launchError)
+                monadLift (Drain.stopAccepting drain)
+                monadLift (group.abortAccepts e (some worker))
+                let closeFailure? ← monadLift (closeAcceptedConnection c)
+                let _ ← monadLift (Drain.Ticket.settle ticket)
+                match closeFailure? with
+                | none => throw launchError
+                | some closeError =>
+                    throw (.userError
+                      s!"{launchError}; closing the connection also failed: {closeError}")
 
-/-- Serve one group listener on the carrier that bound it. The listener is closed after its acceptors stop and
-its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port.
-
-The drain is where the bodies this listener registered are accounted for, so it is also where a body failure is
-recovered as the listener's own failure: `joinAllFirstError` awaits every handle and keeps the `Except` values a
-plain `joinAll` would drop, so the failure reaches the group's result instead of a clean finish. Stopping the
-siblings on that failure happened earlier, where the body produced it — the accept loop above leaves only
-through a stop, and a `count? = none` loop would otherwise never reach this drain at all. -/
+/-- Serve one group listener on the carrier that bound it. After the accept loop stops, the listener is closed
+before its paired body handles are awaited, so a pending backlog connection is refused promptly. Every paired
+handle is awaited to its terminal and its ticket settled once after that terminal is observed; the first body
+error is recovered as the listener's own failure when the accept loop did not itself fail. -/
 private def serveGroupListener (e : Executor cap) (worker : Nat) (l : Listener)
-    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
     : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  let failure? ← try
-      groupAcceptLoop e worker l count? remaining group launch reg
-      match ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg) with
-      | some bodyError => pure (some bodyError)
-      | none => pure (none : Option IO.Error)
-    catch e => pure (some e)
-  try
-    monadLift (Listener.close l)
-  catch _ =>
-    pure ()
-  match failure? with
-  | some e => throw e
-  | none   => pure ()
+  let pairs ← monadLift GroupTicketHandles.new
+  let acceptFailure? ←
+    try
+      groupAcceptLoop e worker l group admission drain launch pairs
+      pure (none : Option IO.Error)
+    catch acceptError => pure (some acceptError)
+  monadLift (show IO Unit from try Listener.close l catch _ => pure ())
+  let bodyFailure? ← drainGroupTicketHandles pairs
+  match acceptFailure?, bodyFailure? with
+  | some acceptError, _ => throw acceptError
+  | none, some bodyError => throw bodyError
+  | none, none => pure ()
+
+private def recordGroupReport (cell : Std.Mutex (Option Drain.Report)) (r : Drain.Report) : IO Unit :=
+  cell.atomically do
+    let current ← get
+    if current.isNone then set (some r)
+
+private def closeAndRecordGroupDrain (drain : Drain)
+    (cell : Std.Mutex (Option Drain.Report)) : Task.EAsync IO.Error Unit := do
+  let report ← Task.EAsync.ofAsync (Drain.close drain .settle)
+  monadLift (recordGroupReport cell report)
 
 private def groupBootstrap (e : Executor cap) (p worker : Nat)
-    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (addr : Std.Net.SocketAddress) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    (start : GroupStart) (group : GroupListeners) (remaining : IO.Ref Nat) :
+    (start : GroupStart) (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
+    (reportCell : Std.Mutex (Option Drain.Report)) :
     Task.EAsync IO.Error Unit := do
   match ← monadLift (groupAcquire e worker p addr forceHandoff start group) with
-  | .error e => throw e
-  | .ok none => throw (IO.userError "Runtime.serveGroupCarriers: startup produced no listener")
+  | .error acquireError =>
+      monadLift (Drain.stopAccepting drain)
+      closeAndRecordGroupDrain drain reportCell
+      throw acquireError
+  | .ok none =>
+      monadLift (Drain.stopAccepting drain)
+      closeAndRecordGroupDrain drain reportCell
+      throw (IO.userError "Runtime.serveGroupCarriers: startup produced no listener")
   | .ok (some (l, cfg)) =>
-      try
+      let announceFailure? ←
         if worker == 0 then
-          let route ← monadLift (Listener.routeOf l)
-          monadLift (announce cfg.addr route)
-        serveGroupListener e worker l count? remaining group launch
-        pure ()
-      catch serveError =>
-        monadLift (group.abortAccepts e (some worker))
-        throw serveError
+          let outcome : Except IO.Error Unit ←
+            monadLift (show IO (Except IO.Error Unit) from
+              try
+                let route ← Listener.routeOf l
+                announce cfg.addr route
+                pure (.ok ())
+              catch annError => pure (.error annError))
+          match outcome with
+          | .ok () => pure (none : Option IO.Error)
+          | .error annError => pure (some annError)
+        else pure (none : Option IO.Error)
+      match announceFailure? with
+      | some annError =>
+          monadLift (Drain.stopAccepting drain)
+          monadLift (group.abortAccepts e (some worker))
+          monadLift (show IO Unit from try Listener.close l catch _ => pure ())
+          closeAndRecordGroupDrain drain reportCell
+          throw annError
+      | none =>
+          let serviceFailure? ←
+            try
+              serveGroupListener e worker l group admission drain launch
+              pure (none : Option IO.Error)
+            catch serveError =>
+              monadLift (Drain.stopAccepting drain)
+              monadLift (group.abortAccepts e (some worker))
+              pure (some serveError)
+          monadLift (Drain.stopAccepting drain)
+          let closeFailure? ←
+            try
+              closeAndRecordGroupDrain drain reportCell
+              pure (none : Option IO.Error)
+            catch closeError => pure (some closeError)
+          match serviceFailure?, closeFailure? with
+          | some serveError, _ => throw serveError
+          | none, some closeError => throw closeError
+          | none, none => pure ()
 
 /-- **Report a group body's failure where the body produces it.** The group's terminal error is recorded and the
 stop is issued to every sibling acceptor *before* the serving wrapper closes the failing connection, so a peer
@@ -3188,12 +3336,16 @@ shared body may resume on any carrier, so the launch names no carrier at all and
 foreign-safe verb: that one both enqueues and wakes the listener's loop from a thread that may not own it, so it
 is correct without knowing the caller. -/
 private def groupReportFailure {α : Type} (e : Executor cap) (group : GroupListeners)
-    (caller? : Option Nat) (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error α :=
+    (drain? : Option Drain) (caller? : Option Nat) (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
     a.step (fun r ctx' => do
       match r with
       | .error err =>
           group.recordTerminalError err
+          match drain? with
+          | some drain => Drain.stopAccepting drain
+          | none => pure ()
           -- Every member is stopped; a refused stop is recorded for the public call, which reports it after its
           -- carrier cleanup, while the handler's error still delivers through `k` so the wrapper closes the
           -- connection.
@@ -3201,77 +3353,156 @@ private def groupReportFailure {α : Type} (e : Executor cap) (group : GroupList
       | .ok _ => pure ()
       k r ctx') ctx⟩
 
+/-- A raw body exception: record the terminal error, stop admission and every acceptor, close the connection
+explicitly, and report the error the body's terminal carries. -/
+private def groupRawFailure (e : Executor cap) (group : GroupListeners) (drain : Drain)
+    (caller? : Option Nat) (c : Conn) (err : IO.Error) : IO IO.Error := do
+  group.recordTerminalError err
+  Drain.stopAccepting drain
+  group.abortAccepts e caller?
+  let closeFailure? ← closeAcceptedConnection c
+  pure (match closeFailure? with
+    | none => err
+    | some closeError =>
+        .userError s!"{err}; closing the connection also failed: {closeError}")
+
 /-- The pinned body launch's failure report: the body is wrapped, so the report runs on the connection's owner
 before `PinnedConn.serve` closes the connection. -/
-private def groupReportPinned (e : Executor cap) (group : GroupListeners) (worker : Nat)
+private def groupReportPinned (e : Executor cap) (group : GroupListeners) (drain : Drain) (worker : Nat)
     (body : PinnedConn → Pinned Unit) (pc : PinnedConn) : Pinned Unit :=
-  Pinned.ofRun fun env => groupReportFailure e group (some worker) (Pinned.run (body pc) env)
+  Pinned.ofRun fun env =>
+    groupReportFailure e group (some drain) (some worker) (Pinned.run (body pc) env)
 
 /-- The shared body launch's failure report: the body is wrapped, so the report runs on the completing carrier
 before `Conn.serveBody` closes the connection. The completing carrier is not necessarily the accepting one, so
 the stop names no caller and takes the foreign-safe verb for every listener. -/
-private def groupReportShared (e : Executor cap) (group : GroupListeners)
+private def groupReportShared (e : Executor cap) (group : GroupListeners) (drain? : Option Drain)
     (body : Shared (Except IO.Error Unit)) : Shared (Except IO.Error Unit) :=
-  Shared.ofAsync (groupReportFailure e group none (Shared.toAsync body))
+  Shared.ofAsync (groupReportFailure e group drain? none (Shared.toAsync body))
+
+/-- Spawn a group body task on `worker`'s pinned lane with a step-failure handler, so a raw body exception
+closes the connection, reports the group failure, and settles the task cell through its normal completion path. -/
+private def spawnGroupPinned {α : Type} (e : Executor cap) (worker : Nat)
+    (a : Task.Async α) (onRaw : IO.Error → IO α) : Task.Async (Task.Task α) :=
+  ⟨fun k ctx => do
+    let cell ← (Task.Join.new : IO (Task.Join α))
+    let taskRef ← IO.mkRef (none : Option (Task.Task α))
+    let handler : IO.Error → IO Unit := fun err => do
+      let outcome ← onRaw err
+      match ← taskRef.get with
+      | some h => Task.settleCompleted h (sharedPush e) outcome
+      | none => pure ()
+    let cancel ← Task.Cancel.freshCleanup handler
+    let h : Task.Task α := ⟨cell, cancel⟩
+    taskRef.set (some h)
+    let it := Task.Item.ofIndexed (some cancel)
+      (fun i => a.step (fun v ctx' => Task.settleCompleted h ctx'.resume v)
+        { ctx.rebind i with cancel := cancel })
+    pinnedOwnerPush e worker it
+    k h ctx⟩
+
+/-- Spawn a group shared body on the shared inject with the same step-failure handling as `spawnGroupPinned`. -/
+private def spawnGroupShared {α : Type} (e : Executor cap) (a : Task.Async α)
+    (onRaw : IO.Error → IO α) : IO (Task.Task α) := do
+  let cell ← (Task.Join.new : IO (Task.Join α))
+  let taskRef ← IO.mkRef (none : Option (Task.Task α))
+  let handler : IO.Error → IO Unit := fun err => do
+    let outcome ← onRaw err
+    match ← taskRef.get with
+    | some h => Task.settleCompleted h (sharedPush e) outcome
+    | none => pure ()
+  let cancel ← Task.Cancel.freshCleanup handler
+  let h : Task.Task α := ⟨cell, cancel⟩
+  taskRef.set (some h)
+  let it := Task.Item.ofIndexed (some cancel)
+    (fired cancel e a (fun v ctx => Task.settleCompleted h ctx.resumeShared v))
+  e.pushInjectIO (Task.Item.sendable it)
+  return h
 
 /-- The pinned body launch for the group route: install the accepting worker's delivery route before the first
 step, then enqueue that step on the same worker's lane. -/
 private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit) (group : GroupListeners)
-    (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+    (drain : Drain) (worker : Nat) (c : Conn) :
+    Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   let routeLive : IO Bool := do return !(← e.isStopping)
   let cap := e.ownerStop (e.workerId worker)
-  monadLift (Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
-    (some (pinnedForeignAdmissionPush e worker))
-    (some fun item => do
-      match ← Sched.Executor.OwnerStop.register cap item with
-      | some _ => return .accepted
-      | none   => return .refused)
-    (some cap))
-  Task.EAsync.ofAsync (spawnPinned e worker
-    (Pinned.run
-      (PinnedConn.serve (groupReportPinned e group worker body)
-        (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
-          (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
-          (Sched.Executor.OwnerStop.register cap)
-          (Sched.Executor.OwnerStop.commit cap)
-          (Sched.Executor.OwnerStop.commitOwner cap)
-          (fun id => Sched.Executor.OwnerStop.cancel cap id)))
-      { owner := worker
-        executorToken := Sched.Executor.ownerToken e
-        cleanupPush := pinnedForeignPush e worker
-        ownerPush := pinnedOwnerPush e worker
-        admissionPush := pinnedForeignAdmissionPush e worker
-        pinnedPush := pinnedForeignAdmissionPush e
-        routeLive := routeLive
-        onStopItem := Sched.Executor.OwnerStop.register cap
-        commitStop := Sched.Executor.OwnerStop.commit cap
-        commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
-        cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }))
+  let delivery : Except IO.Error Unit ←
+    monadLift (show IO (Except IO.Error Unit) from
+      try
+        Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
+          (some (pinnedForeignAdmissionPush e worker))
+          (some fun item => do
+            match ← Sched.Executor.OwnerStop.register cap item with
+            | some _ => return .accepted
+            | none   => return .refused)
+          (some cap)
+        pure (.ok ())
+      catch deliveryError => pure (.error deliveryError))
+  match delivery with
+  | .error deliveryError => throw deliveryError
+  | .ok () =>
+      let onRaw : IO.Error → IO (Except IO.Error Unit) := fun err => do
+        let settled ← groupRawFailure e group drain (some worker) c err
+        pure (.error settled)
+      Task.EAsync.ofAsync (spawnGroupPinned e worker
+        (Pinned.run
+          (PinnedConn.serve (groupReportPinned e group drain worker body)
+            (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
+              (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+              (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+              (Sched.Executor.OwnerStop.register cap)
+              (Sched.Executor.OwnerStop.commit cap)
+              (Sched.Executor.OwnerStop.commitOwner cap)
+              (fun id => Sched.Executor.OwnerStop.cancel cap id)))
+          { owner := worker
+            executorToken := Sched.Executor.ownerToken e
+            cleanupPush := pinnedForeignPush e worker
+            ownerPush := pinnedOwnerPush e worker
+            admissionPush := pinnedForeignAdmissionPush e worker
+            pinnedPush := pinnedForeignAdmissionPush e
+            routeLive := routeLive
+            onStopItem := Sched.Executor.OwnerStop.register cap
+            commitStop := Sched.Executor.OwnerStop.commit cap
+            commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+            cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id })
+        onRaw)
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/
 private def groupLaunchedShared (e : Executor cap) (body : Conn → Shared (Except IO.Error Unit))
-    (group : GroupListeners) (_worker : Nat) (c : Conn) :
+    (group : GroupListeners) (drain : Drain) (_worker : Nat) (c : Conn) :
     Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
-  monadLift (spawnShared e
-    (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
+  let onRaw : IO.Error → IO (Except IO.Error Unit) := fun err => do
+    let settled ← groupRawFailure e group drain none c err
+    pure (.error settled)
+  let started : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+    monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
+      try
+        pure (.ok (← spawnGroupShared e
+          (serveSharedBody (fun c' => groupReportShared e group (some drain) (body c')) c) onRaw))
+      catch launchError => pure (.error launchError))
+  match started with
+  | .error launchError => throw launchError
+  | .ok h => return h
 
 /-- The group-route body common to the pinned default and its shared counterpart. The launch is built from the
 group, so a body's failure report has the group in hand at the point the body produces its outcome. -/
 private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (mkLaunch : GroupListeners → Nat → Conn →
+    (mkLaunch : GroupListeners → Drain → Nat → Conn →
       Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    : IO (Carriers cap × Except IO.Error Unit) := do
+    : IO (Carriers cap × Except IO.Error Unit × Drain.Report) := do
   if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
   if p > e.workerCount then
     throw (.userError s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {e.workerCount} workers")
   let start ← GroupStart.new
   let group ← GroupListeners.new
-  let launch := mkLaunch group
-  let remaining ← IO.mkRef (count?.getD 0)
+  let drain ← Drain.new
+  let admission ← GroupAdmission.new count?
+  if count? == some 0 then Drain.stopAccepting drain
+  let launch := mkLaunch group drain
+  let reportCell ← Std.Mutex.new (none : Option Drain.Report)
   -- Each bootstrap's completion updates this counter on that bootstrap's own carrier, so it is a locked cell
   -- rather than an `IO.Ref`: a lost decrement would leave no completion resolving the group's result, and the
   -- caller would wait for a result that cannot arrive.
@@ -3279,7 +3510,7 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   let result ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
   for worker in List.range p do
     let a : Task.EAsync IO.Error Unit :=
-      groupBootstrap e p worker addr count? forceHandoff announce launch start group remaining
+      groupBootstrap e p worker addr forceHandoff announce launch start group admission drain reportCell
     let cancel ← Task.Cancel.new
     let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r ctx => do
       -- The last decrement is decided under the same lock, so exactly one completion resolves the result.
@@ -3305,7 +3536,13 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
     e.spawnInto worker (Task.Item.ofIndexed (some cancel) (fired cancel e a done))
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new
-    Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
+    let outcome ← Task.EAsync.ofAsync
+      (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩))
+    let report ← Task.EAsync.ofAsync (Drain.close drain .settle)
+    monadLift (recordGroupReport reportCell report)
+    match outcome with
+    | .ok () => pure ()
+    | .error err => throw err
   -- The carriers this route starts retire the whole listener group from their own threads as they leave, before
   -- each loop context is released. A raw exception ends a carrier's shift before any group callback runs, so this
   -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
@@ -3313,6 +3550,7 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- enqueue onto a cell the owner has already destroyed; the tombstone absorbs it by drop.
   let c ← startCarriersFromOnExit e 0 p (fun worker =>
     LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index) do
+      Drain.stopAccepting drain
       group.abortAccepts e worker
       group.closeAll)
   -- The wait raises what a carrier's own exit reported — a raw exception ends that carrier's thread and the
@@ -3326,17 +3564,22 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- A refused accept stop is still the call's outer failure, where the serving wrappers have already closed
   -- their connections and listeners; keep that precedence over the returned pair's outcome.
   let abortError? ← group.abortError?
+  let report ← match ← reportCell.atomically do pure (← get) with
+    | some report => pure report
+    | none =>
+        pure { kind := .closed, accepted := 0, settled := 0,
+               cancelRequested := 0, cancelFailures := 0 }
   match abortError? with
   | some abortError => throw abortError
-  | none => return (c, outcome)
+  | none => return (c, outcome, report)
 
 /-- **Serve one listener per carrier for the explicit group route, pinned by default.** Worker `0` binds the
 first listener on its own loop and publishes the address; every other worker joins on its own loop after that
 single bind, so fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share
 one counter. When it reaches zero, every sibling's parked accept is aborted and each loop closes its own listener.
 Both group routes return the first handler's typed `IO.Error`, and the unbounded form stops accepting after that error.
-Active-sibling drain is not asserted at the public boundary; the public routes make no promise about when already
-accepted sibling bodies complete or are cancelled relative to route return. `forceHandoff` selects the single-acceptor
+Both close through `LeanIn.Runtime.Drain` with `Policy.settle`: each listener closes after its accept loop stops, then every paired body handle is awaited to its actual terminal (after connection close and counted cleanup) and its ticket settles once before route release; a connection refused by the count or a stopped admission is closed with no body. `serveGroupCarriersWithReport` returns the same pair plus the counted `Drain.Report`.
+`forceHandoff` selects the single-acceptor
 fallback for a test or a platform without TCP SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT
 listener. If the platform or kernel refuses reuseport, worker 0 owns the only listener and dispatches accepted sockets
 to the other workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
@@ -3360,12 +3603,25 @@ IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing car
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (body : PinnedConn → Pinned Unit) : IO (Carriers cap × Except IO.Error Unit) :=
+    (body : PinnedConn → Pinned Unit) : IO (Carriers cap × Except IO.Error Unit) := do
+  let (carriers, outcome, _) ←
+    serveGroupWith e p addr count? forceHandoff announce (groupLaunchedPinned e body)
+  return (carriers, outcome)
+
+/-- The pinned group route with its terminal drain report beside the existing pair. Same parameters as
+`serveGroupCarriers`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveGroupCarriersWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : PinnedConn → Pinned Unit) :
+    IO (Carriers cap × Except IO.Error Unit × LeanIn.Runtime.Drain.Report) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedPinned e body)
 
 /-- **The shared counterpart of `serveGroupCarriers`.** The same carrier-local accept loops and startup
 protocol; each accepted connection's handler is spawned on the shared inject instead of being pinned to the
-accepting worker, and no delivery route is installed. Any failure from `waitCarriers` is returned in the
+accepting worker, and no delivery route is installed. It carries the same `Drain` (`Policy.settle`) closure and report route as the pinned route. Any failure from `waitCarriers` is returned in the
 existing inner `.error` instead of being thrown; this includes raw carrier exit, `c.stop` failure, and a carrier
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
@@ -3375,7 +3631,20 @@ failures remain outer IO exceptions. Serving with pre-existing carriers remains 
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) :=
+    (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) := do
+  let (carriers, outcome, _) ←
+    serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
+  return (carriers, outcome)
+
+/-- The shared group route with its terminal drain report beside the existing pair. Same parameters as
+`serveGroupCarriersShared`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveGroupCarriersSharedWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Shared (Except IO.Error Unit)) :
+    IO (Carriers cap × Except IO.Error Unit × LeanIn.Runtime.Drain.Report) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
 
 /-! ## The caller-owned serve route
@@ -3660,7 +3929,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
                 try
                   pure (.ok (← Spawn.spawnCallerLaneOn e (some session)
                     (serveSharedBodyLaunched e session cap id slot
-                      (serveSharedBody (fun c' => groupReportShared e group (body c')) c))))
+                      (serveSharedBody (fun c' => groupReportShared e group none (body c')) c))))
                 catch spawnError =>
                   -- The root was refused, so no body will commit this registration: retire it here rather
                   -- than leave a stop hook for a body that never started.

@@ -15833,6 +15833,488 @@ private def drainDR8 : IO UInt32 := do
       IO.println s!"draincombinator|case=DR8|setupError={parkedLaneField (toString err)}"
       return 2
 
+/-! ## Group drain contract (`--drain-contract DC1|DC2|DC3|DC4`)
+
+Public-boundary observations of the report-returning group routes. DC1/DC2 run the finite shape (`p=2`,
+`count? = some 2`, `forceHandoff = true`) through the pinned and shared report routes with four loopback
+clients: two handlers enter and park, their cleanup finalizers block on a cleanup gate after the handlers return,
+clients 3 and 4 are attempted while the quota is saturated, and the route task's completion cell is read
+non-blockingly while cleanup is blocked. DC3/DC4 run the unbounded shape (`count? = none`) with three clients: A
+parks, B fails with `.userError "drain-fail"`, C is attempted after B's close, and the route waits for A. Each
+invocation prints one `record:draincontract|case=<DCn>|...` line with fixed field order; only public APIs and
+deterministic in-process loopback/promise gates are used. -/
+
+private structure DcpCounts where
+  entries : Nat := 0
+  terminals : Nat := 0
+  cleanupEntries : Nat := 0
+  cleanupCompletions : Nat := 0
+  nextRole : Nat := 0
+  aEntries : Nat := 0
+  aTerminals : Nat := 0
+  aCleanupEntries : Nat := 0
+  aCleanupCompletions : Nat := 0
+  bEntries : Nat := 0
+  unexpectedEntries : Nat := 0
+
+private def dcpRecordEntry (m : Std.Mutex DcpCounts) : IO Bool :=
+  m.atomically do
+    let c ← get
+    let n := c.entries + 1
+    set { c with entries := n }
+    return n == 2
+
+private def dcpRecordTerminal (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with terminals := c.terminals + 1 }
+
+private def dcpRecordCleanupEntry (m : Std.Mutex DcpCounts) : IO Bool :=
+  m.atomically do
+    let c ← get
+    let n := c.cleanupEntries + 1
+    set { c with cleanupEntries := n }
+    return n == 2
+
+private def dcpRecordCleanupCompletion (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with cleanupCompletions := c.cleanupCompletions + 1 }
+
+private def dcpAssignRole (m : Std.Mutex DcpCounts) : IO Nat :=
+  m.atomically do
+    let c ← get
+    let role := c.nextRole
+    set { c with nextRole := role + 1 }
+    return role
+
+private def dcpRecordAEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aEntries := c.aEntries + 1 }
+
+private def dcpRecordATerminal (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aTerminals := c.aTerminals + 1 }
+
+private def dcpRecordACleanupEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aCleanupEntries := c.aCleanupEntries + 1 }
+
+private def dcpRecordACleanupCompletion (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aCleanupCompletions := c.aCleanupCompletions + 1 }
+
+private def dcpRecordBEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with bEntries := c.bEntries + 1 }
+
+private def dcpRecordUnexpected (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with unexpectedEntries := c.unexpectedEntries + 1 }
+
+private def dcpSignal (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  IO.Promise.resolve (.ok () : Except IO.Error Unit) p
+
+private def dcpAwaitSignal (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  match ← IO.wait p.result? with
+  | some (.ok ()) => pure ()
+  | some (.error err) => throw err
+  | none => throw (IO.userError "drain-contract: signal promise was dropped")
+
+private def dcpPinnedAwaitGate (hooks : Runtime.Hooks) (p : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Pinned Unit :=
+  Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync (Runtime.Leaf.awaitPromiseE hooks p))
+
+private def dcpReplyBytes (req : ByteArray) : ByteArray :=
+  ("dc-reply:" ++ String.fromUTF8! req).toUTF8
+
+private structure DcpClientResult where
+  outcome : String
+  reply : String := ""
+  bytes : Nat := 0
+
+private def dcpClientRun (addr : Std.Net.SocketAddress) (request : String) :
+    Std.Async.Async DcpClientResult := do
+  let c ← Std.Async.TCP.Socket.Client.mk
+  let connected ← try
+      c.connect addr
+      pure true
+    catch _ => pure false
+  if !connected then
+    return { outcome := "connectRefused", reply := "", bytes := 0 }
+  try
+    c.send request.toUTF8
+  catch _ => pure ()
+  let mut acc : ByteArray := ByteArray.empty
+  let mut more := true
+  while more do
+    try
+      match ← c.recv? 4096 with
+      | none => more := false
+      | some bs =>
+        acc := acc ++ bs
+        if acc.size >= 65536 then more := false
+    catch _ => more := false
+  let outcome := if acc.size == 0 then "closedZero" else "reply"
+  return { outcome := outcome, reply := String.fromUTF8! acc, bytes := acc.size }
+
+private def dcpStartClient (addr : Std.Net.SocketAddress) (request : String) :
+    IO (_root_.Task (Except IO.Error DcpClientResult)) :=
+  IO.asTask (do
+    Std.Async.Async.block (dcpClientRun addr request)) _root_.Task.Priority.dedicated
+
+private def dcpAwaitClient (t : _root_.Task (Except IO.Error DcpClientResult)) :
+    IO DcpClientResult := do
+  match ← IO.wait t with
+  | .ok r => pure r
+  | .error err => pure { outcome := "ioError", reply := parkedLaneField (toString err), bytes := 0 }
+
+private def dcpPinnedFiniteHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (entriesReady cleanupEntriesReady handlerGate cleanupGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let body : Runtime.Pinned Unit := do
+    let req? ← Runtime.PinnedConn.recv pc 65536
+    let req := req?.getD ByteArray.empty
+    let reached ← ownerIO pc (dcpRecordEntry countsM)
+    if reached then ownerIO pc (dcpSignal entriesReady)
+    let _ ← dcpPinnedAwaitGate hooks handlerGate
+    Runtime.PinnedConn.send pc (dcpReplyBytes req)
+  let fin : Runtime.Pinned Unit := do
+    let reached ← ownerIO pc (dcpRecordCleanupEntry countsM)
+    if reached then ownerIO pc (dcpSignal cleanupEntriesReady)
+    let _ ← dcpPinnedAwaitGate hooks cleanupGate
+    ownerIO pc (dcpRecordCleanupCompletion countsM)
+  let _ ← Runtime.Pinned.finally body fin
+  ownerIO pc (dcpRecordTerminal countsM)
+
+private def dcpSharedFiniteHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (entriesReady cleanupEntriesReady handlerGate cleanupGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+  Runtime.Shared.ofEAsync <| do
+    let bodyAsync : Task.EAsync IO.Error Unit := do
+      let req? ← Runtime.Conn.recv c hooks 65536
+      let req := req?.getD ByteArray.empty
+      let reached ← monadLift (dcpRecordEntry countsM)
+      if reached then monadLift (dcpSignal entriesReady)
+      let _ ← Runtime.Leaf.awaitPromiseE hooks handlerGate
+      let _ ← Runtime.Conn.send c hooks (dcpReplyBytes req)
+      pure ()
+    let cleanupAsync : Task.Async Unit := do
+      let reached ← monadLift (dcpRecordCleanupEntry countsM)
+      if reached then monadLift (dcpSignal cleanupEntriesReady)
+      let _ ← Runtime.Leaf.awaitPromise hooks cleanupGate
+      monadLift (dcpRecordCleanupCompletion countsM)
+    let _ ← Task.Async.«finally» bodyAsync cleanupAsync
+    monadLift (dcpRecordTerminal countsM)
+    pure ()
+
+private def dcpPinnedUnboundedHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (aEntered bEntered : IO.Promise (Except IO.Error Unit))
+    (aGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let role ← ownerIO pc (dcpAssignRole countsM)
+  match role with
+  | 0 =>
+      let body : Runtime.Pinned Unit := do
+        ownerIO pc (dcpRecordAEntry countsM)
+        ownerIO pc (dcpSignal aEntered)
+        let req? ← Runtime.PinnedConn.recv pc 65536
+        let req := req?.getD ByteArray.empty
+        let _ ← dcpPinnedAwaitGate hooks aGate
+        Runtime.PinnedConn.send pc (dcpReplyBytes req)
+      let fin : Runtime.Pinned Unit := do
+        ownerIO pc (dcpRecordACleanupEntry countsM)
+        ownerIO pc (dcpRecordACleanupCompletion countsM)
+      let _ ← Runtime.Pinned.finally body fin
+      ownerIO pc (dcpRecordATerminal countsM)
+  | 1 =>
+      ownerIO pc (dcpRecordBEntry countsM)
+      ownerIO pc (dcpSignal bEntered)
+      throw (IO.userError "drain-fail")
+  | _ =>
+      ownerIO pc (dcpRecordUnexpected countsM)
+      throw (IO.userError "unexpected connection")
+
+private def dcpSharedUnboundedHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (aEntered bEntered : IO.Promise (Except IO.Error Unit))
+    (aGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+  Runtime.Shared.ofEAsync <| do
+    let role ← monadLift (dcpAssignRole countsM)
+    match role with
+    | 0 =>
+        let bodyAsync : Task.EAsync IO.Error Unit := do
+          monadLift (dcpRecordAEntry countsM)
+          monadLift (dcpSignal aEntered)
+          let req? ← Runtime.Conn.recv c hooks 65536
+          let req := req?.getD ByteArray.empty
+          let _ ← Runtime.Leaf.awaitPromiseE hooks aGate
+          let _ ← Runtime.Conn.send c hooks (dcpReplyBytes req)
+          pure ()
+        let cleanupAsync : Task.Async Unit := do
+          monadLift (dcpRecordACleanupEntry countsM)
+          monadLift (dcpRecordACleanupCompletion countsM)
+        let _ ← Task.Async.«finally» bodyAsync cleanupAsync
+        monadLift (dcpRecordATerminal countsM)
+        pure ()
+    | 1 =>
+        monadLift (dcpRecordBEntry countsM)
+        monadLift (dcpSignal bEntered)
+        throw (IO.userError "drain-fail")
+    | _ =>
+        monadLift (dcpRecordUnexpected countsM)
+        throw (IO.userError "unexpected connection")
+
+private structure DcpRouteResult where
+  carriers : Nat := 0
+  outcome : Except IO.Error Unit := .ok ()
+  report : Option Runtime.Drain.Report := none
+  outer : String := "raised"
+  outerText : String := "-"
+
+private def dcpStartRoute {cap : Nat}
+    (routeCell : Task.Join Unit)
+    (announced : IO.Promise (Except IO.Error Std.Net.SocketAddress))
+    (run : (Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit) →
+      IO (Runtime.Carriers cap × Except IO.Error Unit × Runtime.Drain.Report)) :
+    IO (_root_.Task (Except IO.Error
+      (Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report)))) :=
+  IO.asTask (do
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      IO.Promise.resolve (.ok addr : Except IO.Error Std.Net.SocketAddress) announced
+    let res : Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report) ←
+      try
+        let (carriers, outcome, report) ← run announce
+        pure (.ok (carriers.count, outcome, report))
+      catch err =>
+        pure (.error (toString err))
+    let _ ← Task.Join.resolveFirst routeCell (fun _ => (pure () : BaseIO Unit)) ()
+    pure res) _root_.Task.Priority.dedicated
+
+private def dcpAwaitAnnounced (p : IO.Promise (Except IO.Error Std.Net.SocketAddress)) :
+    IO Std.Net.SocketAddress := do
+  match ← IO.wait p.result? with
+  | some (.ok addr) => pure addr
+  | some (.error err) => throw err
+  | none => throw (IO.userError "drain-contract: announce promise was dropped")
+
+private def dcpRouteResultOf
+    (res : Except IO.Error (Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report))) :
+    DcpRouteResult :=
+  match res with
+  | .ok (.ok (n, outcome, report)) =>
+      { carriers := n, outcome := outcome, report := some report, outer := "returned", outerText := "-" }
+  | .ok (.error msg) =>
+      { outer := "raised", outerText := parkedLaneField msg }
+  | .error err =>
+      { outer := "raised", outerText := parkedLaneField (toString err) }
+
+private def dcpErrorText (e : IO.Error) : String :=
+  match e with
+  | .userError msg => parkedLaneField msg
+  | other => parkedLaneField (toString other)
+
+private def dcpOutcomeKind : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error _ => "error"
+
+private def dcpOutcomeText : Except IO.Error Unit → String
+  | .ok () => "-"
+  | .error err => dcpErrorText err
+
+private def dcpFallbackReport : Runtime.Drain.Report :=
+  { kind := .closed, accepted := 0, settled := 0, cancelRequested := 0, cancelFailures := 0 }
+
+private def dcpRefusedOk (c : DcpClientResult) : Bool :=
+  c.bytes == 0 && (c.outcome == "closedZero" || c.outcome == "connectRefused")
+
+private def dcpFiniteRecord (caseId : String) (counts afterRefused whileCleanup : DcpCounts)
+    (routePending : Bool) (routeRes : DcpRouteResult)
+    (c1 c2 c3 c4 : DcpClientResult) : String :=
+  let report := routeRes.report.getD dcpFallbackReport
+  let refusedCount := (if dcpRefusedOk c3 then 1 else 0) + (if dcpRefusedOk c4 then 1 else 0)
+  let servedCount := (if c1.outcome == "reply" then 1 else 0) + (if c2.outcome == "reply" then 1 else 0)
+  ("record:draincontract|case=" ++ caseId ++
+   s!"|bodyEntries={counts.entries}|bodyTerminals={counts.terminals}" ++
+   s!"|cleanupEntries={counts.cleanupEntries}|cleanupCompletions={counts.cleanupCompletions}" ++
+   s!"|entriesAfterRefused={afterRefused.entries}" ++
+   s!"|cleanupEntriesWhileBlocked={whileCleanup.cleanupEntries}" ++
+   s!"|cleanupCompletionsWhileBlocked={whileCleanup.cleanupCompletions}" ++
+   s!"|routePendingBeforeCleanupRelease={parkedLaneBoolText routePending}" ++
+   s!"|routeReturned={parkedLaneBoolText (routeRes.outer == "returned")}" ++
+   s!"|servedClients={servedCount}" ++
+   s!"|client1Outcome={c1.outcome}|client1Bytes={c1.bytes}|client1Reply={parkedLaneField c1.reply}" ++
+   s!"|client2Outcome={c2.outcome}|client2Bytes={c2.bytes}|client2Reply={parkedLaneField c2.reply}" ++
+   s!"|refusedClients={refusedCount}" ++
+   s!"|client3Outcome={c3.outcome}|client3Bytes={c3.bytes}" ++
+   s!"|client4Outcome={c4.outcome}|client4Bytes={c4.bytes}" ++
+   s!"|carriers={routeRes.carriers}" ++
+   s!"|outer={routeRes.outer}|outerText={routeRes.outerText}" ++
+   s!"|inner={dcpOutcomeKind routeRes.outcome}|innerText={dcpOutcomeText routeRes.outcome}" ++
+   s!"|{drainReportTail report}")
+
+private def dcpUnboundedRecord (caseId : String) (counts : DcpCounts)
+    (routePending : Bool) (routeRes : DcpRouteResult)
+    (cA cB cC : DcpClientResult) (bClosedBeforeC : Bool) : String :=
+  let report := routeRes.report.getD dcpFallbackReport
+  let refusedCount := if dcpRefusedOk cC then 1 else 0
+  ("record:draincontract|case=" ++ caseId ++
+   s!"|aEntries={counts.aEntries}|aTerminals={counts.aTerminals}" ++
+   s!"|aCleanupEntries={counts.aCleanupEntries}|aCleanupCompletions={counts.aCleanupCompletions}" ++
+   s!"|bEntries={counts.bEntries}|unexpectedEntries={counts.unexpectedEntries}" ++
+   s!"|routePendingWhileParked={parkedLaneBoolText routePending}" ++
+   s!"|routeReturned={parkedLaneBoolText (routeRes.outer == "returned")}" ++
+   s!"|bClosedBeforeC={parkedLaneBoolText bClosedBeforeC}" ++
+   s!"|clientAOutcome={cA.outcome}|clientABytes={cA.bytes}|clientAReply={parkedLaneField cA.reply}" ++
+   s!"|clientBOutcome={cB.outcome}|clientBBytes={cB.bytes}" ++
+   s!"|clientCOutcome={cC.outcome}|clientCBytes={cC.bytes}" ++
+   s!"|refusedClients={refusedCount}" ++
+   s!"|carriers={routeRes.carriers}" ++
+   s!"|outer={routeRes.outer}|outerText={routeRes.outerText}" ++
+   s!"|inner={dcpOutcomeKind routeRes.outcome}|innerText={dcpOutcomeText routeRes.outcome}" ++
+   s!"|{drainReportTail report}")
+
+private def dcpRunMode (caseId : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch err =>
+    IO.println s!"draincontract|case={caseId}|setupError={parkedLaneField (toString err)}"
+    return 2
+
+private def drainContractDC1 : IO UInt32 := dcpRunMode "DC1" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let handlerGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let entriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupEntriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpPinnedFiniteHandler hooks countsM entriesReady cleanupEntriesReady handlerGate cleanupGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersWithReport e hooks 2 (Runtime.loopback 0) (some 2) true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let client1 ← dcpStartClient addr "dc1-request-one"
+  let client2 ← dcpStartClient addr "dc1-request-two"
+  dcpAwaitSignal entriesReady
+  let client3 ← dcpStartClient addr "dc1-request-refused-three"
+  let client4 ← dcpStartClient addr "dc1-request-refused-four"
+  let c3 ← dcpAwaitClient client3
+  let c4 ← dcpAwaitClient client4
+  let afterRefused ← parkedLaneGet countsM
+  dcpSignal handlerGate
+  dcpAwaitSignal cleanupEntriesReady
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  let whileCleanup ← parkedLaneGet countsM
+  dcpSignal cleanupGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let c1 ← dcpAwaitClient client1
+  let c2 ← dcpAwaitClient client2
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpFiniteRecord "DC1" counts afterRefused whileCleanup routePending routeRes c1 c2 c3 c4)
+  return 0
+
+private def drainContractDC2 : IO UInt32 := dcpRunMode "DC2" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let handlerGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let entriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupEntriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpSharedFiniteHandler hooks countsM entriesReady cleanupEntriesReady handlerGate cleanupGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersSharedWithReport e hooks 2 (Runtime.loopback 0) (some 2) true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let client1 ← dcpStartClient addr "dc2-request-one"
+  let client2 ← dcpStartClient addr "dc2-request-two"
+  dcpAwaitSignal entriesReady
+  let client3 ← dcpStartClient addr "dc2-request-refused-three"
+  let client4 ← dcpStartClient addr "dc2-request-refused-four"
+  let c3 ← dcpAwaitClient client3
+  let c4 ← dcpAwaitClient client4
+  let afterRefused ← parkedLaneGet countsM
+  dcpSignal handlerGate
+  dcpAwaitSignal cleanupEntriesReady
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  let whileCleanup ← parkedLaneGet countsM
+  dcpSignal cleanupGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let c1 ← dcpAwaitClient client1
+  let c2 ← dcpAwaitClient client2
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpFiniteRecord "DC2" counts afterRefused whileCleanup routePending routeRes c1 c2 c3 c4)
+  return 0
+
+private def drainContractDC3 : IO UInt32 := dcpRunMode "DC3" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let aEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let bEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let aGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpPinnedUnboundedHandler hooks countsM aEntered bEntered aGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersWithReport e hooks 2 (Runtime.loopback 0) none true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let clientA ← dcpStartClient addr "dc3-request-a"
+  dcpAwaitSignal aEntered
+  let clientB ← dcpStartClient addr "dc3-request-b"
+  dcpAwaitSignal bEntered
+  let cB ← dcpAwaitClient clientB
+  let clientC ← dcpStartClient addr "dc3-request-c"
+  let cC ← dcpAwaitClient clientC
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  dcpSignal aGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let cA ← dcpAwaitClient clientA
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpUnboundedRecord "DC3" counts routePending routeRes cA cB cC true)
+  return 0
+
+private def drainContractDC4 : IO UInt32 := dcpRunMode "DC4" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let aEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let bEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let aGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpSharedUnboundedHandler hooks countsM aEntered bEntered aGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersSharedWithReport e hooks 2 (Runtime.loopback 0) none true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let clientA ← dcpStartClient addr "dc4-request-a"
+  dcpAwaitSignal aEntered
+  let clientB ← dcpStartClient addr "dc4-request-b"
+  dcpAwaitSignal bEntered
+  let cB ← dcpAwaitClient clientB
+  let clientC ← dcpStartClient addr "dc4-request-c"
+  let cC ← dcpAwaitClient clientC
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  dcpSignal aGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let cA ← dcpAwaitClient clientA
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpUnboundedRecord "DC4" counts routePending routeRes cA cB cC true)
+  return 0
+
 /-! ## Native select contract (`--select-contract SL1|SL2|SL3|SL4|SL5`) -/
 
 private def selectContractBool (b : Bool) : String := if b then "yes" else "no"
@@ -16681,6 +17163,15 @@ def runMode (args : List String) : IO UInt32 := do
     | "DR8" :: _ => return ← drainDR8
     | _ =>
         IO.eprintln "controls --drain-combinator takes DR1, DR2, DR3, DR4, DR5, DR6, DR7 or DR8"
+        return 2
+  | "--drain-contract" :: rest =>
+    match rest with
+    | [] | "DC1" :: _ => return ← drainContractDC1
+    | "DC2" :: _ => return ← drainContractDC2
+    | "DC3" :: _ => return ← drainContractDC3
+    | "DC4" :: _ => return ← drainContractDC4
+    | _ =>
+        IO.eprintln "controls --drain-contract takes DC1, DC2, DC3 or DC4"
         return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=

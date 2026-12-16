@@ -182,8 +182,8 @@ fi
 # --- Pinned totals -----------------------------------------------------------------------------------------
 check_equal "total M1" "$total_m1" 131
 check_equal "total M2" "$total_m2" 134
-check_equal "total M3a" "$total_m3a" 513
-check_equal "total M3b" "$total_m3b" 253
+check_equal "total M3a" "$total_m3a" 515
+check_equal "total M3b" "$total_m3b" 255
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
 arm() { # <file> <marker-class> <expected>
