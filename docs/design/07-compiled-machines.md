@@ -252,3 +252,4 @@ Read a compiled machine as a coroutine lowered to a tagged state: `step` switche
 - [`docs/async-guide.md`](../async-guide.md): the compiled surface and the stated limits.
 - [`docs/async-vm.md`](../async-vm.md): the defunctionalization record and the measurements.
 - [`LeanIn/Async.lean`](../../LeanIn/Async.lean): the compiler and the declarations it generates.
+- [12 — The machine spec](12-machine-spec.md): the emission contract for what the compiler emits, its migration path, and the checks pinning emit to reference CPS.
