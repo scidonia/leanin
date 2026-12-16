@@ -15,8 +15,8 @@ public section
 /-!
 # `async` — split-at-`await`, liveness-driven state machines, with control flow
 
-`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type)
-compiles a connection-loop body into a per-function state machine. The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
+`async def name (c : Conn) (x : T) … : R := do …` (with an optional `raises E` clause after the result type) compiles a connection-loop body into a per-function state machine. An optional doc comment followed by an optional `private` or `public` visibility modifier may precede `async def`, applying to the authored declaration and every generated declaration (`name.St`, `name.step`, `name.run`, the entry `name`, `name.spawn`, `name.spawnAwait`), while an unmodified declaration keeps the ambient module/`public section` visibility.
+The body is lowered **recursively**: pure code is inlined into the current state's step, each `await`
 suspends the current state, and `if`/`match`/`while`/`recurse` become transitions between states. A **liveness
 analysis** decides which variables each state carries as fields (those bound before and used after a
 suspension). The first parameter `(c : Conn)` is the connection — a constant step parameter; **every further
@@ -54,7 +54,7 @@ slot with the caller's continuation, so a machine awaiting a machine is a raw re
 as any hand-written completion slot works. A machine-call await shares the caller's raise type `ε` (one raise
 type per machine family), so the callee's fail slot flows into the caller's completion without re-encoding;
 a callee whose family declares a different raise type is refused at the await. A machine declaring
-`raises E` sets its family's `ε` to `E` and its public entry to `Task.EAsync E R`; omitting the clause keeps
+`raises E` sets its family's `ε` to `E` and its entry `name` to `Task.EAsync E R`; omitting the clause keeps
 `ε = IO.Error`. An awaited `LeanIn.Task.Sync.Channel.recv`/`send` spelled as the op
 operand of either `awaitOp` form — qualified or with `Channel` from an open namespace — has its result type
 recognized: a send binds `SendResult`, and a receive binds `RecvResult α` when its channel operand is a
@@ -83,7 +83,7 @@ refused with the effect named — stage the suspension's result in a `RawCell` a
 arm instead, or spawn a runner machine that performs the suspension under its full policy and resolves a
 staged cell. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
-public machine name `Foo c args` remains unclassified. Field types are inferred
+machine entry name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
 type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,
@@ -1679,23 +1679,23 @@ private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List 
   scope.filter (fun (n, _) => live.contains n)
 end
 
-/-- `async def name (c : C) (x : T) … : R := do …` — a result-bearing machine. Its raise type `ε` is
-`IO.Error` by default, or the type of the optional `raises E` clause; the generated public `name` returns
+/-- `async def name (c : C) (x : T) … : R := do …` — a result-bearing machine. An optional doc comment
+and `private` or `public` visibility modifier may precede it; the modifier applies to this declaration and
+every generated declaration (`name.St`, `name.step`, `name.run`, the entry `name`, `name.spawn`, `name.spawnAwait`),
+while an unmodified declaration keeps its ambient module/`public section` visibility. Its raise type `ε` is
+`IO.Error` by default, or the type of the optional `raises E` clause; the generated entry `name` returns
 `Task.EAsync ε R`, its internal runner keeps the explicit `CompletionOf ε R` parameter, and `return e`
 delivers `.ok e`. Every generated declaration carries `[IntoRaise ε] [OutOfRaise ε]` uniformly:
 `IntoRaise` maps raw `IO.Error` failures (raw effects and awaited operations) into the machine's raise
 channel once, and `OutOfRaise` covers a `VM.runAsync` await whose typed raise leaves as an `IO.Error` at
 the await site. A machine-call await shares the caller's raise type (one raise type per machine family); a
-callee declaring a different raise type is refused at the await. A `try body catch e => handler` do-item
-catches a `throw`, or the failure delivered to an await's fail slot, raised inside its body extent: the
-handler runs with the caught error (of the machine's raise type `ε`) and the machine then continues after
-the `try`; a throw in the handler re-raises to the enclosing fail channel, and nested `try`s shadow the
-outer extent within their body. A `throw` in a `close` tail stays terminal and is not caught. -/
-syntax (docComment)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term
+callee declaring a different raise type is refused at the await. A `try body catch e => handler` do-item catches a `throw`, or the failure delivered to an await's fail slot, raised inside its body extent: the handler runs with the caught error (of the machine's raise type `ε`) and the machine then continues after the `try`;
+a throw in the handler re-raises to the enclosing fail channel, and nested `try`s shadow the outer extent within their body. A `throw` in a `close` tail stays terminal and is not caught. -/
+syntax (docComment)? (visibility)? "async " "def " ident " (" ident " : " term ")" bracketedBinder* " : " term
   (" raises " term)? " := " doSeq : command
 
 elab_rules : command
-  | `($[$doc?:docComment]? async def $n:ident ( $c:ident : $cty:term ) $params:bracketedBinder* : $res:term
+  | `($[$doc?:docComment]? $[$vis?:visibility]? async def $n:ident ( $c:ident : $cty:term ) $params:bracketedBinder* : $res:term
         $[raises $raiseArg:term]? := $body:doSeq) => do
   let threadedInfo ← params.toList.mapM fun p =>
     match p.raw with
@@ -1740,7 +1740,7 @@ elab_rules : command
   let sn := mkIdent ((n.getId ++ `St).eraseMacroScopes)
   let stepn := mkIdent ((n.getId ++ `step).eraseMacroScopes)
   let runn := mkIdent ((n.getId ++ `run).eraseMacroScopes)
-  let indCmd ← `(inductive $sn:ident where
+  let indCmd ← `($[$vis?:visibility]? inductive $sn:ident where
     $[$ctors]*)
   Lean.Elab.Command.elabCommand indCmd
   let matchAlts ← allStates.toArray.mapM (fun st => do
@@ -1748,7 +1748,7 @@ elab_rules : command
     let cn := stLocalName st.idx
     let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
     `(matchAltExpr| | $patTerm => $(st.body)))
-  let stepCmd ← `(partial def $stepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+  let stepCmd ← `($[$vis?:visibility]? partial def $stepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
       ($(mkIdent c.getId) : $cty) : $sn → IO Unit :=
     fun st => match st with
       $matchAlts:matchAlt*)
@@ -1756,13 +1756,13 @@ elab_rules : command
   let tfArgs := threaded.toArray.map (fun x => (mkIdent x : Term))
   let s0app ← if tfArgs.isEmpty then `($(stIdent n.getId 0)) else `($(stIdent n.getId 0) $tfArgs*)
   let doneId := mkIdent doneName
-  let runCmd ← `(def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+  let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
       ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
     $stepn $(mkIdent c.getId) $s0app)
   Lean.Elab.Command.elabCommand runCmd
-  -- The public entry: ordinary parameters, a result, and compiler-owned completion.
+  -- The authored entry declaration: ordinary parameters, a result, and compiler-owned completion.
   let authoredArgs := authored.toArray.map (fun x => (mkIdent x : Term))
-  let publicCmd ← `(def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+  let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
       ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
     ⟨fun k ctx => $runn $(mkIdent c.getId) $authoredArgs*
       ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
@@ -1786,7 +1786,7 @@ elab_rules : command
            fail := fun e => LeanIn.Runtime.RawCell.resolve $cellName (.error e) } :
           LeanIn.Async.CompletionOf $raiseTy $res))))
     pure $cellName)
-  let spawnCmd ← `(def $spawnn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+  let spawnCmd ← `($[$vis?:visibility]? def $spawnn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
     ($(mkIdent c.getId) : $cty) $binders* :
       IO (LeanIn.Runtime.RawCell (Except $raiseTy $res)) := $body)
@@ -1797,7 +1797,7 @@ elab_rules : command
   let spawnAwaitBody ← `(do
     ($pushId (LeanIn.Task.Item.ofAction
       ($runn $(mkIdent c.getId) $ids* $doneId))))
-  let spawnAwaitCmd ← `(def $spawnAwaitn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+  let spawnAwaitCmd ← `($[$vis?:visibility]? def $spawnAwaitn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
     ($pushId : LeanIn.Task.Item → BaseIO Unit)
     ($(mkIdent c.getId) : $cty) $binders* ($doneId : $doneTy) : IO Unit := $spawnAwaitBody)
   Lean.Elab.Command.elabCommand spawnAwaitCmd
