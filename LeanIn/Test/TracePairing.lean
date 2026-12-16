@@ -891,7 +891,7 @@ def shapeTimerRef (rec : Recorder) (clock : LeanIn.Runtime.Clock) :
 /-! Hand-written machine-shaped stand-in for the finalizer shape's compiled side. The compiler has no
 finalizer/finally source syntax at this base, so this is explicitly not compiler output: it mirrors the
 state/step/run and `CompletionOf` shape a generated machine uses, running the body arm then the finalizer arm
-in the same order as `Task.Async.«finally»`. M3 replaces it with generated completion-callback code. -/
+in the same order as `Task.Async.«finally»`. A generated finalizer remains planned. -/
 namespace ShapeFinalizerMachine
 
 /-- The stand-in's two machine states: body, then finalizer. -/

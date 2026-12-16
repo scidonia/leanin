@@ -913,7 +913,7 @@ live clock. No fake, no network service, no model.
 
 **Why.** A finalizer must run after its body on both the success path and the typed-raise path, with the finalizer
 arm executed and the preserved error reported identically on both sides. The compiled side is the documented M3
-stand-in, not compiler output; M3 replaces it with generated completion-callback code.
+stand-in, not compiler output; a generated finalizer remains planned.
 
 **Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
 `shape --shape finalizer --side <compiled|cps>` invocation and
@@ -1014,10 +1014,12 @@ worker.
 - Native abort / transport-abort source and observer: not covered by this harness. The seven shape runs drive one simple `trycatch` shape through the machine raise channel; the VE8–VE10 raise-pairing runs (`tracePair record`/`pair` on `controls --vm-errors-raise-pair` for handler selection, rethrow and close-tail terminality) are an observational comparison over driven traces and arm counts, not a proof, and VE11's emitted-lowering structure check of the internal abort destination is a separate check. The first native abort source, observer and acceptance case are owned by M3A, tracked in #204.
 - Pinned owner-lane delivery (M4) and multi-carrier wake routing.
 - Compiler-emitted finalizer code: the finalizer compiled side is a hand-written machine-shaped stand-in using
-  `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; M3 replaces
-  it with generated completion-callback code.
+  `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; a
+  generated finalizer remains planned.
 - Completion-callback machine entries, inlining policy, dead-capture behavior and the full emitted declaration
-  surface (M3); the oracle checks trace equivalence of the seven driven bodies, not `.lake` source layout.
+  surface are checked by `tests/machine-inlining-contract.md` (MI1–MI6) and callback pairing by
+  `tests/machine-composition-contract.md` (MC1–MC7); the oracle checks trace equivalence of the seven driven
+  bodies, not `.lake` source layout.
 
 ## Record capture commands
 

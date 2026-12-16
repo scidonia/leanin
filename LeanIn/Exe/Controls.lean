@@ -14,7 +14,11 @@ public section
 /-- Entry point for the `controls` executable: `--pinned-lane-bench` runs the pinned lane's measurement
 driver (`nix develop -c lake exe controls --pinned-lane-bench`), `--self-stdio <id>` runs the self-stdio
 driver modes (`SS5`–`SS8`), `--vm-errors-raise-pair <case> --side <compiled|reference>` runs one
-raise-pair case, and every other invocation is the bridge-axiom controls, unchanged. -/
+raise-pair case, `--machine-composition <case> --side <compiled|reference>` runs one machine-composition
+case, `--machine-inlining <case> --side <compiled|reference>` runs one machine-inlining case,
+`--machine-inlining bench [--iterations N --pairs P]` runs the paired inlining/capture measurement
+driver, `--machine-inlining capture` runs the capture-lifetime controls, and every other invocation
+is the bridge-axiom controls, unchanged. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest
@@ -22,6 +26,7 @@ def main (args : List String) : IO UInt32 :=
   | "--loop-boundary" :: rest => LeanIn.Exe.LoopBoundaryDriver.run rest
   | "--vm-errors-raise-pair" :: rest => LeanIn.Test.vmErrorsRaisePair rest
   | "--machine-composition" :: rest => LeanIn.Test.machineComposition rest
+  | "--machine-inlining" :: rest => LeanIn.Test.machineInlining rest
   | _ => LeanIn.Test.main args
 
 end

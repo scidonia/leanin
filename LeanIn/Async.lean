@@ -2,6 +2,7 @@ module
 
 public meta import Lean
 public meta import Lean.Parser.Term
+public import Lean.Data.Options
 public meta import LeanIn.Async.Attr
 public import LeanIn.Async.Op
 public import LeanIn.Async.Machine
@@ -45,13 +46,20 @@ Grammar:
   `throw`, in the machine family's raise type) and then halts.
 - `callback <name> : <R> := do B` — a completion-callback declaration, a top-level item of an `async def`
   body (never inside control flow or another callback), invoked in await position as
-  `await (callback <name>)` from the enclosing body or acyclically from another declared callback; callbacks are emitted in dependency order and a cycle among declared callbacks is refused. The callback has no `raises` clause: it shares the enclosing declaration's
-  raise type `ε`, and a callback body that awaits a machine of another raise family is refused. The body
-  compiles to its own machine family `<parent>.<name>.St`, `<parent>.<name>.step`,
-  `<parent>.<name>.run` with the captured enclosing authored parameters in state 0 and direct
-  `R → IO Unit` / `ε → IO Unit` continuations in place of a `CompletionOf` cell; the invocation calls
-  `<parent>.<name>.run` directly with the connection, the current values of its captures, the done and
-  fail continuations, and the enclosing `__asyncAbort`.
+  `await (callback <name>)` from the enclosing body or acyclically from another declared callback; a
+  cycle among declared callbacks is refused. The callback has no `raises` clause: it shares the
+  enclosing declaration's raise type `ε`, and a callback body that awaits a machine of another raise
+  family is refused. Computed inlining sees the callback-declaration graph first: an unexported callback
+  with exactly one syntactic invocation site, no `recurse`/`halt`, and a compiled state count within
+  active `LeanIn.Async.mergeBound` (`0` = no bound) inlines into its caller's machine family and emits
+  no separate callback family. Exported callbacks (kept as roots), multi-use callbacks, unsafe
+  terminators (`recurse`/`halt`), over-bound callbacks and opt-out
+  `LeanIn.Async.computedInlining false` keep their own machine family
+  `<parent>.<name>.St`, `<parent>.<name>.step`, `<parent>.<name>.run` with the captured enclosing
+  authored parameters in state 0 and direct `R → IO Unit` / `ε → IO Unit` continuations in place of a
+  `CompletionOf` cell; the invocation calls `<parent>.<name>.run` directly with the connection, the
+  current values of its captures, the done and fail continuations, and the enclosing `__asyncAbort`.
+  Kept callbacks are emitted in dependency order.
 
 Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
 internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
@@ -67,17 +75,27 @@ call invokes the generated internal `spawnWithAbort`/`spawnAwaitWithAbort` with 
 source's result value. A callback-style `.runMachine` call keeps its plain continuation argument because
 a tagged generated `run` ends in `CompletionOf`.
 
-A completion callback compiles to a separate family `<parent>.<name>.St`/`.step`/`.run` whose visibility
-follows the enclosing declaration; its constructors and fields are internal layout. Callbacks are emitted in dependency order, and a callback body may invoke another declared callback acyclically via `await (callback <name>)`. State 0 carries the
-captured enclosing authored parameters in authored order (the carried connection stays the step parameter;
-unused parameters are dropped), then the direct continuations `__asyncDone : R → IO Unit`,
-`__asyncFail : ε → IO Unit` and `__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf` value is
-constructed at the callback's entry or its call site, and the family has no `name` entry, `spawn`,
-`spawnAwait` or `runWithAbort`. Capture is limited to the enclosing declaration's authored parameters (a
-local binding is refused), and each callback's captures are closed over the callbacks it invokes and the
-type dependencies of its captured parameters. `return` applies `__asyncDone` directly and `throw` applies
-`__asyncFail` directly, routed to an enclosing `try` handler when inside one. Named diagnostics refuse a
-nested or duplicate callback, an unknown invocation, invocation arguments, an enclosing-local capture, a
+Computed inlining sees the callback-declaration graph first: an unexported callback with exactly one
+syntactic invocation site, no `recurse`/`halt`, and a compiled state count within active
+`LeanIn.Async.mergeBound` (`0` = no bound) inlines into the caller's `St`/`step` and emits no separate
+callback family; its captures stay caller scope values, its states merge into the caller, and its
+returns, throws and transport aborts route through the caller's continuations and `__asyncAbort`.
+Exported callbacks (kept as roots), multi-use callbacks, unsafe terminators (`recurse`/`halt`),
+over-bound callbacks and opt-out `LeanIn.Async.computedInlining false` keep their own callback
+families. A kept callback compiles to a separate family `<parent>.<name>.St`/`.step`/`.run` whose
+visibility follows the enclosing declaration; its constructors and fields are internal layout. Kept
+callbacks are emitted in dependency order, and a callback body may invoke another declared callback
+acyclically via `await (callback <name>)`. State 0 of a kept family carries the captured enclosing
+authored parameters in authored order (the carried connection stays the step parameter; unused
+parameters are dropped), then the direct continuations `__asyncDone : R → IO Unit`,
+`__asyncFail : ε → IO Unit` and `__asyncAbort : LeanIn.Async.AbortDestination`. No `CompletionOf`
+value is constructed at the callback's entry or its call site, and a kept family has no `name` entry,
+`spawn`, `spawnAwait` or `runWithAbort`. Capture is limited to the enclosing declaration's authored
+parameters (a local binding is refused), and each callback's captures are closed over the callbacks it
+invokes and the type dependencies of its captured parameters. `return` applies the call-site
+continuation (or `__asyncDone` for a kept callback) and `throw` routes through the enclosing `try`
+handler or fail route (`__asyncFail` for a kept callback). Named diagnostics refuse a nested or
+duplicate callback, an unknown invocation, invocation arguments, an enclosing-local capture, a
 callback cycle, and a callback body that awaits a machine of a different raise family; a wrong-typed
 `throw` is rejected against `__asyncFail : ε → IO Unit`.
 
@@ -133,6 +151,28 @@ an ascribed binding keeps its type, and any other pure-bound field is read off i
 arrow ⇒ its domain — and anything else is a **compile error naming the field** and its remedy, never a silent
 `Unit` placeholder.
 -/
+
+/-- Report the computed inlining analysis graph, node use counts and policy predictions for each `async def`
+declaration as deterministic `async-inlining|…` log lines. -/
+public meta register_option LeanIn.Async.reportInlining : Bool := {
+  defValue := false
+  descr := "report the computed inlining analysis graph and policy predictions for each async def" }
+
+/-- Inline eligible unexported single-use completion callbacks into their caller's state machine. -/
+public meta register_option LeanIn.Async.computedInlining : Bool := {
+  defValue := true
+  descr := "compile eligible unexported single-use completion callbacks into their caller" }
+
+/-- Maximum callback state count eligible for inlining; `0` applies no bound. -/
+public meta register_option LeanIn.Async.mergeBound : Nat := {
+  defValue := 0
+  descr := "maximum callback state count eligible for inlining (0 applies no bound)" }
+
+/-- Drop threaded captures that are dead in a state from that state's fields for a family whose body
+contains no `recurse`; a family with a `recurse` keeps every threaded field in every state. -/
+public meta register_option LeanIn.Async.pruneDeadCaptures : Bool := {
+  defValue := false
+  descr := "drop dead threaded captures from states of a family without recurse" }
 
 namespace LeanIn.Async
 
@@ -550,6 +590,15 @@ private structure CatchRoute where
   fields : List Name
   types : List (Name × Term)
 
+/-- The call-site return context for an inlined completion callback: `return e` binds the awaited binder (with
+its ascription when present), checks `e` against the callback's result type, and continues with the caller's
+continuation term. -/
+private structure InlineRet where
+  binder? : Option Name
+  ty? : Option Term
+  cont : Term
+  resTy : Term
+
 private structure Ctx where
   name : Name
   conn : Name
@@ -563,8 +612,19 @@ private structure Ctx where
   raiseTy : Term                -- the machine family's raise type `ε` (`IO.Error` when omitted)
   parent : Name := .anonymous   -- the enclosing `async def` name (callback invocation target prefix)
   callbacks : List CallbackSig := []  -- callbacks declared in the enclosing `async def`
+  callbackBodies : List (Name × List Item) := []  -- declared callbacks' bodies, by callback name
+  inlineCallbacks : List Name := []  -- policy-inlined callbacks reachable in this compilation
+  wrapParams : Bool := false     -- bind fresh aliases for authored parameters at each state entry
+  paramFields : List (Name × Term) := []  -- authored params (or callback captures) with types
+  paramAliases : List (Name × Name) := [] -- authored/capture param -> fresh alias identifier
+  pruneDead : Bool := false      -- drop dead threaded captures from states of a family without recurse
+  mayRecurse : Bool := true      -- the family contains `recurse`, so every state keeps all threaded fields
+  alwaysThreaded : List Name := [] -- internal continuations always carried as fields
+  inlineLive : List Name := []   -- caller variables the inlined continuation reads
+  inlineRet : Option InlineRet := none  -- call-site return context while compiling an inlined callback
   loops : List LoopCtx := []    -- the enclosing `while` loops, innermost first
   failTo : Option CatchRoute := none  -- the enclosing `try` extent's handler, when inside one
+
 /-- The explicit parameter types of a function type, in order: implicit and instance-implicit binders are
 synthesized at the call site and are not written there, so they are not counted as arguments. -/
 private meta partial def explicitParamTypes (e : Lean.Expr) : List Lean.Expr :=
@@ -1188,7 +1248,102 @@ private meta partial def closeCallbackCaps (paramTypeDeps : Name → List Name)
   if next == caps then caps else closeCallbackCaps paramTypeDeps refs next
 
 
-private abbrev CompileM := StateT (Nat × List GenState) MacroM
+/-- The callback invocations syntactically present in a list of items (one occurrence per lexical
+`await (callback <name>)` site). -/
+private meta partial def callbackUsesInItems (items : List Item) : List Name :=
+  items.flatMap go
+where
+  go : Item → List Name
+  | .await _ _ e =>
+    match callbackInvocationIds? (unparen e) with
+    | some [id] => [id.getId.eraseMacroScopes]
+    | _ => []
+  | .if_ _ t e => callbackUsesInItems t ++ callbackUsesInItems e
+  | .match_ _ arms => arms.flatMap (fun (_, b) => callbackUsesInItems b)
+  | .while_ _ b => callbackUsesInItems b
+  | .for_ _ _ b => callbackUsesInItems b
+  | .doTry b _ h => callbackUsesInItems b ++ callbackUsesInItems h
+  | _ => []
+
+/-- Whether an item tree contains a `recurse` jump that can reach state 0. -/
+private meta partial def hasRecurse (items : List Item) : Bool :=
+  items.any fun
+    | .recurse => true
+    | .if_ _ t e => hasRecurse t || hasRecurse e
+    | .match_ _ arms => arms.any (fun (_, b) => hasRecurse b)
+    | .while_ _ b => hasRecurse b
+    | .for_ _ _ b => hasRecurse b
+    | .doTry b _ h => hasRecurse b || hasRecurse h
+    | _ => false
+
+/-- Whether an item tree contains `recurse` or `halt`, which keep a callback out of inlining. -/
+private meta partial def hasUnsafeTerminator (items : List Item) : Bool :=
+  items.any fun
+    | .recurse => true
+    | .halt => true
+    | .if_ _ t e => hasUnsafeTerminator t || hasUnsafeTerminator e
+    | .match_ _ arms => arms.any (fun (_, b) => hasUnsafeTerminator b)
+    | .while_ _ b => hasUnsafeTerminator b
+    | .for_ _ _ b => hasUnsafeTerminator b
+    | .doTry b _ h => hasUnsafeTerminator b || hasUnsafeTerminator h
+    | _ => false
+
+/-- Every identifier appearing in a syntax tree (used to pick fresh compiler-owned aliases). -/
+private meta partial def syntaxIdents (s : Syntax) (acc : List Name := []) : List Name :=
+  match s with
+  | .ident _ _ n _ =>
+    let n' := n.eraseMacroScopes
+    n' :: n'.getRoot :: acc
+  | .node _ _ args => args.foldl (fun a x => syntaxIdents x a) acc
+  | _ => acc
+
+/-- Every identifier bound or mentioned in an item tree. -/
+private meta partial def itemIdents : Item → List Name
+  | .pureBind pat ty? e =>
+    syntaxIdents pat ++ (ty?.map (fun t => syntaxIdents t.raw)).getD [] ++ syntaxIdents e
+  | .pureStmt e => syntaxIdents e
+  | .await bnd ty? e =>
+    (bnd.toList.map (fun n => n.eraseMacroScopes)) ++
+      (ty?.map (fun t => syntaxIdents t.raw)).getD [] ++ syntaxIdents e
+  | .if_ c t e => syntaxIdents c ++ (t ++ e).flatMap itemIdents
+  | .match_ s arms =>
+    syntaxIdents s ++ arms.flatMap (fun (nd, b) =>
+      syntaxIdents (nd.getArg 1) ++ b.flatMap itemIdents)
+  | .while_ c b => syntaxIdents c ++ b.flatMap itemIdents
+  | .for_ x xs b => x.getId.eraseMacroScopes :: syntaxIdents xs ++ b.flatMap itemIdents
+  | .recurse | .halt | .break_ | .continue_ => []
+  | .return_ e => syntaxIdents e
+  | .throw_ e => syntaxIdents e
+  | .doTry b pat h => b.flatMap itemIdents ++ syntaxIdents pat ++ h.flatMap itemIdents
+  | .callback n ty b =>
+    n.eraseMacroScopes :: syntaxIdents ty.raw ++ b.flatMap itemIdents
+  | .goto _ args => args
+  | .contStmt t => syntaxIdents t.raw
+
+/-- Rename identifiers according to a lexical mapping from authored/capture/local names to compiler-owned
+names, preserving compound roots (`m.feed` renames with `m`) and leaving callback-invocation syntax intact. -/
+private meta partial def renameSyntaxWith (mapping : List (Name × Name)) (s : Syntax) : Syntax :=
+  match callbackInvocationIds? s with
+  | some _ => s
+  | none =>
+    match s with
+    | .ident info raw n pre =>
+      let n' := n.eraseMacroScopes
+      let root := n'.getRoot
+      match mapping.find? (fun (o, _) => o.eraseMacroScopes == root) with
+      | some (o, dst) =>
+        let old := o.eraseMacroScopes
+        let newName := if n' == old then dst else n'.replacePrefix old dst
+        .ident info raw newName pre
+      | none => s
+    | .node _ `Lean.Parser.Term.dotIdent _ => s
+    | .node info k args => .node info k (args.map (renameSyntaxWith mapping))
+    | _ => s
+
+private meta def renameTermWith (mapping : List (Name × Name)) (t : Term) : Term :=
+  ⟨renameSyntaxWith mapping t.raw⟩
+
+private abbrev CompileM := StateT (Nat × List GenState × Nat) MacroM
 
 /-- Extend the scope with freshly bound names. A name already in scope (a shadowing pure bind) keeps its
 existing binding — and its type; a genuinely new name is `.pureB` (its type inferred from use). -/
@@ -1200,13 +1355,211 @@ private meta def extendScopeB (scope : List (Name × Bind)) (names : List Name) 
   names.foldl (fun sc x => if sc.any (fun (n, _) => n == x) then sc else sc ++ [(x, b)]) scope
 
 private meta def freshIdx : CompileM Nat := do
-  let (n, ss) ← get
-  set (n + 1, ss)
+  let (n, ss, k) ← get
+  set (n + 1, ss, k)
   pure n
 
 private meta def addState (s : GenState) : CompileM Unit := do
-  let (n, ss) ← get
-  set (n, s :: ss)
+  let (n, ss, k) ← get
+  set (n, s :: ss, k)
+
+/-- A fresh compiler-owned local name for alpha-renamed callback binders. -/
+private meta def freshLocal : CompileM Name := do
+  let (n, ss, k) ← get
+  set (n, ss, k + 1)
+  pure (Name.mkSimple s!"__leanInAsyncInl{k}")
+
+/-- The alias identifier for an authored parameter/capture, when one was allocated. -/
+private meta def paramAlias? (aliases : List (Name × Name)) (p : Name) : Option Name :=
+  (aliases.find? (fun (o, _) => o.eraseMacroScopes == p.eraseMacroScopes)).map (·.2)
+
+/-- Scope entries binding the fresh aliases for `fields`. -/
+private meta def aliasScopeEntries (aliases : List (Name × Name))
+    (fields : List (Name × Term)) : List (Name × Bind) :=
+  fields.filterMap fun (p, ty) =>
+    match paramAlias? aliases p with
+    | some a => some (a, .typed ty)
+    | none => none
+
+/-- Parameter-type entries for the fresh aliases (used by field-type inference). -/
+private meta def aliasParamEntries (aliases : List (Name × Name))
+    (fields : List (Name × Term)) : List (Name × Term) :=
+  fields.filterMap fun (p, ty) =>
+    match paramAlias? aliases p with
+    | some a => some (a, ty)
+    | none => none
+
+/-- The identifier an invocation passes for a captured authored parameter: the fresh alias bound at state
+entry when the compilation wraps parameters, else the authored name (kept-emission compatibility). -/
+private meta def captureArgIdent (ctx : Ctx) (p : Name) : Ident :=
+  if ctx.wrapParams then
+    match paramAlias? ctx.paramAliases p with
+    | some a => mkIdent a
+    | none => mkIdent p
+  else mkIdent p
+/-- Allocate a fresh compiler-owned alias name for each authored parameter, avoiding every identifier that
+already appears in the declaration's items. -/
+private meta partial def chooseParamAliasesAux (taken : List Name) (n : Nat)
+    (params : List (Name × Term)) (acc : List (Name × Name)) (tys : List (Name × Term)) :
+    List (Name × Name) × List (Name × Term) :=
+  match params with
+  | [] => (acc, tys)
+  | (p, ty) :: rest =>
+    let rec choose (i : Nat) : Name × Nat :=
+      let cand := Name.mkSimple s!"__asyncParamAlias{i}"
+      if taken.contains cand || acc.any (fun (_, a) => a == cand) then choose (i + 1)
+      else (cand, i + 1)
+    let (alias, next) := choose n
+    let p' := p.eraseMacroScopes
+    chooseParamAliasesAux taken next rest (acc ++ [(p', alias)]) (tys ++ [(p', ty)])
+
+private meta def chooseParamAliases (taken : List Name) (params : List (Name × Term)) :
+    List (Name × Name) × List (Name × Term) :=
+  chooseParamAliasesAux taken 0 params [] []
+
+/-- The policy-inlined callbacks that can expand while compiling these items: direct inline invocations
+plus their transitive inline callees. -/
+private meta partial def inlineReachable (inlineNames : List Name)
+    (bodies : List (Name × List Item)) (items : List Item) : List Name :=
+  let direct := addUniqueNames [] ((callbackUsesInItems items).filter (fun n => inlineNames.contains n))
+  let nested := direct.flatMap fun nm =>
+    match bodies.find? (fun (n, _) => n == nm) with
+    | some (_, b) => inlineReachable inlineNames bodies b
+    | none => []
+  addUniqueNames direct nested
+
+/-- Wrap a compiled state body with fresh aliases for the authored parameters carried by that state's
+fields, bound before any local shadowing in the body: `let __alias := p; body`. A parameter the state
+does not carry has no alias binding. -/
+private meta def wrapStateBody (ctx : Ctx) (fields : List (Name × Term)) (body : Term) : CompileM Term := do
+  if !ctx.wrapParams then pure body
+  else
+    let mut t : Term := body
+    for (p, _) in ctx.paramFields do
+      if fields.any (fun (f, _) => f.eraseMacroScopes == p.eraseMacroScopes) then
+        match paramAlias? ctx.paramAliases p with
+        | some a =>
+          let pId := mkIdent p.eraseMacroScopes
+          let aId := mkIdent a
+          t ← `(let $aId := $pId; $t)
+        | none => pure ()
+      else pure ()
+    pure t
+
+/-- Allocate fresh names for a list of binders, dropping duplicates/anonymous names. -/
+private meta def freshBinderPairs (names : List Name) : CompileM (List (Name × Name)) := do
+  let mut out : List (Name × Name) := []
+  for nm in names do
+    let old := nm.eraseMacroScopes
+    if old.isAnonymous || old == `_ then pure ()
+    else if out.any (fun (o, _) => o == old) then pure ()
+    else
+      let fresh ← freshLocal
+      out := out ++ [(old, fresh)]
+  pure out
+
+/-- Alpha-rename a pattern's bound variables to fresh names; returns the rewritten pattern and the new
+bindings (old -> fresh) for its scope. -/
+private meta def alphaPattern (mapping : List (Name × Name)) (pat : Syntax) :
+    CompileM (Syntax × List (Name × Name)) := do
+  let pairs ← freshBinderPairs (patBoundNames pat)
+  let pat' := renameSyntaxWith (pairs ++ mapping) pat
+  pure (pat', pairs)
+
+/-- Alpha-rename a match-arm pattern's bound variables. A bare identifier in a match pattern may be a
+nullary constructor (`none`, `true`, `false`, custom constants) rather than a binder, so only names that
+actually occur in the arm body and are not the built-in nullary constructors are renamed. -/
+private meta def alphaMatchPattern (mapping : List (Name × Name)) (pat : Syntax)
+    (body : List Item) : CompileM (Syntax × List (Name × Name)) := do
+  let used := (body.flatMap itemIdents).map (fun n => n.eraseMacroScopes)
+  let bound := (patBoundNames pat).filter fun nm =>
+    let n' := nm.eraseMacroScopes
+    (used.contains n' || used.contains n'.getRoot) &&
+      !([`none, `true, `false, `nil].contains n')
+  let pairs ← freshBinderPairs bound
+  let pat' := renameSyntaxWith (pairs ++ mapping) pat
+  pure (pat', pairs)
+
+mutual
+/-- Alpha-rename callback-local binders to fresh compiler-owned names and rewrite authored-parameter
+references through `mapping`, lexically respecting shadowing. -/
+private meta partial def alphaRenameItems (mapping : List (Name × Name)) (items : List Item) :
+    CompileM (List Item) := do
+  match items with
+  | [] => pure []
+  | it :: rest =>
+    let (it', extra) ← alphaRenameItem mapping it
+    let rest' ← alphaRenameItems (extra ++ mapping) rest
+    pure (it' :: rest')
+
+private meta partial def alphaRenameItem (mapping : List (Name × Name)) (it : Item) :
+    CompileM (Item × List (Name × Name)) := do
+  match it with
+  | .pureBind pat ty? e =>
+    let e' := renameSyntaxWith mapping e
+    let ty?' := ty?.map (fun t => renameTermWith mapping t)
+    let (pat', pairs) ← alphaPattern mapping pat
+    pure (.pureBind pat' ty?' e', pairs)
+  | .pureStmt e => pure (.pureStmt (renameSyntaxWith mapping e), [])
+  | .await bnd ty? e =>
+    let e' := renameSyntaxWith mapping e
+    let ty?' := ty?.map (fun t => renameTermWith mapping t)
+    let pairs ← match bnd with
+      | none => pure []
+      | some n => freshBinderPairs [n]
+    let bnd' := match bnd, pairs with
+      | some _, (_, fresh) :: _ => some fresh
+      | some n, [] => some n.eraseMacroScopes
+      | none, _ => none
+    pure (.await bnd' ty?' e', pairs)
+  | .if_ c t e =>
+    let c' := renameSyntaxWith mapping c
+    let t' ← alphaRenameItems mapping t
+    let e' ← alphaRenameItems mapping e
+    pure (.if_ c' t' e', [])
+  | .match_ s arms =>
+    let s' := renameSyntaxWith mapping s
+    let arms' ← arms.mapM fun (nd, body) => do
+      let oldPat := nd.getArg 1
+      let (newPat, pairs) ← alphaMatchPattern mapping oldPat body
+      let nd' := match nd with
+        | .node info k args =>
+          if args.size ≥ 2 then .node info k (args.set! 1 newPat) else nd
+        | _ => nd
+      let body' ← alphaRenameItems (pairs ++ mapping) body
+      pure (nd', body')
+    pure (.match_ s' arms', [])
+  | .while_ c b =>
+    let c' := renameSyntaxWith mapping c
+    let b' ← alphaRenameItems mapping b
+    pure (.while_ c' b', [])
+  | .for_ x xs b =>
+    let xs' := renameSyntaxWith mapping xs
+    let pairs ← freshBinderPairs [x.getId]
+    let x' := match pairs with
+      | (_, fresh) :: _ => mkIdent fresh
+      | [] => x
+    let b' ← alphaRenameItems (pairs ++ mapping) b
+    pure (.for_ x' xs' b', [])
+  | .recurse => pure (.recurse, [])
+  | .halt => pure (.halt, [])
+  | .break_ => pure (.break_, [])
+  | .continue_ => pure (.continue_, [])
+  | .return_ e => pure (.return_ (renameSyntaxWith mapping e), [])
+  | .throw_ e => pure (.throw_ (renameSyntaxWith mapping e), [])
+  | .doTry b pat h =>
+    let b' ← alphaRenameItems mapping b
+    let pairs ← match errPatName? pat with
+      | some n => freshBinderPairs [n]
+      | none => pure []
+    let pat' := renameSyntaxWith (pairs ++ mapping) pat
+    let h' ← alphaRenameItems (pairs ++ mapping) h
+    pure (.doTry b' pat' h', [])
+  | .callback n ty b =>
+    pure (.callback n (renameTermWith mapping ty) b, [])
+  | .goto i args => pure (.goto i args, [])
+  | .contStmt t => pure (.contStmt (renameTermWith mapping t), [])
+end
 
 /-- The *reference* name for state `i` (`name.St.s{i}`). -/
 private meta def stIdent (name : Name) (i : Nat) : Ident :=
@@ -1583,7 +1936,7 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let k ← annot bv
     let fail ← typedFailTerm ctx
     let cId := mkIdent ctx.conn
-    let capArgs := captures.toArray.map (fun (p, _) => (mkIdent p : Term))
+    let capArgs := captures.toArray.map (fun (p, _) => (captureArgIdent ctx p : Term))
     let target := mkIdent ((ctx.parent ++ cb ++ `run).eraseMacroScopes)
     let abortId := mkIdent asyncAbortField
     `($target $cId $capArgs* $k $fail $abortId)
@@ -1727,15 +2080,34 @@ private meta partial def incContinues (i : Ident) (inc : Term) : List Item → L
   | .doTry b p h :: rest => .doTry (incContinues i inc b) p (incContinues i inc h) :: incContinues i inc rest
   | item :: rest => item :: incContinues i inc rest
 
+
+/-- The `return e` of an inlined callback: check `e` against the callback's result type, bind the
+call-site awaited binder (with its source ascription when present), and run the call-site continuation.
+An unbound result is still evaluated and type-checked. -/
+private meta def inlineReturnTerm (ir : InlineRet) (e : Syntax) : MacroM Term := do
+  let eTerm : Term := ⟨e⟩
+  let resTy := ir.resTy
+  match ir.binder?, ir.ty? with
+  | some bv, some t =>
+    let bvId := mkIdent bv
+    `(let $bvId : $t := ($eTerm : $resTy); $(ir.cont))
+  | some bv, none =>
+    let bvId := mkIdent bv
+    `(let $bvId := ($eTerm : $resTy); $(ir.cont))
+  | none, _ =>
+    `(let _ := ($eTerm : $resTy); $(ir.cont))
 /-- The tail a close may be followed by: every statement runs after the socket goes, so nothing that
 suspends is allowed. Pure statements and a completion (`return`/`throw`, or an `if` of them) are the uses. -/
 private meta def closeTail (ctx : Ctx) : List Item → MacroM Term
   | [] => `(pure ())
   | [.return_ e] => do
-    let some done := ctx.done
-      | Macro.throwError "async: `return` after `closeRaw` needs a result-bearing declaration"
-    if ctx.direct then `($(mkIdent done) $(⟨e⟩))
-    else `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
+    match ctx.inlineRet with
+    | some ir => inlineReturnTerm ir e
+    | none =>
+      let some done := ctx.done
+        | Macro.throwError "async: `return` after `closeRaw` needs a result-bearing declaration"
+      if ctx.direct then `($(mkIdent done) $(⟨e⟩))
+      else `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
   | [.throw_ e] => do
     if ctx.direct then
       match ctx.fail with
@@ -1760,7 +2132,73 @@ private meta def closeTail (ctx : Ctx) : List Item → MacroM Term
     `(let $(⟨pat⟩) : $ty := $(⟨s⟩); $t)
   | _ => Macro.throwError "async: only pure statements or a completion may follow `closeRaw`"
 
+/-- The type term a binding exposes for dependency analysis, when it carries one. -/
+private meta def bindTypeTerm? : Bind → Option Term
+  | .threaded ty => some ty
+  | .typed ty => some ty
+  | .chanRecvRes elem => some elem
+  | .spawnCell elem => some elem
+  | .spawnJoin elem => some elem
+  | .spawnAwaitRes r => some r
+  | .timeoutRes elem => some elem
+  | _ => none
+
 mutual
+/-- Compile an inlined completion callback at its single invocation site into the caller's state list,
+mapping `return e` to the call-site awaited binder and continuation and `throw e` to the caller's fail
+route. The callback body is alpha-renamed and its captured authored parameters resolve through the caller's
+fresh parameter aliases. -/
+private meta partial def compileInlineCallback (ctx : Ctx) (cb : Name) (resTy : Term)
+    (bnd : Option Name) (ty? : Option Term) (cont : Term) (callerRest : List Item)
+    (scope : List (Name × Bind)) : CompileM Term := do
+  let body ← match ctx.callbackBodies.find? (fun (n, _) => n == cb) with
+    | some (_, b) => pure b
+    | none => Macro.throwError s!"async: internal: missing body for inlined callback `{cb}`"
+  let activeAliases := ctx.paramAliases.filter fun (p, _) =>
+    ctx.paramFields.any (fun (q, _) => q.eraseMacroScopes == p.eraseMacroScopes)
+  let bodyItems ← alphaRenameItems activeAliases body
+  let resTy' := renameTermWith activeAliases resTy
+  let contNames := (usedNames ctx.callbacks cont.raw).map (·.eraseMacroScopes)
+  let live := addUniqueNames ctx.inlineLive contNames
+  -- When the caller has a terminal fail channel (no active `try` handler), the inlined body keeps the
+  -- callback family's `__asyncFail` continuation name bound to the caller's fail routing: this preserves
+  -- the callback fail-channel diagnostic and routes every terminal fail to the caller's typed fail.
+  let needFailAlias := !ctx.direct && ctx.failTo.isNone
+  let failTy ← `($(ctx.raiseTy) → IO Unit)
+  let failScope : List (Name × Bind) :=
+    if needFailAlias then [(`__asyncFail, .typed failTy)] else []
+  let live := if needFailAlias then addUniqueNames live [`__asyncFail] else live
+  let aliasScope := aliasScopeEntries ctx.paramAliases ctx.paramFields
+  let rawScope := scope ++ aliasScope ++ failScope
+  -- A caller variable read only by the continuation still needs a state field type inside the inlined
+  -- body's suspensions; infer it exactly as the caller's own continuation would.
+  let mut cbScope : List (Name × Bind) := []
+  for (n, b) in rawScope do
+    let n' := n.eraseMacroScopes
+    let isPure := match b with | .pureB => true | _ => false
+    if live.contains n' && isPure &&
+        !aliasScope.any (fun (a, _) => a.eraseMacroScopes == n') &&
+        !ctx.paramFields.any (fun (p, _) => p.eraseMacroScopes == n') then
+      let ty ← fieldTypeFor ctx n b callerRest
+      cbScope := cbScope ++ [(n, .typed ty)]
+    else
+      cbScope := cbScope ++ [(n, b)]
+  let aliasParams := aliasParamEntries ctx.paramAliases ctx.paramFields
+  let cbCtx : Ctx := { ctx with
+    loops := []
+    inlineRet := some { binder? := bnd, ty? := ty?, cont := cont, resTy := resTy' }
+    inlineLive := live
+    wrapParams := true
+    direct := if needFailAlias then true else ctx.direct
+    fail := if needFailAlias then some `__asyncFail else ctx.fail
+    paramTys := ctx.paramTys ++ aliasParams }
+  let bodyTerm ← compileBody cbCtx bodyItems cbScope
+  if needFailAlias then
+    let failId := mkIdent `__asyncFail
+    let doneId := mkIdent (ctx.done.getD `__asyncDone)
+    `(let $failId : $failTy := fun e => ($doneId).fail e; $bodyTerm)
+  else pure bodyTerm
+
 /-- Compile a list of items into the body Term of a state (or an inline continuation). Generates any
 continuation states as a side effect. `scope` is the in-scope variables with their bindings. -/
 private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : List (Name × Bind)) : CompileM Term := do
@@ -1771,10 +2209,13 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     `(pure ())
   | .return_ e :: rest => do
     unless rest.isEmpty do Macro.throwError "async: `return` must end a path"
-    let some done := ctx.done
-      | Macro.throwError "async: `return` needs a result-bearing declaration (`async def … : T`)"
-    if ctx.direct then `($(mkIdent done) $(⟨e⟩))
-    else `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
+    match ctx.inlineRet with
+    | some ir => inlineReturnTerm ir e
+    | none =>
+      let some done := ctx.done
+        | Macro.throwError "async: `return` needs a result-bearing declaration (`async def … : T`)"
+      if ctx.direct then `($(mkIdent done) $(⟨e⟩))
+      else `(($(mkIdent done)).done $(⟨e⟩) >>= fun _ => pure ())
   | .throw_ e :: rest => do
     unless rest.isEmpty do Macro.throwError "async: `throw` must end a path"
     match ctx.failTo with
@@ -1817,7 +2258,8 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
       pure (f, ← fieldTypeFor ctx f b hItems))
     let hFieldTys := (errField, ctx.raiseTy) :: hOtherTys
     let hBody ← compileBody ctx hItems scopeH
-    addState { idx := hIdx, fields := hFieldTys, body := hBody }
+    let hBody' ← wrapStateBody ctx hFieldTys hBody
+    addState { idx := hIdx, fields := hFieldTys, body := hBody' }
     let route : CatchRoute := { idx := hIdx, fields := hOther, types := hOtherTys }
     let bodyItems ← if (← endsTerminal ctx body) then pure body else pure (body ++ suffix)
     let ctxBody := { ctx with failTo := some route }
@@ -1871,7 +2313,12 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
       let scope' := scope ++ bnd.toList.map (fun n =>
         (n, match ty? with | some t => .typed t | none => resultBind scope eff))
       let cont ← genCont ctx rest scope'
-      suspendTerm ctx eff bnd ty? cont
+      match eff with
+      | .callback cb resTy _ =>
+        if ctx.inlineCallbacks.contains cb then
+          compileInlineCallback ctx cb resTy bnd ty? cont rest scope
+        else suspendTerm ctx eff bnd ty? cont
+      | _ => suspendTerm ctx eff bnd ty? cont
   | .if_ c t e :: rest => do
     let cont? ← hoistCont ctx rest scope
     let suffix := cont?.toList
@@ -1908,12 +2355,15 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
     let restNames := restScope.map (·.1)
     let restFields ← restScope.mapM (fun (n, b) => do pure (n, ← fieldTypeFor ctx n b rest))
     let restBody ← compileBody ctx rest restScope
-    addState { idx := rIdx, fields := restFields, body := restBody }
+    let restBody' ← wrapStateBody ctx restFields restBody
+    addState { idx := rIdx, fields := restFields, body := restBody' }
     let ctx' := { ctx with
       loops := { head := lIdx, headFields := loopNames, exit := rIdx, exitFields := restNames } :: ctx.loops }
     let thenT ← compileBody ctx' (if (← endsTerminal ctx body) then body else body ++ [.goto lIdx loopNames]) loopScope
     let elseT ← jumpTerm ctx rIdx restNames
-    addState { idx := lIdx, fields := loopFields, body := ← `(if $(⟨c⟩) then $thenT else $elseT) }
+    let loopBody ← `(if $(⟨c⟩) then $thenT else $elseT)
+    let loopBody' ← wrapStateBody ctx' loopFields loopBody
+    addState { idx := lIdx, fields := loopFields, body := loopBody' }
     jumpTerm ctx lIdx loopNames
   | .for_ x xs body :: rest => do
     -- Desugar to a counted loop: `let i := 0; let n := xs.size; while i < n do { let x := xs[i]!; body; i := i+1 }`.
@@ -1980,24 +2430,69 @@ private meta partial def genState (ctx : Ctx) (rest : List Item) (scope : List (
     let b := scope.lookup f |>.getD .pureB
     pure (f, ← fieldTypeFor ctx f b rest))
   let body ← compileBody ctx rest (liveScope ctx rest scope)
-  addState { idx := idx, fields := fieldTys, body := body }
+  let body' ← wrapStateBody ctx fieldTys body
+  addState { idx := idx, fields := fieldTys, body := body' }
   pure idx
 
 /-- The in-scope variables used in `rest` (the live fields). Compared scope-free: the threaded parameter
 declared in the signature and the same name used in the body can carry different macro scopes, which would
 otherwise drop a genuinely live variable from a state's fields. -/
 private meta partial def liveNames (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List Name :=
-  let used := (usedInItems ctx.callbacks rest).map (·.eraseMacroScopes)
+  let usedRaw := (usedInItems ctx.callbacks rest).map (·.eraseMacroScopes) ++
+    ctx.inlineLive.map (·.eraseMacroScopes)
+  -- A use of a renamed parameter alias is a use of the authored parameter it aliases.
+  let used := usedRaw ++ (ctx.paramAliases.filterMap fun (p, a) =>
+    if usedRaw.contains a.eraseMacroScopes then some p.eraseMacroScopes else none)
+  -- The fresh parameter aliases are rebound at each state's entry and are not state fields.
+  let aliases := ctx.paramAliases.map (fun (_, a) => a.eraseMacroScopes)
   -- A catch handler's live fields are needed by any state inside the try extent: a throw or an await's
   -- fail slot there jumps to the handler entry carrying them.
   let routed := match ctx.failTo with
     | some route => route.fields.map (fun (n : Name) => n.eraseMacroScopes)
     | none => []
-  -- Threaded parameters are always live: a `recurse` from any state must be able to pass them all back to
-  -- state 0, so every state carries them whether or not its own body uses them.
-  scope.filter (fun (n, _) =>
-      ctx.threaded.contains n || used.contains n.eraseMacroScopes ||
-      routed.contains n.eraseMacroScopes) |>.map (·.1)
+  -- A name mentioned in a parameter or catch-route type stays live as a field so dependent field types
+  -- remain in scope even when the state body never uses the value.
+  let termRefs (t : Term) : List Name :=
+    (syntaxIdents t.raw).map (·.eraseMacroScopes)
+  let typeRefs : List Name :=
+    (ctx.paramTys.flatMap fun (_, t) => termRefs t) ++
+    ((ctx.failTo.map fun r => r.types.flatMap fun (_, t) => termRefs t).getD [])
+  -- A threaded field stays live when the family can `recurse` to state 0 (which receives every threaded
+  -- field), when it is an internal continuation, or when a type term needs it; with pruning enabled and
+  -- without `recurse`, an otherwise unused capture is dead in this state and dropped.
+  let keepAllThreaded := !ctx.pruneDead || ctx.mayRecurse
+  let threadedIs (n : Name) : Bool :=
+    ctx.threaded.any (fun t => t.eraseMacroScopes == n.eraseMacroScopes)
+  let threadedLive (n : Name) : Bool :=
+    let nm := n.eraseMacroScopes
+    threadedIs n &&
+      (keepAllThreaded || typeRefs.contains nm ||
+       ctx.alwaysThreaded.any (fun t => t.eraseMacroScopes == nm))
+  let baseLive := scope.filter (fun (n, _) =>
+      !aliases.contains n.eraseMacroScopes &&
+      (threadedLive n || used.contains n.eraseMacroScopes ||
+       routed.contains n.eraseMacroScopes)) |>.map (·.1)
+  let scopeNames := scope.map (fun (n, _) => n.eraseMacroScopes)
+  -- Close the live set over names mentioned in the types of live fields (an ascription may mention a
+  -- threaded parameter or another local), so every carried field's type remains expressible.
+  let rec closeTypes (fuel : Nat) (ls : List Name) : List Name :=
+    match fuel with
+    | 0 => ls
+    | fuel' + 1 =>
+      let extra := ls.flatMap fun n =>
+        let nm := n.eraseMacroScopes
+        match scope.find? (fun (m, _) => m.eraseMacroScopes == nm) with
+        | none => []
+        | some (_, b) =>
+          match bindTypeTerm? b with
+          | none => []
+          | some ty =>
+            (termRefs ty).filter fun r =>
+              scopeNames.contains r && !aliases.contains r && !ls.contains r
+      let ls' := ls ++ extra
+      if extra.isEmpty then ls else closeTypes fuel' ls'
+  let live := if !ctx.pruneDead then baseLive else closeTypes 64 baseLive
+  scope.filter (fun (n, _) => live.contains n) |>.map (·.1)
 
 /-- The scope restricted to the variables live into `rest`. -/
 private meta partial def liveScope (ctx : Ctx) (rest : List Item) (scope : List (Name × Bind)) : List (Name × Bind) :=
@@ -2046,6 +2541,19 @@ elab_rules : command
   let threadedInfo := authoredInfo ++ [(doneName, doneTy), (abortName, abortTy)]
   let threaded := threadedInfo.map (·.1)
   let failName := `__asyncFail
+  let visKind ← Lean.Elab.elabVisibility vis?
+  let scopeInfo ← Lean.Elab.Command.getScope
+  let envNow ← Lean.getEnv
+  let inferredPublic := Lean.Elab.Visibility.isInferredPublic envNow visKind
+  let declExported : Bool :=
+    match vis? with
+    | none => if envNow.header.isModule then scopeInfo.isPublic else true
+    | some _ => inferredPublic
+  let options ← Lean.getOptions
+  let reportInlining : Bool := Lean.Option.get options LeanIn.Async.reportInlining
+  let computedInliningOn : Bool := Lean.Option.get options LeanIn.Async.computedInlining
+  let mergeBound : Nat := Lean.Option.get options LeanIn.Async.mergeBound
+  let pruneDeadCaptures : Bool := Lean.Option.get options LeanIn.Async.pruneDeadCaptures
   let items ← Lean.Elab.liftMacroM (parseItems body)
   let (cbDecls, parentItems) := splitCallbacks items
   if let some nm := firstCallbackInItems parentItems then
@@ -2091,9 +2599,22 @@ elab_rules : command
     let capNames := ((capsClosed.find? (fun (n, _) => n == cb.name)).map (fun x => x.2)).getD []
     let captures := authoredInfo.filter (fun (p, _) => capNames.contains p && p != connName)
     { name := cb.name, resTy := cb.resTy, captures := captures }
+  let curNs ← Lean.getCurrNamespace
+  let declId := n.getId.eraseMacroScopes
+  let declNameFull : Name := if curNs.isAnonymous then declId else curNs ++ declId
+  let declDisplay := declNameFull.toString
+  let cbBodies : List (Name × List Item) := cbDecls.map (fun cb => (cb.name, cb.body))
+  let taken : List Name :=
+    authoredNames ++ [connName] ++ threaded ++
+      (parentItems.flatMap itemIdents) ++
+      (cbDecls.flatMap fun cb => syntaxIdents cb.resTy.raw ++ cb.body.flatMap itemIdents)
+  let (paramAliases, _) := chooseParamAliases taken authoredInfo
   let ctx : Ctx := { name := n.getId, conn := c.getId, done := some doneName, threaded := threaded,
-                     paramTys := threadedInfo, env := ← Lean.getEnv, ns := ← Lean.getCurrNamespace,
-                     raiseTy := raiseTy, parent := n.getId.eraseMacroScopes, callbacks := cbSigs }
+                     paramTys := threadedInfo, env := ← Lean.getEnv, ns := curNs,
+                     raiseTy := raiseTy, parent := declId, callbacks := cbSigs,
+                     callbackBodies := cbBodies, paramAliases := paramAliases,
+                     pruneDead := pruneDeadCaptures, mayRecurse := hasRecurse parentItems,
+                     alwaysThreaded := [doneName, abortName] }
   let callChecks ← Lean.Elab.liftMacroM (machineCallChecks ctx parentItems)
   if !callChecks.isEmpty then
     Lean.Elab.Command.liftTermElabM do
@@ -2124,42 +2645,112 @@ elab_rules : command
             throwError s!"async: callback `{cb.name}` in `async def `{n.getId}`` awaits machine `{callee}` with a different raise type: the enclosing declaration raises `{callerS}` while the callee raises `{calleeS}` — a callback shares the enclosing machine family's raise type and a differing raise type is refused"
   let initScope : List (Name × Bind) := threadedInfo.map (fun (x, ty) => (x, .threaded ty))
   let s0fields := threadedInfo.map (fun (x, ty) => (x, ty))
-  let compileAct : CompileM Unit := do
-    let bodyT ← compileBody ctx parentItems initScope
-    addState { idx := 0, fields := s0fields, body := bodyT }
-  let ((), (_n, statesRev)) ← Lean.Elab.liftMacroM (compileAct.run (1, []))
-  let allStates := statesRev.reverse
-  -- Compile each callback as its own machine family: state 0 carries the captured enclosing parameters
-  -- and the direct `__asyncDone`/`__asyncFail` continuations plus the abort destination.
-  let compiledCbs ← cbDecls.mapM fun cb => do
-    let sig ← match cbSigs.find? (fun sig => sig.name == cb.name) with
-      | some sig => pure sig
-      | none => throwError s!"async: internal: missing signature for callback `{cb.name}`"
-    let cbFull := (n.getId.eraseMacroScopes ++ cb.name)
-    let doneDirectTy ← `($(sig.resTy) → IO Unit)
-    let failDirectTy ← `($raiseTy → IO Unit)
-    let cbThreadedInfo :=
-      sig.captures ++ [(doneName, doneDirectTy), (failName, failDirectTy), (abortName, abortTy)]
-    let cbCtx : Ctx := { name := cbFull, conn := c.getId, done := some doneName, fail := some failName,
-                         direct := true, threaded := cbThreadedInfo.map (·.1),
-                         paramTys := cbThreadedInfo, env := ctx.env, ns := ctx.ns,
-                         raiseTy := raiseTy, parent := n.getId.eraseMacroScopes, callbacks := cbSigs }
-    let cbInitScope := cbThreadedInfo.map (fun (x, ty) => (x, .threaded ty))
-    let cbS0 := cbThreadedInfo.map (fun (x, ty) => (x, ty))
-    let act : CompileM Unit := do
-      let bodyT ← compileBody cbCtx cb.body cbInitScope
-      addState { idx := 0, fields := cbS0, body := bodyT }
-    let ((), (_cbN, cbStatesRev)) ← Lean.Elab.liftMacroM (act.run (1, []))
-    pure (cb, sig, cbStatesRev.reverse)
   let order ← match callbackOrder? cbNames cbRefs with
     | some o => pure o
     | none =>
       let names := String.intercalate ", " (cbNames.map fun nm => "`" ++ nm.toString ++ "`")
       throwError s!"async: callback invocation forms a cycle among {names} — a callback cannot invoke itself directly or through another callback"
-  let orderedCbs ← order.mapM fun nm => do
-    match compiledCbs.find? (fun (_, sig, _) => sig.name == nm) with
-    | some entry => pure entry
-    | none => throwError s!"async: internal: missing compiled callback `{nm}`"
+  -- The syntactic uses of each callback declaration across the enclosing body and every callback body.
+  let parentUses := callbackUsesInItems parentItems
+  let cbUsesOf (nm : Name) : Nat :=
+    parentUses.count nm +
+      (cbDecls.map fun cb => (callbackUsesInItems cb.body).count nm).foldl (fun a b => a + b) 0
+  -- Compile each callback family in isolation in dependency order, deciding its policy: the counted unit
+  -- is one callback declaration, uses are syntactic invocation sites, exported callbacks are roots kept,
+  -- and `recurse`/`halt` callbacks stay separate.
+  let mut inlineDecided : List Name := []
+  let mut policyEntries : List (Name × Nat × Nat × String × String) := []
+  let mut keptStates : List (Name × List GenState) := []
+  for nm in order do
+    let cb ← match cbDecls.find? (fun cb => cb.name == nm) with
+      | some cb => pure cb
+      | none => throwError s!"async: internal: missing callback `{nm}`"
+    let sig ← match cbSigs.find? (fun sig => sig.name == nm) with
+      | some sig => pure sig
+      | none => throwError s!"async: internal: missing signature for callback `{nm}`"
+    let cbFull := declId ++ cb.name
+    let doneDirectTy ← `($(sig.resTy) → IO Unit)
+    let failDirectTy ← `($raiseTy → IO Unit)
+    let cbThreadedInfo :=
+      sig.captures ++ [(doneName, doneDirectTy), (failName, failDirectTy), (abortName, abortTy)]
+    let reach := inlineReachable inlineDecided cbBodies cb.body
+    let cbCtx : Ctx := { name := cbFull, conn := c.getId, done := some doneName, fail := some failName,
+                         direct := true, threaded := cbThreadedInfo.map (·.1),
+                         paramTys := cbThreadedInfo ++ aliasParamEntries paramAliases sig.captures,
+                         env := ctx.env, ns := curNs, raiseTy := raiseTy, parent := declId,
+                         callbacks := cbSigs, callbackBodies := cbBodies,
+                         inlineCallbacks := reach, wrapParams := !reach.isEmpty,
+                         paramFields := sig.captures, paramAliases := paramAliases,
+                         pruneDead := pruneDeadCaptures, mayRecurse := hasRecurse cb.body,
+                         alwaysThreaded := [doneName, failName, abortName] }
+    let cbInitScope := cbThreadedInfo.map (fun (x, ty) => (x, .threaded ty))
+    let cbS0 := cbThreadedInfo.map (fun (x, ty) => (x, ty))
+    let act : CompileM Unit := do
+      let bodyT ← compileBody cbCtx cb.body cbInitScope
+      let bodyT' ← wrapStateBody cbCtx cbS0 bodyT
+      addState { idx := 0, fields := cbS0, body := bodyT' }
+    let ((), (_cbN, cbStatesRev, _ik)) ← Lean.Elab.liftMacroM (act.run (1, [], 0))
+    let cbStates := cbStatesRev.reverse
+    let statesCount := cbStates.length
+    let uses := cbUsesOf nm
+    let (decision, reason) :=
+      if !computedInliningOn then ("keep", "policy-disabled")
+      else if declExported then ("keep", "exported-root")
+      else if uses != 1 then ("keep", "multi-use")
+      else if hasUnsafeTerminator cb.body then ("keep", "unsafe-terminator")
+      else if mergeBound != 0 && statesCount > mergeBound then ("keep", "merge-bound-exceeded")
+      else ("inline", "single-use-local")
+    if decision == "inline" then
+      inlineDecided := inlineDecided ++ [nm]
+    else
+      keptStates := keptStates ++ [(nm, cbStates)]
+    policyEntries := policyEntries ++ [(nm, statesCount, uses, decision, reason)]
+  if reportInlining then
+    let exportedRoots := if declExported then cbDecls.map (fun cb => (declNameFull ++ cb.name).toString) else []
+    let rootsStr := if exportedRoots.isEmpty then "-" else String.intercalate "," exportedRoots
+    let graphLine := s!"async-inlining|kind=graph|decl={declDisplay}|unit=callback-declaration|roots={rootsStr}|nodes={cbDecls.length}"
+    Lean.logInfo m!"{graphLine}"
+    for cb in cbDecls do
+      let sig := (cbSigs.find? (fun s => s.name == cb.name)).getD
+        { name := cb.name, resTy := cb.resTy, captures := [] }
+      let caps := sig.captures.map (fun (p, _) => p.toString)
+      let capsStr := if caps.isEmpty then "-" else String.intercalate "," caps
+      let statesCount := match policyEntries.find? (fun e => e.1 == cb.name) with
+        | some (_, sc, _, _, _) => sc
+        | none => 0
+      let nodeStr := (declNameFull ++ cb.name).toString
+      let exportedStr := if declExported then "true" else "false"
+      let nodeLine := s!"async-inlining|kind=node|decl={declDisplay}|node={nodeStr}|uses={cbUsesOf cb.name}|exported={exportedStr}|states={statesCount}|captures={capsStr}"
+      Lean.logInfo m!"{nodeLine}"
+    for (nm, statesCount, _, decision, reason) in policyEntries do
+      let nodeStr := (declNameFull ++ nm).toString
+      let boundStr := if mergeBound == 0 then "unbounded" else toString mergeBound
+      let policyLine := s!"async-inlining|kind=policy|decl={declDisplay}|node={nodeStr}|decision={decision}|reason={reason}|bound={boundStr}|merge={statesCount}"
+      Lean.logInfo m!"{policyLine}"
+  let parentReach := inlineReachable inlineDecided cbBodies parentItems
+  let parentCtx : Ctx := { ctx with
+    paramTys := threadedInfo ++ aliasParamEntries paramAliases authoredInfo
+    inlineCallbacks := parentReach
+    wrapParams := !parentReach.isEmpty
+    paramFields := authoredInfo }
+  let compileAct : CompileM Unit := do
+    let bodyT ← compileBody parentCtx parentItems initScope
+    let bodyT' ← wrapStateBody parentCtx s0fields bodyT
+    addState { idx := 0, fields := s0fields, body := bodyT' }
+  let ((), (_n, statesRev, _nk)) ← Lean.Elab.liftMacroM (compileAct.run (1, [], 0))
+  let allStates := statesRev.reverse
+  let keptOrder := order.filter (fun nm => !inlineDecided.contains nm)
+  let orderedCbs ← keptOrder.mapM fun nm => do
+    let cb ← match cbDecls.find? (fun cb => cb.name == nm) with
+      | some cb => pure cb
+      | none => throwError s!"async: internal: missing callback `{nm}`"
+    let sig ← match cbSigs.find? (fun sig => sig.name == nm) with
+      | some sig => pure sig
+      | none => throwError s!"async: internal: missing signature for callback `{nm}`"
+    let states ← match keptStates.find? (fun (n, _) => n == nm) with
+      | some (_, ss) => pure ss
+      | none => throwError s!"async: internal: missing compiled callback `{nm}`"
+    pure (cb, sig, states)
   -- Emit the callback families before the enclosing declarations so the enclosing body's direct calls
   -- resolve to them.
   for (cb, sig, cbStates) in orderedCbs do

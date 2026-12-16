@@ -801,3 +801,92 @@ Cross-worker paths keep their locks per the design intent stated in scidonia/lea
 **No matching shape for the ported fixture drivers, measured on `d776e9b`.** The ported programs (`asyncFailure`, `asyncRelay`, `handlerService`) are one-shot fixture drivers with no serving mode and no standing throughput shape, so no standing instrument matches them. The SC23 paired-session instrument is the named alternative for these ports, and no per-request rows are warranted for this item's ports.
 
 **Decision: keep.** The dogfood re-run supports "no measurable echo-loop regression from the internal ports" and nothing stronger.
+
+## 11. Computed inlining: graph, merge bound and capture lifetime (M3)
+
+All rows in this section were measured on commit `d329801` (`d329801f0fff2005e4a0a130dd9618b4fb915053`) at 2026-12-16T22:56:42Z, host load average 2.01, unless a row is explicitly marked withdrawn. `typeBytes` is the UTF-8 byte length of generated type text from the compile-time environment probe: a proxy for the size of generated declarations, not machine-code bytes or object size. `decls`, `states` and `fields` are generated-declaration, state-constructor and constructor-field counts; state layout remains internal and is not promised. The compiler options `LeanIn.Async.reportInlining`, `computedInlining`, `mergeBound` and `pruneDeadCaptures` are diagnostic and policy options, not effect verbs or attributes, and no awaitability table row changes. `tests/machine-inlining-contract.md` states the machine-inlining scenarios (MI1-MI6); the measurement commands below run its shell fixture `tests/machine-inlining-contract.sh`.
+
+### 11.1 Analysis graph definition and prediction (before measurement)
+
+The computed inlining graph is defined before any policy decision. The counted unit is one callback declaration, not an invocation site and not a specialized instance. A node's uses are the syntactic `await (callback <name>)` invocation sites across the enclosing body and every callback body (a loop counts once per lexical occurrence), and exported callback families are roots kept. The graph definition and its prediction for the Process.reap-shaped two-wrapper control were fixed before the code-size and runtime measurements below; scenario MI2 pins the report.
+
+Report measured on `d329801` with command `nix develop -c lake env lean -D LeanIn.Async.reportInlining=true LeanIn/Test/Control.lean`:
+
+| declaration (measured on `d329801`) | graph record | node uses | exported | states | captures | policy |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LeanIn.Test.miTwoWrapperHost` | `unit=callback-declaration`, `nodes=2`, `roots=-` | `reapA` 1, `reapB` 1 | false | 7 each | `pubCell,slot,push,rec` | both `inline` / `single-use-local`, `bound=unbounded`, `merge=7` |
+| `LeanIn.Test.miSharedHelperHost` | `unit=callback-declaration`, `nodes=1`, `roots=-` | `reap` 2 | false | 7 | `pubCell,slot,push,rec` | `keep` / `multi-use`, `bound=unbounded`, `merge=7` |
+| `LeanIn.Test.mcReapHost` | `unit=callback-declaration`, `nodes=1`, `roots=LeanIn.Test.mcReapHost.reap` | `reap` 1 | true | 7 | `pubCell,slot,push,rec` | `keep` / `exported-root`, `bound=unbounded`, `merge=7` |
+
+**Prediction, recorded before the measurements below (scenario MI2, measured on `d329801`).** Both independently declared single-use callbacks of the two-wrapper control are predicted `inline`/`single-use-local`; the shared helper invoked twice is predicted `keep`/`multi-use`; the exported root is predicted `keep`/`exported-root`.
+
+### 11.2 Generated code-size records
+
+Command `nix develop -c bash tests/machine-inlining-contract.sh MI3`, measured on `d329801`. The fixture's scratch meta probe reads the generated declarations of the actual `LeanIn.Test.Control` hosts and prints one `mi-size|shape=<shape>|arm=<arm>|decls=<n>|states=<n>|fields=<n>|typeBytes=<n>` record per arm:
+
+| shape | arm | decls | states | fields | typeBytes |
+| --- | --- | --- | --- | --- | --- |
+| two-wrapper | inline | 18 | 16 | 116 | 15735 |
+| two-wrapper | kept | 24 | 18 | 130 | 17101 |
+| merge-small | inline | 6 | 4 | 15 | 2500 |
+| merge-small | bound | 9 | 5 | 19 | 3017 |
+| merge-medium | inline | 10 | 8 | 31 | 4934 |
+| merge-medium | bound | 13 | 9 | 35 | 5167 |
+| merge-large | inline | 18 | 16 | 63 | 9754 |
+| merge-large | bound | 21 | 17 | 67 | 9407 |
+
+All eight rows were measured on `d329801`. `decls` counts environment constants whose name contains the host declaration name, `states` counts state-constructor constants among them, `fields` counts total constructor fields of those state constructors, and `typeBytes` is the UTF-8 byte length of their type strings (a text proxy, not machine code). Every inline arm has strictly fewer declarations, states and fields than its paired kept/bound arm; `typeBytes` is recorded and not asserted.
+
+### 11.3 Paired runtime cost
+
+Command `.lake/build/bin/controls --machine-inlining bench --iterations 50 --pairs 7` (the executable built by `nix develop -c lake build controls`), measured on `d329801` on 2026-12-16T22:56:42Z at host load 2.01. Each shape runs both arms in one invocation with a 2-iteration warm-up per arm, then interleaves A/B/A/B across 7 pairs of 50 iterations, each operation on a fresh single-carrier executor; executor setup dominates each about 0.2 ms operation. The reported figure is each arm's minimum batch elapsed time divided by 50 in ns/op, and the ratio is arm B over arm A from that pair's own minima (multiplier: 0.966 means B is 0.966 times A). A ratio inside §1's ±30% drift band is not attributed; timing is a measurement record and never a contract assertion or CI gate.
+
+| shape | arm A (min ns/op) | arm B (min ns/op) | ratio B/A (paired minima) |
+| --- | --- | --- | --- |
+| two-wrapper | inlined 166728 | kept 161178 | 0.966 |
+| merge-small | inlined 192942 | bound-kept 193679 | 1.003 |
+| merge-medium | inlined 189843 | bound-kept 222747 | 1.173 |
+| merge-large | inlined 206520 | bound-kept 206792 | 1.001 |
+| capture-prune | retained 217934 | pruned 223866 | 1.027 |
+
+All five rows were measured on `d329801`. All five ratios lie inside the ±30% drift band; no runtime difference outside the band is observed.
+
+**Withdrawn preliminary readings, measured on uncommitted work on top of `5d98e06`.** Two earlier runs on uncommitted work were taken before the committed revision: `nix develop -c lake exe controls --machine-inlining bench --iterations 20 --pairs 7` at host load 4.10 read ratios two-wrapper 0.996, merge-small 0.940, merge-medium 0.838, merge-large 1.094 and capture-prune 1.037; `nix develop -c lake exe controls --machine-inlining bench --iterations 50 --pairs 5` at host load 4.68 read two-wrapper 0.953, merge-small 1.065, merge-medium 0.860, merge-large 0.954 and capture-prune 1.302. Signs flipped between the two runs and the tree was uncommitted, so these are withdrawn as final rows and superseded by the committed `d329801` rows above. Preliminary generated type-byte readings from the same uncommitted work at `5d98e06` (for example two-wrapper inline 19046 and kept 18878 typeBytes) are likewise withdrawn and superseded by the committed `d329801` records in §11.2.
+
+### 11.4 Merge-bound decision
+
+**Decision: keep `LeanIn.Async.mergeBound` default at `0` (no bound applied); the measured evidence did not support a positive bound.** On `d329801`, every paired runtime ratio in §11.3 stayed inside the ±30% drift band (two-wrapper 0.966, merge-small 1.003, merge-medium 1.173, merge-large 1.001), so no outside-band runtime harm from large merges was observed; the generated-size records in §11.2 showed strictly fewer declarations, states and fields for inlining at every sweep size, with `typeBytes` mixed (merge-large inline 9754 against bound 9407, both measured on `d329801`) and recorded only as a text proxy. The bound mechanism remains available as an explicit opt-in: a positive `set_option LeanIn.Async.mergeBound N` keeps callbacks whose compiled state count exceeds `N` with reason `merge-bound-exceeded` while inlining those within it, pinned by scenario MI3.
+
+### 11.5 Capture lifetime: state dumps, measurement and decision
+
+Command `nix develop -c bash tests/machine-inlining-contract.sh MI4`, measured on `d329801`; the fixture elaborates the state-type dump and size probes and runs `.lake/build/bin/controls --machine-inlining capture` once each for the four capture arms.
+
+State-type dumps measured on `d329801` (scenario MI4):
+- `LeanIn.Test.miCaptureHost.work.St`: state `s0` and post-first-suspension state `s1` both retain `Array Nat` under the default `LeanIn.Async.pruneDeadCaptures false` (the documented threaded-parameter cost).
+- `LeanIn.Test.miCaptureSmallHost.work.St`: same state shape with a scalar `Nat` field instead of `Array Nat`.
+- `LeanIn.Test.miCapturePrunedHost.work.St`: state `s0` retains `Array Nat`; state `s1` drops `Array Nat` under opt-in `set_option LeanIn.Async.pruneDeadCaptures true`.
+- `LeanIn.Test.miCaptureRecurseHost.poll.St`: state `s1` retains `Array Nat` and the trailing `Nat before` under opt-in pruning because `recurse` jumps to state 0 and genuinely needs the capture.
+
+Size records measured on `d329801` with command `nix develop -c bash tests/machine-inlining-contract.sh MI4`:
+
+| shape | arm | decls | states | fields | typeBytes |
+| --- | --- | --- | --- | --- | --- |
+| capture | retained | 48 | 3 | 17 | 22513 |
+| capture | small | 48 | 3 | 17 | 22470 |
+| capture | pruned | 48 | 3 | 16 | 22492 |
+| capture | recurse | 48 | 3 | 18 | 23640 |
+
+The four rows were measured on `d329801`; `typeBytes` is the generated type-text proxy, not machine code.
+
+Capture execution records measured on `d329801` with `.lake/build/bin/controls --machine-inlining capture` (also run by scenario MI4):
+
+| case | arm | steps | outcome |
+| --- | --- | --- | --- |
+| capture-retained | retained | 1025 | ok |
+| capture-small | small | 5 | ok |
+| capture-pruned | pruned | 1025 | ok |
+| capture-recurse | recurse | 1025 | ok |
+
+These four records were measured on `d329801`; `steps` is a deterministic execution count, not a timing measurement, and no timing is asserted.
+
+**Decision: keep `LeanIn.Async.pruneDeadCaptures` default at `false` (documented threaded-parameter cost); opt-in pruning is available.** On `d329801` the default retains the large capture in the post-first-suspension state while opt-in pruning drops it and the recursion control genuinely retains it; the paired runtime ratio in §11.3 is 1.027 (retained 217934 against pruned 223866 ns/op, inside the ±30% drift band), so no outside-band runtime benefit supports turning pruning on by default; pruning saves one field per post-suspension state (retained 17 fields against pruned 16, declarations 48 and states 3 unchanged, measured on `d329801`). Retaining the threaded field is recorded as the documented threaded-parameter cost, with `set_option LeanIn.Async.pruneDeadCaptures true` as an explicit opt-in pinned by scenario MI4.
