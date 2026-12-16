@@ -21,7 +21,7 @@ The four marker classes and their exact detector commands:
 - **M3a** — typed `Task.EAsync` program declarations: `grep -cE ': (LeanIn\.)?Task\.EAsync'`
 - **M3b** — typed `Task.Async` program declarations: `grep -cE ': (LeanIn\.)?Task\.Async'`
 
-The pinned unit is the `grep -c` line count. Occurrence counts (894) and unique-line counts (816) are recorded as context only and are not pinned.
+The pinned unit is the `grep -c` line count. Occurrence counts and unique-line counts over the same scope are recorded as context only and are not pinned.
 
 ## Pinned counts
 
@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 117 |
-| M2 | 102 |
-| M3a | 450 |
-| M3b | 221 |
+| M1 | 125 |
+| M2 | 106 |
+| M3a | 483 |
+| M3b | 227 |
 
-Sum of the four marker-line counts: 890.
+Sum of the four marker-line counts: 941.
 
 ### Re-pin (2026-12-16)
 
@@ -46,6 +46,61 @@ The ten added M3a lines landed after the pin on two of the four post-pin feature
 `:389`, `:394`, `:432`) and was merged through `0cc8050`; `bd5acf7` added one in
 `LeanIn/Exe/LoopBoundaryDriver.lean` (`:84`) and was merged through `c694478`. The other two named post-pin
 commits, `d21827f` and `2260f6a`, added no M3a lines on the measured scope. Measured on 2026-12-16.
+
+### Re-pin (2026-12-16) — M1 pairing-oracle additions
+
+The M1 reference-CPS pairing-oracle additions re-pinned the four totals on 2026-12-16, measured on base
+`335275db0d2047f8f732cf7fc52d538a5bfe8083` plus the reference-CPS pairing additions dated
+2026-12-16. Old → new values: M1 117 → 119, M2 102 → 103, M3a 450 → 461, M3b 221 → 223, sum 890 → 906.
+
+Only `LeanIn/Test/TracePairing.lean` adds marker lines; `LeanIn/Exe/TracePairing.lean` adds no marker lines.
+The added marker lines in `LeanIn/Test/TracePairing.lean` are:
+
+- M1 +2: the continuation lambdas in `shapeSpawnAwaitRef` and in `runFinalizerCompiled`
+  (`shapeSpawnAwaitRef`'s genuine continuation lambda and the local program literal in `runFinalizerCompiled`);
+- M2 +1: the direct `.step ` invocation in `shapeSpawnAwaitRef`;
+- M3a +11: the declarations `shapeLinearRef`, `shapeResultRef`, `shapeTryCatchRef`, `shapeCalleeRef`,
+  `shapeMachineCallRef`, `shapeSpawnChildRef`, `shapeSpawnAwaitRef`, `shapeFinalizerBodyRef`,
+  `shapeFinalizerBodyRaiseRef`, `shapeFinalizerRef`, and the local `prog : LeanIn.Task.EAsync ...` in
+  `runFinalizerCompiled`;
+- M3b +2: the declarations `scripted` and `shapeFinalizerFinRef`.
+
+The added reference CPS forms are genuine typed declarations, not aliases or spellings distorted to avoid the
+census, and the spawn-await reference keeps its continuation lambda and direct step invocation. The detector,
+affirmative needles, ported-file arms and known non-source M2 rules are unchanged and all still hold.
+
+### Re-pin (2026-12-16) — M2 raise-pairing additions
+
+The compiled-versus-reference raise-pairing additions re-pinned the M3a total on 2026-12-16, measured on
+base `c121fa5926b935b466d2160f9a281941951feb81` plus the raise-pairing additions dated 2026-12-16.
+Old → new values: M3a 461 → 464, sum 906 → 909; the old M3a and sum values remain recorded here as
+withdrawn rather than erased. M1 (119), M2 (103) and M3b (223) were re-measured unchanged.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; no other file in the scope changes a marker count.
+The three added M3a lines are the reference CPS declarations:
+
+- M3a +3: `vePairHandlerSelectionRef` at `LeanIn/Test/Control.lean:12327`, `vePairRethrowRef` at
+  `LeanIn/Test/Control.lean:12392`, and `vePairCloseTailRef` at `LeanIn/Test/Control.lean:12452`, each
+  declared with the explicit signature `: LeanIn.Task.EAsync VePairError Unit`.
+
+The added reference CPS forms are genuine typed declarations, not aliases or spellings distorted to avoid
+the census. The detector, affirmative needles, ported-file arms and known non-source M2 rules are
+unchanged and all still hold.
+
+### Re-pin (2026-12-16) — parked-lane attach control additions
+
+The parked-lane attach additions re-pinned the four totals on 2026-12-16, measured on merged collector
+`384b56736658a342f49e928b1a9fcd578b808602` (merge `08dc609` of branch `wi/a195` over base
+`335275db0d2047f8f732cf7fc52d538a5bfe8083` plus the reference-CPS pairing and raise-pairing additions).
+Old → new values: M1 119 → 125, M2 103 → 106, M3a 464 → 483, M3b 223 → 227, sum 909 → 941.
+
+Only `LeanIn/Test/Control.lean` adds marker lines; `tests/parked-lane-contract.sh` adds no marker lines.
+The parked-lane observation drivers (`PK1`–`PK4`) and their typed helpers add M1 +6, M2 +3, M3a +19 and
+M3b +4 in `LeanIn/Test/Control.lean`, including the six continuation lambdas counted by affirmative
+needle (b), which moves from 36 to 42. The added forms are the public-API observation drivers, their
+typed helper declarations and their direct step invocations, not aliases or spellings distorted to avoid
+the census. The detector, affirmative needles, ported-file arms and known non-source M2 rules are
+unchanged and all still hold. Measured on 2026-12-16.
 
 ### Ported-file arms
 
@@ -61,19 +116,19 @@ The ported programs are fully machine-form, so their files carry no CPS markers;
 
 ### Known non-source M2 lines
 
-Eight of the 102 M2 lines are not CPS source text and remain in the count under the as-is line rule:
+Eight of the 106 M2 lines are not CPS source text and remain in the count under the as-is line rule:
 
 - three comment lines: `LeanIn/Test/Control.lean:7555`, `tests/join-fast-path.sh:29`, `tests/stop-drain-contract.sh:3381`;
 - five shell string literals: `tests/stop-drain-contract.sh:3384`, `tests/stop-drain-contract.sh:3387`, `tests/vm-errors-contract.sh:486`, `tests/vm-errors-contract.sh:509`, `tests/vm-errors-contract.sh:519`.
 
-The source-only alternative (M2 = 99 excluding comments, or 94 excluding comments and string literals) was considered and rejected: comment- and string-aware exclusion is fragile in shell heredoc text, while the as-is rule is mechanical and byte-reproducible. Any edit touching those lines updates the expected count in the same commit as the edit.
+The source-only alternative (M2 = 103 excluding comments, or 98 excluding comments and string literals) was considered and rejected: comment- and string-aware exclusion is fragile in shell heredoc text, while the as-is rule is mechanical and byte-reproducible. Any edit touching those lines updates the expected count in the same commit as the edit.
 
 ### Affirmative needles
 
 The same run and the same detector evaluate four affirmative needles, each of which must report at least one hit before the absence arms and totals are read, so a detector that matches nothing cannot pass:
 
 - **(a) `cpsEcho` M3a declaration at `LeanIn/Exe/DefuncEcho.lean:113`.** `grep -nE ': (LeanIn\.)?Task\.EAsync' LeanIn/Exe/DefuncEcho.lean` reports line 113, the `partial def cpsEcho … : Task.EAsync IO.Error Unit := do` declaration. The fixture checks that line 113 matches M3a and names `cpsEcho`.
-- **(b) M1 = 36 in `LeanIn/Test/Control.lean`.** `grep -c '⟨fun' LeanIn/Test/Control.lean` reports `36` (for example `:1735`).
+- **(b) M1 = 42 in `LeanIn/Test/Control.lean`.** `grep -c '⟨fun' LeanIn/Test/Control.lean` reports `42` (for example `:1735`).
 - **(c) 10 typed-declaration lines in `LeanIn/Test/AwaitControl.lean`** at `:411`, `:463`, `:499`, `:504`, `:567`, `:574`, `:583`, `:713`, `:779`, `:811`. `grep -nE ': (LeanIn\.)?Task\.EAsync|: (LeanIn\.)?Task\.Async' LeanIn/Test/AwaitControl.lean | cut -d: -f1` reports exactly those ten lines.
 - **(d) Heredoc needle `tests/multi-chunk-read-contract.sh`.** M1 = 1 and M2 = 1, both at `:162`; M3a = 5 at `:151`, `:154`, `:157`, `:160`, `:199`:
   - `grep -n '⟨fun' tests/multi-chunk-read-contract.sh`
@@ -104,7 +159,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 117`, `M2 = 102`, `M3a = 450`, `M3b = 221`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 125`, `M2 = 106`, `M3a = 483`, `M3b = 227`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
