@@ -25,13 +25,13 @@ strips the single trailing `\n` and at most one preceding `\r`, and never strips
 bytes as-is. `maxLen` is mandatory at every call site.
 
 **Carried across calls.** Adopting self-stdio under plain `Runtime.run` supports a complete single-run exchange
-(the fresh branch registers and drives a loop for the calling thread, `Basic.lean:800-815`), but that loop is
+(the fresh branch registers and drives a loop for the calling thread, `Basic.lean:835-850`), but that loop is
 released when `run` returns (`shutdownAndFree` in `finally`) while the adoption's singleton cell keeps returning
 the stored connection — a later plain `run` re-returns it and its first operation fails with
 `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation
 cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`. Carrying the
 adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e` (loop
-lifetime spans the continuation, `Basic.lean:881-893`).
+lifetime spans the continuation, `Basic.lean:926-935`).
 -/
 
 namespace LeanIn.Net.SelfStdio
@@ -93,13 +93,13 @@ def sendLine {α : Type} (stream : ConnectedStream IO.Error α) (conn : α)
 `BufReader.create Pipe.connectedStream conn`.
 
 Adopting self-stdio under plain `Runtime.run` supports a complete single-run exchange (the fresh branch registers
-and drives a loop for the calling thread, `Basic.lean:800-815`), but that loop is released when `run` returns
+and drives a loop for the calling thread, `Basic.lean:835-850`), but that loop is released when `run` returns
 (`shutdownAndFree` in `finally`) while the adoption's singleton cell keeps returning the stored connection — a
 later plain `run` re-returns it and its first operation fails with `Io: the handle's carrier loop has been
 released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under
 Runtime.withCarrierLoop and use Runtime.runOn on the same loop`. Carrying
 the adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e` (loop
-lifetime spans the continuation, `Basic.lean:881-893`). -/
+lifetime spans the continuation, `Basic.lean:926-935`). -/
 def stdinReader : Task.EAsync IO.Error (BufReader IO.Error Runtime.Conn) := do
   let conn ← Runtime.selfStdin
   monadLift (BufReader.create LeanIn.Net.Pipe.connectedStream conn)

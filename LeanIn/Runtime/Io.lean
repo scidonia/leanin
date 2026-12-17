@@ -2876,7 +2876,7 @@ kernel-semantics miss in the unarmed window.
 
 A shim refusal at creation or submission resolves this step with `.error` instead of yielding a handle;
 init/start failures reported by the loop resolve the handled watcher's `await` with the established
-`.error` shape. **Entry-form classification:** plain-run-safe — the hypothesis that native-handle adoption requires a carrier loop fails here: arming falls back to the default context (context handle `0`) when the calling thread owns no loop; see `docs/interface.md` §7.
+`.error` shape. **Entry-form classification:** plain-run-safe — the hypothesis that native-handle adoption requires a carrier loop fails here: arming falls back to the default context (context handle `0`) when the calling thread owns no loop; see `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def armSignalWatcher (signum : Nat) : Task.Async (Except IO.Error SignalWatcher) :=
   ⟨fun k ctx => do
@@ -6416,7 +6416,7 @@ def connectChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) 
 
 /-- **Connect with a typed failure, pinned to the registering step's owner.** The failure classification is
 `connectChecked`'s. The connection is the one a pinned registration produced, and the executor token and owner
-index beside it are the identity its handle's operations compare against. **Entry-form classification:** loop-required — the registering step must carry its owner-lane identity and the calling thread must own a registered carrier loop; see `docs/interface.md` §7. The executor token and owner index beside it are the identity its handle's operations compare against.
+index beside it are the identity its handle's operations compare against. **Entry-form classification:** loop-required — the registering step must carry its owner-lane identity and the calling thread must own a registered carrier loop; see `docs/interface.md` §8. The executor token and owner index beside it are the identity its handle's operations compare against.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinnedChecked (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000) :
     Task.EAsync ConnectFailure (Conn × Sched.Executor.OwnerToken × Nat) :=
@@ -8628,7 +8628,7 @@ a later cancellation loses and the caller receives the handle, and a cancellatio
 claim returns true leaves any live child cleanup-owned and the caller sees cancellation. On a successful
 launch the three stdio ends are built `pinned` with the owner identity record and their pinned delivery routes
 are published through `Conn.setDelivery` before the handle is returned; the handle carries the same owner
-identity for its termination wake. **Entry-form classification:** loop-required — the step's owner-route capability and the calling thread's registered carrier loop are preconditions, refused locally when absent; see `docs/interface.md` §7. The handle carries the same owner identity for its termination wake.
+identity for its termination wake. **Entry-form classification:** loop-required — the step's owner-route capability and the calling thread's registered carrier loop are preconditions, refused locally when absent; see `docs/interface.md` §8. The handle carries the same owner identity for its termination wake.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def processSpawnPinned (file : String) (args : Array String) (cwd : String)
     (env : Option (Array String)) :
