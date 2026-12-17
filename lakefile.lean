@@ -173,3 +173,7 @@ lean_exe selfStdioLineTest where
 lean_exe tracePair where
   root := `LeanIn.Exe.TracePairing
   moreLinkArgs := netuvLinkArgs
+
+lean_exe perfBench where
+  root := `LeanIn.Exe.PerfBench
+  moreLinkArgs := netuvLinkArgs
