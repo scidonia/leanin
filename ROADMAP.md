@@ -2,7 +2,7 @@
 
 The 0.21.0 branch carries the v0.20.0 benchmark baseline already; this roadmap carries the follow-up work that landed in the next-release draft PR #206. The base is `21fcda4` (benchmark baseline); accepted items merge here and are pushed to `release/0.21.0` for the draft pull request.
 
-The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. The bounded MPSC connection-dispatch item (#215) follows #214 for the nats-lean outbound topology: N unpinned producers to one pinned owner consumer, blocking producers, per-producer FIFO, drain-before-exit, and a separate bounded MPSC control priority queue; it reuses the handoff engine where possible and keeps h2/nats shared-to-pinned return wakes explicit. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
+The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. The bounded MPSC connection-dispatch item (#215) follows #214 for the nats-lean outbound topology: N unpinned producers to one pinned owner consumer, blocking producers, per-producer FIFO, drain-before-exit, and a separate bounded MPSC control priority queue; it reuses the handoff engine where possible and keeps h2/nats shared-to-pinned return wakes explicit. Issue #209 (machine-form cancelable receive over PinnedConn) is included as a roadmap item without waiting on the downstream W2 migration report: its first shape can be decided from the current `PinnedConn.recv?`, `recvTimeout`/`recvTimeoutAfterSubmit` and `Runtime.select`/`awaitOp` primitives, with W2's call-site report able to confirm or amend the control/result shape by comment.
 
 Benchmark and diagnostic records remain printed and compared, not asserted; every recorded row names its commit, shape, load and device. The gate is `nix develop -c lake build`.
 
@@ -394,6 +394,35 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "benchmark comparing MPSC dispatch with Channel/Home on a connection-dispatch shape; hot path vs slow path separated"
       ],
       "commit": "runtime: add bounded MPSC connection dispatch and control priority lane"
+    },
+    {
+      "id": "R209",
+      "title": "Machine-form cancelable receive over PinnedConn (#209)",
+      "outcome": "A machine-awaitable cancelable receive over PinnedConn with per-call controls (stop/owner-close, deadline, and any selected ready arm), typed data/EOF/error/timeout/stop outcomes surviving scope cancellation, and owner-lane delivery; built from the existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit and Runtime.select/awaitOp patterns; existing pinned operations and signatures unchanged.",
+      "dependsOn": ["F205"],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md"
+      ],
+      "overlap": "serialize",
+      "order": 9,
+      "overlapNote": "Shares PinnedConn/runtime and docs/tests surfaces with F205 and H214; follows F205 and serializes with the handoff items.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contracts for data, EOF, error, timeout, owner-close/stop and cancellation outcomes on the machine-awaitable PinnedConn receive",
+        "owner-lane delivery and cleanup/settlement pinned across ready and parked paths; abandonment/withdrawal limits stated",
+        "existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit tests stay green",
+        "docs/interface and async-guide record the awaitability row and retained raw/pinned operations"
+      ],
+      "commit": "runtime: add machine-form cancelable receive over PinnedConn"
     }
   ]
 }
