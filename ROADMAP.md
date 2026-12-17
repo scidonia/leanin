@@ -146,6 +146,38 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "Record sc-http-lean W2 must-haves for #209: per-call deadline (stall vs typed handshake expiry), caller-owned stop racing arm with settle-before-return, and three-way data/EOF/stall result typing with typed errors preserved.",
+      "changes": [
+        {
+          "item": "R209",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "focused contracts for data, EOF, error, timeout, owner-close/stop and cancellation outcomes on the machine-awaitable PinnedConn receive",
+            "owner-lane delivery and cleanup/settlement pinned across ready and parked paths; abandonment/withdrawal limits stated",
+            "existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit tests stay green",
+            "docs/interface and async-guide record the awaitability row and retained raw/pinned operations"
+          ],
+          "to": [
+            "focused contracts for data, short-read success, EOF, deadline/stall, typed handshake expiry, typed transport errors and cancellation outcomes on the machine-awaitable PinnedConn receive",
+            "per-call controls: deadline and stop racing arm; a firing control settles every loser before return and no accepted read/cell is left unsettled",
+            "swept and scheduled deadline branches behave identically; owner-lane delivery and cleanup/settlement pinned across ready and parked paths",
+            "Option-shaped data/EOF/stall result typing and typed error constructor preservation pinned; existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit tests stay green",
+            "docs/interface and async-guide record the awaitability row and retained pinned operations"
+          ]
+        },
+        {
+          "item": "R209",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A machine-awaitable cancelable receive over PinnedConn with per-call controls (stop/owner-close, deadline, and any selected ready arm), typed data/EOF/error/timeout/stop outcomes surviving scope cancellation, and owner-lane delivery; built from the existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit and Runtime.select/awaitOp patterns; existing pinned operations and signatures unchanged.",
+          "to": "A machine-awaitable cancelable receive over PinnedConn with per-call controls: a per-call deadline (stall expiry maps to none; typed connect/handshake expiry classification is preserved and swept/scheduled branches behave identically), a caller-owned stop/cancel racing arm whose firing leaves no unsettled loser (settle-before-return), and explicit data / clean-EOF / stall-deadline result typing with typed Net/IO errors (.deadline/.cancelled/.closed) preserved and short reads treated as success; owner-lane delivery and existing pinned APIs unchanged."
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -398,8 +430,10 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
     {
       "id": "R209",
       "title": "Machine-form cancelable receive over PinnedConn (#209)",
-      "outcome": "A machine-awaitable cancelable receive over PinnedConn with per-call controls (stop/owner-close, deadline, and any selected ready arm), typed data/EOF/error/timeout/stop outcomes surviving scope cancellation, and owner-lane delivery; built from the existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit and Runtime.select/awaitOp patterns; existing pinned operations and signatures unchanged.",
-      "dependsOn": ["F205"],
+      "outcome": "A machine-awaitable cancelable receive over PinnedConn with per-call controls: a per-call deadline (stall expiry maps to none; typed connect/handshake expiry classification is preserved and swept/scheduled branches behave identically), a caller-owned stop/cancel racing arm whose firing leaves no unsettled loser (settle-before-return), and explicit data / clean-EOF / stall-deadline result typing with typed Net/IO errors (.deadline/.cancelled/.closed) preserved and short reads treated as success; owner-lane delivery and existing pinned APIs unchanged.",
+      "dependsOn": [
+        "F205"
+      ],
       "ownedPaths": [
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/VM.lean",
@@ -417,10 +451,11 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "focused contracts for data, EOF, error, timeout, owner-close/stop and cancellation outcomes on the machine-awaitable PinnedConn receive",
-        "owner-lane delivery and cleanup/settlement pinned across ready and parked paths; abandonment/withdrawal limits stated",
-        "existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit tests stay green",
-        "docs/interface and async-guide record the awaitability row and retained raw/pinned operations"
+        "focused contracts for data, short-read success, EOF, deadline/stall, typed handshake expiry, typed transport errors and cancellation outcomes on the machine-awaitable PinnedConn receive",
+        "per-call controls: deadline and stop racing arm; a firing control settles every loser before return and no accepted read/cell is left unsettled",
+        "swept and scheduled deadline branches behave identically; owner-lane delivery and cleanup/settlement pinned across ready and parked paths",
+        "Option-shaped data/EOF/stall result typing and typed error constructor preservation pinned; existing PinnedConn recv?/recvTimeout/recvTimeoutAfterSubmit tests stay green",
+        "docs/interface and async-guide record the awaitability row and retained pinned operations"
       ],
       "commit": "runtime: add machine-form cancelable receive over PinnedConn"
     }
