@@ -3220,3 +3220,205 @@ The decision is to keep these raw streams and the sidecar as printed evidence fo
 make no runtime, driver, test or timing-threshold change; §13 and §14.6–§14.9 and their raw files
 remain unchanged historical records, no automated benchmark cadence was added, and the fixed
 worker's lifecycle was not changed by this measurement.
+
+### 14.11 Separate-host two-worker echo and software perfstat (measured on c5c452f)
+
+This subsection records a two-worker echo measurement with the server process on
+`bench5-01a27fa0` (`10.164.16.18`) and the client process on `bench6-01a27fa0`
+(`10.164.16.19`), plus software-only perfstat counter runs on `bench6-01a27fa0`, measured on
+2026-12-17 on commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` (`c5c452f`); the raw files,
+sidecar and this subsection were recorded in a later documentation/records-only commit, so the
+measured code commit stays `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`. Both workers are GCE
+`n4d-standard-8` (8 vCPU / 32 GB) in `europe-west4-a` with AMD EPYC 9B45, kernel `6.18.64`,
+NixOS 26.05 (Yarara), online CPUs `0-7` (`nproc` 8) and Nix 2.34.9. The raw streams are
+[`b213f-echo-separate-host-c5c452f.txt`](../bench/results/b213f-echo-separate-host-c5c452f.txt),
+[`b213f-runtime-perfstat-c5c452f.txt`](../bench/results/b213f-runtime-perfstat-c5c452f.txt),
+[`b213f-dispatch-perfstat-c5c452f.txt`](../bench/results/b213f-dispatch-perfstat-c5c452f.txt) and
+[`b213f-perfstat-c5c452f.txt`](../bench/results/b213f-perfstat-c5c452f.txt); full provenance,
+setup notes, exact commands, coverage, load ranges, observed rows and limitations are in
+[`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md). Record grammar and
+driver options are in [`bench/PROTOCOL.md`](../bench/PROTOCOL.md).
+
+**Transport and limits stated up front.** Direct VPC-internal connectivity between the workers
+was blocked by `bench5-01a27fa0`'s NixOS host firewall, which was active and accepted only tcp 22;
+a temporary GCE ingress rule for tcp 8391–8396 between `10.164.16.18/32` and
+`10.164.16.19/32` did not overcome the host firewall and was removed. A preliminary direct
+attempt timed out from `bench6-01a27fa0` on `10.164.16.18:8391–8396` and produced no accepted raw
+stream. The recorded echo therefore ran the server process on `bench5-01a27fa0` and the client
+process on `bench6-01a27fa0` over an IAP SSH loopback tunnel from the local workstation: local
+`ssh -L 127.0.0.1:18391–18396 → bench5 127.0.0.1:8391–8396` and local `ssh -R bench6
+127.0.0.1:8391–8396 → 127.0.0.1:18391–18396`, both through `gcloud --configuration=agents compute
+start-iap-tunnel`. The client used `--server-host 127.0.0.1`, so the client `summary|` lines
+record `serverHost=127.0.0.1` while the `serve|` line from `bench5-01a27fa0` records
+`bindHost=0.0.0.0`. The driver labels the rows `topology=two-worker`; the separate hosts are
+established by the server and client processes and the `serve|`/`summary|` fields plus the
+documented tunnel chain, **not by direct VPC-internal connectivity**, and no true separate-host
+VPC-internal echo is claimed. Tunnel throughput probes on `bench6-01a27fa0` measured 383.1 rps for
+8 connections × 100 rounds and 45.0 rps for 1 connection × 20 rounds (about 22 ms per roundtrip);
+a preliminary tunneled client invocation with `ROUNDS=3 CONNS=8 REQS=10000 PAYLOAD=1024` and
+`CLIENT_TIMEOUT=600` completed the first async cycle (8 lines) in about 14 minutes and was
+aborted at about 17 minutes elapsed because the full 12-session run would take about 42 minutes
+and risk the worker lease (partial output archived outside the repository, no accepted stream).
+The recorded client invocation used
+`ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180` (rounds=8000 per session, about
+21 s at 383.1 rps), keeping all client flags unchanged; throughput (~380 rps) is bottlenecked by
+the IAP SSH loopback tunnel round-trip latency, not by a VPC-internal network or server capacity.
+Both worker clones were at
+`c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` with empty `git status --porcelain` before and after,
+and `--pin-cpus none` produced `cores=8` and `pinning=0-7`; no CPU affinity was applied.
+Preflight/postflight load, capture times and process/port checks are in the sidecar. Software
+perfstat ran on `bench6-01a27fa0` at 22:42 UTC before the tunnel echo run, with no echo server or
+client process running on either worker (the preliminary direct-attempt server had been stopped),
+using `perf` 7.3.5 from nix and `perf_event_paranoid=2`; the `cycles` probe failed with `No
+supported events found. The cycles:u event is not supported.` (exit 1) while the
+`task-clock,context-switches,page-faults` probe succeeded (exit 0). `rssKb=na` is recorded because
+`/usr/bin/time` is absent on the bare worker.
+
+**Exact commands.** Full staging, build, interpreter-patch, preflight, tunnel, cleanup and
+postflight commands are in
+[`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md). The two local tunnel
+processes ran the exact `ssh` commands recorded there (worker key, known-hosts, IAP
+`ProxyCommand`, the six `-L` forwards to bench5 and six `-R` forwards from bench6 above, and
+`ExitOnForwardFailure=yes`). The measurement commands ran from the worker repository roots with
+`LD_LIBRARY_PATH` prefixed by `$PWD/.lake/build/lib`:
+
+```bash
+# bench5 server
+bash bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2 --tokio-workers 2
+
+# bench6 client over the tunnel (bounded REQS=1000)
+ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180 bash bench/run.sh \
+  --server-host 127.0.0.1 --client compiled --lean-workers 2 \
+  --tokio-flavor multi_thread --tokio-workers 2
+
+# bench6 perfstat (ran inside `nix shell nixpkgs#perf -c bash -c`, with LD_LIBRARY_PATH
+# prefixed by $PWD/.lake/build/lib; perfstat lines appended to the worker results file)
+M=c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0
+bash bench/runtime.sh --scenario wake-cross-worker --mode cps --carriers 2 --waiters 1 \
+  --stage full --iterations 200 --repeats 1 --pin-cpus none --commit "$M" \
+  --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  > ~/b213f-results/runtime-perfstat-c5c452f.txt 2> ~/b213f-results/runtime-perfstat.err
+bash bench/dispatch.sh --scenario dispatch --mode cps --workers 1 --streams 1 \
+  --variant inline --outcome-cell join --iterations 200 --repeats 1 --pin-cpus none \
+  --commit "$M" --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/dispatch-perfstat-c5c452f.txt 2>> ~/b213f-results/dispatch-perfstat.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" \
+  --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/dispatch-perfstat-c5c452f.txt 2>> ~/b213f-results/dispatch-perfstat.err
+bash bench/runtime.sh --scenario calibration --mode cps --iterations 200 --repeats 1 \
+  --pin-cpus none --commit "$M" --perf-stat --perf-stat-mode hardware \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" --perf-stat \
+  --perf-stat-mode hardware --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/runtime.sh --scenario calibration --mode cps --iterations 200 --repeats 1 \
+  --pin-cpus none --commit "$M" --perf-stat --perf-stat-mode auto \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" --perf-stat \
+  --perf-stat-mode auto --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+```
+
+**Two-worker echo over the IAP loopback tunnel (`b213f-echo-separate-host-c5c452f.txt`).**
+The bench5 server ran `bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2
+--tokio-workers 2` and emitted exactly one
+`serve|host=0.0.0.0|ports=8391,8395,8396,8392,8393,8394|commit=c5c452f|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=0.0.0.0|topology=two-worker`.
+The bench6 client ran `ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180 bash
+bench/run.sh --server-host 127.0.0.1 --client compiled --lean-workers 2 --tokio-flavor
+multi_thread --tokio-workers 2`. `ROUNDS=3` gave one paired cycle per mode (`pairs=1`); every
+session reports `rounds=8000`, `client=compiled`, `bindHost=127.0.0.1` and `topology=two-worker`.
+The metadata `summary|` line records `commit=c5c452f`, `node=unobserved`, `kernel=6.18.64`,
+`tokio=1.54.2`, `client=compiled`, `serverHost=127.0.0.1`, `leanWorkers=2`, `leanCarriers=2`,
+`tokioFlavor=multi_thread`, `tokioWorkers=2`, `nodeWorkers=1`, `bindHost=127.0.0.1`,
+`topology=two-worker`, `cores=8`, `pinning=0-7` and `cpuPlatform=AMD EPYC 9B45`.
+`topology=two-worker` is the driver's label; the server process and `serve|` line are on
+`bench5-01a27fa0` and the client process is on `bench6-01a27fa0` across the IAP loopback tunnel
+(`serverHost=127.0.0.1`), not direct VPC connectivity. Minima are the mode's single paired
+session values; ratios are the same-invocation `pair|` ratios (peer rps ÷ LeanIn rps, as
+printed), never cross-invocation or cross-host ratios. Load is the bench6 client host load
+(1/5/15-minute) from the mode's session load fields; bench5 server load is in the sidecar
+preflight/postflight captures.
+
+| topology | mode | pairs | LeanIn min rps (2/2) | Node min rps (1/1) / ratio | Tokio min rps (2/2) / ratio | ceiling min rps (1/1) / ratio | load (1/5/15) bench6 | measured on | device (server + client) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `async` | 1 | 364.7 | 366.4 / 1.005 | 367.1 / 1.007 | 363.9 / 0.998 | 0.02–0.09/0.04–0.05/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `cps` | 1 | 352.4 | 370.5 / 1.051 | 364.6 / 1.035 | 357.2 / 1.014 | 0.06–0.12/0.05–0.07/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `vm` | 1 | 362.2 | 350.9 / 0.969 | 376.9 / 1.041 | 372.9 / 1.030 | 0.03–0.12/0.05–0.07/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Software perfstat and hardware/auto honesty (`b213f-runtime-perfstat-c5c452f.txt`,
+`b213f-dispatch-perfstat-c5c452f.txt`, `b213f-perfstat-c5c452f.txt`).** The four
+`--perf-stat-mode software` selections ran on `bench6-01a27fa0` with `--iterations 200 --repeats
+1 --pin-cpus none --commit c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`; every `bench|` record
+carries the full commit, `cores=8`, `pinning=0-7`, `kernel=6.18.64`, `cpuPlatform=AMD EPYC 9B45`
+and load `0.00/0.11/0.15`. Software `perfstat|` lines record `cycles=na`, `instructions=na`,
+decimal `taskClockMs`, integer `contextSwitches` and `pageFaults`, and `rssKb=na` (`/usr/bin/time`
+is absent on the worker); every line has `mode=cps` (the scenario mode, not the perfstat mode) and
+`repeat=1`. Rows 1–4 are the `--perf-stat-mode software` runs (line 1 runtime calibration, line 2
+runtime `wake-cross-worker`, line 3 dispatch `dispatch`, line 4 dispatch `lifecycle-join`). Rows
+5–6 are `--perf-stat-mode hardware` honesty runs (runtime calibration, dispatch `lifecycle-join`):
+`status=unavailable|reason=perf-failed` with `cycles=na`, `instructions=na`, `contextSwitches=na`,
+`pageFaults=na`, `rssKb=na`; no hardware counter is claimed. Rows 7–8 are `--perf-stat-mode auto`
+honesty runs (same selections): `status=software` via the software fallback, with
+`cycles=na|instructions=na` (no `cycles`/`instructions` value is claimed). Load for rows 5–8
+comes from `mode-checks.out`, kept outside the repository with the worker captures.
+
+| # | run | scenario | mode | status / reason | taskClockMs | contextSwitches | pageFaults | rssKb | load (1/5/15) | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | runtime `--perf-stat-mode software` | `calibration` | `cps` | `status=software` | 24.83 | 0 | 1813 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 2 | runtime `--perf-stat-mode software` | `wake-cross-worker` | `cps` | `status=software` | 32.84 | 0 | 3139 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 3 | dispatch `--perf-stat-mode software` | `dispatch` | `cps` | `status=software` | 25.91 | 0 | 2634 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 4 | dispatch `--perf-stat-mode software` | `lifecycle-join` | `cps` | `status=software` | 25.77 | 0 | 2578 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 5 | runtime `--perf-stat-mode hardware` | `calibration` | `cps` | `status=unavailable` / `reason=perf-failed` | na | na | na | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 6 | dispatch `--perf-stat-mode hardware` | `lifecycle-join` | `cps` | `status=unavailable` / `reason=perf-failed` | na | na | na | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 7 | runtime `--perf-stat-mode auto` | `calibration` | `cps` | `status=software` | 24.86 | 0 | 1809 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 8 | dispatch `--perf-stat-mode auto` | `lifecycle-join` | `cps` | `status=software` | 25.93 | 0 | 2575 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Coverage, skip notes and file index.** `b213f-echo-separate-host-c5c452f.txt` has 34 lines: 1
+`serve|`, 1 `order|`, 12 `session|`, 9 `pair|` and 11 `summary|`; one paired cycle per mode
+(`pairs=1`), every session `rounds=8000` (`CONNS` 8 × `REQS` 1000), load (bench6)
+`0.02–0.12 / 0.04–0.07 / 0.04–0.05`. No `setup-error|`, `exec-failure|`, `contract-failure|`,
+`status=incomplete` or `forced-kill|` line appears in any stdout or stderr; serve and client
+stderr captures are empty. `b213f-runtime-perfstat-c5c452f.txt` has 2 `bench|` lines (`calibration`,
+`wake-cross-worker`) and `b213f-dispatch-perfstat-c5c452f.txt` has 2 `bench|` lines (`dispatch`,
+`lifecycle-join`), each with the full commit, `cores=8`, `pinning=0-7` and load
+`0.00/0.11/0.15`. `b213f-perfstat-c5c452f.txt` has 8 `perfstat|` lines: 6 `status=software` (4
+software mode, 2 auto mode) and 2 `status=unavailable|reason=perf-failed` (hardware mode); every
+line is `mode=cps` with the full commit in `command=` and no numeric `cycles`/`instructions`.
+Perfstat stderr captures are empty. The four hardware/auto `bench|` stdout records
+(`mode-checks.out`) are kept outside the repository; the preliminary direct attempt and the
+aborted `REQS=10000` tunneled client attempt are archived outside the repository and not
+committed. Cleanup confirmed no benchmark processes and no listeners on ports 8391–8396 on either
+worker.
+
+| file | producer | contents |
+| --- | --- | --- |
+| [`b213f-echo-separate-host-c5c452f.txt`](../bench/results/b213f-echo-separate-host-c5c452f.txt) | bench5 `bench/run.sh --serve` + bench6 `bench/run.sh --server-host 127.0.0.1` over the IAP loopback tunnel | 34 lines: 1 `serve\|`, 1 `order\|`, 12 `session\|`, 9 `pair\|`, 11 `summary\|`; commit `c5c452f`, `serverHost=127.0.0.1`, `cores=8`, `pinning=0-7`, `cpuPlatform=AMD EPYC 9B45`; bench6 load `0.02–0.12/0.04–0.07/0.04–0.05`; `ROUNDS=3`, `CONNS=8`, `REQS=1000`, `PAYLOAD=1024`, `CLIENT_TIMEOUT=180` |
+| [`b213f-runtime-perfstat-c5c452f.txt`](../bench/results/b213f-runtime-perfstat-c5c452f.txt) | `bench/runtime.sh --scenario wake-cross-worker` with software perfstat | 2 `bench\|` lines: calibration and `wake-cross-worker`; commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`, `cores=8`, `pinning=0-7`, load `0.00/0.11/0.15` |
+| [`b213f-dispatch-perfstat-c5c452f.txt`](../bench/results/b213f-dispatch-perfstat-c5c452f.txt) | `bench/dispatch.sh` `dispatch` and `lifecycle-join` with software perfstat | 2 `bench\|` lines: `dispatch` (`variant=inline`, `outcomeCell=join`) and `lifecycle-join`; commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`, `cores=8`, `pinning=0-7`, load `0.00/0.11/0.15` |
+| [`b213f-perfstat-c5c452f.txt`](../bench/results/b213f-perfstat-c5c452f.txt) | `--perf-stat` sidecar output, software plus hardware/auto honesty runs | 8 `perfstat\|` lines: 6 `status=software` (`cycles=na`, `instructions=na`, decimal `taskClockMs`, integer `contextSwitches`/`pageFaults`, `rssKb=na`) and 2 `status=unavailable\|reason=perf-failed` (hardware mode, all counters `na`); every line `mode=cps` and command carries the full commit |
+| [`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md) | campaign sidecar | provenance, transport notes, setup, exact commands, coverage, observed rows, limits and file index; worker-side stderr, preflight/postflight and two-worker metadata stay outside the repository |
+
+**Limits and decision.** These are printed records for commit
+`c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` on `bench5-01a27fa0` (server) and `bench6-01a27fa0`
+(client and perfstat), both `n4d-standard-8 / EPYC 9B45`: the echo transport is the IAP SSH
+loopback tunnel and `serverHost=127.0.0.1`, not direct VPC-internal connectivity, so no true
+separate-host VPC-internal echo is claimed; no cross-machine, cross-host or cross-campaign ratio
+is claimed against B213, B230, B222 or any other record; only this cycle's same-invocation
+`pair|` ratios are recorded. No hardware counter or PMU claim is made where hardware counters
+are unavailable (`hardware` produced `status=unavailable|reason=perf-failed` with all counters
+`na`, `auto` produced `status=software` without claiming `cycles`/`instructions`, and `rssKb=na`
+records the absent `/usr/bin/time`). Timing rows are printed records, not asserted thresholds;
+the bounded `REQS=1000` workload and `CLIENT_TIMEOUT=180` are tunnel-latency accommodations while
+`ROUNDS=3 CONNS=8 PAYLOAD=1024` and all client flags stayed unchanged; historical records
+and §13 and §14.1–§14.10 remain byte-unchanged; no runtime, driver, test or timing-threshold
+change was made beyond the slice-1 perfstat mode in `c5c452f`; no automated benchmark cadence was
+added; workers were not created, stopped or deleted, and no firewall rule was changed during the
+recorded campaign.
