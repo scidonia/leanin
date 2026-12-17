@@ -546,6 +546,7 @@ private def startCarriersOn (e : Executor cap) (first p : Nat) (onStart onExit :
     let worker := first + i
     let lp ← Io.CarrierLoop.newUnbound
     installOwnerWake e worker lp
+    lp.installOwnerStopping (Sched.Executor.isStopping e)
     loops := loops.push (worker, lp)
     let t ← launchCarrier e worker onStart onExit lp tids
     ts := ts.push t
