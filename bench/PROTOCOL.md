@@ -277,6 +277,7 @@ Options and environment equivalents (CLI overrides the environment):
 | `--saturator-spins <N>` | `BENCH_SATURATOR_SPINS` | `10000` | positive spin count passed to `worker0-contention` |
 | `--latency` | `BENCH_LATENCY=1` | off | pass `--latency` to existing scenarios (new scenarios always sample) |
 | `--perf-stat` | `BENCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit one `perfstat\|` sidecar line per invocation (best-effort; unavailability never fails the record run) |
+| `--perf-stat-mode <auto\|hardware\|software>` | `BENCH_PERF_STAT_MODE` | `auto` | counter mode for `--perf-stat`: `auto` prefers hardware counters and falls back to software counters only on a non-permission hardware-probe failure; `hardware` requires hardware counters; `software` forces software counters (see the `perfstat\|` sidecar section) |
 | `--perf-stat-out <path>` | `BENCH_PERF_STAT_OUT` | none | append `perfstat\|` lines to path instead of stderr |
 | `--commit <sha>` | `BENCH_COMMIT` | unset | pass `--commit <sha>` to `perfBench` and require every record `commit` to equal the sanitized value (mismatch exit 1) |
 | `--list` | — | — | print the scenario/mode list (same lines as `perfBench --list-scenarios`) and exit 0 |
@@ -287,7 +288,11 @@ error. `--pin-cpus` accepts `none` (leave affinity unchanged), `first` (read `Cp
 `/proc/self/status`, take its first CPU, and wrap each invocation with `taskset -c <cpu>`), or an
 explicit CPU list/ranges passed to `taskset -c`. With any non-`none` pin, taskset absence or a refused
 pin preflight is a setup error (exit 2). The record's `pinning` field is always the child process's
-actual `Cpus_allowed_list`, so it reports what the kernel applied.
+actual `Cpus_allowed_list`, so it reports what the kernel applied. `--perf-stat-mode` (or
+`BENCH_PERF_STAT_MODE`) is validated even when `--perf-stat` is off: an invalid value exits 2 naming
+the accepted modes, and an explicit `--perf-stat-mode` without `--perf-stat` (or
+`BENCH_PERF_STAT=1`) exits 2 with `--perf-stat-mode requires --perf-stat`. The environment mode has
+no effect while perfstat is disabled.
 
 Build and stdout discipline: if the binary is missing or not executable, the driver runs
 `nix develop -c lake build perfBench`; `--build` forces the same build even when the binary exists. All
@@ -644,9 +649,15 @@ Options and environment equivalents (CLI overrides the environment):
 | `--native-path <public\|c-direct\|both>` | `BENCH_DISPATCH_NATIVE_PATH` | `public` | native-sync rows: public executable, c-direct helper, or both (comma list `public,c-direct` accepted) |
 | `--operator <csv\|all>` | `BENCH_DISPATCH_OPERATOR` | `all` | machine-fastpath operators `spawn,select,channel,timer` (default all in that canonical order) |
 | `--perf-stat` | `BENCH_DISPATCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit `perfstat\|` sidecar lines |
+| `--perf-stat-mode <auto\|hardware\|software>` | `BENCH_DISPATCH_PERF_STAT_MODE` | `auto` | counter mode for `--perf-stat`: `auto` prefers hardware counters and falls back to software counters only on a non-permission hardware-probe failure; `hardware` requires hardware counters; `software` forces software counters (see the `perfstat\|` sidecar section) |
 | `--perf-stat-out <path>` | `BENCH_DISPATCH_PERF_STAT_OUT` | none | append `perfstat\|` sidecar lines to path instead of stderr |
 | `--list` | — | — | print the scenario list (same lines as `perfDispatch --list-scenarios`) and exit 0 |
 | `--help` | — | — | print driver usage and exit 0 |
+
+`--perf-stat-mode` (or `BENCH_DISPATCH_PERF_STAT_MODE`) is validated even when `--perf-stat` is off:
+an invalid value exits 2 naming the accepted modes, and an explicit `--perf-stat-mode` without
+`--perf-stat` (or `BENCH_DISPATCH_PERF_STAT=1`) exits 2 with `--perf-stat-mode requires
+--perf-stat`. The environment mode has no effect while perfstat is disabled.
 
 Selection order: scenarios in canonical order; for `dispatch`, variants `inline`, `shared`,
 `mailbox`, outcome cells `join`, `cell`, worker counts, stream counts, then repeats `1..N` inside; for
@@ -707,29 +718,68 @@ ratio threshold is asserted anywhere in this protocol or its drivers.
 
 ## `perfstat|` sidecar
 
-Shared by `bench/runtime.sh` and `bench/dispatch.sh` when `--perf-stat` is set. A bounded preflight
-checks `command -v perf` and probes `perf stat -e cycles -x, -- true`. When available, each child runs
-under `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> -- <child>`;
-`rssKb` is a best-effort `/usr/bin/time -f __RSS__%M` wrapper reading when `/usr/bin/time` exists
-(hence `rssKb=na` when it does not), not a perf event. The event parser accepts tokens equal to the
-event name or beginning with `name:` (for example `cycles:u`). One sidecar line is emitted per
-successful child invocation, in exact order:
+Shared by `bench/runtime.sh` and `bench/dispatch.sh` when `--perf-stat` is set.
+`--perf-stat-mode <auto|hardware|software>` (env `BENCH_PERF_STAT_MODE` for `runtime.sh`,
+`BENCH_DISPATCH_PERF_STAT_MODE` for `dispatch.sh`; default `auto`) chooses which counter path the
+driver tries. An invalid mode value (CLI or environment) exits 2 with a diagnostic naming the
+accepted values; an explicit `--perf-stat-mode` without `--perf-stat` (or the environment enable
+`BENCH_PERF_STAT=1` / `BENCH_DISPATCH_PERF_STAT=1`) exits 2 with `--perf-stat-mode requires
+--perf-stat`. The environment mode is still validated for spelling when perfstat is disabled, where
+it has no effect.
+
+Each driver resolves the mode with a bounded preflight (`timeout 10`, or a direct call when `timeout`
+is unavailable). `command -v perf` failing gives `reason=perf-not-found` in every mode. Otherwise the
+hardware probe is `perf stat -e cycles -x, -- true` and the software probe is
+`perf stat -e task-clock,context-switches,page-faults -x, -- true`. A failed probe whose stderr
+matches `permission|not permitted|paranoid|not allowed|operation not allowed|access denied|denied`
+(case-insensitive) is classified `perf-refused`; any other nonzero probe is `perf-failed`.
+
+Mode resolution:
+
+| mode | probes and outcome |
+| --- | --- |
+| `hardware` | hardware probe only; success uses the hardware path, failure emits `status=unavailable` with the probe's reason |
+| `software` | software probe only; success uses the software path, failure emits `status=unavailable` with the probe's reason |
+| `auto` | hardware probe first; success uses the hardware path; refusal emits `status=unavailable\|reason=perf-refused` with no software fallback; any other failure runs the software probe, whose success uses the software path and whose failure emits `status=unavailable` with its reason (`perf-refused` or `perf-failed`) |
+
+On the hardware path each child runs under
+`perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> -- <child>` with the
+driver's CPU pinning and optional `/usr/bin/time` RSS wrapper. On the software path each child runs
+under `perf stat -e task-clock,context-switches,page-faults -x, -o <tmp> -- <child>` with the same
+pinning and RSS wrapper. `rssKb` is the best-effort `/usr/bin/time -f __RSS__%M` reading when
+`/usr/bin/time` exists (hence `rssKb=na` when it does not), not a perf event.
+
+The event parsers accept CSV event tokens equal to the event name or beginning with `name:` (for
+example `cycles:u`, `task-clock:u`). The hardware parser requires all four integer counts (`cycles`,
+`instructions`, `context-switches`, `page-faults`); a missing or unparseable counter emits
+`status=unavailable|reason=perf-failed` with every counter field `na`. The software parser reads
+`task-clock`, `context-switches` and `page-faults`: the `task-clock` value must be a non-negative
+decimal matching `^[0-9]+(\.[0-9]+)?$` (perf's `msec` value, emitted verbatim as `taskClockMs`), and
+`context-switches` and `page-faults` must be non-negative integers. Any missing or invalid software
+counter emits `status=unavailable|reason=perf-failed` with every counter field `na`; no value is
+fabricated.
+
+One sidecar line is emitted per successful child invocation, in exact order:
 
 ```
 perfstat|protocol=1|repeat=<R>|scenario=<s>|mode=<m>|status=ok|cycles=<N>|instructions=<N>|contextSwitches=<N>|pageFaults=<N>|rssKb=<N|na>|command=<sanitized>
+perfstat|protocol=1|repeat=<R>|scenario=<s>|mode=<m>|status=software|cycles=na|instructions=na|taskClockMs=<decimal>|contextSwitches=<N>|pageFaults=<N>|rssKb=<N|na>|command=<sanitized>
 perfstat|protocol=1|repeat=<R>|scenario=<s>|mode=<m>|status=unavailable|reason=<perf-not-found|perf-refused|perf-failed>|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=<sanitized>
 ```
 
-`command` is the sanitized child invocation (`|` replaced by `/`, CR/LF by spaces). Sidecar lines are
-appended to `--perf-stat-out <path>` when given, otherwise written to stderr; stdout stays
-records-only. `status=unavailable` (perf missing, preflight refused for permission/paranoid, probe or
-counter parse failed) never changes the driver exit code and never suppresses a `BENCH-RECORD`; a
-parsed `status=unavailable` with reason `perf-failed` is also emitted when a wrapped run's counters are
-missing or unparseable. A host whose `perf` exposes no supported `cycles`/`instructions` PMU events
-(for example a VM where the probe reports `Error: No supported events found. The cycles:u event is
-not supported.` and software events `task-clock,context-switches,page-faults` work individually) emits
-one `status=unavailable|reason=perf-failed` line per wrapped child with every counter field `na`;
-no counter value is fabricated. When `/usr/bin/time` is absent, `rssKb=na`.
+`mode=` remains the scenario mode (`async`, `cps`, `vm`, or `direct` where applicable), never the
+perfstat mode. Software lines explicitly report `cycles=na` and `instructions=na` as non-claims of
+unavailable hardware counters. The hardware and `status=unavailable` grammars are unchanged from
+earlier campaigns. `command` is the sanitized child invocation (`|` replaced by `/`, CR/LF by
+spaces). Sidecar lines are appended to `--perf-stat-out <path>` when given, otherwise written to
+stderr; stdout stays records-only. `status=unavailable` (perf missing, preflight refused for
+permission/paranoid, no usable probe in the selected mode, or counter parse failure) never changes
+the driver exit code and never suppresses a `BENCH-RECORD`. On a host whose `perf` exposes no
+supported `cycles`/`instructions` PMU events (for example a VM where the hardware probe reports
+`Error: No supported events found. The cycles:u event is not supported.` and the software probe
+succeeds), `auto` uses the software path and emits `status=software` lines, `hardware` emits
+`status=unavailable|reason=perf-failed` with every counter field `na`, and `software` emits
+`status=software`. When `/usr/bin/time` is absent, `rssKb=na`.
 
 ## Dependent-shaped workload records
 
@@ -1076,8 +1126,11 @@ A recorded baseline campaign ships its raw streams and metadata sidecar under `b
   `serve|`/`blocked|`/`record|` where applicable), plus matched-worker executor suite `exec|`/
   `execpair|`/`execsummary|` lines when that suite ran.
 - `perfstat-<short-sha>.txt` — `perfstat|` sidecar lines from `--perf-stat` invocations (one line per
-  wrapped child, either `status=ok` counters or `status=unavailable|reason=...` with every counter
-  field `na`; a host without supported PMU `cycles`/`instructions` events reports `perf-failed`).
+  wrapped child: either `status=ok` hardware counters, `status=software` with `taskClockMs`,
+  `contextSwitches`, `pageFaults` and `cycles=na|instructions=na`, or
+  `status=unavailable|reason=...` with every counter field `na`; a host without supported PMU
+  `cycles`/`instructions` events reports `status=software` in `auto` mode or
+  `status=unavailable|reason=perf-failed` in `hardware` mode).
 - `profile-<target>.txt` — perf/profile summary files: target header, exact command, sample count and
   top self-time symbols; these are not `BENCH-RECORD` lines and their shares are not paired ratios.
 - `campaign-<short-sha>.md` — the metadata sidecar for the campaign: measured full commit and date,
