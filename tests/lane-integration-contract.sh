@@ -2581,12 +2581,14 @@ li8_check_decisions() {
   }
   d36_line="$(awk '/^### D36 / { print NR; exit }' "$doc")"
   [ -n "$d36_line" ] || assertion_failed "docs-surface: decisions missing D36 heading"
-  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$open_line" ] ||
-    assertion_failed "docs-surface: D37 heading is not structurally after D36 and before Open under Settled" \
-      "settled=$settled_line d36=$d36_line d37=$d37_line open=$open_line"
+  d38_line="$(awk '/^### D38 / { print NR; exit }' "$doc")"
+  [ -n "$d38_line" ] || assertion_failed "docs-surface: decisions missing D38 heading"
+  [ "$settled_line" -lt "$d36_line" ] && [ "$d36_line" -lt "$d37_line" ] && [ "$d37_line" -lt "$d38_line" ] && [ "$d38_line" -lt "$open_line" ] ||
+    assertion_failed "docs-surface: D37/D38 headings are not structurally in order before Open under Settled" \
+      "settled=$settled_line d36=$d36_line d37=$d37_line d38=$d38_line open=$open_line"
   last_d36="$(awk -v open="$open_line" '/^### D[0-9]+ / { if (NR < open) last=NR } END { print last+0 }' "$doc")"
-  [ "$last_d36" -eq "$d37_line" ] ||
-    assertion_failed "docs-surface: D37 is not the last Dxx heading before Open" "last=$last_d36 d37=$d37_line"
+  [ "$last_d36" -eq "$d38_line" ] ||
+    assertion_failed "docs-surface: D38 is not the last Dxx heading before Open" "last=$last_d36 d38=$d38_line"
   li8_section "$doc" 3 "$title" "$sec" "decisions D37 section"
   li8_expect_paragraph "$sec" '**What it decides.**' "decisions D37 What it decides" <<'EOF'
 `LeanIn/Runtime/LaneHandoff` keeps the queue-neutral vocabulary in `Core.lean`
@@ -2745,8 +2747,8 @@ EOF
   li8_section "$doc" 2 "Open" "$open_sec" "decisions Open section"
   li8_locate_block "$open_sec" 'The register has no open design decision' "$open_block" "decisions Open paragraph"
   li8_expect_literals "decisions Open paragraph" "$open_block" <<'EOF'
-D37 is this register's last entry
-Its limits are recorded in D37 above
+D38 is this register's last entry
+D37's limits remain recorded in D37 above
 native lane-handoff and adapter state machines are trusted, tested evidence rather than proved or refined
 SPSC has no blocking external consumer (explicit `deliverWake` pump only)
 sticky `wakeFailed` branch is one-way
@@ -3430,7 +3432,7 @@ li8_run_negatives() {
   li8_neg_check "remove decisions D37 heading" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n23"; li8_neg_prepare "$dest"
-  li8_replace_literal "$dest/docs/decisions.md" 'D37 is this register' 'D36 is this register'
+  li8_replace_literal "$dest/docs/decisions.md" 'D38 is this register' 'D36 is this register'
   li8_neg_check "change Open last-entry reference from D37 to D36" "$dest"; li8_neg_count=$((li8_neg_count + 1))
 
   dest="$base/n24"; li8_neg_prepare "$dest"
