@@ -521,6 +521,9 @@ private structure PinnedConnImpl where
   conn : Conn
   /-- The environment the handler runs with. -/
   env : PinnedEnv
+  /-- The fired owner-lane context bound by one pinned-body route run for the `PinnedConn` handed to its
+  body, or `none` for a connection no route run has bound. -/
+  boundCtx : Option Task.Ctx := none
 
 namespace PinnedConn
 
@@ -642,7 +645,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItem := onStopItem
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }⟩
+    cancelStop := cancelStop }, none⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -1191,6 +1194,15 @@ private def raw (pc : PinnedConn) : Conn := (PinnedConn.toImpl pc).conn
 /-- The environment the handler runs with, which names the connection's owner. -/
 private def envOf (pc : PinnedConn) : PinnedEnv := (PinnedConn.toImpl pc).env
 
+/-- The fired owner-lane context bound for the body of one pinned-body route run, when present. -/
+private def boundCtx? (pc : PinnedConn) : Option Task.Ctx := (PinnedConn.toImpl pc).boundCtx
+
+/-- The same pinned connection with a per-run owner-lane context bound, or its binding cleared. Private: only
+the pinned-body route binds one, for the `PinnedConn` it hands its body at its first step. -/
+private def withBoundCtx (pc : PinnedConn) (ctx? : Option Task.Ctx) : PinnedConn :=
+  let impl := PinnedConn.toImpl pc
+  (PinnedConn.spec).ofImpl { impl with boundCtx := ctx? }
+
 /-- **Refuse unless this step is the connection's owner.** The step's opaque firing-lane identity must name the
 owner lane the connection's serving route recorded — executor token and normalized worker index together — and
 an absent identity refuses. The writable `worker`/`workerKnown` pair is never consulted. Every connection-bound
@@ -1472,6 +1484,114 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
           -- route outlives it. The effect still runs on the owner's carrier, so its completion is delivered
           -- in place rather than dropped.
           register fun outcome => firstOnly (k (.ok outcome) ctx)⟩
+
+end PinnedConn
+
+/-- **The owner-lane delivery capability of a pinned connection.** A value of this structure is obtained by the
+pure accessor `PinnedConn.route`; its function fields carry the owner-lane operations a compiled pinned body needs
+without adding a new effect verb or awaitability class. The stop verbs and pushes are the connection
+environment's recorded owner-lane verbs, the closed error is the one `Pinned.await`, `Pinned.sleep` and
+`PinnedConn.awaitLeaf` report, and the context builders produce the operation context of a compiled body from the
+per-run bound owner-lane context. -/
+structure PinnedConnRoute where
+  /-- **Run a body on the connection's owner lane.** The calling step's opaque firing-lane identity must name
+  this connection's owner lane (the executor token and normalized worker index together; an absent identity or
+  another lane is refused through the pinned error channel). The body's first step is placed on the owner lane
+  through `Pinned.placeOn`'s strict settlement protocol, and the fired owner-lane context is bound into the
+  `PinnedConn` handed to the body before its first step runs. The result carries `Pinned.placeOn`'s settlements:
+  `.ok outcome` with the body's own `Except` outcome, `.error closedError` when the owner's close took the
+  settlement, and `.error` naming the strict placement refusal when the owner lane refused the body. -/
+  run : {α : Type} → (PinnedConn → Task.EAsync IO.Error α) → Pinned (Except IO.Error α)
+  /-- The stable closed error an owner-side settlement reports when the connection owner's executor closed
+  before the awaited work settled. -/
+  closedError : IO.Error
+  /-- Register a settlement item under this connection owner's stop capability, answering its retirement number
+  or `none` once the owner's executor has taken its registrations. -/
+  onStopItem : Task.Item → BaseIO (Option Nat)
+  /-- Retire a stop registration and place a settlement item on the owner's lane in one committed transition,
+  refusing once the close owns the settlement. -/
+  commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- The owner-origin spelling of `commitStop`, placing the item on the owner's lane with no readiness word,
+  broadcast or wake. -/
+  commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Retire a stop registration whose settlement will be delivered another way. -/
+  cancelStop : Nat → IO Unit
+  /-- Foreign-safe push onto the connection owner's pinned lane, reporting the executor's admission decision. -/
+  admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Foreign-safe push onto a chosen worker's pinned lane of this connection's executor, reporting the
+  executor's admission decision. -/
+  pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Allocate a fresh cancel token and build the operation context with the given source push. -/
+  newOpCtx : (push : Task.Item → BaseIO Unit) → IO Task.Ctx
+  /-- Build the operation context under the given cancel token with the given source push. `resume`, `routeAt`
+  and `resumeShared` all relay the source push; the ambient `Local` is empty. When a per-run owner-lane context
+  is bound, its owner identity state, settlement capability, executor token, worker and owner-wake table are
+  carried; without one, the context carries the connection environment's executor token, owner worker and
+  foreign-safe pinned-lane table with no identity state or settlement capability. -/
+  opCtx : (cancel : Task.Cancel) → (push : Task.Item → BaseIO Unit) → Task.Ctx
+
+namespace PinnedConn
+
+/-- Build the operation context for an awaited operation of a compiled pinned body. The source push replaces
+every scheduling route; the owner identity and owner-wake table come from the per-run bound context when one is
+present, and otherwise from the connection environment's recorded owner worker and foreign-safe pinned-lane
+table without claiming a firing identity or a settlement capability. -/
+private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
+    (push : Task.Item → BaseIO Unit) : Task.Ctx :=
+  let env := PinnedConn.envOf pc
+  match PinnedConn.boundCtx? pc with
+  | some bound =>
+      { bound with
+        cancel := cancel
+        resume := push
+        routeAt := fun _ => push
+        resumeShared := push
+        resumeSharedAdmission := none
+        worker := env.owner
+        workerKnown := true
+        «local» := {} }
+  | none =>
+      { cancel := cancel
+        resume := push
+        routeAt := fun _ => push
+        resumeShared := push
+        resumeSharedAdmission := none
+        ownerStop := none
+        ownerState := none
+        ownerWake := some env.pinnedPush
+        executorToken := some env.executorToken
+        worker := env.owner
+        workerKnown := true
+        «local» := {} }
+
+/-- **The owner-lane delivery route of this pinned connection.** A pure accessor: it reads the connection's
+private environment and per-run bound context into the function fields of `PinnedConnRoute`. The `run` field
+validates the calling step's opaque firing-lane identity against the connection's recorded owner before
+delegating placement and settlement, through the connection's own environment, to `Pinned.placeOn`, and binds
+the fired owner-lane context into the `PinnedConn` handed to the body. -/
+def route (pc : PinnedConn) : PinnedConnRoute :=
+  let env := PinnedConn.envOf pc
+  { run := fun {α} body =>
+      Pinned.ofRun fun _ => do
+        PinnedConn.requireOwner pc "PinnedConn.route.run"
+        -- The body computation is wrapped so the fired owner-lane context of its first step is bound into the
+        -- `PinnedConn` the body is handed there, before that first step runs.
+        let bodyAsync : Task.EAsync IO.Error α :=
+          ⟨fun k ctx' => (body (PinnedConn.withBoundCtx pc (some ctx'))).step k ctx'⟩
+        -- Placement and settlement use this connection's own recorded environment, so a connection from another
+        -- connection episode always targets and settles through its own owner lane and stop verbs.
+        Pinned.run (Pinned.placeOn env.owner .strict bodyAsync) env
+    closedError := closedError
+    onStopItem := env.onStopItem
+    commitStop := env.commitStop
+    commitStopOwner := env.commitStopOwner
+    cancelStop := env.cancelStop
+    admissionPush := env.admissionPush
+    pinnedPush := env.pinnedPush
+    newOpCtx := fun push => do
+      let cancel ← Task.Cancel.new
+      pure (PinnedConn.buildOpCtx pc cancel push)
+    opCtx := fun cancel push => PinnedConn.buildOpCtx pc cancel push }
 
 end PinnedConn
 
