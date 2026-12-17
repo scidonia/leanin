@@ -175,6 +175,14 @@ nix develop -c bash bench/runtime.sh [options]
 bash bench/runtime.sh [options]
 ```
 
+The driver prepends `<repo-root>/.lake/build/lib` to `LD_LIBRARY_PATH` for every child `perfBench`
+invocation (preserving any existing value and leaving the caller's environment unchanged), for both
+the direct and `taskset` invocation paths, because a built binary may dynamically link
+`.lake/build/lib/libnetuv.so`. Running the built executable directly therefore needs
+`.lake/build/lib` on `LD_LIBRARY_PATH` when it links `libnetuv.so` (for example
+`LD_LIBRARY_PATH=.lake/build/lib .lake/build/bin/perfBench --scenario calibration --mode async`),
+or use `nix develop -c lake exe perfBench --scenario calibration --mode async`.
+
 Options and environment equivalents (CLI overrides the environment):
 
 | option | env | default | meaning |

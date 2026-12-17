@@ -386,12 +386,17 @@ emit_invocation() {
   local scenario="$1" mode="$2" repeat="$3"
   local args=(--scenario "$scenario" --mode "$mode" --iterations "$iterations" --repeat "$repeat")
   local status=0
+  local existing_lib_path="${LD_LIBRARY_PATH:-}"
+  local child_lib_path="$repo_root/.lake/build/lib"
+  if [[ -n "$existing_lib_path" ]]; then
+    child_lib_path="$child_lib_path:$existing_lib_path"
+  fi
   : >"$out_file"
   if [[ -n "$pin_cpus" ]]; then
-    taskset -c "$pin_cpus" "$binary_arg" "${args[@]}" >"$out_file"
+    LD_LIBRARY_PATH="$child_lib_path" taskset -c "$pin_cpus" "$binary_arg" "${args[@]}" >"$out_file"
     status=$?
   else
-    "$binary_arg" "${args[@]}" >"$out_file"
+    LD_LIBRARY_PATH="$child_lib_path" "$binary_arg" "${args[@]}" >"$out_file"
     status=$?
   fi
   if ((status != 0)); then
