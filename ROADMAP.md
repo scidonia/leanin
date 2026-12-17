@@ -317,6 +317,32 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "to": "A distinct single-producer/single-consumer lane handoff module provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, a separately stated slow path for full-queue parking/close/cancel/drain/ticket settlement, and integration through the common wake target without editing shared PinnedConn/executor/docs files; benchmarks compare hot path and full handoff with Home/Channel."
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#steering",
+      "reason": "Record B213 fixed-worker limits: no supported PMU cycles/instructions events on the worker; true separate-host echo remains open.",
+      "changes": [
+        {
+          "item": "B213",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "matched-worker peer executor rows state worker/carrier counts and client topology",
+            "carrier scaling and worker0 contention rows recorded on a fixed worker",
+            "per-stream dispatch inline/shared/mailbox variants and wake decomposition recorded",
+            "latency percentiles, perf-stat counters and separate-host echo recorded",
+            "bench/PROTOCOL.md and docs/PERFORMANCE.md updated with methods, raw records and limits"
+          ],
+          "to": [
+            "matched-worker peer executor rows state worker/carrier counts and client topology",
+            "carrier scaling and worker0 contention rows recorded on a fixed worker",
+            "per-stream dispatch inline/shared/mailbox variants and wake decomposition recorded",
+            "latency percentiles recorded; fixed-worker perf-stat attempted but the worker exposes no supported cycles/instructions PMU events (perf-failed, sidecars mark counters unavailable); same-host two-step echo recorded, true separate-host echo remains an open requirement",
+            "bench/PROTOCOL.md and docs/PERFORMANCE.md updated with methods, raw records and limits"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -500,7 +526,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "matched-worker peer executor rows state worker/carrier counts and client topology",
         "carrier scaling and worker0 contention rows recorded on a fixed worker",
         "per-stream dispatch inline/shared/mailbox variants and wake decomposition recorded",
-        "latency percentiles, perf-stat counters and separate-host echo recorded",
+        "latency percentiles recorded; fixed-worker perf-stat attempted but the worker exposes no supported cycles/instructions PMU events (perf-failed, sidecars mark counters unavailable); same-host two-step echo recorded, true separate-host echo remains an open requirement",
         "bench/PROTOCOL.md and docs/PERFORMANCE.md updated with methods, raw records and limits"
       ],
       "commit": "bench: expand executor, scaling, contention and dispatch coverage"
