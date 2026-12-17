@@ -1366,6 +1366,30 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "non-pinned shared delivery and cancellation/close behavior unchanged"
       ],
       "commit": "runtime: keep pinned connection awaited waiters on owner lane"
+    },
+    {
+      "id": "B219",
+      "title": "Fixed-worker rerun of handoff and native-sync campaign",
+      "outcome": "The B218 handoff-dispatch, handoff-matrix and native-sync measurements are rerun on a quiet fixed cloud worker of the B213 class with recorded commit, device, pinning, load and limits; fixed-worker records and sidecar are added under bench/results and docs/PERFORMANCE §14 while the local guanyin rows remain marked indicative; no perfstat claim is made where the worker PMU is unavailable.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/results/",
+        "docs/PERFORMANCE.md",
+        "bench/PROTOCOL.md",
+        "bench/dispatch.sh",
+        "LeanIn/Exe/PerfDispatch.lean"
+      ],
+      "overlap": "serialize",
+      "order": 15,
+      "overlapNote": "Re-measurement of merged B218 campaign; bench/results and docs/PERFORMANCE are exclusively this item while running.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "fixed-worker handoff-dispatch, handoff-matrix and native-sync raw streams recorded with commit/device/load/pinning",
+        "campaign sidecar and PERFORMANCE §14 added while preserving local guanyin rows as indicative",
+        "limits stated: no perfstat where PMU unavailable; single-repeat/measurement shape as recorded"
+      ],
+      "commit": "bench: rerun handoff and native-sync campaign on a fixed worker"
     }
   ]
 }
