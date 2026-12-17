@@ -4,6 +4,11 @@
 #
 # MH1 drives the post-I1 public Mpsc data surface: multi-producer per-producer FIFO, bounded batches,
 # in-flight accounting, full refusal, and empty observation.
+# MH2 drives blocking producer park and cancellation on a full data queue: cancel before admission,
+# wake on space, sole-wakee cancellation, and destroy release of parked producers.
+# MH3 drives the shared-to-pinned owner wake capability through HCORE WakeTarget: publication before arm,
+# arm before publication with coalescing, destroy wake, refused owner route with no shared fallback, and
+# attach refusals.
 # MH5 drives public Mpsc data ownership with a temporary native probe payload class: MT marking, retained
 # reference, refusal hand-back, take move, destroy tombstone, in-flight survival, and shell finalizer.
 #
@@ -11,13 +16,16 @@
 # outside this fixture and its Markdown page. Exit 0: selected scenario's relations hold; exit 1: the selected
 # scenario's own Then failed; exit 2: a setup failure before the Then (build/compile/link/run/watchdog,
 # absent/repeated/malformed record, or a failed staged premise/positive control); exit 3: base absence
-# observation on a tree whose Mpsc candidate sources are absent (separate absence-evidence and
-# detector-validity-control records).
+# observation (the full-absence mode for a tree with the candidate sources absent, or the post-I1 `base-i2`
+# mode for MH2/MH3 where the I1 surface is present and the I2 additions are absent).
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH1
+#   nix develop -c bash tests/mpsc-handoff-contract.sh MH2
+#   nix develop -c bash tests/mpsc-handoff-contract.sh MH3
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH5
 #   nix develop -c bash tests/mpsc-handoff-contract.sh base
+#   nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
 
 set -uo pipefail
 
@@ -47,9 +55,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-MH1 | MH5 | base) ;;
+MH1 | MH2 | MH3 | MH5 | base | base-i2) ;;
 *)
-  printf 'mh: setup error: usage: %s MH1|MH5|base\n' "$0" >&2
+  printf 'mh: setup error: usage: %s MH1|MH2|MH3|MH5|base|base-i2\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -372,7 +380,203 @@ LEAN
     "$lane_handoff_mpsc_matches" "$mpsc_control_matches" "$np_lane_mpsc_matches"
 }
 
+run_post_i1_base_observation() {
+  build_library
+
+  # --- role 1: absence evidence for the I2 additions on the post-I1 surface ---
+  cat >"$tmp/absence-mh2.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn.Runtime.LaneHandoff
+
+def probeMH2 (q : Mpsc) : IO Unit := do
+  let _ : LeanIn.Task.Async OfferOutcome := Mpsc.offer q (1 : Nat)
+  let _ : BaseIO UInt64 := Mpsc.dataWaiterCount q
+  pure ()
+LEAN
+  local mh2_absence_rc=0
+  if compile_detector "$tmp/absence-mh2.lean" "$tmp/absence-mh2.c" "$tmp/absence-mh2.log"; then
+    mh2_absence_rc=0
+  else
+    mh2_absence_rc=$?
+  fi
+  [ "$mh2_absence_rc" -ne 124 ] ||
+    setup_error "the MH2 post-I1 absence compile detector did not finish before the build watchdog"
+  [ "$mh2_absence_rc" -ne 0 ] ||
+    setup_error "the compile detector accepted Mpsc.offer and Mpsc.dataWaiterCount at the post-I1 base"
+  [ -s "$tmp/absence-mh2.log" ] ||
+    setup_error "the MH2 post-I1 absence compile detector refused the symbols but produced no diagnostic"
+
+  cat >"$tmp/absence-mh3.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn.Runtime.LaneHandoff
+
+def probeMH3 (q : Mpsc) : IO Unit := do
+  let _ : BaseIO Bool := Mpsc.ownerArmed q
+  let _ : BaseIO UInt64 := Mpsc.ownerWakeRefusedCount q
+  let _ : IO Unit := Mpsc.attachOwner q (WakeTarget.shared (fun _ => pure ()))
+  let _ : LeanIn.Task.Async OwnerReady := Mpsc.awaitOwner q
+  pure ()
+LEAN
+  local mh3_absence_rc=0
+  if compile_detector "$tmp/absence-mh3.lean" "$tmp/absence-mh3.c" "$tmp/absence-mh3.log"; then
+    mh3_absence_rc=0
+  else
+    mh3_absence_rc=$?
+  fi
+  [ "$mh3_absence_rc" -ne 124 ] ||
+    setup_error "the MH3 post-I1 absence compile detector did not finish before the build watchdog"
+  [ "$mh3_absence_rc" -ne 0 ] ||
+    setup_error "the compile detector accepted Mpsc.attachOwner, Mpsc.awaitOwner, ownerArmed, or ownerWakeRefusedCount at the post-I1 base"
+  [ -s "$tmp/absence-mh3.log" ] ||
+    setup_error "the MH3 post-I1 absence compile detector refused the symbols but produced no diagnostic"
+
+  local mpsc_present=0 mpsc_control_present=0 mpsc_native_present=0
+  [ -f LeanIn/Runtime/LaneHandoff/Mpsc.lean ] && mpsc_present=1
+  [ -f LeanIn/Runtime/LaneHandoff/MpscControl.lean ] && mpsc_control_present=1
+  [ -f c/lane_handoff_mpsc.c ] && mpsc_native_present=1
+
+  local mpsc_offer_matches data_waiter_matches mpsc_attach_matches mpsc_await_matches
+  local owner_refused_matches mpsc_armed_matches wake_target_in_mpsc_matches
+  mpsc_offer_matches="$(count_matches 'Mpsc.offer')"
+  data_waiter_matches="$(count_matches 'dataWaiterCount')"
+  mpsc_attach_matches="$(count_matches 'Mpsc.attachOwner')"
+  mpsc_await_matches="$(count_matches 'Mpsc.awaitOwner')"
+  owner_refused_matches="$(count_matches 'ownerWakeRefusedCount')"
+  mpsc_armed_matches="$(count_matches 'Mpsc.ownerArmed')"
+  wake_target_in_mpsc_matches="$(count_in_file 'WakeTarget' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+
+  [ "$mpsc_present" -eq 1 ] ||
+    setup_error "LeanIn/Runtime/LaneHandoff/Mpsc.lean is absent, so base-i2 is not the post-I1 observation"
+  [ "$mpsc_control_present" -eq 0 ] ||
+    setup_error "LeanIn/Runtime/LaneHandoff/MpscControl.lean is present, so base-i2 is not the post-I1/pre-I2 observation"
+  [ "$mpsc_native_present" -eq 1 ] ||
+    setup_error "c/lane_handoff_mpsc.c is absent, so base-i2 is not the post-I1 observation"
+  [ "$mpsc_offer_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found Mpsc.offer occurrences ($mpsc_offer_matches)"
+  [ "$data_waiter_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found dataWaiterCount occurrences ($data_waiter_matches)"
+  [ "$mpsc_attach_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found Mpsc.attachOwner occurrences ($mpsc_attach_matches)"
+  [ "$mpsc_await_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found Mpsc.awaitOwner occurrences ($mpsc_await_matches)"
+  [ "$owner_refused_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found ownerWakeRefusedCount occurrences ($owner_refused_matches)"
+  [ "$mpsc_armed_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found Mpsc.ownerArmed occurrences ($mpsc_armed_matches)"
+  [ "$wake_target_in_mpsc_matches" -eq 0 ] ||
+    setup_error "the post-I1 absence file detector found WakeTarget occurrences in Mpsc.lean ($wake_target_in_mpsc_matches)"
+
+  # --- role 2: same compile and file/grep detectors accept the post-I1 surface ---
+  cat >"$tmp/i1-surface.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn.Runtime.LaneHandoff
+
+def probeI1 : IO Unit := do
+  let q ← Mpsc.new 2 2
+  let _ ← Mpsc.tryOffer q (1 : Nat)
+  let _ ← Mpsc.takeDataBatch (α := Nat) q 1
+  let _ ← Mpsc.settleInFlight q 1
+  let _ ← Mpsc.dataCount q
+  let _ ← Mpsc.controlCount q
+  let _ ← Mpsc.inFlight q
+  Mpsc.destroy q
+  pure ()
+LEAN
+  local i1_control_rc=0
+  if compile_detector "$tmp/i1-surface.lean" "$tmp/i1-surface.c" "$tmp/i1-surface.log"; then
+    i1_control_rc=0
+  else
+    i1_control_rc=$?
+  fi
+  [ "$i1_control_rc" -ne 124 ] ||
+    setup_error "the post-I1 detector-validity compile control did not finish before the build watchdog"
+  [ "$i1_control_rc" -eq 0 ] ||
+    setup_error "the compile detector did not accept the post-I1 Mpsc surface" \
+      "$(tail -n 30 "$tmp/i1-surface.log")"
+  [ -s "$tmp/i1-surface.c" ] ||
+    setup_error "the post-I1 detector-validity compile control produced no C output"
+
+  local i1_new_matches i1_try_offer_matches i1_take_batch_matches i1_settle_matches
+  local i1_data_count_matches i1_control_count_matches i1_in_flight_matches i1_destroy_matches
+  local np_lane_mpsc_matches mpsc_lake_target_matches
+  i1_new_matches="$(count_in_file 'def new ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_try_offer_matches="$(count_in_file 'def tryOffer' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_take_batch_matches="$(count_in_file 'def takeDataBatch' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_settle_matches="$(count_in_file 'def settleInFlight' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_data_count_matches="$(count_in_file 'def dataCount' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_control_count_matches="$(count_in_file 'def controlCount' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_in_flight_matches="$(count_in_file 'def inFlight' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i1_destroy_matches="$(count_in_file 'def destroy' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  np_lane_mpsc_matches="$(count_matches 'np_lane_mpsc_')"
+  mpsc_lake_target_matches="$(count_in_file 'lane_handoff_mpsc' lakefile.lean)"
+
+  [ "$i1_new_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.new definition"
+  [ "$i1_try_offer_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.tryOffer definition"
+  [ "$i1_take_batch_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.takeDataBatch definition"
+  [ "$i1_settle_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.settleInFlight definition"
+  [ "$i1_data_count_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.dataCount definition"
+  [ "$i1_control_count_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.controlCount definition"
+  [ "$i1_in_flight_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.inFlight definition"
+  [ "$i1_destroy_matches" -gt 0 ] || setup_error "the file detector found no post-I1 Mpsc.destroy definition"
+  [ "$np_lane_mpsc_matches" -gt 0 ] || setup_error "the file detector found no np_lane_mpsc_ native symbol"
+  [ "$mpsc_lake_target_matches" -gt 0 ] || setup_error "lakefile.lean has no lane_handoff_mpsc target"
+
+  # --- equivalent exposure check under another name ---
+  local channel_matches parked_home_matches ticket_matches pinned_cell_matches wake_target_matches owner_wake_matches
+  channel_matches="$(count_matches 'Task.Sync.Channel')"
+  parked_home_matches="$(count_matches 'ParkedLane.Home')"
+  ticket_matches="$(count_matches 'Ticket')"
+  pinned_cell_matches="$(count_matches 'PinnedCell')"
+  wake_target_matches="$(count_matches 'WakeTarget')"
+  owner_wake_matches="$(count_matches 'ownerWake?')"
+
+  [ "$channel_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no Task.Sync.Channel surface"
+  [ "$parked_home_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no ParkedLane.Home surface"
+  [ "$ticket_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no Ticket surface"
+  [ "$pinned_cell_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no PinnedCell surface"
+  [ "$wake_target_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no WakeTarget surface"
+  [ "$owner_wake_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no ownerWake? surface"
+
+  printf 'mh|role=absence-evidence-post-i1|stage=post-i1|baseCommit=%s|mh2CompileRefused=1|mh3CompileRefused=1|mpscSourcePresent=%s|mpscControlSourcePresent=%s|mpscNativeSourcePresent=%s|mpscOfferMatches=%s|dataWaiterCountMatches=%s|mpscAttachOwnerMatches=%s|mpscAwaitOwnerMatches=%s|ownerWakeRefusedCountMatches=%s|mpscOwnerArmedMatches=%s|wakeTargetInMpscMatches=%s|done=1\n' \
+    "$base_commit" "$mpsc_present" "$mpsc_control_present" "$mpsc_native_present" \
+    "$mpsc_offer_matches" "$data_waiter_matches" "$mpsc_attach_matches" "$mpsc_await_matches" \
+    "$owner_refused_matches" "$mpsc_armed_matches" "$wake_target_in_mpsc_matches"
+  printf 'mh|role=detector-validity-control-post-i1|stage=post-i1|baseCommit=%s|i1CompileAccepted=1|mpscSourcePresent=%s|mpscNativeSourcePresent=%s|laneHandoffMpscTargetMatches=%s|newDefMatches=%s|tryOfferDefMatches=%s|takeDataBatchDefMatches=%s|settleInFlightDefMatches=%s|dataCountDefMatches=%s|controlCountDefMatches=%s|inFlightDefMatches=%s|destroyDefMatches=%s|npLaneMpscMatches=%s|done=1\n' \
+    "$base_commit" "$mpsc_present" "$mpsc_native_present" "$mpsc_lake_target_matches" \
+    "$i1_new_matches" "$i1_try_offer_matches" "$i1_take_batch_matches" "$i1_settle_matches" \
+    "$i1_data_count_matches" "$i1_control_count_matches" "$i1_in_flight_matches" "$i1_destroy_matches" \
+    "$np_lane_mpsc_matches"
+  printf 'mh|role=equivalent-exposure-check-post-i1|stage=post-i1|baseCommit=%s|taskSyncChannelMatches=%s|parkedLaneHomeMatches=%s|ticketMatches=%s|pinnedCellMatches=%s|wakeTargetMatches=%s|ownerWakeMatches=%s|mpscOfferMatches=%s|dataWaiterCountMatches=%s|mpscAttachOwnerMatches=%s|mpscAwaitOwnerMatches=%s|ownerWakeRefusedCountMatches=%s|mpscOwnerArmedMatches=%s|done=1\n' \
+    "$base_commit" "$channel_matches" "$parked_home_matches" "$ticket_matches" \
+    "$pinned_cell_matches" "$wake_target_matches" "$owner_wake_matches" \
+    "$mpsc_offer_matches" "$data_waiter_matches" "$mpsc_attach_matches" "$mpsc_await_matches" \
+    "$owner_refused_matches" "$mpsc_armed_matches"
+}
+
+if [ "$scenario" = base-i2 ]; then
+  if [ -z "$candidate_present" ]; then
+    setup_error "base-i2 requires the post-I1 Mpsc sources to be present; use base for a tree with no Mpsc candidate sources"
+  fi
+  run_post_i1_base_observation
+  exit 3
+fi
+
 if [ -z "$candidate_present" ]; then
+  case "$scenario" in
+  MH1 | MH5 | base) ;;
+  *)
+    setup_error "the full-absence base observation is for MH1/MH5/base; MH2/MH3 observe the post-I1 base with base-i2"
+    ;;
+  esac
   run_base_observation
   exit 3
 fi
@@ -1027,6 +1231,602 @@ check_mh5() {
 }
 
 # =====================================================================================================
+# MH2 — Blocking producer park and cancellation on full
+# =====================================================================================================
+
+mh2_source() {
+  cat >"$tmp/MpscHandoffMH2.lean" <<'LEAN'
+module
+
+import Std
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn
+open LeanIn.Runtime
+open LeanIn.Runtime.LaneHandoff
+
+namespace MpscHandoffMH2
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def u (x : UInt64) : String := toString x.toNat
+
+private def seqText (xs : List Nat) : String :=
+  if xs.isEmpty then "none" else String.intercalate "," (xs.map toString)
+
+private def offerText : OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+private inductive ProducerResult where
+  | offer (o : OfferOutcome)
+  | cancelled
+
+private def producerText : ProducerResult → String
+  | .offer o => offerText o
+  | .cancelled => "cancelled"
+
+private partial def waitTaskResult {α : Type} (t : LeanIn.Task.Task α) (fuel : Nat) : IO α := do
+  match ← LeanIn.Task.Join.value? t.cell with
+  | some v => pure v
+  | none =>
+    if fuel == 0 then
+      throw (IO.userError "mh2: a producer task did not settle within the bound")
+    else
+      IO.sleep 1
+      waitTaskResult t (fuel - 1)
+
+private partial def waitWaiterAtLeast (q : @& Mpsc) (want : UInt64) (fuel : Nat) : IO UInt64 := do
+  let n ← Mpsc.dataWaiterCount q
+  if n >= want then pure n
+  else if fuel == 0 then
+    throw (IO.userError s!"mh2: dataWaiterCount did not reach {want} within the bound (last {n})")
+  else
+    IO.sleep 1
+    waitWaiterAtLeast q want (fuel - 1)
+
+private partial def waitWaiterZero (q : @& Mpsc) (fuel : Nat) : IO UInt64 := do
+  let n ← Mpsc.dataWaiterCount q
+  if n == 0 then pure 0
+  else if fuel == 0 then pure n
+  else
+    IO.sleep 1
+    waitWaiterZero q (fuel - 1)
+
+private def offerBlocking (q : @& Mpsc) (v : Nat) : LeanIn.Task.Async ProducerResult := do
+  let o ← Mpsc.offer q v
+  return .offer o
+
+private def takeBatch (q : @& Mpsc) (max : Nat) : IO (String × List Nat) := do
+  match ← Mpsc.takeDataBatch (α := Nat) q max with
+  | .batch items => pure ("batch", items)
+  | .empty => pure ("empty", [])
+  | .closed => pure ("closed", [])
+
+private def ownerBody (e : Runtime.Executor 256) : IO String := do
+  let q1 ← Mpsc.new 2 2
+  let _ ← Mpsc.tryOffer q1 (10 : Nat)
+  let _ ← Mpsc.tryOffer q1 (20 : Nat)
+  let h1 ← Runtime.spawnShared e (offerBlocking q1 30)
+  let cancelParkedCount ← waitWaiterAtLeast q1 1 60000
+  LeanIn.Task.Task.cancel h1 (Runtime.sharedPush e) .cancelled
+  let cancelRes ← waitTaskResult h1 60000
+  let _ ← waitWaiterZero q1 60000
+  let cancelDataCount ← Mpsc.dataCount q1
+  let (_, cancelDrained) ← takeBatch q1 8
+  let _ ← Mpsc.settleInFlight q1 2
+
+  let q2 ← Mpsc.new 2 2
+  let _ ← Mpsc.tryOffer q2 (40 : Nat)
+  let _ ← Mpsc.tryOffer q2 (50 : Nat)
+  let h2 ← Runtime.spawnShared e (offerBlocking q2 60)
+  let wakeParkedCount ← waitWaiterAtLeast q2 1 60000
+  let (_, _firstTake) ← takeBatch q2 1
+  let _ ← Mpsc.settleInFlight q2 1
+  let wakeRes ← waitTaskResult h2 60000
+  let wakeWaiterAfter ← Mpsc.dataWaiterCount q2
+  let (_, wakeDrained) ← takeBatch q2 8
+  let _ ← Mpsc.settleInFlight q2 wakeDrained.length
+
+  let q3 ← Mpsc.new 1 2
+  let _ ← Mpsc.tryOffer q3 (70 : Nat)
+  let h3 ← Runtime.spawnShared e (offerBlocking q3 80)
+  let soleParkedCount ← waitWaiterAtLeast q3 1 60000
+  LeanIn.Task.Task.cancel h3 (Runtime.sharedPush e) .cancelled
+  let soleCancelRes ← waitTaskResult h3 60000
+  let _ ← waitWaiterZero q3 60000
+  let (soleTakeOutcome, soleTakeItems) ← takeBatch q3 8
+  let _ ← Mpsc.settleInFlight q3 1
+  let soleNewOutcome ← Mpsc.tryOffer q3 (90 : Nat)
+  let (_, soleDrained) ← takeBatch q3 8
+  let _ ← Mpsc.settleInFlight q3 soleDrained.length
+  let soleCanceledSeen := ((soleTakeItems ++ soleDrained).filter (fun v => v == 80)).length
+
+  let q4 ← Mpsc.new 1 2
+  let _ ← Mpsc.tryOffer q4 (100 : Nat)
+  let h4 ← Runtime.spawnShared e (offerBlocking q4 110)
+  let destroyParkedCount ← waitWaiterAtLeast q4 1 60000
+  Mpsc.destroy q4
+  let destroyRes ← waitTaskResult h4 60000
+  let destroyWaiterAfter ← waitWaiterZero q4 60000
+  let destroyLateOutcome ← Mpsc.tryOffer q4 (120 : Nat)
+  let countsBefore ← do
+    let dc ← Mpsc.dataCount q4
+    let inf ← Mpsc.inFlight q4
+    pure (dc, inf)
+  let destroySecond ←
+    try
+      Mpsc.destroy q4
+      let countsAfter ← do
+        let dc ← Mpsc.dataCount q4
+        let inf ← Mpsc.inFlight q4
+        pure (dc, inf)
+      pure (if countsBefore == countsAfter then "ok" else "bad")
+    catch _ => pure "bad"
+
+  return (s!"mh|scenario=MH2" ++
+    s!"|cancelParkedCount={u cancelParkedCount}|cancelOutcome={producerText cancelRes}" ++
+    s!"|cancelDataCount={u cancelDataCount}|cancelDrained={seqText cancelDrained}" ++
+    s!"|wakeParkedCount={u wakeParkedCount}|wakeOutcome={producerText wakeRes}" ++
+    s!"|wakeDrained={seqText wakeDrained}|wakeWaiterAfter={u wakeWaiterAfter}" ++
+    s!"|soleParkedCount={u soleParkedCount}|soleCancelOutcome={producerText soleCancelRes}" ++
+    s!"|soleTakeOutcome={soleTakeOutcome}|soleNewOutcome={offerText soleNewOutcome}" ++
+    s!"|soleDrained={seqText soleDrained}|soleCanceledSeen={toString soleCanceledSeen}" ++
+    s!"|destroyParkedCount={u destroyParkedCount}|destroyOutcome={producerText destroyRes}" ++
+    s!"|destroyWaiterAfter={u destroyWaiterAfter}|destroyLateOutcome={offerText destroyLateOutcome}" ++
+    s!"|destroySecond={destroySecond}|done=1")
+
+end MpscHandoffMH2
+
+public def main (_args : List String) : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let record ← Runtime.runFresh e (LeanIn.Task.Async.ofIO (MpscHandoffMH2.ownerBody e))
+  IO.println record
+  (← IO.getStdout).flush
+  carriers.stop
+  carriers.join
+  return 0
+LEAN
+}
+
+check_mh2() {
+  local rec="$1" key n
+  require_mh_fields "$rec" \
+    "scenario cancelParkedCount cancelOutcome cancelDataCount cancelDrained wakeParkedCount wakeOutcome wakeDrained wakeWaiterAfter soleParkedCount soleCancelOutcome soleTakeOutcome soleNewOutcome soleDrained soleCanceledSeen destroyParkedCount destroyOutcome destroyWaiterAfter destroyLateOutcome destroySecond done"
+  require_numeric_fields_except "$rec" \
+    scenario cancelOutcome wakeOutcome soleCancelOutcome soleTakeOutcome soleNewOutcome destroyOutcome destroyLateOutcome destroySecond \
+    cancelDrained wakeDrained soleDrained
+
+  require_one_of "$rec" cancelOutcome "accepted full closed cancelled"
+  require_one_of "$rec" wakeOutcome "accepted full closed"
+  require_one_of "$rec" soleCancelOutcome "accepted full closed cancelled"
+  require_one_of "$rec" soleTakeOutcome "batch empty closed"
+  require_one_of "$rec" soleNewOutcome "accepted full closed"
+  require_one_of "$rec" destroyOutcome "accepted full closed"
+  require_one_of "$rec" destroyLateOutcome "accepted full closed"
+  require_one_of "$rec" destroySecond "ok bad"
+
+  for key in cancelParkedCount wakeParkedCount soleParkedCount destroyParkedCount; do
+    n="$(field "$rec" "$key")" || setup_error "$scenario record has no single nonempty $key field" "record: [$rec]"
+    is_nat "$n" || setup_error "$scenario record field '$key' is not decimal" "record: [$rec]"
+    [ $((10#$n)) -ge 1 ] || setup_error "$scenario staged premise $key=$n, expected at least 1" "record: [$rec]"
+  done
+
+  check_fields "$rec" assert \
+    scenario=MH2 \
+    cancelOutcome=cancelled cancelDataCount=2 \
+    wakeOutcome=accepted wakeWaiterAfter=0 \
+    soleCancelOutcome=cancelled soleTakeOutcome=batch soleNewOutcome=accepted \
+    soleCanceledSeen=0 \
+    destroyOutcome=closed destroyWaiterAfter=0 destroyLateOutcome=closed destroySecond=ok \
+    done=1
+  seq_is "$rec" cancelDrained "10 20"
+  seq_is "$rec" wakeDrained "50 60"
+  seq_is "$rec" soleDrained "90"
+
+  printf 'mpsc-handoff-contract|MH2|parked=4|cancel=1|wake=accepted|sole=90|destroy=closed|done=1\n'
+}
+
+# =====================================================================================================
+# MH3 — Shared-to-pinned owner wake through WakeTarget, coalescing, and no lost wakeup
+# =====================================================================================================
+
+mh3_source() {
+  cat >"$tmp/MpscHandoffMH3.lean" <<'LEAN'
+module
+
+import Std
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn
+open LeanIn.Runtime
+open LeanIn.Runtime.LaneHandoff
+
+namespace MpscHandoffMH3
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def u (x : UInt64) : String := toString x.toNat
+
+private def seqText (xs : List Nat) : String :=
+  if xs.isEmpty then "none" else String.intercalate "," (xs.map toString)
+
+private def ownerReadyText : OwnerReady → String
+  | .work => "work"
+  | .sealed => "sealed"
+  | .closed => "closed"
+
+private inductive ProducerResult where
+  | offer (o : OfferOutcome)
+  | cancelled
+
+private structure RouteLog where
+  pushCount : Std.Mutex Nat
+  fallbackCount : Std.Mutex Nat
+  items : Std.Mutex (List LeanIn.Task.Item)
+
+private def newRouteLog : IO RouteLog := do
+  let pushCount ← Std.Mutex.new (0 : Nat)
+  let fallbackCount ← Std.Mutex.new (0 : Nat)
+  let items ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  pure { pushCount := pushCount, fallbackCount := fallbackCount, items := items }
+
+private def logPush (log : RouteLog) (item : LeanIn.Task.Item) : BaseIO Unit := do
+  log.pushCount.atomically do modify (fun n => n + 1)
+  log.items.atomically do modify (fun xs => xs ++ [item])
+
+private def logFallback (log : RouteLog) (item : LeanIn.Task.Item) : BaseIO Unit := do
+  let _ := item
+  log.fallbackCount.atomically do modify (fun n => n + 1)
+
+private def countingForwardPush (log : RouteLog)
+    (real : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission) :
+    LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission :=
+  fun item => do
+    logPush log item
+    real item
+
+private def delayingPush (log : RouteLog) :
+    LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission :=
+  fun item => do
+    logPush log item
+    pure .accepted
+
+private def refusingPush (log : RouteLog) :
+    LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission :=
+  fun item => do
+    logPush log item
+    pure .refused
+
+private def fallbackOf (log : RouteLog) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => logFallback log item
+
+private def pushCountOf (log : RouteLog) : IO Nat :=
+  log.pushCount.atomically do pure (← get)
+
+private def fallbackCountOf (log : RouteLog) : IO Nat :=
+  log.fallbackCount.atomically do pure (← get)
+
+private def recordedItems (log : RouteLog) : IO (List LeanIn.Task.Item) :=
+  log.items.atomically do pure (← get)
+
+private def readNatCell (cell : Std.Mutex Nat) : IO Nat :=
+  cell.atomically do pure (← get)
+
+private def setNatCell (cell : Std.Mutex Nat) (v : Nat) : IO Unit :=
+  cell.atomically do set v
+
+private partial def waitTaskResult {α : Type} (t : LeanIn.Task.Task α) (fuel : Nat) : IO α := do
+  match ← LeanIn.Task.Join.value? t.cell with
+  | some v => pure v
+  | none =>
+    if fuel == 0 then
+      throw (IO.userError "mh3: a producer task did not settle within the bound")
+    else
+      IO.sleep 1
+      waitTaskResult t (fuel - 1)
+
+private partial def waitArmedLoop (q : @& Mpsc) (fuel : Nat) : IO Bool := do
+  let a ← Mpsc.ownerArmed q
+  if a then pure true
+  else if fuel == 0 then pure false
+  else
+    IO.sleep 1
+    waitArmedLoop q (fuel - 1)
+
+private def ownerArmedNatIO (q : @& Mpsc) : IO Nat := do
+  let a ← Mpsc.ownerArmed q
+  pure (if a then 1 else 0)
+
+private def ownerWakeRefusedNatIO (q : @& Mpsc) : IO Nat := do
+  let n ← Mpsc.ownerWakeRefusedCount q
+  pure n.toNat
+
+private def tryOfferA {α : Type} (q : @& Mpsc) (item : α) : LeanIn.Task.Async OfferOutcome :=
+  ⟨fun k ctx => do
+      let o ← Mpsc.tryOffer q item
+      k o ctx⟩
+
+private def waitArmedA (q : @& Mpsc) (fuel : Nat) : LeanIn.Task.Async Bool :=
+  ⟨fun k ctx => do
+      let a ← waitArmedLoop q fuel
+      k a ctx⟩
+
+private def setCellA (cell : Std.Mutex Nat) (v : Nat) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+      setNatCell cell v
+      k () ctx⟩
+
+private def getLogItemsA (log : RouteLog) : LeanIn.Task.Async (List LeanIn.Task.Item) :=
+  ⟨fun k ctx => do
+      let xs ← recordedItems log
+      k xs ctx⟩
+
+private def pushRealA (real : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission)
+    (item : LeanIn.Task.Item) : LeanIn.Task.Async LeanIn.Sched.Executor.PinnedAdmission :=
+  ⟨fun k ctx => do
+      let r ← real item
+      k r ctx⟩
+
+private def destroyA (q : @& Mpsc) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+      Mpsc.destroy q
+      k () ctx⟩
+
+private def stopA (e : Runtime.Executor 256) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+      LeanIn.Sched.Executor.stop e
+      k () ctx⟩
+
+private def ioA {α : Type} (act : IO α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+      let v ← act
+      k v ctx⟩
+
+private def captureCtx : LeanIn.Task.Async LeanIn.Task.Ctx :=
+  ⟨fun k ctx => k ctx ctx⟩
+
+private def takeBatch (q : @& Mpsc) (max : Nat) : IO (String × List Nat) := do
+  match ← Mpsc.takeDataBatch (α := Nat) q max with
+  | .batch items => pure ("batch", items)
+  | .empty => pure ("empty", [])
+  | .closed => pure ("closed", [])
+
+private def settleIO (q : @& Mpsc) (n : Nat) : IO Unit := do
+  let _ ← Mpsc.settleInFlight q n
+  pure ()
+
+private def attemptSharedAttach (q : @& Mpsc) (log : RouteLog) : IO (Nat × Nat) := do
+  try
+    Mpsc.attachOwner q (WakeTarget.shared (fallbackOf log))
+    pure (0, 0)
+  catch err =>
+    let msg := toString err
+    let names :=
+      if msg.contains "owner route" && msg.contains "fallback" && msg.contains "never stored" then 1 else 0
+    pure (1, names)
+
+private def attemptDuplicateAttach (q : @& Mpsc) (log1 log2 : RouteLog) : IO (Nat × Nat) := do
+  Mpsc.attachOwner q (WakeTarget.owner (delayingPush log1) (fallbackOf log1))
+  try
+    Mpsc.attachOwner q (WakeTarget.owner (delayingPush log2) (fallbackOf log2))
+    pure (0, 0)
+  catch err =>
+    let msg := toString err
+    let names := if msg.contains "duplicate" && msg.contains "already attached" then 1 else 0
+    pure (1, names)
+
+private def preProducer (q : @& Mpsc) : LeanIn.Task.Async ProducerResult := do
+  let o ← Mpsc.offer q 101
+  return .offer o
+
+private def armProducer (q : @& Mpsc) (log : RouteLog) (armedObs : Std.Mutex Nat)
+    (real : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission) :
+    LeanIn.Task.Async (List OfferOutcome) := do
+  let armed ← waitArmedA q 60000
+  if armed then
+    let _ ← setCellA armedObs 1
+    let o1 ← tryOfferA q 201
+    let o2 ← tryOfferA q 202
+    let o3 ← tryOfferA q 203
+    let o4 ← tryOfferA q 204
+    let items ← getLogItemsA log
+    match items with
+    | item :: _ =>
+        let _ ← pushRealA real item
+        pure ()
+    | [] => pure ()
+    return [o1, o2, o3, o4]
+  else
+    return []
+
+private def destroyProducer (q : @& Mpsc) : LeanIn.Task.Async Unit := do
+  let armed ← waitArmedA q 60000
+  if armed then
+    let _ ← destroyA q
+    pure ()
+  else
+    pure ()
+
+private def refuseProducer (e : Runtime.Executor 256) (q : @& Mpsc) :
+    LeanIn.Task.Async Unit := do
+  let armed ← waitArmedA q 60000
+  if armed then
+    let _ ← Mpsc.offer q 301
+    let _ ← stopA e
+    pure ()
+  else
+    let _ ← stopA e
+    pure ()
+
+private def ownerProgram (e : Runtime.Executor 256) : LeanIn.Task.Async String := do
+  let ctx0 ← captureCtx
+  let target := WakeTarget.ofCtx ctx0
+  let attachRoute := if target.ownerPush.isSome then "ownerPush" else "absent"
+  let ownerWorker := match ctx0.worker? with
+    | some n => n
+    | none => 9999
+  let ownerToken := match ctx0.executorToken with
+    | some tok =>
+        if LeanIn.Sched.Executor.OwnerToken.same tok (LeanIn.Sched.Executor.ownerToken e) then
+          "matched"
+        else
+          "mismatch"
+    | none => "mismatch"
+  let realPush ← ioA
+    (match target.ownerPush with
+      | some push => pure push
+      | none => throw (IO.userError "mh3 setup: the owner context has no ownerPush"))
+
+  let logShared ← ioA newRouteLog
+  let qAttachShared ← ioA (Mpsc.new 2 2)
+  let (attachSharedRefused, attachSharedNamesRoute) ←
+    ioA (attemptSharedAttach qAttachShared logShared)
+  let logDup1 ← ioA newRouteLog
+  let logDup2 ← ioA newRouteLog
+  let qDup ← ioA (Mpsc.new 2 2)
+  let (attachDuplicateRefused, attachDuplicateNamesDuplicate) ←
+    ioA (attemptDuplicateAttach qDup logDup1 logDup2)
+
+  let qPre ← ioA (Mpsc.new 2 2)
+  let logPre ← ioA newRouteLog
+  let _ ← ioA (Mpsc.attachOwner qPre
+    (WakeTarget.owner (countingForwardPush logPre realPush) (fallbackOf logPre)))
+  let preArmArmedBefore ← ioA (ownerArmedNatIO qPre)
+  let hPre ← ioA (Runtime.spawnShared e (preProducer qPre))
+  let preRes ← ioA (waitTaskResult hPre 60000)
+  let preAccepted := match preRes with
+    | .offer .accepted => true
+    | _ => false
+  let preArmResult ← if preAccepted then
+      let r ← Mpsc.awaitOwner qPre
+      pure (ownerReadyText r)
+    else
+      pure "closed"
+  let preArmDrained ← if preAccepted then
+      let (_, items) ← ioA (takeBatch qPre 8)
+      let _ ← ioA (settleIO qPre items.length)
+      pure items
+    else
+      pure ([] : List Nat)
+  let preArmWakeCalls ← ioA (pushCountOf logPre)
+
+  let qArm ← ioA (Mpsc.new 4 2)
+  let logArm ← ioA newRouteLog
+  let armedObs ← ioA (Std.Mutex.new (0 : Nat))
+  let _ ← ioA (Mpsc.attachOwner qArm
+    (WakeTarget.owner (delayingPush logArm) (fallbackOf logArm)))
+  let _hArm ← ioA (Runtime.spawnShared e (armProducer qArm logArm armedObs realPush))
+  let _ ← Mpsc.awaitOwner qArm
+  let ctxAfter ← captureCtx
+  let armOwnerWorker := match ctxAfter.worker? with
+    | some n => n
+    | none => 9999
+  let armOwnerToken := match ctxAfter.executorToken, ctx0.executorToken with
+    | some a, some b =>
+        if LeanIn.Sched.Executor.OwnerToken.same a b then "matched" else "mismatch"
+    | _, _ => "mismatch"
+  let _ ← ioA (waitTaskResult _hArm 60000)
+  let armArmedBefore ← ioA (readNatCell armedObs)
+  let armPushCalls ← ioA (pushCountOf logArm)
+  let (_, armDrained) ← ioA (takeBatch qArm 8)
+  let _ ← ioA (settleIO qArm armDrained.length)
+
+  let qD ← ioA (Mpsc.new 2 2)
+  let logD ← ioA newRouteLog
+  let _ ← ioA (Mpsc.attachOwner qD
+    (WakeTarget.owner (countingForwardPush logD realPush) (fallbackOf logD)))
+  let hD ← ioA (Runtime.spawnShared e (destroyProducer qD))
+  let destroyOwner ← Mpsc.awaitOwner qD
+  let destroyOwnerResult := ownerReadyText destroyOwner
+  let _ ← ioA (waitTaskResult hD 60000)
+  let destroyWakeCalls ← ioA (pushCountOf logD)
+
+  let qR ← ioA (Mpsc.new 2 2)
+  let logR ← ioA newRouteLog
+  let _ ← ioA (Mpsc.attachOwner qR
+    (WakeTarget.owner (refusingPush logR) (fallbackOf logR)))
+  let _hR ← ioA (Runtime.spawnShared e (refuseProducer e qR))
+  let refusedOwner ← Mpsc.awaitOwner qR
+  let refusedOwnerResult := ownerReadyText refusedOwner
+  let refusedWakeCalls ← ioA (pushCountOf logR)
+  let refusedFallbackCalls ← ioA (fallbackCountOf logR)
+  let refusedCount ← ioA (ownerWakeRefusedNatIO qR)
+
+  return s!"mh|scenario=MH3" ++
+    s!"|ownerWorker={ownerWorker}|ownerToken={ownerToken}|attachRoute={attachRoute}" ++
+    s!"|preArmArmedBefore={preArmArmedBefore}|preArmWakeCalls={preArmWakeCalls}" ++
+    s!"|preArmResult={preArmResult}|preArmDrained={seqText preArmDrained}" ++
+    s!"|armArmedBefore={armArmedBefore}|armPushCalls={armPushCalls}" ++
+    s!"|armDrained={seqText armDrained}|armOwnerWorker={armOwnerWorker}|armOwnerToken={armOwnerToken}" ++
+    s!"|destroyWakeCalls={destroyWakeCalls}|destroyOwnerResult={destroyOwnerResult}" ++
+    s!"|refusedWakeCalls={refusedWakeCalls}|refusedFallbackCalls={refusedFallbackCalls}" ++
+    s!"|refusedCount={refusedCount}|refusedOwnerResult={refusedOwnerResult}" ++
+    s!"|attachSharedRefused={attachSharedRefused}|attachSharedNamesRoute={attachSharedNamesRoute}" ++
+    s!"|attachDuplicateRefused={attachDuplicateRefused}|attachDuplicateNamesDuplicate={attachDuplicateNamesDuplicate}" ++
+    s!"|done=1"
+
+end MpscHandoffMH3
+
+public def main (_args : List String) : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let record ← Runtime.runFresh e (MpscHandoffMH3.ownerProgram e)
+  IO.println record
+  (← IO.getStdout).flush
+  carriers.stop
+  carriers.join
+  return 0
+LEAN
+}
+
+check_mh3() {
+  local rec="$1"
+  require_mh_fields "$rec" \
+    "scenario ownerWorker ownerToken attachRoute preArmArmedBefore preArmWakeCalls preArmResult preArmDrained armArmedBefore armPushCalls armDrained armOwnerWorker armOwnerToken destroyWakeCalls destroyOwnerResult refusedWakeCalls refusedFallbackCalls refusedCount refusedOwnerResult attachSharedRefused attachSharedNamesRoute attachDuplicateRefused attachDuplicateNamesDuplicate done"
+  require_numeric_fields_except "$rec" \
+    scenario ownerWorker preArmArmedBefore preArmWakeCalls armArmedBefore armPushCalls armOwnerWorker destroyWakeCalls refusedWakeCalls refusedFallbackCalls refusedCount attachSharedRefused attachSharedNamesRoute attachDuplicateRefused attachDuplicateNamesDuplicate done \
+    ownerToken attachRoute preArmResult preArmDrained armDrained armOwnerToken destroyOwnerResult refusedOwnerResult
+
+  require_one_of "$rec" ownerToken "matched mismatch"
+  require_one_of "$rec" attachRoute "ownerPush absent"
+  require_one_of "$rec" preArmResult "work sealed closed"
+  require_one_of "$rec" armOwnerToken "matched mismatch"
+  require_one_of "$rec" destroyOwnerResult "work sealed closed"
+  require_one_of "$rec" refusedOwnerResult "work sealed closed"
+  require_one_of "$rec" attachSharedRefused "0 1"
+  require_one_of "$rec" attachSharedNamesRoute "0 1"
+  require_one_of "$rec" attachDuplicateRefused "0 1"
+  require_one_of "$rec" attachDuplicateNamesDuplicate "0 1"
+
+  check_fields "$rec" premise \
+    ownerWorker=0 ownerToken=matched attachRoute=ownerPush \
+    preArmArmedBefore=0 armArmedBefore=1
+
+  check_fields "$rec" assert \
+    scenario=MH3 \
+    preArmWakeCalls=0 preArmResult=work \
+    armPushCalls=1 armOwnerWorker=0 armOwnerToken=matched \
+    destroyWakeCalls=1 destroyOwnerResult=closed \
+    refusedWakeCalls=1 refusedFallbackCalls=0 refusedCount=1 refusedOwnerResult=closed \
+    attachSharedRefused=1 attachSharedNamesRoute=1 \
+    attachDuplicateRefused=1 attachDuplicateNamesDuplicate=1 \
+    done=1
+  seq_is "$rec" preArmDrained "101"
+  seq_is "$rec" armDrained "201 202 203 204"
+
+  printf 'mpsc-handoff-contract|MH3|wake=coalesced|owner=worker0|noFallback=1|done=1\n'
+}
+
+# =====================================================================================================
 # Dispatch
 # =====================================================================================================
 
@@ -1036,6 +1836,18 @@ MH1)
   build_caller MpscHandoffMH1 "$tmp/mpscHandoffMH1" no
   rec="$(run_caller "$tmp/mpscHandoffMH1" MH1)"
   check_mh1 "$rec"
+  ;;
+MH2)
+  mh2_source
+  build_caller MpscHandoffMH2 "$tmp/mpscHandoffMH2" no
+  rec="$(run_caller "$tmp/mpscHandoffMH2" MH2)"
+  check_mh2 "$rec"
+  ;;
+MH3)
+  mh3_source
+  build_caller MpscHandoffMH3 "$tmp/mpscHandoffMH3" no
+  rec="$(run_caller "$tmp/mpscHandoffMH3" MH3)"
+  check_mh3 "$rec"
   ;;
 MH5)
   mh5_source

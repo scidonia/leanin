@@ -214,7 +214,7 @@ static lean_object *lane_mpsc_take_slot(lean_object *slots, uint64_t index) {
 
 /* Owner data take. Under the mutex it checks destroyed/sealed/empty, snapshots `head`, computes the reserved
    count, and sets `data_take_active` without advancing `head`; after unlocking it moves each reserved slot out
-   and builds the FIFO List; it then reacquires once to advance `head`, add the count to `in_flight`, clear the
+   and builds the FIFO List; it then reacquires once to advance `head`, add the moved items to `in_flight`, clear the
    active flag, and claim a deferred destroy drain. All Lean allocation and decrement happens outside the mutex.
    Boxed BatchOutcome: tag 0 batch(field 0 non-empty FIFO List), tag 1 scalar empty, tag 2 scalar closed. */
 LEAN_EXPORT lean_object *np_lane_mpsc_take_data_batch(b_lean_obj_arg q_arg, uint64_t max) {
@@ -292,20 +292,25 @@ LEAN_EXPORT uint64_t np_lane_mpsc_settle_in_flight(b_lean_obj_arg q_arg, uint64_
   return remaining;
 }
 
-/* Idempotent destroy tombstone. Under the mutex sets destroyed and both seals and clears armed. If neither
-   ring has an active reserved take, it claims the drain and advances both heads to their tails; it then calls
-   HCORE destroy on both SlotTables outside the mutex. If a take is active, it defers: the completing take
-   observes the tombstone under the mutex and claims the drain when both rings are inactive. Repeated calls
-   drop nothing. */
-LEAN_EXPORT lean_object *np_lane_mpsc_destroy(b_lean_obj_arg q_arg) {
+/* Idempotent destroy tombstone. Under the mutex sets destroyed and both seals and clears armed, reporting 1
+   when an arm bit was consumed (an owner wake is owed, so a parked owner is released rather than stranded) and
+   0 otherwise. If neither ring has an active reserved take, it claims the drain and advances both heads to their
+   tails; it then calls HCORE destroy on both SlotTables outside the mutex. If a take is active, it defers: the
+   completing take observes the tombstone under the mutex and claims the drain when both rings are inactive.
+   Repeated calls drop nothing and report 0. */
+LEAN_EXPORT uint64_t np_lane_mpsc_destroy(b_lean_obj_arg q_arg) {
   lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
   bool drain = false;
+  uint64_t wake = 0;
   pthread_mutex_lock(&m->lock);
   if (!m->destroyed) {
     m->destroyed = 1;
     m->data_sealed = 1;
     m->control_sealed = 1;
-    m->armed = 0;
+    if (m->armed) {
+      m->armed = 0;
+      wake = 1;
+    }
     if (!m->data_take_active && !m->control_take_active) {
       m->data_head = m->data_tail;
       m->control_head = m->control_tail;
@@ -320,7 +325,7 @@ LEAN_EXPORT lean_object *np_lane_mpsc_destroy(b_lean_obj_arg q_arg) {
     np_lane_slot_destroy(m->data_slots);
     np_lane_slot_destroy(m->control_slots);
   }
-  return lean_box(0);
+  return wake;
 }
 
 /* Arm the owner wake bit: 1 ready (work/seal/closed visible, do not arm), 2 already armed, 0 armed now. */
@@ -371,6 +376,32 @@ LEAN_EXPORT uint64_t np_lane_mpsc_in_flight(b_lean_obj_arg q_arg) {
   uint64_t count = m->in_flight;
   pthread_mutex_unlock(&m->lock);
   return count;
+}
+
+/* Read-only data admission/capacity probe: 0 closed/destroyed, 1 full, 2 open with room. Under the same
+   coordinator mutex as publication so a producer's final admission check under its waiter-list lock cannot
+   miss a concurrent take or destroy. No allocation, decrement, or HCORE call. */
+LEAN_EXPORT uint64_t np_lane_mpsc_data_offer_probe(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint64_t result;
+  if (m->destroyed || m->data_sealed) {
+    result = 0;
+  } else if (m->data_tail - m->data_head >= m->data_capacity) {
+    result = 1;
+  } else {
+    result = 2;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return result;
+}
+
+LEAN_EXPORT uint64_t np_lane_mpsc_destroyed(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint64_t destroyed = m->destroyed ? 1 : 0;
+  pthread_mutex_unlock(&m->lock);
+  return destroyed;
 }
 
 LEAN_EXPORT uint64_t np_lane_mpsc_armed(b_lean_obj_arg q_arg) {

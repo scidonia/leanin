@@ -1,18 +1,22 @@
 # The bounded MPSC handoff data queue — multi-producer FIFO, batch accounting, and native ownership
 
-This contract pins the public promises of the post-I1 data surface of `LeanIn.Runtime.LaneHandoff.Mpsc` and
-its native coordinator support in `c/lane_handoff_mpsc.c`. The public queue is an opaque wrapper behind a
-private implementation and exposes only `Mpsc.new`, `Mpsc.tryOffer`, `Mpsc.takeDataBatch`,
-`Mpsc.settleInFlight`, `Mpsc.destroy`, and the read-only scalar observations `dataCount`, `controlCount`, and
-`inFlight` (with the public `OfferOutcome`, `BatchOutcome`, `OwnerReady`, and `FinishOutcome` types).
+This contract pins the public promises of the post-I1 and post-I2 data surface of
+`LeanIn.Runtime.LaneHandoff.Mpsc` and its native coordinator support in `c/lane_handoff_mpsc.c`. The public
+queue is an opaque wrapper behind a private implementation and exposes only `Mpsc.new`, `Mpsc.tryOffer`,
+`Mpsc.takeDataBatch`, `Mpsc.settleInFlight`, `Mpsc.destroy`, the read-only scalar observations `dataCount`,
+`controlCount`, and `inFlight` (with the public `OfferOutcome`, `BatchOutcome`, `OwnerReady`, and
+`FinishOutcome` types), and the I2 additions `Mpsc.offer`, `Mpsc.attachOwner`, `Mpsc.awaitOwner`,
+`Mpsc.ownerArmed`, `Mpsc.ownerWakeRefusedCount`, and `Mpsc.dataWaiterCount`. `takeDataBatch` and `destroy` are
+`IO` actions at I2.
 
 Every scenario acts at a public boundary. MH1 compiles and runs a temporary Lean caller importing
 `LeanIn.Runtime.LaneHandoff.Mpsc` and exercises multi-producer per-producer FIFO, bounded batches, in-flight
-accounting, full refusal, and empty observation. MH5 compiles the same public module together with a temporary
-native probe payload class generated under the fixture's temporary directory; the probe observes only a
-payload's own tag, MT flag, reference count, and finalizer count, never a `SlotTable` internal. No scenario reads
-source text, a private field, or a native pointer, and no scenario reaches a network service, a language model,
-or a live clock.
+accounting, full refusal, and empty observation. MH2 exercises blocking producer park and cancellation on a
+full data queue. MH3 exercises the shared-to-pinned owner wake capability through HCORE `WakeTarget`. MH5
+compiles the same public module together with a temporary native probe payload class generated under the
+fixture's temporary directory; the probe observes only a payload's own tag, MT flag, reference count, and
+finalizer count, never a `SlotTable` internal. No scenario reads source text, a private field, or a native
+pointer, and no scenario reaches a network service, a language model, or a live clock.
 
 ## Command
 
@@ -20,7 +24,11 @@ Run one scenario from the repository root through the development shell:
 
 ```bash
 nix develop -c bash tests/mpsc-handoff-contract.sh MH1
+nix develop -c bash tests/mpsc-handoff-contract.sh MH2
+nix develop -c bash tests/mpsc-handoff-contract.sh MH3
 nix develop -c bash tests/mpsc-handoff-contract.sh MH5
+nix develop -c bash tests/mpsc-handoff-contract.sh base
+nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
 ```
 
 The setup step builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, and `lane_handoff_mpsc`
@@ -37,17 +45,27 @@ Lean caller, the temporary native probe source and object, and every log live un
 removed on exit; no tracked file is written outside the two contract files. Each invocation runs one caller once
 and does not run the wider suite.
 
-### Base absence observation
+### Base absence observations
 
 When `LeanIn/Runtime/LaneHandoff/Mpsc.lean` or `c/lane_handoff_mpsc.c` is absent, for example on the base
-revision `76c0340` in an isolated throwaway copy, the fixture runs its base absence observation instead of a
-scenario. The selector `base` is accepted for this mode; the valid scenario selectors also keep the observation
-mode when the candidate sources are absent. The fixture builds `LeanIn:static`, `netuv`, `pinned_cell`, and
-`lane_handoff_common`, runs the compile and file/grep detectors described in the base-observation roles, prints
-the separate `mh|role=...` records, and exits `3`. A check that the candidate sources are present but report
-absent, or that the existing-module control fails, is a setup failure (exit `2`), never a scenario result. In an
-archive copy without `.git`, set `MH_BASE_COMMIT` to the revision being observed; otherwise the fixture reads
-`git rev-parse HEAD`.
+revision `76c0340` in an isolated throwaway copy, the fixture runs the full-absence base observation instead of
+a scenario for the `base`, `MH1`, and `MH5` selectors. The selector `base` is accepted for this mode; `MH1` and
+`MH5` also keep the observation mode when the candidate sources are absent. `MH2` and `MH3` do not use this
+full-absence mode; they observe the post-I1 base with `base-i2` below. The fixture builds `LeanIn:static`,
+`netuv`, `pinned_cell`, and `lane_handoff_common`, runs the compile and file/grep detectors described in the
+base-observation roles, prints the separate `mh|role=...` records, and exits `3`. A check that the candidate
+sources are present but report absent, or that the existing-module control fails, is a setup failure (exit `2`),
+never a scenario result. In an archive copy without `.git`, set `MH_BASE_COMMIT` to the revision being observed;
+otherwise the fixture reads `git rev-parse HEAD`.
+
+When the post-I1 candidate sources are present but the I2 additions are absent, for example on the post-I1
+commit `c005f8d` in an isolated throwaway copy, run the separate selector `base-i2`. It records the MH2/MH3
+absence evidence on the I1 surface and exits `3`; it is not the `76c0340` full-absence mode. The fixture
+requires `LeanIn/Runtime/LaneHandoff/Mpsc.lean` and `c/lane_handoff_mpsc.c` present and
+`LeanIn/Runtime/LaneHandoff/MpscControl.lean` absent, builds `LeanIn:static`, `netuv`, `pinned_cell`,
+`lane_handoff_common`, and `lane_handoff_mpsc`, runs the post-I1 compile and file/grep detectors in separate
+named roles, prints the three `stage=post-i1` role records, and exits `3`. Run it from the repository root of the
+isolated archive with `MH_BASE_COMMIT` naming the observed post-I1 revision.
 
 The fixture never stages a cut or manufactures a failure. An absent boundary is reported by the base absence
 observation and its contract is accepted only when the same contract runs green on the final bytes.
@@ -59,11 +77,11 @@ observation and its contract is accepted only when the same contract runs green 
 | `0` | every relation of the selected scenario holds |
 | `1` | the selected scenario's own `Then` relation does not hold |
 | `2` | a setup failure before the scenario's `Then`: the library, archive, caller, or probe did not build, compile, or link; the caller exited nonzero; a record is absent, repeated, or malformed; a staged premise or same-run positive control did not hold; or the watchdog expired |
-| `3` | the base absence observation ran on a tree whose candidate sources are absent: the absence-evidence record, the detector-validity control record, and the equivalent-exposure check record are printed, and no scenario assertion is reported |
+| `3` | a base absence observation ran: for `base`/`MH1`/`MH5` on a tree whose candidate sources are absent, the `76c0340` absence-evidence, detector-validity-control, and equivalent-exposure-check records are printed; for `base-i2` on the post-I1 surface, the three `stage=post-i1` role records are printed. No scenario assertion is reported |
 
 Exit `2` is never a check result: the run did not reach the scenario's own `Then`. A compile, link, run,
 watchdog, or positive-control failure is named as a setup failure and never reported as an assertion failure.
-Exit `3` is the base absence observation, not a scenario red and not a setup failure.
+Exit `3` is a base absence observation (full-absence or post-I1), not a scenario red and not a setup failure.
 
 ## Records and parsing
 
@@ -102,6 +120,30 @@ The base observation runs the same detectors in two separately named roles, plus
   and zero matches for `LaneHandoff.Mpsc`, `MpscControl`, and `np_lane_mpsc_`, establishing that no base surface
   exposes the intended boundary under another name. No reconstructed cut or waiver applies; the approved
   contract must be pinned and green on the final bytes.
+
+### Post-I1 base-observation roles (`base-i2`, for MH2/MH3 at `c005f8d`)
+
+- **Absence evidence (role 1).** The same compile detector refuses a temporary caller referencing
+  `Mpsc.offer`/`Mpsc.dataWaiterCount` and a second temporary caller referencing `Mpsc.ownerArmed`,
+  `Mpsc.ownerWakeRefusedCount`, `Mpsc.attachOwner`, and `Mpsc.awaitOwner`; the file detector finds
+  `LeanIn/Runtime/LaneHandoff/Mpsc.lean` and `c/lane_handoff_mpsc.c` present and `MpscControl.lean` absent; and
+  `grep` over `LeanIn/` and `c/` finds zero matches for `Mpsc.offer`, `dataWaiterCount`, `Mpsc.attachOwner`,
+  `Mpsc.awaitOwner`, `ownerWakeRefusedCount`, and `Mpsc.ownerArmed`, with zero `WakeTarget` uses in `Mpsc.lean`.
+  The separate `mh|role=absence-evidence-post-i1|stage=post-i1|...` record carries the refusal and zero-count
+  fields.
+- **Detector-validity control (role 2).** The same compile detector accepts a caller using the post-I1 surface
+  `Mpsc.new`/`Mpsc.tryOffer`/`Mpsc.takeDataBatch`/`Mpsc.settleInFlight`/`Mpsc.dataCount`/`Mpsc.controlCount`/
+  `Mpsc.inFlight`/`Mpsc.destroy`; the same file/grep detector finds those definitions, `np_lane_mpsc_`, and the
+  `lane_handoff_mpsc` lakefile target. The `mh|role=detector-validity-control-post-i1|stage=post-i1|...` record
+  proves the detector distinguishes absent from present on the post-I1 tree.
+- **Equivalent exposure under another name.** At `c005f8d`, positive grep matches over `LeanIn/` and `c/`
+  confirm the existing `Task.Sync.Channel`, `ParkedLane.Home`/`Ticket`, `PinnedCell`, `Core.WakeTarget`, and
+  `Task.Ctx.ownerWake?` surfaces; none provides an equivalent bounded ticketless MPSC blocking producer
+  park/cancel or a strict queue-owned durable owner-wake capability (the existing route is fallback-permitting
+  and not queue-owned). The same zero counts for the I2 additions establish no base surface exposes the intended
+  boundary under another name. The `mh|role=equivalent-exposure-check-post-i1|stage=post-i1|...` record carries
+  the positive surface counts and the zero I2-symbol counts. No reconstructed cut or waiver applies; the
+  approved contract must be pinned and green on the final bytes.
 
 ### MH1 — Multi-producer per-producer FIFO and ticketless hot path
 
@@ -168,6 +210,143 @@ lakefile target. Detector-validity control (role 2) is the same compile detector
 `lakefile.lean` carrying `lane_handoff_common`. Equivalent exposure: `ParkedLane.Home`/`Channel`/`PinnedCell`/
 `Core.WakeTarget`/`Task.Ctx.ownerWake?` expose no equivalent ticketless bounded MPSC dispatch with a control
 lane and strict owner wake.
+
+### MH2 — Blocking producer park and cancellation on full
+
+**Actor.** Producer tasks using `Mpsc.offer` and one owner consumer using `Mpsc.takeDataBatch`,
+`Mpsc.settleInFlight`, and `Mpsc.destroy` on a metered executor (owner on worker 0 through
+`Runtime.runFresh`; producer tasks on a shared carrier via `Runtime.spawnShared` and
+`Runtime.startCarriersFrom`).
+
+**Boundary.** The exact post-I2 public surface: `Mpsc.offer`, `Mpsc.tryOffer`, `Mpsc.takeDataBatch`,
+`Mpsc.settleInFlight`, `Mpsc.dataCount`, `Mpsc.inFlight`, `Mpsc.dataWaiterCount`, `Mpsc.destroy`,
+`Task.Task.cancel`/`Task.Async`/`Task.Task` settlement, and task-layer `Join`/gate synchronization.
+`sealData`, `sealControl`, `finish`, `drainSettled`, `phase`, `MpscControl`, and owner wake/attach calls do not
+appear in MH2. Synchronization waits are watchdog-bounded reads of the public `dataWaiterCount` observation and
+task handles, never assertion timing.
+
+**Given.** Four independent capacity-2 data queues (`Mpsc.new 2 2`, control untouched) with accepted values;
+three parked producer tasks plus one destroy-parked producer.
+
+**When.** In one caller run:
+
+1. **Cancel before admission:** fill `q1` with `10,20`; start `offer q1 30`, wait until
+   `dataWaiterCount q1 >= 1` (`cancelParkedCount`), cancel the task, wait for its cancelled settlement; assert
+   `dataCount q1 = 2`, drained values are exactly `10,20` (no `30`), `dataWaiterCount q1 = 0`, and settle 2.
+2. **Wake on space:** fill `q2` with `40,50`; start `offer q2 60`, wait `dataWaiterCount q2 >= 1`
+   (`wakeParkedCount`); owner calls `takeDataBatch q2 1` (takes `40`) and settles 1; await producer task outcome
+   `.accepted`; drain remaining `q2` and settle; assert drained sequence is exactly `50,60`,
+   `wakeWaiterAfter = 0`.
+3. **Sole-wakee cancellation:** fill `q3` capacity 1 with `70`; start `offer q3 80`, wait
+   `dataWaiterCount q3 >= 1` (`soleParkedCount`); cancel task, wait cancelled and `dataWaiterCount q3 = 0`;
+   owner takes `70` and settles 1; a new `tryOffer q3 90` returns `.accepted` (no stranded slot), drain `q3`
+   gives exactly `90`, and the cancelled value `80` is observed absent (`soleCanceledSeen = 0`); settle 1.
+4. **Destroy release:** fill `q4` capacity 1 with `100`; start `offer q4 110`, wait `dataWaiterCount q4 >= 1`
+   (`destroyParkedCount`); call `Mpsc.destroy q4`, await producer task outcome `.closed`, assert
+   `dataWaiterCount q4 = 0`, late `tryOffer q4 120` returns `.closed`, and a repeated `Mpsc.destroy q4` succeeds
+   (`destroySecond = ok`) with counts unchanged.
+
+**Then.** Parse the one record and assert:
+
+- Staged premise counts `cancelParkedCount >= 1`, `wakeParkedCount >= 1`, `soleParkedCount >= 1`, and
+  `destroyParkedCount >= 1`.
+- `cancelOutcome = cancelled`, `cancelDataCount = 2`, `cancelDrained = 10,20`.
+- `wakeOutcome = accepted`, `wakeDrained = 50,60`, `wakeWaiterAfter = 0`.
+- `soleCancelOutcome = cancelled`, `soleTakeOutcome = batch`, `soleNewOutcome = accepted`,
+  `soleDrained = 90`, `soleCanceledSeen = 0`.
+- `destroyOutcome = closed`, `destroyWaiterAfter = 0`, `destroyLateOutcome = closed`, `destroySecond = ok`.
+- Every accepted value is accounted exactly once, cancelled/refused values never enter, and no slot is stranded
+  behind a cancelled sole wakee.
+
+**Why.** A full bounded queue must park the producer computation without blocking its carrier, cancel before
+admission without enqueuing, wake and retry after space is freed, leave no stranded slot when the sole wakee is
+cancelled, and release a parked producer with typed `.closed` on destroy.
+
+**Expected record.**
+
+```text
+mh|scenario=MH2|cancelParkedCount=...|cancelOutcome=cancelled|cancelDataCount=...|cancelDrained=...|wakeParkedCount=...|wakeOutcome=accepted|wakeDrained=...|wakeWaiterAfter=0|soleParkedCount=...|soleCancelOutcome=cancelled|soleTakeOutcome=batch|soleNewOutcome=accepted|soleDrained=...|soleCanceledSeen=0|destroyParkedCount=...|destroyOutcome=closed|destroyWaiterAfter=0|destroyLateOutcome=closed|destroySecond=ok|done=1
+```
+
+**Base-observation roles.** On the post-I1 base `c005f8d` via `base-i2`: role-1 absence evidence is the
+compile detector refusing a caller referencing `Mpsc.offer`/`Mpsc.dataWaiterCount` and file/grep zero matches
+for those symbols; role-2 detector-validity control is the same compile detector accepting the post-I1 surface
+(`Mpsc.new`/`tryOffer`/`takeDataBatch`/`settleInFlight`/`dataCount`/`controlCount`/`inFlight`/`destroy`) and
+file/grep finding them; equivalent exposure over `Task.Sync.Channel` blocking send/recv, `ParkedLane.Home.offer`
+ticket mailbox, `PinnedCell` foreign push, and `Core.WakeTarget` fallback route finds no equivalent bounded
+ticketless MPSC blocking producer park/cancel. Green on the post-I2 worktree. Mock shape: none external; gates
+are task-layer synchronization.
+
+### MH3 — Shared-to-pinned owner wake through `WakeTarget`, coalescing, and no lost wakeup
+
+**Actor.** One owner task on worker 0 of a metered two-worker executor (root driven by `Runtime.runFresh`,
+worker 0 owner lane, shared producer tasks on carrier 1 via `Runtime.spawnShared`/`Runtime.startCarriersFrom`)
+plus one shared producer task per subcase.
+
+**Boundary.** The exact post-I2 public surface: `Mpsc.attachOwner`, `Mpsc.awaitOwner`, `Mpsc.tryOffer`,
+`Mpsc.offer`, `Mpsc.ownerArmed`, `Mpsc.ownerWakeRefusedCount`, `Mpsc.takeDataBatch`, `Mpsc.settleInFlight`,
+`Mpsc.dataCount`, `Mpsc.destroy`, `Runtime.spawnShared`/`Runtime.startCarriersFrom`, `Sched.Executor.stop`,
+public `Task.Ctx.ownerWake?`/`executorToken`/`worker?` via `WakeTarget.ofCtx`; a fake `WakeTarget` wrapper
+around the real captured owner push and a counting fallback closure; no private fields or thread ids as worker
+identity; no seal/finish/phase/`MpscControl`.
+
+**Given.** The owner root captures `WakeTarget.ofCtx ctx` inside its runtime step, requires `ownerPush = some`
+and recorded worker 0, keeps the real push as the lane-forwarding route, and attaches a wrapper target whose
+push counts/records or delays/refuses items while the fallback increments a counter; producer tasks are
+shared/unpinned.
+
+**When.** In one run across dedicated queues:
+
+- **Publication before arm:** `qPre` attaches the counting wrapper; producer offers `101` while
+  `ownerArmed qPre = false`; assert permit accepted and wrapper push count 0; owner calls `awaitOwner qPre` and
+  gets `.work`, drains `[101]` and settles 1 (same-run control that an armed await produces a push appears
+  below).
+- **Arm before publication and coalescing:** `qArm` (capacity 4) attaches a delay wrapper; owner calls
+  `awaitOwner qArm` on an empty open queue and parks; producer waits until public `ownerArmed qArm = true`,
+  offers `201,202,203,204` while the wrapper records the wake item and returns `.accepted` without forwarding;
+  assert recorded wrapper push count is exactly 1; producer forwards that recorded item once to the real
+  captured owner push; owner resumes `.work`, drains exactly `201,202,203,204` and records actual
+  `Ctx.worker? = some 0` and executor-token match with the initial owner token.
+- **Destroy wakes armed owner:** `qD` attaches the counting wrapper with immediate real forwarding; owner awaits
+  empty open `qD` and parks; producer waits for `ownerArmed qD = true`, calls `Mpsc.destroy qD`; wrapper push
+  count increments once; owner `awaitOwner` returns `.closed` and settles no batch.
+- **Refused owner route never falls back:** `qR` attaches a wrapper whose push returns `.refused` for every item
+  and whose fallback increments; owner awaits empty open `qR` and parks; producer waits for `ownerArmed qR = true`
+  and offers `301` (accepted; wake owed); assert wrapper push count 1, fallback count 0,
+  `ownerWakeRefusedCount qR = 1`; producer calls public `Sched.Executor.stop e`; owner's parked await settles
+  `.closed` through its owner-stop registration.
+- **Attach refusals:** `attachOwner` with `WakeTarget.shared` (`ownerPush = none`) throws
+  `IO.Error.userError` naming the missing owner route/fallback not stored, and a second `attachOwner` on an
+  attached queue throws `IO.Error.userError` naming duplicate attach.
+
+**Then.** Parse the one record and assert: `ownerWorker = 0`, `ownerToken = matched`, `attachRoute = ownerPush`,
+`preArmArmedBefore = 0`, `preArmWakeCalls = 0`, `preArmResult = work`, `preArmDrained = 101`;
+`armArmedBefore = 1`, `armPushCalls = 1`, `armDrained = 201,202,203,204`, `armOwnerWorker = 0`,
+`armOwnerToken = matched`; `destroyWakeCalls = 1`, `destroyOwnerResult = closed`; `refusedWakeCalls = 1`,
+`refusedFallbackCalls = 0`, `refusedCount = 1`, `refusedOwnerResult = closed`; `attachSharedRefused = 1`,
+`attachSharedNamesRoute = 1`, `attachDuplicateRefused = 1`, `attachDuplicateNamesDuplicate = 1`. Item
+multiset/FIFO and owner worker/token hold; no fallback invocation occurs; a refused owner push is recorded, not
+silently dropped or routed to shared work.
+
+**Why.** A shared producer must wake the pinned owner through the captured strict `WakeTarget` route with
+durable coalescing, no lost wakeup on publication-before-arm or arm-before-publication, one wake obligation per
+armed interval, no shared fallback on refusal, and typed attach refusal for missing or duplicate routes.
+
+**Expected record.**
+
+```text
+mh|scenario=MH3|ownerWorker=0|ownerToken=matched|attachRoute=ownerPush|preArmArmedBefore=0|preArmWakeCalls=0|preArmResult=work|preArmDrained=101|armArmedBefore=1|armPushCalls=1|armDrained=201,202,203,204|armOwnerWorker=0|armOwnerToken=matched|destroyWakeCalls=1|destroyOwnerResult=closed|refusedWakeCalls=1|refusedFallbackCalls=0|refusedCount=1|refusedOwnerResult=closed|attachSharedRefused=1|attachSharedNamesRoute=1|attachDuplicateRefused=1|attachDuplicateNamesDuplicate=1|done=1
+```
+
+**Base-observation roles.** On the post-I1 base `c005f8d` via `base-i2`: role-1 absence evidence is the
+compile detector refusing a caller referencing `Mpsc.ownerArmed`/`Mpsc.ownerWakeRefusedCount`/
+`Mpsc.attachOwner`/`Mpsc.awaitOwner` and file/grep zero matches for those symbols plus zero `WakeTarget` uses
+in `Mpsc.lean`; role-2 detector-validity control is the same compile detector accepting the post-I1 surface and
+file/grep finding those I1 operations; equivalent exposure over `Task.Ctx.ownerWake?`/`Core.WakeTarget`
+(fallback-permitting route, no queue-owned durable arm/wake), `Task.Sync.Channel` owner wake,
+`ParkedLane.Home` lane wake, and `PinnedCell` finds no strict ticketless MPSC owner-wake capability. Green on
+the post-I2 worktree. Mock shape: fake owner push/fallback closures wrapping or replacing the real lane route;
+the real runtime is used only through public APIs.
 
 ### MH5 — Native ownership, MT marking, refusal, take, tombstone, and finalizer
 
