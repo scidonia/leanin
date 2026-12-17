@@ -589,6 +589,33 @@ and no automated benchmark cadence is introduced.
         "existing B213/B219 historical records remain unchanged"
       ],
       "commit": "bench: close the separate-host and perfstat measurement limits"
+    },
+    {
+      "id": "B230",
+      "title": "Fixed-worker 0.22-head echo and executor comparison vs Node/Tokio (#230)",
+      "outcome": "A fixed-worker campaign on a fresh quiet n4d-standard-8 worker measures the current 0.22 head's LeanIn-side echo cycles (local and same-host two-worker) and matched-worker executor suite against Node 24 and Tokio 1.54.2, with raw streams, sidecar and docs/PERFORMANCE rows recording commit/device/load/pinning/limits; historical B213/B222 records remain unchanged and no cross-machine ratio is claimed.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/results",
+        "docs/PERFORMANCE.md",
+        "bench/run.sh",
+        "bench/echo-client.py",
+        "bench/echo-client.rs",
+        "bench/echo-lean",
+        "bench/echo-node.js",
+        "bench/echo-tokio"
+      ],
+      "overlap": "advisory",
+      "order": 13,
+      "overlapNote": "Benchmark result/docs/echo-driver paths; shares bench/results and docs/PERFORMANCE.md with B213F/B222 under advisory merge and is otherwise distinct from compiler/contract work.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "fixed-worker 0.22-head echo local and same-host two-worker cycles plus matched-worker executor suite vs Node/Tokio recorded with raw streams and sidecar",
+        "measured commit, device, load, pinning, exact commands, Node/Tokio versions and limits recorded",
+        "docs/PERFORMANCE subsection added; B213/B222 historical records unchanged; worker deleted after campaign"
+      ],
+      "commit": "bench: measure fixed-worker 0.22 echo and executor comparison"
     }
   ]
 }
