@@ -21,6 +21,7 @@ public import LeanIn.Net.Tcp
 public import LeanIn.Net.Udp
 public import LeanIn.Net.Process
 public import LeanIn.Async.Service
+import LeanIn.Sched.LaneProvenance
 
 public section
 
@@ -21916,6 +21917,613 @@ private def laneHandoffMode (rest : List String) : IO UInt32 := do
 
 end LaneHandoffControls
 
+/-! ### Public-wake contract controls
+
+The test-only `--public-wake <case>` surface for `tests/public-wake-contract.md`. Each case prints one
+`record:publicwake|case=<PWCn>|...` line in the contract's exact field order; the shell fixture parses the
+fields and checks the relations. The control drives only public `LeanIn` operations, in-process gates and
+threads, and no live clock, network or model. -/
+
+private structure PwEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def pwEventNew : IO PwEvent := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def pwEventSignal (ev : PwEvent) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def pwEventWait (ev : PwEvent) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def pwCounterNew : IO (Std.Mutex Nat) := Std.Mutex.new 0
+
+private def pwCounterInc (c : Std.Mutex Nat) : IO Unit :=
+  c.atomically do modify (fun n => n + 1)
+
+private def pwCounterGet (c : Std.Mutex Nat) : IO Nat :=
+  c.atomically do return (← get)
+
+private def pwWaitTask (t : _root_.Task (Except IO.Error Unit)) : IO Unit := do
+  match ← IO.wait t with
+  | .ok () => pure ()
+  | .error e => throw e
+
+private partial def pwWaitParkedFuel {α : Type} [Inhabited α] {cap : Nat}
+    (e : Sched.Executor α cap) (fuel : Nat) : IO Unit := do
+  let snap ← e.snapshot
+  if snap.parked > 0 then pure ()
+  else if fuel == 0 then
+    throw (IO.userError "controls --public-wake: snapshot.parked stayed zero")
+  else
+    IO.sleep 0
+    pwWaitParkedFuel e (fuel - 1)
+
+private def pwWaitParked {α : Type} [Inhabited α] {cap : Nat}
+    (e : Sched.Executor α cap) : IO Unit :=
+  pwWaitParkedFuel e 60000
+
+private def pwOptionNatText : Option Nat → String
+  | some n => toString n
+  | none   => "none"
+
+private def pwOptionPresenceText {α : Type} : Option α → String
+  | some _ => "some"
+  | none   => "none"
+
+private def pwSendText : LeanIn.Task.Sync.SendResult → String
+  | .sent => "sent"
+  | .full => "full"
+  | .closed => "closed"
+
+private def pwRecvNatText : LeanIn.Task.Sync.RecvResult Nat → String
+  | .value v => toString v
+  | .empty => "empty"
+  | .closed => "closed"
+
+private def pwSortedNatText (xs : List Nat) : String :=
+  String.intercalate "," ((xs.mergeSort (· ≤ ·)).map toString)
+
+private def pwAdmissionText : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused => "refused"
+
+private def pwIoOutcome (act : IO Unit) : IO String := do
+  try
+    act
+    return "ok"
+  catch _ => return "error"
+
+private def pwCapacityZeroAttempt : IO (String × Nat) := do
+  try
+    let _ ← (LeanIn.Task.Sync.Channel.new Nat 0 : IO (LeanIn.Task.Sync.Channel Nat))
+    return ("ok", 0)
+  catch e =>
+    let names :=
+      match e with
+      | .userError msg => if (msg.splitOn "capacity 0").length > 1 then 1 else 0
+      | _ => 0
+    return ("error", names)
+
+/-- Spawn a gated child under public `Async.finally`, wait until it has resolved the started gate and
+parked in the blocking operation, cancel its handle with `"cancelled"`, and await its settlement. -/
+private def pwCancelable (gateCell : LeanIn.Task.Join Unit)
+    (body : LeanIn.Task.Async String) (fin : LeanIn.Task.Async Unit) :
+    LeanIn.Task.Async String := do
+  let gateToken ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+  let gateTask : LeanIn.Task.Task Unit := ⟨gateCell, gateToken⟩
+  let child ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      let push ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Join.resolve gateCell push ())
+      body)
+    fin)
+  let _ ← LeanIn.Task.Async.await gateTask
+  let push ← LeanIn.Task.Async.push
+  monadLift (LeanIn.Task.Task.cancel child push "cancelled")
+  LeanIn.Task.Async.await child
+
+private def pwPWC1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.Async Unit := do
+    let push ← LeanIn.Task.Async.push
+    let ch ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let ch2 ← monadLift (LeanIn.Task.Sync.Channel.new Nat 2 : IO (LeanIn.Task.Sync.Channel Nat))
+    let r1 ← monadLift (LeanIn.Task.Sync.Channel.trySend ch 7 push : IO LeanIn.Task.Sync.SendResult)
+    let r2 ← monadLift (LeanIn.Task.Sync.Channel.trySend ch 8 push : IO LeanIn.Task.Sync.SendResult)
+    let r3 ← monadLift (LeanIn.Task.Sync.Channel.tryRecv ch push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    let r4 ← monadLift (LeanIn.Task.Sync.Channel.tryRecv ch push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    monadLift (LeanIn.Task.Sync.Channel.close ch : IO Unit)
+    let closedSend ← LeanIn.Task.Sync.Channel.send ch 9
+    let closedTrySend ← monadLift (LeanIn.Task.Sync.Channel.trySend ch 9 push :
+      IO LeanIn.Task.Sync.SendResult)
+    let closedRecv ← LeanIn.Task.Sync.Channel.recv ch
+    let closedTryRecv ← monadLift (LeanIn.Task.Sync.Channel.tryRecv ch push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend ch2 5 push : IO LeanIn.Task.Sync.SendResult)
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend ch2 6 push : IO LeanIn.Task.Sync.SendResult)
+    monadLift (LeanIn.Task.Sync.Channel.close ch2 : IO Unit)
+    let drained ← LeanIn.Task.Sync.Channel.drain ch2
+    let drainThenRecv ← LeanIn.Task.Sync.Channel.recv ch2
+    let capResult ← monadLift pwCapacityZeroAttempt
+    let drainedSorted := drained.mergeSort (· ≤ ·)
+    line.set s!"record:publicwake|case=PWC1|trySent={pwSendText r1}|tryFull={pwSendText r2}|tryEmpty={pwRecvNatText r4}|bufferedValue={pwRecvNatText r3}|closedSend={pwSendText closedSend}|closedTrySend={pwSendText closedTrySend}|closedRecv={pwRecvNatText closedRecv}|closedTryRecv={pwRecvNatText closedTryRecv}|drainCount={drained.length}|drainValues={String.intercalate "," (drainedSorted.map toString)}|drainThenRecv={pwRecvNatText drainThenRecv}|capacityZero={capResult.1}|capacityZeroNamesCapacity={capResult.2}"
+  let _ ← Runtime.run e program
+  IO.println (← line.get)
+  return 0
+
+private def pwPWC2 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := Runtime.sharedPush e
+  let finRecv ← pwCounterNew
+  let finSend ← pwCounterNew
+  let finSem ← pwCounterNew
+  let finMutex ← pwCounterNew
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.Async Unit := do
+    let gateA ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let chA ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let chOutcome ← pwCancelable gateA
+      (do
+        let r ← LeanIn.Task.Sync.Channel.recv chA
+        pure (pwRecvNatText r))
+      (monadLift (pwCounterInc finRecv))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chA 7 push : IO LeanIn.Task.Sync.SendResult)
+    let chanAfter ← monadLift (LeanIn.Task.Sync.Channel.tryRecv chA push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    let gateB ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let chB ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chB 7 push : IO LeanIn.Task.Sync.SendResult)
+    let sendOutcome ← pwCancelable gateB
+      (do
+        let r ← LeanIn.Task.Sync.Channel.send chB 8
+        pure (pwSendText r))
+      (monadLift (pwCounterInc finSend))
+    let sendRecv1 ← monadLift (LeanIn.Task.Sync.Channel.tryRecv chB push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    let sendRecv2 ← monadLift (LeanIn.Task.Sync.Channel.tryRecv chB push :
+      IO (LeanIn.Task.Sync.RecvResult Nat))
+    let gateC ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let sem ← monadLift (LeanIn.Task.Sync.Semaphore.new 0 : IO LeanIn.Task.Sync.Semaphore)
+    let semOutcome ← pwCancelable gateC
+      (do
+        let _ ← LeanIn.Task.Sync.Semaphore.acquire sem
+        pure "acquired")
+      (monadLift (pwCounterInc finSem))
+    let pushC ← LeanIn.Task.Async.push
+    monadLift (LeanIn.Task.Sync.Semaphore.release sem pushC : IO Unit)
+    let semFree ← monadLift (LeanIn.Task.Sync.Semaphore.tryAcquire sem : IO Bool)
+    let gateD ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let mtx ← monadLift (LeanIn.Task.Sync.Mutex.new : IO LeanIn.Task.Sync.Mutex)
+    let _ ← LeanIn.Task.Sync.Mutex.lock mtx
+    let mutexOutcome ← pwCancelable gateD
+      (do
+        let _ ← LeanIn.Task.Sync.Mutex.lock mtx
+        pure "locked")
+      (monadLift (pwCounterInc finMutex))
+    let pushD ← LeanIn.Task.Async.push
+    monadLift (LeanIn.Task.Sync.Mutex.unlock mtx pushD : IO Unit)
+    let mutexFree ← monadLift (LeanIn.Task.Sync.Mutex.tryLock mtx : IO Bool)
+    let fRecv ← monadLift (pwCounterGet finRecv : IO Nat)
+    let fSend ← monadLift (pwCounterGet finSend : IO Nat)
+    let fSem ← monadLift (pwCounterGet finSem : IO Nat)
+    let fMutex ← monadLift (pwCounterGet finMutex : IO Nat)
+    let total := fRecv + fSend + fSem + fMutex
+    let outcomes := [chOutcome, sendOutcome, semOutcome, mutexOutcome]
+    let handleOutcome :=
+      if outcomes.all (fun s => s == "cancelled") then "cancelled"
+      else String.intercalate "," outcomes
+    let semRetained : Nat := if semFree then 1 else 0
+    let mutexRetained : Nat := if mutexFree then 1 else 0
+    line.set s!"record:publicwake|case=PWC2|channelSettled={chOutcome}|channelValueAfterCancel={pwRecvNatText chanAfter}|senderSettled={sendOutcome}|senderValueAfterCancel={pwRecvNatText sendRecv1}|senderAfterRecv={pwRecvNatText sendRecv2}|semSettled={semOutcome}|semPermitRetained={semRetained}|mutexSettled={mutexOutcome}|mutexPermitRetained={mutexRetained}|finalizerChannelRecv={fRecv}|finalizerChannelSend={fSend}|finalizerSem={fSem}|finalizerMutex={fMutex}|finalizerTotal={total}|handleOutcome={handleOutcome}"
+  let _ ← Runtime.run e program
+  IO.println (← line.get)
+  return 0
+
+private def pwPWC3 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e 0)
+  let wakes ← IO.mkRef (0 : Nat)
+  e.setCarrierWake (wakes.modify (· + 1))
+  let itemA : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemB : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemC : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemD : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemE : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemF : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemG : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+  let itemF2 : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+
+  let idA? ← cap.register itemA
+  let idA := idA?.getD 0
+  let beforeA ← wakes.get
+  let ownerAdm ← Sched.LaneProvenance.withLane (Sched.Executor.ownerInstanceId e) 0 (do
+    let adm ← cap.commitOwner idA itemA
+    pure adm)
+  let afterA ← wakes.get
+  let ownerWakeDelta := afterA - beforeA
+  let ownerTook ← e.takePinned 0
+
+  let idB? ← cap.register itemB
+  let idB := idB?.getD 0
+  let beforeB ← wakes.get
+  let foreignAdm ← cap.commitOwner idB itemB
+  let afterB ← wakes.get
+  let foreignWakeDelta := afterB - beforeB
+  let foreignTook ← e.takePinned 0
+
+  let idC? ← cap.register itemC
+  let idC := idC?.getD 0
+  cap.cancel idC
+  let retiredAdm ← cap.commit idC itemC
+
+  let idD? ← cap.register itemD
+  let idD := idD?.getD 0
+  let _ ← cap.register itemE
+  let beforeStop ← wakes.get
+  e.stop
+  let afterStop ← wakes.get
+  let stopWakeDelta := afterStop - beforeStop
+  let mut stopPlaced := 0
+  let mut stopMore := true
+  while stopMore do
+    match ← e.takePinned 0 with
+    | some _ => stopPlaced := stopPlaced + 1
+    | none => stopMore := false
+
+  let idF? ← cap.register itemF
+  let oldCommitAdm ← cap.commit idD itemF
+
+  let (admittedReg?, admittedAdm, admittedTook) ←
+    Sched.LaneProvenance.withLane (Sched.Executor.ownerInstanceId e) 0 (do
+      let reg? ← cap.register itemG
+      let id := reg?.getD 0
+      let adm ← cap.commitOwner id itemG
+      let took ← e.takePinned 0
+      pure (reg?, adm, match took with | some _ => 1 | none => 0))
+
+  let idF2? ← cap.register itemF2
+  let idF2 := idF2?.getD 0
+  let unadmittedAdm ← cap.commit idF2 itemF2
+
+  let sameCapability :=
+    match cap.atWorker (Sched.Executor.ownerToken e) 0 with
+    | some c2 => if Sched.Executor.OwnerStop.same cap c2 then 1 else 0
+    | none => 0
+  let wrongWorker := if Sched.Executor.OwnerStop.identifies cap (Sched.Executor.workerId e 1) then 1 else 0
+
+  let ownerTookN := match ownerTook with | some _ => 1 | none => 0
+  let foreignTookN := match foreignTook with | some _ => 1 | none => 0
+  let caps :=
+    s!"record:publicwake|case=PWC3|ownerCommit={pwAdmissionText ownerAdm}|ownerTook={ownerTookN}|ownerWakeDelta={ownerWakeDelta}|foreignFallbackCommit={pwAdmissionText foreignAdm}|foreignTook={foreignTookN}|foreignWakeDelta={foreignWakeDelta}|cancelRetiredCommit={pwAdmissionText retiredAdm}|stopPlaced={stopPlaced}|stopWakeDelta={stopWakeDelta}|unregisteredRegisterAfterStop={pwOptionPresenceText idF?}|oldCommitAfterStop={pwAdmissionText oldCommitAdm}|admittedAfterStopRegister={pwOptionPresenceText admittedReg?}|admittedAfterStopCommit={pwAdmissionText admittedAdm}|admittedAfterStopTook={admittedTook}|unadmittedAfterStopRegister={pwOptionPresenceText idF2?}|unadmittedAfterStopCommit={pwAdmissionText unadmittedAdm}|sameCapability={sameCapability}|wrongWorker={wrongWorker}"
+  IO.println caps
+  return 0
+
+private def pwPWC4 : IO UInt32 := do
+  let e1 ← Sched.Executor.new Nat 256 1
+  let go1 ← pwEventNew
+  let producer1 ← IO.asTask (do
+    pwEventWait go1
+    pwWaitParked e1
+    let _ ← e1.tryPushInjectRaw 11
+    pure ()) _root_.Task.Priority.dedicated
+  pwEventSignal go1
+  let sharedPark ← e1.park 0
+  let sharedItem? ← e1.popInject
+  pwWaitTask producer1
+
+  let e2 ← Sched.Executor.new Nat 256 1
+  let go2 ← pwEventNew
+  let producer2 ← IO.asTask (do
+    pwEventWait go2
+    pwWaitParked e2
+    e2.submit 33
+    pure ()) _root_.Task.Priority.dedicated
+  pwEventSignal go2
+  let localPark ← e2.park 0
+  let localItem? ← e2.takeFor 0
+  pwWaitTask producer2
+
+  let e3 ← Sched.Executor.new Nat 256 1
+  let go3 ← pwEventNew
+  let producer3 ← IO.asTask (do
+    pwEventWait go3
+    pwWaitParked e3
+    let _ ← e3.tryPushPinnedRaw 0 22
+    pure ()) _root_.Task.Priority.dedicated
+  let before3 ← e3.snapshot
+  pwEventSignal go3
+  let pinnedPark ← e3.park 0
+  let pinnedItem? ← e3.takePinned 0
+  pwWaitTask producer3
+  let after3 ← e3.snapshot
+  let pinnedBroadcastDelta := after3.pinnedBroadcasts - before3.pinnedBroadcasts
+
+  let e4 ← Sched.Executor.new Nat 256 1
+  let done4 ← IO.mkRef false
+  let helper4 ← IO.asTask (do
+    e4.waitForWork
+    done4.set true) _root_.Task.Priority.dedicated
+  pwWaitParked e4
+  let wokenBefore ← done4.get
+  e4.noteFinished
+  pwWaitTask helper4
+  let wokenAfter ← done4.get
+  let waitForWorkWoken := if !wokenBefore && wokenAfter then 1 else 0
+
+  let sharedParkReturned := if sharedPark then 1 else 0
+  let localParkReturned := if localPark then 1 else 0
+  let pinnedParkReturned := if pinnedPark then 1 else 0
+  IO.println s!"record:publicwake|case=PWC4|sharedParkReturned={sharedParkReturned}|sharedItem={pwOptionNatText sharedItem?}|localParkReturned={localParkReturned}|localItem={pwOptionNatText localItem?}|pinnedParkReturned={pinnedParkReturned}|pinnedItem={pwOptionNatText pinnedItem?}|pinnedBroadcastDelta={pinnedBroadcastDelta}|waitForWorkWoken={waitForWorkWoken}"
+  return 0
+
+private def pwPWC5 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := Runtime.sharedPush e
+  let line ← IO.mkRef ""
+  let program : LeanIn.Task.Async Unit := do
+    let chA ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chA 7 push : IO LeanIn.Task.Sync.SendResult)
+    let closeFirst ← monadLift (pwIoOutcome (LeanIn.Task.Sync.Channel.close chA))
+    let closeSecond ← monadLift (pwIoOutcome (LeanIn.Task.Sync.Channel.close chA))
+    let sendAfter ← LeanIn.Task.Sync.Channel.send chA 9
+    let trySendAfter ← monadLift (LeanIn.Task.Sync.Channel.trySend chA 9 push :
+      IO LeanIn.Task.Sync.SendResult)
+    let bufferedFirst ← LeanIn.Task.Sync.Channel.recv chA
+    let thenClosed ← LeanIn.Task.Sync.Channel.recv chA
+
+    let chB ← monadLift (LeanIn.Task.Sync.Channel.new Nat 2 : IO (LeanIn.Task.Sync.Channel Nat))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chB 5 push : IO LeanIn.Task.Sync.SendResult)
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chB 6 push : IO LeanIn.Task.Sync.SendResult)
+    monadLift (LeanIn.Task.Sync.Channel.close chB : IO Unit)
+    let drained ← LeanIn.Task.Sync.Channel.drain chB
+    let drainThen ← LeanIn.Task.Sync.Channel.recv chB
+
+    let chC ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let _ ← monadLift (LeanIn.Task.Sync.Channel.trySend chC 1 push : IO LeanIn.Task.Sync.SendResult)
+    let startC ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let startCToken ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+    let startCTask : LeanIn.Task.Task Unit := ⟨startC, startCToken⟩
+    let senderChild ← LeanIn.Task.Async.spawn (do
+      let p ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Join.resolve startC p ())
+      let r ← LeanIn.Task.Sync.Channel.send chC 2
+      pure (pwSendText r))
+    let _ ← LeanIn.Task.Async.await startCTask
+    monadLift (LeanIn.Task.Sync.Channel.close chC : IO Unit)
+    let senderOutcome ← LeanIn.Task.Async.await senderChild
+    let senderBuffered ← LeanIn.Task.Sync.Channel.recv chC
+
+    let chD ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+    let startD ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+    let startDToken ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+    let startDTask : LeanIn.Task.Task Unit := ⟨startD, startDToken⟩
+    let receiverChild ← LeanIn.Task.Async.spawn (do
+      let p ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Join.resolve startD p ())
+      let r ← LeanIn.Task.Sync.Channel.recv chD
+      pure (pwRecvNatText r))
+    let _ ← LeanIn.Task.Async.await startDTask
+    monadLift (LeanIn.Task.Sync.Channel.close chD : IO Unit)
+    let receiverOutcome ← LeanIn.Task.Async.await receiverChild
+
+    line.set s!"record:publicwake|case=PWC5|closeFirst={closeFirst}|closeSecond={closeSecond}|sendAfterClose={pwSendText sendAfter}|trySendAfterClose={pwSendText trySendAfter}|bufferedFirst={pwRecvNatText bufferedFirst}|thenClosed={pwRecvNatText thenClosed}|drainedCount={drained.length}|drainedSet={pwSortedNatText drained}|drainThenRecv={pwRecvNatText drainThen}|parkedSender={senderOutcome}|senderBufferedValue={pwRecvNatText senderBuffered}|parkedReceiver={receiverOutcome}"
+  let _ ← Runtime.run e program
+  IO.println (← line.get)
+  return 0
+
+private def pwPWC6 : IO UInt32 := do
+  let e ← Sched.Executor.new Nat 256 1
+  let preStop ← e.tryPushInjectRaw 10
+  e.stop
+  let stopping := if ← e.isStopping then 1 else 0
+  let unadmitted ← e.tryPushInjectRaw 30
+  let pinnedAdm ← e.tryPushPinnedRaw 0 40
+  let admitted ← Sched.LaneProvenance.withLane (Sched.Executor.ownerInstanceId e) 0 (do
+    let adm ← e.tryPushInjectRaw 20
+    pure adm)
+  let mut taken : List Nat := []
+  let mut drainedEmpty := 0
+  let mut go := true
+  while go do
+    match ← e.takeFor 0 with
+    | some x => taken := taken ++ [x]
+    | none   => go := false; drainedEmpty := 1
+  let stopSecond ← pwIoOutcome e.stop
+  let recognizer := if Sched.Executor.isClosedSharedError Sched.Executor.closedSharedError then 1 else 0
+  IO.println s!"record:publicwake|case=PWC6|stopping={stopping}|preStopAccepted={pwAdmissionText preStop}|unadmittedAfterStop={pwAdmissionText unadmitted}|admittedAfterStop={pwAdmissionText admitted}|pinnedAfterStop={pwAdmissionText pinnedAdm}|takenCount={taken.length}|takenSet={pwSortedNatText taken}|drainEmpty={drainedEmpty}|stopSecond={stopSecond}|closedSharedRecognizer={recognizer}"
+  return 0
+
+private def pwPWC7 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let cycles := 4
+  let semCancel ← pwCounterNew
+  let semGrant ← pwCounterNew
+  let mutexCancel ← pwCounterNew
+  let mutexGrant ← pwCounterNew
+  let chanCancel ← pwCounterNew
+  let chanGrant ← pwCounterNew
+  let semFin ← pwCounterNew
+  let mutexFin ← pwCounterNew
+  let chanFin ← pwCounterNew
+  let errors ← pwCounterNew
+  let program : LeanIn.Task.Async Unit := do
+    for i in List.range cycles do
+      let sem ← monadLift (LeanIn.Task.Sync.Semaphore.new 0 : IO LeanIn.Task.Sync.Semaphore)
+      let gateS ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+      let semOutcome ← pwCancelable gateS
+        (do
+          let _ ← LeanIn.Task.Sync.Semaphore.acquire sem
+          pure "acquired")
+        (monadLift (pwCounterInc semFin))
+      if semOutcome == "cancelled" then
+        monadLift (pwCounterInc semCancel)
+      else
+        monadLift (pwCounterInc errors)
+      let pS ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Sync.Semaphore.release sem pS : IO Unit)
+      let gotS ← monadLift (LeanIn.Task.Sync.Semaphore.tryAcquire sem : IO Bool)
+      if gotS then
+        monadLift (pwCounterInc semGrant)
+      else
+        monadLift (pwCounterInc errors)
+
+      let mtx ← monadLift (LeanIn.Task.Sync.Mutex.new : IO LeanIn.Task.Sync.Mutex)
+      let _ ← LeanIn.Task.Sync.Mutex.lock mtx
+      let gateM ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+      let mutexOutcome ← pwCancelable gateM
+        (do
+          let _ ← LeanIn.Task.Sync.Mutex.lock mtx
+          pure "locked")
+        (monadLift (pwCounterInc mutexFin))
+      if mutexOutcome == "cancelled" then
+        monadLift (pwCounterInc mutexCancel)
+      else
+        monadLift (pwCounterInc errors)
+      let pM ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Sync.Mutex.unlock mtx pM : IO Unit)
+      let gotM ← monadLift (LeanIn.Task.Sync.Mutex.tryLock mtx : IO Bool)
+      if gotM then
+        monadLift (pwCounterInc mutexGrant)
+      else
+        monadLift (pwCounterInc errors)
+
+      let ch ← monadLift (LeanIn.Task.Sync.Channel.new Nat 1 : IO (LeanIn.Task.Sync.Channel Nat))
+      let gateC ← monadLift (LeanIn.Task.Join.new (α := Unit) : IO (LeanIn.Task.Join Unit))
+      let chanOutcome ← pwCancelable gateC
+        (do
+          let r ← LeanIn.Task.Sync.Channel.recv ch
+          pure (pwRecvNatText r))
+        (monadLift (pwCounterInc chanFin))
+      if chanOutcome == "cancelled" then
+        monadLift (pwCounterInc chanCancel)
+      else
+        monadLift (pwCounterInc errors)
+      let sentinel := i + 1
+      let sr ← LeanIn.Task.Sync.Channel.send ch sentinel
+      let rr ← LeanIn.Task.Sync.Channel.recv ch
+      let roundTrip :=
+        match sr, rr with
+        | .sent, .value v => v == sentinel
+        | _, _ => false
+      if roundTrip then
+        monadLift (pwCounterInc chanGrant)
+      else
+        monadLift (pwCounterInc errors)
+      monadLift (LeanIn.Task.Sync.Channel.close ch : IO Unit)
+  let _ ← Runtime.run e program
+  let semCancels ← pwCounterGet semCancel
+  let semGrants ← pwCounterGet semGrant
+  let mutexCancels ← pwCounterGet mutexCancel
+  let mutexGrants ← pwCounterGet mutexGrant
+  let chanCancels ← pwCounterGet chanCancel
+  let chanGrants ← pwCounterGet chanGrant
+  let semFins ← pwCounterGet semFin
+  let mutexFins ← pwCounterGet mutexFin
+  let chanFins ← pwCounterGet chanFin
+  let errorCount ← pwCounterGet errors
+  let finalizers := semFins + mutexFins + chanFins
+  IO.println s!"record:publicwake|case=PWC7|cycles={cycles}|semParkedCancel={semCancels}|semGrant={semGrants}|mutexParkedCancel={mutexCancels}|mutexGrant={mutexGrants}|channelParkedCancel={chanCancels}|channelGrant={chanGrants}|finalizers={finalizers}|errors={errorCount}"
+  return 0
+
+private def pwKindText : Runtime.WakeRouteKind → String
+  | .pinned => "pinned"
+  | .shared => "shared"
+  | .external => "external"
+
+private def pwRefusalText : Runtime.WakeRefusal → String
+  | .wrongOwner => "wrongOwner"
+  | .alreadyAttached => "alreadyAttached"
+  | .stopped => "stopped"
+  | .invalidWorker => "invalidWorker"
+  | .closed => "closed"
+
+private def pwAttachText : Runtime.WakeAttachResult → String
+  | .attached _ => "attached"
+  | .refused r => pwRefusalText r
+
+private def pwPWC8 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let sw ← Runtime.SharedWake.new e 0
+  let first ← Runtime.SharedWake.attach sw
+  let firstText := pwAttachText first
+  let secondText := pwAttachText (← Runtime.SharedWake.attach sw)
+  match first with
+  | .refused reason =>
+      IO.println s!"record:publicwake|case=PWC8|sharedKind=none|sharedWorker=none|sharedOwnerMatch=0|sharedWrongOwner=0|firstAttach={pwRefusalText reason}|secondAttach={secondText}|closedBefore=0|closedAfter=0|pushAfterClose=refused|reattach=refused|staleClosePreservesLive=0|stoppedAttach=stopped|invalidWorker=error"
+      return 0
+  | .attached reg1 =>
+      let kindText := pwKindText (← Runtime.WakeRegistration.routeKind reg1)
+      let workerText := pwOptionNatText (← Runtime.WakeRegistration.ownerWorker? reg1)
+      let token := Sched.Executor.ownerToken e
+      let ownerMatch ← Runtime.WakeRegistration.matchesOwner reg1 token 0
+      let e2 ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let wrongWorker ← Runtime.WakeRegistration.matchesOwner reg1 token 1
+      let wrongToken ← Runtime.WakeRegistration.matchesOwner reg1 (Sched.Executor.ownerToken e2) 0
+      let sharedOwnerMatch := if ownerMatch then 1 else 0
+      let sharedWrongOwner := if wrongWorker || wrongToken then 1 else 0
+      let closedBefore := if ← Runtime.WakeRegistration.isClosed reg1 then 1 else 0
+      Runtime.WakeRegistration.close reg1
+      Runtime.WakeRegistration.close reg1
+      let closedAfter := if ← Runtime.WakeRegistration.isClosed reg1 then 1 else 0
+      let target := Runtime.WakeRegistration.target reg1
+      let pushAfterClose ←
+        match target.ownerPush with
+        | some push =>
+            let adm ← push (LeanIn.Task.Item.ofAction (pure ()))
+            pure (pwAdmissionText adm)
+        | none => pure "none"
+      let second ← Runtime.SharedWake.attach sw
+      let reattachText := pwAttachText second
+      let reg2Opt := match second with | .attached r => some r | .refused _ => none
+      Runtime.WakeRegistration.close reg1
+      let staleLive : Nat ←
+        match reg2Opt with
+        | some reg2 => do
+            let closed2 ← Runtime.WakeRegistration.isClosed reg2
+            pure (if closed2 then 0 else 1)
+        | none => pure 0
+      match reg2Opt with
+      | some reg2 => Runtime.WakeRegistration.close reg2
+      | none => pure ()
+      e.stop
+      let stoppedText := pwAttachText (← Runtime.SharedWake.attach sw)
+      let invalidText ←
+        try
+          let _ ← Runtime.SharedWake.new e 5
+          pure "ok"
+        catch err =>
+          pure (match err with | .userError _ => "error" | _ => "other")
+      IO.println s!"record:publicwake|case=PWC8|sharedKind={kindText}|sharedWorker={workerText}|sharedOwnerMatch={sharedOwnerMatch}|sharedWrongOwner={sharedWrongOwner}|firstAttach={firstText}|secondAttach={secondText}|closedBefore={closedBefore}|closedAfter={closedAfter}|pushAfterClose={pushAfterClose}|reattach={reattachText}|staleClosePreservesLive={staleLive}|stoppedAttach={stoppedText}|invalidWorker={invalidText}"
+      return 0
+
+/-- Run one test-only public-wake contract case (PWC1-PWC8). The shell fixture owns the parsed relational
+assertions and the PARSER/JS1 detector controls; a setup failure is reported on stderr with exit 2. -/
+def publicWakeControl (args : List String) : IO UInt32 := do
+  let caseName := args.head?.getD ""
+  try
+    match caseName with
+    | "PWC1" => pwPWC1
+    | "PWC2" => pwPWC2
+    | "PWC3" => pwPWC3
+    | "PWC4" => pwPWC4
+    | "PWC5" => pwPWC5
+    | "PWC6" => pwPWC6
+    | "PWC7" => pwPWC7
+    | "PWC8" => pwPWC8
+    | _ =>
+        IO.eprintln "controls --public-wake takes PWC1, PWC2, PWC3, PWC4, PWC5, PWC6, PWC7 or PWC8"
+        return 2
+  catch e =>
+    IO.eprintln s!"controls --public-wake setup error: {e}"
+    return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -22060,6 +22668,7 @@ def runMode (args : List String) : IO UInt32 := do
   | "--refusal-message" :: rest =>
     return ← refusalMessageMode rest
   | "--lane-handoff" :: rest => return ← laneHandoffMode rest
+  | "--public-wake" :: rest => return ← publicWakeControl rest
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1
