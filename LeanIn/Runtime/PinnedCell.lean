@@ -47,7 +47,8 @@ only callers are the executor and the benchmark executable.
 
 namespace LeanIn.Runtime
 
-/-- **One worker's private pinned lane.** A native cell (two FIFOs and a submission mutex) behind a Lean external
+/-- **One worker's private pinned lane.** A native cell (an owner FIFO, an inbound foreign FIFO under the
+submission mutex, and an owner-only foreign backlog) behind a Lean external
 object whose class registers a non-NULL, empty `foreach`, so a marking traversal that reaches the cell does not
 walk the payloads it queues. -/
 opaque PinnedCell : Type
