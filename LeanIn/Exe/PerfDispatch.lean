@@ -1106,8 +1106,11 @@ private def captureOwnerPushE (pushRef : Std.Mutex (Option (Task.Item → BaseIO
   eIO (pushRef.atomically do set (some push))
   eIO (Task.Join.resolve readyJoin pushShared ())
 
-private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
-    (stream share burst : Nat) (signals pumpAcks acks : Array (Task.Join Unit))
+private def spscOwnerProg (ring : Runtime.LaneHandoff.SpscRing)
+    (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
+    (stream share burst : Nat) (passAcks acks : Array (Task.Join Unit))
+    (passCount : Runtime.AtomicUInt64)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
     (pushRef : Std.Mutex (Option (Task.Item → BaseIO Unit)))
     (readyJoin : Task.Join Unit) (pushShared : Task.Item → BaseIO Unit)
     (drainMode : Bool) (expectedTid? : Option Nat) : Task.EAsync IO.Error Unit := do
@@ -1118,20 +1121,28 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
       throw (.userError s!"handoff spsc: owner ran on tid {tid}, expected external tid {expected}")
   | none => pure ()
   captureOwnerPushE pushRef readyJoin pushShared
-  let mut pumpIdx := 0
+  let mut passIdx := 0
   for op in [0:share] do
     let mut taken := 0
     while taken < burst do
-      let arm ← monadLift (Runtime.LaneHandoff.SpscConsumer.arm cons ownerId)
-      match arm with
-      | .armed =>
-        let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-        let _ ← awaitJoinE sigJoin
-        pure ()
-      | .drain => pure ()
-      | .closed => throw (.userError "handoff spsc: consumer arm returned closed")
-      | .wrongOwner => throw (.userError "handoff spsc: consumer arm returned wrongOwner")
-      | .wakeFailed => throw (.userError "handoff spsc: consumer arm returned wakeFailed")
+      let mut gotWork := false
+      while !gotWork do
+        let wakeJoin ← eIO (Task.Join.new (α := Unit))
+        eIO (wakeBox.atomically do set (some wakeJoin))
+        let arm ← monadLift (Runtime.LaneHandoff.SpscConsumer.arm cons ownerId)
+        match arm with
+        | .armed =>
+          let _ ← awaitJoinE wakeJoin
+          eIO (wakeBox.atomically do set (none : Option (Task.Join Unit)))
+          let queued ← monadLift (Runtime.LaneHandoff.SpscRing.queuedCount ring)
+          if queued > 0 then
+            gotWork := true
+        | .drain =>
+          eIO (wakeBox.atomically do set (none : Option (Task.Join Unit)))
+          gotWork := true
+        | .closed => throw (.userError "handoff spsc: consumer arm returned closed")
+        | .wrongOwner => throw (.userError "handoff spsc: consumer arm returned wrongOwner")
+        | .wakeFailed => throw (.userError "handoff spsc: consumer arm returned wakeFailed")
       if drainMode then
         match ← monadLift (Runtime.LaneHandoff.SpscConsumer.drain (α := Nat) cons ownerId) with
         | .drained items =>
@@ -1144,7 +1155,7 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
               )
             taken := taken + 1
         | .wrongOwner => throw (.userError "handoff spsc: drain returned wrongOwner")
-      else
+      else do
         let mut go := true
         while go && taken < burst do
           match ← monadLift (Runtime.LaneHandoff.SpscConsumer.tryTake (α := Nat) cons ownerId) with
@@ -1154,9 +1165,10 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
           | .empty => go := false
           | .closed => throw (.userError "handoff spsc: tryTake returned closed")
           | .wrongOwner => throw (.userError "handoff spsc: tryTake returned wrongOwner")
-      let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-      eIO (Task.Join.resolve pumpAck pushShared ())
-      pumpIdx := pumpIdx + 1
+      let passAck ← getJoinE passAcks passIdx "spsc passAck"
+      eIO (Task.Join.resolve passAck pushShared ())
+      monadLift (Runtime.AtomicUInt64.storeRelease passCount (UInt64.ofNat (passIdx + 1)))
+      passIdx := passIdx + 1
     let ack ← getJoinE acks op "spsc ack"
     eIO (Task.Join.resolve ack pushShared ())
 
@@ -1247,6 +1259,22 @@ private def checkSpscWake (d : Runtime.LaneHandoff.SpscWakeDispatch) :
   | .wrongOwner => throw (.userError "handoff spsc: deliverWake returned wrongOwner")
   | .wakeFailed => throw (.userError "handoff spsc: doorbell wake failed")
 
+private def deliverSpscWakeE (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
+    (target : Runtime.LaneHandoff.WakeTarget)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
+    (ownerPush : Task.Item → BaseIO Unit) : Task.EAsync IO.Error Unit := do
+  let item := Task.Item.ofAction do
+    match ← wakeBox.atomically do
+      let pending ← get
+      set (none : Option (Task.Join Unit))
+      return pending
+    with
+    | some wakeJoin => Task.Join.resolve wakeJoin ownerPush ()
+    | none => pure ()
+  let wakeResult ← monadLift
+    (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
+  checkSpscWake wakeResult
+
 private def checkAdmission (what : String) (a : Sched.Executor.PinnedAdmission) :
     Task.EAsync IO.Error Unit :=
   match a with
@@ -1258,7 +1286,9 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
     (prod : Runtime.LaneHandoff.SpscProducer)
     (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
     (target : Runtime.LaneHandoff.WakeTarget) (stream share burst : Nat)
-    (signals pumpAcks acks : Array (Task.Join Unit))
+    (passAcks acks : Array (Task.Join Unit))
+    (passCount : Runtime.AtomicUInt64)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
     (pushRef : Std.Mutex (Option (Task.Item → BaseIO Unit)))
     (ready done start : Task.Join Unit) (pushShared : Task.Item → BaseIO Unit) :
     Task.EAsync IO.Error StreamResult := do
@@ -1270,7 +1300,6 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
     | none => throw (.userError "handoff spsc: owner push route not ready")
   let mut samples : List Nat := []
   let mut dispatched := 0
-  let mut pumpIdx := 0
   for op in [0:share] do
     let t0 ← eIO IO.monoNanosNow
     pushContentionE e contentionPinned contentionExt?
@@ -1280,26 +1309,20 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
       match ← monadLift (Runtime.LaneHandoff.SpscProducer.tryOffer prod 101 v) with
       | .accepted => offered := offered + 1
       | .full =>
-        let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-        let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-        let item := Task.Item.ofAction (Task.Join.resolve sigJoin ownerPush ())
-        let wakeResult ← monadLift
-          (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
-        let _ ← checkSpscWake wakeResult
-        let _ ← awaitJoinE pumpAck
-        pumpIdx := pumpIdx + 1
+        deliverSpscWakeE cons ownerId target wakeBox ownerPush
+        let before := (← monadLift (Runtime.AtomicUInt64.loadAcquire passCount)).toNat
+        match ← monadLift (Runtime.LaneHandoff.SpscProducer.tryOffer prod 101 v) with
+        | .accepted => offered := offered + 1
+        | .full =>
+          let passAck ← getJoinE passAcks before "spsc passAck"
+          let _ ← awaitJoinE passAck
+        | .closed => throw (.userError "handoff spsc: offer returned closed")
+        | .wrongOwner => throw (.userError "handoff spsc: offer returned wrongOwner")
+        | .wakeFailed => throw (.userError "handoff spsc: offer returned wakeFailed")
       | .closed => throw (.userError "handoff spsc: offer returned closed")
       | .wrongOwner => throw (.userError "handoff spsc: offer returned wrongOwner")
       | .wakeFailed => throw (.userError "handoff spsc: offer returned wakeFailed")
-    do
-      let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-      let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-      let item := Task.Item.ofAction (Task.Join.resolve sigJoin ownerPush ())
-      let wakeResult ← monadLift
-        (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
-      let _ ← checkSpscWake wakeResult
-      let _ ← awaitJoinE pumpAck
-      pumpIdx := pumpIdx + 1
+    deliverSpscWakeE cons ownerId target wakeBox ownerPush
     let ack ← getJoinE acks op "spsc ack"
     let _ ← awaitJoinE ack
     let t1 ← eIO IO.monoNanosNow
@@ -1432,8 +1455,9 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
   let mut consArray : Array Runtime.LaneHandoff.SpscConsumer := #[]
   let mut targetArray : Array Runtime.LaneHandoff.WakeTarget := #[]
   let mut ackArrays : Array (Array (Task.Join Unit)) := #[]
-  let mut signalArrays : Array (Array (Task.Join Unit)) := #[]
-  let mut pumpAckArrays : Array (Array (Task.Join Unit)) := #[]
+  let mut passAckArrays : Array (Array (Task.Join Unit)) := #[]
+  let mut passCounts : Array Runtime.AtomicUInt64 := #[]
+  let mut wakeBoxes : Array (Std.Mutex (Option (Task.Join Unit))) := #[]
   let mut pushRefs : Array (Std.Mutex (Option (Task.Item → BaseIO Unit))) := #[]
   for s in [0:streamsCount] do
     let share := n / streamsCount + (if s < n % streamsCount then 1 else 0)
@@ -1444,15 +1468,17 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     match reg? with
     | some reg => regs := regs.push reg
     | none => pure ()
-    let (_, prod, cons) ← eIO (attachRing cap)
+    let (ring, prod, cons) ← eIO (attachRing cap)
     let acks ← newJoinArrayE share
-    let maxPumps := share * (burst + 1) + 8
-    let signals ← newJoinArrayE maxPumps
-    let pumpAcks ← newJoinArrayE maxPumps
+    let maxPasses := share * burst + 8
+    let passAcks ← newJoinArrayE maxPasses
+    let passCount ← eIO (Runtime.AtomicUInt64.new 0)
+    let wakeBox ← eIO (Std.Mutex.new (none : Option (Task.Join Unit)))
     let readyJoin ← eIO (Task.Join.new (α := Unit))
     let pushRef ← eIO (Std.Mutex.new (none : Option (Task.Item → BaseIO Unit)))
-    let ownerProg := spscOwnerProg cons 102 s share burst signals pumpAcks acks
-      pushRef readyJoin pushShared drainMode (if wake == "external" then extTid? else none)
+    let ownerProg := spscOwnerProg ring cons 102 s share burst passAcks acks passCount
+      wakeBox pushRef readyJoin pushShared drainMode
+      (if wake == "external" then extTid? else none)
     let h ← spawnOwnerE e wake worker extWorker? ownerProg
     ownerHandles := ownerHandles.push h
     readyJoins := readyJoins.push readyJoin
@@ -1460,8 +1486,9 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     consArray := consArray.push cons
     targetArray := targetArray.push target
     ackArrays := ackArrays.push acks
-    signalArrays := signalArrays.push signals
-    pumpAckArrays := pumpAckArrays.push pumpAcks
+    passAckArrays := passAckArrays.push passAcks
+    passCounts := passCounts.push passCount
+    wakeBoxes := wakeBoxes.push wakeBox
     pushRefs := pushRefs.push pushRef
   for j in readyJoins do
     let _ ← awaitJoinE j
@@ -1472,13 +1499,14 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     let cons ← match consArray[s]? with | some x => pure x | none => throw (.userError "spsc cons index")
     let target ← match targetArray[s]? with | some x => pure x | none => throw (.userError "spsc target index")
     let acks ← match ackArrays[s]? with | some x => pure x | none => throw (.userError "spsc ack index")
-    let signals ← match signalArrays[s]? with | some x => pure x | none => throw (.userError "spsc signal index")
-    let pumpAcks ← match pumpAckArrays[s]? with | some x => pure x | none => throw (.userError "spsc pumpAck index")
+    let passAcks ← match passAckArrays[s]? with | some x => pure x | none => throw (.userError "spsc passAck index")
+    let passCount ← match passCounts[s]? with | some x => pure x | none => throw (.userError "spsc passCount index")
+    let wakeBox ← match wakeBoxes[s]? with | some x => pure x | none => throw (.userError "spsc wakeBox index")
     let pushRef ← match pushRefs[s]? with | some x => pure x | none => throw (.userError "spsc pushRef index")
     let ready ← getJoinE gates.ready s "spsc ready"
     let done ← getJoinE gates.done s "spsc done"
     let streamProg := spscProducerProg e contentionPinned contentionExt? prod cons 102 target
-      s share burst signals pumpAcks acks pushRef ready done gates.start pushShared
+      s share burst passAcks acks passCount wakeBox pushRef ready done gates.start pushShared
     let h ← eIO (Runtime.spawnShared e streamProg)
     handles := handles.push h
   for j in gates.ready do
