@@ -675,6 +675,50 @@ def Carriers.loopObservations (c : Carriers cap) : IO (List CarrierLoopObservati
       , signalWaiter := waiter }
     return observation
 
+/-- **One started carrier, joining the loop observation with the executor's plain snapshot fields.** All
+fields are approximations read at snapshot time, not one globally atomic view: `pollCount` is the loop-layer
+bounded native-context poll count, while `parkCount`/`unparkCount` count executor condition-variable wait
+boundaries; a native loop poll before `Executor.park` is not an executor park. No clock is read, and the row
+carries no `fired` or `busyNanos` field. -/
+structure CarrierLoopSnapshot where
+  /-- The executor worker index this carrier runs. -/
+  workerIndex : Nat
+  /-- The OS thread id of the carrier that adopted its loop, or `none` before adoption. -/
+  ownerTid    : Option Nat
+  /-- Bounded native polls the owner has completed on its context. -/
+  pollCount   : Nat
+  /-- Recorded executor waits (parks) this carrier entered since executor construction. -/
+  parkCount   : Nat
+  /-- Recorded executor waits this carrier exited since executor construction. -/
+  unparkCount : Nat
+  /-- This worker's own pool in-flight items (ring + LIFO slot) at the read. -/
+  queueDepth  : Nat
+  /-- This worker's pinned-lane queued depth at the read. -/
+  pinnedDepth : Nat
+deriving Repr, Inhabited
+
+/-- **One snapshot per started carrier, in loop-observation order.** Reads each carrier's loop observation
+and joins it with `Sched.Executor.carrierSnapshots c.e` by `workerIndex` field equality — not by list
+position — so every row pairs one loop's `ownerTid`/`pollCount` with the same worker's executor snapshot
+fields. Read-only: it changes no loop, executor or counter state, and no decision reads it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def Carriers.carrierSnapshots (c : Carriers cap) : IO (List CarrierLoopSnapshot) := do
+  let observations ← c.loopObservations
+  let executorRows ← Sched.Executor.carrierSnapshots c.e
+  observations.mapM fun observation => do
+    match executorRows.find? (fun row => row.workerIndex == observation.workerIndex) with
+    | some row =>
+        return { workerIndex := observation.workerIndex
+               , ownerTid := observation.ownerTid
+               , pollCount := observation.pollCount
+               , parkCount := row.parkCount
+               , unparkCount := row.unparkCount
+               , queueDepth := row.queueDepth
+               , pinnedDepth := row.pinnedDepth }
+    | none =>
+        throw (IO.userError
+          s!"Carriers.carrierSnapshots: executor snapshot has no row for carrier worker {observation.workerIndex}")
+
 /-- The carriers' metrics, read through the shared cell and the per-carrier counters.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Carriers.metrics (c : Carriers cap) : IO Metrics := (handle c.e).metrics
