@@ -12,11 +12,24 @@ executor's pinned route needs. The queue's payloads are Lean objects whose refer
 marked multi-threaded before it is queued — the owner's push marks on the owner's own thread immediately before
 its private append, and a foreign push marks under the submission mutex after admission and before the append.
 
-**Two queues, one mutex.** `pushOwner` and the empty-foreign-queue part of `take` are the owner's own path and
-acquire no mutex: the owner queue is touched only by the worker that owns the cell. A foreign submission takes
-the cell's submission mutex across its admission check, append and readiness release-store; `take` reads the
-readiness word and acquires that mutex only when a foreign submission is pending. `Snapshot` reads the scalar
-depth and take counters without a payload reader or a lock.
+**Three lists, one mutex.** `pushOwner`, the owner-queue pop and the owner-only foreign backlog pop are the
+owner's own path and acquire no mutex: the owner queue and the backlog are touched only by the worker that owns
+the cell (and by teardown after quiescence). A foreign submission takes the cell's submission mutex across its
+admission check, append and readiness release-store. `take` pops the owner queue first, then the owner-only
+backlog, then reads the readiness word: only when it reports a pending foreign submission does the owner acquire
+the submission mutex, detach the whole inbound foreign list into its backlog in O(1), clear readiness in the
+same section, release the mutex and pop one backlog node. One item is returned per call and the detach changes
+neither `depth` nor `taken`; each returned item decrements `depth` and increments `taken`. The backlog is owner
+state and is included in `depth`, while `ready` reports only published inbound work.
+
+**Memory ordering and ownership.** Every admitted payload is marked multi-threaded before it is appended under
+the cell's ownership: the owner's push marks on the owner's own thread, and a foreign push marks under the
+submission mutex after admission. A producer's unlock synchronizes with the owner's later lock acquisition, so
+the marking, append and depth increment are visible to the owner after the detach; the release store of `ready`
+and the owner's acquire load order the refill with the clear under the submission mutex, so a push either lands
+before the detach and moves into the backlog or lands after it and sets `ready` for the next take. `depth` and
+`taken` are relaxed diagnostic atomics and no `lean_dec` or finalizer runs under the mutex. `Snapshot` reads the
+scalar depth and take counters without a payload reader or a lock.
 
 **Lifetime.** The cell is an external object: its shell finalizer is the fallback for a carrier that never reaches
 owner teardown. The owner's exit after its final drain calls `destroy`, which releases every queued reference
@@ -64,17 +77,21 @@ registration. -/
 @[extern "np_pinned_cell_push_after_close"] opaque pushAfterClose {α : Type} (cell : @& PinnedCell)
   (item : α) : BaseIO Unit
 
-/-- **The owner take.** The private queue first, without a mutex; the submission mutex is taken only when the
-readiness word reports a pending foreign submission, whose last item clears the word under that mutex. -/
+/-- **The owner take.** The owner FIFO first without a mutex, then the owner-only foreign backlog without a
+mutex; the submission mutex is taken only when the readiness word reports a pending foreign submission, whose
+whole inbound list is detached into the backlog in O(1) and whose readiness word is cleared under that mutex.
+One item is returned per call; a stale readiness word with an empty inbound list returns none. -/
 @[extern "np_pinned_cell_take"] opaque take {α : Type} (cell : @& PinnedCell) : BaseIO (Option α)
 
-/-- The cell's queued depth: an atomic scalar, never a payload reader. -/
+/-- The cell's queued depth: an atomic scalar, never a payload reader. Includes the owner FIFO, the inbound
+foreign queue and the owner-only backlog. -/
 @[extern "np_pinned_cell_depth"] opaque depth (cell : @& PinnedCell) : BaseIO UInt64
 
 /-- How many items this cell has served, an atomic scalar for the snapshot's take count. -/
 @[extern "np_pinned_cell_taken"] opaque taken (cell : @& PinnedCell) : BaseIO UInt64
 
-/-- The readiness word, read with acquire: a park re-checks it inside the shared cell's section. -/
+/-- The readiness word, read with acquire: reports published inbound foreign work only, not the owner-only
+backlog, and a park re-checks it inside the shared cell's section. -/
 @[extern "np_pinned_cell_ready"] opaque ready (cell : @& PinnedCell) : BaseIO UInt64
 
 /-- The owner-only alternation between the pinned lane and ordinary work. -/
@@ -88,9 +105,10 @@ readiness word reports a pending foreign submission, whose last item clears the 
 registered settlements, so a later foreign submission is refused under the same mutex. -/
 @[extern "np_pinned_cell_close"] opaque closeAdmission (cell : @& PinnedCell) : BaseIO Unit
 
-/-- **The idempotent, lock-protected destroy.** Releases every queued reference exactly once outside the mutex,
-frees the native queue resources and leaves a tombstone. Called by the owner after its final drain, and by the
-shell finalizer when a carrier never reached owner teardown. -/
+/-- **The idempotent, lock-protected destroy.** Under the submission mutex detaches the owner queue, the inbound
+foreign queue and the owner-only backlog, clears readiness and depth, and leaves a tombstone; then releases every
+detached reference exactly once outside the mutex and frees the native queue resources. Called by the owner after
+its final drain, and by the shell finalizer when a carrier never reached owner teardown. -/
 @[extern "np_pinned_cell_destroy"] opaque destroy (cell : @& PinnedCell) : BaseIO Unit
 
 end PinnedCell
