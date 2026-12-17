@@ -866,10 +866,11 @@ shape-summary|name=finalizer|arms=4
 ```
 
 The `result` and `error` lines are recorder lines that do not increment the arm counter; the four scripted arms
-are `body-ok`, `fin-ok`, `body-raise` and `fin-raise`. The compiled side is the documented hand-written
-machine-shaped stand-in using `CompletionOf`, not compiler output, because no finalizer/finally source syntax
-exists at this base; the reference CPS side uses `Task.Async.«finally»`. Four arms and the exact line order above
-are pinned for both sides.
+are `body-ok`, `fin-ok`, `body-raise` and `fin-raise`. The compiled side is the real compiled
+`async def shapeFinalizer` with a top-level `finally do` in `LeanIn/Test/TracePairing.lean:894-904`, driven by
+`runFinalizerCompiled` at `:932`; its generated `finally.St/.step/.run` family and wiring are pinned
+structurally by `tests/machine-bracket-contract.md` MB16. The reference CPS side uses `Task.Async.«finally»`.
+Four arms and the exact line order above are pinned for both sides.
 
 **When.** The fixture runs `nix develop -c bash tests/trace-harness-contract.sh TH12`: it checks the record and
 column, runs the clean control pair
@@ -912,8 +913,9 @@ usual). The shape bodies use scripted in-process effects only: no network, no ch
 live clock. No fake, no network service, no model.
 
 **Why.** A finalizer must run after its body on both the success path and the typed-raise path, with the finalizer
-arm executed and the preserved error reported identically on both sides. The compiled side is the documented M3
-stand-in, not compiler output; a generated finalizer remains planned.
+arm executed and the preserved error reported identically on both sides. The compiled side is real
+compiler-generated output (`async def shapeFinalizer` with its top-level `finally do`; generated family structure
+pinned by MB16), and the reference CPS side uses `Task.Async.«finally»`.
 
 **Reachability:** `new surface`. **Base observation:** see Base observation (TH7–TH13) above; at base the
 `shape --shape finalizer --side <compiled|cps>` invocation and
@@ -1013,9 +1015,9 @@ worker.
   child.
 - Native abort / transport-abort source and observer: not covered by this harness. The seven shape runs drive one simple `trycatch` shape through the machine raise channel; the VE8–VE10 raise-pairing runs (`tracePair record`/`pair` on `controls --vm-errors-raise-pair` for handler selection, rethrow and close-tail terminality) are an observational comparison over driven traces and arm counts, not a proof, and VE11's emitted-lowering structure check of the internal abort destination is a separate check. The first native abort source, observer and acceptance case are owned by M3A, tracked in #204.
 - Pinned owner-lane delivery (M4) and multi-carrier wake routing.
-- Compiler-emitted finalizer code: the finalizer compiled side is a hand-written machine-shaped stand-in using
-  `CompletionOf`, not compiler output, because no finalizer/finally source syntax exists at this base; a
-  generated finalizer remains planned.
+- Finalizer family layout, state/capture ordering and wiring structure: the harness compares only the driven
+  trace bytes and arm counts; the generated `finally` family structure is pinned by
+  `tests/machine-bracket-contract.md` MB16.
 - Completion-callback machine entries, inlining policy, dead-capture behavior and the full emitted declaration
   surface are checked by `tests/machine-inlining-contract.md` (MI1–MI6) and callback pairing by
   `tests/machine-composition-contract.md` (MC1–MC7); the oracle checks trace equivalence of the seven driven

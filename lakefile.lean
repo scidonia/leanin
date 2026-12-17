@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.20.0"
+  version := v!"0.21.0"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -42,6 +42,40 @@ extern_lib pinned_cell pkg := do
   let oJob ← buildO (pkg.buildDir / "c" / "pinned_cell.o") srcJob
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "pinned_cell") #[oJob]
+
+/-- The lane-handoff common core's native slot support: `c/lane_handoff_common.c` compiled and archived the same
+way, into `.lake/build/lib/liblane_handoff_common.a`. A Lake-built executable includes the package's extern
+archives itself; a manual `leanc` link adds `-llane_handoff_common` after `-lleanin_LeanIn`. -/
+extern_lib lane_handoff_common pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "lane_handoff_common.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "lane_handoff_common.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_common") #[oJob]
+/-- The bounded MPSC handoff coordinator: `c/lane_handoff_mpsc.c` compiled and archived the same way, into
+`.lake/build/lib/liblane_handoff_mpsc.a`. A Lake-built executable includes the package's extern archives itself;
+a manual `leanc` link adds `-llane_handoff_mpsc` before `-llane_handoff_common`. -/
+extern_lib lane_handoff_mpsc pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "lane_handoff_mpsc.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "lane_handoff_mpsc.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_mpsc") #[oJob]
+
+/-- The single-producer/single-consumer lane handoff's native ring: `c/lane_handoff_spsc.c` compiled and archived
+the same way, into `.lake/build/lib/liblane_handoff_spsc.a`. A Lake-built executable includes the package's extern
+archives itself; a manual `leanc` link adds `-llane_handoff_spsc` after `-lleanin_LeanIn`. -/
+extern_lib lane_handoff_spsc pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "lane_handoff_spsc.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "lane_handoff_spsc.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_spsc") #[oJob]
+
+/-- The sync core's native state and waiter storage: `c/sync_core.c` compiled and archived the same way,
+into `.lake/build/lib/libsync_core.a`. A Lake-built executable includes the package's extern archives itself. -/
+extern_lib sync_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
+    #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
 
 /-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second
 copy of the cell under `np_pinned_bench_cell_*` plus the `np_pinned_probe_*` helpers, including the MT sample
@@ -172,4 +206,16 @@ lean_exe selfStdioLineTest where
 
 lean_exe tracePair where
   root := `LeanIn.Exe.TracePairing
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe perfBench where
+  root := `LeanIn.Exe.PerfBench
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe perfWorkloads where
+  root := `LeanIn.Exe.PerfWorkloads
+  moreLinkArgs := netuvLinkArgs
+
+lean_exe perfDispatch where
+  root := `LeanIn.Exe.PerfDispatch
   moreLinkArgs := netuvLinkArgs

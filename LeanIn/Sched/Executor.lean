@@ -467,6 +467,13 @@ structure Executor (α : Type) (cap : Nat) where
   private sizePos : 0 < workers.size ∧ 0 < pinned.size
   /-- The local-ready array is built from the same count and is therefore nonempty as well. -/
   private localReadyPos : 0 < localReady.size
+  /-- **Preallocated boundary counter cells, one pair per carrier.** Each pair holds worker `i`'s recorded
+  waits entered (park) and exited (unpark), updated by relaxed atomic adds only at the
+  `Executor.park`/`Executor.waitForWork` wait boundary. Built once by `Executor.new` from the carrier count,
+  so the plain item path allocates nothing and takes no lock or clock read for them. -/
+  private boundary : Array (LeanIn.Runtime.AtomicUInt64 × LeanIn.Runtime.AtomicUInt64)
+  /-- The boundary-counter array is built from the same count and is therefore nonempty. -/
+  private boundaryPos : 0 < boundary.size
   /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
@@ -536,15 +543,22 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let ⟨ws, hws⟩ ← buildCells n (OwnerCell.new (emptyPool α cap))
   let ⟨ps, hps⟩ ← buildCells n LeanIn.Runtime.PinnedCell.new
   let ⟨ls, hls⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
+  let ⟨bs, hbs⟩ ← buildCells n (do
+    let p ← LeanIn.Runtime.AtomicUInt64.new 0
+    let u ← LeanIn.Runtime.AtomicUInt64.new 0
+    pure (p, u))
   have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
   have hw : 0 < ws.size := by rw [hws]; exact hn
   have hp : 0 < ps.size := by rw [hps]; exact hn
   have hl : 0 < ls.size := by rw [hls]; exact hn
+  have hb : 0 < bs.size := by rw [hbs]; exact hn
   return { workers           := ws
            pinned            := ps
            localReady        := ls
            sizePos           := ⟨hw, hp⟩
            localReadyPos     := hl
+           boundary          := bs
+           boundaryPos       := hb
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0 }
            cv                := ← Std.Condvar.new
@@ -611,6 +625,24 @@ private def Executor.localReadyWord (e : Executor α cap) (i : Nat) : LeanIn.Run
 /-- Read worker `i`'s local-ready word with acquire semantics, for a park predicate under the inject mutex. -/
 private def Executor.localReadySet (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
   LeanIn.Runtime.AtomicUInt64.loadAcquire (e.localReadyWord i)
+
+/-- Worker `i`'s preallocated boundary counter cells, resolved at the same modulo-normalized index as the
+worker's other per-carrier state: the first cell counts recorded waits entered, the second counts recorded
+waits exited. -/
+private def Executor.boundaryAt (e : Executor α cap) (i : Nat) :
+    LeanIn.Runtime.AtomicUInt64 × LeanIn.Runtime.AtomicUInt64 :=
+  e.boundary[i % e.boundary.size]'(Nat.mod_lt _ e.boundaryPos)
+
+/-- Record that worker `i` entered one recorded wait: one relaxed atomic add on the park cell. The counters
+carry no published data, so a relaxed add suffices, and only the park/wait boundary calls this. -/
+private def Executor.noteBoundaryPark (e : Executor α cap) (i : Nat) : BaseIO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed (e.boundaryAt i).1 1
+  pure ()
+
+/-- Record that worker `i` exited one recorded wait: one relaxed atomic add on the unpark cell. -/
+private def Executor.noteBoundaryUnpark (e : Executor α cap) (i : Nat) : BaseIO Unit := do
+  let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed (e.boundaryAt i).2 1
+  pure ()
 
 /-! ### The shared cell's transactions -/
 
@@ -1378,12 +1410,15 @@ def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
           let already ← recorded.get
           if !already then
             set { st with parked := st.parked + 1 }
+            e.noteBoundaryPark i
             recorded.set true
           return false)
       (k := do
         let st ← get
-        if ← recorded.get then
+        let was ← recorded.get
+        if was then
           set { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
+          e.noteBoundaryUnpark i
           recorded.set false
         -- The park's exit clears worker `i`'s local-ready word: the owner takes before it can park again, so
         -- clearing here cannot lose a later append behind this park.
@@ -1427,11 +1462,14 @@ def Executor.waitForWork (e : Executor α cap) : IO Unit := do
         let already ← recorded.get
         if !already then
           set { st with parked := st.parked + 1 }
+          e.noteBoundaryPark 0
           recorded.set true
         return false)
     (k := do
       let st ← get
-      let st := if ← recorded.get then
+      let was ← recorded.get
+      if was then e.noteBoundaryUnpark 0
+      let st := if was then
           { st with parked := if 0 < st.parked then st.parked - 1 else 0 }
         else st
       recorded.set false
@@ -1808,6 +1846,44 @@ def Executor.metrics (e : Executor α cap) : IO (Option (List CarrierCounters)) 
     let cs ← e.counters.atomically do return (← get)
     return some cs
   else return none
+
+/-- **One carrier's boundary-updated plain-executor snapshot.** All fields are approximations read at
+snapshot time, not one globally atomic view: the park and unpark counts are independent relaxed atomics, the
+pool depth is read under that pool's lock, and the pinned depth is an atomic scalar. Available for any
+executor, plain or metered; on a plain executor it is the only per-carrier view, and on a metered executor it
+leaves `Metrics.carriers` untouched. No clock is read, and there is no `fired` or `busyNanos` field. -/
+structure CarrierSnapshot where
+  /-- Worker index this row describes (normalized modulo the worker count). -/
+  workerIndex : Nat
+  /-- Recorded waits (parks) this worker entered since executor construction. -/
+  parkCount   : Nat
+  /-- Recorded waits this worker exited since executor construction. -/
+  unparkCount : Nat
+  /-- Worker's own pool in-flight items (ring + LIFO slot) at the read, under that pool's lock. -/
+  queueDepth  : Nat
+  /-- Worker's pinned-lane queued depth at the read (atomic scalar). -/
+  pinnedDepth : Nat
+deriving Repr, Inhabited
+
+/-- **One carrier's boundary-updated snapshot**, read without mutating or notifying anything. `i` is
+normalized modulo the worker count, as `Executor.cell` and `Executor.pinnedCell` normalize it. Each field is
+its own read — two relaxed atomic loads, the pool `inFlight` under the existing pool lock, and the pinned
+cell's atomic depth — so the record is a sequence of readings rather than one instant. It allocates only the
+returned record. -/
+def Executor.carrierSnapshot (e : Executor α cap) (i : Nat) : IO CarrierSnapshot := do
+  let idx := i % e.workerCount
+  let (parkCell, unparkCell) := e.boundaryAt idx
+  let parkCount := (← LeanIn.Runtime.AtomicUInt64.loadAcquire parkCell).toNat
+  let unparkCount := (← LeanIn.Runtime.AtomicUInt64.loadAcquire unparkCell).toNat
+  let queueDepth ← (e.cell idx).inspect fun p => pure p.inFlight
+  let pinnedDepth := (← LeanIn.Runtime.PinnedCell.depth (e.pinnedCell idx)).toNat
+  return { workerIndex := idx, parkCount, unparkCount, queueDepth, pinnedDepth }
+
+/-- **One snapshot per worker, in worker order.** Reads each worker with `Executor.carrierSnapshot` and
+allocates the returned list in proportion to the carrier count; no state is mutated and no background
+sampling occurs. -/
+def Executor.carrierSnapshots (e : Executor α cap) : IO (List CarrierSnapshot) := do
+  (List.range e.workerCount).mapM (fun i => e.carrierSnapshot i)
 
 end LeanIn.Sched
 

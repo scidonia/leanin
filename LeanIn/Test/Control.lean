@@ -13969,6 +13969,513 @@ def machineInlining (args : List String) : IO UInt32 := do
   | [caseName, "--side", side] => miRunCase caseName side
   | _ => miRunUsage
 
+/-! ## Machine-bracket contracts (`--machine-bracket <case> --side <compiled|reference>`) -/
+
+/-- The raise vocabulary of the machine-bracket contract driver. -/
+inductive MbSessionError where
+  | bodyRefused
+  | teardownRefused
+  | sessionRefused
+
+instance : LeanIn.Runtime.IntoRaise MbSessionError where
+  ofIOError _ := .sessionRefused
+
+instance : LeanIn.Runtime.OutOfRaise MbSessionError where
+  toIOError
+    | .bodyRefused => .userError "MbSessionError.bodyRefused"
+    | .teardownRefused => .userError "MbSessionError.teardownRefused"
+    | .sessionRefused => .userError "MbSessionError.sessionRefused"
+
+/-- Render a typed machine-bracket failure for a driver diagnostic. -/
+def mbErrorName : MbSessionError → String
+  | .bodyRefused => "bodyRefused"
+  | .teardownRefused => "teardownRefused"
+  | .sessionRefused => "sessionRefused"
+
+/-- Render an IO error payload losslessly for the fixed `.userError` values the driver supplies. -/
+def mbIOErrorText : IO.Error → String
+  | .userError m => m
+  | e => toString e
+
+/-- Render a body outcome for a driver arm. -/
+def mbOutcomeText : Except MbSessionError Unit → String
+  | .ok () => "ok"
+  | .error e => "error:" ++ mbErrorName e
+
+/-- Render a cleanup-channel outcome for a driver arm. -/
+def mbCleanupText : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error e => "error:" ++ mbIOErrorText e
+
+/-- Which side of a machine-bracket pairing case to run. -/
+inductive MbPairSide where
+  | compiled
+  | reference
+  deriving BEq
+
+/-- Parse a `--side` value. -/
+def MbPairSide.parse? : String → Option MbPairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The in-process trace recorder shared by both sides: one `mcbracket-step` line per recorded
+label/value and one arm per line, then one `mcbracket-summary` line carrying the count. The side
+is never printed. -/
+structure MbRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace MbRecorder
+
+def new (caseName : String) : IO MbRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : MbRecorder) (label value : String) : IO Unit := do
+  IO.println s!"mcbracket-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : MbRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mcbracket-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end MbRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. -/
+def mbArm (rec : MbRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Scripted operation interface with a clean send and close; the abort arm substitutes a send refusal. -/
+private def mbOpsInterface : LeanIn.Async.Op.Interface :=
+  { readFn := fun _ _ resume => resume (some (.ok none))
+    sendFn := fun _ resume => resume (.ok ())
+    sendAllFn := fun _ resume => resume (.ok ())
+    closeFn := fun resume => resume true }
+
+/-- Scripted operation interface whose single send reports the transport abort reason. -/
+private def mbAbortOps : LeanIn.Async.Op.Interface :=
+  { readFn := fun _ _ resume => resume (some (.ok none))
+    sendFn := fun _ resume => resume (.error (.userError "body-abort"))
+    sendAllFn := fun _ resume => resume (.error (.userError "body-abort"))
+    closeFn := fun resume => resume true }
+
+/-- A gate operation that signals readiness once and then parks until its gate cell resolves. -/
+private def mbGateOp (ready cell : LeanIn.Task.Join Unit) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    let _ ← LeanIn.Task.Join.resolve ready ctx.resume ()
+    match ← LeanIn.Task.Join.value? cell with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady cell ctx k⟩
+
+/-- A gate that completes immediately, for bodies/finalizers that do not park. -/
+private def mbImmediateGate : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+
+/-- Driver-local public-API join await: a `Join` is not machine-awaitable, so a `Task.Async` parks on it. -/
+private def mbJoinAwait {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? j with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- Compiled bracket host: body records its arms, runs one of the scripted fail/abort/close-tail/cancel
+shapes, and declares one top-level finalizer recording its own arms and reproducing the configured typed
+failure. -/
+async def mbHost (c : LeanIn.Async.Op.Interface) (mode : String) (rec : MbRecorder)
+    (push : LeanIn.Task.Item → BaseIO Unit) (gate : LeanIn.Task.Async Unit) : Unit raises MbSessionError := do
+  finally
+    let _fs : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")))
+    if mode == "cancel-during-cleanup" then
+      let _g : Unit := await (LeanIn.Async.awaitOp push gate)
+      let _fe : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+      return ()
+    else
+      if mode == "finalizer-failure" || mode == "body-raise-finalizer-failure" ||
+          mode == "cancellation-finalizer-failure" || mode == "close-tail" then
+        let _fe : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "teardown")))
+        throw MbSessionError.teardownRefused
+      else
+        let _fe : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+        return ()
+  let _bs : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")))
+  if mode == "body-raise" || mode == "body-raise-finalizer-failure" then
+    let _be : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+    throw MbSessionError.bodyRefused
+  else
+    if mode == "body-abort" then
+      let _be : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "abort")))
+      await (LeanIn.Async.Op.send c (ByteArray.mk #[1]))
+      return ()
+    else
+      if mode == "close-tail" then
+        let _be : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+        try
+          await (LeanIn.Async.Op.close c)
+          throw MbSessionError.bodyRefused
+        catch e =>
+          let _ce : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (mbArm rec "catch-fired" "yes")))
+          throw e
+      else
+        if mode == "cancellation" || mode == "cancellation-finalizer-failure" then
+          let _g : Unit := await (LeanIn.Async.awaitOp push gate)
+          return ()
+        else
+          let _be : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+          return ()
+
+/-- Hand-written reference CPS body over the same scripted arms. -/
+private def mbRefBody (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let _bs ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin"))
+  if mode == "body-raise" || mode == "body-raise-finalizer-failure" then
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work"))
+    throw MbSessionError.bodyRefused
+  else if mode == "body-abort" then
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "abort"))
+    pure ()
+  else
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work"))
+    pure ()
+
+/-- Hand-written reference CPS finalizer over the same scripted arms. -/
+private def mbRefFinalizer (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let _fs ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run"))
+  if mode == "finalizer-failure" || mode == "body-raise-finalizer-failure" then
+    let _fe ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "teardown"))
+    throw MbSessionError.teardownRefused
+  else
+    let _fe ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean"))
+    pure ()
+
+/-- Observe an EAsync result as a value so the reference bracket can run the finalizer after a body error. -/
+private def mbObserve {α : Type} (a : LeanIn.Task.EAsync MbSessionError α) :
+    LeanIn.Task.EAsync MbSessionError (Except MbSessionError α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- Reference bracket CPS: run body observing its outcome, then finalizer, with the finalizer's typed
+failure winning over the body value or typed failure. -/
+private def mbRefBracket (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let bodyOut ← mbObserve (mbRefBody mode rec)
+  let finOut ← mbObserve (mbRefFinalizer mode rec)
+  match finOut with
+  | .error e => throw e
+  | .ok () =>
+      match bodyOut with
+      | .ok v => pure v
+      | .error e => throw e
+
+/-- Reference cancellation CPS: the body parks on the gate and the hand-written finalizer runs through
+`Task.Async.«finally»`'s counted cleanup, recording its arms and (in the failure arm) throwing the same
+IO.Error the compiled typed failure maps to. -/
+private def mbRefCancelComp (mode : String) (rec : MbRecorder)
+    (gate : LeanIn.Task.Async Unit) :
+    LeanIn.Task.EAsync MbSessionError Unit :=
+  let body : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")).step
+      (fun _ ctx' => gate.step k ctx') ctx⟩
+  let finalizerFails := mode == "cancellation-finalizer-failure"
+  let fin : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")).step
+      (fun _ ctx' => do
+        if finalizerFails then
+          (LeanIn.Task.Async.ofIO (do
+            let _ ← mbArm rec "finalizer-effect" "teardown"
+            throw (.userError "MbSessionError.teardownRefused"))).step k ctx'
+        else
+          (LeanIn.Task.Async.ofIO (do
+            let _ ← mbArm rec "finalizer-effect" "clean"
+            pure ())).step k ctx') ctx⟩
+  let wrapped : LeanIn.Task.Async Unit := LeanIn.Task.Async.«finally» body fin
+  ⟨fun k ctx => wrapped.step (fun v ctx' => k (.ok v) ctx') ctx⟩
+
+/-- Run one ordinary paired case (success/body-raise/finalizer-failure/body-raise-finalizer-failure) or
+the compiled-only close-tail case on a fresh executor. -/
+private def mbRunNormal (caseName : String) (side : MbPairSide) (mode : String) : IO UInt32 := do
+  let rec ← MbRecorder.new caseName
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome : Except MbSessionError Unit ←
+    match side with
+    | .compiled => LeanIn.Runtime.run e (mbHost mbOpsInterface mode rec push mbImmediateGate)
+    | .reference => LeanIn.Runtime.run e (mbRefBracket mode rec)
+  rec.record "outcome" (mbOutcomeText outcome)
+  rec.finish
+  return 0
+
+/-- Run the paired body-abort case: the compiled side runs `runWithAbort` with a recording abort
+destination; the reference side runs the hand-written CPS body, finalizer and abort callback in the same
+order. -/
+private def mbRunAbort (side : MbPairSide) : IO UInt32 := do
+  let rec ← MbRecorder.new "body-abort"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    match side with
+    | .compiled =>
+        ⟨fun k ctx =>
+          (mbHost.runWithAbort mbAbortOps "body-abort" rec push mbImmediateGate)
+            ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
+                LeanIn.Async.CompletionOf MbSessionError Unit)
+            (fun reason => do
+              rec.record "abort-observed" (mbIOErrorText reason)
+              k (.ok ()) ctx)⟩
+    | .reference =>
+        ⟨fun k ctx =>
+          (mbRefBody "body-abort" rec).step (fun bodyOut ctx1 =>
+            (mbRefFinalizer "body-abort" rec).step (fun finOut ctx2 =>
+              match finOut with
+              | .error e => k (.error e) ctx2
+              | .ok () =>
+                  match bodyOut with
+                  | .ok () => do
+                      rec.record "abort-observed" "body-abort"
+                      k (.ok ()) ctx2
+                  | .error e => k (.error e) ctx2) ctx1) ctx⟩
+  let outcome ← LeanIn.Runtime.run e act
+  rec.record "outcome" (mbOutcomeText outcome)
+  rec.finish
+  return 0
+
+/-- Run the paired cancellation cases: spawn the child computation, wait until its body parks on the gate
+(registration has happened before the body's first step), cancel its token, then await and record the
+child cell outcome and the cleanup-result channel. -/
+private def mbRunCancelPaired (caseName mode : String) (side : MbPairSide) : IO UInt32 := do
+  let rec ← MbRecorder.new caseName
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let readyCell ← LeanIn.Task.Join.new (α := Unit)
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate := mbGateOp readyCell gateCell
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    match side with
+    | .compiled => mbHost mbOpsInterface mode rec push gate
+    | .reference => mbRefCancelComp mode rec gate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← mbJoinAwait readyCell
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only cancel-before-registration: cancel the child before its first step fires, so no finalizer
+is installed or run. -/
+private def mbRunCancelBeforeRegistration : IO UInt32 := do
+  let rec ← MbRecorder.new "cancel-before-registration"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    mbHost mbOpsInterface "cancel-before-registration" rec push mbImmediateGate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only cancel-during-cleanup: the ordinary completion claims the cleanup slot and the finalizer
+parks on its gate; cancellation arrives while it is parked, and releasing the gate lets the finalizer run
+its last arm exactly once before the cancelled cell settles. -/
+private def mbRunCancelDuringCleanup : IO UInt32 := do
+  let rec ← MbRecorder.new "cancel-during-cleanup"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let readyCell ← LeanIn.Task.Join.new (α := Unit)
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate := mbGateOp readyCell gateCell
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    mbHost mbOpsInterface "cancel-during-cleanup" rec push gate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← mbJoinAwait readyCell
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve gateCell push ())
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only shared-route case: drive the generated entry directly on a synthetic context whose
+`resume` and `resumeShared` record distinct tags and fire the item. The finalizer dispatch must take the
+captured shared route. -/
+private def mbRunSharedRoute : IO UInt32 := do
+  let rec ← MbRecorder.new "shared-route"
+  let events ← IO.mkRef ([] : List String)
+  let mkPush (tag : String) : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← EIO.toBaseIO (show IO Unit from events.modify (fun xs => xs ++ [tag]))
+    let _ ← EIO.toBaseIO (show IO Unit from it.fire)
+    pure ()
+  let shared := mkPush "shared"
+  let localPush := mkPush "local"
+  let token ← LeanIn.Task.Cancel.new
+  let ctx : LeanIn.Task.Ctx :=
+    { (LeanIn.Task.Ctx.unbound token shared) with
+      resume := localPush, routeAt := fun _ => localPush, resumeShared := shared }
+  let act := mbHost mbOpsInterface "shared-route" rec shared mbImmediateGate
+  act.step (fun r _ => rec.record "outcome"
+    (match r with
+     | .ok () => "ok"
+     | .error e => "error:" ++ mbErrorName e)) ctx
+  let evs ← events.get
+  rec.record "route" (if evs == ["shared"] then "shared" else String.intercalate "," evs)
+  rec.finish
+  return 0
+
+/-- Compiled pinned-body host: body and finalizer record whether their post-await user effect runs on the
+connection owner lane passed as `ownerTid`. -/
+async def mbPinnedHost (c : LeanIn.Runtime.PinnedConn) (rec : MbRecorder)
+    (ownerTid : Nat) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  finally
+    let _fs : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")))
+    let _ft : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (do
+        let tid ← IO.getTID
+        rec.record "finalizer-on-owner" (if tid.toNat == ownerTid then "yes" else "no")
+        pure "checked")))
+    let _fe : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+    return ()
+  let _bs : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")))
+  let _bt : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (do
+      let tid ← IO.getTID
+      rec.record "body-on-owner" (if tid.toNat == ownerTid then "yes" else "no")
+      pure "checked")))
+  let _be : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+  return ()
+
+/-- Compiled-only pinned-owner case: one group route accepts one loopback connection; the handler places
+the pinned-body machine on worker 0 through `Pinned.placeOn`, and the body and finalizer report whether
+their user effects ran on the handler's owner thread. -/
+private def mbRunPinnedOwner : IO UInt32 := do
+  let rec ← MbRecorder.new "pinned-owner"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let push := LeanIn.Runtime.sharedPush e
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let handler : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    ownerIO pc (rec.record "owner-lane" "handler")
+    let res ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.placeOn 0 .strict (mbPinnedHost pc rec ownerTid push))
+      (fun err => pure (.error err))
+    ownerIO pc (rec.record "outcome" (match res with
+      | .ok () => "ok"
+      | .error _ => "error"))
+    pure ()
+  let server ← IO.asTask (do
+    let (_, outcome) ← LeanIn.Runtime.serveGroupCarriers e hooks 1
+      (LeanIn.Runtime.loopback 0) (some 1) true
+      (fun addr _ => IO.Promise.resolve
+        (.ok addr : Except IO.Error Std.Net.SocketAddress) announced)
+      handler
+    match outcome with
+    | .ok () => pure ()
+    | .error err => throw err) _root_.Task.Priority.dedicated
+  let addr ← match ← IO.wait announced.result? with
+    | some (.ok a) => pure a
+    | some (.error err) => throw err
+    | none => throw (IO.userError "machine-bracket: pinned-owner route announced no address")
+  let client ← IO.asTask (do
+    Std.Async.Async.block do
+      let c ← Std.Async.TCP.Socket.Client.mk
+      c.connect addr
+      c.shutdown) _root_.Task.Priority.dedicated
+  let _ ← IO.wait server
+  let _ ← IO.wait client
+  rec.finish
+  return 0
+
+private def mbRunUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-bracket <case> --side <compiled|reference>"
+  (← IO.getStderr).flush
+  return 2
+
+/-- Controls mode `--machine-bracket <case> --side <compiled|reference>`: one compiled/reference paired
+lifecycle or cancellation case, or one compiled-only close-tail/shared-route/pinned-owner/cancellation
+capability case. Unknown, missing or unsupported arguments exit 2 with stderr and no trace stdout. -/
+def machineBracket (args : List String) : IO UInt32 := do
+  match args with
+  | [caseName, "--side", side] =>
+      let compiledOnly :=
+        ["close-tail", "shared-route", "pinned-owner",
+         "cancel-before-registration", "cancel-during-cleanup"].contains caseName
+      let paired :=
+        ["success", "body-raise", "body-abort", "finalizer-failure",
+         "body-raise-finalizer-failure", "cancellation",
+         "cancellation-finalizer-failure"].contains caseName
+      if !compiledOnly && !paired then mbRunUsage
+      else
+        match MbPairSide.parse? side with
+        | none => mbRunUsage
+        | some pairSide =>
+            if compiledOnly && pairSide == .reference then
+              mbRunUsage
+            else
+              try
+                match caseName with
+                | "success" => mbRunNormal "success" pairSide "success"
+                | "body-raise" => mbRunNormal "body-raise" pairSide "body-raise"
+                | "finalizer-failure" =>
+                    mbRunNormal "finalizer-failure" pairSide "finalizer-failure"
+                | "body-raise-finalizer-failure" =>
+                    mbRunNormal "body-raise-finalizer-failure" pairSide
+                      "body-raise-finalizer-failure"
+                | "body-abort" => mbRunAbort pairSide
+                | "cancellation" => mbRunCancelPaired "cancellation" "cancellation" pairSide
+                | "cancellation-finalizer-failure" =>
+                    mbRunCancelPaired "cancellation-finalizer-failure"
+                      "cancellation-finalizer-failure" pairSide
+                | "close-tail" => mbRunNormal "close-tail" .compiled "close-tail"
+                | "shared-route" => mbRunSharedRoute
+                | "pinned-owner" => mbRunPinnedOwner
+                | "cancel-before-registration" => mbRunCancelBeforeRegistration
+                | "cancel-during-cleanup" => mbRunCancelDuringCleanup
+                | _ => mbRunUsage
+              catch e =>
+                IO.eprintln s!"machine-bracket setup failure: {e}"
+                (← IO.getStderr).flush
+                return 2
+  | _ => mbRunUsage
+
 /-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 
 private def parkedLaneStage (caseId name : String) : IO Unit := do
@@ -18628,6 +19135,2787 @@ def refusalMessageRun (args : List String) : IO UInt32 := do
   (← IO.getStdout).flush
   refusalMessageMode args
 
+/-! ## Lane-handoff public controls (`--lane-handoff <case>`)
+
+These controls expose the public `LeanIn.Runtime.LaneHandoff` handoffs and the public wake adapters of
+`LeanIn.Runtime` through the `controls` executable. Each case prints stage markers as it stages its premise
+(`lanehandoff|case=<case>|stage=<name>`), then prints one `record:lanehandoff|case=<case>|...|done=1` line.
+The process exits 0 when every relation of the selected case holds, 1 when the case's own assertion fails,
+and 2 when a setup premise could not be reached. Only public operations and observations are used: no private
+field, waiter list, source text, clock ordering, or fault injection; a bounded poll is a hang guard only, never
+a notification. Existing controls modes and their records are unchanged. -/
+
+section LaneHandoffControls
+
+open LeanIn.Runtime
+open LeanIn.Runtime.LaneHandoff
+
+private def lhField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def lhBoolText (b : Bool) : String := if b then "true" else "false"
+
+private def lhNatList (xs : List Nat) : String :=
+  if xs.isEmpty then "none" else String.intercalate "," (xs.map toString)
+
+private def lhNatOptText : Option Nat → String
+  | some n => s!"some {n}"
+  | none   => "none"
+
+private def lhErrorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "other"
+
+private def lhErrorText (e : IO.Error) : String :=
+  match e with
+  | .userError msg => msg
+  | _ => toString e
+
+private def lhTryIO {α : Type} (act : IO α) : IO (Except IO.Error α) := do
+  try
+    pure (.ok (← act))
+  catch err =>
+    pure (.error err)
+
+private def lhExceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error err => lhErrorKind err
+
+private def lhExceptMessage {α : Type} : Except IO.Error α → String
+  | .ok _ => ""
+  | .error err => lhErrorText err
+
+private structure LhRec where
+  m : Std.Mutex (List (String × String))
+
+private def LhRec.new : IO LhRec := do
+  let m ← Std.Mutex.new ([] : List (String × String))
+  pure { m := m }
+
+private def LhRec.put (r : LhRec) (k v : String) : IO Unit := do
+  let v := lhField v
+  r.m.atomically do
+    set ((k, v) :: (← get).filter (fun kv => kv.1 != k))
+
+private def LhRec.read (r : LhRec) (k : String) : IO String := do
+  let found ← r.m.atomically do pure ((← get).find? (fun kv => kv.1 == k))
+  match found with
+  | some (_, v) => pure v
+  | none => throw (IO.userError s!"controls --lane-handoff: missing record field '{k}'")
+
+private def LhRec.line (r : LhRec) (caseName : String) (keys : List String) : IO String := do
+  let mut line := s!"record:lanehandoff|case={caseName}"
+  for k in keys do
+    let v ← r.read k
+    if v.isEmpty then
+      throw (IO.userError s!"controls --lane-handoff: empty record field '{k}'")
+    line := line ++ "|" ++ k ++ "=" ++ v
+  pure (line ++ "|done=1")
+
+private def lhStage (caseName name : String) : IO Unit := do
+  IO.println s!"lanehandoff|case={caseName}|stage={name}"
+  (← IO.getStdout).flush
+
+private def lhWithCase (caseName : String) (body : IO UInt32) : IO UInt32 := do
+  try body
+  catch err =>
+    let msg := lhField (toString err)
+    IO.println s!"lanehandoff|case={caseName}|setupError={msg}"
+    (← IO.getStdout).flush
+    IO.eprintln s!"lanehandoff|case={caseName}|setupError={msg}"
+    return 2
+
+private def lhFinish (caseName : String) (r : LhRec) (keys : List String)
+    (checks : List (String × Bool)) : IO UInt32 := do
+  let line ← r.line caseName keys
+  IO.println line
+  (← IO.getStdout).flush
+  let failures := checks.filter (fun c => !c.2)
+  if failures.isEmpty then
+    return 0
+  else
+    for (label, _) in failures do
+      IO.eprintln s!"lanehandoff|case={caseName}|assertionFailed={label}"
+    return 1
+
+private structure LhEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def LhEvent.new : IO LhEvent := do
+  pure { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def LhEvent.signal (ev : LhEvent) : IO Unit :=
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def LhEvent.wait (ev : LhEvent) : IO Unit :=
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private partial def lhPollBounded (fuel : Nat) (pred : IO Bool) : IO Bool := do
+  if ← pred then pure true
+  else if fuel == 0 then pure false
+  else do
+    IO.sleep 1
+    lhPollBounded (fuel - 1) pred
+
+private def lhWaitBounded (what : String) (fuel : Nat) (pred : IO Bool) : IO Unit := do
+  unless ← lhPollBounded fuel pred do
+    throw (IO.userError s!"controls --lane-handoff: setup stall waiting for {what}")
+
+private def lhCountInc (cell : Std.Mutex Nat) : IO Unit :=
+  cell.atomically do modify (· + 1)
+
+private def lhCountGet (cell : Std.Mutex Nat) : IO Nat :=
+  cell.atomically do pure (← get)
+
+private def lhCountSet (cell : Std.Mutex Nat) (v : Nat) : IO Unit :=
+  cell.atomically do set v
+
+private def lhAIO {α : Type} (act : IO α) : Task.Async α := Task.Async.ofIO act
+
+private def lhABase {α : Type} (act : BaseIO α) : Task.Async α :=
+  Task.Async.ofIO (do let v ← act; pure v)
+
+private def lhEIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def lhEBase {α : Type} (act : BaseIO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO (do let v ← act; pure v))
+
+private partial def lhWaitTaskValue {α : Type} (what : String) (t : Task.Task α)
+    (fuel : Nat) : IO α := do
+  match ← Task.Join.value? t.cell with
+  | some v => pure v
+  | none =>
+      if fuel == 0 then
+        throw (IO.userError s!"controls --lane-handoff: setup stall waiting for task {what}")
+      else do
+        IO.sleep 1
+        lhWaitTaskValue what t (fuel - 1)
+
+private def lhPhaseText : ClosePhase → String
+  | .open => "open"
+  | .closing => "closing"
+  | .closed => "closed"
+
+private def lhOfferText : OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+private def lhOwnerReadyText : OwnerReady → String
+  | .work => "work"
+  | .sealed => "sealed"
+  | .closed => "closed"
+
+private def lhBatchNatText : BatchOutcome Nat → String
+  | .batch items => "batch:" ++ lhNatList items
+  | .empty => "empty"
+  | .closed => "closed"
+
+private def lhTakeNatText : TakeOutcome Nat → String
+  | .item v => s!"item:{v}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+private def lhFinishOutcomeText : FinishOutcome → String
+  | .settled => "settled"
+  | .notSealed => "notSealed"
+  | .blocked => "blocked"
+
+private def lhSpscAttachText {ep : Type} : SpscAttach ep → String
+  | .attached _ => "attached"
+  | .alreadyAttached => "alreadyAttached"
+  | .closed => "closed"
+
+private def lhSpscOfferText : SpscOffer → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+  | .wrongOwner => "wrongOwner"
+  | .wakeFailed => "wakeFailed"
+
+private def lhSpscCutText : SpscCut → String
+  | .cut => "cut"
+  | .alreadyCut => "alreadyCut"
+  | .wrongOwner => "wrongOwner"
+  | .wakeFailed => "wakeFailed"
+
+private def lhSpscTakeNatText : SpscTake Nat → String
+  | .item v => s!"item:{v}"
+  | .empty => "empty"
+  | .closed => "closed"
+  | .wrongOwner => "wrongOwner"
+
+private def lhSpscArmText : SpscArm → String
+  | .armed => "armed"
+  | .drain => "drain"
+  | .closed => "closed"
+  | .wrongOwner => "wrongOwner"
+  | .wakeFailed => "wakeFailed"
+
+private def lhSpscWakeDrainText : SpscWakeDrain → String
+  | .noWake => "noWake"
+  | .woke => "woke"
+  | .wrongOwner => "wrongOwner"
+  | .wakeFailed => "wakeFailed"
+
+private def lhSpscDispatchText : SpscWakeDispatch → String
+  | .noWake => "noWake"
+  | .ownerAccepted => "ownerAccepted"
+  | .ownerRefused => "ownerRefused"
+  | .noOwnerRoute => "noOwnerRoute"
+  | .wrongOwner => "wrongOwner"
+  | .wakeFailed => "wakeFailed"
+
+private def lhSpscDrainNatText : SpscDrain Nat → String
+  | .drained items => "drained:" ++ lhNatList items
+  | .wrongOwner => "wrongOwner"
+
+private def lhWakeRouteText : WakeRouteKind → String
+  | .pinned => "pinned"
+  | .shared => "shared"
+  | .external => "external"
+
+private def lhWakeRefusalText : WakeRefusal → String
+  | .wrongOwner => "wrongOwner"
+  | .alreadyAttached => "alreadyAttached"
+  | .stopped => "stopped"
+  | .invalidWorker => "invalidWorker"
+  | .closed => "closed"
+
+private def lhWakeAttachText : WakeAttachResult → String
+  | .attached _ => "attached"
+  | .refused reason => "refused:" ++ lhWakeRefusalText reason
+
+private def lhAdmissionText : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused => "refused"
+
+private def lhTakeNatBatch (q : @& Mpsc) (max : Nat) : IO (List Nat) := do
+  match ← Mpsc.takeDataBatch (α := Nat) q max with
+  | .batch items => pure items
+  | .empty => pure []
+  | .closed => pure []
+
+private def lhMpscAcceptingTarget : WakeTarget :=
+  WakeTarget.owner (fun _ => pure .accepted) (fun _ => pure ())
+
+private def lhMpscAttachDefault (q : @& Mpsc) : IO Unit :=
+  Mpsc.attachOwner q lhMpscAcceptingTarget
+
+/-! ### SPSC controls -/
+
+private def laneHandoffSpscOwnership : IO UInt32 :=
+  lhWithCase "spsc-ownership" do
+    let caseName := "spsc-ownership"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let zeroRes ← lhTryIO (SpscRing.new 0)
+    let nonPowRes ← lhTryIO (SpscRing.new 3)
+    lrec.put "zeroCapacityError" (lhExceptKind zeroRes)
+    lrec.put "nonPow2CapacityError" (lhExceptKind nonPowRes)
+    let ring ← SpscRing.new 4
+    let pa ← SpscRing.attachProducer ring 11
+    let prodOpt := match pa with | .attached p => some p | _ => none
+    let some prod := prodOpt | throw (IO.userError "spsc-ownership setup: producer attach did not return attached")
+    let paDup ← SpscRing.attachProducer ring 11
+    let ca ← SpscRing.attachConsumer ring 22
+    let consOpt := match ca with | .attached c => some c | _ => none
+    let some cons := consOpt | throw (IO.userError "spsc-ownership setup: consumer attach did not return attached")
+    let caDup ← SpscRing.attachConsumer ring 22
+    let wrongOffer ← SpscProducer.tryOffer prod 10 (1 : Nat)
+    let queuedAfterWrongOffer ← SpscRing.queuedCount ring
+    let goodOffer ← SpscProducer.tryOffer prod 11 (1 : Nat)
+    let wrongClose ← SpscProducer.close prod 10
+    let phaseAfterWrongClose ← SpscRing.closePhase ring
+    let wrongCancel ← SpscProducer.cancel prod 10
+    let cancelledAfterWrongCancel ← SpscRing.isCancelled ring
+    let wrongTake ← SpscConsumer.tryTake (α := Nat) cons 21
+    let goodTake ← SpscConsumer.tryTake (α := Nat) cons 22
+    let queuedAfterGoodTake ← SpscRing.queuedCount ring
+    let wrongArm ← SpscConsumer.arm cons 21
+    let wrongDrainWake ← SpscConsumer.tryDrainWake cons 21
+    let target := WakeTarget.owner (fun _ => pure .accepted) (fun _ => pure ())
+    let wrongDeliver ← SpscConsumer.deliverWake cons 21 target (Task.Item.ofAction (pure ()))
+    let wrongDrain ← SpscConsumer.drain (α := Nat) cons 21
+    let wakeFailedRing ← SpscRing.wakeFailed ring
+    let ring2 ← SpscRing.new 2
+    let p2a ← SpscRing.attachProducer ring2 7
+    let prod2Opt := match p2a with | .attached p => some p | _ => none
+    let some prod2 := prod2Opt | throw (IO.userError "spsc-ownership setup: second producer attach did not return attached")
+    let close2 ← SpscProducer.close prod2 7
+    let closedAttach ← SpscRing.attachConsumer ring2 8
+    let wakeFailedClosed ← SpscRing.wakeFailed ring2
+    lrec.put "ownAttach" (lhSpscAttachText pa)
+    lrec.put "duplicateProducer" (lhSpscAttachText paDup)
+    lrec.put "consumerAttach" (lhSpscAttachText ca)
+    lrec.put "duplicateConsumer" (lhSpscAttachText caDup)
+    lrec.put "wrongOffer" (lhSpscOfferText wrongOffer)
+    lrec.put "queuedAfterWrongOffer" (toString queuedAfterWrongOffer.toNat)
+    lrec.put "goodOffer" (lhSpscOfferText goodOffer)
+    lrec.put "wrongClose" (lhSpscCutText wrongClose)
+    lrec.put "phaseAfterWrongClose" (lhPhaseText phaseAfterWrongClose)
+    lrec.put "wrongCancel" (lhSpscCutText wrongCancel)
+    lrec.put "cancelledAfterWrongCancel" (lhBoolText cancelledAfterWrongCancel)
+    lrec.put "wrongTake" (lhSpscTakeNatText wrongTake)
+    lrec.put "goodTake" (lhSpscTakeNatText goodTake)
+    lrec.put "queuedAfterGoodTake" (toString queuedAfterGoodTake.toNat)
+    lrec.put "wrongArm" (lhSpscArmText wrongArm)
+    lrec.put "wrongDrainWake" (lhSpscWakeDrainText wrongDrainWake)
+    lrec.put "wrongDeliver" (lhSpscDispatchText wrongDeliver)
+    lrec.put "wrongDrain" (lhSpscDrainNatText wrongDrain)
+    lrec.put "wakeFailedRing" (lhBoolText wakeFailedRing)
+    lrec.put "closedRingClose" (lhSpscCutText close2)
+    lrec.put "closedAttach" (lhSpscAttachText closedAttach)
+    lrec.put "wakeFailedClosedRing" (lhBoolText wakeFailedClosed)
+    let keys := [
+      "zeroCapacityError", "nonPow2CapacityError", "ownAttach", "duplicateProducer",
+      "consumerAttach", "duplicateConsumer", "wrongOffer", "queuedAfterWrongOffer",
+      "goodOffer", "wrongClose", "phaseAfterWrongClose", "wrongCancel",
+      "cancelledAfterWrongCancel", "wrongTake", "goodTake", "queuedAfterGoodTake",
+      "wrongArm", "wrongDrainWake", "wrongDeliver", "wrongDrain", "wakeFailedRing",
+      "closedRingClose", "closedAttach", "wakeFailedClosedRing"]
+    let checks := [
+      ("zeroCapacityError", lhExceptKind zeroRes == "userError"),
+      ("nonPow2CapacityError", lhExceptKind nonPowRes == "userError"),
+      ("ownAttach", lhSpscAttachText pa == "attached"),
+      ("duplicateProducer", lhSpscAttachText paDup == "alreadyAttached"),
+      ("consumerAttach", lhSpscAttachText ca == "attached"),
+      ("duplicateConsumer", lhSpscAttachText caDup == "alreadyAttached"),
+      ("wrongOffer", lhSpscOfferText wrongOffer == "wrongOwner"),
+      ("queuedAfterWrongOffer", queuedAfterWrongOffer == 0),
+      ("goodOffer", lhSpscOfferText goodOffer == "accepted"),
+      ("wrongClose", lhSpscCutText wrongClose == "wrongOwner"),
+      ("phaseAfterWrongClose", phaseAfterWrongClose == .open),
+      ("wrongCancel", lhSpscCutText wrongCancel == "wrongOwner"),
+      ("cancelledAfterWrongCancel", !cancelledAfterWrongCancel),
+      ("wrongTake", lhSpscTakeNatText wrongTake == "wrongOwner"),
+      ("goodTake", lhSpscTakeNatText goodTake == "item:1"),
+      ("queuedAfterGoodTake", queuedAfterGoodTake == 0),
+      ("wrongArm", lhSpscArmText wrongArm == "wrongOwner"),
+      ("wrongDrainWake", lhSpscWakeDrainText wrongDrainWake == "wrongOwner"),
+      ("wrongDeliver", lhSpscDispatchText wrongDeliver == "wrongOwner"),
+      ("wrongDrain", lhSpscDrainNatText wrongDrain == "wrongOwner"),
+      ("wakeFailedRing", !wakeFailedRing),
+      ("closedRingClose", lhSpscCutText close2 == "cut"),
+      ("closedAttach", lhSpscAttachText closedAttach == "closed"),
+      ("wakeFailedClosedRing", !wakeFailedClosed)]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffSpscFifoBackpressure : IO UInt32 :=
+  lhWithCase "spsc-fifo-backpressure" do
+    let caseName := "spsc-fifo-backpressure"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let ring ← SpscRing.new 4
+    let pa ← SpscRing.attachProducer ring 11
+    let ca ← SpscRing.attachConsumer ring 22
+    let some prod := (match pa with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: producer attach")
+    let some cons := (match ca with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: consumer attach")
+    let o1 ← SpscProducer.tryOffer prod 11 (1 : Nat)
+    let o2 ← SpscProducer.tryOffer prod 11 (2 : Nat)
+    let o3 ← SpscProducer.tryOffer prod 11 (3 : Nat)
+    let o4 ← SpscProducer.tryOffer prod 11 (4 : Nat)
+    let o5 ← SpscProducer.tryOffer prod 11 (5 : Nat)
+    let qFull ← SpscRing.queuedCount ring
+    let t1 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let o5b ← SpscProducer.tryOffer prod 11 (5 : Nat)
+    let t2 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let t3 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let t4 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let t5 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let tEmpty ← SpscConsumer.tryTake (α := Nat) cons 22
+    let qAfter ← SpscRing.queuedCount ring
+    let ring1 ← SpscRing.new 1
+    let p1a ← SpscRing.attachProducer ring1 33
+    let c1a ← SpscRing.attachConsumer ring1 44
+    let some prod1 := (match p1a with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: cap-1 producer attach")
+    let some cons1 := (match c1a with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: cap-1 consumer attach")
+    let _ ← SpscProducer.tryOffer prod1 33 (10 : Nat)
+    let c1o2 ← SpscProducer.tryOffer prod1 33 (11 : Nat)
+    let c1t1 ← SpscConsumer.tryTake (α := Nat) cons1 44
+    let c1o3 ← SpscProducer.tryOffer prod1 33 (11 : Nat)
+    let c1t2 ← SpscConsumer.tryTake (α := Nat) cons1 44
+    let c1te ← SpscConsumer.tryTake (α := Nat) cons1 44
+    let drainRing ← SpscRing.new 4
+    let dpa ← SpscRing.attachProducer drainRing 55
+    let dca ← SpscRing.attachConsumer drainRing 66
+    let some dprod := (match dpa with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: drain producer attach")
+    let some dcons := (match dca with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-fifo-backpressure setup: drain consumer attach")
+    let _ ← SpscProducer.tryOffer dprod 55 (7 : Nat)
+    let _ ← SpscProducer.tryOffer dprod 55 (8 : Nat)
+    let _ ← SpscProducer.tryOffer dprod 55 (9 : Nat)
+    let dr1 ← SpscConsumer.drain (α := Nat) dcons 66
+    let dr2 ← SpscConsumer.drain (α := Nat) dcons 66
+    let drainPhase ← SpscRing.closePhase drainRing
+    lrec.put "offers" (String.intercalate "," [lhSpscOfferText o1, lhSpscOfferText o2,
+      lhSpscOfferText o3, lhSpscOfferText o4])
+    lrec.put "fullOffer" (lhSpscOfferText o5)
+    lrec.put "queuedFull" (toString qFull.toNat)
+    lrec.put "take1" (lhSpscTakeNatText t1)
+    lrec.put "offerAfterTake" (lhSpscOfferText o5b)
+    lrec.put "takeRest" (String.intercalate "," [lhSpscTakeNatText t2, lhSpscTakeNatText t3,
+      lhSpscTakeNatText t4, lhSpscTakeNatText t5])
+    lrec.put "takeEmpty" (lhSpscTakeNatText tEmpty)
+    lrec.put "queuedAfter" (toString qAfter.toNat)
+    lrec.put "cap1FullOffer" (lhSpscOfferText c1o2)
+    lrec.put "cap1Take1" (lhSpscTakeNatText c1t1)
+    lrec.put "cap1OfferAfterTake" (lhSpscOfferText c1o3)
+    lrec.put "cap1Take2" (lhSpscTakeNatText c1t2)
+    lrec.put "cap1TakeEmpty" (lhSpscTakeNatText c1te)
+    lrec.put "drainOpen" (lhSpscDrainNatText dr1)
+    lrec.put "drainOpenSecond" (lhSpscDrainNatText dr2)
+    lrec.put "drainPhase" (lhPhaseText drainPhase)
+    let keys := [
+      "offers", "fullOffer", "queuedFull", "take1", "offerAfterTake", "takeRest",
+      "takeEmpty", "queuedAfter", "cap1FullOffer", "cap1Take1", "cap1OfferAfterTake",
+      "cap1Take2", "cap1TakeEmpty", "drainOpen", "drainOpenSecond", "drainPhase"]
+    let checks := [
+      ("offers", lhSpscOfferText o1 == "accepted" && lhSpscOfferText o2 == "accepted" &&
+        lhSpscOfferText o3 == "accepted" && lhSpscOfferText o4 == "accepted"),
+      ("fullOffer", lhSpscOfferText o5 == "full"),
+      ("queuedFull", qFull == 4),
+      ("take1", lhSpscTakeNatText t1 == "item:1"),
+      ("offerAfterTake", lhSpscOfferText o5b == "accepted"),
+      ("takeRest", lhSpscTakeNatText t2 == "item:2" && lhSpscTakeNatText t3 == "item:3" &&
+        lhSpscTakeNatText t4 == "item:4" && lhSpscTakeNatText t5 == "item:5"),
+      ("takeEmpty", lhSpscTakeNatText tEmpty == "empty"),
+      ("queuedAfter", qAfter == 0),
+      ("cap1FullOffer", lhSpscOfferText c1o2 == "full"),
+      ("cap1Take1", lhSpscTakeNatText c1t1 == "item:10"),
+      ("cap1OfferAfterTake", lhSpscOfferText c1o3 == "accepted"),
+      ("cap1Take2", lhSpscTakeNatText c1t2 == "item:11"),
+      ("cap1TakeEmpty", lhSpscTakeNatText c1te == "empty"),
+      ("drainOpen", lhSpscDrainNatText dr1 == "drained:7,8,9"),
+      ("drainOpenSecond", lhSpscDrainNatText dr2 == "drained:none"),
+      ("drainPhase", drainPhase == .open)]
+    lhFinish caseName lrec keys checks
+
+private structure LhRouteLog where
+  ownerItems : Std.Mutex (List Task.Item)
+  fallbackItems : Std.Mutex (List Task.Item)
+
+private def LhRouteLog.new : IO LhRouteLog := do
+  pure { ownerItems := ← Std.Mutex.new ([] : List Task.Item),
+         fallbackItems := ← Std.Mutex.new ([] : List Task.Item) }
+
+private def lhLogOwnerItem (l : LhRouteLog) (it : Task.Item) : BaseIO Unit :=
+  l.ownerItems.atomically do modify (fun xs => xs ++ [it])
+
+private def lhLogFallbackItem (l : LhRouteLog) (it : Task.Item) : BaseIO Unit :=
+  l.fallbackItems.atomically do modify (fun xs => xs ++ [it])
+
+private def lhAcceptingOwner (l : LhRouteLog) :
+    Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+  fun it => do
+    lhLogOwnerItem l it
+    pure .accepted
+
+private def lhRefusingOwner (l : LhRouteLog) :
+    Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+  fun it => do
+    lhLogOwnerItem l it
+    pure .refused
+
+private def lhLoggingFallback (l : LhRouteLog) : Task.Item → BaseIO Unit :=
+  fun it => lhLogFallbackItem l it
+
+private def lhReadItems (m : Std.Mutex (List Task.Item)) : IO (List Task.Item) :=
+  m.atomically do pure (← get)
+
+private def lhMarkedItem (observed : Std.Mutex (List Nat)) (id : Nat) : Task.Item :=
+  Task.Item.ofAction (do observed.atomically do modify (fun xs => xs ++ [id]))
+
+private def lhFireMarked (items : List Task.Item) : IO Unit := do
+  for it in items do
+    it.fireWith 0
+
+private def laneHandoffSpscArmWake : IO UInt32 :=
+  lhWithCase "spsc-arm-wake" do
+    let caseName := "spsc-arm-wake"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let ring ← SpscRing.new 4
+    let pa ← SpscRing.attachProducer ring 11
+    let ca ← SpscRing.attachConsumer ring 22
+    let some prod := (match pa with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-arm-wake setup: producer attach")
+    let some cons := (match ca with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-arm-wake setup: consumer attach")
+    let armEmpty1 ← SpscConsumer.arm cons 22
+    let armEmpty2 ← SpscConsumer.arm cons 22
+    let drainEmpty ← SpscConsumer.tryDrainWake cons 22
+    let offer1 ← SpscProducer.tryOffer prod 11 (31 : Nat)
+    let armWithWork ← SpscConsumer.arm cons 22
+    let logA ← LhRouteLog.new
+    let observedA ← Std.Mutex.new ([] : List Nat)
+    let targetA := WakeTarget.owner (lhAcceptingOwner logA) (lhLoggingFallback logA)
+    let disp1 ← SpscConsumer.deliverWake cons 22 targetA (lhMarkedItem observedA 101)
+    let ownerItems1 ← lhReadItems logA.ownerItems
+    let fallbackItems1 ← lhReadItems logA.fallbackItems
+    lhFireMarked ownerItems1
+    let fired1 ← observedA.atomically do pure (← get)
+    let drainAfter1 ← SpscConsumer.tryDrainWake cons 22
+    let take1 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let arm2 ← SpscConsumer.arm cons 22
+    let offer2 ← SpscProducer.tryOffer prod 11 (32 : Nat)
+    let drain2 ← SpscConsumer.tryDrainWake cons 22
+    let drain2again ← SpscConsumer.tryDrainWake cons 22
+    let take2 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let arm3 ← SpscConsumer.arm cons 22
+    let offer3 ← SpscProducer.tryOffer prod 11 (33 : Nat)
+    let logR ← LhRouteLog.new
+    let targetR := WakeTarget.owner (lhRefusingOwner logR) (lhLoggingFallback logR)
+    let dispR ← SpscConsumer.deliverWake cons 22 targetR (Task.Item.ofAction (pure ()))
+    let rOwner ← lhReadItems logR.ownerItems
+    let rFallback ← lhReadItems logR.fallbackItems
+    let take3 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let arm4 ← SpscConsumer.arm cons 22
+    let offer4 ← SpscProducer.tryOffer prod 11 (34 : Nat)
+    let logN ← LhRouteLog.new
+    let targetN := WakeTarget.shared (lhLoggingFallback logN)
+    let dispN ← SpscConsumer.deliverWake cons 22 targetN (Task.Item.ofAction (pure ()))
+    let nOwner ← lhReadItems logN.ownerItems
+    let nFallback ← lhReadItems logN.fallbackItems
+    let take4 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let arm5 ← SpscConsumer.arm cons 22
+    let offer5 ← SpscProducer.tryOffer prod 11 (35 : Nat)
+    let logW ← LhRouteLog.new
+    let observedW ← Std.Mutex.new ([] : List Nat)
+    let targetW := WakeTarget.owner (lhAcceptingOwner logW) (lhLoggingFallback logW)
+    let dispWrong ← SpscConsumer.deliverWake cons 99 targetW (lhMarkedItem observedW 501)
+    let dispRight ← SpscConsumer.deliverWake cons 22 targetW (lhMarkedItem observedW 502)
+    let wOwner ← lhReadItems logW.ownerItems
+    let wFallback ← lhReadItems logW.fallbackItems
+    lhFireMarked wOwner
+    let wFired ← observedW.atomically do pure (← get)
+    let take5 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let offer6 ← SpscProducer.tryOffer prod 11 (36 : Nat)
+    let armVisible ← SpscConsumer.arm cons 22
+    let take6 ← SpscConsumer.tryTake (α := Nat) cons 22
+    let queuedAfter ← SpscRing.queuedCount ring
+    let wakeFailed ← SpscRing.wakeFailed ring
+    lrec.put "armEmpty1" (lhSpscArmText armEmpty1)
+    lrec.put "armEmpty2" (lhSpscArmText armEmpty2)
+    lrec.put "drainEmpty" (lhSpscWakeDrainText drainEmpty)
+    lrec.put "offerArm" (lhSpscOfferText offer1)
+    lrec.put "armWithWork" (lhSpscArmText armWithWork)
+    lrec.put "disp1" (lhSpscDispatchText disp1)
+    lrec.put "disp1OwnerCount" (toString ownerItems1.length)
+    lrec.put "disp1FallbackCount" (toString fallbackItems1.length)
+    lrec.put "disp1Fired" (lhNatList fired1)
+    lrec.put "drainAfter1" (lhSpscWakeDrainText drainAfter1)
+    lrec.put "take1" (lhSpscTakeNatText take1)
+    lrec.put "arm2" (lhSpscArmText arm2)
+    lrec.put "offer2" (lhSpscOfferText offer2)
+    lrec.put "drain2" (lhSpscWakeDrainText drain2)
+    lrec.put "drain2again" (lhSpscWakeDrainText drain2again)
+    lrec.put "take2" (lhSpscTakeNatText take2)
+    lrec.put "arm3" (lhSpscArmText arm3)
+    lrec.put "offer3" (lhSpscOfferText offer3)
+    lrec.put "dispRefused" (lhSpscDispatchText dispR)
+    lrec.put "refusedOwnerCount" (toString rOwner.length)
+    lrec.put "refusedFallbackCount" (toString rFallback.length)
+    lrec.put "take3" (lhSpscTakeNatText take3)
+    lrec.put "arm4" (lhSpscArmText arm4)
+    lrec.put "offer4" (lhSpscOfferText offer4)
+    lrec.put "dispNoOwner" (lhSpscDispatchText dispN)
+    lrec.put "noOwnerOwnerCount" (toString nOwner.length)
+    lrec.put "noOwnerFallbackCount" (toString nFallback.length)
+    lrec.put "take4" (lhSpscTakeNatText take4)
+    lrec.put "arm5" (lhSpscArmText arm5)
+    lrec.put "offer5" (lhSpscOfferText offer5)
+    lrec.put "dispWrongOwner" (lhSpscDispatchText dispWrong)
+    lrec.put "dispRightAfterWrong" (lhSpscDispatchText dispRight)
+    lrec.put "wrongOwnerCount" (toString wOwner.length)
+    lrec.put "wrongFallbackCount" (toString wFallback.length)
+    lrec.put "wrongFired" (lhNatList wFired)
+    lrec.put "take5" (lhSpscTakeNatText take5)
+    lrec.put "offer6" (lhSpscOfferText offer6)
+    lrec.put "armVisible" (lhSpscArmText armVisible)
+    lrec.put "take6" (lhSpscTakeNatText take6)
+    lrec.put "queuedAfter" (toString queuedAfter.toNat)
+    lrec.put "wakeFailed" (lhBoolText wakeFailed)
+    let keys := [
+      "armEmpty1", "armEmpty2", "drainEmpty", "offerArm", "armWithWork", "disp1",
+      "disp1OwnerCount", "disp1FallbackCount", "disp1Fired", "drainAfter1", "take1",
+      "arm2", "offer2", "drain2", "drain2again", "take2", "arm3", "offer3",
+      "dispRefused", "refusedOwnerCount", "refusedFallbackCount", "take3", "arm4",
+      "offer4", "dispNoOwner", "noOwnerOwnerCount", "noOwnerFallbackCount", "take4",
+      "arm5", "offer5", "dispWrongOwner", "dispRightAfterWrong", "wrongOwnerCount",
+      "wrongFallbackCount", "wrongFired", "take5", "offer6", "armVisible", "take6",
+      "queuedAfter", "wakeFailed"]
+    let checks := [
+      ("armEmpty1", lhSpscArmText armEmpty1 == "armed"),
+      ("armEmpty2", lhSpscArmText armEmpty2 == "armed"),
+      ("drainEmpty", lhSpscWakeDrainText drainEmpty == "noWake"),
+      ("offerArm", lhSpscOfferText offer1 == "accepted"),
+      ("armWithWork", lhSpscArmText armWithWork == "drain"),
+      ("disp1", lhSpscDispatchText disp1 == "ownerAccepted"),
+      ("disp1OwnerCount", ownerItems1.length == 1),
+      ("disp1FallbackCount", fallbackItems1.length == 0),
+      ("disp1Fired", fired1 == [101]),
+      ("drainAfter1", lhSpscWakeDrainText drainAfter1 == "noWake"),
+      ("take1", lhSpscTakeNatText take1 == "item:31"),
+      ("arm2", lhSpscArmText arm2 == "armed"),
+      ("offer2", lhSpscOfferText offer2 == "accepted"),
+      ("drain2", lhSpscWakeDrainText drain2 == "woke"),
+      ("drain2again", lhSpscWakeDrainText drain2again == "noWake"),
+      ("take2", lhSpscTakeNatText take2 == "item:32"),
+      ("arm3", lhSpscArmText arm3 == "armed"),
+      ("offer3", lhSpscOfferText offer3 == "accepted"),
+      ("dispRefused", lhSpscDispatchText dispR == "ownerRefused"),
+      ("refusedOwnerCount", rOwner.length == 1),
+      ("refusedFallbackCount", rFallback.length == 0),
+      ("take3", lhSpscTakeNatText take3 == "item:33"),
+      ("arm4", lhSpscArmText arm4 == "armed"),
+      ("offer4", lhSpscOfferText offer4 == "accepted"),
+      ("dispNoOwner", lhSpscDispatchText dispN == "noOwnerRoute"),
+      ("noOwnerOwnerCount", nOwner.length == 0),
+      ("noOwnerFallbackCount", nFallback.length == 0),
+      ("take4", lhSpscTakeNatText take4 == "item:34"),
+      ("arm5", lhSpscArmText arm5 == "armed"),
+      ("offer5", lhSpscOfferText offer5 == "accepted"),
+      ("dispWrongOwner", lhSpscDispatchText dispWrong == "wrongOwner"),
+      ("dispRightAfterWrong", lhSpscDispatchText dispRight == "ownerAccepted"),
+      ("wrongOwnerCount", wOwner.length == 1),
+      ("wrongFallbackCount", wFallback.length == 0),
+      ("wrongFired", wFired == [502]),
+      ("take5", lhSpscTakeNatText take5 == "item:35"),
+      ("offer6", lhSpscOfferText offer6 == "accepted"),
+      ("armVisible", lhSpscArmText armVisible == "drain"),
+      ("take6", lhSpscTakeNatText take6 == "item:36"),
+      ("queuedAfter", queuedAfter == 0),
+      ("wakeFailed", !wakeFailed)]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffSpscCloseCancel : IO UInt32 :=
+  lhWithCase "spsc-close-cancel" do
+    let caseName := "spsc-close-cancel"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let ring ← SpscRing.new 4
+    let pa ← SpscRing.attachProducer ring 11
+    let ca ← SpscRing.attachConsumer ring 22
+    let some prod := (match pa with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: producer attach")
+    let some cons := (match ca with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: consumer attach")
+    let _ ← SpscProducer.tryOffer prod 11 (1 : Nat)
+    let _ ← SpscProducer.tryOffer prod 11 (2 : Nat)
+    let wrongClose ← SpscProducer.close prod 99
+    let close1 ← SpscProducer.close prod 11
+    let close2 ← SpscProducer.close prod 11
+    let phaseClosing ← SpscRing.closePhase ring
+    let offerClosed ← SpscProducer.tryOffer prod 11 (3 : Nat)
+    let queuedBeforeDrain ← SpscRing.queuedCount ring
+    let drainClosed ← SpscConsumer.drain (α := Nat) cons 22
+    let phaseAfterDrain ← SpscRing.closePhase ring
+    let takeAfterDrain ← SpscConsumer.tryTake (α := Nat) cons 22
+    let armAfterDrain ← SpscConsumer.arm cons 22
+    let wakeFailedClose ← SpscRing.wakeFailed ring
+    let ring2 ← SpscRing.new 4
+    let pa2 ← SpscRing.attachProducer ring2 33
+    let ca2 ← SpscRing.attachConsumer ring2 44
+    let some prod2 := (match pa2 with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: cancel producer attach")
+    let some cons2 := (match ca2 with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: cancel consumer attach")
+    let _ ← SpscProducer.tryOffer prod2 33 (10 : Nat)
+    let _ ← SpscProducer.tryOffer prod2 33 (20 : Nat)
+    let wrongCancel ← SpscProducer.cancel prod2 99
+    let cancel1 ← SpscProducer.cancel prod2 33
+    let cancelledFlag ← SpscRing.isCancelled ring2
+    let cancel2 ← SpscProducer.cancel prod2 33
+    let offerAfterCancel ← SpscProducer.tryOffer prod2 33 (30 : Nat)
+    let phaseCancelClosing ← SpscRing.closePhase ring2
+    let drainCancelled ← SpscConsumer.drain (α := Nat) cons2 44
+    let phaseCancelAfterDrain ← SpscRing.closePhase ring2
+    let takeAfterCancel ← SpscConsumer.tryTake (α := Nat) cons2 44
+    let cancelledAfter ← SpscRing.isCancelled ring2
+    let wakeFailedCancel ← SpscRing.wakeFailed ring2
+    let ring3 ← SpscRing.new 2
+    let p3 ← SpscRing.attachProducer ring3 55
+    let some prod3 := (match p3 with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: closed-attach producer")
+    let _ ← SpscProducer.close prod3 55
+    let closedAttach ← SpscRing.attachConsumer ring3 66
+    let ring4 ← SpscRing.new 2
+    let p4 ← SpscRing.attachProducer ring4 77
+    let c4 ← SpscRing.attachConsumer ring4 88
+    let some prod4 := (match p4 with | .attached p => some p | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: armed-close producer")
+    let some cons4 := (match c4 with | .attached c => some c | _ => none)
+      | throw (IO.userError "spsc-close-cancel setup: armed-close consumer")
+    let arm4 ← SpscConsumer.arm cons4 88
+    let closeArmed ← SpscProducer.close prod4 77
+    let wakeAfterArmedClose ← SpscConsumer.tryDrainWake cons4 88
+    let armAfterArmedClose ← SpscConsumer.arm cons4 88
+    let takeAfterArmedClose ← SpscConsumer.tryTake (α := Nat) cons4 88
+    let wakeFailedArmed ← SpscRing.wakeFailed ring4
+    lrec.put "wrongClose" (lhSpscCutText wrongClose)
+    lrec.put "close1" (lhSpscCutText close1)
+    lrec.put "close2" (lhSpscCutText close2)
+    lrec.put "phaseClosing" (lhPhaseText phaseClosing)
+    lrec.put "offerClosed" (lhSpscOfferText offerClosed)
+    lrec.put "queuedBeforeDrain" (toString queuedBeforeDrain.toNat)
+    lrec.put "drainClosed" (lhSpscDrainNatText drainClosed)
+    lrec.put "phaseAfterDrain" (lhPhaseText phaseAfterDrain)
+    lrec.put "takeAfterDrain" (lhSpscTakeNatText takeAfterDrain)
+    lrec.put "armAfterDrain" (lhSpscArmText armAfterDrain)
+    lrec.put "wakeFailedClose" (lhBoolText wakeFailedClose)
+    lrec.put "wrongCancel" (lhSpscCutText wrongCancel)
+    lrec.put "cancel1" (lhSpscCutText cancel1)
+    lrec.put "cancelledFlag" (lhBoolText cancelledFlag)
+    lrec.put "cancel2" (lhSpscCutText cancel2)
+    lrec.put "offerAfterCancel" (lhSpscOfferText offerAfterCancel)
+    lrec.put "phaseCancelClosing" (lhPhaseText phaseCancelClosing)
+    lrec.put "drainCancelled" (lhSpscDrainNatText drainCancelled)
+    lrec.put "phaseCancelAfterDrain" (lhPhaseText phaseCancelAfterDrain)
+    lrec.put "takeAfterCancel" (lhSpscTakeNatText takeAfterCancel)
+    lrec.put "cancelledAfter" (lhBoolText cancelledAfter)
+    lrec.put "wakeFailedCancel" (lhBoolText wakeFailedCancel)
+    lrec.put "closedAttach" (lhSpscAttachText closedAttach)
+    lrec.put "arm4" (lhSpscArmText arm4)
+    lrec.put "closeArmed" (lhSpscCutText closeArmed)
+    lrec.put "wakeAfterArmedClose" (lhSpscWakeDrainText wakeAfterArmedClose)
+    lrec.put "armAfterArmedClose" (lhSpscArmText armAfterArmedClose)
+    lrec.put "takeAfterArmedClose" (lhSpscTakeNatText takeAfterArmedClose)
+    lrec.put "wakeFailedArmed" (lhBoolText wakeFailedArmed)
+    let keys := [
+      "wrongClose", "close1", "close2", "phaseClosing", "offerClosed",
+      "queuedBeforeDrain", "drainClosed", "phaseAfterDrain", "takeAfterDrain",
+      "armAfterDrain", "wakeFailedClose", "wrongCancel", "cancel1", "cancelledFlag",
+      "cancel2", "offerAfterCancel", "phaseCancelClosing", "drainCancelled",
+      "phaseCancelAfterDrain", "takeAfterCancel", "cancelledAfter", "wakeFailedCancel",
+      "closedAttach", "arm4", "closeArmed", "wakeAfterArmedClose",
+      "armAfterArmedClose", "takeAfterArmedClose", "wakeFailedArmed"]
+    let checks := [
+      ("wrongClose", lhSpscCutText wrongClose == "wrongOwner"),
+      ("close1", lhSpscCutText close1 == "cut"),
+      ("close2", lhSpscCutText close2 == "alreadyCut"),
+      ("phaseClosing", phaseClosing == .closing),
+      ("offerClosed", lhSpscOfferText offerClosed == "closed"),
+      ("queuedBeforeDrain", queuedBeforeDrain == 2),
+      ("drainClosed", lhSpscDrainNatText drainClosed == "drained:1,2"),
+      ("phaseAfterDrain", phaseAfterDrain == .closed),
+      ("takeAfterDrain", lhSpscTakeNatText takeAfterDrain == "closed"),
+      ("armAfterDrain", lhSpscArmText armAfterDrain == "closed"),
+      ("wakeFailedClose", !wakeFailedClose),
+      ("wrongCancel", lhSpscCutText wrongCancel == "wrongOwner"),
+      ("cancel1", lhSpscCutText cancel1 == "cut"),
+      ("cancelledFlag", cancelledFlag),
+      ("cancel2", lhSpscCutText cancel2 == "alreadyCut"),
+      ("offerAfterCancel", lhSpscOfferText offerAfterCancel == "closed"),
+      ("phaseCancelClosing", phaseCancelClosing == .closing),
+      ("drainCancelled", lhSpscDrainNatText drainCancelled == "drained:10,20"),
+      ("phaseCancelAfterDrain", phaseCancelAfterDrain == .closed),
+      ("takeAfterCancel", lhSpscTakeNatText takeAfterCancel == "closed"),
+      ("cancelledAfter", cancelledAfter),
+      ("wakeFailedCancel", !wakeFailedCancel),
+      ("closedAttach", lhSpscAttachText closedAttach == "closed"),
+      ("arm4", lhSpscArmText arm4 == "armed"),
+      ("closeArmed", lhSpscCutText closeArmed == "cut"),
+      ("wakeAfterArmedClose", lhSpscWakeDrainText wakeAfterArmedClose == "woke"),
+      ("armAfterArmedClose", lhSpscArmText armAfterArmedClose == "closed"),
+      ("takeAfterArmedClose", lhSpscTakeNatText takeAfterArmedClose == "closed"),
+      ("wakeFailedArmed", !wakeFailedArmed)]
+    lhFinish caseName lrec keys checks
+
+private def lhExceptContains {α : Type} (res : Except IO.Error α) (needle : String) : Bool :=
+  match res with
+  | .ok _ => false
+  | .error err => (lhErrorText err).contains needle
+
+private def lhBatchCount {α : Type} : BatchOutcome α → Nat
+  | .batch items => items.length
+  | .empty => 0
+  | .closed => 0
+
+private inductive LhProducerResult where
+  | offer (outcome : OfferOutcome)
+  | cancelled
+
+private def lhProducerText : LhProducerResult → String
+  | .offer o => lhOfferText o
+  | .cancelled => "cancelled"
+
+private def lhOfferBlocking (q : Mpsc) (v : Nat) : Task.Async LhProducerResult := do
+  let o ← Mpsc.offer q v
+  return .offer o
+
+private def lhOfferControlBlocking (q : Mpsc) (v : Nat) : Task.Async LhProducerResult := do
+  let o ← Mpsc.offerControl q v
+  return .offer o
+
+private def lhDataWaiterAtLeast (what : String) (q : Mpsc) (atLeast : Nat) : IO Nat := do
+  let ok ← lhPollBounded 60000 (do return (← Mpsc.dataWaiterCount q).toNat >= atLeast)
+  let n ← Mpsc.dataWaiterCount q
+  if !ok then
+    throw (IO.userError s!"controls --lane-handoff: setup stall waiting for {what}")
+  pure n.toNat
+
+private def lhDataWaiterZero (what : String) (q : Mpsc) : IO Nat := do
+  let ok ← lhPollBounded 60000 (do return (← Mpsc.dataWaiterCount q).toNat == 0)
+  let n ← Mpsc.dataWaiterCount q
+  if !ok then
+    throw (IO.userError s!"controls --lane-handoff: setup stall waiting for {what}")
+  pure n.toNat
+
+private def lhControlWaiterAtLeast (what : String) (q : Mpsc) (atLeast : Nat) : IO Nat := do
+  let ok ← lhPollBounded 60000 (do return (← Mpsc.controlWaiterCount q).toNat >= atLeast)
+  let n ← Mpsc.controlWaiterCount q
+  if !ok then
+    throw (IO.userError s!"controls --lane-handoff: setup stall waiting for {what}")
+  pure n.toNat
+
+private def lhControlWaiterZero (what : String) (q : Mpsc) : IO Nat := do
+  let ok ← lhPollBounded 60000 (do return (← Mpsc.controlWaiterCount q).toNat == 0)
+  let n ← Mpsc.controlWaiterCount q
+  if !ok then
+    throw (IO.userError s!"controls --lane-handoff: setup stall waiting for {what}")
+  pure n.toNat
+
+private def lhRunExecutorProgram {α : Type} (workers first count : Nat)
+    (mkProg : Runtime.Executor 256 → Task.Async α) : IO α := do
+  let e ← Runtime.Executor.newMetered 256 workers
+  let carriers ← Runtime.startCarriersFrom e first count
+  try
+    let v ← Runtime.runFresh e (mkProg e)
+    (try carriers.stop catch _ => pure ())
+    (try carriers.join catch _ => pure ())
+    pure v
+  catch err =>
+    (try carriers.stop catch _ => pure ())
+    (try carriers.join catch _ => pure ())
+    throw err
+
+/-! ### MPSC controls -/
+
+private def laneHandoffMpscAttachOwner : IO UInt32 :=
+  lhWithCase "mpsc-attach-owner" do
+    let caseName := "mpsc-attach-owner"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let invalidData ← lhTryIO (Mpsc.new 0 1)
+    let invalidControl ← lhTryIO (Mpsc.new 1 0)
+    let invalidHuge ← lhTryIO (Mpsc.new 18446744073709551616 1)
+    let q ← Mpsc.new 2 2
+    let sharedRes ← lhTryIO (Mpsc.attachOwner q (WakeTarget.shared (fun _ => pure ())))
+    let qValid ← Mpsc.new 2 2
+    let okPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission := fun _ => pure .accepted
+    let noFallback : Task.Item → BaseIO Unit := fun _ => pure ()
+    let validRes ← lhTryIO (Mpsc.attachOwner qValid (WakeTarget.owner okPush noFallback))
+    let qDup ← Mpsc.new 2 2
+    let _ ← Mpsc.attachOwner qDup (WakeTarget.owner okPush noFallback)
+    let dupRes ← lhTryIO (Mpsc.attachOwner qDup (WakeTarget.owner okPush noFallback))
+    let offerQ ← Mpsc.tryOffer qValid (10 : Nat)
+    let dataQ ← Mpsc.dataCount qValid
+    let armedQ ← Mpsc.ownerArmed qValid
+    let refusedQ ← Mpsc.ownerWakeRefusedCount qValid
+    lrec.put "invalidDataCapacity" (lhExceptKind invalidData)
+    lrec.put "invalidControlCapacity" (lhExceptKind invalidControl)
+    lrec.put "invalidHugeCapacity" (lhExceptKind invalidHuge)
+    lrec.put "sharedTargetAttach" (lhExceptKind sharedRes)
+    lrec.put "sharedNamesOwnerRoute" (lhBoolText (lhExceptContains sharedRes "owner route"))
+    lrec.put "sharedNamesNoFallback" (lhBoolText (lhExceptContains sharedRes "never stored"))
+    lrec.put "validAttach" (lhExceptKind validRes)
+    lrec.put "duplicateAttach" (lhExceptKind dupRes)
+    lrec.put "duplicateNamesDuplicate" (lhBoolText (lhExceptContains dupRes "duplicate"))
+    lrec.put "duplicateNamesAlreadyAttached" (lhBoolText (lhExceptContains dupRes "already attached"))
+    lrec.put "offerAfterAttach" (lhOfferText offerQ)
+    lrec.put "dataCountAfterOffer" (toString dataQ.toNat)
+    lrec.put "ownerArmed" (lhBoolText armedQ)
+    lrec.put "ownerWakeRefused" (toString refusedQ.toNat)
+    let keys := [
+      "invalidDataCapacity", "invalidControlCapacity", "invalidHugeCapacity",
+      "sharedTargetAttach", "sharedNamesOwnerRoute", "sharedNamesNoFallback",
+      "validAttach", "duplicateAttach", "duplicateNamesDuplicate",
+      "duplicateNamesAlreadyAttached", "offerAfterAttach", "dataCountAfterOffer",
+      "ownerArmed", "ownerWakeRefused"]
+    let checks := [
+      ("invalidDataCapacity", lhExceptKind invalidData == "userError"),
+      ("invalidControlCapacity", lhExceptKind invalidControl == "userError"),
+      ("invalidHugeCapacity", lhExceptKind invalidHuge == "userError"),
+      ("sharedTargetAttach", lhExceptKind sharedRes == "userError"),
+      ("sharedNamesOwnerRoute", lhExceptContains sharedRes "owner route"),
+      ("sharedNamesNoFallback", lhExceptContains sharedRes "never stored"),
+      ("validAttach", lhExceptKind validRes == "ok"),
+      ("duplicateAttach", lhExceptKind dupRes == "userError"),
+      ("duplicateNamesDuplicate", lhExceptContains dupRes "duplicate"),
+      ("duplicateNamesAlreadyAttached", lhExceptContains dupRes "already attached"),
+      ("offerAfterAttach", lhOfferText offerQ == "accepted"),
+      ("dataCountAfterOffer", dataQ == 1),
+      ("ownerArmed", !armedQ),
+      ("ownerWakeRefused", refusedQ == 0)]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffMpscFifoBackpressure : IO UInt32 :=
+  lhWithCase "mpsc-fifo-backpressure" do
+    let caseName := "mpsc-fifo-backpressure"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let q ← Mpsc.new 2 2
+    let attachRes ← lhTryIO (lhMpscAttachDefault q)
+    unless (match attachRes with | .ok () => true | .error _ => false) do
+      throw (IO.userError s!"mpsc-fifo-backpressure setup: attach failed: {lhExceptKind attachRes}")
+    let do1 ← Mpsc.tryOffer q (10 : Nat)
+    let do2 ← Mpsc.tryOffer q (11 : Nat)
+    let do3 ← Mpsc.tryOffer q (12 : Nat)
+    let co1 ← Mpsc.tryOfferControl q (100 : Nat)
+    let co2 ← Mpsc.tryOfferControl q (101 : Nat)
+    let co3 ← Mpsc.tryOfferControl q (102 : Nat)
+    let dcFull ← Mpsc.dataCount q
+    let ccFull ← Mpsc.controlCount q
+    let take1 ← Mpsc.takeDataBatch (α := Nat) q 1
+    let inflight1 ← Mpsc.inFlight q
+    let settle1 ← Mpsc.settleInFlight q 1
+    let offerAfterTake ← Mpsc.tryOffer q (12 : Nat)
+    let takeRest ← Mpsc.takeDataBatch (α := Nat) q 8
+    let _ ← Mpsc.settleInFlight q (lhBatchCount takeRest)
+    let takeEmpty ← Mpsc.takeDataBatch (α := Nat) q 2
+    let qZero ← Mpsc.new 2 2
+    let _ ← lhMpscAttachDefault qZero
+    let _ ← Mpsc.tryOffer qZero (77 : Nat)
+    let zeroBatch ← Mpsc.takeDataBatch (α := Nat) qZero 0
+    let zeroCount ← Mpsc.dataCount qZero
+    let zeroAfter ← Mpsc.takeDataBatch (α := Nat) qZero 4
+    let _ ← Mpsc.settleInFlight qZero 1
+    let zeroInflight ← Mpsc.inFlight qZero
+    let c1 ← Mpsc.takeControl (γ := Nat) q
+    let c2 ← Mpsc.takeControl (γ := Nat) q
+    let c3 ← Mpsc.takeControl (γ := Nat) q
+    let _ ← Mpsc.settleInFlight q 2
+    let dcAfter ← Mpsc.dataCount q
+    let ccAfter ← Mpsc.controlCount q
+    let inflightAfter ← Mpsc.inFlight q
+    let dw ← Mpsc.dataWaiterCount q
+    let cw ← Mpsc.controlWaiterCount q
+    -- Two producer threads offering through the public borrowed path: each producer's own FIFO order
+    -- is preserved while their interleaving is not promised.
+    let qMP ← Mpsc.new 8 2
+    let _ ← lhMpscAttachDefault qMP
+    let mpReadyA ← LhEvent.new
+    let mpReadyB ← LhEvent.new
+    let mpGo ← LhEvent.new
+    let tA ← IO.asTask (do
+      mpReadyA.signal
+      mpGo.wait
+      let a1 ← Mpsc.tryOffer qMP (101 : Nat)
+      let a2 ← Mpsc.tryOffer qMP (102 : Nat)
+      let a3 ← Mpsc.tryOffer qMP (103 : Nat)
+      pure [lhOfferText a1, lhOfferText a2, lhOfferText a3]) _root_.Task.Priority.dedicated
+    let tB ← IO.asTask (do
+      mpReadyB.signal
+      mpGo.wait
+      let b1 ← Mpsc.tryOffer qMP (201 : Nat)
+      let b2 ← Mpsc.tryOffer qMP (202 : Nat)
+      let b3 ← Mpsc.tryOffer qMP (203 : Nat)
+      pure [lhOfferText b1, lhOfferText b2, lhOfferText b3]) _root_.Task.Priority.dedicated
+    mpReadyA.wait
+    mpReadyB.wait
+    mpGo.signal
+    let ra ← IO.wait tA
+    let rb ← IO.wait tB
+    let offersA ← match ra with | .ok v => pure v | .error err => throw err
+    let offersB ← match rb with | .ok v => pure v | .error err => throw err
+    let mpBatch ← Mpsc.takeDataBatch (α := Nat) qMP 8
+    let mpItems ← match mpBatch with | .batch xs => pure xs | _ => pure []
+    let _ ← Mpsc.settleInFlight qMP mpItems.length
+    let mpOrderA := mpItems.filter (fun v => v >= 101 && v <= 103)
+    let mpOrderB := mpItems.filter (fun v => v >= 201 && v <= 203)
+    lrec.put "dataOffers" (String.intercalate "," [lhOfferText do1, lhOfferText do2, lhOfferText do3])
+    lrec.put "controlOffers" (String.intercalate "," [lhOfferText co1, lhOfferText co2, lhOfferText co3])
+    lrec.put "dataCountFull" (toString dcFull.toNat)
+    lrec.put "controlCountFull" (toString ccFull.toNat)
+    lrec.put "firstBatch" (lhBatchNatText take1)
+    lrec.put "inFlightAfterTake" (toString inflight1.toNat)
+    lrec.put "settleAfterTake" (toString settle1.toNat)
+    lrec.put "offerAfterTake" (lhOfferText offerAfterTake)
+    lrec.put "restBatch" (lhBatchNatText takeRest)
+    lrec.put "emptyBatch" (lhBatchNatText takeEmpty)
+    lrec.put "zeroBatch" (lhBatchNatText zeroBatch)
+    lrec.put "zeroDataCount" (toString zeroCount.toNat)
+    lrec.put "zeroThenBatch" (lhBatchNatText zeroAfter)
+    lrec.put "zeroInFlightAfter" (toString zeroInflight.toNat)
+    lrec.put "controlTake1" (lhTakeNatText c1)
+    lrec.put "controlTake2" (lhTakeNatText c2)
+    lrec.put "controlTake3" (lhTakeNatText c3)
+    lrec.put "dataCountAfter" (toString dcAfter.toNat)
+    lrec.put "controlCountAfter" (toString ccAfter.toNat)
+    lrec.put "inFlightAfter" (toString inflightAfter.toNat)
+    lrec.put "dataWaiters" (toString dw.toNat)
+    lrec.put "controlWaiters" (toString cw.toNat)
+    lrec.put "multiProducerOffersA" (String.intercalate "," offersA)
+    lrec.put "multiProducerOffersB" (String.intercalate "," offersB)
+    lrec.put "multiProducerA" (lhNatList mpOrderA)
+    lrec.put "multiProducerB" (lhNatList mpOrderB)
+    lrec.put "multiProducerCount" (toString mpItems.length)
+    let keys := [
+      "dataOffers", "controlOffers", "dataCountFull", "controlCountFull", "firstBatch",
+      "inFlightAfterTake", "settleAfterTake", "offerAfterTake", "restBatch", "emptyBatch",
+      "zeroBatch", "zeroDataCount", "zeroThenBatch", "zeroInFlightAfter",
+      "controlTake1", "controlTake2", "controlTake3", "dataCountAfter",
+      "controlCountAfter", "inFlightAfter", "dataWaiters", "controlWaiters",
+      "multiProducerOffersA", "multiProducerOffersB", "multiProducerA",
+      "multiProducerB", "multiProducerCount"]
+    let checks := [
+      ("dataOffers", lhOfferText do1 == "accepted" && lhOfferText do2 == "accepted" &&
+        lhOfferText do3 == "full"),
+      ("controlOffers", lhOfferText co1 == "accepted" && lhOfferText co2 == "accepted" &&
+        lhOfferText co3 == "full"),
+      ("dataCountFull", dcFull == 2),
+      ("controlCountFull", ccFull == 2),
+      ("firstBatch", lhBatchNatText take1 == "batch:10"),
+      ("inFlightAfterTake", inflight1 == 1),
+      ("settleAfterTake", settle1 == 0),
+      ("offerAfterTake", lhOfferText offerAfterTake == "accepted"),
+      ("restBatch", lhBatchNatText takeRest == "batch:11,12"),
+      ("emptyBatch", lhBatchNatText takeEmpty == "empty"),
+      ("zeroBatch", lhBatchNatText zeroBatch == "empty"),
+      ("zeroDataCount", zeroCount == 1),
+      ("zeroThenBatch", lhBatchNatText zeroAfter == "batch:77"),
+      ("zeroInFlightAfter", zeroInflight == 0),
+      ("controlTake1", lhTakeNatText c1 == "item:100"),
+      ("controlTake2", lhTakeNatText c2 == "item:101"),
+      ("controlTake3", lhTakeNatText c3 == "empty"),
+      ("dataCountAfter", dcAfter == 0),
+      ("controlCountAfter", ccAfter == 0),
+      ("inFlightAfter", inflightAfter == 0),
+      ("dataWaiters", dw == 0),
+      ("controlWaiters", cw == 0),
+      ("multiProducerOffersA", offersA == ["accepted", "accepted", "accepted"]),
+      ("multiProducerOffersB", offersB == ["accepted", "accepted", "accepted"]),
+      ("multiProducerA", mpOrderA == [101, 102, 103]),
+      ("multiProducerB", mpOrderB == [201, 202, 203]),
+      ("multiProducerCount", mpItems.length == 6)]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffMpscProducerParkCancel : IO UInt32 :=
+  lhWithCase "mpsc-producer-park-cancel" do
+    let caseName := "mpsc-producer-park-cancel"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let program : Runtime.Executor 256 → Task.Async Unit := fun e => do
+      let q1 ← lhAIO (Mpsc.new 2 2)
+      lhAIO (lhMpscAttachDefault q1)
+      let _ ← lhABase (Mpsc.tryOffer q1 (10 : Nat))
+      let _ ← lhABase (Mpsc.tryOffer q1 (20 : Nat))
+      let h1 ← lhAIO (Runtime.spawnShared e (lhOfferBlocking q1 30))
+      let p1 ← lhAIO (lhDataWaiterAtLeast "data producer park on full ring" q1 1)
+      lhAIO (Task.Task.cancel h1 (Runtime.sharedPush e) .cancelled)
+      let res1 ← Task.Async.await h1
+      let w1 ← lhAIO (lhDataWaiterZero "data producer cancel retire" q1)
+      let dc1 ← lhABase (Mpsc.dataCount q1)
+      let drain1 ← lhAIO (lhTakeNatBatch q1 8)
+      let _ ← lhABase (Mpsc.settleInFlight q1 drain1.length)
+      let inf1 ← lhABase (Mpsc.inFlight q1)
+      lhAIO (lrec.put "cancelParked" (toString p1))
+      lhAIO (lrec.put "cancelOutcome" (lhProducerText res1))
+      lhAIO (lrec.put "cancelWaitersAfter" (toString w1))
+      lhAIO (lrec.put "cancelDataCount" (toString dc1.toNat))
+      lhAIO (lrec.put "cancelDrained" (lhNatList drain1))
+      lhAIO (lrec.put "cancelInFlightAfter" (toString inf1.toNat))
+      let q2 ← lhAIO (Mpsc.new 2 2)
+      lhAIO (lhMpscAttachDefault q2)
+      let _ ← lhABase (Mpsc.tryOffer q2 (40 : Nat))
+      let _ ← lhABase (Mpsc.tryOffer q2 (50 : Nat))
+      let h2 ← lhAIO (Runtime.spawnShared e (lhOfferBlocking q2 60))
+      let p2 ← lhAIO (lhDataWaiterAtLeast "data producer park on q2" q2 1)
+      let batch1 ← lhAIO (Mpsc.takeDataBatch (α := Nat) q2 1)
+      lhAIO (do let _ ← Mpsc.settleInFlight q2 (lhBatchCount batch1); pure ())
+      let res2 ← Task.Async.await h2
+      let w2 ← lhAIO (lhDataWaiterZero "data producer wake retire" q2)
+      let drain2 ← lhAIO (lhTakeNatBatch q2 8)
+      let _ ← lhABase (Mpsc.settleInFlight q2 drain2.length)
+      let inf2 ← lhABase (Mpsc.inFlight q2)
+      lhAIO (lrec.put "wakeParked" (toString p2))
+      lhAIO (lrec.put "wakeFirstBatch" (lhBatchNatText batch1))
+      lhAIO (lrec.put "wakeOutcome" (lhProducerText res2))
+      lhAIO (lrec.put "wakeWaitersAfter" (toString w2))
+      lhAIO (lrec.put "wakeDrained" (lhNatList drain2))
+      lhAIO (lrec.put "wakeInFlightAfter" (toString inf2.toNat))
+      let q3 ← lhAIO (Mpsc.new 1 1)
+      lhAIO (lhMpscAttachDefault q3)
+      let _ ← lhABase (Mpsc.tryOfferControl q3 (100 : Nat))
+      let dataAccepted ← lhABase (Mpsc.tryOffer q3 (10 : Nat))
+      let dataFull ← lhABase (Mpsc.tryOffer q3 (11 : Nat))
+      let h3 ← lhAIO (Runtime.spawnShared e (lhOfferControlBlocking q3 200))
+      let cp3 ← lhAIO (lhControlWaiterAtLeast "control producer park" q3 1)
+      lhAIO (Task.Task.cancel h3 (Runtime.sharedPush e) .cancelled)
+      let res3 ← Task.Async.await h3
+      let cw3 ← lhAIO (lhControlWaiterZero "control cancel retire" q3)
+      let ct1 ← lhAIO (Mpsc.takeControl (γ := Nat) q3)
+      lhAIO (do let _ ← Mpsc.settleInFlight q3 1; pure ())
+      let ct2 ← lhAIO (Mpsc.takeControl (γ := Nat) q3)
+      let dt1 ← lhAIO (Mpsc.takeDataBatch (α := Nat) q3 8)
+      lhAIO (do let _ ← Mpsc.settleInFlight q3 (lhBatchCount dt1); pure ())
+      lhAIO (lrec.put "controlCancelParked" (toString cp3))
+      lhAIO (lrec.put "controlCancelOutcome" (lhProducerText res3))
+      lhAIO (lrec.put "controlCancelWaitersAfter" (toString cw3))
+      lhAIO (lrec.put "controlCancelTake1" (lhTakeNatText ct1))
+      lhAIO (lrec.put "controlCancelTake2" (lhTakeNatText ct2))
+      lhAIO (lrec.put "controlCancelDataAccepted" (lhOfferText dataAccepted))
+      lhAIO (lrec.put "controlCancelDataFull" (lhOfferText dataFull))
+      lhAIO (lrec.put "controlCancelDataDrained" (lhBatchNatText dt1))
+      let q4 ← lhAIO (Mpsc.new 1 1)
+      lhAIO (lhMpscAttachDefault q4)
+      let _ ← lhABase (Mpsc.tryOfferControl q4 (300 : Nat))
+      let h4 ← lhAIO (Runtime.spawnShared e (lhOfferControlBlocking q4 400))
+      let cp4 ← lhAIO (lhControlWaiterAtLeast "control producer wake park" q4 1)
+      let ct3 ← lhAIO (Mpsc.takeControl (γ := Nat) q4)
+      lhAIO (do let _ ← Mpsc.settleInFlight q4 1; pure ())
+      let res4 ← Task.Async.await h4
+      let cw4 ← lhAIO (lhControlWaiterZero "control wake retire" q4)
+      let ct4 ← lhAIO (Mpsc.takeControl (γ := Nat) q4)
+      lhAIO (do let _ ← Mpsc.settleInFlight q4 1; pure ())
+      lhAIO (lrec.put "controlWakeParked" (toString cp4))
+      lhAIO (lrec.put "controlWakeTake1" (lhTakeNatText ct3))
+      lhAIO (lrec.put "controlWakeOutcome" (lhProducerText res4))
+      lhAIO (lrec.put "controlWakeWaitersAfter" (toString cw4))
+      lhAIO (lrec.put "controlWakeTake2" (lhTakeNatText ct4))
+      let q5 ← lhAIO (Mpsc.new 1 1)
+      lhAIO (lhMpscAttachDefault q5)
+      let _ ← lhABase (Mpsc.tryOffer q5 (100 : Nat))
+      let h5 ← lhAIO (Runtime.spawnShared e (lhOfferBlocking q5 110))
+      let dp5 ← lhAIO (lhDataWaiterAtLeast "destroy parked producer" q5 1)
+      lhAIO (Mpsc.destroy q5)
+      let res5 ← Task.Async.await h5
+      let dw5 ← lhAIO (lhDataWaiterZero "destroy waiter retire" q5)
+      let late5 ← lhABase (Mpsc.tryOffer q5 (120 : Nat))
+      let dCount5 ← lhABase (Mpsc.dataCount q5)
+      let dInFlight5 ← lhABase (Mpsc.inFlight q5)
+      lhAIO (Mpsc.destroy q5)
+      let dCount5b ← lhABase (Mpsc.dataCount q5)
+      let dInFlight5b ← lhABase (Mpsc.inFlight q5)
+      let closeBatch5 ← lhAIO (Mpsc.takeDataBatch (α := Nat) q5 8)
+      lhAIO (lrec.put "destroyParked" (toString dp5))
+      lhAIO (lrec.put "destroyOutcome" (lhProducerText res5))
+      lhAIO (lrec.put "destroyWaitersAfter" (toString dw5))
+      lhAIO (lrec.put "destroyLateOffer" (lhOfferText late5))
+      lhAIO (lrec.put "destroyDataCount" (toString dCount5.toNat))
+      lhAIO (lrec.put "destroyInFlight" (toString dInFlight5.toNat))
+      lhAIO (lrec.put "destroySecondDataCount" (toString dCount5b.toNat))
+      lhAIO (lrec.put "destroySecondInFlight" (toString dInFlight5b.toNat))
+      lhAIO (lrec.put "destroyBatch" (lhBatchNatText closeBatch5))
+    lhRunExecutorProgram 2 1 1 program
+    let keys := [
+      "cancelParked", "cancelOutcome", "cancelWaitersAfter", "cancelDataCount",
+      "cancelDrained", "cancelInFlightAfter", "wakeParked", "wakeFirstBatch",
+      "wakeOutcome", "wakeWaitersAfter", "wakeDrained", "wakeInFlightAfter",
+      "controlCancelParked", "controlCancelOutcome", "controlCancelWaitersAfter",
+      "controlCancelTake1", "controlCancelTake2", "controlCancelDataAccepted",
+      "controlCancelDataFull", "controlCancelDataDrained", "controlWakeParked",
+      "controlWakeTake1", "controlWakeOutcome", "controlWakeWaitersAfter",
+      "controlWakeTake2", "destroyParked", "destroyOutcome", "destroyWaitersAfter",
+      "destroyLateOffer", "destroyDataCount", "destroyInFlight",
+      "destroySecondDataCount", "destroySecondInFlight", "destroyBatch"]
+    let getv ← keys.mapM fun k => do pure (k, ← lrec.read k)
+    let check (k want : String) : String × Bool :=
+      (k, (getv.find? (fun kv => kv.1 == k)).map (fun kv => kv.2 == want) |>.getD false)
+    let checks := [
+      check "cancelOutcome" "cancelled",
+      check "cancelWaitersAfter" "0",
+      check "cancelDataCount" "2",
+      check "cancelDrained" "10,20",
+      check "cancelInFlightAfter" "0",
+      check "wakeFirstBatch" "batch:40",
+      check "wakeOutcome" "accepted",
+      check "wakeWaitersAfter" "0",
+      check "wakeDrained" "50,60",
+      check "wakeInFlightAfter" "0",
+      check "controlCancelOutcome" "cancelled",
+      check "controlCancelWaitersAfter" "0",
+      check "controlCancelTake1" "item:100",
+      check "controlCancelTake2" "empty",
+      check "controlCancelDataAccepted" "accepted",
+      check "controlCancelDataFull" "full",
+      check "controlCancelDataDrained" "batch:10",
+      check "controlWakeTake1" "item:300",
+      check "controlWakeOutcome" "accepted",
+      check "controlWakeWaitersAfter" "0",
+      check "controlWakeTake2" "item:400",
+      check "destroyOutcome" "closed",
+      check "destroyWaitersAfter" "0",
+      check "destroyLateOffer" "closed",
+      check "destroyDataCount" "0",
+      check "destroyInFlight" "0",
+      check "destroySecondDataCount" "0",
+      check "destroySecondInFlight" "0",
+      check "destroyBatch" "closed"]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffMpscControlPriority : IO UInt32 :=
+  lhWithCase "mpsc-control-priority" do
+    let caseName := "mpsc-control-priority"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let dueEqual := MpscControl.keepaliveDue 10 10
+    let dueBefore := MpscControl.keepaliveDue 9 10
+    let qCap ← Mpsc.new 2 2
+    let _ ← lhMpscAttachDefault qCap
+    let _ ← Mpsc.tryOffer qCap (10 : Nat)
+    let _ ← Mpsc.tryOffer qCap (20 : Nat)
+    let capDataFull ← Mpsc.tryOffer qCap (30 : Nat)
+    let capC1 ← Mpsc.tryOfferControl qCap (100 : Nat)
+    let capC2 ← Mpsc.tryOfferControl qCap (101 : Nat)
+    let capCFull ← Mpsc.tryOfferControl qCap (102 : Nat)
+    let capDCount ← Mpsc.dataCount qCap
+    let capCCount ← Mpsc.controlCount qCap
+    let qTurn ← Mpsc.new 4 4
+    let _ ← lhMpscAttachDefault qTurn
+    for c in [100, 101, 102, 103] do
+      let _ ← Mpsc.tryOfferControl qTurn (c : Nat)
+    for d in [10, 11, 12, 13] do
+      let _ ← Mpsc.tryOffer qTurn (d : Nat)
+    let t1 ← MpscControl.turn (γ := Nat) (α := Nat) qTurn 2 2 true
+    let _ ← Mpsc.settleInFlight qTurn 4
+    let remC1 ← Mpsc.controlCount qTurn
+    let remD1 ← Mpsc.dataCount qTurn
+    let t2 ← MpscControl.turn (γ := Nat) (α := Nat) qTurn 2 2 false
+    let _ ← Mpsc.settleInFlight qTurn 4
+    let remC2 ← Mpsc.controlCount qTurn
+    let remD2 ← Mpsc.dataCount qTurn
+    for c in [201, 202, 203, 204] do
+      let _ ← Mpsc.tryOfferControl qTurn (c : Nat)
+    for d in [21, 22, 23, 24] do
+      let _ ← Mpsc.tryOffer qTurn (d : Nat)
+    let f1 ← MpscControl.turn (γ := Nat) (α := Nat) qTurn 2 2 false
+    let _ ← Mpsc.settleInFlight qTurn 4
+    let remFC1 ← Mpsc.controlCount qTurn
+    let remFD1 ← Mpsc.dataCount qTurn
+    let f2 ← MpscControl.turn (γ := Nat) (α := Nat) qTurn 2 2 false
+    let _ ← Mpsc.settleInFlight qTurn 4
+    let remFC2 ← Mpsc.controlCount qTurn
+    let remFD2 ← Mpsc.dataCount qTurn
+    let qKeep ← Mpsc.new 2 2
+    let _ ← lhMpscAttachDefault qKeep
+    let _ ← Mpsc.tryOfferControl qKeep (301 : Nat)
+    let _ ← Mpsc.tryOfferControl qKeep (302 : Nat)
+    let keepTurn ← MpscControl.turn (γ := Nat) (α := Nat) qKeep 0 0 true
+    let keepCount ← Mpsc.controlCount qKeep
+    let keepOffer ← Mpsc.tryOfferControl qKeep (303 : Nat)
+    let keepDrain ← MpscControl.turn (γ := Nat) (α := Nat) qKeep 2 2 false
+    let _ ← Mpsc.settleInFlight qKeep 2
+    let inflightFinal ← Mpsc.inFlight qTurn
+    lrec.put "dueEqual" (lhBoolText dueEqual)
+    lrec.put "dueBefore" (lhBoolText dueBefore)
+    lrec.put "capDataFull" (lhOfferText capDataFull)
+    lrec.put "capControlAccept1" (lhOfferText capC1)
+    lrec.put "capControlAccept2" (lhOfferText capC2)
+    lrec.put "capControlFull" (lhOfferText capCFull)
+    lrec.put "capDataCount" (toString capDCount.toNat)
+    lrec.put "capControlCount" (toString capCCount.toNat)
+    lrec.put "turn1Control" (lhNatList t1.control)
+    lrec.put "turn1Data" (lhNatList t1.data)
+    lrec.put "turn1Keepalive" (lhBoolText t1.keepaliveDue)
+    lrec.put "turn1Phase" (lhPhaseText t1.phase)
+    lrec.put "turn1RemainingControl" (toString remC1.toNat)
+    lrec.put "turn1RemainingData" (toString remD1.toNat)
+    lrec.put "turn2Control" (lhNatList t2.control)
+    lrec.put "turn2Data" (lhNatList t2.data)
+    lrec.put "turn2Keepalive" (lhBoolText t2.keepaliveDue)
+    lrec.put "turn2RemainingControl" (toString remC2.toNat)
+    lrec.put "turn2RemainingData" (toString remD2.toNat)
+    lrec.put "flood1Control" (lhNatList f1.control)
+    lrec.put "flood1Data" (lhNatList f1.data)
+    lrec.put "flood1RemainingControl" (toString remFC1.toNat)
+    lrec.put "flood1RemainingData" (toString remFD1.toNat)
+    lrec.put "flood2Control" (lhNatList f2.control)
+    lrec.put "flood2Data" (lhNatList f2.data)
+    lrec.put "flood2RemainingControl" (toString remFC2.toNat)
+    lrec.put "flood2RemainingData" (toString remFD2.toNat)
+    lrec.put "keepaliveFullKeepalive" (lhBoolText keepTurn.keepaliveDue)
+    lrec.put "keepaliveFullControl" (lhNatList keepTurn.control)
+    lrec.put "keepaliveFullData" (lhNatList keepTurn.data)
+    lrec.put "keepaliveFullCountAfter" (toString keepCount.toNat)
+    lrec.put "keepaliveFullOffer" (lhOfferText keepOffer)
+    lrec.put "keepaliveDrainControl" (lhNatList keepDrain.control)
+    lrec.put "keepaliveDrainKeepalive" (lhBoolText keepDrain.keepaliveDue)
+    lrec.put "inFlightFinal" (toString inflightFinal.toNat)
+    let keys := [
+      "dueEqual", "dueBefore", "capDataFull", "capControlAccept1", "capControlAccept2",
+      "capControlFull", "capDataCount", "capControlCount", "turn1Control", "turn1Data",
+      "turn1Keepalive", "turn1Phase", "turn1RemainingControl", "turn1RemainingData",
+      "turn2Control", "turn2Data", "turn2Keepalive", "turn2RemainingControl",
+      "turn2RemainingData", "flood1Control", "flood1Data", "flood1RemainingControl",
+      "flood1RemainingData", "flood2Control", "flood2Data", "flood2RemainingControl",
+      "flood2RemainingData", "keepaliveFullKeepalive", "keepaliveFullControl",
+      "keepaliveFullData", "keepaliveFullCountAfter", "keepaliveFullOffer",
+      "keepaliveDrainControl", "keepaliveDrainKeepalive", "inFlightFinal"]
+    let checks := [
+      ("dueEqual", dueEqual), ("dueBefore", !dueBefore),
+      ("capDataFull", lhOfferText capDataFull == "full"),
+      ("capControlAccept1", lhOfferText capC1 == "accepted"),
+      ("capControlAccept2", lhOfferText capC2 == "accepted"),
+      ("capControlFull", lhOfferText capCFull == "full"),
+      ("capDataCount", capDCount == 2), ("capControlCount", capCCount == 2),
+      ("turn1Control", t1.control == [100, 101]),
+      ("turn1Data", t1.data == [10, 11]),
+      ("turn1Keepalive", t1.keepaliveDue), ("turn1Phase", t1.phase == .open),
+      ("turn1RemainingControl", remC1 == 2), ("turn1RemainingData", remD1 == 2),
+      ("turn2Control", t2.control == [102, 103]),
+      ("turn2Data", t2.data == [12, 13]),
+      ("turn2Keepalive", !t2.keepaliveDue),
+      ("turn2RemainingControl", remC2 == 0), ("turn2RemainingData", remD2 == 0),
+      ("flood1Control", f1.control == [201, 202]),
+      ("flood1Data", f1.data == [21, 22]),
+      ("flood1RemainingControl", remFC1 == 2), ("flood1RemainingData", remFD1 == 2),
+      ("flood2Control", f2.control == [203, 204]),
+      ("flood2Data", f2.data == [23, 24]),
+      ("flood2RemainingControl", remFC2 == 0), ("flood2RemainingData", remFD2 == 0),
+      ("keepaliveFullKeepalive", keepTurn.keepaliveDue),
+      ("keepaliveFullControl", keepTurn.control == []),
+      ("keepaliveFullData", keepTurn.data == []),
+      ("keepaliveFullCountAfter", keepCount == 2),
+      ("keepaliveFullOffer", lhOfferText keepOffer == "full"),
+      ("keepaliveDrainControl", keepDrain.control == [301, 302]),
+      ("keepaliveDrainKeepalive", !keepDrain.keepaliveDue),
+      ("inFlightFinal", inflightFinal == 0)]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffMpscSealFinishDrain : IO UInt32 :=
+  lhWithCase "mpsc-seal-finish-drain" do
+    let caseName := "mpsc-seal-finish-drain"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let q ← Mpsc.new 2 2
+    let _ ← lhMpscAttachDefault q
+    let phase0 ← Mpsc.phase q
+    let settle0 ← Mpsc.drainSettled q
+    let finish0 ← Mpsc.finish q
+    let do1 ← Mpsc.tryOffer q (10 : Nat)
+    let co1 ← Mpsc.tryOfferControl q (100 : Nat)
+    Mpsc.sealData q
+    let do2 ← Mpsc.tryOffer q (11 : Nat)
+    let co2 ← Mpsc.tryOfferControl q (101 : Nat)
+    let phaseAfterSealData ← Mpsc.phase q
+    let finishBeforeControlSeal ← Mpsc.finish q
+    let settleBeforeControlSeal ← Mpsc.drainSettled q
+    let batchData ← Mpsc.takeDataBatch (α := Nat) q 8
+    let inflightData ← Mpsc.inFlight q
+    let _ ← Mpsc.settleInFlight q 1
+    let settleAfterData ← Mpsc.drainSettled q
+    Mpsc.sealControl q
+    let co3 ← Mpsc.tryOfferControl q (102 : Nat)
+    let phaseAfterSealControl ← Mpsc.phase q
+    let controlCountBefore ← Mpsc.controlCount q
+    let settleBeforeDrain ← Mpsc.drainSettled q
+    let finishBlocked ← Mpsc.finish q
+    let ct1 ← Mpsc.takeControl (γ := Nat) q
+    let inflightControl1 ← Mpsc.inFlight q
+    let _ ← Mpsc.settleInFlight q 1
+    let ct2 ← Mpsc.takeControl (γ := Nat) q
+    let inflightControl2 ← Mpsc.inFlight q
+    let _ ← Mpsc.settleInFlight q 1
+    let settledFinal ← Mpsc.drainSettled q
+    let finishFinal ← Mpsc.finish q
+    let phaseFinal ← Mpsc.phase q
+    let finishAgain ← Mpsc.finish q
+    let takeDataClosed ← Mpsc.takeDataBatch (α := Nat) q 1
+    let takeControlClosed ← Mpsc.takeControl (γ := Nat) q
+    let dataCountFinal ← Mpsc.dataCount q
+    let controlCountFinal ← Mpsc.controlCount q
+    let inflightFinal ← Mpsc.inFlight q
+    let qd ← Mpsc.new 2 2
+    let _ ← lhMpscAttachDefault qd
+    let _ ← Mpsc.tryOffer qd (10 : Nat)
+    let _ ← Mpsc.tryOfferControl qd (100 : Nat)
+    Mpsc.destroy qd
+    let dPhase ← Mpsc.phase qd
+    let dData ← Mpsc.dataCount qd
+    let dControl ← Mpsc.controlCount qd
+    let dOffer ← Mpsc.tryOffer qd (11 : Nat)
+    let dControlOffer ← Mpsc.tryOfferControl qd (101 : Nat)
+    let dTakeData ← Mpsc.takeDataBatch (α := Nat) qd 1
+    let dTakeControl ← Mpsc.takeControl (γ := Nat) qd
+    Mpsc.destroy qd
+    let dData2 ← Mpsc.dataCount qd
+    let dControl2 ← Mpsc.controlCount qd
+    lrec.put "phase0" (lhPhaseText phase0)
+    lrec.put "settled0" (lhBoolText settle0)
+    lrec.put "finish0" (lhFinishOutcomeText finish0)
+    lrec.put "dataOffer1" (lhOfferText do1)
+    lrec.put "controlOffer1" (lhOfferText co1)
+    lrec.put "dataOfferSealed" (lhOfferText do2)
+    lrec.put "controlOfferOpen" (lhOfferText co2)
+    lrec.put "phaseAfterSealData" (lhPhaseText phaseAfterSealData)
+    lrec.put "finishBeforeControlSeal" (lhFinishOutcomeText finishBeforeControlSeal)
+    lrec.put "settledBeforeControlSeal" (lhBoolText settleBeforeControlSeal)
+    lrec.put "dataBatch" (lhBatchNatText batchData)
+    lrec.put "inflightData" (toString inflightData.toNat)
+    lrec.put "settledAfterData" (lhBoolText settleAfterData)
+    lrec.put "controlOfferSealed" (lhOfferText co3)
+    lrec.put "phaseAfterSealControl" (lhPhaseText phaseAfterSealControl)
+    lrec.put "controlCountBeforeDrain" (toString controlCountBefore.toNat)
+    lrec.put "settledBeforeDrain" (lhBoolText settleBeforeDrain)
+    lrec.put "finishBlocked" (lhFinishOutcomeText finishBlocked)
+    lrec.put "controlTake1" (lhTakeNatText ct1)
+    lrec.put "inflightControl1" (toString inflightControl1.toNat)
+    lrec.put "controlTake2" (lhTakeNatText ct2)
+    lrec.put "inflightControl2" (toString inflightControl2.toNat)
+    lrec.put "settledFinal" (lhBoolText settledFinal)
+    lrec.put "finishFinal" (lhFinishOutcomeText finishFinal)
+    lrec.put "phaseFinal" (lhPhaseText phaseFinal)
+    lrec.put "finishAgain" (lhFinishOutcomeText finishAgain)
+    lrec.put "takeDataClosed" (lhBatchNatText takeDataClosed)
+    lrec.put "takeControlClosed" (lhTakeNatText takeControlClosed)
+    lrec.put "dataCountFinal" (toString dataCountFinal.toNat)
+    lrec.put "controlCountFinal" (toString controlCountFinal.toNat)
+    lrec.put "inflightFinal" (toString inflightFinal.toNat)
+    lrec.put "destroyPhase" (lhPhaseText dPhase)
+    lrec.put "destroyDataCount" (toString dData.toNat)
+    lrec.put "destroyControlCount" (toString dControl.toNat)
+    lrec.put "destroyDataOffer" (lhOfferText dOffer)
+    lrec.put "destroyControlOffer" (lhOfferText dControlOffer)
+    lrec.put "destroyTakeData" (lhBatchNatText dTakeData)
+    lrec.put "destroyTakeControl" (lhTakeNatText dTakeControl)
+    lrec.put "destroySecondDataCount" (toString dData2.toNat)
+    lrec.put "destroySecondControlCount" (toString dControl2.toNat)
+    let keys := [
+      "phase0", "settled0", "finish0", "dataOffer1", "controlOffer1",
+      "dataOfferSealed", "controlOfferOpen", "phaseAfterSealData",
+      "finishBeforeControlSeal", "settledBeforeControlSeal", "dataBatch",
+      "inflightData", "settledAfterData", "controlOfferSealed",
+      "phaseAfterSealControl", "controlCountBeforeDrain", "settledBeforeDrain",
+      "finishBlocked", "controlTake1", "inflightControl1", "controlTake2",
+      "inflightControl2", "settledFinal", "finishFinal", "phaseFinal", "finishAgain",
+      "takeDataClosed", "takeControlClosed", "dataCountFinal", "controlCountFinal",
+      "inflightFinal", "destroyPhase", "destroyDataCount", "destroyControlCount",
+      "destroyDataOffer", "destroyControlOffer", "destroyTakeData",
+      "destroyTakeControl", "destroySecondDataCount", "destroySecondControlCount"]
+    let checks := [
+      ("phase0", phase0 == .open), ("settled0", !settle0),
+      ("finish0", lhFinishOutcomeText finish0 == "notSealed"),
+      ("dataOffer1", lhOfferText do1 == "accepted"),
+      ("controlOffer1", lhOfferText co1 == "accepted"),
+      ("dataOfferSealed", lhOfferText do2 == "closed"),
+      ("controlOfferOpen", lhOfferText co2 == "accepted"),
+      ("phaseAfterSealData", phaseAfterSealData == .closing),
+      ("finishBeforeControlSeal", lhFinishOutcomeText finishBeforeControlSeal == "notSealed"),
+      ("settledBeforeControlSeal", !settleBeforeControlSeal),
+      ("dataBatch", lhBatchNatText batchData == "batch:10"),
+      ("inflightData", inflightData == 1),
+      ("settledAfterData", !settleAfterData),
+      ("controlOfferSealed", lhOfferText co3 == "closed"),
+      ("phaseAfterSealControl", phaseAfterSealControl == .closing),
+      ("controlCountBeforeDrain", controlCountBefore == 2),
+      ("settledBeforeDrain", !settleBeforeDrain),
+      ("finishBlocked", lhFinishOutcomeText finishBlocked == "blocked"),
+      ("controlTake1", lhTakeNatText ct1 == "item:100"),
+      ("inflightControl1", inflightControl1 == 1),
+      ("controlTake2", lhTakeNatText ct2 == "item:101"),
+      ("inflightControl2", inflightControl2 == 1),
+      ("settledFinal", settledFinal),
+      ("finishFinal", lhFinishOutcomeText finishFinal == "settled"),
+      ("phaseFinal", phaseFinal == .closed),
+      ("finishAgain", lhFinishOutcomeText finishAgain == "settled"),
+      ("takeDataClosed", lhBatchNatText takeDataClosed == "closed"),
+      ("takeControlClosed", lhTakeNatText takeControlClosed == "closed"),
+      ("dataCountFinal", dataCountFinal == 0),
+      ("controlCountFinal", controlCountFinal == 0),
+      ("inflightFinal", inflightFinal == 0),
+      ("destroyPhase", dPhase == .closed),
+      ("destroyDataCount", dData == 0),
+      ("destroyControlCount", dControl == 0),
+      ("destroyDataOffer", lhOfferText dOffer == "closed"),
+      ("destroyControlOffer", lhOfferText dControlOffer == "closed"),
+      ("destroyTakeData", lhBatchNatText dTakeData == "closed"),
+      ("destroyTakeControl", lhTakeNatText dTakeControl == "closed"),
+      ("destroySecondDataCount", dData2 == 0),
+      ("destroySecondControlCount", dControl2 == 0)]
+    lhFinish caseName lrec keys checks
+
+/-! ### Wake-adapter controls -/
+
+private def laneHandoffAdapterExternal : IO UInt32 :=
+  lhWithCase "adapter-external" do
+    let caseName := "adapter-external"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let mainTid ← do let t ← IO.getTID; pure t.toNat
+    let decoyE ← Runtime.Executor.newMetered 256 1
+    let tokenD := Sched.Executor.ownerToken decoyE
+    let ew ← ExternalWorker.new
+    let p1 ← ExternalWorker.spawn ew (lhAIO (do return (← IO.getTID).toNat))
+    let extTid ← lhWaitTaskValue "external probe 1" p1 60000
+    let p2 ← ExternalWorker.spawn ew (lhAIO (do return (← IO.getTID).toNat))
+    let extTid2 ← lhWaitTaskValue "external probe 2" p2 60000
+    let attach1 ← ew.attachWake
+    let reg1Opt := match attach1 with | .attached r => some r | _ => none
+    let some reg1 := reg1Opt
+      | throw (IO.userError s!"adapter-external setup: initial attach refused: {lhWakeAttachText attach1}")
+    let rk1 ← reg1.routeKind
+    let ow1 ← reg1.ownerWorker?
+    let mD0 ← reg1.matchesOwner tokenD 0
+    let mD1 ← reg1.matchesOwner tokenD 1
+    let dupAttach ← ew.attachWake
+    WakeRegistration.close reg1
+    let reg1Closed ← reg1.isClosed
+    let attach2 ← ew.attachWake
+    let regMainOpt := match attach2 with | .attached r => some r | _ => none
+    let some regMain := regMainOpt
+      | throw (IO.userError s!"adapter-external setup: reattach refused: {lhWakeAttachText attach2}")
+    WakeRegistration.close reg1
+    let staleAttach ← ew.attachWake
+    let regMainClosedBefore ← regMain.isClosed
+    let targetMain := regMain.target
+    lrec.put "mainTid" (toString mainTid)
+    lrec.put "extTid" (toString extTid)
+    lrec.put "extTid2" (toString extTid2)
+    lrec.put "extThreadDistinct" (lhBoolText (extTid != mainTid))
+    lrec.put "probeSameThread" (lhBoolText (extTid == extTid2))
+    lrec.put "attach1" (lhWakeAttachText attach1)
+    lrec.put "routeKind" (lhWakeRouteText rk1)
+    lrec.put "ownerWorker?" (lhNatOptText ow1)
+    lrec.put "matchDecoy0" (lhBoolText mD0)
+    lrec.put "matchDecoy1" (lhBoolText mD1)
+    lrec.put "duplicateAttach" (lhWakeAttachText dupAttach)
+    lrec.put "reg1Closed" (lhBoolText reg1Closed)
+    lrec.put "staleAttach" (lhWakeAttachText staleAttach)
+    lrec.put "regMainClosedBefore" (lhBoolText regMainClosedBefore)
+    -- MPSC publish-before-arm crossing on the external thread.
+    let qPre ← Mpsc.new 4 4
+    Mpsc.attachOwner qPre targetMain
+    let preOffer ← Mpsc.tryOffer qPre (101 : Nat)
+    let preArmedBefore ← Mpsc.ownerArmed qPre
+    let preDone ← LhEvent.new
+    let preTask : Task.Async Unit := do
+      let preTid ← lhAIO (do return (← IO.getTID).toNat)
+      let ready ← Mpsc.awaitOwner qPre
+      let postTid ← lhAIO (do return (← IO.getTID).toNat)
+      let drained ← lhAIO (lhTakeNatBatch qPre 8)
+      let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qPre drained.length; pure ())
+      let inflight ← lhABase (Mpsc.inFlight qPre)
+      let dc ← lhABase (Mpsc.dataCount qPre)
+      let refused ← lhABase (Mpsc.ownerWakeRefusedCount qPre)
+      lhAIO (lrec.put "prePreTid" (toString preTid))
+      lhAIO (lrec.put "prePostTid" (toString postTid))
+      lhAIO (lrec.put "preAwait" (lhOwnerReadyText ready))
+      lhAIO (lrec.put "drainedPre" (lhNatList drained))
+      lhAIO (lrec.put "preSettleCount" (toString drained.length))
+      lhAIO (lrec.put "preInFlightAfter" (toString inflight.toNat))
+      lhAIO (lrec.put "preDataAfter" (toString dc.toNat))
+      lhAIO (lrec.put "preWakeRefused" (toString refused.toNat))
+      lhAIO preDone.signal
+    let preHandle ← ExternalWorker.spawn ew preTask
+    preDone.wait
+    let _ ← lhWaitTaskValue "external pre owner" preHandle 60000
+    lrec.put "preOffer" (lhOfferText preOffer)
+    lrec.put "preArmedBefore" (lhBoolText preArmedBefore)
+    -- MPSC arm-before-wait crossing with offers from the main thread.
+    let qArm ← Mpsc.new 8 4
+    Mpsc.attachOwner qArm targetMain
+    let armDone1 ← LhEvent.new
+    let armDone2 ← LhEvent.new
+    let armTask : Task.Async Unit := do
+      let preTid ← lhAIO (do return (← IO.getTID).toNat)
+      let ready ← Mpsc.awaitOwner qArm
+      let postTid ← lhAIO (do return (← IO.getTID).toNat)
+      let drained ← lhAIO (lhTakeNatBatch qArm 8)
+      let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qArm drained.length; pure ())
+      let inflight ← lhABase (Mpsc.inFlight qArm)
+      let dc ← lhABase (Mpsc.dataCount qArm)
+      let refused ← lhABase (Mpsc.ownerWakeRefusedCount qArm)
+      let armedAfter ← lhABase (Mpsc.ownerArmed qArm)
+      lhAIO (lrec.put "armPreTid" (toString preTid))
+      lhAIO (lrec.put "armPostTid" (toString postTid))
+      lhAIO (lrec.put "armAwait" (lhOwnerReadyText ready))
+      lhAIO (lrec.put "drainedArm" (lhNatList drained))
+      lhAIO (lrec.put "armSettleCount" (toString drained.length))
+      lhAIO (lrec.put "armInFlightAfter" (toString inflight.toNat))
+      lhAIO (lrec.put "armDataAfter" (toString dc.toNat))
+      lhAIO (lrec.put "armWakeRefused" (toString refused.toNat))
+      lhAIO (lrec.put "armOwnerArmedAfter" (lhBoolText armedAfter))
+      lhAIO armDone1.signal
+      let preTid2 ← lhAIO (do return (← IO.getTID).toNat)
+      let ready2 ← Mpsc.awaitOwner qArm
+      let postTid2 ← lhAIO (do return (← IO.getTID).toNat)
+      let drained2 ← lhAIO (lhTakeNatBatch qArm 8)
+      let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qArm drained2.length; pure ())
+      let inflight2 ← lhABase (Mpsc.inFlight qArm)
+      let dc2 ← lhABase (Mpsc.dataCount qArm)
+      let refused2 ← lhABase (Mpsc.ownerWakeRefusedCount qArm)
+      let armedAfter2 ← lhABase (Mpsc.ownerArmed qArm)
+      lhAIO (lrec.put "arm2PreTid" (toString preTid2))
+      lhAIO (lrec.put "arm2PostTid" (toString postTid2))
+      lhAIO (lrec.put "arm2Await" (lhOwnerReadyText ready2))
+      lhAIO (lrec.put "drainedArm2" (lhNatList drained2))
+      lhAIO (lrec.put "arm2SettleCount" (toString drained2.length))
+      lhAIO (lrec.put "arm2InFlightAfter" (toString inflight2.toNat))
+      lhAIO (lrec.put "arm2DataAfter" (toString dc2.toNat))
+      lhAIO (lrec.put "arm2WakeRefused" (toString refused2.toNat))
+      lhAIO (lrec.put "arm2ArmedAfter" (lhBoolText armedAfter2))
+      lhAIO armDone2.signal
+    let armHandle ← ExternalWorker.spawn ew armTask
+    lhWaitBounded "external MPSC first owner arm" 60000 (do return ← Mpsc.ownerArmed qArm)
+    let armArmedBefore ← Mpsc.ownerArmed qArm
+    let producerTid ← do let t ← IO.getTID; pure t.toNat
+    let armOffer1 ← Mpsc.tryOffer qArm (201 : Nat)
+    armDone1.wait
+    lhWaitBounded "external MPSC second owner arm" 60000 (do return ← Mpsc.ownerArmed qArm)
+    let armArmedBefore2 ← Mpsc.ownerArmed qArm
+    let armOffer2 ← Mpsc.tryOffer qArm (202 : Nat)
+    armDone2.wait
+    let _ ← lhWaitTaskValue "external arm owner" armHandle 60000
+    lrec.put "armArmedBefore" (lhBoolText armArmedBefore)
+    lrec.put "armArmedBefore2" (lhBoolText armArmedBefore2)
+    lrec.put "armOffer1" (lhOfferText armOffer1)
+    lrec.put "armOffer2" (lhOfferText armOffer2)
+    lrec.put "producerTid" (toString producerTid)
+    -- Explicit SPSC deliverWake pump, accepted on the external thread.
+    let ring ← SpscRing.new 8
+    let pa ← SpscRing.attachProducer ring 11
+    let ca ← SpscRing.attachConsumer ring 22
+    let some prod := (match pa with | .attached p => some p | _ => none)
+      | throw (IO.userError "adapter-external setup: SPSC producer attach")
+    let some cons := (match ca with | .attached c => some c | _ => none)
+      | throw (IO.userError "adapter-external setup: SPSC consumer attach")
+    let spscArm1 ← SpscConsumer.arm cons 22
+    let spscOffer1 ← SpscProducer.tryOffer prod 11 (301 : Nat)
+    let pumpTidCell ← Std.Mutex.new (0 : Nat)
+    let pumpTakenCell ← Std.Mutex.new (none : Option Nat)
+    let pumpQueuedCell ← Std.Mutex.new (0 : Nat)
+    let pumpFinishedCell ← Std.Mutex.new (0 : Nat)
+    let pumpItem : Task.Item := Task.Item.ofAction do
+      let t ← do let x ← IO.getTID; pure x.toNat
+      pumpTidCell.atomically do set t
+      match ← SpscConsumer.tryTake (α := Nat) cons 22 with
+      | .item v => pumpTakenCell.atomically do set (some v)
+      | _ => pure ()
+      let qc ← SpscRing.queuedCount ring
+      pumpQueuedCell.atomically do set qc.toNat
+      lhCountInc pumpFinishedCell
+    let delivererTid ← do let t ← IO.getTID; pure t.toNat
+    let disp1 ← SpscConsumer.deliverWake cons 22 targetMain pumpItem
+    let pumpRan ← lhPollBounded 60000 (do return (← lhCountGet pumpFinishedCell) != 0)
+    let pumpTid ← lhCountGet pumpTidCell
+    let pumpTaken ← pumpTakenCell.atomically do pure (← get)
+    let pumpQueued ← lhCountGet pumpQueuedCell
+    lrec.put "spscArm1" (lhSpscArmText spscArm1)
+    lrec.put "spscOffer1" (lhSpscOfferText spscOffer1)
+    lrec.put "spscDeliver1" (lhSpscDispatchText disp1)
+    lrec.put "spscPumpRan" (lhBoolText pumpRan)
+    lrec.put "spscPumpTid" (toString pumpTid)
+    lrec.put "spscDelivererTid" (toString delivererTid)
+    lrec.put "spscPumpTaken" (lhNatOptText pumpTaken)
+    lrec.put "spscQueuedAfter" (toString pumpQueued)
+    WakeRegistration.close regMain
+    let regMainClosedAfter ← regMain.isClosed
+    let ring2 ← SpscRing.new 8
+    let pa2 ← SpscRing.attachProducer ring2 33
+    let ca2 ← SpscRing.attachConsumer ring2 44
+    let some prod2 := (match pa2 with | .attached p => some p | _ => none)
+      | throw (IO.userError "adapter-external setup: SPSC2 producer attach")
+    let some cons2 := (match ca2 with | .attached c => some c | _ => none)
+      | throw (IO.userError "adapter-external setup: SPSC2 consumer attach")
+    let spscArm2 ← SpscConsumer.arm cons2 44
+    let spscOffer2 ← SpscProducer.tryOffer prod2 33 (302 : Nat)
+    let pump2Count ← Std.Mutex.new (0 : Nat)
+    let pump2Item : Task.Item := Task.Item.ofAction (lhCountInc pump2Count)
+    let disp2 ← SpscConsumer.deliverWake cons2 44 targetMain pump2Item
+    let pump2Delta ← lhCountGet pump2Count
+    lrec.put "regMainClosedAfter" (lhBoolText regMainClosedAfter)
+    lrec.put "spscArm2" (lhSpscArmText spscArm2)
+    lrec.put "spscOffer2" (lhSpscOfferText spscOffer2)
+    lrec.put "spscDeliver2" (lhSpscDispatchText disp2)
+    lrec.put "spscPump2ItemDelta" (toString pump2Delta)
+    -- Closed-registration refusal, then shutdown/stop refusal.
+    let attachRef ← ew.attachWake
+    let regRefOpt := match attachRef with | .attached r => some r | _ => none
+    let some regRef := regRefOpt
+      | throw (IO.userError s!"adapter-external setup: refusal registration attach: {lhWakeAttachText attachRef}")
+    let qRef ← Mpsc.new 4 4
+    Mpsc.attachOwner qRef regRef.target
+    let refResumedCell ← Std.Mutex.new (0 : Nat)
+    let refTask : Task.Async Unit := do
+      let _ ← Mpsc.awaitOwner qRef
+      lhAIO (lhCountSet refResumedCell 1)
+    let refHandle ← ExternalWorker.spawn ew refTask
+    lhWaitBounded "external refusal owner arm" 60000 (do return ← Mpsc.ownerArmed qRef)
+    let refusedBefore ← Mpsc.ownerWakeRefusedCount qRef
+    WakeRegistration.close regRef
+    let refOffer ← Mpsc.tryOffer qRef (401 : Nat)
+    let refusedCount ← Mpsc.ownerWakeRefusedCount qRef
+    let refResumed ← lhCountGet refResumedCell
+    let refPending : Nat ← match ← Task.Join.value? refHandle.cell with
+      | some _ => pure 0
+      | none => pure 1
+    lrec.put "refOffer" (lhOfferText refOffer)
+    lrec.put "refWakeRefusedBefore" (toString refusedBefore.toNat)
+    lrec.put "refWakeRefusedCount" (toString refusedCount.toNat)
+    lrec.put "refOwnerResumed" (toString refResumed)
+    lrec.put "refOwnerPending" (toString refPending)
+    let attachStop ← ew.attachWake
+    let regStopOpt := match attachStop with | .attached r => some r | _ => none
+    let some regStop := regStopOpt
+      | throw (IO.userError s!"adapter-external setup: stop registration attach: {lhWakeAttachText attachStop}")
+    ew.shutdownAndWait
+    let postStopSpawnRel ← lhTryIO (ExternalWorker.spawn ew (lhAIO (pure ())))
+    let postStopAttach ← ew.attachWake
+    let stopItemCount ← Std.Mutex.new (0 : Nat)
+    let (stopPushText, stopPushDelta) ← do
+      match regStop.target.ownerPush with
+      | some push =>
+          let before ← lhCountGet stopItemCount
+          let adm ← push (Task.Item.ofAction (lhCountInc stopItemCount))
+          let after ← lhCountGet stopItemCount
+          pure (lhAdmissionText adm, after - before)
+      | none => pure ("noPush", 999)
+    let stopRegClosed ← regStop.isClosed
+    lrec.put "postStopSpawn" (lhExceptKind postStopSpawnRel)
+    lrec.put "postStopAttach" (lhWakeAttachText postStopAttach)
+    lrec.put "stopPush" stopPushText
+    lrec.put "stopPushItemDelta" (toString stopPushDelta)
+    lrec.put "stopRegClosed" (lhBoolText stopRegClosed)
+    let keys := [
+      "mainTid", "extTid", "extTid2", "extThreadDistinct", "probeSameThread",
+      "attach1", "routeKind", "ownerWorker?", "matchDecoy0", "matchDecoy1",
+      "duplicateAttach", "reg1Closed", "staleAttach", "regMainClosedBefore",
+      "preOffer", "preArmedBefore", "prePreTid", "prePostTid", "preAwait",
+      "drainedPre", "preSettleCount", "preInFlightAfter", "preDataAfter",
+      "preWakeRefused", "armArmedBefore", "armArmedBefore2", "armOffer1", "armOffer2",
+      "producerTid", "armPreTid", "armPostTid", "armAwait", "drainedArm",
+      "armSettleCount", "armInFlightAfter", "armDataAfter", "armWakeRefused",
+      "armOwnerArmedAfter", "arm2PreTid", "arm2PostTid", "arm2Await", "drainedArm2",
+      "arm2SettleCount", "arm2InFlightAfter", "arm2DataAfter", "arm2WakeRefused",
+      "arm2ArmedAfter",
+      "spscArm1", "spscOffer1", "spscDeliver1", "spscPumpRan", "spscPumpTid",
+      "spscDelivererTid", "spscPumpTaken", "spscQueuedAfter", "regMainClosedAfter",
+      "spscArm2", "spscOffer2", "spscDeliver2", "spscPump2ItemDelta",
+      "refOffer", "refWakeRefusedBefore", "refWakeRefusedCount", "refOwnerResumed",
+      "refOwnerPending", "postStopSpawn", "postStopAttach", "stopPush",
+      "stopPushItemDelta", "stopRegClosed"]
+    let getv ← keys.mapM fun k => do pure (k, ← lrec.read k)
+    let check (k want : String) : String × Bool :=
+      (k, (getv.find? (fun kv => kv.1 == k)).map (fun kv => kv.2 == want) |>.getD false)
+    let checkRel (k left right : String) : String × Bool :=
+      let l := (getv.find? (fun kv => kv.1 == left)).map (·.2)
+      let r := (getv.find? (fun kv => kv.1 == right)).map (·.2)
+      match l, r with
+      | some lv, some rv => (k, lv == rv)
+      | _, _ => (k, false)
+    let checkNe (k left right : String) : String × Bool :=
+      let l := (getv.find? (fun kv => kv.1 == left)).map (·.2)
+      let r := (getv.find? (fun kv => kv.1 == right)).map (·.2)
+      match l, r with
+      | some lv, some rv => (k, lv != rv)
+      | _, _ => (k, false)
+    let checks := [
+      check "routeKind" "external",
+      check "ownerWorker?" "none",
+      check "matchDecoy0" "false",
+      check "matchDecoy1" "false",
+      check "attach1" "attached",
+      check "duplicateAttach" "refused:alreadyAttached",
+      check "reg1Closed" "true",
+      check "staleAttach" "refused:alreadyAttached",
+      check "regMainClosedBefore" "false",
+      check "extThreadDistinct" "true",
+      check "probeSameThread" "true",
+      check "preOffer" "accepted",
+      check "preAwait" "work",
+      check "drainedPre" "101",
+      check "preSettleCount" "1",
+      check "preInFlightAfter" "0",
+      check "preDataAfter" "0",
+      check "preWakeRefused" "0",
+      checkRel "preTidMatchesExt" "prePreTid" "extTid",
+      checkRel "preResumedMatchesExt" "prePostTid" "extTid",
+      check "armArmedBefore" "true",
+      check "armArmedBefore2" "true",
+      check "armOffer1" "accepted",
+      check "armOffer2" "accepted",
+      check "armAwait" "work",
+      check "drainedArm" "201",
+      check "armSettleCount" "1",
+      check "armInFlightAfter" "0",
+      check "armDataAfter" "0",
+      check "armWakeRefused" "0",
+      check "armOwnerArmedAfter" "false",
+      check "arm2Await" "work",
+      check "drainedArm2" "202",
+      check "arm2SettleCount" "1",
+      check "arm2InFlightAfter" "0",
+      check "arm2DataAfter" "0",
+      check "arm2WakeRefused" "0",
+      check "arm2ArmedAfter" "false",
+      checkNe "armProducerDistinct" "producerTid" "extTid",
+      checkRel "armPreMatchesExt" "armPreTid" "extTid",
+      checkRel "armPostMatchesExt" "armPostTid" "extTid",
+      checkRel "arm2PreMatchesExt" "arm2PreTid" "extTid",
+      checkRel "arm2PostMatchesExt" "arm2PostTid" "extTid",
+      check "spscArm1" "armed",
+      check "spscOffer1" "accepted",
+      check "spscDeliver1" "ownerAccepted",
+      check "spscPumpRan" "true",
+      checkRel "spscPumpMatchesExt" "spscPumpTid" "extTid",
+      checkRel "spscDelivererIsMain" "spscDelivererTid" "mainTid",
+      check "spscPumpTaken" "some 301",
+      check "spscQueuedAfter" "0",
+      check "regMainClosedAfter" "true",
+      check "spscArm2" "armed",
+      check "spscOffer2" "accepted",
+      check "spscDeliver2" "ownerRefused",
+      check "spscPump2ItemDelta" "0",
+      check "refOffer" "accepted",
+      check "refWakeRefusedBefore" "0",
+      check "refWakeRefusedCount" "1",
+      check "refOwnerResumed" "0",
+      check "refOwnerPending" "1",
+      check "postStopSpawn" "userError",
+      check "postStopAttach" "refused:stopped",
+      check "stopPush" "refused",
+      check "stopPushItemDelta" "0",
+      check "stopRegClosed" "false"]
+    lhFinish caseName lrec keys checks
+
+private def lhCarrierSnapRow (e : Runtime.Executor 256) (worker : Nat) :
+    IO Sched.CarrierSnapshot := do
+  let rows ← e.carrierSnapshots
+  match rows.find? (fun r => r.workerIndex == worker) with
+  | some r => pure r
+  | none => throw (IO.userError s!"controls --lane-handoff: no carrier snapshot for worker {worker}")
+
+private def lhLoopRow (c : Runtime.Carriers 256) (worker : Nat) :
+    IO Runtime.CarrierLoopObservation := do
+  let rows ← c.loopObservations
+  match rows.find? (fun r => r.workerIndex == worker) with
+  | some r => pure r
+  | none => throw (IO.userError s!"controls --lane-handoff: no loop observation for worker {worker}")
+
+private def lhOwnerTidOf (c : Runtime.Carriers 256) (worker : Nat) : IO Nat := do
+  lhWaitBounded s!"carrier loop owner tid for worker {worker}" 60000 do
+    let rows ← c.loopObservations
+    match rows.find? (fun r => r.workerIndex == worker) with
+    | some r => pure r.ownerTid.isSome
+    | none => pure false
+  let row ← lhLoopRow c worker
+  match row.ownerTid with
+  | some t => pure t
+  | none => throw (IO.userError s!"controls --lane-handoff: carrier {worker} has no owner thread id")
+
+private def laneHandoffAdapterShared (caseName mode : String) (native : Bool) : IO UInt32 :=
+  lhWithCase caseName do
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let eDecoy ← Runtime.Executor.newMetered 256 1
+    let cDecoy ← Runtime.startCarriers eDecoy 1
+    let e ← Runtime.Executor.newMetered 256 (if native then 1 else 2)
+    let hooks ← Runtime.Hooks.new
+    let sigRegistered ← LhEvent.new
+    let sigReadyTidCell ← Std.Mutex.new (0 : Nat)
+    let sigTask? ←
+      if native then
+        let sigAsync : Task.Async Unit := do
+          let rCancel ← lhAIO Task.Cancel.new
+          let readiness : Task.Async Unit := do
+            let t ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+            lhAIO (lhCountSet sigReadyTidCell t)
+            lhAIO sigRegistered.signal
+          let _ ← lhAIO (e.spawnInto 0 (Task.Item.ofIndexed (some rCancel)
+            (fun i => Runtime.fired rCancel e readiness (fun _ _ => pure ()) i)))
+          let _ ← Runtime.Leaf.awaitSignal hooks .sigterm false
+          pure ()
+        let h ← Runtime.Spawn.spawn e Runtime.Priority.normal sigAsync
+        pure (some h : Option (Task.Task Unit))
+      else pure (none : Option (Task.Task Unit))
+    let c ← Runtime.startCarriers e (if native then 1 else 2)
+    let cleanup : IO Unit := do
+      (try c.stop catch _ => pure ())
+      (try c.join catch _ => pure ())
+      match sigTask? with
+      | some h => (try Task.Task.cancel h (Runtime.sharedPush e) () catch _ => pure ())
+      | none => pure ()
+      (try cDecoy.stop catch _ => pure ())
+      (try cDecoy.join catch _ => pure ())
+    try
+      let decoyTid ← lhOwnerTidOf cDecoy 0
+      let ownerTid ← lhOwnerTidOf c 0
+      let worker1Tid? ←
+        if native then pure (none : Option Nat)
+        else do let t ← lhOwnerTidOf c 1; pure (some t)
+      let token := Sched.Executor.ownerToken e
+      let tokenD := Sched.Executor.ownerToken eDecoy
+      let wakeCount ← Std.Mutex.new (0 : Nat)
+      Sched.Executor.setCarrierWake e (do
+        wakeCount.atomically do modify (fun n => n + 1)
+        Runtime.wakeOwnerLoops)
+      let (sigPollBefore, sigPollAfter, sigParked, sigParkCount) ←
+        if native then
+          sigRegistered.wait
+          let rowBefore ← lhLoopRow c 0
+          let before := rowBefore.pollCount
+          lhWaitBounded "native signal poll boundary" 60000 do
+            let row ← lhLoopRow c 0
+            let (_, parked) ← e.observe
+            let snap ← lhCarrierSnapRow e 0
+            pure (row.pollCount >= before + 2 && parked == 0 && snap.parkCount == 0)
+          let rowAfter ← lhLoopRow c 0
+          let (_, parked) ← e.observe
+          let snap ← lhCarrierSnapRow e 0
+          pure (before, rowAfter.pollCount, parked, snap.parkCount)
+        else pure (0, 0, 0, 0)
+      let w ← SharedWake.new e 0
+      let handleWorker ← SharedWake.ownerWorker? w
+      let invalidWorkerRes ← lhTryIO (SharedWake.new e (Sched.Executor.workerCount e))
+      let attach1 ← SharedWake.attach w
+      let reg1Opt := match attach1 with | .attached r => some r | _ => none
+      let some reg1 := reg1Opt
+        | throw (IO.userError s!"{caseName} setup: initial shared attach refused: {lhWakeAttachText attach1}")
+      let rk1 ← reg1.routeKind
+      let ow1 ← reg1.ownerWorker?
+      let m0 ← reg1.matchesOwner token 0
+      let m1 ← reg1.matchesOwner token 1
+      let md0 ← reg1.matchesOwner tokenD 0
+      let attachDup ← SharedWake.attach w
+      SharedWake.close w
+      let reg1Closed ← reg1.isClosed
+      let attach2 ← SharedWake.attach w
+      let reg2Opt := match attach2 with | .attached r => some r | _ => none
+      let some reg2 := reg2Opt
+        | throw (IO.userError s!"{caseName} setup: reattach refused: {lhWakeAttachText attach2}")
+      let reg2ClosedBefore ← reg2.isClosed
+      WakeRegistration.close reg1
+      let staleAttach ← SharedWake.attach w
+      let target2 := reg2.target
+      let qPre ← Mpsc.new 4 4
+      Mpsc.attachOwner qPre target2
+      let preOffer ← Mpsc.tryOffer qPre (101 : Nat)
+      let preArmedBefore ← Mpsc.ownerArmed qPre
+      let preDone ← LhEvent.new
+      let preOwnerAsync : Task.Async Unit := do
+        let preTid ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let ready ← Mpsc.awaitOwner qPre
+        let postTid ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let drained ← lhAIO (lhTakeNatBatch qPre 8)
+        let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qPre drained.length; pure ())
+        let inflight ← lhABase (Mpsc.inFlight qPre)
+        let dc ← lhABase (Mpsc.dataCount qPre)
+        let refused ← lhABase (Mpsc.ownerWakeRefusedCount qPre)
+        lhAIO (lrec.put "prePreTid" (toString preTid))
+        lhAIO (lrec.put "prePostTid" (toString postTid))
+        lhAIO (lrec.put "preAwait" (lhOwnerReadyText ready))
+        lhAIO (lrec.put "drainedPre" (lhNatList drained))
+        lhAIO (lrec.put "preSettleCount" (toString drained.length))
+        lhAIO (lrec.put "preInFlightAfter" (toString inflight.toNat))
+        lhAIO (lrec.put "preDataAfter" (toString dc.toNat))
+        lhAIO (lrec.put "preWakeRefused" (toString refused.toNat))
+        lhAIO preDone.signal
+      let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal preOwnerAsync
+      preDone.wait
+      let qArm ← Mpsc.new 8 4
+      Mpsc.attachOwner qArm target2
+      let armDone1 ← LhEvent.new
+      let armDone2 ← LhEvent.new
+      let armBaseline ← lhCarrierSnapRow e 0
+      let armOwnerAsync : Task.Async Unit := do
+        let preTid ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let ready ← Mpsc.awaitOwner qArm
+        let postTid ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let drained ← lhAIO (lhTakeNatBatch qArm 8)
+        let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qArm drained.length; pure ())
+        let inflight ← lhABase (Mpsc.inFlight qArm)
+        let dc ← lhABase (Mpsc.dataCount qArm)
+        let refused ← lhABase (Mpsc.ownerWakeRefusedCount qArm)
+        let armedAfter ← lhABase (Mpsc.ownerArmed qArm)
+        lhAIO (lrec.put "armPreTid" (toString preTid))
+        lhAIO (lrec.put "armPostTid" (toString postTid))
+        lhAIO (lrec.put "armAwait" (lhOwnerReadyText ready))
+        lhAIO (lrec.put "drainedArm" (lhNatList drained))
+        lhAIO (lrec.put "armSettleCount" (toString drained.length))
+        lhAIO (lrec.put "armInFlightAfter" (toString inflight.toNat))
+        lhAIO (lrec.put "armDataAfter" (toString dc.toNat))
+        lhAIO (lrec.put "armWakeRefused" (toString refused.toNat))
+        lhAIO (lrec.put "armArmedAfter" (lhBoolText armedAfter))
+        lhAIO armDone1.signal
+        let preTid2 ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let ready2 ← Mpsc.awaitOwner qArm
+        let postTid2 ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let drained2 ← lhAIO (lhTakeNatBatch qArm 8)
+        let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qArm drained2.length; pure ())
+        let inflight2 ← lhABase (Mpsc.inFlight qArm)
+        let dc2 ← lhABase (Mpsc.dataCount qArm)
+        let refused2 ← lhABase (Mpsc.ownerWakeRefusedCount qArm)
+        let armedAfter2 ← lhABase (Mpsc.ownerArmed qArm)
+        lhAIO (lrec.put "arm2PreTid" (toString preTid2))
+        lhAIO (lrec.put "arm2PostTid" (toString postTid2))
+        lhAIO (lrec.put "arm2Await" (lhOwnerReadyText ready2))
+        lhAIO (lrec.put "drainedArm2" (lhNatList drained2))
+        lhAIO (lrec.put "arm2SettleCount" (toString drained2.length))
+        lhAIO (lrec.put "arm2InFlightAfter" (toString inflight2.toNat))
+        lhAIO (lrec.put "arm2DataAfter" (toString dc2.toNat))
+        lhAIO (lrec.put "arm2WakeRefused" (toString refused2.toNat))
+        lhAIO (lrec.put "arm2ArmedAfter" (lhBoolText armedAfter2))
+        lhAIO armDone2.signal
+      let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal armOwnerAsync
+      lhWaitBounded "shared owner armed idle boundary" 60000 do
+        let armed ← Mpsc.ownerArmed qArm
+        if !armed then pure false
+        else if native then pure true
+        else do
+          let snap ← lhCarrierSnapRow e 0
+          let (_, parked) ← e.observe
+          pure (snap.parkCount > armBaseline.parkCount && parked >= 1)
+      let preWakeSnap ← lhCarrierSnapRow e 0
+      let preWakeLoop ← lhLoopRow c 0
+      let (_, parkedBefore) ← e.observe
+      let wakeBefore ← lhCountGet wakeCount
+      let producerTid ← do let x ← IO.getTID; pure x.toNat
+      let armOffer1 ← Mpsc.tryOffer qArm (201 : Nat)
+      armDone1.wait
+      let (parkCountAfter, unparkCountAfter, parkedAfter, pollCountAfter) ←
+        if native then
+          lhWaitBounded "native poll after wake" 60000 do
+            let row ← lhLoopRow c 0
+            let (_, parked) ← e.observe
+            let snap ← lhCarrierSnapRow e 0
+            pure (row.pollCount > preWakeLoop.pollCount && parked == 0 && snap.parkCount == 0)
+          let rowAfter ← lhLoopRow c 0
+          let (_, parked) ← e.observe
+          let snap ← lhCarrierSnapRow e 0
+          pure (snap.parkCount, snap.unparkCount, parked, rowAfter.pollCount)
+        else
+          lhWaitBounded "scheduler unpark after wake" 60000 do
+            let snap ← lhCarrierSnapRow e 0
+            pure (snap.unparkCount > preWakeSnap.unparkCount &&
+              snap.parkCount > preWakeSnap.parkCount)
+          let rowAfter ← lhLoopRow c 0
+          let (_, parked) ← e.observe
+          let snap ← lhCarrierSnapRow e 0
+          pure (snap.parkCount, snap.unparkCount, parked, rowAfter.pollCount)
+      let wakeAfter ← lhCountGet wakeCount
+      lhWaitBounded "shared second owner armed" 60000 (do return ← Mpsc.ownerArmed qArm)
+      let armArmedBefore2 ← Mpsc.ownerArmed qArm
+      let armOffer2 ← Mpsc.tryOffer qArm (202 : Nat)
+      armDone2.wait
+      let itemCount ← Std.Mutex.new (0 : Nat)
+      WakeRegistration.close reg2
+      let closeWakeBefore ← lhCountGet wakeCount
+      let (closePush, closeItemDelta) ← do
+        match target2.ownerPush with
+        | some push =>
+            let before ← lhCountGet itemCount
+            let adm ← push (Task.Item.ofAction (lhCountInc itemCount))
+            let after ← lhCountGet itemCount
+            pure (lhAdmissionText adm, after - before)
+        | none => pure ("noPush", 999)
+      let closeWakeAfter ← lhCountGet wakeCount
+      let fallbackDelta ← do
+        let before ← lhCountGet itemCount
+        target2.fallback (Task.Item.ofAction (lhCountInc itemCount))
+        let after ← lhCountGet itemCount
+        pure (after - before)
+      let attach3 ← SharedWake.attach w
+      let reg3Opt := match attach3 with | .attached r => some r | _ => none
+      let some reg3 := reg3Opt
+        | throw (IO.userError s!"{caseName} setup: reattach 3 refused: {lhWakeAttachText attach3}")
+      let rk3 ← reg3.routeKind
+      let ow3 ← reg3.ownerWorker?
+      let m30 ← reg3.matchesOwner token 0
+      WakeRegistration.close reg2
+      let stale2 ← SharedWake.attach w
+      let target3 := reg3.target
+      let qDrain ← Mpsc.new 4 4
+      Mpsc.attachOwner qDrain target3
+      let drainDone ← LhEvent.new
+      let drainOwnerAsync : Task.Async Unit := do
+        let ready ← Mpsc.awaitOwner qDrain
+        let postTid ← lhAIO (do let x ← IO.getTID; pure x.toNat)
+        let drained ← lhAIO (lhTakeNatBatch qDrain 8)
+        let _ ← lhAIO (do let _ ← Mpsc.settleInFlight qDrain drained.length; pure ())
+        let inflight ← lhABase (Mpsc.inFlight qDrain)
+        lhAIO (lrec.put "drainAwait" (lhOwnerReadyText ready))
+        lhAIO (lrec.put "drainPostTid" (toString postTid))
+        lhAIO (lrec.put "drainDrained" (lhNatList drained))
+        lhAIO (lrec.put "drainInFlightAfter" (toString inflight.toNat))
+        lhAIO drainDone.signal
+      let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal drainOwnerAsync
+      lhWaitBounded "drain owner arm" 60000 (do return ← Mpsc.ownerArmed qDrain)
+      let drainOffer ← Mpsc.tryOffer qDrain (501 : Nat)
+      drainDone.wait
+      Sched.Executor.stop e
+      let stopAttach ← SharedWake.attach w
+      let wakeBeforeStopPush ← lhCountGet wakeCount
+      let (stopPush, stopPushDelta) ← do
+        match target3.ownerPush with
+        | some push =>
+            let before ← lhCountGet itemCount
+            let adm ← push (Task.Item.ofAction (lhCountInc itemCount))
+            let after ← lhCountGet itemCount
+            pure (lhAdmissionText adm, after - before)
+        | none => pure ("noPush", 999)
+      let wakeAfterStopPush ← lhCountGet wakeCount
+      let reg3Closed ← reg3.isClosed
+      lrec.put "mode" mode
+      lrec.put "handleWorker" (toString handleWorker)
+      lrec.put "invalidWorkerError" (lhExceptKind invalidWorkerRes)
+      lrec.put "ownAttach" (lhWakeAttachText attach1)
+      lrec.put "routeKind" (lhWakeRouteText rk1)
+      lrec.put "ownerWorker?" (lhNatOptText ow1)
+      lrec.put "matchOwn" (lhBoolText m0)
+      lrec.put "matchOtherWorker" (lhBoolText m1)
+      lrec.put "matchDecoy" (lhBoolText md0)
+      lrec.put "duplicateAttach" (lhWakeAttachText attachDup)
+      lrec.put "reg1Closed" (lhBoolText reg1Closed)
+      lrec.put "reattach" (lhWakeAttachText attach2)
+      lrec.put "reg2ClosedBefore" (lhBoolText reg2ClosedBefore)
+      lrec.put "staleAttach" (lhWakeAttachText staleAttach)
+      lrec.put "ownerTid" (toString ownerTid)
+      lrec.put "worker1Tid" (lhNatOptText worker1Tid?)
+      lrec.put "decoyTid" (toString decoyTid)
+      lrec.put "sigPollBefore" (toString sigPollBefore)
+      lrec.put "sigPollAfter" (toString sigPollAfter)
+      lrec.put "sigParked" (toString sigParked)
+      lrec.put "sigParkCount" (toString sigParkCount)
+      lrec.put "sigReadyTid" (toString (← lhCountGet sigReadyTidCell))
+      lrec.put "preOffer" (lhOfferText preOffer)
+      lrec.put "preArmedBefore" (lhBoolText preArmedBefore)
+      lrec.put "producerTid" (toString producerTid)
+      lrec.put "armArmedObserved" "true"
+      lrec.put "armArmedObserved2" (lhBoolText armArmedBefore2)
+      lrec.put "armOffer1" (lhOfferText armOffer1)
+      lrec.put "armOffer2" (lhOfferText armOffer2)
+      lrec.put "parkedBefore" (toString parkedBefore)
+      lrec.put "parkedAfter" (toString parkedAfter)
+      lrec.put "parkCountBefore" (toString preWakeSnap.parkCount)
+      lrec.put "parkCountAfter" (toString parkCountAfter)
+      lrec.put "unparkCountBefore" (toString preWakeSnap.unparkCount)
+      lrec.put "unparkCountAfter" (toString unparkCountAfter)
+      lrec.put "parkDelta" (toString (parkCountAfter - preWakeSnap.parkCount))
+      lrec.put "unparkDelta" (toString (unparkCountAfter - preWakeSnap.unparkCount))
+      lrec.put "pollCountBefore" (toString preWakeLoop.pollCount)
+      lrec.put "pollCountAfter" (toString pollCountAfter)
+      lrec.put "pollDelta" (toString (pollCountAfter - preWakeLoop.pollCount))
+      lrec.put "wakeCallsBefore" (toString wakeBefore)
+      lrec.put "wakeCallsAfter" (toString wakeAfter)
+      lrec.put "wakeCallsDelta" (toString (wakeAfter - wakeBefore))
+      lrec.put "closePush" closePush
+      lrec.put "closePushItemDelta" (toString closeItemDelta)
+      lrec.put "closePushWakeDelta" (toString (closeWakeAfter - closeWakeBefore))
+      lrec.put "fallbackItemDelta" (toString fallbackDelta)
+      lrec.put "reattachRoute" (lhWakeRouteText rk3)
+      lrec.put "reattachOwner" (lhNatOptText ow3)
+      lrec.put "reattachMatch" (lhBoolText m30)
+      lrec.put "reattachStale" (lhWakeAttachText stale2)
+      lrec.put "drainOffer" (lhOfferText drainOffer)
+      lrec.put "stopAttach" (lhWakeAttachText stopAttach)
+      lrec.put "stopPush" stopPush
+      lrec.put "stopPushItemDelta" (toString stopPushDelta)
+      lrec.put "stopPushWakeDelta" (toString (wakeAfterStopPush - wakeBeforeStopPush))
+      lrec.put "stopRegClosed" (lhBoolText reg3Closed)
+      let keys := [
+        "mode", "handleWorker", "invalidWorkerError", "ownAttach", "routeKind",
+        "ownerWorker?", "matchOwn", "matchOtherWorker", "matchDecoy", "duplicateAttach",
+        "reg1Closed", "reattach", "reg2ClosedBefore", "staleAttach", "ownerTid",
+        "worker1Tid", "decoyTid", "sigPollBefore", "sigPollAfter", "sigParked",
+        "sigParkCount", "sigReadyTid", "preOffer", "preArmedBefore", "prePreTid",
+        "prePostTid", "preAwait", "drainedPre", "preSettleCount", "preInFlightAfter",
+        "preDataAfter", "preWakeRefused", "producerTid", "armArmedObserved",
+        "armArmedObserved2", "armOffer1", "armOffer2", "armPreTid", "armPostTid",
+        "armAwait", "drainedArm", "armSettleCount", "armInFlightAfter", "armDataAfter",
+        "armWakeRefused", "armArmedAfter", "arm2PreTid", "arm2PostTid", "arm2Await",
+        "drainedArm2", "arm2SettleCount", "arm2InFlightAfter", "arm2DataAfter",
+        "arm2WakeRefused", "arm2ArmedAfter", "parkedBefore", "parkedAfter", "parkCountBefore",
+        "parkCountAfter", "unparkCountBefore", "unparkCountAfter", "parkDelta",
+        "unparkDelta", "pollCountBefore", "pollCountAfter", "pollDelta",
+        "wakeCallsBefore", "wakeCallsAfter", "wakeCallsDelta", "closePush",
+        "closePushItemDelta", "closePushWakeDelta", "fallbackItemDelta",
+        "reattachRoute", "reattachOwner", "reattachMatch", "reattachStale",
+        "drainOffer", "drainAwait", "drainPostTid", "drainDrained",
+        "drainInFlightAfter", "stopAttach", "stopPush", "stopPushItemDelta",
+        "stopPushWakeDelta", "stopRegClosed"]
+      let getv ← keys.mapM fun k => do pure (k, ← lrec.read k)
+      let get (k : String) : Option String :=
+        (getv.find? (fun kv => kv.1 == k)).map (·.2)
+      let eq (k want : String) : String × Bool := (k, get k == some want)
+      let eqField (k left right : String) : String × Bool :=
+        (k, match get left, get right with | some a, some b => a == b | _, _ => false)
+      let neField (k left right : String) : String × Bool :=
+        (k, match get left, get right with | some a, some b => a != b | _, _ => false)
+      let natField (k : String) : Option Nat := (get k).bind String.toNat?
+      let deltaMatches (k after before delta : String) : String × Bool :=
+        let ok := match natField after, natField before, natField delta with
+          | some a, some b, some d => a - b == d
+          | _, _, _ => false
+        (k, ok)
+      let checks := [
+        eq "mode" mode,
+        eq "handleWorker" "0",
+        eq "invalidWorkerError" "userError",
+        eq "ownAttach" "attached",
+        eq "routeKind" "shared",
+        eq "ownerWorker?" "some 0",
+        eq "matchOwn" "true",
+        eq "matchOtherWorker" "false",
+        eq "matchDecoy" "false",
+        eq "duplicateAttach" "refused:alreadyAttached",
+        eq "reg1Closed" "true",
+        eq "reattach" "attached",
+        eq "reg2ClosedBefore" "false",
+        eq "staleAttach" "refused:alreadyAttached",
+        eq "preOffer" "accepted",
+        eq "preArmedBefore" "false",
+        eq "preAwait" "work",
+        eq "drainedPre" "101",
+        eq "preSettleCount" "1",
+        eq "preInFlightAfter" "0",
+        eq "preDataAfter" "0",
+        eq "preWakeRefused" "0",
+        eqField "preOwnerMatchesOwnerTid" "prePreTid" "ownerTid",
+        eqField "preResumedMatchesOwnerTid" "prePostTid" "ownerTid",
+        eqField "preResumedMatchesPre" "prePostTid" "prePreTid",
+        eq "armArmedObserved" "true",
+        eq "armArmedObserved2" "true",
+        eq "armOffer1" "accepted",
+        eq "armOffer2" "accepted",
+        eq "armAwait" "work",
+        eq "drainedArm" "201",
+        eq "armSettleCount" "1",
+        eq "armInFlightAfter" "0",
+        eq "armDataAfter" "0",
+        eq "armWakeRefused" "0",
+        eq "armArmedAfter" "false",
+        eqField "armPreMatchesOwnerTid" "armPreTid" "ownerTid",
+        eqField "armPostMatchesOwnerTid" "armPostTid" "ownerTid",
+        eqField "armPreMatchesPost" "armPreTid" "armPostTid",
+        eq "arm2Await" "work",
+        eq "drainedArm2" "202",
+        eq "arm2SettleCount" "1",
+        eq "arm2InFlightAfter" "0",
+        eq "arm2DataAfter" "0",
+        eq "arm2WakeRefused" "0",
+        eq "arm2ArmedAfter" "false",
+        eqField "arm2PreMatchesOwnerTid" "arm2PreTid" "ownerTid",
+        eqField "arm2PostMatchesOwnerTid" "arm2PostTid" "ownerTid",
+        eqField "arm2PreMatchesPost" "arm2PreTid" "arm2PostTid",
+        neField "producerDistinctOwner" "producerTid" "ownerTid",
+        ("wakeCallsIncreased", wakeAfter > wakeBefore),
+        eq "closePush" "refused",
+        eq "closePushItemDelta" "0",
+        eq "closePushWakeDelta" "0",
+        eq "fallbackItemDelta" "0",
+        eq "reattachRoute" "shared",
+        eq "reattachOwner" "some 0",
+        eq "reattachMatch" "true",
+        eq "reattachStale" "refused:alreadyAttached",
+        eq "drainOffer" "accepted",
+        eq "drainAwait" "work",
+        eq "drainDrained" "501",
+        eq "drainInFlightAfter" "0",
+        eqField "drainPostMatchesOwnerTid" "drainPostTid" "ownerTid",
+        eq "stopAttach" "refused:stopped",
+        eq "stopPush" "refused",
+        eq "stopPushItemDelta" "0",
+        eq "stopPushWakeDelta" "0",
+        eq "stopRegClosed" "false",
+        neField "ownerDistinctDecoy" "ownerTid" "decoyTid"] ++
+        (if native then [
+          eq "sigParked" "0",
+          eq "sigParkCount" "0",
+          eqField "sigReadyMatchesOwnerTid" "sigReadyTid" "ownerTid",
+          ("sigPollAtLeastTwo", sigPollAfter >= sigPollBefore + 2),
+          eq "parkedBefore" "0",
+          eq "parkedAfter" "0",
+          eq "parkDelta" "0",
+          eq "unparkDelta" "0",
+          ("pollDeltaPositive", pollCountAfter > preWakeLoop.pollCount)]
+        else [
+          eq "worker1Tid" (lhNatOptText worker1Tid?),
+          ("ownerDistinctWorker1Numeric", match worker1Tid? with | some t => t != ownerTid | none => false),
+          ("worker1DistinctDecoyNumeric", match worker1Tid? with | some t => t != decoyTid | none => false),
+          ("parkedBeforePositive", parkedBefore > 0),
+          ("parkCountIncreased", parkCountAfter > preWakeSnap.parkCount),
+          ("unparkCountIncreased", unparkCountAfter > preWakeSnap.unparkCount),
+          ("parkDeltaPositive", parkCountAfter - preWakeSnap.parkCount > 0),
+          ("unparkDeltaPositive", unparkCountAfter - preWakeSnap.unparkCount > 0),
+          deltaMatches "parkDeltaMatches" "parkCountAfter" "parkCountBefore" "parkDelta",
+          deltaMatches "unparkDeltaMatches" "unparkCountAfter" "unparkCountBefore" "unparkDelta",
+          ("pollDeltaZero", pollCountAfter == preWakeLoop.pollCount)])
+      let code ← lhFinish caseName lrec keys checks
+      cleanup
+      pure code
+    catch err =>
+      cleanup
+      throw err
+
+private def lhOwnerIO {α : Type} (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+  match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let r ←
+        try
+          let v ← act
+          pure (Except.ok v)
+        catch e =>
+          pure (Except.error e)
+      resume (match r with
+        | .ok v => .value v
+        | .error e => .error e)) with
+  | .value v => pure v
+  | .error e => throw e
+  | .abort e => throw e
+
+private def lhAttemptRun {α : Type} (call : Runtime.Pinned (Except IO.Error α)) :
+    Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  Runtime.Pinned.handle (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+private def lhRunOutcomeText {α : Type} : Except IO.Error (Except IO.Error α) → String
+  | .ok (.ok _) => "ok"
+  | .ok (.error _) => "innerError"
+  | .error _ => "error"
+
+private def lhStartPinnedGroup (e : Runtime.Executor 256) (hooks : Runtime.Hooks)
+    (announced : IO.Promise (Except IO.Error Std.Net.SocketAddress))
+    (body : Runtime.PinnedConn → Runtime.Pinned Unit) :
+    IO (_root_.Task (Except IO.Error (Runtime.Carriers 256 × Except IO.Error Unit))) := do
+  let act : IO (Runtime.Carriers 256 × Except IO.Error Unit) := do
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      IO.Promise.resolve (.ok addr : Except IO.Error Std.Net.SocketAddress) announced
+    Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0) (some 1) true announce body
+  let t ← IO.asTask act _root_.Task.Priority.dedicated
+  pure t
+
+private def lhAwaitAnnounced (p : IO.Promise (Except IO.Error Std.Net.SocketAddress)) :
+    IO Std.Net.SocketAddress := do
+  match ← IO.wait p.result? with
+  | some (.ok addr) => pure addr
+  | some (.error err) => throw err
+  | none => throw (IO.userError "controls --lane-handoff: announce promise was dropped")
+
+private def lhConnectClient (addr : Std.Net.SocketAddress) :
+    IO (Except IO.Error Std.Async.TCP.Socket.Client) := do
+  try
+    let c ← Std.Async.Async.block do
+      let c ← Std.Async.TCP.Socket.Client.mk
+      c.connect addr
+      return c
+    pure (.ok c)
+  catch err =>
+    pure (.error err)
+
+private def laneHandoffAdapterPinned : IO UInt32 :=
+  lhWithCase "adapter-pinned" do
+    let caseName := "adapter-pinned"
+    lhStage caseName "start"
+    let lrec ← LhRec.new
+    let e0 ← Runtime.Executor.newMetered 256 2
+    let e1 ← Runtime.Executor.newMetered 256 2
+    let hooks0 ← Runtime.Hooks.new
+    let hooks1 ← Runtime.Hooks.new
+    let token0 := Sched.Executor.ownerToken e0
+    let token1 := Sched.Executor.ownerToken e1
+    let pcACell ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+    let reg2Cell ← Std.Mutex.new (none : Option WakeRegistration)
+    let qPreCell ← Std.Mutex.new (none : Option Mpsc)
+    let qArmCell ← Std.Mutex.new (none : Option Mpsc)
+    let qStopCell ← Std.Mutex.new (none : Option Mpsc)
+    let postCloseCounter ← Std.Mutex.new (0 : Nat)
+    let fallbackCounter ← Std.Mutex.new (0 : Nat)
+    let reg2PushCounter ← Std.Mutex.new (0 : Nat)
+    let stopPushCounter ← Std.Mutex.new (0 : Nat)
+    let evPcAStored ← LhEvent.new
+    let evOwnAttachDone ← LhEvent.new
+    let evWrongDone ← LhEvent.new
+    let evQPreReady ← LhEvent.new
+    let evPreOffered ← LhEvent.new
+    let evQArmReady ← LhEvent.new
+    let evArmDone1 ← LhEvent.new
+    let evArmDone2 ← LhEvent.new
+    let evQStopReady ← LhEvent.new
+    let evBodyADone ← LhEvent.new
+    let bodyA : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+      lhOwnerIO pc do
+        pcACell.atomically do set (some pc)
+        evPcAStored.signal
+      let attach0 ← Runtime.PinnedConn.attachWake pc
+      let some reg1 := (match attach0 with | .attached r => some r | _ => none)
+        | throw (IO.userError s!"adapter-pinned setup: own attach refused: {lhWakeAttachText attach0}")
+      let rk1 ← lhOwnerIO pc reg1.routeKind
+      let ow1 ← lhOwnerIO pc reg1.ownerWorker?
+      let m0 ← lhOwnerIO pc (reg1.matchesOwner token0 0)
+      let m1 ← lhOwnerIO pc (reg1.matchesOwner token0 1)
+      let m2 ← lhOwnerIO pc (reg1.matchesOwner token1 0)
+      let cl0 ← lhOwnerIO pc reg1.isClosed
+      lhOwnerIO pc do
+        lrec.put "ownAttach" (lhWakeAttachText attach0)
+        lrec.put "routeKind" (lhWakeRouteText rk1)
+        lrec.put "ownerWorker?" (lhNatOptText ow1)
+        lrec.put "matchOwn" (lhBoolText m0)
+        lrec.put "matchOtherWorker" (lhBoolText m1)
+        lrec.put "matchOtherExecutor" (lhBoolText m2)
+        lrec.put "isClosedBefore" (lhBoolText cl0)
+      let dup ← Runtime.PinnedConn.attachWake pc
+      lhOwnerIO pc (lrec.put "duplicateAttach" (lhWakeAttachText dup))
+      lhOwnerIO pc evOwnAttachDone.signal
+      lhOwnerIO pc evWrongDone.wait
+      lhOwnerIO pc (WakeRegistration.close reg1)
+      let clAfter ← lhOwnerIO pc reg1.isClosed
+      let (postClosePush, postCloseDelta) ← lhOwnerIO pc do
+        match reg1.target.ownerPush with
+        | some push =>
+            let before ← lhCountGet postCloseCounter
+            let adm ← push (Task.Item.ofAction (lhCountInc postCloseCounter))
+            let after ← lhCountGet postCloseCounter
+            pure (lhAdmissionText adm, after - before)
+        | none => pure ("noPush", 999)
+      let fallbackDelta ← lhOwnerIO pc do
+        let before ← lhCountGet fallbackCounter
+        reg1.target.fallback (Task.Item.ofAction (lhCountInc fallbackCounter))
+        let after ← lhCountGet fallbackCounter
+        pure (after - before)
+      lhOwnerIO pc do
+        lrec.put "isClosedAfter" (lhBoolText clAfter)
+        lrec.put "postClosePush" postClosePush
+        lrec.put "postCloseItemDelta" (toString postCloseDelta)
+        lrec.put "fallbackItemDelta" (toString fallbackDelta)
+      let attach2 ← Runtime.PinnedConn.attachWake pc
+      let some reg2 := (match attach2 with | .attached r => some r | _ => none)
+        | throw (IO.userError s!"adapter-pinned setup: reattach refused: {lhWakeAttachText attach2}")
+      let rk2 ← lhOwnerIO pc reg2.routeKind
+      let ow2 ← lhOwnerIO pc reg2.ownerWorker?
+      let m20 ← lhOwnerIO pc (reg2.matchesOwner token0 0)
+      let cl20 ← lhOwnerIO pc reg2.isClosed
+      lhOwnerIO pc do
+        lrec.put "reattach" (lhWakeAttachText attach2)
+        lrec.put "reattachRoute" (lhWakeRouteText rk2)
+        lrec.put "reattachOwner" (lhNatOptText ow2)
+        lrec.put "reattachMatch" (lhBoolText m20)
+        lrec.put "reg2ClosedBefore" (lhBoolText cl20)
+      lhOwnerIO pc (WakeRegistration.close reg1)
+      let staleAttach ← Runtime.PinnedConn.attachWake pc
+      lhOwnerIO pc (lrec.put "staleAttach" (lhWakeAttachText staleAttach))
+      let (reg2Push, reg2PushDeltaNow) ← lhOwnerIO pc do
+        match reg2.target.ownerPush with
+        | some push =>
+            let before ← lhCountGet reg2PushCounter
+            let adm ← push (Task.Item.ofAction (lhCountInc reg2PushCounter))
+            let after ← lhCountGet reg2PushCounter
+            pure (lhAdmissionText adm, after - before)
+        | none => pure ("noPush", 999)
+      lhOwnerIO pc do
+        lrec.put "reg2Push" reg2Push
+        lrec.put "reg2PushItemDelta" (toString reg2PushDeltaNow)
+        reg2Cell.atomically do set (some reg2)
+      let qPre ← lhOwnerIO pc (Mpsc.new 4 4)
+      lhOwnerIO pc (Mpsc.attachOwner qPre reg2.target)
+      lhOwnerIO pc do
+        qPreCell.atomically do set (some qPre)
+        evQPreReady.signal
+      lhOwnerIO pc evPreOffered.wait
+      let preBody : Runtime.PinnedConn → Task.EAsync IO.Error Unit := fun _ => do
+        let preTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let armedBefore ← lhEBase (Mpsc.ownerArmed qPre)
+        let ready ← Task.EAsync.ofAsync (Mpsc.awaitOwner qPre)
+        let postTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let drained ← lhEIO (lhTakeNatBatch qPre 8)
+        let _ ← lhEIO (do let _ ← Mpsc.settleInFlight qPre drained.length; pure ())
+        let inflight ← lhEBase (Mpsc.inFlight qPre)
+        let dc ← lhEBase (Mpsc.dataCount qPre)
+        let refused ← lhEBase (Mpsc.ownerWakeRefusedCount qPre)
+        lhEIO (lrec.put "prePreTid" (toString preTid))
+        lhEIO (lrec.put "prePostTid" (toString postTid))
+        lhEIO (lrec.put "preArmedBefore" (lhBoolText armedBefore))
+        lhEIO (lrec.put "preAwait" (lhOwnerReadyText ready))
+        lhEIO (lrec.put "drainedPre" (lhNatList drained))
+        lhEIO (lrec.put "preSettleCount" (toString drained.length))
+        lhEIO (lrec.put "preInFlightAfter" (toString inflight.toNat))
+        lhEIO (lrec.put "preDataAfter" (toString dc.toNat))
+        lhEIO (lrec.put "preWakeRefused" (toString refused.toNat))
+      let preRes ← lhAttemptRun ((Runtime.PinnedConn.route pc).run preBody)
+      lhOwnerIO pc (lrec.put "preRun" (lhRunOutcomeText preRes))
+      let qArm ← lhOwnerIO pc (Mpsc.new 8 4)
+      lhOwnerIO pc (Mpsc.attachOwner qArm reg2.target)
+      lhOwnerIO pc do
+        qArmCell.atomically do set (some qArm)
+        evQArmReady.signal
+      let armBody : Runtime.PinnedConn → Task.EAsync IO.Error Unit := fun _ => do
+        let preTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let ready ← Task.EAsync.ofAsync (Mpsc.awaitOwner qArm)
+        let postTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let drained ← lhEIO (lhTakeNatBatch qArm 8)
+        let _ ← lhEIO (do let _ ← Mpsc.settleInFlight qArm drained.length; pure ())
+        let inflight ← lhEBase (Mpsc.inFlight qArm)
+        let dc ← lhEBase (Mpsc.dataCount qArm)
+        let refused ← lhEBase (Mpsc.ownerWakeRefusedCount qArm)
+        let armedAfter ← lhEBase (Mpsc.ownerArmed qArm)
+        lhEIO (lrec.put "armPreTid" (toString preTid))
+        lhEIO (lrec.put "armPostTid" (toString postTid))
+        lhEIO (lrec.put "armAwait" (lhOwnerReadyText ready))
+        lhEIO (lrec.put "drainedArm" (lhNatList drained))
+        lhEIO (lrec.put "armSettleCount" (toString drained.length))
+        lhEIO (lrec.put "armInFlightAfter" (toString inflight.toNat))
+        lhEIO (lrec.put "armDataAfter" (toString dc.toNat))
+        lhEIO (lrec.put "armWakeRefused" (toString refused.toNat))
+        lhEIO (lrec.put "armArmedAfter" (lhBoolText armedAfter))
+        lhEIO evArmDone1.signal
+        let preTid2 ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let ready2 ← Task.EAsync.ofAsync (Mpsc.awaitOwner qArm)
+        let postTid2 ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let drained2 ← lhEIO (lhTakeNatBatch qArm 8)
+        let _ ← lhEIO (do let _ ← Mpsc.settleInFlight qArm drained2.length; pure ())
+        let inflight2 ← lhEBase (Mpsc.inFlight qArm)
+        let dc2 ← lhEBase (Mpsc.dataCount qArm)
+        let refused2 ← lhEBase (Mpsc.ownerWakeRefusedCount qArm)
+        let armedAfter2 ← lhEBase (Mpsc.ownerArmed qArm)
+        lhEIO (lrec.put "arm2PreTid" (toString preTid2))
+        lhEIO (lrec.put "arm2PostTid" (toString postTid2))
+        lhEIO (lrec.put "arm2Await" (lhOwnerReadyText ready2))
+        lhEIO (lrec.put "drainedArm2" (lhNatList drained2))
+        lhEIO (lrec.put "arm2SettleCount" (toString drained2.length))
+        lhEIO (lrec.put "arm2InFlightAfter" (toString inflight2.toNat))
+        lhEIO (lrec.put "arm2DataAfter" (toString dc2.toNat))
+        lhEIO (lrec.put "arm2WakeRefused" (toString refused2.toNat))
+        lhEIO (lrec.put "arm2ArmedAfter" (lhBoolText armedAfter2))
+        lhEIO evArmDone2.signal
+      let armRes ← lhAttemptRun ((Runtime.PinnedConn.route pc).run armBody)
+      lhOwnerIO pc (lrec.put "armRun" (lhRunOutcomeText armRes))
+      let qStop ← lhOwnerIO pc (Mpsc.new 4 4)
+      lhOwnerIO pc (Mpsc.attachOwner qStop reg2.target)
+      lhOwnerIO pc do
+        qStopCell.atomically do set (some qStop)
+        evQStopReady.signal
+      let stopBody : Runtime.PinnedConn → Task.EAsync IO.Error Unit := fun _ => do
+        let preTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        let ready ← Task.EAsync.ofAsync (Mpsc.awaitOwner qStop)
+        let postTid ← lhEIO (do let x ← IO.getTID; pure x.toNat)
+        lhEIO (lrec.put "refPreTid" (toString preTid))
+        lhEIO (lrec.put "refPostTid" (toString postTid))
+        lhEIO (lrec.put "refAwait" (lhOwnerReadyText ready))
+      let _ ← lhAttemptRun ((Runtime.PinnedConn.route pc).run stopBody)
+      let stopAttach ← Runtime.PinnedConn.attachWake pc
+      let (stopPush, stopPushDelta) ← lhOwnerIO pc do
+        match reg2.target.ownerPush with
+        | some push =>
+            let before ← lhCountGet stopPushCounter
+            let adm ← push (Task.Item.ofAction (lhCountInc stopPushCounter))
+            let after ← lhCountGet stopPushCounter
+            pure (lhAdmissionText adm, after - before)
+        | none => pure ("noPush", 999)
+      let reg2ClosedNow ← lhOwnerIO pc reg2.isClosed
+      lhOwnerIO pc do
+        lrec.put "stopAttach" (lhWakeAttachText stopAttach)
+        lrec.put "stopPush" stopPush
+        lrec.put "stopPushItemDelta" (toString stopPushDelta)
+        lrec.put "reg2ClosedAfterClose" (lhBoolText reg2ClosedNow)
+        evBodyADone.signal
+    let bodyB : Runtime.PinnedConn → Runtime.Pinned Unit := fun pcB => do
+      lhOwnerIO pcB evPcAStored.wait
+      let pcA? ← lhOwnerIO pcB (pcACell.atomically do pure (← get))
+      match pcA? with
+      | some pcA =>
+          let r ← Runtime.PinnedConn.attachWake pcA
+          lhOwnerIO pcB (lrec.put "wrongOwnerRefusal" (lhWakeAttachText r))
+      | none =>
+          lhOwnerIO pcB (lrec.put "wrongOwnerRefusal" "missing")
+      lhOwnerIO pcB evWrongDone.signal
+    let annA ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+    let annB ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+    let taskA ← lhStartPinnedGroup e0 hooks0 annA bodyA
+    let taskB ← lhStartPinnedGroup e1 hooks1 annB bodyB
+    let addrA ← lhAwaitAnnounced annA
+    let addrB ← lhAwaitAnnounced annB
+    let clientA ← lhConnectClient addrA
+    let some cA := (match clientA with | .ok c => some c | .error _ => none)
+      | throw (IO.userError s!"adapter-pinned setup: client A connect failed: {lhExceptKind clientA}")
+    let clientB ← lhConnectClient addrB
+    let some cB := (match clientB with | .ok c => some c | .error _ => none)
+      | throw (IO.userError s!"adapter-pinned setup: client B connect failed: {lhExceptKind clientB}")
+    let _keepClients := [cA, cB]
+    evPcAStored.wait
+    evOwnAttachDone.wait
+    evWrongDone.wait
+    evQPreReady.wait
+    let some qPre := (← qPreCell.atomically do pure (← get))
+      | throw (IO.userError "adapter-pinned setup: qPre not published")
+    let preOffer ← Mpsc.tryOffer qPre (101 : Nat)
+    lrec.put "preOffer" (lhOfferText preOffer)
+    evPreOffered.signal
+    evQArmReady.wait
+    let some qArm := (← qArmCell.atomically do pure (← get))
+      | throw (IO.userError "adapter-pinned setup: qArm not published")
+    lhWaitBounded "pinned first owner armed" 60000 (do return ← Mpsc.ownerArmed qArm)
+    lrec.put "armArmedObserved" "true"
+    let producerTid ← do let t ← IO.getTID; pure t.toNat
+    lrec.put "producerTid" (toString producerTid)
+    let armOffer1 ← Mpsc.tryOffer qArm (201 : Nat)
+    lrec.put "armOffer1" (lhOfferText armOffer1)
+    evArmDone1.wait
+    lhWaitBounded "pinned second owner armed" 60000 (do return ← Mpsc.ownerArmed qArm)
+    lrec.put "armArmedObserved2" "true"
+    let armOffer2 ← Mpsc.tryOffer qArm (202 : Nat)
+    lrec.put "armOffer2" (lhOfferText armOffer2)
+    evArmDone2.wait
+    evQStopReady.wait
+    let some qStop := (← qStopCell.atomically do pure (← get))
+      | throw (IO.userError "adapter-pinned setup: qStop not published")
+    let some reg2 := (← reg2Cell.atomically do pure (← get))
+      | throw (IO.userError "adapter-pinned setup: reg2 not published")
+    lhWaitBounded "pinned stop owner armed" 60000 (do return ← Mpsc.ownerArmed qStop)
+    lrec.put "refArmedObserved" "true"
+    let refusedBefore ← Mpsc.ownerWakeRefusedCount qStop
+    WakeRegistration.close reg2
+    let refOffer ← Mpsc.tryOffer qStop (301 : Nat)
+    let refusedCount ← Mpsc.ownerWakeRefusedCount qStop
+    lrec.put "refOffer" (lhOfferText refOffer)
+    lrec.put "refusedBefore" (toString refusedBefore.toNat)
+    lrec.put "refusedCount" (toString refusedCount.toNat)
+    Sched.Executor.stop e0
+    evBodyADone.wait
+    let reg2PushSeen ← lhPollBounded 60000 (do return (← lhCountGet reg2PushCounter) > 0)
+    let outcomeA ← IO.wait taskA
+    let outcomeB ← IO.wait taskB
+    let routeText {α : Type} (r : Except IO.Error (Runtime.Carriers 256 × Except IO.Error α)) : String :=
+      match r with
+      | .ok (_, .ok _) => "ok"
+      | .ok (_, .error _) => "innerError"
+      | .error _ => "error"
+    lrec.put "routeA" (routeText outcomeA)
+    lrec.put "routeB" (routeText outcomeB)
+    lrec.put "reg2PushSeen" (lhBoolText reg2PushSeen)
+    lrec.put "reg2PushItemFinal" (toString (← lhCountGet reg2PushCounter))
+    lrec.put "postCloseItemFinal" (toString (← lhCountGet postCloseCounter))
+    lrec.put "fallbackItemFinal" (toString (← lhCountGet fallbackCounter))
+    lrec.put "stopPushItemFinal" (toString (← lhCountGet stopPushCounter))
+    let keys := [
+      "ownAttach", "wrongOwnerRefusal", "duplicateAttach", "routeKind", "ownerWorker?",
+      "matchOwn", "matchOtherWorker", "matchOtherExecutor", "isClosedBefore",
+      "isClosedAfter", "postClosePush", "postCloseItemDelta", "fallbackItemDelta",
+      "reattach", "reattachRoute", "reattachOwner", "reattachMatch",
+      "reg2ClosedBefore", "staleAttach", "reg2Push", "reg2PushItemDelta",
+      "preOffer", "preArmedBefore", "prePreTid", "prePostTid", "producerTid",
+      "preAwait", "drainedPre", "preSettleCount", "preInFlightAfter",
+      "preDataAfter", "preWakeRefused", "preRun", "armArmedObserved",
+      "armArmedObserved2", "armOffer1", "armOffer2", "armPreTid", "armPostTid",
+      "armAwait", "drainedArm", "armSettleCount", "armInFlightAfter",
+      "armDataAfter", "armWakeRefused", "armArmedAfter", "arm2PreTid",
+      "arm2PostTid", "arm2Await", "drainedArm2", "arm2SettleCount",
+      "arm2InFlightAfter", "arm2DataAfter", "arm2WakeRefused", "arm2ArmedAfter",
+      "armRun", "refArmedObserved", "refOffer", "refusedBefore",
+      "refusedCount", "refPreTid", "refPostTid", "refAwait",
+      "stopAttach", "stopPush", "stopPushItemDelta", "reg2ClosedAfterClose",
+      "routeA", "routeB", "reg2PushSeen", "reg2PushItemFinal", "postCloseItemFinal",
+      "fallbackItemFinal", "stopPushItemFinal"]
+    let getv ← keys.mapM fun k => do pure (k, ← lrec.read k)
+    let get (k : String) : Option String :=
+      (getv.find? (fun kv => kv.1 == k)).map (·.2)
+    let eq (k want : String) : String × Bool := (k, get k == some want)
+    let eqField (k left right : String) : String × Bool :=
+      (k, match get left, get right with | some a, some b => a == b | _, _ => false)
+    let neField (k left right : String) : String × Bool :=
+      (k, match get left, get right with | some a, some b => a != b | _, _ => false)
+    let checks := [
+      eq "ownAttach" "attached",
+      eq "wrongOwnerRefusal" "refused:wrongOwner",
+      eq "duplicateAttach" "refused:alreadyAttached",
+      eq "routeKind" "pinned",
+      eq "ownerWorker?" "some 0",
+      eq "matchOwn" "true",
+      eq "matchOtherWorker" "false",
+      eq "matchOtherExecutor" "false",
+      eq "isClosedBefore" "false",
+      eq "isClosedAfter" "true",
+      eq "postClosePush" "refused",
+      eq "postCloseItemDelta" "0",
+      eq "fallbackItemDelta" "0",
+      eq "reattach" "attached",
+      eq "reattachRoute" "pinned",
+      eq "reattachOwner" "some 0",
+      eq "reattachMatch" "true",
+      eq "reg2ClosedBefore" "false",
+      eq "staleAttach" "refused:alreadyAttached",
+      eq "reg2Push" "accepted",
+      eq "preOffer" "accepted",
+      eq "preArmedBefore" "false",
+      eqField "prePreMatchesPost" "prePreTid" "prePostTid",
+      neField "producerDistinctOwner" "producerTid" "prePreTid",
+      eq "preAwait" "work",
+      eq "drainedPre" "101",
+      eq "preSettleCount" "1",
+      eq "preInFlightAfter" "0",
+      eq "preDataAfter" "0",
+      eq "preWakeRefused" "0",
+      eq "preRun" "ok",
+      eq "armArmedObserved" "true",
+      eq "armArmedObserved2" "true",
+      eq "armOffer1" "accepted",
+      eq "armOffer2" "accepted",
+      eqField "armPreMatchesPost" "armPreTid" "armPostTid",
+      eqField "armPreMatchesPre" "armPreTid" "prePreTid",
+      eq "armAwait" "work",
+      eq "drainedArm" "201",
+      eq "armSettleCount" "1",
+      eq "armInFlightAfter" "0",
+      eq "armDataAfter" "0",
+      eq "armWakeRefused" "0",
+      eq "armArmedAfter" "false",
+      eqField "arm2PreMatchesPost" "arm2PreTid" "arm2PostTid",
+      eqField "arm2PreMatchesPre" "arm2PreTid" "prePreTid",
+      eq "arm2Await" "work",
+      eq "drainedArm2" "202",
+      eq "arm2SettleCount" "1",
+      eq "arm2InFlightAfter" "0",
+      eq "arm2DataAfter" "0",
+      eq "arm2WakeRefused" "0",
+      eq "arm2ArmedAfter" "false",
+      eq "armRun" "ok",
+      eq "refArmedObserved" "true",
+      eq "refOffer" "accepted",
+      eq "refusedBefore" "0",
+      eq "refusedCount" "1",
+      eq "refAwait" "closed",
+      eq "stopAttach" "refused:stopped",
+      eq "stopPush" "refused",
+      eq "stopPushItemDelta" "0",
+      eq "reg2ClosedAfterClose" "true",
+      eq "routeA" "ok",
+      eq "routeB" "ok",
+      eq "reg2PushSeen" "true",
+      eq "reg2PushItemFinal" "1",
+      eq "postCloseItemFinal" "0",
+      eq "fallbackItemFinal" "0",
+      eq "stopPushItemFinal" "0"]
+    lhFinish caseName lrec keys checks
+
+private def laneHandoffMode (rest : List String) : IO UInt32 := do
+  let cases := [
+    "spsc-ownership", "spsc-fifo-backpressure", "spsc-arm-wake", "spsc-close-cancel",
+    "mpsc-attach-owner", "mpsc-fifo-backpressure", "mpsc-producer-park-cancel",
+    "mpsc-control-priority", "mpsc-seal-finish-drain", "adapter-pinned",
+    "adapter-external", "adapter-shared-scheduler", "adapter-shared-native-poll"]
+  match rest.head?.getD "" with
+  | "" | "list" | "help" =>
+      IO.println s!"lane-handoff cases: {String.intercalate ", " cases}"
+      return 0
+  | "spsc-ownership" => return ← laneHandoffSpscOwnership
+  | "spsc-fifo-backpressure" => return ← laneHandoffSpscFifoBackpressure
+  | "spsc-arm-wake" => return ← laneHandoffSpscArmWake
+  | "spsc-close-cancel" => return ← laneHandoffSpscCloseCancel
+  | "mpsc-attach-owner" => return ← laneHandoffMpscAttachOwner
+  | "mpsc-fifo-backpressure" => return ← laneHandoffMpscFifoBackpressure
+  | "mpsc-producer-park-cancel" => return ← laneHandoffMpscProducerParkCancel
+  | "mpsc-control-priority" => return ← laneHandoffMpscControlPriority
+  | "mpsc-seal-finish-drain" => return ← laneHandoffMpscSealFinishDrain
+  | "adapter-external" => return ← laneHandoffAdapterExternal
+  | "adapter-shared-scheduler" => return ← laneHandoffAdapterShared "adapter-shared-scheduler" "scheduler" false
+  | "adapter-shared-native-poll" => return ← laneHandoffAdapterShared "adapter-shared-native-poll" "native" true
+  | "adapter-pinned" => return ← laneHandoffAdapterPinned
+  | other =>
+      IO.eprintln s!"controls --lane-handoff: unknown case '{other}'; cases: {String.intercalate ", " cases}"
+      return 2
+
+end LaneHandoffControls
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -18771,6 +22059,7 @@ def runMode (args : List String) : IO UInt32 := do
         return 2
   | "--refusal-message" :: rest =>
     return ← refusalMessageMode rest
+  | "--lane-handoff" :: rest => return ← laneHandoffMode rest
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1

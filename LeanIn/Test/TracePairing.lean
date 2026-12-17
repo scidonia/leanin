@@ -649,8 +649,8 @@ def describeError (e : IO.Error) : String := ioErrorMessage e
 hand-written reference CPS body over one shared scripted in-process effect. Each side prints identical
 `shape-step|name=<shape>|step=<label>|value=<v>` lines and ends with an identical
 `shape-summary|name=<shape>|arms=<n>` line; nothing reads a live clock, spawns a process, or reaches the
-network. The finalizer compiled side is a hand-written machine-shaped stand-in for the M3 target because the
-compiler has no finalizer/finally source syntax at this base. -/
+network. The finalizer compiled side is a real compiled `async def` with a top-level `finally do`
+finalizer, paired against its hand-written reference CPS form. -/
 namespace Shapes
 
 /-- Which side of one shape pair to run. -/
@@ -861,7 +861,7 @@ def shapeFinalizerFinRef (rec : Recorder) (label : String) : LeanIn.Task.Async U
 
 /-- Finalizer reference CPS: drives the success path and the typed-raise path through
 `Task.Async.«finally»`, printing the result line and the preserved error line with the same step protocol as
-the machine stand-in. -/
+the compiled finalizer machine. -/
 def shapeFinalizerRef (rec : Recorder) : LeanIn.Task.EAsync IO.Error Unit := do
   let okOutcome ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.«finally» (shapeFinalizerBodyRef rec) (shapeFinalizerFinRef rec "fin-ok"))
@@ -886,44 +886,22 @@ def shapeTimerRef (rec : Recorder) (clock : LeanIn.Runtime.Clock) :
   let _post : String ← LeanIn.Task.EAsync.ofAsync (scripted rec "post" "done")
   return ()
 
-/-! ### Finalizer machine-shaped stand-in (M3 target) -/
+/-! ### Compiled finalizer machine -/
 
-/-! Hand-written machine-shaped stand-in for the finalizer shape's compiled side. The compiler has no
-finalizer/finally source syntax at this base, so this is explicitly not compiler output: it mirrors the
-state/step/run and `CompletionOf` shape a generated machine uses, running the body arm then the finalizer arm
-in the same order as `Task.Async.«finally»`. A generated finalizer remains planned. -/
-namespace ShapeFinalizerMachine
-
-/-- The stand-in's two machine states: body, then finalizer. -/
-inductive State where
-  | body (rec : Recorder) (raise : Bool)
-  | finalize (rec : Recorder) (raise : Bool)
-
-/-- Run one state: the scripted body arm then the scripted finalizer arm, ending through the completion. -/
-partial def step (c : Unit) (st : State)
-    (done : LeanIn.Async.CompletionOf IO.Error Unit) : IO Unit := do
-  match st with
-  | .body rec raise =>
-      if raise then
-        let _ ← scriptedIO rec "body-raise" "raise"
-        step c (.finalize rec raise) done
-      else
-        let _ ← scriptedIO rec "body-ok" "ok"
-        step c (.finalize rec raise) done
-  | .finalize rec raise =>
-      if raise then
-        let _ ← scriptedIO rec "fin-raise" "ok"
-        done.fail (IO.userError "finalizer-raise-boom")
-      else
-        let _ ← scriptedIO rec "fin-ok" "ok"
-        done.done ()
-
-/-- Run the stand-in from its body state with the caller's completion. -/
-def run (rec : Recorder) (raise : Bool)
-    (done : LeanIn.Async.CompletionOf IO.Error Unit) : IO Unit :=
-  step () (.body rec raise) done
-
-end ShapeFinalizerMachine
+/-- Finalizer shape compiled side: a real compiled `async def` with a top-level `finally do` finalizer.
+The authored `raise` parameter selects the body arm and `finLabel` carries the finalizer's traced label;
+the finalizer captures the recorder and label and runs after the body's value or typed failure. -/
+async def shapeFinalizer (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : Recorder) (raise : Bool) (finLabel : String) : Unit := do
+  finally do
+    let _fin : String := await (LeanIn.Async.awaitOp push (scripted rec finLabel "ok"))
+    return ()
+  if raise then
+    let _body : String := await (LeanIn.Async.awaitOp push (scripted rec "body-raise" "raise"))
+    throw (IO.userError "finalizer-raise-boom")
+  else
+    let _body : String := await (LeanIn.Async.awaitOp push (scripted rec "body-ok" "ok"))
+    return ()
 
 /-! ### Drivers -/
 
@@ -949,21 +927,17 @@ private def runTimer {α : Type}
   | .ok v => pure v
   | .error err => throw (IO.userError s!"tracePair shape: {ioErrorMessage err}")
 
-/-- Drive the finalizer stand-in's both paths on one executor: success then typed raise, printing the result
-and preserved-error lines through the shared recorder. -/
+/-- Drive the compiled finalizer machine's both paths on one executor: success then typed raise, printing
+the result and preserved-error lines through the shared recorder. -/
 private def runFinalizerCompiled (rec : Recorder) : IO Unit := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let runPath (raise : Bool) : IO (Except IO.Error Unit) := do
-    let prog : LeanIn.Task.EAsync IO.Error Unit :=
-      ⟨fun k ctx =>
-        ShapeFinalizerMachine.run rec raise
-          { done := fun () => k (.ok ()) ctx
-            fail := fun err => k (.error err) ctx }⟩
-    LeanIn.Runtime.run e prog
-  match ← runPath false with
+  let push := LeanIn.Runtime.sharedPush e
+  let runPath (raise : Bool) (finLabel : String) : IO (Except IO.Error Unit) :=
+    LeanIn.Runtime.run e (shapeFinalizer () push rec raise finLabel)
+  match ← runPath false "fin-ok" with
   | .ok () => rec.line "result" "ok"
   | .error err => rec.line "error" (ioErrorMessage err)
-  match ← runPath true with
+  match ← runPath true "fin-raise" with
   | .ok () => rec.line "result" "ok"
   | .error err => rec.line "error" (ioErrorMessage err)
 
