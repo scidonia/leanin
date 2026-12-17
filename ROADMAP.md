@@ -670,7 +670,32 @@ and no automated benchmark cadence is introduced.
         "docs/PERFORMANCE subsection added; B213/B222 historical records unchanged; worker deleted after campaign"
       ],
       "commit": "bench: measure fixed-worker 0.22 echo and executor comparison"
-    }
-  ]
+},
+{
+"id": "H231",
+"title": "Isolate and address h2-serve-4 throughput regression (#231)",
+"outcome": "The h2-serve-4 paired ~44% throughput drop between v0.20.0 interim retention and v0.21.0 machine-line awaits is isolated or bounded using sc-http-lean #123's bisect and LeanIn-side route analysis; if the P217 ownerPush owner-lane awaited-completion route is responsible, an optimized or corrected route lands in 0.22 preserving the #217 owner-lane correctness guarantee and PA1-PA4, with paired measurement evidence; if another v0.21 pin-bump change is responsible, the evidence and narrowed disposition are recorded. No blind revert of #217.",
+"dependsOn": [],
+"ownedPaths": [
+"LeanIn/Runtime/Io.lean",
+"LeanIn/Runtime/Net.lean",
+"LeanIn/Sched/Executor.lean",
+"LeanIn/Task/Basic.lean",
+"tests/pinned-await-owner-contract.md",
+"tests/pinned-await-owner-contract.sh"
+],
+"overlap": "advisory",
+"order": 14,
+"overlapNote": "Runtime awaited-route surfaces; disjoint from M227/R228/C23x files except possible shared runtime review; coordinate with sc-http-lean #123 and #231 evidence.",
+"profile": "Standard",
+"workflow": "build-first",
+"evidence": [
+"isolation evidence from #123 or a bounded LeanIn-side variant separates P217 ownerPush routing from other v0.21 pin-bump changes",
+"if ownerPush is responsible, focused owner-lane/PA1-PA4 contracts stay green and paired h2-serve-4 throughput/p50/p99 evidence is recorded",
+"if another cause is identified, the narrowed disposition and any follow-up issue are recorded; no blind revert of #217"
+],
+"commit": "runtime: isolate and address h2-serve-4 awaited-route regression"
+}
+]
 }
 ```
