@@ -206,8 +206,10 @@ unpinned accepted connection on worker `1`'s carrier with the same `Conn.servePi
 
 **Then:** `pinnedConnect` reports `ok`; `servePinnedBornPinned` reports `refused` and `refusalText` binds the
 already-pinned phrase `constructed on a pinned owner route` (the full voice
-`Conn.servePinned: the connection was constructed on a pinned owner route (a group listener or a pinned connect),
-so this wrapper does not install its owner route`); `unpinnedEcho` reports `ok`, with `replyHex` nonempty,
+`Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or
+a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener,
+pinned-connect and born-pinned stdio connections through their existing serving route instead`); `unpinnedEcho`
+reports `ok`, with `replyHex` nonempty,
 `replyLen` derived from `replyHex`, and `replyHex` equal byte-for-byte to the echo peer's `sentHex` field (the
 peer's received hex equals its sent hex); and `servePinnedUnpinned` reports `ok` for the fresh unpinned accepted
 connection served directly from its accepting carrier. A record carrying a `failure` field, a born-pinned serve
@@ -286,15 +288,19 @@ their attempts while the owner body stays open.
 
 **Then (parsed fields):** `ownerEcho=ok` with the echo hex bound to the peer's sent bytes; `offWorkerRead=refused`
 with a refusal text that is the exact landed sentence
-`PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)` — the
-direct operation's voice, which is itself the evidence that the record's field adds no rule; the parsed attempt
-index binds `offWorkerLane` (`1`) and the parsed owner binds `ownerWorker` (`0`); `offExecWrite=refused` with the
-exact sentence `PinnedConn.send: the step is firing on worker 0, not the owner worker 0 (or it is on another
-executor)`, whose parsed attempt index (`0`) numerically equals `ownerWorker` yet is refused — the two-key
-(token + index) distinction `laneOwns` enforces; the driver derives a `case` field from the refusal text
-(`case=worker` for both attempts) and the fixture asserts `case=worker`, distinguishing the **absent-firing-identity**
-case from the **different-worker/executor** case on parsed record fields — the whole-sentence parser rejects the
-rule's other arm (`…the step carries no current firing identity, so the owner lane cannot be checked`), and the
+`PinnedConn.recv: the step is firing on worker 1, not the connection's owner worker 0 (or it is on another
+executor); run the operation on the connection's owner lane (for cross-carrier cancellation use
+Pinned.cancelShared)` — the direct operation's voice, which is itself the evidence that the record's field adds
+no rule; the parsed attempt index binds `offWorkerLane` (`1`) and the parsed owner binds `ownerWorker` (`0`);
+`offExecWrite=refused` with the exact sentence `PinnedConn.send: the step is firing on worker 0, not the
+connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for
+cross-carrier cancellation use Pinned.cancelShared)`, whose parsed attempt index (`0`) numerically equals
+`ownerWorker` yet is refused — the two-key (token + index) distinction `laneOwns` enforces; the driver derives a
+`case` field from the refusal text (`case=worker` for both attempts) and the fixture asserts `case=worker`,
+distinguishing the **absent-firing-identity** case from the **different-worker/executor** case on parsed record
+fields — the whole-sentence parser rejects the rule's other arm (`…the step carries no current firing identity, so
+the connection's owner lane cannot be checked; run the operation from a pinned body on the connection's owner
+lane`), and the
 same-run synthetic control proves that rejection live. A `failure` field, a successful off-lane call, a refusal in the
 `none`-arm voice, or a parsed index that does not bind the declared lanes fails.
 

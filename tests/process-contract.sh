@@ -1100,7 +1100,7 @@ pp1() {
   bound_field res result "$rec" "PP1 no-capability refusal"
   bound_field message message "$rec" "PP1 no-capability refusal"
   [ "$res" = refused ] || then_failed "PP1: the no-capability attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop" ] ||
     then_failed "PP1: the no-capability refusal wording was [$message]"
 
   rec="$(single_line "$out" "process|spawn|route=pinned|case=no-carrier-loop|" PP1)"
@@ -1109,7 +1109,7 @@ pp1() {
   bound_field res result "$rec" "PP1 no-carrier-loop refusal"
   bound_field message message "$rec" "PP1 no-carrier-loop refusal"
   [ "$res" = refused ] || then_failed "PP1: the no-carrier-loop attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier loop" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn" ] ||
     then_failed "PP1: the no-carrier-loop refusal wording was [$message]"
 
   rec="$(single_line "$out" "process|pump|case=no-carrier-loop|" PP1)"
@@ -1207,7 +1207,7 @@ pp1b() {
   bound_field message message "$rec" "PP1B off-owner refusal"
   [ "$res" = refused ] ||
     then_failed "PP1B: the off-owner send was not refused: $rec"
-  expected="Io.Conn.send: the step is firing on worker 1, not the owner worker $owner_lane (or it is on another executor)"
+  expected="Io.Conn.send: the step is firing on worker 1, not the connection's owner worker $owner_lane (or it is on another executor); run the operation on the connection's owner lane"
   [ "$message" = "$expected" ] ||
     then_failed "PP1B: the off-owner refusal was [$message] rather than [$expected]"
 
@@ -1605,7 +1605,7 @@ pp3() {
   bound_field message message "$rec" "PP3 born-pinned serve"
   [ "$res" = refused ] ||
     then_failed "PP3: serving a born-pinned end was not refused: $rec"
-  [ "$message" = "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route" ] ||
+  [ "$message" = "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead" ] ||
     then_failed "PP3: the born-pinned refusal wording was [$message]"
   if grep -q -E '^process\|stdio\|route=pinned\|case=pinned-refusal\|op=(write|bytes)\|' "$out"; then
     then_failed "PP3: a body byte record appeared after the refused born-pinned serve: $(cat "$out")"
@@ -1646,7 +1646,7 @@ pp3() {
   bound_field message message "$rec" "PP3 default-route serve"
   [ "$res" = refused ] ||
     then_failed "PP3: serving a default-route end was not refused: $rec"
-  [ "$message" = "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to" ] ||
+  [ "$message" = "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to; serve only a connection accepted on a carrier loop (or use the runtime client route for a connected handle)" ] ||
     then_failed "PP3: the default-route refusal wording was [$message]"
   if grep -q -E '^process\|stdio\|route=default\|case=default-unpromoted\|op=(write|bytes)\|' "$out"; then
     then_failed "PP3: a body byte record appeared after the refused default-route serve: $(cat "$out")"
@@ -2165,7 +2165,7 @@ ss4() {
   bound_field message message "$rec" "SS4 no-carrier-loop refusal"
   [ "$res" = refused ] ||
     then_failed "SS4: the loop-less pinned attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier loop" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn" ] ||
     then_failed "SS4: the loop-less refusal wording was [$message]"
 
   ctrl_spawns="$(ss4_spawn_records "$out" body)"

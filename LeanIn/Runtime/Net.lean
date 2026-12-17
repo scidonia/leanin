@@ -217,8 +217,9 @@ def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn
 /-- **The process's own standard output as an async connection.** The first awaiting call adopts descriptor `1`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -229,7 +230,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
@@ -237,8 +238,9 @@ def selfStdout : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard input as an async connection.** The first awaiting call adopts descriptor `0`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -247,7 +249,7 @@ performs no adoption at all.
 whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
 connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
 queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
-rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdin : Task.EAsync IO.Error Conn :=
   Io.selfStdinEntry
@@ -255,8 +257,9 @@ def selfStdin : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard error as an async connection.** The first awaiting call adopts descriptor `2`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -267,7 +270,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the affinity voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry
@@ -289,11 +292,106 @@ redial. The route adds no select set, timer arm or wake primitive: the body park
 `PinnedConn` operations.
 -/
 
+/-- The refusal a pinned waiter reports when the connection owner's executor closed before the awaited work
+settled. -/
+def pinnedClosedMessage : String :=
+  "Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle"
+
+/-- The refusal a pinned finalizer reports when the owner's executor stopped admitting work before it started. -/
+def pinnedFinallyRefusedMessage : String :=
+  "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start; the finalizer was not enqueued; run the finalizer while the owner admits pinned work or account the cleanup on a live owner lane"
+
+/-- The refusal `Pinned.placeOn` reports when the target lane stopped admitting pinned work. -/
+def placeOnRefusedMessage (worker : Nat) : String :=
+  s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement because its executor stopped accepting pinned work; the placement was not enqueued; use PlacementPolicy.rerouteShared to deliver the body through the calling step's shared route, or place work while the executor admits pinned work"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's executor refused the request's enqueue. -/
+def pinnedCancelSharedNoAdmissionMessage : String :=
+  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request was enqueued; the cancellation was not delivered; request cancellation from the target's live owner lane before the executor stops"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's route is no longer available. -/
+def pinnedCancelSharedNoRouteMessage : String :=
+  "Pinned.cancelShared: the target owner's route is no longer available, so the cancellation was not enqueued; cancel from the target's owning executor while its route is live"
+
+/-- The owner check refusal when the calling step carries no current firing identity. -/
+def connectPinnedOwnerNoIdentityMessage (q : String) : String :=
+  s!"{q}: the calling step carries no current firing identity, so the connect's owner cannot be checked; call it from a runtime step on an executor lane"
+
+/-- The owner check refusal when the calling step fires on a different executor than the one supplied. -/
+def connectPinnedOwnerWrongExecutorMessage (q : String) : String :=
+  s!"{q}: the calling step fires on a different executor than the one given; an equal worker index is not ownership; pass the executor that owns the calling lane"
+
+/-- The owner check refusal when the calling thread is not registered as the supplied executor's lane. -/
+def connectPinnedOwnerNotRegisteredMessage (q : String) : String :=
+  s!"{q}: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified; call from a running carrier lane or Runtime.withCarrierLoop with Runtime.runOn"
+
+/-- The owner check refusal when the returned connection identity does not name the calling step's lane. -/
+def connectPinnedOwnerIdentityMismatchMessage (q : String) : String :=
+  s!"{q}: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership; call the connect on the lane that owns it"
+
+/-- The pinned owner-guard refusal when the calling step carries no current firing identity. -/
+def laneOwnerNoIdentityMessage (what : String) : String :=
+  s!"{what}: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation from a pinned body on the connection's owner lane"
+
+/-- The pinned owner-guard refusal when the calling step fires on a worker other than the connection's owner
+worker (or another executor). -/
+def laneOwnerWrongWorkerMessage (what : String) (firing owner : Nat) : String :=
+  s!"{what}: the step is firing on worker {firing}, not the connection's owner worker {owner} (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
+
+/-- The `Conn.servePinned` refusal when the connection was constructed on a pinned owner route. -/
+def servePinnedPinnedRouteMessage : String :=
+  "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead"
+
+/-- The `Conn.servePinned` refusal when the calling step carries no current firing identity. -/
+def servePinnedNoIdentityMessage : String :=
+  "Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked; call it from the accepting carrier's lane"
+
+/-- The `Conn.servePinned` refusal when the calling step fires on a different executor than the one given. -/
+def servePinnedWrongExecutorMessage : String :=
+  "Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership; call it with the executor that owns the calling lane"
+
+/-- The `Conn.servePinned` refusal when the calling thread is not registered as the supplied executor's lane. -/
+def servePinnedNotRegisteredMessage : String :=
+  "Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified; call it from a thread registered as the supplied executor's carrier lane"
+
+/-- The `Conn.servePinned` refusal when the connection was not accepted on a carrier loop. -/
+def servePinnedNotAcceptedMessage : String :=
+  "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to; serve only a connection accepted on a carrier loop (or use the runtime client route for a connected handle)"
+
+/-- The `Conn.servePinned` refusal when the calling thread is not the connection's current owner thread. -/
+def servePinnedOwnerThreadMessage (acceptingThread here : Nat) : String :=
+  s!"Conn.servePinned: the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the connection's current owner may pin it; call Conn.servePinned on the connection's current owner thread"
+
+/-- The `Conn.servePinned` refusal when the connection already has a delivery route installed. -/
+def servePinnedAlreadyServedMessage (err : String) : String :=
+  s!"Conn.servePinned: the connection already has a delivery route installed, so it was already served: {err}; serve each connection once on its current owner route"
+
+/-- The `Runtime.serveShared` refusal when the serving owner's executor closed admission before the accepted body
+could be registered. -/
+def serveSharedUnregisteredMessage : String :=
+  "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered, so the accepted connection would have no body; start serveShared while the executor admits work, or stop accepting before shutting the executor down"
+
+/-- The `Runtime.serveShared` refusal when a served body settles twice. -/
+def serveSharedSettledTwiceMessage : String :=
+  "Runtime.serveShared: a served body settled twice; the private body slot was not overwritten; report the duplicate settlement rather than retrying the same body"
+
+/-- The `Runtime.serveGroupCarriers` refusal when the accepted connection belongs to another loop. -/
+def serveGroupConnectionAnotherLoopMessage : String :=
+  "Runtime.serveGroupCarriers: the accepted connection belongs to another loop, so its pinned body was not launched; do not rehome an accepted connection before serving it on the accepting loop"
+
+/-- The `Runtime.serveGroupCarriers` refusal when no carriers are requested. -/
+def serveGroupZeroCarriersMessage : String :=
+  "Runtime.serveGroupCarriers: at least one carrier is required, so the group was not started; pass p >= 1"
+
+/-- The `Runtime.serveGroupCarriers` refusal when the requested carriers exceed the executor's workers. -/
+def serveGroupCarriersExceedWorkersMessage (p workers : Nat) : String :=
+  s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {workers} workers; pass p at most the executor's worker count or use an executor with {p} workers"
+
 /-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
 settled. It is the public result of a `Pinned.await` whose child never completed, of a `Pinned.sleep` whose
 timer never fired, and of a `PinnedConn.awaitLeaf` whose effect never completed. -/
 private def closedError : IO.Error :=
-  .userError "Pinned: the connection owner's executor closed before the awaited work settled"
+  .userError pinnedClosedMessage
 
 /-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
 it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
@@ -615,12 +713,8 @@ token is not printed; the message distinguishes an absent identity from a differ
 private def laneRefusal (what : String) (lane? : Option (Sched.Executor.OwnerToken × Nat))
     (owner : Nat) : IO.Error :=
   match lane? with
-  | none =>
-      .userError
-        s!"{what}: the step carries no current firing identity, so the owner lane cannot be checked"
-  | some (_, w) =>
-      .userError
-        s!"{what}: the step is firing on worker {w}, not the owner worker {owner} (or it is on another executor)"
+  | none => .userError (laneOwnerNoIdentityMessage what)
+  | some (_, w) => .userError (laneOwnerWrongWorkerMessage what w owner)
 
 namespace PinnedConn
 
@@ -729,7 +823,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             -- claimed must still be accounted, or the cancellation's terminal publication — which requires
             -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
             -- through the finalizer's own completion.
-            complete (.error (.userError "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start"))
+            complete (.error (.userError pinnedFinallyRefusedMessage))
       let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
         match cleanup with
         | .error e => .error e
@@ -953,11 +1047,9 @@ def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except
                 (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e))) with
             | .accepted => k (.ok ()) ctx
             | .refused  =>
-                k (.error (.userError
-                  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the \
-                   request")) ctx
+                k (.error (.userError pinnedCancelSharedNoAdmissionMessage)) ctx
     else
-      k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
+      k (.error (.userError pinnedCancelSharedNoRouteMessage)) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
 child itself keeps running on its owner, and its `Except` outcome travels unchanged.
@@ -1048,8 +1140,7 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
               match policy with
               | .strict =>
                   let refusalError : IO.Error :=
-                    .userError s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement \
-                      because its executor stopped accepting pinned work"
+                    .userError (placeOnRefusedMessage worker)
                   let refusalItem : Task.Item :=
                     Task.Item.ofDeferred ctx fun ctx'' => do
                       if ← claim then k (.error refusalError) ctx'' else pure ()
@@ -2420,7 +2511,7 @@ caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), 
 program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
 completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
 own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §7.
+surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §8.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
@@ -2491,11 +2582,6 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
     | none   => pure ()
     | some e => throw e
 
-/-- The refusal a pinned accept-site installation reports. A user error rather than a panic: a caller that
-invokes the wrapper from the wrong carrier, or a second time, has made a routing mistake the service sees as a
-value. -/
-private def servePinnedRefusal (detail : String) : IO.Error :=
-  .userError s!"Conn.servePinned: {detail}"
 
 /-- **Install the owning carrier's pinned delivery route on an already-accepted connection and start its body
 there.** This is the shared step behind `Conn.servePinned`; a later adapter for another accept route can call it
@@ -2522,8 +2608,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   -- installs nothing: the group route and a pinned connect own its owner placement. This is the first guard,
   -- so a direct group-accepted connection is refused before any owner check or route installation.
   if ← monadLift (Conn.pinsOwner? c) then
-    throw (servePinnedRefusal
-      "the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route")
+    throw (.userError servePinnedPinnedRouteMessage)
   -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
   -- ownership.
   let lane? ← Task.EAsync.ofAsync stepOwnerLane?
@@ -2531,22 +2616,17 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   let worker ←
     match lane? with
     | none =>
-        throw (servePinnedRefusal
-          "the calling step carries no current firing identity, so the connection's current owner cannot be checked")
+        throw (.userError servePinnedNoIdentityMessage)
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (servePinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.userError servePinnedWrongExecutorMessage)
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← monadLift (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (servePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connection's current owner \
-         cannot be verified")
+      throw (.userError servePinnedNotRegisteredMessage)
   -- The ownership proof is the connection's own current loop id: the calling thread must be the thread the
   -- connection names — the accepting thread before a move, the target thread after one. The caller-lane route
   -- keeps the accept chain on that thread, so a general shared-root accept that resumes elsewhere is refused
@@ -2555,13 +2635,10 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   let accepted? ← monadLift (Conn.acceptedLoopId? c)
   match accepted? with
   | none =>
-      throw (servePinnedRefusal
-        "the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to")
+      throw (.userError servePinnedNotAcceptedMessage)
   | some acceptingThread =>
       unless acceptingThread == here do
-        throw (servePinnedRefusal
-          s!"the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the \
-             connection's current owner may pin it")
+        throw (.userError (servePinnedOwnerThreadMessage acceptingThread here))
   let routeLive : IO Bool := do return !(← e.isStopping)
   -- The route cell publishes exactly once, so a refusal here is the observation that this connection was
   -- already served (by an earlier `Conn.servePinned` or by `Conn.serveBody`); it happens before the body
@@ -2581,8 +2658,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
     catch err => pure (.error err))
   match published with
   | .error err =>
-      throw (servePinnedRefusal
-        s!"the connection already has a delivery route installed, so it was already served: {err}")
+      throw (.userError (servePinnedAlreadyServedMessage (toString err)))
   | .ok () => pure ()
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
@@ -2764,27 +2840,20 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   let worker ←
     match lane? with
     | none =>
-        throw (connectPipePinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPipePinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPipePinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPipePinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPipePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPipePinned"))
   let (c, ownerToken, owner) ← Io.connectPipePinnedChecked path timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPipePinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   pure (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
@@ -2865,7 +2934,7 @@ The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports 
 return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
 to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
 `PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
-the close error, and on an already-`.lost` arm is appended to the body's cause. **Entry-form classification:** loop-required — the calling step must carry its owner-lane identity and the calling thread must own a registered carrier loop; the dial through `Io.connectPinnedChecked` refuses an absent identity, another lane's identity, or no loop rather than falling back to the default context; see `docs/interface.md` §7.
+the close error, and on an already-`.lost` arm is appended to the body's cause. **Entry-form classification:** loop-required — the calling step must carry its owner-lane identity and the calling thread must own a registered carrier loop; the dial through `Io.connectPinnedChecked` refuses an absent identity, another lane's identity, or no loop rather than falling back to the default context; see `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
     (body : PinnedConn → Pinned (Except IO.Error α)) :
@@ -2877,27 +2946,20 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   let worker ←
     match lane? with
     | none =>
-        throw (connectPinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectPinnedBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPinned"))
   let (c, ownerToken, owner) ← Io.connectPinnedChecked addr timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
@@ -3328,8 +3390,7 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
         let owner? ← monadLift (Conn.acceptedLoopId? c)
         let expected? ← monadLift (Listener.acceptedLoopId? l)
         unless owner? == expected? do
-          throw (IO.userError
-            "Runtime.serveGroupCarriers: the accepted connection belongs to another loop")
+          throw (.userError serveGroupConnectionAnotherLoopMessage)
         let admitted ← monadLift (admission.admit drain (Io.close c))
         match admitted with
         | .refused =>
@@ -3625,9 +3686,9 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
     (mkLaunch : GroupListeners → Drain → Nat → Conn →
       Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
     : IO (Carriers cap × Except IO.Error Unit × Drain.Report) := do
-  if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
+  if p == 0 then throw (.userError serveGroupZeroCarriersMessage)
   if p > e.workerCount then
-    throw (.userError s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {e.workerCount} workers")
+    throw (.userError (serveGroupCarriersExceedWorkersMessage p e.workerCount))
   let start ← GroupStart.new
   let group ← GroupListeners.new
   let drain ← Drain.new
@@ -3730,7 +3791,7 @@ being thrown by this route; this includes raw carrier exit, `c.stop` failure, an
 result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
 exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
 `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
-IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and accepted connections stay on the accepting carrier's loop and pinned lane; see `docs/interface.md` §7.
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and accepted connections stay on the accepting carrier's loop and pinned lane; see `docs/interface.md` §8.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
@@ -3758,7 +3819,7 @@ existing inner `.error` instead of being thrown; this includes raw carrier exit,
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
 released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
-failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop while handlers run on the shared inject rather than a pinned lane; see `docs/interface.md` §7.
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop while handlers run on the shared inject rather than a pinned lane; see `docs/interface.md` §8.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
@@ -3864,7 +3925,7 @@ private def ServeBodySlot.settle (slot : ServeBodySlot) (i : Nat) (r : Except IO
       set ({ s with outcome := some r, waiters := [] } : ServeBodyState)
       return (true, s.waiters)
   unless published do
-    throw (.userError "Runtime.serveShared: a served body settled twice")
+    throw (.userError serveSharedSettledTwiceMessage)
   for w in waiters do
     w.run r (w.ctx.rebind i)
 
@@ -3973,7 +4034,7 @@ private def serveSharedBodyLaunched (e : Executor cap) (session : Nat)
 just-accepted connection has no body that could be settled, so the step retires it instead of launching
 one. -/
 private def serveBodyUnregisteredError : IO.Error :=
-  .userError "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered"
+  .userError serveSharedUnregisteredMessage
 
 /-- Retire a just-accepted connection that no serving body owns: close it, append a refused close to the
 refusal that stopped accepting, record the result as the group's terminal error, and stop every listener's
@@ -4389,17 +4450,55 @@ end Home
 field or eliminator is public. -/
 def Home (α β : Type) : Type := (Home.spec α β).ty
 
+/-- The `ParkedLane.attach` refusal when the calling step carries no owner-stop capability. -/
+def attachNoOwnerStopMessage : String :=
+  "ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop), so its lane cannot be captured; call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+
+/-- The `ParkedLane.attach` refusal when the calling step carries neither a current firing identity nor an
+owner-wake route. -/
+def attachNoIdentityMessage : String :=
+  "ParkedLane.attach: the calling step carries neither a current firing identity nor an owner-wake route, so its lane cannot be captured; call attach from a runtime step on an executor lane"
+
+/-- The `ParkedLane.attach` refusal when the calling step is not firing on its recorded owner lane. -/
+def attachNotOwnerLaneMessage : String :=
+  "ParkedLane.attach: the calling step is not firing on its recorded owner lane, so its lane cannot be captured; call attach from the lane whose owner-stop capability the step carries"
+
+/-- The `ParkedLane.attach` refusal when the home already has an attached lane. -/
+def attachAlreadyAttachedMessage : String :=
+  "ParkedLane.attach: the home already has an attached lane, so this loop was not attached; create a fresh Home or reuse the existing Lane"
+
+/-- The `ParkedLane.Home.new` refusal when the capacity is zero. -/
+def homeCapacityMessage (capacity : Nat) : String :=
+  s!"ParkedLane.Home.new: capacity {capacity} leaves no room for an offered item; create the home with capacity at least 1, and use Home.tryOffer when the caller must not park on a full mailbox"
+
+/-- The ticket error when an unrun item settled because the lane exited. -/
+def ticketLaneExitedMessage : String :=
+  "ParkedLane: an offered item's ticket settled as the lane exited before the item ran; observe Lane.awaitExit for the done value and offer only while the home is open"
+
+/-- The ticket error when an unrun item settled because the lane closed. -/
+def ticketLaneClosedMessage : String :=
+  "ParkedLane: an offered item's ticket settled as the lane closed before the item ran; stop offering before Home.close and settle or drain accepted offers"
+
+/-- The ticket error when an unrun item settled because the lane was cancelled. -/
+def ticketLaneCancelledMessage (reason : String) : String :=
+  s!"ParkedLane: an offered item's ticket settled as the lane was cancelled before the item ran: {reason}; observe Lane.awaitExit and offer only while the home is open"
+
+/-- The ticket error when an unrun item settled because the lane failed. -/
+def ticketLaneFailedMessage (cause : String) : String :=
+  s!"ParkedLane: an offered item's ticket settled as the lane failed before the item ran: {cause}; observe Lane.awaitExit and use a fresh home after a failed lane"
+
+/-- The error an in-flight step's ticket settles with when the lane's cancellation cancels it. -/
+def stepCancelledMessage : String :=
+  "ParkedLane: the in-flight step was cancelled by the lane's cancellation and did not complete; observe Lane.awaitExit and retry on a fresh home"
+
 /-- The error an unrun accepted item's ticket settles with for a terminal exit. -/
 private def ticketErrorForTerminal : Terminal → IO.Error
-  | .done => .userError "ParkedLane: the lane exited before this item ran"
-  | .closed => .userError "ParkedLane: the lane closed before this item ran"
+  | .done => .userError ticketLaneExitedMessage
+  | .closed => .userError ticketLaneClosedMessage
   | .cancelled reason =>
-      .userError s!"ParkedLane: the lane was cancelled before this item ran: {reason}"
+      .userError (ticketLaneCancelledMessage (toString reason))
   | .failed cause =>
-      .userError s!"ParkedLane: the lane failed before this item ran: {cause}"
-
-private def attachRefusal (detail : String) : IO.Error :=
-  .userError s!"ParkedLane.attach: {detail}"
+      .userError (ticketLaneFailedMessage (toString cause))
 
 /-- Retire the executor-close watcher registration, if one is still live, and clear the stored action. -/
 private def retireWatchOf {α β : Type} (home : HomeImpl α β) : IO Unit := do
@@ -4430,9 +4529,7 @@ naming the capacity. The capacity is the backpressure knob for `offer`.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new {α β : Type} (capacity : Nat) : IO (Home α β) := do
   if capacity == 0 then
-    throw (IO.userError
-      s!"ParkedLane.Home.new: capacity {capacity} leaves no room for a value, so an offerer could never be \
-         served")
+    throw (.userError (homeCapacityMessage capacity))
   let channel ← Task.Sync.Channel.new (Pending α β) capacity
   let control ← Std.Mutex.new ({} : Control β)
   return Home.ofImpl { channel := channel, control := control }
@@ -4653,7 +4750,7 @@ private partial def runLoop {α β δ : Type} (env : LoopEnv α β δ)
               let childCell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Step β δ))))
               let childToken ← Task.Cancel.new
               let childHandle : Task.Task (Except IO.Error (Step β δ)) := ⟨childCell, childToken⟩
-              let stepCancelled : IO.Error := .userError "ParkedLane: the in-flight step was cancelled"
+              let stepCancelled : IO.Error := .userError stepCancelledMessage
               let cancelChild : IO.Error → IO Unit := fun _ => do
                 let _ ← Task.Task.cancel childHandle env.routePush (.error stepCancelled)
                 pure ()
@@ -4795,7 +4892,7 @@ private def attachWithRoute {α β δ : Type} (h : Home α β)
         set { c with attached := true }
         return true
     if !claimed then
-      k (.error (attachRefusal "the home already has an attached lane; one loop may attach")) ctx
+      k (.error (.userError attachAlreadyAttachedMessage)) ctx
     else
       let exitCell ← (Task.Join.new : IO (Task.Join (Exit δ)))
       let stopCell ← (Task.Join.new : IO (Task.Join Unit))
@@ -4890,9 +4987,9 @@ def attach {α β δ : Type} (h : Home α β)
     (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ)) :
     Task.EAsync IO.Error (Lane δ) :=
   ⟨fun k ctx => do
-    let fail (msg : String) : IO Unit := k (.error (attachRefusal msg)) ctx
+    let fail (msg : String) : IO Unit := k (.error (.userError msg)) ctx
     match ctx.ownerStop with
-    | none => fail "the calling step carries no owner-stop capability, so its lane cannot be captured"
+    | none => fail attachNoOwnerStopMessage
     | some cap =>
       match ← ctx.matchesCurrentOwnerStop cap with
       | some true =>
@@ -4913,8 +5010,8 @@ def attach {α β δ : Type} (h : Home α β)
                     | _ => pure false
                   | none => pure false }
             (attachWithRoute h step route).step k ctx
-        | _, _ => fail "the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured"
-      | _ => fail "the calling step is not firing on its recorded owner lane"⟩
+        | _, _ => fail attachNoIdentityMessage
+      | _ => fail attachNotOwnerLaneMessage⟩
 
 end ParkedLane
 

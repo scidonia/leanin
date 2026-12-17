@@ -547,24 +547,22 @@ only_record() {
 PARSED_ATTEMPT=""
 PARSED_OWNER=""
 lane_refusal_parse() {
-  local voice="$1" text="$2"
+  local voice="$1" text="$2" re
   PARSED_ATTEMPT=""
   PARSED_OWNER=""
   case "$voice" in
   Udp.PinnedClient.sendTo)
-    [[ "$text" =~ ^Udp\.PinnedClient\.sendTo:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
-      return 1
+    re="^Udp\\.PinnedClient\\.sendTo: the step is firing on worker ([0-9]+), not the client's owner worker ([0-9]+) \\(or it is on another executor\\); run the operation on the client's owner lane$"
     ;;
   Udp.PinnedClient.recvFrom)
-    [[ "$text" =~ ^Udp\.PinnedClient\.recvFrom:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
-      return 1
+    re="^Udp\\.PinnedClient\\.recvFrom: the step is firing on worker ([0-9]+), not the client's owner worker ([0-9]+) \\(or it is on another executor\\); run the operation on the client's owner lane$"
     ;;
   Udp.PinnedClient.close)
-    [[ "$text" =~ ^Udp\.PinnedClient\.close:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
-      return 1
+    re="^Udp\\.PinnedClient\\.close: the step is firing on worker ([0-9]+), not the client's owner worker ([0-9]+) \\(or it is on another executor\\); run the operation on the client's owner lane$"
     ;;
   *) return 1 ;;
   esac
+  [[ "$text" =~ $re ]] || return 1
   PARSED_ATTEMPT="${BASH_REMATCH[1]}"
   PARSED_OWNER="${BASH_REMATCH[2]}"
   return 0
@@ -622,29 +620,29 @@ ud4_detector_control() {
 
 ud5_detector_control() {
   if ! lane_refusal_parse "Udp.PinnedClient.sendTo" \
-    "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)"; then
+    "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane"; then
     setup_error "UD5 detector control: the parser rejected the exact sendTo sentence"
   fi
   [ "$PARSED_ATTEMPT" = 1 ] && [ "$PARSED_OWNER" = 0 ] ||
     setup_error "UD5 detector control: the parser bound attempt=[$PARSED_ATTEMPT] owner=[$PARSED_OWNER]"
   if ! lane_refusal_parse "Udp.PinnedClient.recvFrom" \
-    "Udp.PinnedClient.recvFrom: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)"; then
+    "Udp.PinnedClient.recvFrom: the step is firing on worker 1, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane"; then
     setup_error "UD5 detector control: the parser rejected the exact recvFrom sentence"
   fi
   if ! lane_refusal_parse "Udp.PinnedClient.close" \
-    "Udp.PinnedClient.close: the step is firing on worker 2, not the owner worker 0 (or it is on another executor)"; then
+    "Udp.PinnedClient.close: the step is firing on worker 2, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane"; then
     setup_error "UD5 detector control: the parser rejected the exact close sentence"
   fi
   if lane_refusal_parse "Udp.PinnedClient.sendTo" \
-    "Udp.PinnedClient.recvFrom: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)"; then
+    "Udp.PinnedClient.recvFrom: the step is firing on worker 1, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane"; then
     setup_error "UD5 detector control: the parser accepted another operation's voice"
   fi
   if lane_refusal_parse "Udp.PinnedClient.sendTo" \
-    "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker (or it is on another executor)"; then
+    "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the client's owner worker (or it is on another executor); run the operation on the client's owner lane"; then
     setup_error "UD5 detector control: the parser accepted a sentence missing the owner index"
   fi
   if lane_refusal_parse "Udp.PinnedClient.close" \
-    "Udp.PinnedClient.close: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)."; then
+    "Udp.PinnedClient.close: the step is firing on worker 1, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane."; then
     setup_error "UD5 detector control: the parser accepted a near-miss sentence"
   fi
 }
@@ -1270,7 +1268,7 @@ check_ud5() {
     then_failed "UD5 Then: the refusal names owner worker [$parsedOwner], not [$ownerWorker]"
   [ "$parsedAttempt" != "$parsedOwner" ] ||
     then_failed "UD5 Then: the refusal binds the same worker on both sides: [$sendVoice]"
-  expected="Udp.PinnedClient.sendTo: the step is firing on worker ${foreignLane}, not the owner worker ${ownerWorker} (or it is on another executor)"
+  expected="Udp.PinnedClient.sendTo: the step is firing on worker ${foreignLane}, not the client's owner worker ${ownerWorker} (or it is on another executor); run the operation on the client's owner lane"
   [ "$sendVoice" = "$expected" ] ||
     then_failed "UD5 Then: the refusal text [$sendVoice] is not the exact sentence [$expected]"
   note "UD5|ok|ownerWorker=$ownerWorker|foreignLane=$foreignLane|send=$sendVoice"

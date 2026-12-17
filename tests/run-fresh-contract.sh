@@ -291,7 +291,7 @@ rf1_correlate() {
 cat >"$tmp/control.out" <<'EOF'
 rf1Driver|started
 rf1|exchange|who=fresh|id=fresh-1|reply=reply:rf1 fresh-1 payload-fresh-1
-rf1|postReturn|result=refused|detail=Io: the libuv loop has been stopped
+rf1|postReturn|result=refused|detail=Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop
 rf1|exchange|who=plain-1|id=plain-1|reply=reply:rf1 plain-1 payload-plain-1
 rf1|exchange|who=plain-2|id=plain-2|reply=reply:rf1 plain-2 payload-plain-2
 rf1Driver|done

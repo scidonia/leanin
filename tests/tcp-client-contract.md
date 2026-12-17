@@ -147,7 +147,7 @@ and exits 0. `keptSecond=hello` binds the second call's payload to the bytes the
 **Then:** it prints exactly
 
 ```
-tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient: operation is not on its owning carrier|ownerReceived=control|close=ok
+tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient.recv: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane|ownerReceived=control|close=ok
 ```
 
 and exits 0. Every field is bound by the record: `received=hello` is the echo of the bytes the owner sent on the connected client, `foreignError=io` and `foreignDetail` are the owner refusal reported by the foreign worker item, `ownerReceived=control` is the post-refusal exchange proving the refusal left the connection usable, and `close=ok` is the awaited close result.
@@ -388,7 +388,7 @@ The shell parses both records' `key=value` fields separated by `|`, rejecting a 
 **Then:** it prints exactly one client record line
 
 ```
-tcpClient|pinnedbodyrefuse|outcome=refused|refusalType=local|refusalDetail=Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership|bodyRuns=0|control=done|controlEcho=pb-refuse-control|controlEchoHex=<hex of "pb-refuse-control">
+tcpClient|pinnedbodyrefuse|outcome=refused|refusalType=local|refusalDetail=Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership; pass the executor that owns the calling lane|bodyRuns=0|control=done|controlEcho=pb-refuse-control|controlEchoHex=<hex of "pb-refuse-control">
 ```
 
 and exits 0, while the peer prints its own record line

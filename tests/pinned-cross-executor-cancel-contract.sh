@@ -1454,7 +1454,7 @@ check_pcx3() {
     assertion_failed "the foreign Pinned.await refusal is not the defined user error" \
       "foreignAwaitKind=$(field "$rec" foreignAwaitKind)" \
       "foreignAwaitText=$(field "$rec" foreignAwaitText)" "record: $rec"
-  [ "$(field "$rec" foreignAwaitText)" = "Pinned.await: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)" ] ||
+  [ "$(field "$rec" foreignAwaitText)" = "Pinned.await: the step is firing on worker 0, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)" ] ||
     assertion_failed "the foreign Pinned.await refusal text is not the defined one" \
       "foreignAwaitText=$(field "$rec" foreignAwaitText)" "record: $rec"
   printf 'PCX3 Then holds — ownerAwaitResult=ok|ownerAwaitValue=42|foreignAwaitResult=error|foreignAwaitKind=userError\n'

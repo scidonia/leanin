@@ -727,7 +727,7 @@ check_pk2() {
   fi
 
   # Captured-route owner checks on PinnedClient.
-  local owner_refusal='PinnedClient: operation is not on its owning carrier'
+  local owner_refusal="PinnedClient.recv?: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane"
   expect_field PK2 "$rec" foreignWorkerKind io
   expect_field PK2 "$rec" foreignWorkerDetail "$owner_refusal"
   expect_field PK2 "$rec" foreignWorkerOwnerRefusal yes

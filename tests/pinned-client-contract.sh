@@ -33,7 +33,9 @@ cd "$repo_root" || {
 readonly WATCHDOG="${LEANIN_WATCHDOG:-120}"
 readonly BUILD_WATCHDOG="${LEANIN_BUILD_WATCHDOG:-900}"
 readonly RSP=".lake/build/bin/tcpClient.rsp"
-readonly OWNER_REFUSAL="PinnedClient: operation is not on its owning carrier"
+owner_refusal_for() {
+  printf "%s: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane" "$1"
+}
 
 setup_error() {
   printf 'setup error: %s\n' "$1" >&2
@@ -1633,7 +1635,7 @@ pc2() {
     then_failed "PC2|Then failed|connect=$conn"
   fi
   if [ "$snd" != ok ]; then
-    if [ "$snd" = io ] && [ "$detail" = "io: $OWNER_REFUSAL" ]; then
+    if [ "$snd" = io ] && [ "$detail" = "io: $(owner_refusal_for PinnedClient.send)" ]; then
       then_failed "PC2|Then failed|connect=ok|send=io-owner-refusal"
     fi
     then_failed "PC2|Then failed|connect=$conn|send=$snd"
@@ -1675,7 +1677,7 @@ pc3r() {
   bound_field result result "$body" PC3R
   bound_field detail detail "$body" PC3R
   bound_field ownerReceived ownerReceived "$body" PC3R
-  if [ "$result" != io ] || [ "$detail" != "io: $OWNER_REFUSAL" ]; then
+  if [ "$result" != io ] || [ "$detail" != "io: $(owner_refusal_for PinnedClient.recv)" ]; then
     if [ "$result" = busy ]; then
       then_failed "PC3R|Then failed|op=recv|expected=io|actual=busy"
     fi
@@ -1709,7 +1711,7 @@ pc3_write() {
   bound_field result result "$body" "$id"
   bound_field detail detail "$body" "$id"
   bound_field control control "$body" "$id"
-  if [ "$result" != io ] || [ "$detail" != "io: $OWNER_REFUSAL" ]; then
+  if [ "$result" != io ] || [ "$detail" != "io: $(owner_refusal_for "PinnedClient.$op")" ]; then
     if [ "$result" = busy ]; then
       then_failed "$id|Then failed|op=$op|expected=io|actual=busy"
     fi
@@ -1752,7 +1754,7 @@ pc3c() {
   bound_field result result "$body" PC3C
   bound_field detail detail "$body" PC3C
   bound_field exchange ownerExchange "$body" PC3C
-  if [ "$result" != io ] || [ "$detail" != "io: $OWNER_REFUSAL" ]; then
+  if [ "$result" != io ] || [ "$detail" != "io: $(owner_refusal_for PinnedClient.close)" ]; then
     if [ "$result" = busy ]; then
       then_failed "PC3C|Then failed|op=close|expected=io|actual=busy"
     fi
@@ -1813,7 +1815,7 @@ pc3x() {
   if [ "$endSeen" != true ]; then
     then_failed "PC3X|Then failed|foreignSend=$send|ownerControlSeen=$ownerSeen|endSeen=$endSeen|foreignMarkerControlSeen=$controlSeen|foreignMarkerSeen=$foreignSeen"
   fi
-  if [ "$send" != io ] || [ "$detail" != "io: $OWNER_REFUSAL" ]; then
+  if [ "$send" != io ] || [ "$detail" != "io: $(owner_refusal_for PinnedClient.send)" ]; then
     then_failed "PC3X|Then failed|foreignSend=$send|ownerControlSeen=$ownerSeen|endSeen=$endSeen|foreignMarkerControlSeen=$controlSeen|foreignMarkerSeen=$foreignSeen"
   fi
   if [ "$foreignSeen" != false ]; then
@@ -1844,7 +1846,7 @@ pc3u() {
   bound_field closed close "$body" PC3U
   # The awaited public send's own outcome is the scenario's Then; it is asserted before any peer bound so a
   # peer that never finishes cannot turn this result into setup.
-  if [ "$send" != io ] || [ "$detail" != "io: $OWNER_REFUSAL" ]; then
+  if [ "$send" != io ] || [ "$detail" != "io: $(owner_refusal_for PinnedClient.send)" ]; then
     if [ "$send" = busy ]; then
       then_failed "PC3U|Then failed|send=busy|expected=io"
     fi

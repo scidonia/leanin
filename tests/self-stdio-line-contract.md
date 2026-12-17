@@ -258,16 +258,18 @@ no `selfStderr` substitution is used. The doc-comment claim the scenario verifie
 > adopting self-stdio under plain `Runtime.run` supports a complete single-run exchange (the fresh branch
 > registers and drives a loop for the calling thread, `Basic.lean:800-815`), but that loop is released when
 > `run` returns (`shutdownAndFree` in `finally`) while the adoption's singleton cell keeps returning the stored
-> connection — a later plain `run` re-returns it and its first operation fails with `Io: the libuv loop has been
-> stopped`. Carrying the adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated
-> `Runtime.runOn lp e` (loop lifetime spans the continuation, `Basic.lean:881-893`).
+> connection — a later plain `run` re-returns it and its first operation fails with
+> `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation
+> cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`. Carrying
+> the adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e` (loop
+> lifetime spans the continuation, `Basic.lean:881-893`).
 
 **When.** The fixture runs `nix develop -c bash tests/self-stdio-line-contract.sh SL4`, which invokes both
 `.lake/build/bin/selfStdioLineTest SL4 plain` and `.lake/build/bin/selfStdioLineTest SL4 carrier` in one
 fixture run, capturing each process's stdout and stderr, and parses the single record line from each.
 
 **Then.** The `variant=plain` record binds `plainFirst=ok`, `plainSecond=refused`, and
-`plainSecondVoice=Io: the libuv loop has been stopped` byte-compared to the documented voice. The
+`plainSecondVoice=Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop` byte-compared to the documented voice. The
 `variant=carrier` record binds `carrierFirst=ok` and `carrierSecond=ok`. The fixture computes `claimVerified=yes`
 from both legs' outcomes together: all four leg outcomes hold and the plain second-run voice equals the
 documented voice. At the captured stdout boundary, the plain process's stdout with its single record line removed
@@ -293,7 +295,7 @@ fixture captures each process's stdout and stderr files.
 
 **Why.** The carrier-loop requirement stated on the adoption-facing surface is the verified contrast: the
 singleton returns the stored connection after a plain `run` releases its loop, so a later plain `run` fails
-with the documented `Io: the libuv loop has been stopped` voice, while `withCarrierLoop` plus repeated
+with the documented `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop` voice, while `withCarrierLoop` plus repeated
 `runOn` keeps it usable. Separate processes preserve the contrast without conflating the process-global
 singleton cell, and the captured stdout bytes bind the writes to the process's real fd 1 rather than trusting
 only the record's outcome fields.

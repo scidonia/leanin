@@ -29,12 +29,149 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 142 |
-| M2 | 134 |
-| M3a | 518 |
-| M3b | 261 |
+| M1 | 144 |
+| M2 | 136 |
+| M3a | 530 |
+| M3b | 263 |
 
-Sum of the four marker-line counts: 1055.
+Sum of the four marker-line counts: 1073.
+
+### Re-pin (2026-12-17) — final A198 tree census
+
+The complete A198 tree re-pinned the M1 and M3b totals on 2026-12-17, measured on the working tree based at
+`6499902cb275e0d8d5ab7e31951e735f27b47da9` (unstaged at measurement time: `LeanIn/Exe/Controls.lean`,
+`LeanIn/Net/Udp.lean`, `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`,
+`LeanIn/Runtime/Scope.lean`, `LeanIn/Test/Control.lean`, `tests/pinned-cross-executor-cancel-contract.md`,
+`tests/pinned-cross-executor-cancel-contract.sh`, `tests/process-contract.md`, `tests/process-contract.sh`,
+`tests/stop-drain-contract.sh`, `tests/udp-contract.md`, `tests/udp-contract.sh`,
+`tests/uds-pinned-contract.md`, `tests/uds-pinned-contract.sh`; staged: `tests/refusal-message-contract.md`,
+`tests/refusal-message-contract.sh`; and this census edit). Old → new values: M1 142 → 144,
+M2 136 → 136, M3a 530 → 530, M3b 261 → 263, sum 1069 → 1073. The old M1, M3b and sum values remain
+recorded in the re-pin history below as withdrawn rather than erased. M2 and M3a were re-measured
+unchanged; affirmative needle (b) (`LeanIn/Test/Control.lean` M1) moves from 48 to 49; needles (a), (c)
+and (d), the ported-file arms, the migrated-surface arms and the known non-source M2 lines are unchanged
+and still hold (twenty-five of the 136 M2 lines).
+
+Only `LeanIn/Test/Control.lean` and `tests/refusal-message-contract.sh` add marker lines in the census
+scope. The other changed files in scope carry the same counts before and after (M1/M2/M3a/M3b):
+`LeanIn/Exe/Controls.lean` 0/0/0/0, `tests/process-contract.sh` 0/0/0/0,
+`tests/pinned-cross-executor-cancel-contract.sh` 0/0/0/2, `tests/stop-drain-contract.sh` 3/7/0/10,
+`tests/udp-contract.sh` 3/2/7/0, `tests/uds-pinned-contract.sh` 2/2/17/0, and
+`tests/dogfood-census-contract.sh` 0/0/0/0. The changed files outside the census scope — the runtime and
+network sources `LeanIn/Net/Udp.lean`, `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Io.lean`,
+`LeanIn/Runtime/Net.lean`, `LeanIn/Runtime/Scope.lean` and the contract pages — are not counted by the
+detector. The added marker lines are:
+
+- `LeanIn/Test/Control.lean` M1 +1 and M3b +1: the `refusalRunOnLane` RM6 lane-origin probe helper's
+  `let prog : Task.Async Unit := ⟨fun k ctx => do` at `:18299`, which carries both a continuation lambda
+  and a typed `Task.Async` declaration; M2 +0 and M3a +0. The final RM6 mode additions and the 82-row
+  `refusalTable` in the same file add no other marker line (the earlier RM6 helper and table rows carry
+  none of the four markers);
+- `tests/refusal-message-contract.sh` M1 +1 and M3b +1: the `runOnLane` RM6 lane-origin probe helper's
+  `let prog : LeanIn.Task.Async Unit := ⟨fun k ctx => do` at `:395`, which carries both a continuation
+  lambda and a typed `Task.Async` declaration; M2 +0 and M3a +0. The file's retained marker lines shift
+  with the staged RM6 and table additions without changing their counts: M3a = 6 at `:235`, `:318`,
+  `:364`, `:495`, `:510` and `:614`, and M2 = 1 at `:238`.
+
+The added declarations are the public-API RM6 observation probe's genuine typed `Task.Async` computation
+and continuation lambda, not aliases or spellings distorted to avoid the census. The detector, affirmative
+needles, ported-file arms, migrated-surface arms and known non-source M2 rules are unchanged and all still
+hold. Measured on 2026-12-17; `DC1` exited 0 with `M1=144 M2=136 M3a=530 M3b=263`.
+
+### Re-pin (2026-12-17) — adoption-entry and entry-form refusal observations
+
+The adoption-entry and entry-form refusal observation additions re-pinned the M3a total on 2026-12-17,
+measured on the working tree based at `352143cc4c496978f40d12eac6fa23a4f0a43cec`
+(uncommitted at measurement time: `LeanIn/Exe/Controls.lean`, `LeanIn/Exe/SelfStdioLineDriver.lean`,
+`LeanIn/Net/SelfStdio.lean`, `LeanIn/Net/Udp.lean`, `LeanIn/Runtime/Basic.lean`,
+`LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Test/Control.lean`,
+`tests/loop-boundary-contract.md`, `tests/loop-boundary-contract.sh`,
+`tests/refusal-message-contract.md`, `tests/refusal-message-contract.sh`,
+`tests/run-fresh-carriers-contract.sh`, `tests/run-fresh-contract.sh`,
+`tests/self-stdio-line-contract.md`, `tests/self-stdio-line-contract.sh`,
+`tests/tcp-released-loop-contract.lean`, `tests/tcp-released-loop-contract.md`,
+`tests/tcp-released-loop-contract.sh`, and this census edit).
+Old → new values: M1 142 → 142, M2 136 → 136, M3a 526 → 530, M3b 261 → 261, sum 1065 → 1069. The old M3a
+and sum values remain recorded in the re-pin history below as withdrawn rather than erased. M1, M2 and M3b
+were re-measured unchanged; affirmative needle (b) (`LeanIn/Test/Control.lean` M1) remains 48; needles (a),
+(c) and (d), the ported-file arms and the migrated-surface arms are unchanged and still hold, and the known
+non-source M2 lines remain twenty-five of the 136 M2 lines, with the `LeanIn/Test/Control.lean` comment anchor
+now at `:7557` (the added observation-mode import lines precede it) and the other listed anchors unchanged.
+
+Only `LeanIn/Test/Control.lean` and `tests/refusal-message-contract.sh` add marker lines in the census scope.
+The other changed files in scope carry the same counts before and after (M1/M2/M3a/M3b):
+`LeanIn/Exe/Controls.lean` 0/0/0/0, `LeanIn/Exe/SelfStdioLineDriver.lean` 0/0/9/0,
+`tests/loop-boundary-contract.sh` 0/0/0/0, `tests/run-fresh-carriers-contract.sh` 0/0/1/0,
+`tests/run-fresh-contract.sh` 0/0/0/0, `tests/self-stdio-line-contract.sh` 0/0/0/0,
+`tests/tcp-released-loop-contract.lean` 5/8/2/0, `tests/tcp-released-loop-contract.sh` 0/0/0/0, and
+`tests/dogfood-census-contract.sh` 0/0/0/0. The added marker lines are:
+
+- `LeanIn/Test/Control.lean` M3a +2: the typed `Task.EAsync` observation program `let adoptProg` at `:18102`
+  in `refusalRM3` (the public self-stdio adoption program that reads the adopted contexts and closes with
+  `Io.closeWait`) and the `refusalStdoutWrite` helper at `:18155` (the public self-stdout write used by the
+  RM4 plain and carrier legs);
+- `tests/refusal-message-contract.sh` M3a +2: the typed `Task.EAsync` probe helper `stdoutWrite` at `:353`
+  and the RM3 adoption program `let adoptProg` at `:588` in `runRM3`;
+- `LeanIn/Test/Control.lean` M1 +0, M2 +0 and M3b +0, and `tests/refusal-message-contract.sh` M1 +0, M2 +0
+  and M3b +0: the observation additions add no continuation lambda, no direct `.step ` invocation and no typed
+  `Task.Async` declaration. The added `public import LeanIn.Net.Pipe` line at `LeanIn/Test/Control.lean:18`
+  moves the earlier observation markers after it by one line without changing their counts
+  (`refusalStepWithCtx` `:17747` → `:17748`, `refusalIOBody` `:17812` → `:17813`, `body1` `:17920` → `:17921`,
+  `body2` `:17935` → `:17936`). In `tests/refusal-message-contract.sh` the existing `stepWithCtx` M2 line moves
+  from `:232` to `:235`, and the existing four M3a lines move to `:232`, `:315`, `:469` and `:484`.
+
+The added declarations are the public-API observation mode and its fixture-carried probe's genuine typed
+`Task.EAsync` programs, not aliases or spellings distorted to avoid the census. The detector, affirmative
+needles, ported-file arms, migrated-surface arms and known non-source M2 rules are unchanged and all still
+hold. Measured on 2026-12-17; `DC1` exited 0 with `M1=142 M2=136 M3a=530 M3b=261`.
+
+### Re-pin (2026-12-17) — refusal-message observation additions
+
+The refusal-message observation mode and its pinned contract shell re-pinned the M2 and M3a totals on
+2026-12-17, measured on the working tree based at `2468aa0c752fa98a5d2bdcdebc567225ecf59791`
+(uncommitted at measurement time: `LeanIn/Exe/Controls.lean`, `LeanIn/Test/Control.lean`,
+`LeanIn/Net/Tcp.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`,
+`tests/refusal-message-contract.md`, `tests/refusal-message-contract.sh`,
+`tests/parked-lane-contract.md`, `tests/parked-lane-contract.sh`,
+`tests/pinned-client-contract.md`, `tests/pinned-client-contract.sh`,
+`tests/process-contract.md`, `tests/process-contract.sh`,
+`tests/stop-drain-contract.md`, `tests/stop-drain-contract.sh`,
+`tests/tcp-client-contract.md`, `tests/tcp-client-contract.sh`, and this census edit).
+Old → new values: M1 142 → 142, M2 134 → 136, M3a 518 → 526, M3b 261 → 261, sum 1055 → 1065. The old M2,
+M3a and sum values remain recorded in the re-pin history below as withdrawn rather than erased. M1 and M3b
+were re-measured unchanged; affirmative needle (b) (`LeanIn/Test/Control.lean` M1) remains 48; needles (a),
+(c) and (d), the ported-file arms and the migrated-surface arms are unchanged and still hold, and the known
+non-source M2 lines remain twenty-five of the 136 M2 lines.
+
+Only `LeanIn/Test/Control.lean` and the new `tests/refusal-message-contract.sh` add marker lines in the
+census scope (`tests/*.sh` includes the new shell contract). The other changed files in scope carry the same
+counts before and after (M1/M2/M3a/M3b): `LeanIn/Exe/Controls.lean` 0/0/0/0,
+`tests/parked-lane-contract.sh` 0/0/0/0, `tests/process-contract.sh` 0/0/0/0,
+`tests/pinned-client-contract.sh` 4/3/0/4, `tests/stop-drain-contract.sh` 3/7/0/10,
+`tests/tcp-client-contract.sh` 1/1/2/0, and `tests/dogfood-census-contract.sh` 0/0/0/0. The added marker
+lines are:
+
+- `LeanIn/Test/Control.lean` M2 +1: the direct `.step ` invocation at `:17750` in `refusalStepWithCtx`
+  (`a.step (fun r _ => cell.atomically do set (some r)) ctx`), which drives a public `Task.EAsync` under an
+  explicit public context;
+- `LeanIn/Test/Control.lean` M3a +4: the typed `Task.EAsync` parameter annotation of `refusalStepWithCtx` at
+  `:17747`, the `refusalIOBody` declaration at `:17812`, and the accepted and refused strict-placement body
+  declarations `let body1` at `:17920` and `let body2` at `:17935` in RM5;
+- `LeanIn/Test/Control.lean` M1 +0 and M3b +0: the observation mode adds no continuation lambda and no
+  typed `Task.Async` declaration;
+- `tests/refusal-message-contract.sh` M2 +1: the direct `.step ` invocation at `:232` in the probe's
+  `stepWithCtx` helper (`a.step (fun r _ => cell.atomically do set (some r)) ctx`);
+- `tests/refusal-message-contract.sh` M3a +4: the typed `Task.EAsync` parameter annotation of `stepWithCtx`
+  at `:229`, the `ioBody` declaration at `:312`, and the accepted and refused strict-placement body
+  declarations `let body1` at `:426` and `let body2` at `:441`;
+- `tests/refusal-message-contract.sh` M1 +0 and M3b +0: the fixture-carried probe adds no continuation lambda
+  and no typed `Task.Async` declaration.
+
+The added declarations and direct step invocations are the public-API observation mode and its fixture-carried
+probe's genuine typed `Task.EAsync` programs and context-stepping helper, not aliases or spellings distorted
+to avoid the census. The detector, affirmative needles, ported-file arms, migrated-surface arms and known
+non-source M2 rules are unchanged and all still hold. Measured on 2026-12-17; `DC1` exited 0 with
+`M1=142 M2=136 M3a=526 M3b=261`.
 
 ### Re-pin (2026-12-17) — migrated-surface cutover final census
 
@@ -391,9 +528,9 @@ Running section lists `DC1`–`DC5`.
 
 ### Known non-source M2 lines
 
-Twenty-five of the 134 M2 lines are not CPS source text and remain in the count under the as-is line rule: the sixteen listed below plus the nine shell text lines in `tests/native-abort-contract.sh` (two `printf` diagnostic string literals at `:707` and `:711`, and seven lines in the NA1 detector's synthetic `#print` dump and near-miss heredoc at `:724`, `:742`, `:776`, `:805`, `:861`, `:895` and `:918`).
+Twenty-five of the 136 M2 lines are not CPS source text and remain in the count under the as-is line rule: the sixteen listed below plus the nine shell text lines in `tests/native-abort-contract.sh` (two `printf` diagnostic string literals at `:707` and `:711`, and seven lines in the NA1 detector's synthetic `#print` dump and near-miss heredoc at `:724`, `:742`, `:776`, `:805`, `:861`, `:895` and `:918`).
 
-- three comment lines: `LeanIn/Test/Control.lean:7555`, `tests/join-fast-path.sh:29`, `tests/stop-drain-contract.sh:3381`;
+- three comment lines: `LeanIn/Test/Control.lean:7557`, `tests/join-fast-path.sh:29`, `tests/stop-drain-contract.sh:3381`;
 - thirteen shell string literals: `tests/stop-drain-contract.sh:3384`, `tests/stop-drain-contract.sh:3387`, `tests/vm-errors-contract.sh:486`, `tests/vm-errors-contract.sh:509`, `tests/vm-errors-contract.sh:519`, and the eight MC3 detector/self-control string literals in `tests/machine-composition-contract.sh:644`, `:669`, `:733`, `:749`, `:756`, `:761`, `:768`, `:790`.
 
 The source-only alternative (M2 = 131 excluding comments, or 109 excluding comments and string literals) was considered and rejected: comment- and string-aware exclusion is fragile in shell heredoc text, while the as-is rule is mechanical and byte-reproducible. Any edit touching those lines updates the expected count in the same commit as the edit.
@@ -403,7 +540,7 @@ The source-only alternative (M2 = 131 excluding comments, or 109 excluding comme
 The same run and the same detector evaluate four affirmative needles, each of which must report at least one hit before the absence arms and totals are read, so a detector that matches nothing cannot pass:
 
 - **(a) `cpsEcho` M3a declaration at `LeanIn/Exe/DefuncEcho.lean:113`.** `grep -nE ': (LeanIn\.)?Task\.EAsync' LeanIn/Exe/DefuncEcho.lean` reports line 113, the `partial def cpsEcho … : Task.EAsync IO.Error Unit := do` declaration. The fixture checks that line 113 matches M3a and names `cpsEcho`.
-- **(b) M1 = 48 in `LeanIn/Test/Control.lean`.** `grep -c '⟨fun' LeanIn/Test/Control.lean` reports `48` (for example `:1735`).
+- **(b) M1 = 49 in `LeanIn/Test/Control.lean`.** `grep -c '⟨fun' LeanIn/Test/Control.lean` reports `49` (for example `:1737`).
 - **(c) 10 typed-declaration lines in `LeanIn/Test/AwaitControl.lean`** at `:411`, `:463`, `:499`, `:504`, `:567`, `:574`, `:583`, `:713`, `:779`, `:811`. `grep -nE ': (LeanIn\.)?Task\.EAsync|: (LeanIn\.)?Task\.Async' LeanIn/Test/AwaitControl.lean | cut -d: -f1` reports exactly those ten lines.
 - **(d) Heredoc needle `tests/multi-chunk-read-contract.sh`.** M1 = 1 and M2 = 1, both at `:162`; M3a = 5 at `:151`, `:154`, `:157`, `:160`, `:199`:
   - `grep -n '⟨fun' tests/multi-chunk-read-contract.sh`
@@ -503,11 +640,11 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **Boundary.** One invocation of `nix develop -c bash tests/dogfood-census-contract.sh DC1`, which runs the detector over the internal tree and the shell fixtures and asserts on its count record. Nothing reaches into private runtime internals and no executable is run.
 
-**Given.** The repository tree, scanned under `LC_ALL=C` over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` with the four marker commands above. The affirmative needles and the sixteen known non-source M2 lines are part of the tree as stated.
+**Given.** The repository tree, scanned under `LC_ALL=C` over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` with the four marker commands above. The affirmative needles and the twenty-five known non-source M2 lines are part of the tree as stated.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 142`, `M2 = 134`, `M3a = 518`, `M3b = 261`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 144`, `M2 = 136`, `M3a = 530`, `M3b = 263`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
@@ -523,7 +660,7 @@ No pre-fix red is reconstructed: the contract is pinned green on the final bytes
 
 ## Count is a contract
 
-The expected totals, ported-file arms and needle counts are contract values, not snapshots. If a later correction or port moves a file or program out of the CPS column, or an edit touches any counted line (including one of the sixteen known non-source M2 lines), the expected values in this file and in `tests/dogfood-census-contract.sh` are updated in the same commit as the change that moved it. The fixture script itself is under the `tests/*.sh` scope and contains no line matching any of the four marker detectors.
+The expected totals, ported-file arms and needle counts are contract values, not snapshots. If a later correction or port moves a file or program out of the CPS column, or an edit touches any counted line (including one of the twenty-five known non-source M2 lines), the expected values in this file and in `tests/dogfood-census-contract.sh` are updated in the same commit as the change that moved it. The fixture script itself is under the `tests/*.sh` scope and contains no line matching any of the four marker detectors.
 
 ## Running
 
@@ -550,7 +687,7 @@ Exit 1 is the scenario's own assertion failure; exit 2 is never a check result.
 ## Limits
 
 - **Pure text scan.** No executable under test, no socket, no external system, no live clock and no network is reached.
-- **As-is line rule.** The count is line-based and deliberately mechanical: the sixteen documented non-source M2 lines (three comments, thirteen shell string literals) stay in the count, and a line carrying several occurrences of one marker counts once.
+- **As-is line rule.** The count is line-based and deliberately mechanical: the twenty-five documented non-source M2 lines (three comments, thirteen shell string literals, and nine shell text lines in `tests/native-abort-contract.sh`) stay in the count, and a line carrying several occurrences of one marker counts once.
 - **Marker lines, not semantic classification.** The detector counts the four syntactic marker lines; the census disposition of a program (ported, residue or expressible-but-kept) is recorded by the per-file arms and the pins, not inferred by the scan.
 - **Affirmative control.** The four needles — `cpsEcho`, `Control.lean`'s M1 count, `AwaitControl.lean`'s typed declarations and the `multi-chunk-read-contract.sh` heredoc — run in the same invocation and gate the absence arms, so an empty or broken detector cannot pass by finding nothing.
 
@@ -619,9 +756,9 @@ The fixture exits 0 only when assertions 1–4 all hold. Assertion failures are 
 
 The fixture exits **0** only when assertions 1–3 and all same-run controls hold; exits **1** for any assertion 1–3 failure; exits **2** for usage/setup/read errors or any control failure. Same-run controls, evaluated before the assertions:
 
-- **Async-definition detector positive control.** The same declaration detector over `LeanIn/Test/Control.lean` for `miTwoWrapperHost` must report at least one hit (`private async def miTwoWrapperHost` at `LeanIn/Test/Control.lean:13280`).
+- **Async-definition detector positive control.** The same declaration detector over `LeanIn/Test/Control.lean` for `miTwoWrapperHost` must report at least one hit (`private async def miTwoWrapperHost` at `LeanIn/Test/Control.lean:13282`).
 - **Plain-definition detector positive control.** The same plain-def detector over `LeanIn/Exe/TcpClient.lean` for retained `runTyped` must report at least one hit (`private def runTyped` at `LeanIn/Exe/TcpClient.lean:183`).
-- **Marker detector controls for assertion 3.** The four marker patterns are the DC1 patterns, gated in the same run by the existing marker affirmative controls (`LeanIn/Test/Control.lean` M1 = 48 and `LeanIn/Exe/DefuncEcho.lean:113` M3a `cpsEcho`) plus synthetic near-miss controls: an octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
+- **Marker detector controls for assertion 3.** The four marker patterns are the DC1 patterns, gated in the same run by the existing marker affirmative controls (`LeanIn/Test/Control.lean` M1 = 49 and `LeanIn/Exe/DefuncEcho.lean:113` M3a `cpsEcho`) plus synthetic near-miss controls: an octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
 - **Declaration synthetic near-miss controls.** Synthetic `private async def exchange (u : Unit)` is flagged by the async-def detector for `exchange`; `private def exchange (label : String)` is unflagged by the async-def detector and flagged by the plain-def detector for `exchange`; `private async def exchange` is unflagged by the plain-def detector; `private def x : LeanIn.Task.EAsync` is flagged by the M3a marker detector while benign `let x : Except LeanIn.Net.Error Unit` is unflagged. All synthetic strings and marker patterns are assembled from split fragments/`printf` escapes so the fixture's own bytes carry none of the scanned literals contiguously.
 
 **Why.** The machine-migration change moves the bounded, unpinned `TcpClient` programs to compiled `async def` machines while preserving the retained CPS adapters and resident programs. Pinning both the authored machine declaration form and the absent plain-def form makes the migration durable and localizes any later reversion, while the per-file marker arm keeps the retained residue from drifting silently.
@@ -662,9 +799,9 @@ The fixture exits **0** only when assertions 1–3 and all same-run controls hol
 
 The fixture exits **0** only when assertions 1–3 and all same-run controls hold; exits **1** for any assertion 1–3 failure; exits **2** for usage/setup/read errors or any control failure. Same-run controls, evaluated before the assertions:
 
-- **Async-definition detector positive control.** The same declaration detector over `LeanIn/Test/Control.lean` for `miTwoWrapperHost` must report at least one hit (`private async def miTwoWrapperHost` at `LeanIn/Test/Control.lean:13280`).
+- **Async-definition detector positive control.** The same declaration detector over `LeanIn/Test/Control.lean` for `miTwoWrapperHost` must report at least one hit (`private async def miTwoWrapperHost` at `LeanIn/Test/Control.lean:13282`).
 - **Plain-definition detector positive control.** The same plain-def detector over `LeanIn/Exe/StreamContract.lean` for retained `runTcpRecv` must report at least one hit (`private def runTcpRecv` at `LeanIn/Exe/StreamContract.lean:429`).
-- **Marker detector controls for assertion 3.** The four marker patterns are the DC1 patterns, gated in the same run by the existing marker affirmative controls (`LeanIn/Test/Control.lean` M1 = 48 and `LeanIn/Exe/DefuncEcho.lean:113` M3a `cpsEcho`) plus synthetic near-miss controls: an octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
+- **Marker detector controls for assertion 3.** The four marker patterns are the DC1 patterns, gated in the same run by the existing marker affirmative controls (`LeanIn/Test/Control.lean` M1 = 49 and `LeanIn/Exe/DefuncEcho.lean:113` M3a `cpsEcho`) plus synthetic near-miss controls: an octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
 - **Declaration synthetic near-miss controls.** Synthetic `private async def runTcpProgram (u : Unit)` is flagged by the async-def detector for `runTcpProgram`; `private def runTcpProgram (port : UInt16)` is unflagged by the async-def detector and flagged by the plain-def detector for `runTcpProgram`; `private async def runTcpProgram` is unflagged by the plain-def detector; `let prog : LeanIn.Task.EAsync IO.Error Unit` is flagged by the M3a marker detector while benign `let prog : Except LeanIn.Net.Error Unit` is unflagged. All synthetic strings and marker patterns are assembled from split fragments/`printf` escapes so the fixture's own bytes carry none of the scanned literals contiguously.
 
 **Why.** The StreamContract migration change moves the bounded, unpinned `StreamContract` programs to compiled `async def` machines while preserving the retained CPS programs (`Fake.*`, the generic read/write helpers, the adapters, `runTcpRecv`, `pinnedProgram`/`runPinned` and `pipeProgram`/`runPipe`). Pinning both the authored machine declaration form and the absent plain-def form makes the migration durable and localizes any later reversion, while the per-file marker arm keeps the retained residue from drifting silently.
@@ -705,7 +842,7 @@ The fixture exits **0** only when assertions 1–3 and all same-run controls hol
 
 The fixture exits **0** only when assertions 1–3 and all same-run controls hold; exits **1** for any assertion failure; exits **2** for usage/setup/read errors or any control failure. Same-run controls, evaluated before the assertions:
 
-- **Marker affirmative controls.** The same four DC1 marker patterns report `LeanIn/Test/Control.lean` M1 = 48, and `LeanIn/Exe/DefuncEcho.lean:113` matches M3a and names `cpsEcho`.
+- **Marker affirmative controls.** The same four DC1 marker patterns report `LeanIn/Test/Control.lean` M1 = 49, and `LeanIn/Exe/DefuncEcho.lean:113` matches M3a and names `cpsEcho`.
 - **Marker synthetic near-miss/benign controls.** An octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
 - **Record-content affirmative control.** The same content search over `tests/dogfood-census-contract.md` finds the known retained `LeanIn/Exe/HandlerService.lean` residue entry under `## Why each residue program stays` and the known retained ported-file row `| \`LeanIn/Exe/HandlerService.lean\` | 0 | 0 | 7 | 1 |`.
 - **Record-content synthetic near-miss control.** The subsection checker accepts a synthetic migrated-surface subsection containing both file names and all five reason classes, and rejects a synthetic near-miss subsection containing both file names but only four of the five classes, naming the missing class (`N-HET`). All synthetic strings/patterns are assembled from split fragments/`printf` escapes so the fixture's own bytes carry none of the scanned literals contiguously.

@@ -83,10 +83,9 @@ private def busyError : IO.Error :=
 /-- Whether a runtime failure is the owning loop's terminal state rather than a failed operation: the loop was
 released, stopped, or aborted the parked operation. `recvFrom` reports that terminal state as `none`. -/
 private def udpTerminal (e : IO.Error) : Bool :=
-  Runtime.Io.isLoopGone e ||
+  Runtime.Io.isLoopGone e || Runtime.Io.isStoppedLoop e ||
     match e with
     | .userError m =>
-        m == "Io: the libuv loop has been stopped" ||
         m == "Io: the loop aborted an operation that was parked"
     | _ => false
 
@@ -239,6 +238,28 @@ namespace PinnedClient
 private def ofImpl (i : Impl) : PinnedClient := (PinnedClient.spec).ofImpl i
 private def toImpl (pc : PinnedClient) : Impl := (PinnedClient.spec).toImpl pc
 
+/-- The refusal `Udp.PinnedClient.open` reports when the calling step carries no owner-stop capability. -/
+def pinnedClientOpenNoOwnerMessage : String :=
+  "Udp.PinnedClient.open: the calling step carried no owner-stop capability (Ctx.ownerStop); open requires a carrier-lane step with an owner capability; call it from a served handler or Runtime.runOn inside Runtime.withCarrierLoop"
+
+/-- The refusal `Udp.PinnedClient.open` reports when the step does not fire on the lane its owner-stop
+capability names. -/
+def pinnedClientOpenWrongLaneMessage : String :=
+  "Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane; run open on the lane whose Ctx.ownerStop the step carries"
+
+/-- The refusal `Udp.PinnedClient.open` reports when the step carries no current firing identity. -/
+def pinnedClientOpenNoIdentityMessage : String :=
+  "Udp.PinnedClient.open: the step carries no current firing identity, so its owner lane cannot be checked; open the client from a runtime step on an executor lane"
+
+/-- The per-operation owner-refusal sentence when the step fires on another worker (or executor) than the
+client's owner worker. -/
+def pinnedClientOwnerWrongWorkerMessage (op : String) (firing owner : Nat) : String :=
+  s!"Udp.PinnedClient.{op}: the step is firing on worker {firing}, not the client's owner worker {owner} (or it is on another executor); run the operation on the client's owner lane"
+
+/-- The per-operation owner-refusal sentence when the step carries no current firing identity. -/
+def pinnedClientOwnerNoIdentityMessage (op : String) : String :=
+  s!"Udp.PinnedClient.{op}: the step carries no current firing identity, so the client's owner lane cannot be checked; run the operation on the client's owner lane"
+
 /-- The transport channel's reading of a carrier failure: the runtime's "owning loop is gone" refusal is
 `.closed`; every other carrier failure keeps its `.io` description. -/
 private def ofCarrierIO (e : IO.Error) : LeanIn.Net.Error :=
@@ -281,10 +302,8 @@ private def ownerHere? (impl : Impl) (ctx : Task.Ctx) : IO Bool := do
 worker; a context with no current firing identity reports that instead. -/
 private def ownerRefusalText (impl : Impl) (ctx : Task.Ctx) (op : String) : String :=
   match ctx.currentOwnerLane? with
-  | some (_, firing) =>
-      s!"Udp.PinnedClient.{op}: the step is firing on worker {firing}, not the owner worker {impl.ownerWorker} (or it is on another executor)"
-  | none =>
-      s!"Udp.PinnedClient.{op}: the step carries no current firing identity, so the owner lane cannot be checked"
+  | some (_, firing) => pinnedClientOwnerWrongWorkerMessage op firing impl.ownerWorker
+  | none => pinnedClientOwnerNoIdentityMessage op
 
 /-- Refuse with the operation's owner-refusal sentence unless the step fires on the owner lane. -/
 private def ownerRefusal (impl : Impl) (ctx : Task.Ctx) (op : String) :
@@ -300,7 +319,7 @@ def «open» (addr : Std.Net.SocketAddress) : Task.EAsync LeanIn.Net.Error Pinne
   ⟨fun k ctx => do
     match ctx.ownerStop with
     | none =>
-        k (.error (.io "Udp.PinnedClient.open: the owning step carried no owner-stop capability")) ctx
+        k (.error (.io pinnedClientOpenNoOwnerMessage)) ctx
     | some cap =>
         match ← ctx.matchesCurrentOwnerStop cap, ctx.currentOwnerLane? with
         | some true, some (_, index) =>
@@ -314,9 +333,9 @@ def «open» (addr : Std.Net.SocketAddress) : Task.EAsync LeanIn.Net.Error Pinne
                                      state := state })) ctx')
               ctx
         | some false, _ =>
-            k (.error (.io "Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane")) ctx
+            k (.error (.io pinnedClientOpenWrongLaneMessage)) ctx
         | _, _ =>
-            k (.error (.io "Udp.PinnedClient.open: the step carries no current firing identity")) ctx⟩
+            k (.error (.io pinnedClientOpenNoIdentityMessage)) ctx⟩
 
 /-- **Send one datagram** to `target` on the owner lane. A foreign firing lane is refused with the exact
 `Udp.PinnedClient.sendTo` owner-refusal sentence before any lifecycle check or native submission.

@@ -2547,9 +2547,18 @@ namespace PinnedClient
 private def ofImpl (i : Impl) : PinnedClient := (PinnedClient.spec).ofImpl i
 private def toImpl (pc : PinnedClient) : Impl := (PinnedClient.spec).toImpl pc
 
+/-- The refusal `PinnedClient.connect` reports when the calling step carries no owner-stop capability. -/
+def pinnedClientConnectNoOwnerMessage : String :=
+  "PinnedClient.connect: the calling step carried no owner-stop capability (Ctx.ownerStop); connect requires a carrier-lane step with an owner capability; call it from a served handler or Runtime.runOn inside Runtime.withCarrierLoop"
+
+/-- The refusal every `PinnedClient` operation reports for a step not firing on its owning carrier. `{op}` is
+the public operation name. -/
+def pinnedClientOwnerRefusalMessage (op : String) : String :=
+  s!"{op}: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane"
+
 /-- The refusal a foreign or unbound step gets: the existing `io` channel, so no error constructor is added. -/
-private def ownerRefusal : LeanIn.Net.Error :=
-  .io "PinnedClient: operation is not on its owning carrier"
+private def ownerRefusal (op : String) : LeanIn.Net.Error :=
+  .io (pinnedClientOwnerRefusalMessage op)
 
 /-- The optional settlement/route capability the step's context carries, read at that step. It is only the
 connection's captured owner here: the owner gate compares the firing lane's current identity through
@@ -2583,9 +2592,9 @@ with no executor token and no current identity (one built outside the runtime). 
 a different worker of the same executor, and an unbound step therefore all fail. The trusted-runtime
 precondition is that the step runs under a runtime-built `Task.Ctx`, whose identity-only lookup names the lane it
 fires on. Writable worker metadata is never read. -/
-private def requireOwner (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
+private def requireOwner (pc : PinnedClient) (op : String) : Task.EAsync LeanIn.Net.Error Unit := do
   let ok ← Task.EAsync.ofAsync (withCtx fun ctx => ownerHere? ctx (toImpl pc).ownerStop)
-  if ok then pure () else throw ownerRefusal
+  if ok then pure () else throw (ownerRefusal op)
 
 /-- What a directional admission decided. -/
 private inductive Direction where
@@ -2639,7 +2648,7 @@ def connect (addr : Std.Net.SocketAddress)
   -- current firing identity against it. The runtime's own preflight refuses a step without this capability
   -- before any native submission, so this local refusal states the same precondition.
   let some ownerStop ← Task.EAsync.ofAsync stepOwner?
-    | throw (.io "PinnedClient.connect: the owning step carried no owner-stop capability")
+    | throw (.io pinnedClientConnectNoOwnerMessage)
   let (conn, _, _) ← mapConnect (Runtime.Io.connectPinnedChecked addr (timeoutMs timeout))
   let state ← liftIO (Std.Mutex.new ({} : State))
   let slot ← liftIO (ReadSlot.new : IO ReadSlot)
@@ -2812,11 +2821,11 @@ private def consume (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime
 reported first; otherwise the native read is requested if none is outstanding, and the caller waits on the
 slot's non-consuming readiness, which `ReadSlot.recv?` races against `stop` and the optional deadline. The
 admission is released on every path, and a losing wait leaves the read running and its outcome buffered. -/
-private def select (pc : PinnedClient) (readSize suffixLimit : UInt64)
+private def select (pc : PinnedClient) (op : String) (readSize suffixLimit : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) (stop : Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
-  requireOwner pc
+  requireOwner pc op
   match ← liftIO (admit pc true) with
   | .closed   => throw .closed
   | .busy     => throw .busy
@@ -2903,7 +2912,7 @@ def recv (pc : PinnedClient) (size : UInt64 := 65536) :
     Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
   let stop ← liftIO neverStop
   let hooks := (toImpl pc).hooks
-  let r ← captureError (select pc size size hooks (Runtime.Clock.live hooks) stop none)
+  let r ← captureError (select pc "PinnedClient.recv" size size hooks (Runtime.Clock.live hooks) stop none)
   match r with
   | .ok (some none) => return none
   | .ok (some (some bytes)) =>
@@ -2920,7 +2929,7 @@ the next receive reports the bytes the read produced. Owner-only; a second concu
 def recv? (pc : PinnedClient) (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) :=
-  select pc 65536 0 hooks clock stop deadline
+  select pc "PinnedClient.recv?" 65536 0 hooks clock stop deadline
 
 /-- **The delimiter-delimited cancelable read.** Owner-only and one read at a time over the slot-backed
 pinned path, with the suffix-cell discipline the pinned sized read already uses: the suffix cell is drained
@@ -2934,7 +2943,7 @@ def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
     (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (stop : Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     Task.EAsync LeanIn.Net.Error (Option (Option RecvUntilResult)) := do
-  requireOwner pc
+  requireOwner pc "PinnedClient.recvUntil?"
   match ← liftIO (admit pc true) with
   | .closed => throw .closed
   | .busy   => throw .busy
@@ -2954,13 +2963,13 @@ def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
 /-- **Send one buffer.** Owner-only; shares the write direction with `sendAll`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def send (pc : PinnedClient) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc
+  requireOwner pc "PinnedClient.send"
   withDirection pc false (fun conn => Runtime.Io.send conn data)
 
 /-- **Send several buffers as one write.** Owner-only; shares the write direction with `send`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAll (pc : PinnedClient) (data : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit := do
-  requireOwner pc
+  requireOwner pc "PinnedClient.sendAll"
   withDirection pc false (fun conn => Runtime.Io.sendAll conn data)
 
 /-- The role one close call took: nothing left to do, joining the elected attempt, leading it, or failing
@@ -3017,7 +3026,7 @@ registration does not skip the follower.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit :=
   ⟨fun k ctx =>
-    (requireOwner pc).step (fun r ctx1 =>
+    (requireOwner pc "PinnedClient.close").step (fun r ctx1 =>
       match r with
       | .error e => k (.error e) ctx1
       | .ok () => do
@@ -3168,7 +3177,7 @@ def transport : Transport PinnedClient where
   close := fun pc => close pc
   recvSized? := some (fun hooks clock pc size stop deadline => do
     let size := normalizeReadSize size
-    let r ← select pc size size hooks clock stop deadline
+    let r ← select pc "PinnedClient.recvSized?" size size hooks clock stop deadline
     match r with
     | some (some bytes) =>
         let count := splitAt size bytes.size
