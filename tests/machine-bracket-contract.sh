@@ -8,11 +8,11 @@
 # shape. Lifecycle precedence pairs against hand-written reference CPS through the public `tracePair`
 # executable, cancellation before/during/after registration and finalizer failure on the cleanup
 # channel are pinned, shared-route dispatch and pinned owner-lane placement are observed, and invalid
-# finalizer declarations are refused with named diagnostics. See tests/machine-bracket-contract.md.
+# finalizer declarations are refused with named diagnostics; MB16/MB17 are compiled-environment probes. See tests/machine-bracket-contract.md.
 #
 # The boundary is this invocation from the repository root:
 #   nix develop -c bash tests/machine-bracket-contract.sh MB1
-# (MB1–MB15 likewise). It drives the public `controls` executable (`--machine-bracket <case> --side
+# (MB1–MB17 likewise). It drives the public `controls` executable (`--machine-bracket <case> --side
 # <compiled|reference>`), the public `tracePair` record/pair instrument, and `lake env lean` on the
 # tracked Lean probe modules under tests/machine-bracket/. Scripted effects are purely in-process: no
 # live clock, model or external filesystem is reached; the only socket is MB13's driver-local
@@ -34,9 +34,9 @@ cd "$repo_root" || {
 
 scenario="${1:-}"
 case "$scenario" in
-  MB1 | MB2 | MB3 | MB4 | MB5 | MB6 | MB7 | MB8 | MB9 | MB10 | MB11 | MB12 | MB13 | MB14 | MB15) ;;
+  MB1 | MB2 | MB3 | MB4 | MB5 | MB6 | MB7 | MB8 | MB9 | MB10 | MB11 | MB12 | MB13 | MB14 | MB15 | MB16 | MB17) ;;
   *)
-    printf 'usage: %s MB1|MB2|MB3|MB4|MB5|MB6|MB7|MB8|MB9|MB10|MB11|MB12|MB13|MB14|MB15\n' "$0" >&2
+    printf 'usage: %s MB1|MB2|MB3|MB4|MB5|MB6|MB7|MB8|MB9|MB10|MB11|MB12|MB13|MB14|MB15|MB16|MB17\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2092,6 +2092,364 @@ EOF
   printf 'MB15 ok: cancellation during ordinary cleanup never re-runs the finalizer (finalizer-start/effect once each, before child-outcome=error:sessionRefused) with cleanup-outcome=ok and arms=6\n'
 }
 
+build_tracepair() {
+  local label="$1" status=0
+  timeout "$build_watchdog_seconds" lake build tracePair >"$tmp/tracepair-build.log" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$label: the tracePair build did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "$label: tracePair did not build" \
+      "$(tail -n 20 "$tmp/tracepair-build.log")"
+  fi
+  [ -x "$repo_root/$tracepair_exe" ] ||
+    setup_error "$label: missing built executable: $repo_root/$tracepair_exe"
+}
+
+build_process() {
+  local label="$1" status=0
+  timeout "$build_watchdog_seconds" lake build LeanIn.Net.Process >"$tmp/process-build.log" 2>&1 || status=$?
+  if [ "$status" -eq 124 ]; then
+    setup_error "$label: the LeanIn.Net.Process build did not finish within ${build_watchdog_seconds}s"
+  fi
+  if [ "$status" -ne 0 ]; then
+    setup_error "$label: LeanIn.Net.Process did not build" \
+      "$(tail -n 20 "$tmp/process-build.log")"
+  fi
+  [ -f "$repo_root/.lake/build/lib/lean/LeanIn/Net/Process.olean" ] ||
+    setup_error "$label: missing built module: $repo_root/.lake/build/lib/lean/LeanIn/Net/Process.olean"
+}
+
+# --- MB16 / MB17 -------------------------------------------------------------
+
+mb_one_line() {
+  local report="$1" prefix="$2"
+  local -a hits=()
+  mapfile -t hits < <(printf '%s\n' "$report" | grep -F "$prefix" || true)
+  [ "${#hits[@]}" -eq 1 ] || return 1
+  printf '%s' "${hits[0]}"
+}
+
+mb_is_uint() {
+  case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+mb_uint_ge() {
+  mb_is_uint "$1" && [ "$1" -ge "$2" ]
+}
+
+mb16_canonical_report() {
+  cat <<'EOF'
+mb-tp|slot=St|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.St|visibility=public|kind=induct
+mb-tp|slot=step|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.step|visibility=public|kind=defn
+mb-tp|slot=run|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.run|visibility=public|kind=defn
+mb-tp|slot=entry|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer|visibility=public|kind=defn
+mb-tp|slot=runWithAbort|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.runWithAbort|visibility=public|kind=defn
+mb-tp-type|slot=entry|type=LeanIn.Runtime.IntoRaise IO.Error → LeanIn.Task.EAsync IO.Error Unit
+mb-tp-standin|component=ShapeFinalizerMachine|count=0
+mb-tp-driver|driver=runFinalizerCompiled|status=present|entryRefs=1|standinRefs=0
+mb-tp-wiring|slot=runWithAbort|status=present|finallyDirect=1|finallyRun=1
+EOF
+}
+
+mb16_report_ok() {
+  local report="$1" line ty er sr fd fr
+  line="$(mb_one_line "$report" 'mb-tp|slot=St|')" || return 1
+  [ "$line" = "mb-tp|slot=St|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.St|visibility=public|kind=induct" ] || return 1
+  line="$(mb_one_line "$report" 'mb-tp|slot=step|')" || return 1
+  [ "$line" = "mb-tp|slot=step|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.step|visibility=public|kind=defn" ] || return 1
+  line="$(mb_one_line "$report" 'mb-tp|slot=run|')" || return 1
+  [ "$line" = "mb-tp|slot=run|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.run|visibility=public|kind=defn" ] || return 1
+  line="$(mb_one_line "$report" 'mb-tp|slot=entry|')" || return 1
+  [ "$line" = "mb-tp|slot=entry|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer|visibility=public|kind=defn" ] || return 1
+  line="$(mb_one_line "$report" 'mb-tp|slot=runWithAbort|')" || return 1
+  [ "$line" = "mb-tp|slot=runWithAbort|status=present|name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.runWithAbort|visibility=public|kind=defn" ] || return 1
+
+  line="$(mb_one_line "$report" 'mb-tp-type|slot=entry|')" || return 1
+  ty="$(field type "$line" 2>/dev/null)" || return 1
+  ty="$(mb_flat "$(mb_norm "$ty")")"
+  case "$ty" in
+    *"Task.EAsync IO.Error Unit"*) ;;
+    *) return 1 ;;
+  esac
+
+  line="$(mb_one_line "$report" 'mb-tp-standin|')" || return 1
+  [ "$line" = "mb-tp-standin|component=ShapeFinalizerMachine|count=0" ] || return 1
+
+  line="$(mb_one_line "$report" 'mb-tp-driver|')" || return 1
+  [ "$(field driver "$line" 2>/dev/null)" = "runFinalizerCompiled" ] || return 1
+  [ "$(field status "$line" 2>/dev/null)" = "present" ] || return 1
+  er="$(field entryRefs "$line" 2>/dev/null)" || return 1
+  sr="$(field standinRefs "$line" 2>/dev/null)" || return 1
+  mb_uint_ge "$er" 1 || return 1
+  [ "$sr" = "0" ] || return 1
+  case "$line" in *"ShapeFinalizerMachine"*) return 1 ;; esac
+
+  line="$(mb_one_line "$report" 'mb-tp-wiring|')" || return 1
+  [ "$(field slot "$line" 2>/dev/null)" = "runWithAbort" ] || return 1
+  [ "$(field status "$line" 2>/dev/null)" = "present" ] || return 1
+  fd="$(field finallyDirect "$line" 2>/dev/null)" || return 1
+  fr="$(field finallyRun "$line" 2>/dev/null)" || return 1
+  mb_uint_ge "$fd" 1 || return 1
+  mb_uint_ge "$fr" 1 || return 1
+  return 0
+}
+
+check_mb16_detector_controls() {
+  local good near
+  good="$(mb16_canonical_report)"
+  mb16_report_ok "$good" ||
+    setup_error "MB16: the report detector rejected a well-formed environment report" \
+      "the detector's own control, not the MB16 Then"
+
+  near="$(printf '%s\n' "$good" | grep -v '^mb-tp|slot=St|')"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a report missing finally.St" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="$(printf '%s\n' "$good" | grep -v '^mb-tp|slot=step|')"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a report missing finally.step" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="$(printf '%s\n' "$good" | grep -v '^mb-tp|slot=run|')"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a report missing finally.run" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="$(printf '%s\n' "$good" | grep -v '^mb-tp|slot=runWithAbort|')"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a report missing shapeFinalizer.runWithAbort" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.St|visibility=public|kind=induct/name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.St|visibility=public|kind=defn}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a wrong kind for finally.St" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/shapeFinalizer.finally.step|visibility=public/shapeFinalizer.finally.step|visibility=private}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a private generated family member" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/name=LeanIn.Test.TracePairing.Shapes.shapeFinalizer.finally.St/name=Shapes.shapeFinalizer.finally.St}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a family name not bound to the full module path" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/mb-tp-standin|component=ShapeFinalizerMachine|count=0/mb-tp-standin|component=ShapeFinalizerMachine|count=1}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a present ShapeFinalizerMachine constant" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/mb-tp-type|slot=entry|type=LeanIn.Runtime.IntoRaise IO.Error → LeanIn.Task.EAsync IO.Error Unit/mb-tp-type|slot=entry|type=LeanIn.Runtime.IntoRaise IO.Error → IO Unit}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted an entry not typed Task.EAsync" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/entryRefs=1|standinRefs=0/entryRefs=0|standinRefs=0}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a driver not referencing the compiled entry" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/entryRefs=1|standinRefs=0/entryRefs=1|standinRefs=1}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a driver referencing ShapeFinalizerMachine" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/finallyDirect=1|finallyRun=1/finallyDirect=0|finallyRun=1}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a runWithAbort not referencing finallyDirect" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  near="${good/finallyDirect=1|finallyRun=1/finallyDirect=1|finallyRun=0}"
+  if mb16_report_ok "$near"; then
+    setup_error "MB16: the report detector accepted a runWithAbort not referencing the finalizer run" \
+      "the detector's own control, not the MB16 Then"
+  fi
+  printf 'MB16 control: the environment detector accepted a well-formed report and rejected a missing finally family member, wrong kind, private family member, family name without the full path, present ShapeFinalizerMachine, non-EAsync entry type, driver not referencing the entry or referencing the stand-in, and runWithAbort missing finallyDirect or finally.run\n'
+}
+
+check_mb16() {
+  local report="" status=0
+  check_mb16_detector_controls
+  build_tracepair MB16
+  run_lean_probe "$tmp/MB16.report" tests/machine-bracket/mb-tracepairing.lean || status=$?
+  if [ "$status" -ne 0 ]; then
+    setup_error "MB16: the trace-pairing probe module did not elaborate" \
+      "$(tail -n 60 "$tmp/MB16.report")"
+  fi
+  report="$(cat "$tmp/MB16.report")"
+  if ! mb16_report_ok "$report"; then
+    then_failed "MB16 Then: the TracePairing compiled environment does not carry the generated shapeFinalizer.finally family wired through finallyDirect with the ShapeFinalizerMachine stand-in absent and runFinalizerCompiled driving the compiled entry" \
+      "environment report:" "$report"
+  fi
+  printf 'MB16 ok: Shapes.shapeFinalizer.finally.St/.step/.run are generated, Shapes.shapeFinalizer is typed Task.EAsync, runWithAbort references finallyDirect and finally.run, ShapeFinalizerMachine is absent and runFinalizerCompiled drives the compiled entry\n'
+}
+
+mb17_canonical_report() {
+  cat <<'EOF'
+mb-proc|family=St|status=present|name=_private.LeanIn.Net.Process.0.reapMachine.St|visibility=private|kind=induct
+mb-proc|family=step|status=present|name=_private.LeanIn.Net.Process.0.reapMachine.step|visibility=private|kind=opaque
+mb-proc|family=run|status=present|name=_private.LeanIn.Net.Process.0.reapMachine.run|visibility=private|kind=defn
+mb-proc|family=runWithAbort|status=present|name=_private.LeanIn.Net.Process.0.reapMachine.runWithAbort|visibility=private|kind=defn
+mb-proc-type|family=runWithAbort|type=LeanIn.Runtime.IntoRaise IO.Error → IO.RealWorld → IO Unit
+mb-proc|legacy=reap|status=absent
+mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0
+mb-proc-ref|subject=withSpawnPinned|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0
+EOF
+}
+
+mb17_report_ok() {
+  local report="$1" line name ty suffix expected_kind subject fw rr lf rp
+  for pair in "St:induct" "step:opaque" "run:defn" "runWithAbort:defn"; do
+    suffix="${pair%%:*}"
+    expected_kind="${pair##*:}"
+    line="$(mb_one_line "$report" "mb-proc|family=${suffix}|")" || return 1
+    [ "$(field family "$line" 2>/dev/null)" = "$suffix" ] || return 1
+    [ "$(field status "$line" 2>/dev/null)" = "present" ] || return 1
+    name="$(field name "$line" 2>/dev/null)" || return 1
+    [ "$(field visibility "$line" 2>/dev/null)" = "private" ] || return 1
+    [ "$(field kind "$line" 2>/dev/null)" = "$expected_kind" ] || return 1
+    case "$name" in
+      _private.LeanIn.Net.Process.*reapMachine."$suffix") ;;
+      *) return 1 ;;
+    esac
+  done
+
+  line="$(mb_one_line "$report" 'mb-proc-type|family=runWithAbort|')" || return 1
+  ty="$(field type "$line" 2>/dev/null)" || return 1
+  ty="$(mb_flat "$(mb_norm "$ty")")"
+  case "$ty" in
+    *"IO Unit"*) ;;
+    *) return 1 ;;
+  esac
+  case "$ty" in
+    *"Task.Async"*) return 1 ;;
+  esac
+
+  line="$(mb_one_line "$report" 'mb-proc|legacy=reap|')" || return 1
+  [ "$(field legacy "$line" 2>/dev/null)" = "reap" ] || return 1
+  [ "$(field status "$line" 2>/dev/null)" = "absent" ] || return 1
+
+  for subject in withSpawn withSpawnPinned; do
+    line="$(mb_one_line "$report" "mb-proc-ref|subject=${subject}|")" || return 1
+    [ "$(field subject "$line" 2>/dev/null)" = "$subject" ] || return 1
+    [ "$(field status "$line" 2>/dev/null)" = "present" ] || return 1
+    fw="$(field finallyWith "$line" 2>/dev/null)" || return 1
+    rr="$(field reapMachineRunWithAbort "$line" 2>/dev/null)" || return 1
+    lf="$(field legacyFinally "$line" 2>/dev/null)" || return 1
+    rp="$(field reap "$line" 2>/dev/null)" || return 1
+    mb_uint_ge "$fw" 1 || return 1
+    mb_uint_ge "$rr" 1 || return 1
+    [ "$lf" = "0" ] || return 1
+    [ "$rp" = "0" ] || return 1
+  done
+  return 0
+}
+
+check_mb17_detector_controls() {
+  local good near
+  good="$(mb17_canonical_report)"
+  mb17_report_ok "$good" ||
+    setup_error "MB17: the report detector rejected a well-formed environment report" \
+      "the detector's own control, not the MB17 Then"
+
+  for suffix in St step run runWithAbort; do
+    near="$(printf '%s\n' "$good" | grep -v "^mb-proc|family=${suffix}|")"
+    if mb17_report_ok "$near"; then
+      setup_error "MB17: the report detector accepted a report missing reapMachine.${suffix}" \
+        "the detector's own control, not the MB17 Then"
+    fi
+  done
+  near="${good/reapMachine.St|visibility=private|kind=induct/reapMachine.St|visibility=private|kind=defn}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a wrong kind for reapMachine.St" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/reapMachine.step|visibility=private|kind=opaque/reapMachine.step|visibility=private|kind=defn}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a wrong kind for reapMachine.step" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/reapMachine.St|visibility=private/reapMachine.St|visibility=public}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a public reapMachine family member" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/name=_private.LeanIn.Net.Process.0.reapMachine.St/name=LeanIn.Net.Process.reapMachine.St}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a family name not bound to the private generated name" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc|legacy=reap|status=absent/mb-proc|legacy=reap|status=present|name=_private.LeanIn.Net.Process.1.reap|visibility=private|kind=defn}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a present old CPS reap constant" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/type=LeanIn.Runtime.IntoRaise IO.Error → IO.RealWorld → IO Unit/type=LeanIn.Runtime.IntoRaise IO.Error → LeanIn.Task.Async Unit}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a runWithAbort typed as a CPS Task.Async value" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=1|reap=0}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted withSpawn referencing Task.Async.«finally»" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawn|status=present|finallyWith=0|reapMachineRunWithAbort=1|legacyFinally=0|reap=0}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted withSpawn missing finallyWith" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=0|legacyFinally=0|reap=0}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted withSpawn missing reapMachine.runWithAbort" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawn|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=1}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted withSpawn referencing a reap constant" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawnPinned|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawnPinned|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=1|reap=1}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted withSpawnPinned referencing Task.Async.«finally» and reap" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="${good/mb-proc-ref|subject=withSpawnPinned|status=present|finallyWith=1|reapMachineRunWithAbort=1|legacyFinally=0|reap=0/mb-proc-ref|subject=withSpawnPinned|status=absent}"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted an absent withSpawnPinned body binding" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  near="$(printf '%s\n' "$good" | grep -v '^mb-proc-type|family=runWithAbort|')"
+  if mb17_report_ok "$near"; then
+    setup_error "MB17: the report detector accepted a report missing the runWithAbort type" \
+      "the detector's own control, not the MB17 Then"
+  fi
+  printf 'MB17 control: the environment detector accepted a well-formed report and rejected a missing family member, wrong kind, public or non-private family name, present old reap, Task.Async runWithAbort type, and withSpawn/withSpawnPinned using Task.Async.«finally» or reap or missing finallyWith/reapMachine.runWithAbort\n'
+}
+
+check_mb17() {
+  local report="" status=0
+  check_mb17_detector_controls
+  build_process MB17
+  run_lean_probe "$tmp/MB17.report" tests/machine-bracket/mb-process.lean || status=$?
+  if [ "$status" -ne 0 ]; then
+    setup_error "MB17: the process probe module did not elaborate" \
+      "$(tail -n 60 "$tmp/MB17.report")"
+  fi
+  report="$(cat "$tmp/MB17.report")"
+  if ! mb17_report_ok "$report"; then
+    then_failed "MB17 Then: LeanIn.Net.Process does not carry the compiled private reapMachine family wired through Async.finallyWith in withSpawn/withSpawnPinned with the old CPS reap absent" \
+      "environment report:" "$report"
+  fi
+  printf 'MB17 ok: the private reapMachine family St/.step/.run/.runWithAbort is compiled, the old CPS reap is absent, and withSpawn/withSpawnPinned reference Async.finallyWith and reapMachine.runWithAbort with zero Task.Async.«finally» or reap references\n'
+}
+
 # --- dispatch ----------------------------------------------------------------
 
 case "$scenario" in
@@ -2110,4 +2468,6 @@ case "$scenario" in
   MB13) check_mb13 ;;
   MB14) check_mb14 ;;
   MB15) check_mb15 ;;
+  MB16) check_mb16 ;;
+  MB17) check_mb17 ;;
 esac

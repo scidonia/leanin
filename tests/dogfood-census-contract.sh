@@ -364,8 +364,8 @@ if [ "$scenario" = DC3 ]; then
 
   dc3_marker_count 0 "$m1_pat" "$dc3_control"
   dc3_require_marker_read "$dc3_control M1" "$dc3_marker_out" "$dc3_marker_status"
-  if [ "$dc3_marker_out" != 49 ]; then
-    setup_error "DC3 marker affirmative control failed: $dc3_control M1 found=$dc3_marker_out expected=49"
+  if [ "$dc3_marker_out" != 58 ]; then
+    setup_error "DC3 marker affirmative control failed: $dc3_control M1 found=$dc3_marker_out expected=58"
   fi
 
   echo_line="$(sed -n '113p' "$dc3_echo")"
@@ -573,8 +573,8 @@ if [ "$scenario" = DC4 ]; then
 
   dc4_marker_count 0 "$m1_pat" "$dc4_control"
   dc4_require_marker_read "$dc4_control M1" "$dc4_marker_out" "$dc4_marker_status"
-  if [ "$dc4_marker_out" != 49 ]; then
-    setup_error "DC4 marker affirmative control failed: $dc4_control M1 found=$dc4_marker_out expected=49"
+  if [ "$dc4_marker_out" != 58 ]; then
+    setup_error "DC4 marker affirmative control failed: $dc4_control M1 found=$dc4_marker_out expected=58"
   fi
 
   echo_line="$(sed -n '113p' "$dc4_echo")"
@@ -808,8 +808,8 @@ if [ "$scenario" = DC5 ]; then
   # --- Same-run affirmative and synthetic detector-validity controls, before assertions -----------------
   dc5_marker_count 0 "$m1_pat" "$dc5_control"
   dc5_require_marker_read "$dc5_control M1" "$dc5_marker_out" "$dc5_marker_status"
-  if [ "$dc5_marker_out" != 49 ]; then
-    setup_error "DC5 marker affirmative control failed: $dc5_control M1 found=$dc5_marker_out expected=49"
+  if [ "$dc5_marker_out" != 58 ]; then
+    setup_error "DC5 marker affirmative control failed: $dc5_control M1 found=$dc5_marker_out expected=58"
   fi
 
   echo_line="$(sed -n '113p' "$dc5_echo")"
@@ -1054,7 +1054,7 @@ fi
 check_needle "needle (a) LeanIn/Exe/DefuncEcho.lean:113 names cpsEcho" "$cps_name" 1
 
 check_needle "needle (b) LeanIn/Test/Control.lean M1" \
-  "${m1_count["LeanIn/Test/Control.lean"]:-missing}" 49
+  "${m1_count["LeanIn/Test/Control.lean"]:-missing}" 58
 
 typed_lines_expected="411 463 499 504 567 574 583 713 779 811"
 typed_lines_found="$(lines_matching 1 "$m3a_pat|$m3b_pat" LeanIn/Test/AwaitControl.lean)"
@@ -1077,10 +1077,10 @@ if [ "${#needle_failures[@]}" -ne 0 ]; then
 fi
 
 # --- Pinned totals -----------------------------------------------------------------------------------------
-check_equal "total M1" "$total_m1" 144
-check_equal "total M2" "$total_m2" 136
-check_equal "total M3a" "$total_m3a" 530
-check_equal "total M3b" "$total_m3b" 263
+check_equal "total M1" "$total_m1" 152
+check_equal "total M2" "$total_m2" 166
+check_equal "total M3a" "$total_m3a" 533
+check_equal "total M3b" "$total_m3b" 278
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
 arm() { # <file> <marker-class> <expected>

@@ -30,6 +30,8 @@ nix develop -c bash tests/machine-bracket-contract.sh MB12
 nix develop -c bash tests/machine-bracket-contract.sh MB13
 nix develop -c bash tests/machine-bracket-contract.sh MB14
 nix develop -c bash tests/machine-bracket-contract.sh MB15
+nix develop -c bash tests/machine-bracket-contract.sh MB16
+nix develop -c bash tests/machine-bracket-contract.sh MB17
 ```
 
 Exit status: `0` the selected scenario's Then holds; `1` the selected scenario's own Then does not
@@ -41,6 +43,9 @@ could not be created, or a detector's own controls do not hold).
 
 `MB1`–`MB4` build `LeanIn` only (`lake build LeanIn`) and elaborate tracked probe modules with
 `lake env lean`. `MB5`–`MB15` build `controls` and `tracePair` (`lake build controls tracePair`).
+`MB16` builds `tracePair` (`lake build tracePair`) and elaborates `tests/machine-bracket/mb-tracepairing.lean`
+with `lake env lean`; `MB17` builds `LeanIn.Net.Process` (`lake build LeanIn.Net.Process`) and elaborates
+`tests/machine-bracket/mb-process.lean` with `lake env lean`.
 Every subject invocation is bounded by the fixture watchdog (`MCBRACKET_WATCHDOG`, default 120 s;
 builds use `MCBRACKET_BUILD_WATCHDOG`, default 1800 s). Scratch files live in the fixture's
 `mktemp -d` directory and are removed on exit.
@@ -55,6 +60,14 @@ Tracked probes under `tests/machine-bracket/`:
   `mb-nested-finalizer.lean`, `mb-local-capture.lean`, `mb-callback-in-finalizer.lean`,
   `mb-invoke-callback-in-finalizer.lean`, `mb-cross-raise.lean`.
 - Positive controls: `mb-positive.lean`, `mb-same-raise.lean`.
+- `mb-tracepairing.lean` — compiled-environment report for `LeanIn.Test.TracePairing`: the generated
+  `Shapes.shapeFinalizer.finally.St/.step/.run` family, the `Shapes.shapeFinalizer` entry and its
+  `Task.EAsync` type, the `runWithAbort` wiring to `finallyDirect` and `finally.run`, the absence of
+  every `ShapeFinalizerMachine` constant, and the `runFinalizerCompiled` body reference counts.
+- `mb-process.lean` — compiled-environment report for `LeanIn.Net.Process`: the generated private
+  `reapMachine.St/.step/.run/.runWithAbort` family, the absence of the old CPS `reap` constant, and
+  the `withSpawn`/`withSpawnPinned` body reference counts for `finallyWith`, `reapMachine.runWithAbort`,
+  `Task.Async.«finally»` and `reap`.
 
 The runtime driver boundary is:
 
@@ -107,9 +120,22 @@ failure is a setup error (exit `2`), never the scenario's Then.
 
 ## Base observations
 
-Nominated base: `b9ec88b8493b9e88fd1b176dc33f65e44a869aac`. All fifteen scenarios are `new surface`
-at this base: the intended boundaries are genuinely absent under any name, no pre-fix assertion red
-is manufactured, and no cut is staged. The approved contract is pinned and green on the final bytes.
+Nominated base: `b9ec88b8493b9e88fd1b176dc33f65e44a869aac`. MB1–MB15 are `new surface` at this base:
+the intended boundaries are genuinely absent under any name, no pre-fix assertion red is manufactured,
+and no cut is staged. The approved contract is pinned and green on the final bytes.
+
+`MB16` and `MB17` are nominated against the pre-item revision
+`b7cfb40917ef569156ecec3b3e04bf3fdfeef562` and classified `red` there; no cut is staged. At `b7cfb40`,
+`LeanIn/Test/TracePairing.lean` still carries `namespace ShapeFinalizerMachine` with `inductive State`,
+`partial def step` and `def run`, and `runFinalizerCompiled` builds a local
+`let prog : LeanIn.Task.EAsync IO.Error Unit` over `ShapeFinalizerMachine.run`, with no
+`Shapes.shapeFinalizer` declaration and no `.finally.St/.step/.run` family. `LeanIn/Net/Process.lean`
+still declares the private CPS `def reap`, and `withSpawn`/`withSpawnPinned` build
+`Task.Async.«finally» (bracketBody …) (reap slot pubCell)`, with no `reapMachine` family. Both probes
+elaborate at `b7cfb40` because they inspect the compiled environment by name traversal rather than
+referencing absent identifiers in source; each scenario's own Then fails there (exit `1`) with the
+family absent, the old stand-in/CPS reap present and the driver/bracket on the hand-written program.
+An elaboration failure or exit `2` at that revision is not a valid red.
 
 Absence evidence observed on an isolated `git archive b9ec88b8493b9e88fd1b176dc33f65e44a869aac`
 copy:
@@ -965,3 +991,132 @@ Equivalent-exposure check: base task-layer counted cleanup exists but no compile
 or `--machine-bracket` dispatch exists under any name.
 
 **Focused command.** `nix develop -c bash tests/machine-bracket-contract.sh MB15`.
+
+### MB16 — TracePairing finalizer shape is real compiled finalizer output; old stand-in absent
+
+**Actor.** A client Lean probe module `tests/machine-bracket/mb-tracepairing.lean` (importing the
+compiled `LeanIn.Test.TracePairing` module and `Lean`) elaborated with `lake env lean`; the shell
+fixture is the observer.
+
+**Boundary.** One invocation of `nix develop -c bash tests/machine-bracket-contract.sh MB16`
+(setup builds `tracePair`, which builds `LeanIn.Test.TracePairing` and its dependencies; probe
+elaborated with `lake env lean`). This is a pure compiled-environment structural check: the probe
+executes no shape, spawns no process, opens no socket and reads no clock.
+
+**Given.** The compiled environment loaded at `OLeanLevel.private` (as in `mb-helper.lean`, so
+definition bodies are visible) for `LeanIn.Test.TracePairing`. `LeanIn/Test/TracePairing.lean` declares
+`async def shapeFinalizer (u : Unit) (push : Task.Item → BaseIO Unit) (rec : Recorder) (raise : Bool)
+(finLabel : String) : Unit` with a top-level `finally do`; `runFinalizerCompiled` drives the compiled
+entry on one executor. The probe emits parsed records naming constants, kind, visibility and reference
+counts (never raw token presence alone).
+
+**When.** The probe traverses the compiled environment's constants for the generated family names and
+the old stand-in namespace, and counts constant references in the driver and `runWithAbort` bodies;
+the fixture parses the records and checks the relations.
+
+**Then.** Parsed records hold:
+1. Generated finalizer family present: constants whose names end
+   `Shapes.shapeFinalizer.finally.St` (inductive), `Shapes.shapeFinalizer.finally.step` (defn) and
+   `Shapes.shapeFinalizer.finally.run` (defn) exist in `LeanIn.Test.TracePairing`, the compiled entry
+   `Shapes.shapeFinalizer` exists as a `Task.EAsync`-typed declaration, and
+   `Shapes.shapeFinalizer.runWithAbort` exists and its body references `LeanIn.Async.finallyDirect`
+   and the generated `Shapes.shapeFinalizer.finally.run` (the wiring relation, not just a family name).
+   Names are bound to the full `LeanIn.Test.TracePairing.Shapes` path, with the expected declaration
+   kinds and public visibility.
+2. Old stand-in absent: no constant in the `LeanIn.Test.TracePairing` environment has a name component
+   `ShapeFinalizerMachine` (zero constants under `Shapes.ShapeFinalizerMachine.State`/`.step`/`.run` or
+   any renamed equivalent), so the old hand-written stand-in API is gone.
+3. Driver uses the compiled entry: the `runFinalizerCompiled` definition body references the compiled
+   `Shapes.shapeFinalizer` entry (count ≥ 1) and references `ShapeFinalizerMachine` zero times.
+4. Detector self-control: a canonical environment report with the three family constants, no stand-in
+   and the expected wiring/reference relations is accepted; near misses (missing `finally.St`, a
+   missing `finally.step`/`finally.run`, missing `runWithAbort`, wrong kind for a member, a private
+   family member, a family name not bound to the full module path, any `ShapeFinalizerMachine`
+   constant present, a non-`Task.EAsync` entry type, `runWithAbort` not referencing
+   `finallyDirect`/`finally.run`, or the driver not referencing `shapeFinalizer` or referencing the
+   stand-in) are rejected; a detector-control failure exits `2`.
+
+**Why.** `tracePair shape --shape finalizer` trace bytes and arm counts (`TH12`) cannot distinguish
+real compiler output from a hand-written machine-shaped stand-in. C6 requires the compiled side to be
+real compiled finalizer output and the stand-in/local program to be removed; MB16 pins that
+provenance structurally.
+
+**Reachability.** `red` at the nominated pre-item revision
+`b7cfb40917ef569156ecec3b3e04bf3fdfeef562`.
+
+**Base observation.** At `b7cfb40`, `LeanIn/Test/TracePairing.lean` carries `namespace
+ShapeFinalizerMachine` with `inductive State`, `partial def step` and `def run`, and
+`runFinalizerCompiled` builds a local `let prog : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx =>
+ShapeFinalizerMachine.run …⟩`; there is no `Shapes.shapeFinalizer` declaration and no
+`.finally.St/.step/.run` family. The probe elaborates at `b7cfb40` because it inspects the environment
+by name traversal rather than referencing absent identifiers in source; its own Then exits `1` with
+the family absent, the stand-in present and the driver on the hand-written program. No cut is staged;
+exit `2` or elaboration failure is not a valid red.
+
+**Mock/fake shape.** None. Pure compiled-environment inspection under `lake env lean`; no live
+network, model, clock or external filesystem is reached.
+
+**Focused command.** `nix develop -c bash tests/machine-bracket-contract.sh MB16`.
+
+### MB17 — `Process` bracket uses the compiled reap machine through `finallyWith`; old CPS reap absent
+
+**Actor.** A client Lean probe module `tests/machine-bracket/mb-process.lean` (importing the compiled
+`LeanIn.Net.Process` module and `Lean`) elaborated with `lake env lean`; the shell fixture is the
+observer.
+
+**Boundary.** One invocation of `nix develop -c bash tests/machine-bracket-contract.sh MB17`
+(setup builds `LeanIn.Net.Process`; probe elaborated with `lake env lean`). Pure compiled-environment
+structural check; no executable under test, socket, clock or network.
+
+**Given.** The compiled environment loaded at `OLeanLevel.private` for `LeanIn.Net.Process`.
+`LeanIn/Net/Process.lean` declares `private async def reapMachine (c : Unit) (slot : IO.Ref (Option
+Process)) (pubCell : Task.Join (Option (Task.Task LaunchValue))) (push : Task.Item → BaseIO Unit) :
+Unit`; `withSpawn` and `withSpawnPinned` build `Async.finallyWith (bracketBody ...) (fun handoff
+cleanupCtx _fresh => reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared { done := ...,
+fail := ... } (fun e => ...))`. The probe emits parsed records naming constants, kind, visibility and
+reference counts.
+
+**When.** The probe enumerates `LeanIn.Net.Process` environment constants for the compiled
+`reapMachine` family and the old CPS `reap`, and counts references inside the `withSpawn` and
+`withSpawnPinned` definition bodies; the fixture parses and checks the relations.
+
+**Then.** Parsed records hold:
+1. Compiled family present: the generated machine family for the private `reapMachine` declaration
+   exists in `LeanIn.Net.Process` — `reapMachine.St` (inductive), `reapMachine.step` (opaque, the
+   compiled private partial step), `reapMachine.run` and `reapMachine.runWithAbort` (defn), bound to
+   the declaration's private generated names (`_private.LeanIn.Net.Process.*reapMachine.<suffix>`,
+   private visibility); the `runWithAbort` type returns `IO Unit` and is not a CPS `Task.Async` value.
+2. Old CPS finalizer absent: no constant in `LeanIn.Net.Process` whose name's final component is
+   `reap` (the old `private def reap ... : Task.Async Unit`) exists; the old CPS `asThrowing` helper
+   need not be asserted.
+3. Dispatch wiring: each of `withSpawn` and `withSpawnPinned` references
+   `LeanIn.Task.Async.finallyWith` at least once and references the generated
+   `reapMachine.runWithAbort` at least once, and references `LeanIn.Task.Async.«finally»` zero times
+   and a `reap` constant zero times (the body wiring relation, not just presence of a sibling name).
+4. Detector self-control: a canonical report with the `reapMachine` family, no `reap` constant and
+   the expected reference counts is accepted; near misses (missing `.St`/`.step`/`.run`/`.runWithAbort`,
+   wrong kind, public or non-private family name, old `reap` present, `runWithAbort` typed as a CPS
+   `Task.Async` value, `withSpawn` or `withSpawnPinned` using `Task.Async.«finally»` or `reap` or
+   missing `finallyWith`/`reapMachine.runWithAbort`, or an absent body binding) are rejected; a
+   detector-control failure exits `2`.
+
+**Why.** SS1–SS4 pin only user-visible `Process.withSpawn`/`withSpawnPinned` behavior, and
+`LeanIn/Net/Process.lean` is outside the census detector scope; without a structural pin a revert to
+the CPS `reap` + `Async.«finally»` bracket would stay green while violating C5. MB17 pins the compiled
+migration and its `finallyWith` cleanup dispatch.
+
+**Reachability.** `red` at the nominated pre-item revision
+`b7cfb40917ef569156ecec3b3e04bf3fdfeef562`.
+
+**Base observation.** At `b7cfb40`, `LeanIn/Net/Process.lean` declares the private CPS `def reap` (the
+`Async.Unit` finalizer that awaits the publication join, cancels and awaits the internal task, reads
+the slot and throws teardown failure), `withSpawn` and `withSpawnPinned` build `Task.Async.«finally»
+(bracketBody …) (reap slot pubCell)`, and no `reapMachine` family exists. The probe elaborates at
+`b7cfb40` by environment traversal; its own Then exits `1` with the family absent, the CPS `reap`
+present, and `withSpawn`/`withSpawnPinned` referencing `Task.Async.«finally»` with zero
+`finallyWith`/`reapMachine.runWithAbort` references. No cut is staged; exit `2` or elaboration failure
+is not a valid red.
+
+**Mock/fake shape.** None. Pure compiled-environment inspection under `lake env lean`.
+
+**Focused command.** `nix develop -c bash tests/machine-bracket-contract.sh MB17`.

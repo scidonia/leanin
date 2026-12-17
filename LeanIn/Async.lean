@@ -72,6 +72,11 @@ Grammar:
   owner lane). A finalizer typed failure wins over the body value and a body typed failure; a finalizer
   abort goes to the abort destination; declarations without `finally` emit the unchanged family shape.
 
+Finalizer cancellation is per entry: cancelling an enclosing task runs the enclosing machine entry's counted
+cleanup and does not, by itself, cancel a nested machine-call callee, whose own finalizer runs on its
+completion, fail or abort through its `runWithAbort` wrapper; a caller that needs a nested callee cancelled
+uses scopes or explicit cancellation.
+
 Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
 internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
 The abort destination is distinct from the typed `fail` channel and is never mapped into `ε`; the public
