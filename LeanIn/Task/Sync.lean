@@ -1044,9 +1044,9 @@ def close (c : Channel α) : IO Unit := do
 
 end Channel
 
-/-- **The wait group's state**: the outstanding count and the computations parked for zero. The sweep fields
-are the same bounded walk the semaphore and the channel use, so cancelled waiters are collected by list length
-rather than on every operation. -/
+/-- **The wait group's state**: the outstanding count and the computations parked for zero. Only the wait
+group uses this Lean waiter list and its bounded sweep, so cancelled waiters are collected by list length
+rather than on every operation; the semaphore and the channel use native waiter nodes instead. -/
 structure WgState where
   /-- Units of work added but not yet done. -/
   pending : Nat

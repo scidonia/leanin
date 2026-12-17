@@ -6,21 +6,24 @@
 # build of c/sync_core.c, runs it, and checks its records together with the production archive's exported
 # symbols and absence of test-only probe symbols. NS4 compiles the public-surface consumer and probes the
 # narrowed representation names against the selected Sync build. The stress selector runs the public
-# Task.Sync stress fixture against the production archive. The base-archive mode reads an isolated source
-# archive without building in the repository and records the absent native sync boundary with a same-detector
-# positive control, and for NS4 compiles a base-Sync build in a temporary output directory and records the
-# negative probes that still resolve.
+# Task.Sync stress fixture against the production archive. NS6 is a literal documentation check over the
+# three documentation pages with a same-run positive-control detector. The base-archive mode reads an isolated
+# source archive without building in the repository and records the absent native sync boundary with a
+# same-detector positive control, and for NS4 compiles a base-Sync build in a temporary output directory and
+# records the negative probes that still resolve.
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/native-sync-contract.sh NS1
 #   nix develop -c bash tests/native-sync-contract.sh NS2
 #   nix develop -c bash tests/native-sync-contract.sh NS3
 #   nix develop -c bash tests/native-sync-contract.sh NS4
+#   nix develop -c bash tests/native-sync-contract.sh NS6
 #   nix develop -c bash tests/native-sync-contract.sh stress
 #   nix develop -c bash tests/native-sync-contract.sh NS1 --base-root /absolute/base/archive
 #   nix develop -c bash tests/native-sync-contract.sh NS2 --base-root /absolute/base/archive
 #   nix develop -c bash tests/native-sync-contract.sh NS3 --base-root /absolute/base/archive
 #   nix develop -c bash tests/native-sync-contract.sh NS4 --base-root /absolute/base/archive
+#   nix develop -c bash tests/native-sync-contract.sh NS6 --base-root /absolute/base/archive
 #
 # Exit 2 is a setup failure: a build, compile, link, symbol probe or control failed, the fixture exited
 # without producing its records, the base archive is missing or the invocation is malformed. Exit 1 is a
@@ -64,8 +67,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scenario" in
-NS1 | NS2 | NS3 | NS4 | stress) ;;
-*) setup_error "usage: nix develop -c bash tests/native-sync-contract.sh NS1|NS2|NS3|NS4|stress [--base-root <absolute path>]" ;;
+NS1 | NS2 | NS3 | NS4 | NS6 | stress) ;;
+*) setup_error "usage: nix develop -c bash tests/native-sync-contract.sh NS1|NS2|NS3|NS4|NS6|stress [--base-root <absolute path>]" ;;
 esac
 
 readonly watchdog="${LEANIN_NATIVE_SYNC_WATCHDOG:-300}"
@@ -361,6 +364,131 @@ run_base_observation() {
 }
 
 # =====================================================================================================
+# NS6: native sync trusted-base documentation records
+# =====================================================================================================
+
+run_ns6() {
+  local root="$1" mode="green" path
+  if [ -n "$root" ]; then
+    mode="base"
+    case "$root" in
+    /*) ;;
+    *) setup_error "--base-root must be an absolute path: $root" ;;
+    esac
+    [ -d "$root" ] || setup_error "base archive directory is missing: $root"
+  fi
+
+  doc_path() {
+    if [ "$mode" = base ]; then printf '%s' "$root/$1"; else printf '%s' "$repo_root/$1"; fi
+  }
+
+  local -a doc_files=(docs/decisions.md docs/primitive-theory.md docs/proof-strategy.md)
+  local f
+  for f in "${doc_files[@]}"; do
+    path="$(doc_path "$f")"
+    [ -f "$path" ] || setup_error "the documentation page is absent: $path"
+  done
+
+  local control_total=0 control_matched=0 marker_total=0 marker_matched=0
+  local -a missing=()
+  local entry file marker literal matched
+  local -a control_specs=(
+    'docs/decisions.md|d14-heading|### D14 — The sync primitives are the task layer'
+    'docs/primitive-theory.md|w6-d14-record|No change from the sync primitives (W6, D14).'
+    'docs/proof-strategy.md|w6-d14-record|sync primitives change the TCB in no way (D14).'
+    'docs/proof-strategy.md|pinned-cell-path|c/pinned_cell.c'
+  )
+  for entry in "${control_specs[@]}"; do
+    file="${entry%%|*}"
+    entry="${entry#*|}"
+    marker="${entry%%|*}"
+    literal="${entry#*|}"
+    control_total=$((control_total + 1))
+    matched=0
+    if grep -Fq -- "$literal" "$(doc_path "$file")"; then
+      matched=1
+      control_matched=$((control_matched + 1))
+    fi
+    printf 'ns6|role=detector-control|mode=%s|file=%s|marker=%s|matched=%s|done=1\n' \
+      "$mode" "$file" "$marker" "$matched"
+  done
+  [ "$control_matched" -eq "$control_total" ] ||
+    setup_error "the NS6 detector-validity control did not match the base documentation text" \
+      "matched $control_matched of $control_total control markers"
+
+  local -a required_specs=(
+    'docs/decisions.md|d36-heading|### D36 — The Task.Sync hot state and waiter storage are a native C core behind private externs; public operations stay in Lean.'
+    'docs/decisions.md|sync-core-file|c/sync_core.c'
+    'docs/decisions.md|np-sync-chan-family|np_sync_chan_*'
+    'docs/decisions.md|np-sync-sem-family|np_sync_sem_*'
+    'docs/decisions.md|np-sync-node-family|np_sync_node_*'
+    'docs/decisions.md|pthread-mutex|pthread_mutex_t'
+    'docs/decisions.md|c11-atomics|C11 `_Atomic`'
+    'docs/decisions.md|lean-mark-mt|lean_mark_mt'
+    'docs/decisions.md|d14-supersession|Historical note, superseded for the native core (D36).'
+    'docs/decisions.md|w6-history-retained|records the Lean-only `Std.Mutex`/list mechanism as it stood at W6 and is retained as that history'
+    'docs/decisions.md|control-ns1|NS1 (native channel ABI'
+    'docs/decisions.md|control-ns4|NS4 (compile-only public surface preservation'
+    'docs/decisions.md|control-stress|`stress` (public multi-carrier channel/semaphore/mutex contention'
+    'docs/decisions.md|limits|**Limits.**'
+    'docs/primitive-theory.md|native-sync-section|## Native sync core'
+    'docs/primitive-theory.md|sync-core-file|c/sync_core.c'
+    'docs/primitive-theory.md|np-sync-chan-family|np_sync_chan_*'
+    'docs/primitive-theory.md|np-sync-sem-family|np_sync_sem_*'
+    'docs/primitive-theory.md|np-sync-node-family|np_sync_node_*'
+    'docs/primitive-theory.md|pthread-mutex|pthread_mutex_t'
+    'docs/primitive-theory.md|c11-atomics|C11 atomics'
+    'docs/primitive-theory.md|lean-mark-mt|lean_mark_mt'
+    'docs/primitive-theory.md|d36-supersession|Superseded for the native core (D36).'
+    'docs/primitive-theory.md|w6-history-retained|remains the W6 historical record'
+    'docs/primitive-theory.md|control-ns1|NS1–NS3'
+    'docs/primitive-theory.md|control-ns4|NS4 is a compile-only'
+    'docs/primitive-theory.md|control-stress|`stress` drives public multi-carrier contention'
+    'docs/primitive-theory.md|no-new-axiom|No new Lean axiom or theorem is added'
+    'docs/primitive-theory.md|limits|**Limits.**'
+    'docs/proof-strategy.md|d36-trusted-row|**The native sync core adds one bounded trusted row (D36).**'
+    'docs/proof-strategy.md|sync-core-file|c/sync_core.c'
+    'docs/proof-strategy.md|np-sync-chan-family|np_sync_chan_*'
+    'docs/proof-strategy.md|np-sync-sem-family|np_sync_sem_*'
+    'docs/proof-strategy.md|np-sync-node-family|np_sync_node_*'
+    'docs/proof-strategy.md|pthread-mutex|pthread_mutex_t'
+    'docs/proof-strategy.md|c11-atomics|C11 `_Atomic`'
+    'docs/proof-strategy.md|lean-mark-mt|lean_mark_mt'
+    'docs/proof-strategy.md|control-ns1-ns4-stress|NS1–NS4 and `stress`'
+    'docs/proof-strategy.md|not-proved-or-refined|not proved or refined'
+  )
+  for entry in "${required_specs[@]}"; do
+    file="${entry%%|*}"
+    entry="${entry#*|}"
+    marker="${entry%%|*}"
+    literal="${entry#*|}"
+    marker_total=$((marker_total + 1))
+    matched=0
+    if grep -Fq -- "$literal" "$(doc_path "$file")"; then
+      matched=1
+      marker_matched=$((marker_matched + 1))
+    else
+      missing+=("$file:$marker")
+    fi
+    printf 'ns6|role=required-marker|mode=%s|file=%s|marker=%s|matched=%s|done=1\n' \
+      "$mode" "$file" "$marker" "$matched"
+  done
+
+  local missing_text="none"
+  if [ "${#missing[@]}" -gt 0 ]; then
+    missing_text="$(printf '%s,' "${missing[@]}")"
+    missing_text="${missing_text%,}"
+  fi
+  printf 'ns6|role=missing-marker-assertion|mode=%s|controlMatched=%s|controlTotal=%s|requiredMatched=%s|requiredTotal=%s|missing=%s|done=1\n' \
+    "$mode" "$control_matched" "$control_total" "$marker_matched" "$marker_total" "$missing_text"
+  if [ "${#missing[@]}" -gt 0 ]; then
+    assertion_failed "required native sync markers are missing (${#missing[@]} of $marker_total)" \
+      "missing: $missing_text" "${missing[@]}"
+  fi
+  printf 'native-sync-contract: NS6 assertions hold\n'
+}
+
+# =====================================================================================================
 # NS4: public surface preservation and representation narrowing
 # =====================================================================================================
 
@@ -468,12 +596,20 @@ if [ -n "$base_root" ]; then
   if [ "$scenario" = stress ]; then
     setup_error "the stress selector does not take --base-root"
   fi
+  if [ "$scenario" = NS6 ]; then
+    run_ns6 "$base_root"
+    exit $?
+  fi
   if [ "$scenario" = NS4 ]; then
     run_ns4 "$base_root"
     exit $?
   fi
   run_base_observation "$base_root"
   exit 0
+fi
+if [ "$scenario" = NS6 ]; then
+  run_ns6 ""
+  exit $?
 fi
 if [ "$scenario" = NS4 ]; then
   run_ns4 ""

@@ -35,16 +35,19 @@ nix develop -c bash tests/native-sync-contract.sh NS1
 nix develop -c bash tests/native-sync-contract.sh NS2
 nix develop -c bash tests/native-sync-contract.sh NS3
 nix develop -c bash tests/native-sync-contract.sh NS4
+nix develop -c bash tests/native-sync-contract.sh NS6
 nix develop -c bash tests/native-sync-contract.sh stress
 nix develop -c bash tests/native-sync-contract.sh NS1 --base-root /absolute/path/to/base/archive
 nix develop -c bash tests/native-sync-contract.sh NS2 --base-root /absolute/path/to/base/archive
 nix develop -c bash tests/native-sync-contract.sh NS3 --base-root /absolute/path/to/base/archive
 nix develop -c bash tests/native-sync-contract.sh NS4 --base-root /absolute/path/to/base/archive
+nix develop -c bash tests/native-sync-contract.sh NS6 --base-root /absolute/path/to/base/archive
 ```
 
 The `--base-root` form reads an isolated source archive of the nominated base outside the repository and
 reports the absent native sync boundary with its same-detector control. For NS4 it compiles a base-Sync build
-in a temporary output directory isolated from the current build and runs the surface probes against it.
+in a temporary output directory isolated from the current build and runs the surface probes against it. For
+NS6 it scans the same three documentation pages in the isolated base archive.
 
 ## Base absence and detector roles
 
@@ -337,13 +340,222 @@ receivers; and a held worker parks five channel waiters before an accepted retry
 The stress selector is a public-boundary regression check on this tree; its command is
 `nix develop -c bash tests/native-sync-contract.sh stress` and its expected result is status 0.
 
+## NS6 — native sync trusted-base documentation records
+
+**Actor.** The documentation check in `tests/native-sync-contract.sh NS6`, reading `docs/decisions.md`,
+`docs/primitive-theory.md` and `docs/proof-strategy.md`; with `--base-root` it reads the same three pages
+from the isolated base archive.
+
+**Boundary.** Literal content of the three documentation pages and the same-run affirmative
+detector control; no runtime code, fixture, external service or clock is exercised.
+
+**Given.** The three documentation pages of the current tree (or, with `--base-root`, the same three pages
+from the isolated base archive).
+
+**When.** The script runs the literal detector over existing `D14` and `c/pinned_cell.c` text in those pages
+as its affirmative control, then scans each page for the required native-sync records, emitting one
+`ns6|role=...` record per control and required marker and one missing-marker assertion record.
+
+**Then.**
+
+- The detector control matches existing `D14` text in all three pages (`### D14 — The sync primitives are the
+  task layer` in `docs/decisions.md`, `No change from the sync primitives (W6, D14).` in
+  `docs/primitive-theory.md`, and `sync primitives change the TCB in no way (D14).` in
+  `docs/proof-strategy.md`) and `c/pinned_cell.c` in `docs/proof-strategy.md`. A control that does not match
+  is status 2.
+- `docs/decisions.md` carries the `### D36` heading, `c/sync_core.c`, the `np_sync_chan_*`,
+  `np_sync_sem_*` and `np_sync_node_*` family names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, the
+  `Historical note, superseded for the native core (D36).` D14/W6 history-preserving supersession, the
+  NS1/NS4/`stress` controls and `**Limits.**`.
+- `docs/primitive-theory.md` carries the `## Native sync core` section with `c/sync_core.c`, the three
+  family names, `pthread_mutex_t`, `C11 atomics`, `lean_mark_mt`, the
+  `Superseded for the native core (D36).` note retaining the W6 historical record, NS1–NS3, NS4, `stress`,
+  `No new Lean axiom or theorem is added` and `**Limits.**`.
+- `docs/proof-strategy.md` carries the bounded trusted row `(D36)` with `c/sync_core.c`, the three family
+  names, `pthread_mutex_t`, C11 `_Atomic`, `lean_mark_mt`, `NS1–NS4 and \`stress\`` and
+  `not proved or refined`.
+- When any required literal is absent the missing-marker assertion ends at status 1 naming the missing
+  `file:marker` entries; the pages are not required to contain the literal `NS6`.
+
+### NS6 base observation
+
+At the base revision `76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, read from an isolated source archive outside
+the repository, `nix develop -c bash tests/native-sync-contract.sh NS6 --base-root <archive>` returns status
+1: all four detector-control markers match and the required-marker records show 38 of 39 required markers
+missing (`**Limits.**` in `docs/decisions.md` is the one present at the base), with the missing-marker
+assertion naming the absent entries. On the current documentation pages the same command returns status 0
+with 4 of 4 controls and 39 of 39 required markers matched.
+
+## Fixed-worker benchmark record
+
+The fixed-worker `channel`, `mutex` and `semaphore` rows were measured with paired baseline and candidate
+`perfBench` binaries on one host in three interleaved rounds, baseline then candidate per scenario in each
+round.
+
+- Candidate commit: `2d81fcf7e62416548c4af35c6ac64aea95c660fd`.
+- Baseline: `perfBench` built from an external source archive of
+  `b4c4a0a4b369ee7bf27545e5ef30a5092698b1f4`; the raw lines report `commit=unknown` because that archive
+  carries no `.git`, so the baseline commit is recorded from the archive itself.
+- Host: `guanyin`, AMD Ryzen 9 7950X3D 16-Core Processor (32 CPUs), kernel `6.18.67`, load
+  `3.18/5.16/5.10`.
+- Commands (run through `nix develop -c bash` for each binary):
+  - `bench/runtime.sh --scenario channel --mode all --iterations 1000 --repeats 3 --pin-cpus 2,3`
+  - `bench/runtime.sh --scenario mutex --mode all --iterations 1000 --repeats 3 --pin-cpus 2,3`
+  - `bench/runtime.sh --scenario semaphore --mode all --iterations 1000 --repeats 3 --pin-cpus 2,3`
+- Samples: three interleaved baseline/candidate rounds with three repeats per mode per round, n=9 per cell.
+- Observed median/min ns per op:
+
+  | scenario | mode | baseline median/min | candidate median/min |
+  | -------- | ---- | ------------------- | -------------------- |
+  | channel | async | 1182/992 | 968/914 |
+  | channel | cps | 881/836 | 609/563 |
+  | mutex | async | 494/468 | 447/379 |
+  | mutex | cps | 538/518 | 501/465 |
+  | semaphore | async | 492/471 | 441/358 |
+  | semaphore | cps | 544/503 | 486/467 |
+
+- Decision: keep. All six rows improve in median and minimum, and the lifecycle and cancellation contracts
+  remain green.
+
+Raw benchmark records (round/arm markers followed by the raw `bench|...` lines; baseline `commit=unknown`
+because the baseline archive has no `.git`):
+
+```text
+=== round=1 arm=baseline scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=1156886|nsPerOp=1156|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=1155182|nsPerOp=1155|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=1182644|nsPerOp=1182|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=903683|nsPerOp=903|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=859639|nsPerOp=859|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=853757|nsPerOp=853|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+=== round=1 arm=candidate scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=945773|nsPerOp=945|processWallMs=5|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=968506|nsPerOp=968|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=1001589|nsPerOp=1001|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=754157|nsPerOp=754|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=625673|nsPerOp=625|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=563704|nsPerOp=563|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+=== round=1 arm=baseline scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=494533|nsPerOp=494|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=497127|nsPerOp=497|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=479794|nsPerOp=479|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=529559|nsPerOp=529|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.18/5.16/5.10|loadAfter=3.18/5.16/5.10|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=524350|nsPerOp=524|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=549598|nsPerOp=549|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+=== round=1 arm=candidate scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=379072|nsPerOp=379|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=432054|nsPerOp=432|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=447262|nsPerOp=447|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=475056|nsPerOp=475|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=477891|nsPerOp=477|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=536112|nsPerOp=536|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+=== round=1 arm=baseline scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=478702|nsPerOp=478|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=546031|nsPerOp=546|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=478262|nsPerOp=478|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=531574|nsPerOp=531|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=550359|nsPerOp=550|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=513669|nsPerOp=513|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+=== round=1 arm=candidate scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=435119|nsPerOp=435|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=463614|nsPerOp=463|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=430882|nsPerOp=430|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=496176|nsPerOp=496|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=501607|nsPerOp=501|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=585186|nsPerOp=585|processWallMs=5|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+=== round=2 arm=baseline scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=1322972|nsPerOp=1322|processWallMs=56|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=1235636|nsPerOp=1235|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=1220326|nsPerOp=1220|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=891579|nsPerOp=891|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=881039|nsPerOp=881|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=836875|nsPerOp=836|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=3.17/5.12/5.09|loadAfter=3.17/5.12/5.09|carriers=1
+=== round=2 arm=candidate scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=976571|nsPerOp=976|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=914323|nsPerOp=914|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=920685|nsPerOp=920|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=657503|nsPerOp=657|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=577962|nsPerOp=577|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=609162|nsPerOp=609|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+=== round=2 arm=baseline scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=471329|nsPerOp=471|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=468243|nsPerOp=468|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=493491|nsPerOp=493|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=522326|nsPerOp=522|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=545500|nsPerOp=545|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=518028|nsPerOp=518|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+=== round=2 arm=candidate scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=582590|nsPerOp=582|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=439959|nsPerOp=439|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=429418|nsPerOp=429|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=552724|nsPerOp=552|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=501606|nsPerOp=501|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=525833|nsPerOp=525|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+=== round=2 arm=baseline scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=531493|nsPerOp=531|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=481969|nsPerOp=481|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=471169|nsPerOp=471|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=503190|nsPerOp=503|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=552623|nsPerOp=552|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=544457|nsPerOp=544|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+=== round=2 arm=candidate scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=427775|nsPerOp=427|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=445990|nsPerOp=445|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=441632|nsPerOp=441|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=480406|nsPerOp=480|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=486909|nsPerOp=486|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=472341|nsPerOp=472|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.92/5.45/5.20|loadAfter=4.92/5.45/5.20|carriers=1
+=== round=3 arm=baseline scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=992012|nsPerOp=992|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=1193736|nsPerOp=1193|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=1097612|nsPerOp=1097|processWallMs=4|processCpuUserMs=10|processCpuSysMs=0|processCpuMs=10|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=944020|nsPerOp=944|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=1074238|nsPerOp=1074|processWallMs=4|processCpuUserMs=10|processCpuSysMs=0|processCpuMs=10|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=874828|nsPerOp=874|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+=== round=3 arm=candidate scenario=channel ===
+bench|protocol=1|repeat=1|scenario=channel|mode=async|iterations=1000|wallNs=995056|nsPerOp=995|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=async|iterations=1000|wallNs=946855|nsPerOp=946|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=async|iterations=1000|wallNs=973586|nsPerOp=973|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000|wallNs=581167|nsPerOp=581|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=channel|mode=cps|iterations=1000|wallNs=573072|nsPerOp=573|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=channel|mode=cps|iterations=1000|wallNs=638136|nsPerOp=638|processWallMs=49|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.31/5.31/5.15|loadAfter=4.31/5.31/5.15|carriers=1
+=== round=3 arm=baseline scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=522005|nsPerOp=522|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=509822|nsPerOp=509|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=584414|nsPerOp=584|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=571018|nsPerOp=571|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=538176|nsPerOp=538|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=559356|nsPerOp=559|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+=== round=3 arm=candidate scenario=mutex ===
+bench|protocol=1|repeat=1|scenario=mutex|mode=async|iterations=1000|wallNs=466088|nsPerOp=466|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=async|iterations=1000|wallNs=471358|nsPerOp=471|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=async|iterations=1000|wallNs=460378|nsPerOp=460|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=mutex|mode=cps|iterations=1000|wallNs=535180|nsPerOp=535|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=mutex|mode=cps|iterations=1000|wallNs=465017|nsPerOp=465|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=mutex|mode=cps|iterations=1000|wallNs=479303|nsPerOp=479|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+=== round=3 arm=baseline scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=511484|nsPerOp=511|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=492900|nsPerOp=492|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=505663|nsPerOp=505|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=541913|nsPerOp=541|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=545640|nsPerOp=545|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=593201|nsPerOp=593|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=unknown|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+=== round=3 arm=candidate scenario=semaphore ===
+bench|protocol=1|repeat=1|scenario=semaphore|mode=async|iterations=1000|wallNs=449737|nsPerOp=449|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=async|iterations=1000|wallNs=492719|nsPerOp=492|processWallMs=4|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=async|iterations=1000|wallNs=358413|nsPerOp=358|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=1|scenario=semaphore|mode=cps|iterations=1000|wallNs=530522|nsPerOp=530|processWallMs=4|processCpuUserMs=10|processCpuSysMs=0|processCpuMs=10|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=2|scenario=semaphore|mode=cps|iterations=1000|wallNs=484293|nsPerOp=484|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+bench|protocol=1|repeat=3|scenario=semaphore|mode=cps|iterations=1000|wallNs=467021|nsPerOp=467|processWallMs=3|processCpuUserMs=0|processCpuSysMs=0|processCpuMs=0|cores=32|pinning=2-3|commit=2d81fcf7e62416548c4af35c6ac64aea95c660fd|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|loadBefore=4.29/5.28/5.15|loadAfter=4.29/5.28/5.15|carriers=1
+```
+
 ## Exit status
 
 | status | meaning |
 | ------ | ------- |
 | 0 | every assertion of the selected scenario holds |
-| 1 | the selected scenario's own assertion failed: a record field differs from the required value or relation, a production archive symbol is missing or a `np_sync_test_*` symbol is present, or a base-absence assertion found the boundary present |
-| 2 | setup failure before the assertion: a build, compile, link, archive or detector-validity control failed, the fixture exited nonzero or produced no single record for a case, the base archive is missing or malformed, or the invocation is malformed |
+| 1 | the selected scenario's own assertion failed: a record field differs from the required value or relation, a production archive symbol is missing or a `np_sync_test_*` symbol is present, a base-absence assertion found the boundary present, or an NS6 required native-sync marker is missing |
+| 2 | setup failure before the assertion: a build, compile, link, archive or detector-validity control failed, the fixture exited nonzero or produced no single record for a case, the base archive is missing or malformed, an NS6 documentation page is absent, or the invocation is malformed |
 
 Exit 2 is never a scenario result: the run did not reach the assertion. The NS4 base observation is an
 expected status 1 result naming the representation probes that still resolve at the base, not a setup error.
@@ -364,7 +576,12 @@ expected status 1 result naming the representation probes that still resolve at 
   `Semaphore` and `Mutex`.
 - The NS3 and stress sections extend this page to native Semaphore/Mutex bindings, permit-count width,
   cancellation across parked and woken acquirers, public contention, close/drain and owner-stop settlement.
-  The benchmark record remains outside this page.
+  The fixed-worker benchmark record is the measurement section on this page.
 - NS4 is compile-only: it observes the module surface and representation visibility, not runtime behavior.
   Its base observation compiles only the base Sync module into the temporary build root and resolves all
   other imports from the same shared module build, so the Sync module measured is the base archive's.
+- NS6 checks only literal records in the three documentation pages with a same-run affirmative control; it
+  does not exercise runtime code or prove the native state machine.
+- The benchmark record is a single same-host paired measurement with pinned CPUs; it records observed
+  medians and minima for six rows, not a general performance guarantee, and the baseline raw lines carry
+  `commit=unknown` because the baseline archive has no `.git`.

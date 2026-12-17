@@ -253,7 +253,8 @@ static void sync_nodes_drop_waiters(sync_node_t *chain) {
 }
 
 /* Grow the physical ring by doubling up to the logical bound, preserving FIFO order. Runs under the
-   core lock. A failure is fatal and loud; the caller has not retained its payload yet. */
+   core lock. A failure is fatal and loud; the caller has already marked and retained its payload before
+   enqueue, and panicking here never silently drops that reference. */
 static void sync_chan_grow_locked(sync_chan_t *chan) {
   uint64_t needed = chan->size + 1;
   if (needed == 0) lean_internal_panic("Sync.Channel: channel size overflow");
