@@ -210,17 +210,18 @@ the action itself or by the drain taking its entry, never both. -/
 private structure WaitState where
   nextId : Nat := 0
   draining : Bool := false
+  /-- Registered waits, newest first; `drainWaitActions` reverses them to registration order. -/
   waiters : List (Nat × IO Unit) := []
   deriving Inhabited
 
-/-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
-whether it is a direct root's, the settlement cell, the step-failure handler a finalizer's own token carries, and
-the per-token cancellation wait registration. Private: the public `Cancel` below is the only type a caller
-sees. -/
+/-- The representation behind a `Cancel`: one monotone atomic cancellation flag, the token's id, whether it is a
+direct root's, the settlement cell, the step-failure handler a finalizer's own token carries, and the per-token
+cancellation wait registration. Private: the public `Cancel` below is the only type a caller sees. -/
 private structure CancelImpl where
-  /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
-  while a cancellation may set it from another. -/
-  flag : Std.Mutex Bool
+  /-- The cancellation flag: `0` until cancellation, `1` after. `set` is a release store and `isSet` an acquire
+  load, so a step that observes `1` also observes the writes sequenced before cancellation, while a reader of
+  `0` observes nothing cancellation published. -/
+  flag : LeanIn.Runtime.AtomicUInt64
   id : Nat
   /-- Whether this token belongs to a direct root started by `Task.Async.spawnRoot`. -/
   root : Bool
@@ -263,9 +264,11 @@ rather than about the runtime, whose total includes every other computation's an
 read. `BaseIO` and not `IO` for the flag, because the read happens on a step's path and scheduling is `BaseIO`;
 idempotent, because a cancellation is a request rather than a state transition, so a second one is not a defect.
 
-The flag is a `Std.Mutex`, not a plain `IO.Ref`. A step may read it on one carrier while a cancellation sets it
-from another — a request's cancellation reaches a parked handler's token from whichever thread runs the cancel —
-so the read and the write share one lock rather than relying on a reference update being ordered.
+The flag is a `LeanIn.Runtime.AtomicUInt64` holding `0`/`1`. A step may read it on one carrier while a
+cancellation sets it from another — a request's cancellation reaches a parked handler's token from whichever
+thread runs the cancel — so the release store in `set` and the acquire load in `isSet` form the publication
+pair: a reader that observes `1` observes every write sequenced before `set`, and cancellation is monotone and
+idempotent.
 
 `root` marks the token of a handle started by `Task.Async.spawnRoot`. Only that token's settlement is observed:
 `Tcp.connectHostRoot` running as the direct root registers its staged-client cleanup and terminal callbacks there,
@@ -326,7 +329,8 @@ private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : I
       "LeanIn.Task.Cancel: the 64-bit task/token id space is exhausted; no further token can be minted \
        without repeating the id of a token that may still be alive")
   let n : Nat := prior.toNat
-  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
+  let flag ← LeanIn.Runtime.AtomicUInt64.new 0
+  return Cancel.ofImpl ⟨flag, n, root, ← Std.Mutex.new ({} : CancelSettlement),
     stepFailure, ← Std.Mutex.new ({} : WaitState)⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
@@ -534,15 +538,17 @@ private def completedCommitment (c : Cancel) : IO Bool :=
 /-- The lock-time decision of one completion attempt: the observers it took, or a loss/deferral. -/
 private inductive CompletedDecision where
   | lost
-  | observers (observers : List (Nat × (Settlement → IO Unit)))
+  | observers (clearReservation : Bool) (observers : List (Nat × (Settlement → IO Unit)))
   | deferred
 
 /-- What a completion's settlement attempt decided. -/
 private inductive CompletedDelivery where
   /-- The outcome was already settled (or another completion owns it): this completion writes nothing. -/
   | lost
-  /-- The completion owns the outcome and its observers have run; the caller writes the cell. -/
-  | publish (failure : Option IO.Error)
+  /-- The completion owns the outcome and its observers have run; the caller writes the cell. `clearReservation`
+  is `true` only when this completion released a `.completed` reservation, whose record must be cleared after the
+  cell publisher; an ordinary first-wins completion has installed no reservation to clear. -/
+  | publish (failure : Option IO.Error) (clearReservation : Bool)
   /-- The completion owns the outcome but a counted cleanup slot remains: the cell publisher is queued until the
   last slot is accounted. -/
   | deferred
@@ -575,7 +581,7 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         return CompletedDecision.deferred
       else
         set (take s)
-        return CompletedDecision.observers s.observers
+        return CompletedDecision.observers true s.observers
     else
       let owned :=
         match s.claim with
@@ -583,10 +589,11 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         | _               => s.cleanup.slots.isEmpty
       if !owned then return CompletedDecision.lost
       set (take s)
-      return CompletedDecision.observers s.observers
+      return CompletedDecision.observers false s.observers
   match decision with
   | .lost => return .lost
-  | .observers observers => return .publish (← runSettlementObservers observers .completed)
+  | .observers clearReservation observers =>
+      return .publish (← runSettlementObservers observers .completed) clearReservation
   | .deferred => return .deferred
 
 /-- **Deliver the reserved completion whose publisher was taken atomically.** The publisher and its running
@@ -891,10 +898,12 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
   | some observers => return (true, ← runSettlementObservers observers o)
 
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
+def set (c : Cancel) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease (Cancel.toImpl c).flag 1
 
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
+def isSet (c : Cancel) : BaseIO Bool := do
+  return (← LeanIn.Runtime.AtomicUInt64.loadAcquire (Cancel.toImpl c).flag) == 1
 
 /-- **Register a cancellation wait on a token.** Returns `some id` when the wait was registered before
 cancellation; `none` when the token was already set or a cancellation drain observed it during registration, in
@@ -910,7 +919,8 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
     let st ← get
     if st.draining then return (none : Option Nat)
     let id := st.nextId
-    modify fun _ => { st with nextId := id + 1, waiters := st.waiters ++ [(id, act)] }
+    -- Prepend: one cons without copying the table; the drain reverses back to registration order.
+    modify fun _ => { st with nextId := id + 1, waiters := (id, act) :: st.waiters }
     return some id
   match registered with
   | none =>
@@ -929,11 +939,19 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
       return none
 
 /-- **Remove one registered cancellation wait.** Only that id for that token is removed; a token's ids are
-private to its own table, so another token's registration is untouched.
+private to its own table, so another token's registration is untouched. The common case — the matching entry at
+the head — releases the tail without walking or copying the list.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def unwatch (c : Cancel) (id : Nat) : IO Unit :=
   (Cancel.toImpl c).waits.atomically do
-    modify fun st => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+    let st ← get
+    match st.waiters with
+    | (headId, _) :: rest =>
+        if headId == id then
+          modify fun _ => { st with waiters := rest }
+        else
+          modify fun _ => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+    | [] => pure ()
 
 /-- Take and run every registered wait exactly once, returning the first failure without stopping the rest. A
 second call is a no-op because `draining` latches the first drain. -/
@@ -942,7 +960,7 @@ private def drainWaitActions (c : Cancel) : IO (Option IO.Error) := do
     let st ← get
     if st.draining then return ([] : List (IO Unit))
     modify fun _ => { st with draining := true, waiters := [] }
-    return st.waiters.map (fun p => p.2)
+    return st.waiters.reverse.map (fun p => p.2)
   let mut failure : Option IO.Error := none
   for act in ws do
     try
@@ -1098,9 +1116,9 @@ def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
       return
   -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
   -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
-  -- step. A finalizer's own token carries one, and then the token's flag mutex goes first — marking it
+  -- step. A finalizer's own token carries one, and then the token's cancellation flag is set first — marking it
   -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
-  -- cleanup that already failed — and the handler runs after that lock is released.
+  -- cleanup that already failed — and the handler runs after that release store.
   try it.act i
   catch e =>
     match it.cancel with
@@ -1628,22 +1646,17 @@ def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Uni
   | none   =>
       -- Register the cancellation wait before inserting the entry, so a cancellation that lands after insertion
       -- drains this entry; a cancellation observed during registration runs the removal itself and no waiter is
-      -- inserted. Registration stores the watch id in a mutex-guarded cell so the action that ran before the id
-      -- was published still finds nothing to remove, and the post-registration check below sees the flag.
+      -- inserted. Cancellation is per token, so the action removes every entry on this Join whose waiter carries
+      -- the token identity — the watch id is not available to the action when it runs during registration.
       let token := ctx.cancel
-      let regRef ← IO.mkRef (none : Option Nat)
+      let tokenId := Cancel.id token
       let remove : IO Unit := do
-        match ← regRef.get with
-        | none   => pure ()
-        | some id =>
-            j.waiters.atomically do
-              let ws ← get
-              set (ws.filter fun e =>
-                !(e.watchId == some id && Cancel.id e.waiter.ctx.cancel == Cancel.id token))
+        j.waiters.atomically do
+          let ws ← get
+          set (ws.filter fun e => Cancel.id e.waiter.ctx.cancel != tokenId)
       match ← Cancel.watch token remove with
       | none => pure ()
       | some id =>
-          regRef.set (some id)
           let outcome : Option (Option α) ← j.waiters.atomically do
             match ← liftM (joinValueAcquire cell) with
             | some v => return (some (some v))
@@ -1781,8 +1794,10 @@ def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Un
     Cancel.clearCompletedReservation t.token
   match ← Cancel.settleCompletedOrDefer t.token publishCell with
   | .lost => pure ()
-  | .publish failure => do
-      publishCell
+  | .publish failure clearReservation => do
+      let _ ← Join.resolveFirst? t.cell push v
+      if clearReservation then
+        Cancel.clearCompletedReservation t.token
       if let some e := failure then throw e
   | .deferred => pure ()
 

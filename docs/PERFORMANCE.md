@@ -4,7 +4,7 @@ Measured on this machine, against the two things worth comparing against: **`Std
 
 The runtime rows are diagnostics in `LeanIn/Test/Control.lean`, reproducible with the command printed beside them (§6 lists the modes). The rows that measured the HTTP server are historical records instead: its server, its tools and the commands that drove them were removed with the HTTP layer in 0.11.0, so those rows keep their method, context and values and are not reproducible from this tree — the status note below names the sections. None of them gates anything: a check that reads elapsed time is a check that fails on a busy machine, which is why the repository's *checks* are scenarios with controls and these are measurements.
 
-The current cloud-isolated baseline is §12 (measured on `88d4b13`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-88d4b13.md`](../bench/results/campaign-88d4b13.md)); §13 records the 0.21.0 benchmark coverage expansion as a fixed-worker campaign on `b4c4a0a` and the local shared-host smoke on `2780314`; §14 records the indicative handoff and native-sync instrumentation campaign on `2e95c3a`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-2e95c3a.md`](../bench/results/campaign-2e95c3a.md), and §14.6 records the fixed-worker rerun on `0ec0edb`, with raw files [`bench/results/handoff-dispatch-0ec0edb.txt`](../bench/results/handoff-dispatch-0ec0edb.txt), [`bench/results/handoff-matrix-0ec0edb.txt`](../bench/results/handoff-matrix-0ec0edb.txt) and [`bench/results/native-sync-0ec0edb.txt`](../bench/results/native-sync-0ec0edb.txt) and provenance in [`bench/results/campaign-0ec0edb.md`](../bench/results/campaign-0ec0edb.md); and §10 and §11 keep the earlier measurements they record.
+The current cloud-isolated baseline is §12 (measured on `88d4b13`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-88d4b13.md`](../bench/results/campaign-88d4b13.md)); §13 records the 0.21.0 benchmark coverage expansion as a fixed-worker campaign on `b4c4a0a` and the local shared-host smoke on `2780314`; §14 records the indicative handoff and native-sync instrumentation campaign on `2e95c3a`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-2e95c3a.md`](../bench/results/campaign-2e95c3a.md), and §14.6 records the fixed-worker rerun on `0ec0edb`, with raw files [`bench/results/handoff-dispatch-0ec0edb.txt`](../bench/results/handoff-dispatch-0ec0edb.txt), [`bench/results/handoff-matrix-0ec0edb.txt`](../bench/results/handoff-matrix-0ec0edb.txt) and [`bench/results/native-sync-0ec0edb.txt`](../bench/results/native-sync-0ec0edb.txt) and provenance in [`bench/results/campaign-0ec0edb.md`](../bench/results/campaign-0ec0edb.md); §14.7 records the local paired public-waiter wrapper pass measured on `e9f9af5`, with raw records [`bench/results/native-sync-e9f9af5.txt`](../bench/results/native-sync-e9f9af5.txt), [`bench/results/native-sync-d881a86.txt`](../bench/results/native-sync-d881a86.txt), [`bench/results/w219-paired-e9f9af5.txt`](../bench/results/w219-paired-e9f9af5.txt), [`bench/results/w219-paired-handoff-e9f9af5.txt`](../bench/results/w219-paired-handoff-e9f9af5.txt) and [`bench/results/w219-paired-dispatch-e9f9af5.txt`](../bench/results/w219-paired-dispatch-e9f9af5.txt) and provenance in [`bench/results/campaign-e9f9af5.md`](../bench/results/campaign-e9f9af5.md); and §10 and §11 keep the earlier measurements they record.
 
 ## 1. How to read these
 
@@ -2302,3 +2302,158 @@ attribution rows, not a claimed speedup ratio or asserted threshold.
   percentiles or ratios against a bound; contract checks cover grammar, field order, knob binding,
   counts, percentile ordering and refusal classes only. No runtime timing source changed for this
   campaign (`0ec0edb` was measured as prebuilt).
+
+### 14.7 Public wake/waiter wrapper pass (local paired, measured on `e9f9af5`)
+
+This subsection records the public Lean wake/waiter wrapper reduction pass measured on code commit
+`e9f9af5c8d3a1d4276e6dfbb8d44b435d3ebe9bd` (`e9f9af5`) against base
+`d881a86cdc12686f1e4464161604eec9bcb9d1fa` (`d881a86`). Raw records are
+[`bench/results/native-sync-e9f9af5.txt`](../bench/results/native-sync-e9f9af5.txt),
+[`bench/results/native-sync-d881a86.txt`](../bench/results/native-sync-d881a86.txt),
+[`bench/results/w219-paired-e9f9af5.txt`](../bench/results/w219-paired-e9f9af5.txt),
+[`bench/results/w219-paired-handoff-e9f9af5.txt`](../bench/results/w219-paired-handoff-e9f9af5.txt),
+[`bench/results/w219-paired-dispatch-e9f9af5.txt`](../bench/results/w219-paired-dispatch-e9f9af5.txt) and
+the full tables, commands and limits are in
+[`bench/results/campaign-e9f9af5.md`](../bench/results/campaign-e9f9af5.md).
+
+**Provenance and limits stated up front.** Measured on 2026-12-17 (raw runs 17:00-17:06 UTC) on local shared
+host `guanyin`, NixOS 27.05 `20261215.0e38b80` (Axolotl), kernel `6.18.67`, AMD Ryzen 9 7950X3D 16-Core
+Processor, 32 online logical CPUs `0-31`; every raw record carries `cores=32`, `pinning=0-31`,
+`kernel=6.18.67` and `cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor`. This is a different machine from
+the fixed B219 worker `bench2-01a27fa0` of §14.6 (`0ec0edb`, 8 online CPUs), so no cross-machine ratio,
+speedup or direct comparison against the fixed-worker numbers is claimed, and no cloud worker was
+created, reused or deleted. The claimed evidence is the interleaved base-vs-head comparison on this host;
+§14.6 rows below are same-shape references only. Host load ranges were: full base native-sync `1.66-1.84 / 3.39-3.52 / 4.53-4.59`, full head
+native-sync `1.82-1.92 / 3.56-3.64 / 4.61-4.65`; paired native-sync `1.82-1.99 / 3.18-3.22 / 4.40-4.42`;
+paired handoff `1.69-3.43 / 2.66-3.05 / 3.96-4.11`; paired dispatch `4.26-4.80 / 3.27-3.40 / 4.06-4.10`.
+All selections used `--pin-cpus none`; paired runs used `iterations=200`, two repeats per arm in
+ABBA/BAAB order (four records per side per arm), and the table cells are medians of those four records
+for `p50Ns / p99Ns / p999Ns`. These are printed records, not asserted thresholds, and no automated
+benchmark cadence was added. The spike probe that motivated the retry-descriptor shape was scratch-only
+and is not production evidence.
+
+**Exact commands.** Full native-sync runs (head then base; public and C-direct alternating per selection)
+were:
+
+```bash
+M=e9f9af5c8d3a1d4276e6dfbb8d44b435d3ebe9bd
+B=d881a86cdc12686f1e4464161604eec9bcb9d1fa
+
+# Base binary: built at a d881a86 checkout before the source edits, then preserved at the scratch path.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-base-perfDispatch
+# Head binary: built at an e9f9af5 checkout after the edits landed.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-head-final-perfDispatch
+
+# Full native-sync runs (head then base; public and C-direct alternating per selection)
+for mode in async cps; do
+  bash bench/dispatch.sh --scenario native-sync --mode "$mode" --native-path public,c-direct \
+    --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 \
+    --iterations 200 --repeats 1 --pin-cpus none --commit "$M" >> bench/results/native-sync-e9f9af5.txt
+  bash bench/dispatch.sh --scenario native-sync --mode "$mode" --native-path public,c-direct \
+    --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 \
+    --iterations 200 --repeats 1 --pin-cpus none --binary /tmp/w219-base-perfDispatch --commit "$B" \
+    >> bench/results/native-sync-d881a86.txt
+done
+```
+
+Paired native-sync rows invoked the two built `perfDispatch` binaries alternately for each arm and repeat:
+`$bin --scenario native-sync --mode $mode --family $fam --case $case --waiters $w --iterations 200
+--repeat $rep --commit $sha`; `$bin` was the base `perfDispatch` binary built from `d881a86` (the
+`--binary` path created in the command above) or the head `perfDispatch` binary built from `e9f9af5`,
+with modes `async,cps`, families
+`channel,mutex,semaphore`, cases `parked,cancel,close` (channel also `close`) and `contention` at waiters 8,
+and waiters `1,8`. Paired dispatch/lifecycle rows used the same alternation with `dispatch --variant
+inline|shared|mailbox --outcome-cell join` and `--variant inline --outcome-cell cell`, plus `lifecycle-join`,
+`lifecycle-rawcell`, `lifecycle-outcome` and `lifecycle-spawn-cancel` at `workers=2 streams=4`. Paired
+handoff rows used the same alternation with the selected `handoff-dispatch` and `handoff-matrix` arms and
+tails listed in the sidecar; the driver built the C-direct helper from the unchanged
+`tests/lane-benchmark/native-sync-direct.lean`. Targeted attribution ran `valgrind --tool=callgrind
+--separate-threads=yes` on the selected carrier thread for 20 iterations of `cps parked` with 8 waiters
+(channel, and mutex for the semaphore/mutex slice) on both binaries.
+
+**Observed paired native-sync results (public path).** Each cell is the median of four interleaved records
+per side (`p50Ns / p99Ns / p999Ns`); the last column is head p50 divided by base p50.
+
+| mode | family | case | waiters | base p50 / p99 / p999 (ns) | head p50 / p99 / p999 (ns) | head/base p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| async | channel | parked | 1 | 4809 / 10249 / 29120 | 4448 / 8952 / 23489 | 0.93 |
+| async | channel | parked | 8 | 44459 / 60755 / 86670 | 34816 / 55250 / 66221 | 0.78 |
+| async | channel | close | 8 | 20077 / 31655 / 43623 | 16727 / 28819 / 39239 | 0.83 |
+| async | channel | cancel | 8 | 38433 / 76060 / 131260 | 38182 / 54228 / 107730 | 0.99 |
+| async | mutex | parked | 8 | 19852 / 35327 / 51738 | 16522 / 27762 / 43122 | 0.83 |
+| async | semaphore | parked | 8 | 19943 / 25829 / 46995 | 17077 / 26085 / 40462 | 0.86 |
+| cps | channel | parked | 1 | 5581 / 8891 / 21796 | 4764 / 9829 / 21185 | 0.85 |
+| cps | channel | parked | 8 | 157004 / 201052 / 246739 | 114438 / 168055 / 197736 | 0.73 |
+| cps | channel | close | 1 | 4413 / 9488 / 24522 | 4043 / 8461 / 18195 | 0.92 |
+| cps | channel | close | 8 | 21095 / 32547 / 56823 | 18285 / 24942 / 43708 | 0.87 |
+| cps | channel | cancel | 8 | 40683 / 70659 / 95341 | 38062 / 57820 / 86820 | 0.94 |
+| cps | mutex | parked | 8 | 20594 / 34555 / 50872 | 17218 / 32702 / 41133 | 0.84 |
+| cps | semaphore | parked | 8 | 19702 / 31585 / 47550 | 16882 / 27412 / 45692 | 0.86 |
+| cps | semaphore | cancel | 8 | 39595 / 77057 / 115424 | 35533 / 53797 / 101783 | 0.90 |
+
+The full 34-arm table (including waiters 2, contention and the remaining cancel rows) is in the sidecar.
+The parked/cancel/close rows show reductions in both modes, strongest on the channel parked path (p50
+157.0 to 114.4 us, p99 201.1 to 168.1 us, p999 246.7 to 197.7 us at 8 waiters) and about 7-19% on the
+other parked/cancel/close rows. `contention` rows have sub-microsecond medians and mixed sign changes;
+they are recorded without a reduction claim. The paired dispatch table (sidecar) shows inline-join
+dispatch `842 / 4633 / 9443` to `596 / 4734 / 6978`, mailbox-join dispatch
+`72042 / 1103467 / 4525089` to `58596 / 203607 / 3477874`, and `lifecycle-rawcell`
+`16752 / 29346 / 39551` to `10545 / 21952 / 34515`; shared-join, outcome-cell, lifecycle-join/outcome
+and spawn-cancel are flat within local noise under that run's higher load. The paired handoff table
+(sidecar) has mixed signs and run-to-run variance as large as the differences (load `1.69-3.43` within
+the file; two of 264 invocations produced no record and reran clean individually), so no handoff
+reduction claim is made.
+
+**Same-shape reference to the B219 fixed-worker arms (no cross-machine ratio).** The §14.6 rows were
+measured on `bench2-01a27fa0` with 8 CPUs on `0ec0edb` (`nsPerOp / p50Ns / p99Ns / p999Ns`); the local
+columns are this campaign's paired medians on `guanyin` with 32 CPUs on `e9f9af5`. They are different
+machines and loads, so no ratio between the columns is claimed; the local paired base-to-head columns
+above carry the reduction claim.
+
+| arm (cps unless noted) | B219 fixed-worker `0ec0edb` | local paired base `d881a86` | local paired head `e9f9af5` |
+| --- | --- | --- | --- |
+| channel parked 8 | 261037 / 215077 / 267397 / 275279 | 157004 / 201052 / 246739 | 114438 / 168055 / 197736 |
+| channel close 8 | 73180 / 31478 / 46120 / 55104 | 21095 / 32547 / 56823 | 18285 / 24942 / 43708 |
+| channel cancel 8 | 111901 / 56606 / 66120 / 125821 | 40683 / 70659 / 95341 | 38062 / 57820 / 86820 |
+| mutex parked 8 | 65601 / 28624 / 46471 / 53611 | 20594 / 34555 / 50872 | 17218 / 32702 / 41133 |
+| semaphore parked 8 | 65508 / 28473 / 36907 / 55525 | 19702 / 31585 / 47550 | 16882 / 27412 / 45692 |
+| async channel parked 8 | 95788 / 59821 / 75084 / 120724 | 44459 / 60755 / 86670 | 34816 / 55250 / 66221 |
+
+**Public versus C-direct attribution.** Full runs include both paths with the same selections. Selected
+rows (`p50Ns / p99Ns / p999Ns`, single repeat, not paired) were: async channel parked 8 public
+`45497 / 70895 / 77778` base to `36560 / 54654 / 94169` head, C-direct `461 / 541 / 1021` to
+`561 / 791 / 1363`; cps channel parked 8 public `154234 / 197796 / 210851` to
+`127463 / 218907 / 229647`, C-direct `451 / 601 / 1102` to `500 / 642 / 3677`; cps channel close 8
+public `20589 / 27102 / 44284` to `17574 / 22603 / 36109`, C-direct `642 / 771 / 1222` to
+`461 / 922 / 5460`; cps mutex parked 8 public `19187 / 25789 / 39445` to `16141 / 22684 / 33925`,
+C-direct `471 / 762 / 5851` to `481 / 661 / 1493`; cps semaphore parked 8 public
+`20129 / 38443 / 54444` to `16051 / 29306 / 48763`, C-direct `461 / 531 / 1533` to
+`451 / 841 / 1393`. C-direct is the standalone helper calling the native core with bare wait nodes; it
+measures a different scope (no Lean wrapper, task settlement, carrier choreography or harness) and is
+not a speedup claim. The public wrapper remains tens to hundreds of times above that bare-node scope.
+
+**Targeted callgrind attribution.** `valgrind --tool=callgrind --separate-threads=yes` on the selected
+carrier thread, 20 iterations of `cps parked` with 8 waiters, user-space instruction counts (`Ir`) only;
+main-thread Lean initialization (about 168M Ir) is excluded and these are not wall-time measurements.
+
+| arm | base carrier Ir | head carrier Ir | head/base | attribution |
+| --- | --- | --- | --- | --- |
+| cps channel parked 8 | 32,480,261 | 25,455,717 | 0.78 | `Join.resolveFirst?` inclusive 8.07M (24.85%) to 0.26M (1.00%); `Join.deliver` 5.79M to 0.14M; `wakeAll` 8.93M to 6.02M; `commitSettlement` 5.34M to 4.84M; `LaneProvenance.currentLane?` 1.89M to 1.45M |
+| cps mutex parked 8 | 11,200,743 | 9,416,181 | 0.84 | `Join.resolveFirst?` inclusive 1.18M to 0.26M; `Join.deliver` 5.33M to 0.14M; `settleCompleted` 713K to 645K |
+
+On the head channel file the top user-space Ir symbols remain allocation/reference-counting and marking
+(`lean_mark_mt` 15.60%, `lean_dec_ref_cold` 14.47%, `mi_free` 7.33%, `lean_alloc_small_object_core`
+4.47%, `lean_apply_1` 3.98%), and `LaneProvenance.currentLane?` plus its mutex remain about 6.3% of
+instructions on the attributed lane. Callgrind counts user-space instructions on one selected thread and
+20 rounds, includes the `perfDispatch` harness gates and handle joins, excludes kernel/futex time and
+Lean initialization, and is attribution evidence only; `perf` is not available on this host.
+
+**Decision and limits.** Keep the wrapper reductions for the parked/cancel/close sync paths and the
+inline-join/mailbox-join dispatch and `lifecycle-rawcell` shapes; reject any reduction claim for
+contention, handoff-dispatch/matrix and the flat lifecycle/spawn-cancel rows, which are noise-dominated
+on this shared host. Raw paired records are kept as produced, including the two missing external spsc
+drain invocations (3/3 rows in that arm); their transient cause was not isolated. §14.6 remains the
+fixed-worker record measured on `0ec0edb` and is not rewritten. A same-shape fixed-worker rerun would
+need a separately authorized cloud worker; none was created or deleted for this pass.

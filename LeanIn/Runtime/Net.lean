@@ -656,9 +656,8 @@ inductive WakeRefusal where
 deriving Inhabited, BEq, Repr
 
 /-- The private representation of one retained wake registration: its id within its owning attachment slot, its
-observable route identity, its strict foreign-safe owner push, the closed bit under the registration's own mutex,
-and the owner-slot detach hook invoked by `close`. Private: no public eliminator reaches the closure or any owner
-state. -/
+observable route identity, its strict foreign-safe owner push, the atomic closed bit, and the owner-slot detach
+hook invoked by `close`. Private: no public eliminator reaches the closure or any owner state. -/
 private structure WakeRegImpl where
   /-- The registration's id within its owning attachment slot; a stale close never clears a newer live slot. -/
   id : Nat
@@ -670,13 +669,13 @@ private structure WakeRegImpl where
   token? : Option Sched.Executor.OwnerToken
   /-- The strict owner push: the adapter's foreign-safe admission verb, refusing without a shared fallback. -/
   pushCore : Task.Item → BaseIO Sched.Executor.PinnedAdmission
-  /-- The closed bit, under a mutex shared with the concurrent reader `isClosed`. -/
-  closed : Std.Mutex Bool
+  /-- The closed bit: `0` open, `1` closed, stored release and read acquire. -/
+  closed : AtomicUInt64
   /-- The owner-slot detach hook: clears the matching live registration id and leaves any newer one alone. -/
   onClose : Nat → IO Unit
 
 /-- The operations behind a wake registration, kept in a private spec so the public type has no public
-eliminator: no `casesOn` can reach the push closure, owner token, mutex or detach hook behind one. -/
+eliminator: no `casesOn` can reach the push closure, owner token, atomic closed word or detach hook behind one. -/
 private structure WakeRegSpec where
   /-- The value's own type. -/
   ty : Type
@@ -742,16 +741,15 @@ no monadic effect. -/
 def target (r : WakeRegistration) : LaneHandoff.WakeTarget :=
   let impl := WakeRegistration.toImpl r
   { ownerPush := some (fun it => do
-      let closed ← impl.closed.atomically do return (← get)
-      if closed then pure .refused else impl.pushCore it)
+      if (← AtomicUInt64.loadAcquire impl.closed) != 0 then pure .refused else impl.pushCore it)
     fallback := fun _ => pure () }
 
-/-- **Whether a registration has been closed or detached.** Reads the registration's own closed bit under its
-mutex; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its admission
-path, which is a separate fact from this bit.
+/-- **Whether a registration has been closed or detached.** Reads the registration's atomic closed bit with an
+acquire load; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its
+admission path, which is a separate fact from this bit.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
-def isClosed (r : @& WakeRegistration) : BaseIO Bool :=
-  (WakeRegistration.toImpl r).closed.atomically do return (← get)
+def isClosed (r : @& WakeRegistration) : BaseIO Bool := do
+  return (← AtomicUInt64.loadAcquire (WakeRegistration.toImpl r).closed) != 0
 
 /-- **Close and detach this registration, idempotently.** Sets the closed bit so future prompts through
 `target.ownerPush` report `.refused` and enqueue nothing, then clears the owning adapter's live slot only when the
@@ -760,8 +758,7 @@ Repeated calls are harmless; handoff queue state is not changed by the call itse
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def close (r : @& WakeRegistration) : IO Unit := do
   let impl := WakeRegistration.toImpl r
-  impl.closed.atomically do
-    set true
+  AtomicUInt64.storeRelease impl.closed 1
   impl.onClose impl.id
 
 end WakeRegistration
@@ -884,7 +881,7 @@ def attach (w : @& SharedWake) : IO WakeAttachResult := do
   if ← impl.stopped then
     pure (.refused .stopped)
   else
-    let closed ← Std.Mutex.new false
+    let closed ← AtomicUInt64.new 0
     let make (id : Nat) : WakeRegistration :=
       WakeRegistration.mkImpl {
         id := id
@@ -1130,7 +1127,7 @@ registration is closed or the worker is closing/stopped it returns `.refused` an
 There is no shared fallback. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def attachWake (w : @& ExternalWorker) : IO WakeAttachResult := do
   let impl := ExternalWorker.toImpl w
-  let closed ← Std.Mutex.new false
+  let closed ← AtomicUInt64.new 0
   impl.state.atomically do
     let st ← get
     match st.phase with
@@ -1674,12 +1671,9 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
     ⟨fun k ctx => do
       -- One first-wins cell shared by the three settlements of this call — the close's closed item, the body's
       -- outcome and the strict arm's refusal — so exactly one of them calls `k` on any interleaving.
-      let settled ← Std.Mutex.new false
-      let claim : IO Bool := settled.atomically do
-        let done ← get
-        if done then return false
-        set true
-        return true
+      let settled ← AtomicUInt64.new 0
+      let claim : IO Bool := do
+        return (← AtomicUInt64.fetchAddRelaxed settled 1) == 0
       let resultItem (r : Except IO.Error α) : Task.Item :=
         Task.Item.ofDeferred ctx fun ctx'' => do
           if ← claim then k (.ok r) ctx'' else pure ()
@@ -1823,7 +1817,7 @@ def attachWake (pc : PinnedConn) : Pinned WakeAttachResult :=
         pure (.refused .stopped)
       else
         let impl := PinnedConn.toImpl pc
-        let closed ← monadLift (Std.Mutex.new false : IO (Std.Mutex Bool))
+        let closed ← monadLift (AtomicUInt64.new 0)
         let make (id : Nat) : WakeRegistration :=
           WakeRegistration.mkImpl {
             id := id
@@ -2349,16 +2343,10 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
   Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.awaitLeaf"
     ⟨fun k ctx => do
-      let done ← Std.Mutex.new false
+      let done ← AtomicUInt64.new 0
       let produced ← Std.Mutex.new (none : Option (LeafResult α))
       let firstOnly (deliver : IO Unit) : IO Unit := do
-        let first ← done.atomically do
-          let fired ← get
-          if fired then return false
-          else
-            set true
-            return true
-        if first then deliver
+        if (← AtomicUInt64.fetchAddRelaxed done 1) == 0 then deliver
       -- A stop that takes the registration while the effect is completing would otherwise deliver the closed
       -- error for an effect whose outcome is already in hand. The first completion publishes its outcome here
       -- before it commits, and the stop's closed item delivers that outcome when it finds one.

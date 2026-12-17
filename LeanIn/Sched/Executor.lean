@@ -691,10 +691,16 @@ parker's section runs first its wait is recorded and this section's broadcast re
 one-wake, because the waiter that must wake is the one whose word this store set and a single notification can be
 taken by another parked waiter whose own word is clear. -/
 private def Executor.signalLocalReady (e : Executor α cap) (i : Nat) : BaseIO Unit := do
-  LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord i) 1
-  e.inject.atomically do
-    let st ← get
-    if 0 < st.parked then e.cv.notifyAll
+  let word := e.localReadyWord i
+  -- Fast path: a word already set means an earlier publisher has sequenced its store before the shared
+  -- section (or a parked owner is about to consume it), so this append needs no store and no second notify.
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire word) != 0 then
+    pure ()
+  else
+    LeanIn.Runtime.AtomicUInt64.storeRelease word 1
+    e.inject.atomically do
+      let st ← get
+      if 0 < st.parked then e.cv.notifyAll
 
 /-- **Push one item into the shared list across a carrier boundary, reporting whether the executor admitted it.**
 
@@ -1089,6 +1095,26 @@ private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) 
   else
     return none
 
+/-- **Find and remove one stop-time registration in a single pass.** A registration matches only when its
+number and full owner identity (`WorkerId` token and index) both match. The returned list keeps the surviving
+entries in their original append order; an absent or mismatched id answers `none` and returns nothing rebuilt,
+so a no-op caller leaves the existing list and state untouched. -/
+private def Executor.removeStopHook (hooks : List (Nat × Executor.WorkerId × α))
+    (id : Nat) (who : Executor.WorkerId) :
+    Option (α × List (Nat × Executor.WorkerId × α)) :=
+  match hooks with
+  | [] => none
+  | (n, reg, x) :: rest =>
+      if n == id then
+        if Executor.OwnerToken.same reg.token who.token && reg.index == who.index then
+          some (x, rest)
+        else
+          none
+      else
+        match Executor.removeStopHook rest id who with
+        | none => none
+        | some (found, rest') => some (found, (n, reg, x) :: rest')
+
 /-- **Retire one stop-time settlement that has not run**, bound to the capability's owner exactly as `commit` is:
 only a live registration with this number *and* this very `WorkerId` is removed. A retired number, an unknown
 number, or a registration that names another executor's worker (or another worker of this one) is a no-op with no
@@ -1098,11 +1124,9 @@ private def Executor.cancelStop (e : Executor α cap) (who : Executor.WorkerId) 
     throw (IO.userError "Executor.cancelStop: the identity does not name this executor's worker")
   e.inject.atomically do
     let st ← get
-    let keeps (p : Nat × Executor.WorkerId × α) : Bool :=
-      match p with
-      | (n, reg, _) =>
-          !(n == id && Executor.OwnerToken.same reg.token who.token && reg.index == who.index)
-    set { st with stopHooks := st.stopHooks.filter keeps }
+    match Executor.removeStopHook st.stopHooks id who with
+    | some (_, rest) => set { st with stopHooks := rest }
+    | none => pure ()
 
 /-- **Commit one settlement for one owner, retiring its stop registration in the same transition.**
 
@@ -1141,11 +1165,8 @@ An **owner** commit issues no such wake: its carrier is the running thread that 
 registration and will place the closed settlement itself. The commit is one-shot — a registration is live
 exactly once — so a repeated or retired id is refused without a queue mutation. -/
 private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
-    (ownerOrigin : Bool) : BaseIO Executor.PinnedAdmission := do
+    (ownerOrigin admitted : Bool) : BaseIO Executor.PinnedAdmission := do
   let ownerOk := e.identifies who who.index
-  -- Read outside the shared cell: an admitted working lane may still commit after the close, a thread on no
-  -- lane of this executor may not.
-  let admitted ← if ownerOk then e.callerIsAdmitted else pure false
   let accepted ← e.inject.atomically do
     let st ← get
     if !ownerOk || (st.stopping && !admitted) then
@@ -1153,26 +1174,23 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
     else
       -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
       -- refused without touching the queues, so a second commit cannot duplicate the settlement.
-      match st.stopHooks.find? (fun p => p.1 == id) with
-      | some (_, who', _) =>
-          if Executor.OwnerToken.same who'.token who.token && who'.index == who.index then
-            -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
-            -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
-            let notify := !ownerOrigin && 0 < st.parked
-            set { st with
-              stopHooks := st.stopHooks.filter (fun p => p.1 ≠ id)
-              pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
-            -- The owner's own delivery takes the private append; a delivery that may arrive on another thread
-            -- takes the submission-mutex-protected append and its readiness publication. The shared cell is
-            -- held here, so the nesting is the existing inject → queue order, never the reverse.
-            if ownerOrigin then
-              LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell who.index) x
-            else
-              LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
-            if notify then e.cv.notifyAll
-            return true
+      match Executor.removeStopHook st.stopHooks id who with
+      | some (_, rest) =>
+          -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
+          -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
+          let notify := !ownerOrigin && 0 < st.parked
+          set { st with
+            stopHooks := rest
+            pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
+          -- The owner's own delivery takes the private append; a delivery that may arrive on another thread
+          -- takes the submission-mutex-protected append and its readiness publication. The shared cell is
+          -- held here, so the nesting is the existing inject → queue order, never the reverse.
+          if ownerOrigin then
+            LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell who.index) x
           else
-            return false
+            LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
+          if notify then e.cv.notifyAll
+          return true
       | none => return false
   if accepted then
     -- A foreign delivery may have landed on a carrier parked in its own native loop poll, which the shared
@@ -1186,19 +1204,28 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
   else
     return .refused
 
-/-- **Commit a settlement the owner itself delivered**, retiring the registration in the same transition: the
-owner-origin spelling of `Executor.commitStopItemCore`. The lane takes the item alone — no readiness word and no
-wake — because the owning carrier is the thread making this delivery and will take its own lane. -/
+/-- **Commit a settlement through the owner-commit implementation.** One lane lookup supplies both halves of
+the admission decision: `ownerOrigin` only when the registered lane is this executor's and this worker's, and
+`admitted` whenever the lane belongs to this executor at all (the admitted-lane-after-close exception). No lane
+registration gives `(false, false)`, so an unregistered thread takes the foreign route and is refused after the
+close. -/
 private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
-    BaseIO Executor.PinnedAdmission :=
-  e.commitStopItemCore who id x true
+    BaseIO Executor.PinnedAdmission := do
+  let (ownerOrigin, admitted) ←
+    match ← LeanIn.Sched.LaneProvenance.currentLane? with
+    | some (inst, index) =>
+        pure (inst == e.instanceId && index == who.index % e.workerCount, inst == e.instanceId)
+    | none => pure (false, false)
+  e.commitStopItemCore who id x ownerOrigin admitted
 
 /-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
 the foreign-origin spelling of `Executor.commitStopItemCore`. The lane becomes ready and, with a waiter parked,
-one broadcast is counted and every parked carrier is woken. -/
+one broadcast is counted and every parked carrier is woken. The caller's lane admission is read before the shared
+cell, as the non-owner callers always have. -/
 private def Executor.commitStopItem (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
-    BaseIO Executor.PinnedAdmission :=
-  e.commitStopItemCore who id x false
+    BaseIO Executor.PinnedAdmission := do
+  let admitted ← if e.identifies who who.index then e.callerIsAdmitted else pure false
+  e.commitStopItemCore who id x false admitted
 
 /-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
 offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
@@ -1583,14 +1610,8 @@ one registered for another lane or another executor — takes the foreign `commi
 ready and a parked carrier woken. A caller-supplied capability therefore cannot turn a direct call into a
 no-wake owner delivery; the returned admission and the one-shot arbitration are unchanged, so a caller that
 already holds the registration sees `accepted`/`refused` exactly as before. -/
-def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | some (inst, index) =>
-      if inst == c.instanceId && index == c.who.index then
-        c.commitOwnerImpl c.who id x
-      else
-        c.commitImpl c.who id x
-  | none => c.commitImpl c.who id x
+def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
+  c.commitOwnerImpl c.who id x
 
 /-- **This capability at another worker of the same executor**, or `none` when `token` names another executor.
 The comparison is `OwnerToken.same`, so a capability can only be re-pointed within the executor that minted it:
