@@ -1390,6 +1390,31 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "limits stated: no perfstat where PMU unavailable; single-repeat/measurement shape as recorded"
       ],
       "commit": "bench: rerun handoff and native-sync campaign on a fixed worker"
+    },
+    {
+      "id": "D220",
+      "title": "Post-split reader-page reconciliation for wake adapters and benchmark discovery",
+      "outcome": "Reader pages that were split into completed D217 are reconciled with the final I217 wake-adapter surface and B218/B219 benchmark discovery: docs/design/03-synchronization.md records PinnedConn.attachWake/SharedWake/ExternalWorker/controls --lane-handoff and removes pre-integration limits; docs/pinned-conn.md enumerates attachWake/WakeRegistration; README/AGENTS include lane-integration contracts and the handoff/native-sync benchmark campaign commands/results; links and stale-claim controls verified.",
+      "dependsOn": [
+        "I217"
+      ],
+      "ownedPaths": [
+        "docs/design/03-synchronization.md",
+        "docs/pinned-conn.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "overlap": "serialize",
+      "order": 16,
+      "overlapNote": "Post-split docs reconciliation; waits for I217 final wake-adapter surface. B219 docs remain separate.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "03-synchronization and pinned-conn describe the public attachWake/SharedWake/ExternalWorker surface and controls",
+        "README/AGENTS include lane-integration contracts and B218/B219 benchmark discovery",
+        "stale live-limit claims removed and links/anchors verified"
+      ],
+      "commit": "docs: reconcile split reader pages with wake adapters and benchmark discovery"
     }
   ]
 }
