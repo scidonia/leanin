@@ -656,9 +656,8 @@ inductive WakeRefusal where
 deriving Inhabited, BEq, Repr
 
 /-- The private representation of one retained wake registration: its id within its owning attachment slot, its
-observable route identity, its strict foreign-safe owner push, the closed bit under the registration's own mutex,
-and the owner-slot detach hook invoked by `close`. Private: no public eliminator reaches the closure or any owner
-state. -/
+observable route identity, its strict foreign-safe owner push, the atomic closed bit, and the owner-slot detach
+hook invoked by `close`. Private: no public eliminator reaches the closure or any owner state. -/
 private structure WakeRegImpl where
   /-- The registration's id within its owning attachment slot; a stale close never clears a newer live slot. -/
   id : Nat
@@ -676,7 +675,7 @@ private structure WakeRegImpl where
   onClose : Nat → IO Unit
 
 /-- The operations behind a wake registration, kept in a private spec so the public type has no public
-eliminator: no `casesOn` can reach the push closure, owner token, mutex or detach hook behind one. -/
+eliminator: no `casesOn` can reach the push closure, owner token, atomic closed word or detach hook behind one. -/
 private structure WakeRegSpec where
   /-- The value's own type. -/
   ty : Type
@@ -745,9 +744,9 @@ def target (r : WakeRegistration) : LaneHandoff.WakeTarget :=
       if (← AtomicUInt64.loadAcquire impl.closed) != 0 then pure .refused else impl.pushCore it)
     fallback := fun _ => pure () }
 
-/-- **Whether a registration has been closed or detached.** Reads the registration's own closed bit under its
-mutex; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its admission
-path, which is a separate fact from this bit.
+/-- **Whether a registration has been closed or detached.** Reads the registration's atomic closed bit with an
+acquire load; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its
+admission path, which is a separate fact from this bit.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def isClosed (r : @& WakeRegistration) : BaseIO Bool := do
   return (← AtomicUInt64.loadAcquire (WakeRegistration.toImpl r).closed) != 0

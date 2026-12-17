@@ -206,7 +206,7 @@ On the head channel file the top user-space Ir symbols remain allocation/referen
 
 ## Limits
 
-- Local shared host `guanyin`, not the fixed cloud worker; no cross-machine ratio, speedup or fixed-worker claim against §14.6 (`0ec0edb`) is made. No cloud worker was created, reused or deleted for this record; a same-shape fixed-worker rerun remains an open item for the conductor if authorized.
+- Local shared host `guanyin`, not the fixed cloud worker; no cross-machine ratio, speedup or fixed-worker claim against §14.6 (`0ec0edb`) is made. No cloud worker was created, reused or deleted for this record; a same-shape fixed-worker rerun remains an open item if a separately authorized worker is available.
 - Paired rows are medians of four interleaved records per side (two repeats, ABBA/BAAB) with `iterations=200`; single-repeat full rows are illustrative and not ratios. The host was shared and load varied between and within files; `handoff-dispatch`/`handoff-matrix` and the high-load `dispatch`/`lifecycle` run show scheduling variance as large as the differences, so no handoff reduction is claimed and only the reduced parked/cancel/close, inline-join dispatch, mailbox-join dispatch and `lifecycle-rawcell` shapes are kept as evidence.
 - The `contention` rows and tiny handoff p50 rows are sub-microsecond to a few microseconds and noisy; observed signs are mixed and no claim is made for them.
 - The two external `spsc` drain invocations that produced no record on their first paired attempt are recorded as missing (3/3 rows in file); individual reruns passed and emitted records. The cause was not isolated in this pass.

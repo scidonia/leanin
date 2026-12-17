@@ -43,8 +43,9 @@ granted it. That is the law a waiter must not violate: **a cancelled waiter is g
 nothing.** The adapter route is rejected for exactly that reason; the mechanism above is what satisfies the
 law, because the wake is revocable.
 
-**Cancellation, per primitive.** A mutex or semaphore waiter's retry is stamped with the waiter's token by
-`ctx.resume`, so `Item.fire` skips it; a semaphore waiter's native node is unlinked by its cancellation watcher
+**Cancellation, per primitive.** A mutex or semaphore waiter's retry is a deferred `Item` built with the
+waiting computation's context, stamped with its token and re-entering through `Ctx.rebind`, so `Item.fire`
+skips it; a semaphore waiter's native node is unlinked by its cancellation watcher
 (a wait-group waiter's entry is dropped by a later walk over its Lean list). It was never granted anything, so a
 cancelled acquirer consumes no permit and is never a holder. A channel sender's value enters
 the queue only inside the sender's own step, and a receiver's dequeue only inside the receiver's own step, so a
@@ -103,50 +104,41 @@ until there is room — that is the back-pressure — and `recv` parks until the
 
 namespace LeanIn.Task.Sync
 
-/-- **A parked computation's cell, and the token that decides whether it is still wanted.** The cell is the
-waiter's own fresh `Join`; a wake resolves it, and the continuation registered on it re-enters the operation's
-step. The token is the waiting computation's, so a step enqueued after a cancellation is skipped by
-`Item.fire`.
+/-- **A parked wait-group computation's cell, and the token that decides whether it is still wanted.** This is
+the public waiter shape, used by `WaitGroup`; `Channel` parks private `ChanWaiter` descriptors and
+`Semaphore`/`Mutex` park private `SemWaiter` descriptors instead. The cell is the waiter's own fresh `Join`; a
+wake resolves it, and the continuation registered on it re-enters the operation's step. The token is the waiting
+computation's, so a step enqueued after a cancellation is skipped by `Item.fire`.
 
 `ownerWake` is the **recorded-owner route** the registering runtime step captured (`Ctx.ownerWake?`): the
 foreign-safe push into the recorded owner's pinned lane, which a waker that does not own that carrier may use.
-A channel waiter records it as the fallback for a context that captured no close hook, so a served
-`send`/`recv`, a `trySend`/`tryRecv` or `close` delivers its retry to its owner; the wait group's waiters leave it
-`none`.
+It is retained on this public shape; the wait group leaves it `none`.
 
-`resumeShared` is the waiting computation's **shared** route, the fallback for a waiter that recorded no owner.
-The operations that wake a waiter from a step (`release`, a served `send` or `recv`) use that step's own route;
-`Channel.close` and `WaitGroup.done` are plain `IO` with no step context, so they wake through this captured
-route instead — the inject, whose push unparks a parked waiter under its own lock. A wake transfers nothing
-either way.
+`resumeShared` is the waiting computation's **shared** route. `WaitGroup.done` is plain `IO` with no step
+context, so it wakes through this captured route — the inject, whose push unparks a parked waiter under its own
+lock. A wake transfers nothing.
 
-`stopCap` and `stopId` are a channel waiter's **owner-keyed close settlement**: a `send` or `recv` that parks
-registers the operation's `.closed` before its native node can become visible, so a stop that takes the
-registration places that settlement on the waiter's own lane. A normal wake commits the retry through the same
-registration, which is the one arbitration that decides whether the retry or the closed item runs; a refused
-commit enqueues nothing because the stop already owns the settlement. -/
+`stopCap` and `stopId` are retained on this public shape for a waiter whose parking path registers an
+owner-keyed close settlement; the wait group leaves both `none`. -/
 structure Waiter where
   /-- The cell this waiter parks on. A wake resolves it; resolving it transfers nothing. -/
   wake : Join Unit
   /-- The recorded owner's foreign-safe wake route, when the registering step had one; `none` keeps this
-  operation's caller/shared fallback. The route reports the executor's admission decision: `refused` means the
-  recorded owner's executor has stopped accepting pinned work, so the retry has no carrier left to run it. -/
+  operation's caller/shared fallback and is what the wait group leaves here. The route reports the executor's
+  admission decision: `refused` means the recorded owner's executor has stopped accepting pinned work, so the
+  retry has no carrier left to run it. -/
   ownerWake : Option (Item → BaseIO Sched.Executor.PinnedAdmission)
   /-- The waiting computation's shared route, for a wake issued by an `IO` operation with no step context. -/
   resumeShared : Item → BaseIO Unit
   /-- The waiting computation's cancellation token, read when the entry is pruned. -/
   token : Cancel
-  /-- **The owner-keyed close hook a channel waiter registered its closed settlement with**, when the
-  registering step had one. The channel's send and receive steps register a closed item before the native node
-  can become visible, so a carrier stop that takes the registration places the operation's public `.closed` on
-  its own owner lane; this field is what the normal wake uses to commit its retry item through the same
-  registration. The wait group's waiters leave it `none`, and so does a channel waiter registered under a
-  context built outside the runtime. -/
+  /-- The owner-keyed close hook, when the registering path had one; the wait group leaves it `none`. A parking
+  path that registers a closed settlement does so before its native node can become visible, so a carrier stop
+  that takes the registration places the operation's public `.closed` on its own owner lane. -/
   stopCap : Option (Sched.Executor.OwnerStop Item) := none
-  /-- The registration number of this waiter's pre-registered closed item, when `stopCap` is present. A normal
-  wake and a second-check observation both commit a retry through it, so the retry's own state commit and the
-  stop's closed item arbitrate over one settlement; the cancellation watcher also cancels this registration
-  when it cancels the waiter's native node. -/
+  /-- The registration number of the pre-registered closed item, when `stopCap` is present; the wait group
+  leaves it `none`. A normal wake and a second-check observation both commit a retry through it, so the retry's
+  own state commit and the stop's closed item arbitrate over one settlement. -/
   stopId : Option Nat := none
   /-- The `Cancel.watch` registration for this parked entry, when it was registered under a cancellable token.
   The matching normal wake or removal unwatches it. -/

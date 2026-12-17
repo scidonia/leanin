@@ -2323,7 +2323,7 @@ Processor, 32 online logical CPUs `0-31`; every raw record carries `cores=32`, `
 the fixed B219 worker `bench2-01a27fa0` of §14.6 (`0ec0edb`, 8 online CPUs), so no cross-machine ratio,
 speedup or direct comparison against the fixed-worker numbers is claimed, and no cloud worker was
 created, reused or deleted. The claimed evidence is the interleaved base-vs-head comparison on this host;
-§14.6 rows below are same-shape references only. Host load ranges were: full base native-sync `1.66-1.84 / 3.52 / 4.53-4.59`, full head
+§14.6 rows below are same-shape references only. Host load ranges were: full base native-sync `1.66-1.84 / 3.39-3.52 / 4.53-4.59`, full head
 native-sync `1.82-1.92 / 3.56-3.64 / 4.61-4.65`; paired native-sync `1.82-1.99 / 3.18-3.22 / 4.40-4.42`;
 paired handoff `1.69-3.43 / 2.66-3.05 / 3.96-4.11`; paired dispatch `4.26-4.80 / 3.27-3.40 / 4.06-4.10`.
 All selections used `--pin-cpus none`; paired runs used `iterations=200`, two repeats per arm in
@@ -2338,6 +2338,15 @@ were:
 ```bash
 M=e9f9af5c8d3a1d4276e6dfbb8d44b435d3ebe9bd
 B=d881a86cdc12686f1e4464161604eec9bcb9d1fa
+
+# Base binary: built at a d881a86 checkout before the source edits, then preserved at the scratch path.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-base-perfDispatch
+# Head binary: built at an e9f9af5 checkout after the edits landed.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-head-final-perfDispatch
+
+# Full native-sync runs (head then base; public and C-direct alternating per selection)
 for mode in async cps; do
   bash bench/dispatch.sh --scenario native-sync --mode "$mode" --native-path public,c-direct \
     --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 \
@@ -2351,8 +2360,9 @@ done
 
 Paired native-sync rows invoked the two built `perfDispatch` binaries alternately for each arm and repeat:
 `$bin --scenario native-sync --mode $mode --family $fam --case $case --waiters $w --iterations 200
---repeat $rep --commit $sha`; `$bin` was `/tmp/w219-base-perfDispatch` (built from `d881a86`) or
-`/tmp/w219-head-final-perfDispatch` (built from `e9f9af5`), with modes `async,cps`, families
+--repeat $rep --commit $sha`; `$bin` was the base `perfDispatch` binary built from `d881a86` (the
+`--binary` path created in the command above) or the head `perfDispatch` binary built from `e9f9af5`,
+with modes `async,cps`, families
 `channel,mutex,semaphore`, cases `parked,cancel,close` (channel also `close`) and `contention` at waiters 8,
 and waiters `1,8`. Paired dispatch/lifecycle rows used the same alternation with `dispatch --variant
 inline|shared|mailbox --outcome-cell join` and `--variant inline --outcome-cell cell`, plus `lifecycle-join`,
@@ -2446,4 +2456,4 @@ contention, handoff-dispatch/matrix and the flat lifecycle/spawn-cancel rows, wh
 on this shared host. Raw paired records are kept as produced, including the two missing external spsc
 drain invocations (3/3 rows in that arm); their transient cause was not isolated. §14.6 remains the
 fixed-worker record measured on `0ec0edb` and is not rewritten. A same-shape fixed-worker rerun would
-need a conductor-authorized cloud worker; none was created or deleted for this pass.
+need a separately authorized cloud worker; none was created or deleted for this pass.
