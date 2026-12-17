@@ -11,13 +11,13 @@
 # ordering only and are never bounded or compared across rows.
 #
 # Usage, from the repository root:
-#   nix develop -c bash tests/lane-benchmark-contract.sh LB1      (also LB2-LB7)
-#   nix develop -c bash tests/lane-benchmark-contract.sh base-LB1 (also base-LB2-base-LB7)
+#   nix develop -c bash tests/lane-benchmark-contract.sh LB1      (also LB2-LB8)
+#   nix develop -c bash tests/lane-benchmark-contract.sh base-LB1 (also base-LB2-base-LB8)
 #
 # base-LB1..base-LB6 run in an isolated checkout of c893760 with this fixture copied in; base-LB7
-# runs in an isolated checkout of 2e95c3a. Each base selector emits three role records
-# (absence-evidence, detector-validity-control, equivalent-exposure-check) and exits 3 when all
-# three hold.
+# runs in an isolated checkout of 2e95c3a; base-LB8 runs in an isolated checkout of 93e6b96. Each
+# base selector emits three role records (absence-evidence, detector-validity-control,
+# equivalent-exposure-check) and exits 3 when all three hold.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable/helper, scratch or watchdog timeout);
@@ -36,9 +36,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  LB1 | LB2 | LB3 | LB4 | LB5 | LB6 | LB7 | base-LB1 | base-LB2 | base-LB3 | base-LB4 | base-LB5 | base-LB6 | base-LB7) ;;
+  LB1 | LB2 | LB3 | LB4 | LB5 | LB6 | LB7 | LB8 | base-LB1 | base-LB2 | base-LB3 | base-LB4 | base-LB5 | base-LB6 | base-LB7 | base-LB8) ;;
   *)
-    printf 'usage: %s LB1|LB2|LB3|LB4|LB5|LB6|LB7|base-LB1|base-LB2|base-LB3|base-LB4|base-LB5|base-LB6|base-LB7\n' "$0" >&2
+    printf 'usage: %s LB1|LB2|LB3|LB4|LB5|LB6|LB7|LB8|base-LB1|base-LB2|base-LB3|base-LB4|base-LB5|base-LB6|base-LB7|base-LB8\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2116,6 +2116,333 @@ run_LB7() {
   return 0
 }
 
+# --- shared documentation contract helpers (LB8 and base-LB8) ---------------------------------
+
+four_number_cell_ok() {
+  local cell="$1" i v
+  local -a parts=() nums=()
+  IFS='/' read -r -a parts <<<"$cell"
+  [ "${#parts[@]}" -eq 4 ] || { _err "cell is not four slash-separated numbers: [$cell]"; return 1; }
+  for i in 0 1 2 3; do
+    v="$(trim_cell "${parts[$i]}")"
+    [[ "$v" =~ ^[0-9]+$ ]] || { _err "cell has a non-numeric value: [$cell]"; return 1; }
+    nums[$i]="$v"
+  done
+  if [ "$((10#${nums[1]}))" -gt "$((10#${nums[2]}))" ] || [ "$((10#${nums[2]}))" -gt "$((10#${nums[3]}))" ]; then
+    _err "cell percentile order violated: [$cell]"
+    return 1
+  fi
+  return 0
+}
+
+percentile_cells_ok() {
+  local p50="$1" p99="$2" p999="$3"
+  [[ "$p50" =~ ^[0-9]+$ && "$p99" =~ ^[0-9]+$ && "$p999" =~ ^[0-9]+$ ]] ||
+    { _err "percentile cells are not nonnegative integers: $p50/$p99/$p999"; return 1; }
+  if [ "$((10#$p50))" -gt "$((10#$p99))" ] || [ "$((10#$p99))" -gt "$((10#$p999))" ]; then
+    _err "percentile cells out of order: $p50/$p99/$p999"
+    return 1
+  fi
+  return 0
+}
+
+doc_table_rows() {
+  local file="$1" header="$2"
+  awk -v hdr="$header" '
+    found {
+      if ($0 ~ /^\|/) {
+        line = $0
+        gsub(/[| -]/, "", line)
+        if (line == "") next
+        print
+      } else exit
+    }
+    $0 == hdr { found = 1 }
+  ' "$file"
+}
+
+ROW_CELLS=()
+parse_table_row() {
+  local row="$1"
+  ROW_CELLS=()
+  IFS='|' read -r -a ROW_CELLS <<<"$row"
+}
+
+doc_heading_lines() {
+  local file="$1"
+  grep -E '^## [0-9]+\.' "$file" || true
+}
+
+# --- LB8 — docs/PERFORMANCE.md measured commit and attribution limits -------------------------
+
+run_LB8() {
+  local doc="docs/PERFORMANCE.md"
+  [ -f "$doc" ] || then_failed "LB8 Then: required documentation file is missing" "path=$doc"
+
+  local intro="$tmp/lb8-intro.txt"
+  awk '/^## / { exit } { print }' "$doc" >"$intro"
+  [ -s "$intro" ] || then_failed "LB8 intro Then: intro paragraphs are missing or empty"
+  assert_file_contains "LB8 intro" "$intro" '§14 records the indicative handoff and native-sync instrumentation campaign on `2e95c3a`'
+  assert_file_contains "LB8 intro" "$intro" '../bench/results/'
+  assert_file_contains "LB8 intro" "$intro" '../bench/results/campaign-2e95c3a.md'
+  assert_file_contains "LB8 intro" "$intro" '§12'
+  assert_file_contains "LB8 intro" "$intro" '88d4b13'
+  assert_file_contains "LB8 intro" "$intro" '§13'
+  assert_file_contains "LB8 intro" "$intro" 'b4c4a0a'
+  assert_file_contains "LB8 intro" "$intro" '2780314'
+  assert_file_contains "LB8 intro" "$intro" '§10'
+  assert_file_contains "LB8 intro" "$intro" '§11'
+
+  local -a numbered=()
+  mapfile -t numbered < <(doc_heading_lines "$doc")
+  [ "${#numbered[@]}" -ge 14 ] || then_failed "LB8 headings Then: expected numbered sections 1 through 14" "count=${#numbered[@]}"
+  local i
+  for i in $(seq 1 13); do
+    case "${numbered[$((i - 1))]}" in
+      "## $i. "*) ;;
+      *) then_failed "LB8 headings Then: section $i heading is missing or out of order" "got=${numbered[$((i - 1))]}" ;;
+    esac
+  done
+  local h14="## 14. Indicative handoff and native-sync instrumentation campaign (measured on 2e95c3a)"
+  [ "${numbered[13]}" = "$h14" ] || then_failed "LB8 headings Then: section 14 heading does not match" "got=${numbered[13]}" "expected=$h14"
+  assert_file_contains "LB8 headings" "$doc" '## 12. The v0.20.0 cloud-isolated baseline (measured on 88d4b13)'
+  assert_file_contains "LB8 headings" "$doc" '## 13. The 0.21.0 benchmark coverage expansion (fixed-worker campaign on b4c4a0a and local smoke on 2780314)'
+  assert_file_contains "LB8 headings" "$doc" '88d4b13'
+  assert_file_contains "LB8 headings" "$doc" 'b4c4a0a'
+  assert_file_contains "LB8 headings" "$doc" '2780314'
+
+  local s14="$tmp/lb8-s14.txt"
+  extract_sidecar_section "$doc" '^## 14[.] ' "$s14" || then_failed "LB8 Then: section 14 is missing or empty"
+  assert_file_contains "LB8 section 14" "$s14" "$campaign_commit_full"
+  assert_file_matches "LB8 section 14" "$s14" '`2e95c3a`'
+  assert_file_contains "LB8 section 14" "$s14" 'bec0b2a'
+  assert_file_contains "LB8 section 14" "$s14" 'c893760'
+  assert_file_contains "LB8 section 14" "$s14" '2026-12-17'
+  assert_file_contains "LB8 section 14" "$s14" 'guanyin'
+  assert_file_contains "LB8 section 14" "$s14" 'AMD Ryzen 9 7950X3D 16-Core Processor'
+  assert_file_contains "LB8 section 14" "$s14" '32 online logical CPUs'
+  assert_file_contains "LB8 section 14" "$s14" '6.18.67'
+  assert_file_contains "LB8 section 14" "$s14" 'NixOS 27.05'
+  assert_file_contains "LB8 section 14" "$s14" 'cores=32'
+  assert_file_contains "LB8 section 14" "$s14" 'pinning=0-31'
+  assert_file_contains "LB8 section 14" "$s14" '1.19-4.38 / 2.47-3.23 / 2.78-3.03'
+  assert_file_contains "LB8 section 14" "$s14" '1.19-3.02 / 2.47-2.80 / 2.78-2.89'
+  assert_file_contains "LB8 section 14" "$s14" '2.86-4.38 / 2.77-3.16 / 2.88-3.00'
+  assert_file_contains "LB8 section 14" "$s14" '3.70-4.28 / 3.08-3.23 / 2.98-3.03'
+
+  local rel
+  for rel in handoff-dispatch-2e95c3a.txt handoff-matrix-2e95c3a.txt native-sync-2e95c3a.txt campaign-2e95c3a.md; do
+    assert_file_contains "LB8 links" "$s14" "../bench/results/$rel"
+    [ -f "bench/results/$rel" ] || then_failed "LB8 links Then: linked artifact target is missing in the tree" "path=bench/results/$rel"
+  done
+
+  local text
+  for text in \
+    'bash bench/dispatch.sh --scenario handoff-dispatch' \
+    'bash bench/dispatch.sh --scenario handoff-matrix' \
+    'bash bench/dispatch.sh --scenario native-sync' \
+    '--commit "$M"' \
+    '--arm' '--lane-path' '--wake' '--capacity' '--burst' '--workers' '--streams' '--tail' \
+    '--route' '--handoff' '--contention' '--family' '--case' '--waiters' '--native-path'; do
+    assert_file_contains "LB8 commands" "$s14" "$text"
+  done
+
+  local cov_line
+  cov_line="$(grep -m1 '^- `handoff-dispatch-2e95c3a.txt`: ' "$s14" || true)"
+  printf '%s\n' "$cov_line" | grep -Fq '144' || then_failed "LB8 coverage Then: handoff-dispatch coverage line does not bind 144" "line=[$cov_line]"
+  cov_line="$(grep -m1 '^- `handoff-matrix-2e95c3a.txt`: ' "$s14" || true)"
+  printf '%s\n' "$cov_line" | grep -Fq '275' || then_failed "LB8 coverage Then: handoff-matrix coverage line does not bind 275" "line=[$cov_line]"
+  cov_line="$(grep -m1 '^- `native-sync-2e95c3a.txt`: ' "$s14" || true)"
+  printf '%s\n' "$cov_line" | grep -Fq '120' || then_failed "LB8 coverage Then: native-sync coverage line does not bind 120" "line=[$cov_line]"
+  for text in 144 275 120 arms paths 'wake modes' capacities bursts workers streams tails routes handoffs contention families cases waiters public c-direct; do
+    assert_file_contains "LB8 coverage" "$s14" "$text"
+  done
+
+  # handoff-dispatch minimum table
+  local header="| path / wakeMode / arm | settings | nsPerOp / p50Ns / p99Ns / p999Ns | measured on |"
+  local -a rows=()
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-dispatch table Then: minimum per path/wake/arm table is missing or has no rows"
+  local row measured timing
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 5 ] || then_failed "LB8 handoff-dispatch table Then: row does not have four columns" "row=$row"
+    measured="$(trim_cell "${ROW_CELLS[4]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-dispatch table Then: row is not named as measured on 2e95c3a" "row=$row"
+    timing="$(trim_cell "${ROW_CELLS[3]}")"
+    four_number_cell_ok "$timing" || then_failed "LB8 handoff-dispatch table Then: timing cell is malformed" "$CHECK_ERR" "row=$row"
+  done
+
+  # handoff-dispatch capacity sweep table
+  header="| capacity | nsPerOp | p50Ns | p99Ns | p999Ns | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-dispatch capacity table Then: capacity sweep table is missing or has no rows"
+  local -A hd_caps_seen=()
+  local cap
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 7 ] || then_failed "LB8 handoff-dispatch capacity table Then: row does not have six columns" "row=$row"
+    cap="$(trim_cell "${ROW_CELLS[1]}")"
+    hd_caps_seen["$cap"]=1
+    measured="$(trim_cell "${ROW_CELLS[6]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-dispatch capacity table Then: row is not named as measured on 2e95c3a" "row=$row"
+    percentile_cells_ok "$(trim_cell "${ROW_CELLS[3]}")" "$(trim_cell "${ROW_CELLS[4]}")" "$(trim_cell "${ROW_CELLS[5]}")" ||
+      then_failed "LB8 handoff-dispatch capacity table Then: percentile cells malformed or unordered" "$CHECK_ERR" "row=$row"
+    [[ "$(trim_cell "${ROW_CELLS[2]}")" =~ ^[0-9]+$ ]] || then_failed "LB8 handoff-dispatch capacity table Then: nsPerOp cell is not numeric" "row=$row"
+  done
+  require_seen "LB8 handoff-dispatch capacity table" "capacity" hd_caps_seen 1 8 64 256
+
+  # handoff-dispatch external wake tails table
+  header="| arm | tail | nsPerOp | p50Ns | p99Ns | p999Ns | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-dispatch tails table Then: external wake tails table is missing or has no rows"
+  local -A hd_tail_arms=() hd_tail_tails=()
+  local arm tail
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 8 ] || then_failed "LB8 handoff-dispatch tails table Then: row does not have seven columns" "row=$row"
+    arm="$(trim_cell "${ROW_CELLS[1]}")"
+    tail="$(trim_cell "${ROW_CELLS[2]}")"
+    hd_tail_arms["$arm"]=1
+    hd_tail_tails["$tail"]=1
+    measured="$(trim_cell "${ROW_CELLS[7]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-dispatch tails table Then: row is not named as measured on 2e95c3a" "row=$row"
+    percentile_cells_ok "$(trim_cell "${ROW_CELLS[4]}")" "$(trim_cell "${ROW_CELLS[5]}")" "$(trim_cell "${ROW_CELLS[6]}")" ||
+      then_failed "LB8 handoff-dispatch tails table Then: percentile cells malformed or unordered" "$CHECK_ERR" "row=$row"
+    [[ "$(trim_cell "${ROW_CELLS[3]}")" =~ ^[0-9]+$ ]] || then_failed "LB8 handoff-dispatch tails table Then: nsPerOp cell is not numeric" "row=$row"
+  done
+  require_seen "LB8 handoff-dispatch tails table" "arm" hd_tail_arms channel mpsc spsc
+  require_seen "LB8 handoff-dispatch tails table" "tail" hd_tail_tails none close drain cancel
+
+  # handoff-matrix route/handoff table
+  header="| route / handoff | settings | nsPerOp / p50Ns / p99Ns / p999Ns | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-matrix table Then: route/handoff table is missing or has no rows"
+  local -A hm_pairs_seen=()
+  local pair_label
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 5 ] || then_failed "LB8 handoff-matrix table Then: route/handoff row does not have four columns" "row=$row"
+    pair_label="$(trim_cell "${ROW_CELLS[1]}")"
+    hm_pairs_seen["$pair_label"]=1
+    measured="$(trim_cell "${ROW_CELLS[4]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-matrix table Then: row is not named as measured on 2e95c3a" "row=$row"
+    four_number_cell_ok "$(trim_cell "${ROW_CELLS[3]}")" || then_failed "LB8 handoff-matrix table Then: timing cell is malformed" "$CHECK_ERR" "row=$row"
+  done
+  require_seen "LB8 handoff-matrix table" "route/handoff" hm_pairs_seen \
+    'external / inline' 'external / mpsc' 'external / spsc' \
+    'pinned-to-shared / inline' 'pinned-to-shared / shared' \
+    'shared-to-pinned / mailbox' 'shared-to-pinned / mpsc' 'shared-to-pinned / spsc'
+
+  # handoff-matrix contention table
+  header="| route | handoff | contention | nsPerOp | p50Ns | p99Ns | p999Ns | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-matrix contention table Then: contention table is missing or has no rows"
+  local -A hm_cont_routes=() hm_cont_handoffs=() hm_cont_values=()
+  local route handoff contention
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 9 ] || then_failed "LB8 handoff-matrix contention table Then: row does not have eight columns" "row=$row"
+    route="$(trim_cell "${ROW_CELLS[1]}")"
+    handoff="$(trim_cell "${ROW_CELLS[2]}")"
+    contention="$(trim_cell "${ROW_CELLS[3]}")"
+    hm_cont_routes["$route"]=1
+    hm_cont_handoffs["$handoff"]=1
+    hm_cont_values["$contention"]=1
+    measured="$(trim_cell "${ROW_CELLS[8]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-matrix contention table Then: row is not named as measured on 2e95c3a" "row=$row"
+    percentile_cells_ok "$(trim_cell "${ROW_CELLS[5]}")" "$(trim_cell "${ROW_CELLS[6]}")" "$(trim_cell "${ROW_CELLS[7]}")" ||
+      then_failed "LB8 handoff-matrix contention table Then: percentile cells malformed or unordered" "$CHECK_ERR" "row=$row"
+    [[ "$(trim_cell "${ROW_CELLS[4]}")" =~ ^[0-9]+$ ]] || then_failed "LB8 handoff-matrix contention table Then: nsPerOp cell is not numeric" "row=$row"
+  done
+  require_seen "LB8 handoff-matrix contention table" "route" hm_cont_routes external pinned-to-shared shared-to-pinned
+  require_seen "LB8 handoff-matrix contention table" "handoff" hm_cont_handoffs inline shared spsc
+  require_seen "LB8 handoff-matrix contention table" "contention" hm_cont_values 0 1
+
+  # handoff-matrix tails table
+  header="| route | handoff | tail | nsPerOp | p50Ns | p99Ns | p999Ns | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -gt 0 ] || then_failed "LB8 handoff-matrix tails table Then: tails table is missing or has no rows"
+  local -A hm_tail_routes=() hm_tail_handoffs=() hm_tail_values=()
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 9 ] || then_failed "LB8 handoff-matrix tails table Then: row does not have eight columns" "row=$row"
+    route="$(trim_cell "${ROW_CELLS[1]}")"
+    handoff="$(trim_cell "${ROW_CELLS[2]}")"
+    tail="$(trim_cell "${ROW_CELLS[3]}")"
+    hm_tail_routes["$route"]=1
+    hm_tail_handoffs["$handoff"]=1
+    hm_tail_values["$tail"]=1
+    measured="$(trim_cell "${ROW_CELLS[8]}")"
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 handoff-matrix tails table Then: row is not named as measured on 2e95c3a" "row=$row"
+    percentile_cells_ok "$(trim_cell "${ROW_CELLS[5]}")" "$(trim_cell "${ROW_CELLS[6]}")" "$(trim_cell "${ROW_CELLS[7]}")" ||
+      then_failed "LB8 handoff-matrix tails table Then: percentile cells malformed or unordered" "$CHECK_ERR" "row=$row"
+    [[ "$(trim_cell "${ROW_CELLS[4]}")" =~ ^[0-9]+$ ]] || then_failed "LB8 handoff-matrix tails table Then: nsPerOp cell is not numeric" "row=$row"
+  done
+  require_seen "LB8 handoff-matrix tails table" "route" hm_tail_routes external shared-to-pinned
+  require_seen "LB8 handoff-matrix tails table" "handoff" hm_tail_handoffs mailbox mpsc spsc
+  require_seen "LB8 handoff-matrix tails table" "tail" hm_tail_values close drain cancel
+
+  # native-sync public-versus-c-direct attribution table
+  header="| mode | family | case | waiters | public | c-direct | measured on |"
+  mapfile -t rows < <(doc_table_rows "$s14" "$header")
+  [ "${#rows[@]}" -eq 60 ] || then_failed "LB8 native-sync attribution table Then: expected 60 attribution rows" "got=${#rows[@]}"
+  local -A at_modes=() at_families=() at_cases=() at_waiters=()
+  local mode family casev waiters public_cell cd_cell
+  for row in "${rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 8 ] || then_failed "LB8 native-sync attribution table Then: row does not have seven columns" "row=$row"
+    mode="$(trim_cell "${ROW_CELLS[1]}")"
+    family="$(trim_cell "${ROW_CELLS[2]}")"
+    casev="$(trim_cell "${ROW_CELLS[3]}")"
+    waiters="$(trim_cell "${ROW_CELLS[4]}")"
+    public_cell="$(trim_cell "${ROW_CELLS[5]}")"
+    cd_cell="$(trim_cell "${ROW_CELLS[6]}")"
+    measured="$(trim_cell "${ROW_CELLS[7]}")"
+    case "$mode" in async | cps) ;; *) then_failed "LB8 native-sync attribution table Then: invalid mode" "row=$row" ;; esac
+    case "$family" in channel | mutex | semaphore) ;; *) then_failed "LB8 native-sync attribution table Then: invalid family" "row=$row" ;; esac
+    case "$casev" in contention | parked | cancel | close) ;; *) then_failed "LB8 native-sync attribution table Then: invalid case" "row=$row" ;; esac
+    case "$waiters" in 1 | 2 | 8) ;; *) then_failed "LB8 native-sync attribution table Then: invalid waiters" "row=$row" ;; esac
+    [ "$measured" = '`2e95c3a`' ] || then_failed "LB8 native-sync attribution table Then: row is not named as measured on 2e95c3a" "row=$row"
+    four_number_cell_ok "$public_cell" || then_failed "LB8 native-sync attribution table Then: public cell is malformed" "$CHECK_ERR" "row=$row"
+    four_number_cell_ok "$cd_cell" || then_failed "LB8 native-sync attribution table Then: c-direct cell is malformed" "$CHECK_ERR" "row=$row"
+    at_modes["$mode"]=1
+    at_families["$family"]=1
+    at_cases["$casev"]=1
+    at_waiters["$waiters"]=1
+  done
+  require_seen "LB8 native-sync attribution table" "mode" at_modes async cps
+  require_seen "LB8 native-sync attribution table" "family" at_families channel mutex semaphore
+  require_seen "LB8 native-sync attribution table" "case" at_cases contention parked cancel close
+  require_seen "LB8 native-sync attribution table" "waiters" at_waiters 1 2 8
+
+  local limits="$tmp/lb8-limits.txt"
+  extract_sidecar_section "$s14" '^### 14[.]5 Attribution limits of this campaign$' "$limits" ||
+    then_failed "LB8 limits Then: attribution limits subsection is missing or empty"
+  local limits_flat="$tmp/lb8-limits-flat.txt"
+  tr '\n' ' ' <"$limits" | tr -s ' ' >"$limits_flat"
+  limits="$limits_flat"
+  for text in \
+    'Local host, not fixed-worker' 'local workstation' guanyin \
+    'Single repeat, 200 iterations (FFI 1000)' 'repeats=1' 'iterations=200' 'iterations=1000' 'speedup' \
+    'No perfstat counters or profiles' '--perf-stat' \
+    SharedWake scheduler native-poll ExternalWorker 'Mpsc.attachOwner' 'SpscConsumer.deliverWake' \
+    'not an autonomous blocking SPSC' 'ExternalWorker.spawn' 'target-local mutex' shutdownAndWait \
+    mailbox 'not supported on' \
+    '**Tails.**' 'fresh handoff' 'outside the timed span' 'seals data and control' 'Mpsc.finish' \
+    'no `cancel` tail' \
+    'Public rows measure' 'Lean wrapper' 'C-direct rows measure' 'np_sync_*' 'synchronous at the C layer' \
+    'bare native waiter nodes' 'attribution scopes' 'rather than equivalent' \
+    'Compiled async cancel' 'fresh primitive' 'without a timing threshold' \
+    'FFI baselines' 'single-thread' 'wakeMode=none' \
+    'Timing rows are printed evidence' 'No contract or driver assertion compares elapsed durations' \
+    'percentile ordering and refusal classes only'; do
+    assert_file_contains "LB8 limits" "$limits" "$text"
+  done
+
+  return 0
+}
+
 # --- base observation selectors (c893760) -----------------------------------------------------
 
 base_emit() {
@@ -2993,6 +3320,146 @@ run_base_LB7() {
   exit 3
 }
 
+run_base_LB8() {
+  base_commit="93e6b96"
+  local doc="docs/PERFORMANCE.md"
+  [ -f "$doc" ] || then_failed "base-LB8 absence Then: documentation file missing at base" "path=$doc"
+
+  local p c total_occ=0 checked=0
+  local -a absent_tokens=(
+    '## 14.'
+    'Indicative handoff and native-sync instrumentation campaign'
+    '§14 records'
+    'campaign-2e95c3a.md'
+    'handoff-dispatch-2e95c3a.txt'
+    'handoff-matrix-2e95c3a.txt'
+    'native-sync-2e95c3a.txt'
+    '2e95c3a'
+  )
+  for p in "${absent_tokens[@]}"; do
+    c="$(grep -c -F -- "$p" "$doc" 2>/dev/null || true)"
+    c="${c:-0}"
+    total_occ=$((total_occ + c))
+    checked=$((checked + 1))
+  done
+  [ "$total_occ" -eq 0 ] || then_failed "base-LB8 absence Then: section 14 token occurs in base docs/PERFORMANCE.md" "occurrences=$total_occ"
+
+  local intro="$tmp/base-lb8-intro.txt"
+  awk '/^## / { exit } { print }' "$doc" >"$intro"
+  [ -s "$intro" ] || then_failed "base-LB8 absence Then: base intro paragraph is missing"
+  for p in '§12' '88d4b13' '§13' 'b4c4a0a' '2780314' '§10' '§11'; do
+    grep -Fq -- "$p" "$intro" || then_failed "base-LB8 absence Then: base intro lost an existing pointer" "missing=$p"
+  done
+  local intro13=1 intro14=0 intro_campaign=0
+  if grep -Fq -- '§14' "$intro"; then intro14=1; fi
+  if grep -Fq -- 'campaign-2e95c3a.md' "$intro"; then intro_campaign=1; fi
+  [ "$intro14" -eq 0 ] || then_failed "base-LB8 absence Then: base intro unexpectedly contains a §14 pointer"
+  [ "$intro_campaign" -eq 0 ] || then_failed "base-LB8 absence Then: base intro unexpectedly links campaign-2e95c3a.md"
+
+  local -a base_headings=()
+  mapfile -t base_headings < <(doc_heading_lines "$doc")
+  [ "${#base_headings[@]}" -eq 13 ] || then_failed "base-LB8 absence Then: expected thirteen numbered sections at base docs" "count=${#base_headings[@]}"
+  local i
+  for i in $(seq 1 13); do
+    case "${base_headings[$((i - 1))]}" in
+      "## $i. "*) ;;
+      *) then_failed "base-LB8 absence Then: base section heading sequence broken" "section=$i" "got=${base_headings[$((i - 1))]}" ;;
+    esac
+  done
+  if printf '%s\n' "${base_headings[@]}" | grep -Fq -- '## 14.'; then
+    then_failed "base-LB8 absence Then: base docs unexpectedly contains a section 14 heading"
+  fi
+
+  base_emit absence-evidence LB8 \
+    "checkedSection14Tokens=$checked" "section14TokenOccurrences=$total_occ" \
+    "section14Heading=absent" "introSection14Pointer=no" "introPriorPointers=present" \
+    "numberedHeadingCount=${#base_headings[@]}" "artifactBoundary=absent"
+
+  # detector validity control: same heading, link, p50/p99/p999 table-row and measured-on detectors
+  grep -Fq -- '## 12. The v0.20.0 cloud-isolated baseline (measured on 88d4b13)' "$doc" ||
+    then_failed "base-LB8 control Then: heading detector did not find section 12"
+  grep -Fq -- '## 13. The 0.21.0 benchmark coverage expansion (fixed-worker campaign on b4c4a0a and local smoke on 2780314)' "$doc" ||
+    then_failed "base-LB8 control Then: heading detector did not find section 13"
+  for p in 88d4b13 b4c4a0a 2780314; do
+    grep -Fq -- "$p" "$doc" || then_failed "base-LB8 control Then: prior measured-commit reference missing at base" "ref=$p"
+  done
+
+  local existing_sidecar_links=0 existing_raw_links=0 target
+  for target in campaign-88d4b13.md campaign-b4c4a0a.md; do
+    grep -Fq -- "../bench/results/$target" "$doc" || then_failed "base-LB8 control Then: existing sidecar link missing at base" "target=$target"
+    [ -f "bench/results/$target" ] || then_failed "base-LB8 control Then: existing sidecar link target missing in tree" "path=bench/results/$target"
+    existing_sidecar_links=$((existing_sidecar_links + 1))
+  done
+  for target in runtime-b4c4a0a.txt dispatch-b4c4a0a.txt; do
+    grep -Fq -- "../bench/results/$target" "$doc" || then_failed "base-LB8 control Then: existing raw link missing at base" "target=$target"
+    [ -f "bench/results/$target" ] || then_failed "base-LB8 control Then: existing raw link target missing in tree" "path=bench/results/$target"
+    existing_raw_links=$((existing_raw_links + 1))
+  done
+
+  local base_table_hdr="| scenario / settings | min nsPerOp | range | min p50/p99/p999 ns | load (1/5/15) | measured on | device |"
+  local -a base_rows=()
+  mapfile -t base_rows < <(doc_table_rows "$doc" "$base_table_hdr")
+  [ "${#base_rows[@]}" -gt 0 ] || then_failed "base-LB8 control Then: p50/p99/p999 table-row detector found no existing result table rows"
+  local row measured pct i2
+  local -a pct_parts=()
+  for row in "${base_rows[@]}"; do
+    parse_table_row "$row"
+    [ "${#ROW_CELLS[@]}" -eq 8 ] || then_failed "base-LB8 control Then: existing result table row has unexpected column count" "row=$row"
+    measured="$(trim_cell "${ROW_CELLS[6]}")"
+    [ "$measured" = '`b4c4a0a`' ] || then_failed "base-LB8 control Then: measured-on detector did not find b4c4a0a on existing row" "row=$row"
+    pct="$(trim_cell "${ROW_CELLS[4]}")"
+    IFS='/' read -r -a pct_parts <<<"$pct"
+    [ "${#pct_parts[@]}" -eq 3 ] || then_failed "base-LB8 control Then: existing p50/p99/p999 cell malformed" "cell=$pct"
+    for i2 in 0 1 2; do
+      [[ "$(trim_cell "${pct_parts[$i2]}")" =~ ^[0-9]+$ ]] || then_failed "base-LB8 control Then: existing percentile value is not numeric" "cell=$pct"
+    done
+  done
+
+  local artifact target_count=0
+  for artifact in bench/results/campaign-2e95c3a.md bench/results/handoff-dispatch-2e95c3a.txt bench/results/handoff-matrix-2e95c3a.txt bench/results/native-sync-2e95c3a.txt; do
+    [ -f "$artifact" ] || then_failed "base-LB8 control Then: slice-2 campaign artifact missing at base commit" "path=$artifact"
+    target_count=$((target_count + 1))
+  done
+
+  base_emit detector-validity-control LB8 \
+    "headingSection12=present" "headingSection13=present" "priorCommitRefs=3" \
+    "existingSidecarLinks=$existing_sidecar_links" "existingRawLinks=$existing_raw_links" \
+    "p50P99P999TableDetector=present" "measuredOnDetector=present" \
+    "linkTargetsPresent=$target_count"
+
+  # equivalent exposure: prior historical docs sections and links, no B218 campaign documentation
+  local prior_sections=0 prior_refs=0
+  for i in 10 11 12 13; do
+    if printf '%s\n' "${base_headings[@]}" | grep -Eq "^## $i\. "; then prior_sections=$((prior_sections + 1)); fi
+  done
+  for p in 88d4b13 b4c4a0a 2780314; do
+    grep -Fq -- "$p" "$doc" && prior_refs=$((prior_refs + 1))
+  done
+  [ "$prior_sections" -eq 4 ] || then_failed "base-LB8 equivalent Then: expected sections 10 through 13 at base" "found=$prior_sections"
+  [ "$prior_refs" -eq 3 ] || then_failed "base-LB8 equivalent Then: expected prior measured commits at base" "found=$prior_refs"
+
+  local prior_links=0
+  for target in campaign-88d4b13.md campaign-b4c4a0a.md campaign-smoke-2780314.md; do
+    if grep -Fq -- "../bench/results/$target" "$doc"; then prior_links=$((prior_links + 1)); fi
+  done
+  [ "$prior_links" -eq 3 ] || then_failed "base-LB8 equivalent Then: expected three prior campaign sidecar links at base" "found=$prior_links"
+
+  local new_doc_occ=0
+  for p in handoff-dispatch handoff-matrix native-sync c-direct 2e95c3a '§14'; do
+    c="$(grep -c -F -- "$p" "$doc" 2>/dev/null || true)"
+    c="${c:-0}"
+    new_doc_occ=$((new_doc_occ + c))
+  done
+  [ "$new_doc_occ" -eq 0 ] || then_failed "base-LB8 equivalent Then: B218 campaign wording occurs in base docs" "occurrences=$new_doc_occ"
+
+  base_emit equivalent-exposure-check LB8 \
+    "priorSections=$prior_sections" "priorCommitRefs=$prior_refs" "priorSidecarLinks=$prior_links" \
+    "newCampaignDocOccurrences=$new_doc_occ" "artifactsInResults=$target_count" \
+    "artifactsDocumented=no" "section14Pointer=absent" "equivalentExposure=none"
+
+  exit 3
+}
+
 case "$selector" in
   LB1) run_LB1; exit 0 ;;
   LB2) run_LB2; exit 0 ;;
@@ -3001,6 +3468,7 @@ case "$selector" in
   LB5) run_LB5; exit 0 ;;
   LB6) run_LB6; exit 0 ;;
   LB7) run_LB7; exit 0 ;;
+  LB8) run_LB8; exit 0 ;;
   base-LB1) run_base_LB1 ;;
   base-LB2) run_base_LB2 ;;
   base-LB3) run_base_LB3 ;;
@@ -3008,4 +3476,5 @@ case "$selector" in
   base-LB5) run_base_LB5 ;;
   base-LB6) run_base_LB6 ;;
   base-LB7) run_base_LB7 ;;
+  base-LB8) run_base_LB8 ;;
 esac

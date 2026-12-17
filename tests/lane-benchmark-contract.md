@@ -12,6 +12,7 @@ nix develop -c bash tests/lane-benchmark-contract.sh LB4
 nix develop -c bash tests/lane-benchmark-contract.sh LB5
 nix develop -c bash tests/lane-benchmark-contract.sh LB6
 nix develop -c bash tests/lane-benchmark-contract.sh LB7
+nix develop -c bash tests/lane-benchmark-contract.sh LB8
 ```
 
 The fixture drives only external boundaries: the built `perfDispatch` executable, `bench/dispatch.sh`
@@ -34,7 +35,7 @@ Fixture paths: `tests/lane-benchmark-contract.md` (this page) and
 | `0` | Every assertion of the selected scenario holds. |
 | `1` | The selected scenario's own `Then` assertion fails (record contract, knob binding, count identity, percentile ordering, refusal class or affirmative control). |
 | `2` | Setup failure before or around the assertion: build failure, missing executable or helper, scratch failure, or a watchdog timeout. A watchdog bounds a hang only; it is never a scenario pass or an assertion red. |
-| `3` | Base observation established: the three base roles of a `base-LB1`…`base-LB7` selector each hold (`base-LB1`…`base-LB6` at `c893760`; `base-LB7` at `2e95c3a`). |
+| `3` | Base observation established: the three base roles of a `base-LB1`…`base-LB8` selector each hold (`base-LB1`…`base-LB6` at `c893760`; `base-LB7` at `2e95c3a`; `base-LB8` at `93e6b96`). |
 
 Any unknown or missing selector is a setup error (exit 2) with usage on stderr.
 
@@ -97,12 +98,16 @@ three new `perfDispatch` scenarios, their driver options, the helper and its `pa
 are genuinely absent at that revision under any name. `base-LB7` is a separate `new surface`
 observation at commit `2e95c3a` for the campaign artifact boundary; its selector emits
 `lb|role=...|scenario=LB7|baseCommit=2e95c3a|baseCommitFull=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346|...`
-role records and needs no `perfDispatch` build. The base-LB1–base-LB6 selectors are run in an
-isolated throwaway checkout extracted with `git archive c893760 | tar -x -C <mktemp dir>`, and
-base-LB7 in one extracted with `git archive 2e95c3a | tar -x -C <mktemp dir>`, each with these two
-fixture files copied into its `tests/` directory and no implementation change. No reconstructed cut is
-staged and no failure is manufactured; the approved contract is pinned green on the final bytes and
-the base observation establishes the absent boundary.
+role records and needs no `perfDispatch` build. `base-LB8` is a separate `new surface` observation at
+commit `93e6b96` for the `docs/PERFORMANCE.md` §14 boundary; its selector emits
+`lb|role=...|scenario=LB8|baseCommit=93e6b96|...` role records and needs no `perfDispatch` build.
+The base-LB1–base-LB6 selectors are run in an isolated throwaway checkout extracted with
+`git archive c893760 | tar -x -C <mktemp dir>`, base-LB7 in one extracted with
+`git archive 2e95c3a | tar -x -C <mktemp dir>`, and base-LB8 in one extracted with
+`git archive 93e6b96 | tar -x -C <mktemp dir>`, each with these two fixture files copied into its
+`tests/` directory and no implementation change. No reconstructed cut is staged and no failure is
+manufactured; the approved contract is pinned green on the final bytes and the base observation
+establishes the absent boundary.
 
 Each base selector prints exactly three single-line role records with prefix:
 
@@ -112,8 +117,9 @@ lb|role=<role>|scenario=<LBn>|baseCommit=<base short sha>|<observed key=value fi
 
 and exits 3 when all three roles hold. base-LB1–base-LB6 build `perfDispatch` in the extracted tree
 (build failure is setup error exit 2) and use `baseCommit=c893760`; base-LB7 needs no build and uses
-`baseCommit=2e95c3a` with `baseCommitFull=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`. A role's own
-assertion failure exits 1; a build or tooling setup failure exits 2.
+`baseCommit=2e95c3a` with `baseCommitFull=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`; base-LB8 needs
+no build and uses `baseCommit=93e6b96`. A role's own assertion failure exits 1; a build or tooling
+setup failure exits 2.
 
 The three roles are separate and named:
 
@@ -612,3 +618,90 @@ The three roles are separate and named:
 - **Fixture paths:** `tests/lane-benchmark-contract.md`, `tests/lane-benchmark-contract.sh`; artifacts
   `bench/results/handoff-dispatch-2e95c3a.txt`, `bench/results/handoff-matrix-2e95c3a.txt`,
   `bench/results/native-sync-2e95c3a.txt`, `bench/results/campaign-2e95c3a.md`.
+
+## LB8 — `docs/PERFORMANCE.md` measured commit and attribution limits
+
+- **Actor:** repository documentation reader checking `docs/PERFORMANCE.md` (intro pointer and new
+  §14) and its linked campaign artifacts; no benchmark executable is invoked.
+- **Boundary:** `docs/PERFORMANCE.md` file text (intro paragraph, §1–§13 preservation, new §14
+  heading/body/tables/limits) and the link targets it names
+  (`bench/results/handoff-dispatch-2e95c3a.txt`, `bench/results/handoff-matrix-2e95c3a.txt`,
+  `bench/results/native-sync-2e95c3a.txt`, `bench/results/campaign-2e95c3a.md`).
+- **Given:** slice-3 documentation on base commit `93e6b96`, measured code commit
+  `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346` (`2e95c3a`), prerequisite `bec0b2a` merged at
+  `c893760`, device `guanyin` / AMD Ryzen 9 7950X3D 16-Core Processor / 32 online logical CPUs /
+  kernel `6.18.67` / NixOS 27.05, loads `1.19-4.38 / 2.47-3.23 / 2.78-3.03`, `pinning=0-31`;
+  campaign raw and sidecar files present in the tree.
+- **When:** the fixture reads `docs/PERFORMANCE.md` and checks the intro pointer, section headings
+  and order, §14 provenance/commands/coverage/tables/links/limits, and preservation of prior
+  sections.
+- **Then:**
+  - The intro paragraph contains the §14 pointer naming the handoff and native-sync instrumentation
+    campaign measured on `2e95c3a`, with the raw-records directory link and provenance sidecar link
+    `../bench/results/campaign-2e95c3a.md`; prior §12 (`88d4b13`), §13 (`b4c4a0a`/`2780314`),
+    §10 and §11 pointers remain present.
+  - Numbered headings 1 through 13 remain in order, and heading 14 is
+    `## 14. Indicative handoff and native-sync instrumentation campaign (measured on 2e95c3a)` after
+    section 13; prior measured-commit/history references (`88d4b13`, `b4c4a0a`, `2780314`) remain;
+    prior §12/§13 headings remain unchanged.
+  - §14 names the full measured commit `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346` and short `2e95c3a`,
+    prerequisite `bec0b2a` and merge `c893760`, date `2026-12-17`, host `guanyin`, CPU
+    `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online logical CPUs, kernel `6.18.67`, `NixOS 27.05`,
+    `cores=32`, `pinning=0-31`, overall load ranges `1.19-4.38 / 2.47-3.23 / 2.78-3.03` and the
+    per-file ranges for handoff-dispatch, handoff-matrix and native-sync; links to all three raw
+    files and the sidecar exist as relative paths resolving to files in the tree.
+  - §14 contains exact commands for `bench/dispatch.sh --scenario handoff-dispatch`, `handoff-matrix`
+    and `native-sync` with `--commit` and knob options; coverage counts 144/275/120 with axis labels
+    and values; observed p50/p99/p999 tables for handoff-dispatch (minimum per path/wake/arm,
+    capacity sweep 1/8/64/256, external wake tails), handoff-matrix (route/handoff pairs, contention
+    0/1, tails none/close/drain/cancel) and 60 public-versus-c-direct attribution rows, each row
+    naming `measured on` `2e95c3a` and carrying numeric/ordered percentile values.
+  - §14.5 attribution limits state local host/not fixed-worker, single repeat and iterations (200
+    public/matrix/native-sync, 1000 FFI), no perfstat counters/profiles, SharedWake
+    scheduler/native-poll and ExternalWorker external scopes (MPSC `attachOwner`, SPSC explicit
+    `deliverWake` pump not autonomous blocking consumer, channel external task, ExternalWorker
+    lock/shutdown/unavailable home/mailbox), tails (fresh construction outside the timed span,
+    mpsc close sealing data/control before `Mpsc.finish`, unsupported cancel), native-sync public
+    wrapper/machine versus C-direct synchronous helper/bare waiter node attribution scope (not
+    equivalent implementations, no speedup ratio), compiled async cancel settlement/cleanup without
+    timing threshold, FFI single-thread baselines, and "Timing rows are printed evidence" with no
+    duration or ratio bounds.
+  - No assertion compares elapsed durations, percentiles or ratios against a bound or asserts a
+    speedup ratio; timing magnitudes are read only as decimal/ordering form.
+- **Why:** pins the documentation boundary that reports the campaign at its measured commit with
+  linked raw records, attribution rows and stated limits, while preserving prior performance
+  history.
+- **Limits:** deterministic text/section/link file reader only; no executable, network, model or live
+  clock; no timing threshold or cross-row ratio assertion.
+- **Base observation at `93e6b96` (`base-LB8`):** classified `new surface` at commit 2 `93e6b96`:
+  `docs/PERFORMANCE.md` has §1–§13 only and no §14/intro §14 pointer, while the campaign artifacts
+  already exist in `bench/results/`.
+  - *absence-evidence:* in an isolated `git archive 93e6b96` tree with the current fixture copied
+    in, the heading/text detector finds zero occurrences of `## 14.`, `Indicative handoff and
+    native-sync instrumentation campaign`, `§14 records`, `campaign-2e95c3a.md`,
+    `handoff-dispatch-2e95c3a.txt`, `handoff-matrix-2e95c3a.txt`, `native-sync-2e95c3a.txt` and
+    `2e95c3a`; the intro ends with the §12/§13/§10/§11 pointers and no §14 pointer; the heading
+    sequence has §1–§13 and no §14.
+  - *detector-validity-control (separate, same detectors):* the same heading/measured-on detector
+    finds the base §12 and §13 headings and the refs `88d4b13`, `b4c4a0a`, `2780314`; the same link
+    detector finds existing relative links to `campaign-88d4b13.md`/`campaign-b4c4a0a.md` and raw
+    files whose targets exist; the same p50/p99/p999 table-row and measured-on detector validates
+    existing §13 result rows (`b4c4a0a` measured-on cells, p50/p99/p999 cells); a file-presence
+    control confirms the slice-2 campaign artifacts (`campaign-2e95c3a.md`, three raw files) already
+    exist at `93e6b96`.
+  - *equivalent-exposure-check:* prior §10–§13 historical sections and their own campaign links
+    (`88d4b13`, `b4c4a0a`, `2780314`) are present and recorded as non-equivalent historical
+    exposure (different instruments/commits/scenarios, no handoff-dispatch/handoff-matrix/native-sync
+    tables, no public-versus-C-direct attribution rows, no `2e95c3a` wording or §14 pointer). Search
+    of `docs/PERFORMANCE.md` finds zero B218 campaign wording and zero §14/campaign-2e95c3a links;
+    the campaign artifacts exist in `bench/results/` but are not documented in the page, so the §14
+    documentation boundary is absent under any name.
+- **Mock/stub shape:** none; deterministic text/section/link file reader over
+  `docs/PERFORMANCE.md` and the committed artifact files; no executable, network, model or live clock.
+- **Focused command:** `nix develop -c bash tests/lane-benchmark-contract.sh LB8`
+  (base: `nix develop -c bash tests/lane-benchmark-contract.sh base-LB8` in the extracted
+  `93e6b96` tree).
+- **Fixture paths:** `tests/lane-benchmark-contract.md`, `tests/lane-benchmark-contract.sh`;
+  `docs/PERFORMANCE.md`; `bench/results/handoff-dispatch-2e95c3a.txt`,
+  `bench/results/handoff-matrix-2e95c3a.txt`, `bench/results/native-sync-2e95c3a.txt`,
+  `bench/results/campaign-2e95c3a.md`.
