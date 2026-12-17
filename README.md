@@ -202,12 +202,14 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.20.0.md`](docs/releases/0.20.0.md)               | The 0.20.0 release record: the machine target, the migrated-surface cutover, and the runtime line |
 | [`docs/releases/0.21.0.md`](docs/releases/0.21.0.md)               | The 0.21.0 release record: the benchmark map, native handoffs, and runtime fixes |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
-| [`docs/decisions.md`](docs/decisions.md)                           | D0–D37 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
+| [`docs/decisions.md`](docs/decisions.md)                           | D0–D38 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
 | [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
 | [`docs/pinned-conn.md`](docs/pinned-conn.md)                       | The accepted `PinnedConn` handler contract, including the owner-lane wake adapter and the controlled machine-awaitable receive       |
 | [`docs/design/03-synchronization.md`](docs/design/03-synchronization.md) | Synchronization primitives, the native sync core, the lane-handoff families and the lane-handoff wake adapters                 |
 | [`docs/design/04-pinning.md`](docs/design/04-pinning.md)           | Pinning: the owner-only lane, pinned connections and clients, and teardown order                                                    |
 | [`docs/design/06-io-and-timers.md`](docs/design/06-io-and-timers.md) | I/O, timers, child processes, deadlines, loop release and delivery invariants                                                     |
+| [`docs/design/13-runtime-contract.md`](docs/design/13-runtime-contract.md) | The backend-neutral lower-layer runtime contract, pure Lean protocol model and trusted-base/refinement-obligation register   |
+| [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL5 and the base-absence observation)                                           |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
