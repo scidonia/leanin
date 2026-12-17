@@ -178,6 +178,54 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "to": "A machine-awaitable cancelable receive over PinnedConn with per-call controls: a per-call deadline (stall expiry maps to none; typed connect/handshake expiry classification is preserved and swept/scheduled branches behave identically), a caller-owned stop/cancel racing arm whose firing leaves no unsettled loser (settle-before-return), and explicit data / clean-EOF / stall-deadline result typing with typed Net/IO errors (.deadline/.cancelled/.closed) preserved and short reads treated as success; owner-lane delivery and existing pinned APIs unchanged."
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "B213 wiki doc-gap requires benchmark discovery updates in README.md and AGENTS.md (perfDispatch, new drivers/flags, smoke artifacts, fixed #207 caveat); add them to B213 owned scope.",
+      "changes": [
+        {
+          "item": "B213",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "bench/PROTOCOL.md",
+            "bench/runtime.sh",
+            "bench/run.sh",
+            "bench/echo-client.py",
+            "bench/echo-client.rs",
+            "bench/echo-lean",
+            "bench/echo-node.js",
+            "bench/echo-tokio",
+            "bench/dispatch.sh",
+            "bench/results",
+            "LeanIn/Exe/PerfBench.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "lakefile.lean",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "bench/PROTOCOL.md",
+            "bench/runtime.sh",
+            "bench/run.sh",
+            "bench/echo-client.py",
+            "bench/echo-client.rs",
+            "bench/echo-lean",
+            "bench/echo-node.js",
+            "bench/echo-tokio",
+            "bench/dispatch.sh",
+            "bench/results",
+            "LeanIn/Exe/PerfBench.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "lakefile.lean",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -345,7 +393,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "LeanIn/Exe/PerfDispatch.lean",
         "LeanIn/Exe/DefuncEcho.lean",
         "lakefile.lean",
-        "docs/PERFORMANCE.md"
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 6,
