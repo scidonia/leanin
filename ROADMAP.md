@@ -1,196 +1,148 @@
-# Roadmap: benchmark map and profiling baseline
+# Roadmap: 0.21.0 follow-ups
 
-Establish a repeatable performance map of the LeanIn runtime so that optimization work is driven by measured costs and profiles, with Node and Tokio as calibration rows rather than targets.
+The 0.21.0 branch carries the v0.20.0 benchmark baseline already; this roadmap carries the follow-up work that landed in the next-release draft PR #206. The base is `21fcda4` (benchmark baseline); accepted items merge here and are pushed to `release/0.21.0` for the draft pull request.
 
-The runtime measurement item (B1) defines the record protocol and the LeanIn workload executable. The dependent-shaped workload item (B2) consumes that protocol and adds representative service shapes. The external calibration item (B3) supplies a compiled load client and a Tokio echo peer beside the existing Node echo, without blocking on the LeanIn harness. The baseline item (B4) consumes B1 and B2, uses B3 for calibration, runs the campaign on fixed cloud workers, and records the v0.20.0 performance map, profile summaries, and ranked optimization candidates.
+The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
 
-Benchmarks are instruments: records are printed and compared, not asserted. Every recorded row names its commit, shape, load, and host metadata; paired comparisons come from one interleaved invocation; no cross-invocation ratio is claimed.
+Benchmark and diagnostic records remain printed and compared, not asserted; every recorded row names its commit, shape, load and device. The gate is `nix develop -c lake build`.
 
 ```json
 {
   "version": 2,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#proposal",
-      "reason": "B1 wiki stage found reader-facing benchmark discovery surfaces outside B1 owned paths; route AGENTS.md and docs/TODO.md to B4 beside README.md and docs/PERFORMANCE.md",
-      "changes": [
-        {
-          "item": "B4",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "docs/PERFORMANCE.md",
-            "README.md",
-            "bench/results"
-          ],
-          "to": [
-            "docs/PERFORMANCE.md",
-            "README.md",
-            "bench/results",
-            "AGENTS.md",
-            "docs/TODO.md"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 3,
-      "source": "#proposal",
-      "reason": "B2 wiki stage found bench/PROTOCOL.md and reader-facing benchmark surfaces need the workload record fields and both executables documented together in the baseline report",
-      "changes": [
-        {
-          "item": "B4",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "docs/PERFORMANCE.md",
-            "README.md",
-            "bench/results",
-            "AGENTS.md",
-            "docs/TODO.md"
-          ],
-          "to": [
-            "docs/PERFORMANCE.md",
-            "README.md",
-            "bench/results",
-            "AGENTS.md",
-            "docs/TODO.md",
-            "bench/PROTOCOL.md"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    }
-  ],
-  "collector": "dag/bench",
-  "base": "b9ec88b8493b9e88fd1b176dc33f65e44a869aac",
+  "collector": "dag/0.21",
+  "base": "21fcda45a76580b9aeb2ad37aed68d57ba89d4de",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop -c lake build",
-  "interfaces": [
-    {
-      "id": "BENCH-RECORD",
-      "name": "benchmark record protocol and machine-readable record fields",
-      "owner": "B1",
-      "surface": [
-        "bench/PROTOCOL.md"
-      ]
-    }
-  ],
+  "interfaces": [],
   "settlements": [],
   "items": [
     {
-      "id": "B1",
-      "title": "Runtime benchmark protocol and LeanIn profile executable",
-      "outcome": "A LeanIn benchmark executable and driver measure the runtime's own shapes across async, cps and vm where applicable: task spawn/join, cross-worker wake delivery, channels and mailboxes, mutex and semaphore, timer scheduling, pinned-lane and owner-lane delivery, and cancellation/cleanup. Each record names the scenario, mode, cores, pinning, commit, kernel, CPU platform, host load, wall time and process CPU time, and the driver supports repeated runs and a machine-readable record stream documented in bench/PROTOCOL.md.",
+      "id": "F205",
+      "title": "Compiled bracket/finalizer integration (#205)",
+      "outcome": "Bracket/finalizer bodies compile as machine entries invoked from cleanup dispatch, with declared finalizer syntax, lifecycle and cleanup-failure precedence, pinned/shared placement, Process.reap migration where applicable, census updates, and reference-CPS paired contracts; task-layer Async.finally and Pinned.finally public semantics stay unchanged where not explicitly settled.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/Exe/PerfBench.lean",
-        "bench/runtime.sh",
-        "bench/PROTOCOL.md",
-        "lakefile.lean"
+        "LeanIn/Async.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Net/Process.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/12-machine-spec.md",
+        "docs/decisions.md"
       ],
       "overlap": "serialize",
       "order": 1,
-      "overlapNote": "lakefile.lean is shared with B2; B2 follows B1.",
-      "profile": "Focused",
+      "overlapNote": "Shared compiler/doc surfaces with the later platform items; F205 is already in progress on wi/205-bracket.",
+      "profile": "Assurance",
       "workflow": "build-first",
+      "branch": "wi/205-bracket",
       "evidence": [
-        "nix develop -c lake build perfBench",
-        "bench/runtime.sh produces the documented record fields and a calibration control",
-        "every runtime scenario in the list is reachable from the executable",
-        "a repeated invocation records stable scenario and host fields"
+        "new bracket/finalizer contract scenarios pin success, raise/abort, cleanup failure, cancellation ordering and pinned/shared placement",
+        "reference-CPS paired traces with recorded arm counts",
+        "Process.withSpawn/withSpawnPinned lifecycle behavior preserved and census re-pinned",
+        "machine-spec channel-matrix rows and interface awaitability/docs updated"
       ],
-      "commit": "bench: add the runtime benchmark protocol and profile executable"
+      "commit": "machine: compile bracket and finalizer entries"
     },
     {
-      "id": "B2",
-      "title": "Dependent-shaped workload benchmarks",
-      "outcome": "Representative service workloads are measurable on the same record protocol: a pinned-group serve loop draining under an explicit policy, a mailbox/loop request-reply exchange, and framed TCP request-response traffic. Each shape runs through public API entry points, reports its per-item cost and scaling inputs, and leaves protocol correctness to the existing contract fixtures rather than duplicating them.",
-      "dependsOn": [
-        "B1"
-      ],
-      "consumes": [
-        "BENCH-RECORD"
-      ],
+      "id": "F207",
+      "title": "Fix pinned-serve setup abortAccept flake (#207)",
+      "outcome": "perfWorkloads pinned-serve setup and route teardown no longer intermittently fail with Io.Listener.abortAccept native status 0; repeated workloads.sh pinned-serve runs complete deterministically, and any underlying listener lifecycle race is fixed at its source or the setup ordering is corrected with a focused contract.",
+      "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Exe/PerfWorkloads.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
         "bench/workloads.sh",
-        "lakefile.lean"
+        "tests/"
       ],
       "overlap": "serialize",
       "order": 2,
-      "overlapNote": "lakefile.lean is shared with B1; B2 follows B1.",
-      "profile": "Focused",
+      "overlapNote": "Shares LeanIn/Runtime/Io.lean and tests/ with later lifecycle items.",
+      "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "nix develop -c lake build perfWorkloads",
-        "bench/workloads.sh emits BENCH-RECORD rows for all three shapes",
-        "pinned serve shape observes accepted, served and refused counts",
-        "mailbox and TCP shapes expose scaling knobs without changing existing contract fixtures"
+        "repeated pinned-serve workload invocation shows zero abortAccept setup failures",
+        "listener close/abort ordering contract or setup ordering fix pinned by a focused check",
+        "bench/workloads.sh remains runnable for the recorded command shape"
       ],
-      "commit": "bench: add dependent-shaped workload measurements"
+      "commit": "bench: fix pinned-serve setup abortAccept flake"
     },
     {
-      "id": "B3",
-      "title": "Compiled load client and Tokio echo calibration",
-      "outcome": "The echo benchmark can run LeanIn async/cps/vm beside Node 24 and Tokio 1.54.2 on identical wire behavior with one compiled load client, and can report client-ceiling and server-peer pairs from the same interleaved invocation. The existing Python client path remains available for comparison, and the harness accepts an explicit server host for a separate load-generator worker.",
+      "id": "D208",
+      "title": "Pinned-group teardown ordering and refusal remedy (#208)",
+      "outcome": "The supported pinned-group teardown ordering (executor.stop before Io.stop) is documented and enforced or assisted at the public boundary, refusal/error messages name the attempted operation, observed state and supported remedy, and a focused contract pins the ordering so a wrong order fails loudly rather than hanging or surfacing a later listener error.",
       "dependsOn": [],
       "ownedPaths": [
-        "bench/run.sh",
-        "bench/echo-client.py",
-        "bench/echo-client.rs",
-        "bench/echo-client",
-        "bench/echo-lean",
-        "bench/echo-node.js",
-        "bench/echo-tokio/Cargo.toml",
-        "bench/echo-tokio/Cargo.lock",
-        "bench/echo-tokio/src/main.rs"
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Sched/Executor.lean",
+        "docs/interface.md",
+        "docs/design/08-service.md",
+        "tests/"
       ],
       "overlap": "serialize",
       "order": 3,
-      "overlapNote": "bench/run.sh is the shared echo driver; B3 owns its peer and client extension.",
-      "profile": "Focused",
+      "overlapNote": "Shares docs/interface.md with F205 and LeanIn/Runtime/Basic.lean, Executor.lean with C212.",
+      "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "cargo build --release --manifest-path bench/echo-tokio/Cargo.toml",
-        "nix develop -c bash bench/run.sh records paired LeanIn, Node and Tokio sessions",
-        "the compiled client is used by both server peers and a client-ceiling control is recorded",
-        "an explicit --server-host path works for a separate load-generator worker"
+        "focused contract for pinned-group teardown ordering and misuse refusal",
+        "refusal voice names operation, state/cause and remedy",
+        "interface and service docs state the ordering and Drain ownership limits"
       ],
-      "commit": "bench: add compiled echo client and Tokio calibration peer"
+      "commit": "runtime: state pinned-group teardown ordering and refusal remedy"
     },
     {
-      "id": "B4",
-      "title": "Cloud-isolated profiling campaign and v0.20.0 baseline report",
-      "outcome": "The runtime, dependent-shape and echo suites are run on fixed cloud workers with recorded machine shape, zone, CPU platform, kernel, load and commit; CPU profiles identify the dominant costs in the slow CPS echo, spawn/join, waiter/sync and network paths; and docs/PERFORMANCE.md records the resulting performance map, profile summaries, and ranked optimization candidates with their evidence and limits.",
-      "dependsOn": [
-        "B1",
-        "B2",
-        "B3"
-      ],
-      "consumes": [
-        "BENCH-RECORD"
-      ],
+      "id": "C212",
+      "title": "Plain-executor read-only carrier snapshot (#212)",
+      "outcome": "A read-only, allocation-free per-carrier snapshot is available on plain (non-metered) executors, exposing cheap boundary-updated fields such as park/unpark transitions, poll count and queue occupancy without adding per-item clock/lock work; its approximation, cadence and limits are documented and a focused check pins the fields and metered-vs-plain distinction.",
+      "dependsOn": [],
       "ownedPaths": [
-        "docs/PERFORMANCE.md",
-        "README.md",
-        "bench/results",
-        "AGENTS.md",
-        "docs/TODO.md",
-        "bench/PROTOCOL.md"
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "docs/interface.md",
+        "tests/"
       ],
+      "overlap": "serialize",
+      "order": 4,
+      "overlapNote": "Shares LeanIn/Runtime/Basic.lean and docs/interface.md with D208.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "plain executor snapshot reads stable fields without new per-item clock/lock work",
+        "metered Executor.newMetered counters remain unchanged and distinct",
+        "focused contract pins snapshot fields, approximation wording and overhead boundary"
+      ],
+      "commit": "runtime: add plain-executor carrier snapshot"
+    },
+    {
+      "id": "S211",
+      "title": "Document heterogeneous-awaitable select idiom (#211)",
+      "outcome": "The machine spec and async guide state the endorsed idiom for heterogeneous branch types: Runtime.select over SelectArm cell/timer arms versus the select!/Sum wrapper helper consumed from a compiled body through awaitOp, including spawn/cancel semantics and the deliberate absence of a native arbitrary-awaitable heterogeneous select.",
+      "dependsOn": ["F205"],
+      "ownedPaths": [
+        "docs/design/12-machine-spec.md",
+        "docs/async-guide.md",
+        "docs/interface.md"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "Final machine-spec wording should follow F205; shares docs/interface.md with F205/D208.",
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "runtime and workload records from a fixed cloud worker include shape, zone, CPU platform, load and commit",
-        "paired echo calibration rows cover LeanIn async/cps/vm, Node and Tokio",
-        "perf profile summaries name the dominant costs for the slow paths",
-        "docs/PERFORMANCE.md records the rows, profile evidence, limits and ranked optimization candidates"
+        "docs/design/12-machine-spec.md contains the consumer-facing choice and a SE3/SE4 and SL1-SL5 pointer",
+        "docs/async-guide.md and docs/interface.md agree with the spec and keep the absence statement",
+        "links and anchors verified"
       ],
-      "commit": "bench: record the v0.20.0 performance map and profile findings"
+      "commit": "docs: state the heterogeneous-awaitable select idiom"
     }
   ]
 }
