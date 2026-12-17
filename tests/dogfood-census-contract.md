@@ -31,10 +31,10 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 175 |
 | M2 | 168 |
-| M3a | 630 |
+| M3a | 631 |
 | M3b | 350 |
 
-Sum of the four marker-line counts: 1323.
+Sum of the four marker-line counts: 1324.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -61,8 +61,11 @@ files, giving the merged totals M1 = 172, M2 = 166, M3a = 618, M3b = 345
 public-wake fixture files, giving the merged totals M1 = 172, M2 = 166, M3a = 618,
 M3b = 350 (sum 1306, 183 scope files). The S220 direct-machine fast-path contract adds
 M1 +3, M2 +2 and M3a +12 in `tests/direct-machine-fast-path-contract.sh`, giving the current
-merged totals M1 = 175, M2 = 168, M3a = 630, M3b = 350 (sum 1323, 184 scope files). The prior
-values remain recorded above as historical re-pin steps.
+merged totals M1 = 175, M2 = 168, M3a = 630, M3b = 350 (sum 1323, 184 scope files). The R229
+handoff-hang fix adds one M3a marker line in `LeanIn/Exe/PerfDispatch.lean` (the new
+`ownerPush`-parameter helper signature at line ~89), giving the merged totals M1 = 175, M2 = 168,
+M3a = 631, M3b = 350 (sum 1324, 184 scope files). The prior values remain recorded above as
+historical re-pin steps.
 
 ### Re-pin (2026-12-17) — Item B migration final census
 
