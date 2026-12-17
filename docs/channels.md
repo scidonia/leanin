@@ -65,3 +65,11 @@ The observed use is `Task.select h1 [h2]` on two gated handles: the first handle
 - This fan-in pattern uses one receiving computation; it is not a broadcast and not a multi-consumer work queue.
 - The cancellation statement above is limited to the one tested interleaving.
 - The examples on this page use capacities 1 and 2.
+
+## Native core and sibling handoffs
+
+`Task.Sync.Channel` is backed by the native core `c/sync_core.c` behind private externs ([D36](decisions.md#L660-L680), [primitive-theory — Native sync core](primitive-theory.md#native-sync-core), [`tests/native-sync-contract.md`](../tests/native-sync-contract.md)). The public API, typed outcomes and opacity are unchanged; the core holds the ring, closed bit and parked-waiter lists under one `pthread_mutex_t` with C11 `_Atomic` waiter-node phase and closed/destroyed flags, and there is no lock-free fast path. Lean keeps the wake routes, owner-keyed close settlement and cancellation steps. `WaitGroup` remains Lean under `Std.Mutex`.
+
+Limits: no fairness, waiter-order or delivery-order claim beyond the existing no-ordering promise; a carrier can block while a native pthread-mutex transaction or the under-lock `Cancel.isSet` read runs; a plain `Cancel.set` without drain invokes no watcher, so a set-token native node is skipped by `Item.fire` and swept at the next detach, close, cancel or destroy (while `Cancel.cancel` and scope drain unlink immediately); there is no public destroy; finalizer quiescence is GC-driven and not prompt; and the bounded ring grows on demand (logical `Nat` capacity, no eager allocation; capacity zero is refused).
+
+A waiter registered on an owner executor that stops is settled `.closed` through the pre-registered owner-keyed close item on its owner lane, not by a retry; the owner-route and cancellation boundary is pinned by [`tests/channel-owner-route-contract.md`](../tests/channel-owner-route-contract.md). See [03 — Synchronization](design/03-synchronization.md#lane-handoff-primitives) for the separate lane-handoff families: `LeanIn.Runtime.LaneHandoff.Spsc`, `Mpsc` and `MpscControl` are distinct specialized dispatch shapes, not `Channel` replacements; `ParkedLane.Home` and `Task.Sync.Channel` are unchanged.
