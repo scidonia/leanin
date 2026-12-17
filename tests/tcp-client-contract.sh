@@ -24,7 +24,6 @@
 #   nix develop -c bash tests/tcp-client-contract.sh PB3   # born-pinned body route, foreign-identity refusal
 #   nix develop -c bash tests/tcp-client-contract.sh PB4   # born-pinned body route, reusable closure retry
 #   nix develop -c bash tests/tcp-client-contract.sh PRS1  # raw pinned stop-raced receive, four outcomes
-#   nix develop -c bash tests/tcp-client-contract.sh PRS2  # pinned route two-arm race via Pinned.race2
 #
 # The fixture is local only. A watchdog bounds a hang; it does not establish timing or causality.
 set -u -o pipefail
@@ -1594,224 +1593,6 @@ s.close()
   note "PRS1|ok|$output"
 }
 
-# --- PRS2 record detector and self-test -----------------------------------------------------------
-
-# prs2_ok accepts a tcpClient|pinnedrace2| record when every field matches the two-arm race's outcome
-# contract and carries no failure= field. It parses with the PB record rules, so a field without key=value
-# form, an empty or malformed key, or a repeated key is rejected. Each winner, loser class, late-loser hex
-# and settlement count is bound to the episode that produced it.
-prs2_ok() { # <record> <what>
-  local rec="$1" what="$2" chan_late_hex read_hex cross_late_hex
-  pb_parse_record "$rec" 'tcpClient|pinnedrace2|' "$what" || return 1
-  pb_no_failure "$what" || return 1
-  chan_late_hex="$(pb_hex_of 'race2-late')"
-  read_hex="$(pb_hex_of 'race2-read')"
-  cross_late_hex="$(pb_hex_of 'race2-cross-late')"
-  [ -n "$chan_late_hex" ] || setup_error "PRS2 expected race2-late payload hex is empty"
-  [ -n "$read_hex" ] || setup_error "PRS2 expected race2-read payload hex is empty"
-  [ -n "$cross_late_hex" ] || setup_error "PRS2 expected race2-cross-late payload hex is empty"
-  pb_require ownerWorker "$what" || return 1
-  [ "$PB_VALUE" = 0 ] || { note "$what ownerWorker expected [0], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require chanOutcome "$what" || return 1
-  [ "$PB_VALUE" = done ] || { note "$what chanOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require chanWinner "$what" || return 1
-  [ "$PB_VALUE" = inr ] || { note "$what chanWinner expected [inr], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require chanValue "$what" || return 1
-  [ "$PB_VALUE" = race2-chan ] || { note "$what chanValue expected [race2-chan], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require chanLoser "$what" || return 1
-  [ "$PB_VALUE" = completed ] || { note "$what chanLoser expected [completed], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require chanLateHex "$what" || return 1
-  pb_hex_ok "$PB_VALUE" || { note "$what chanLateHex is not lowercase hex: [$PB_VALUE]"; return 1; }
-  [ "$PB_VALUE" = "$chan_late_hex" ] || {
-    note "$what chanLateHex [$PB_VALUE] does not equal the race2-late payload hex [$chan_late_hex]"
-    return 1
-  }
-  pb_require chanSettlements "$what" || return 1
-  [ "$PB_VALUE" = 1 ] || { note "$what chanSettlements expected [1], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require readOutcome "$what" || return 1
-  [ "$PB_VALUE" = done ] || { note "$what readOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require readWinner "$what" || return 1
-  [ "$PB_VALUE" = inl ] || { note "$what readWinner expected [inl], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require readHex "$what" || return 1
-  pb_hex_ok "$PB_VALUE" || { note "$what readHex is not lowercase hex: [$PB_VALUE]"; return 1; }
-  [ "$PB_VALUE" = "$read_hex" ] || {
-    note "$what readHex [$PB_VALUE] does not equal the race2-read payload hex [$read_hex]"
-    return 1
-  }
-  pb_require readLoser "$what" || return 1
-  [ "$PB_VALUE" = parked ] || { note "$what readLoser expected [parked], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require readSettlements "$what" || return 1
-  [ "$PB_VALUE" = 1 ] || { note "$what readSettlements expected [1], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossOutcome "$what" || return 1
-  [ "$PB_VALUE" = done ] || { note "$what crossOutcome expected [done], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossWinner "$what" || return 1
-  [ "$PB_VALUE" = inr ] || { note "$what crossWinner expected [inr], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossValue "$what" || return 1
-  [ "$PB_VALUE" = race2-cross ] || { note "$what crossValue expected [race2-cross], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossLateHex "$what" || return 1
-  pb_hex_ok "$PB_VALUE" || { note "$what crossLateHex is not lowercase hex: [$PB_VALUE]"; return 1; }
-  [ "$PB_VALUE" = "$cross_late_hex" ] || {
-    note "$what crossLateHex [$PB_VALUE] does not equal the race2-cross-late payload hex [$cross_late_hex]"
-    return 1
-  }
-  pb_require crossOwnerWorker "$what" || return 1
-  [ "$PB_VALUE" = 0 ] || { note "$what crossOwnerWorker expected [0], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossProducerWorker "$what" || return 1
-  [ "$PB_VALUE" = 1 ] || { note "$what crossProducerWorker expected [1], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossed "$what" || return 1
-  [ "$PB_VALUE" = yes ] || { note "$what crossed expected [yes], got [$PB_VALUE] in [$rec]"; return 1; }
-  pb_require crossSettlements "$what" || return 1
-  [ "$PB_VALUE" = 1 ] || { note "$what crossSettlements expected [1], got [$PB_VALUE] in [$rec]"; return 1; }
-  return 0
-}
-
-prs2_expect_reject() { # <label> <record>
-  if prs2_ok "$2" "PRS2 self-test $1" >/dev/null 2>&1; then
-    setup_error "PRS2 detector accepted near-miss: $1" "record: [$2]"
-  fi
-}
-
-prs2_selftest() {
-  local good chan_late_hex read_hex cross_late_hex wrong_chan_late wrong_read wrong_cross_late
-  chan_late_hex="$(pb_hex_of 'race2-late')"
-  read_hex="$(pb_hex_of 'race2-read')"
-  cross_late_hex="$(pb_hex_of 'race2-cross-late')"
-  wrong_chan_late="$(pb_hex_of 'race2-latf')"
-  wrong_read="$(pb_hex_of 'race2-reaf')"
-  wrong_cross_late="$(pb_hex_of 'race2-cross-latf')"
-  [ -n "$chan_late_hex" ] || setup_error "PRS2 expected race2-late payload hex is empty"
-  [ -n "$read_hex" ] || setup_error "PRS2 expected race2-read payload hex is empty"
-  [ -n "$cross_late_hex" ] || setup_error "PRS2 expected race2-cross-late payload hex is empty"
-  [ "$wrong_chan_late" != "$chan_late_hex" ] || setup_error "PRS2 self-test wrong chan-late hex collides with race2-late"
-  [ "$wrong_read" != "$read_hex" ] || setup_error "PRS2 self-test wrong read hex collides with race2-read"
-  [ "$wrong_cross_late" != "$cross_late_hex" ] || setup_error "PRS2 self-test wrong cross-late hex collides with race2-cross-late"
-  good="tcpClient|pinnedrace2|ownerWorker=0|chanOutcome=done|chanWinner=inr|chanValue=race2-chan|chanLoser=completed|chanLateHex=$chan_late_hex|chanSettlements=1|readOutcome=done|readWinner=inl|readHex=$read_hex|readLoser=parked|readSettlements=1|crossOutcome=done|crossWinner=inr|crossValue=race2-cross|crossLateHex=$cross_late_hex|crossOwnerWorker=0|crossProducerWorker=1|crossed=yes|crossSettlements=1"
-  prs2_ok "$good" "PRS2 self-test control" >/dev/null 2>&1 ||
-    setup_error "PRS2 detector rejected its well-formed control record" "record: [$good]"
-  prs2_expect_reject "chanWinner=inl" "${good/chanWinner=inr/chanWinner=inl}"
-  prs2_expect_reject "readWinner=inr" "${good/readWinner=inl/readWinner=inr}"
-  prs2_expect_reject "crossWinner=inl" "${good/crossWinner=inr/crossWinner=inl}"
-  prs2_expect_reject "chanValue=race2-cross" "${good/chanValue=race2-chan/chanValue=race2-cross}"
-  prs2_expect_reject "chanLoser=parked" "${good/chanLoser=completed/chanLoser=parked}"
-  prs2_expect_reject "readLoser=completed" "${good/readLoser=parked/readLoser=completed}"
-  prs2_expect_reject "chanLateHex wrong" "${good/chanLateHex=$chan_late_hex/chanLateHex=$wrong_chan_late}"
-  prs2_expect_reject "readHex wrong" "${good/readHex=$read_hex/readHex=$wrong_read}"
-  prs2_expect_reject "crossLateHex wrong" "${good/crossLateHex=$cross_late_hex/crossLateHex=$wrong_cross_late}"
-  prs2_expect_reject "chanSettlements=2" "${good/chanSettlements=1/chanSettlements=2}"
-  prs2_expect_reject "readSettlements=2" "${good/readSettlements=1/readSettlements=2}"
-  prs2_expect_reject "crossSettlements=2" "${good/crossSettlements=1/crossSettlements=2}"
-  prs2_expect_reject "chanSettlements missing" "${good/|chanSettlements=1/}"
-  prs2_expect_reject "readSettlements missing" "${good/|readSettlements=1/}"
-  prs2_expect_reject "crossSettlements missing" "${good/|crossSettlements=1/}"
-  prs2_expect_reject "crossProducerWorker=0" "${good/crossProducerWorker=1/crossProducerWorker=0}"
-  prs2_expect_reject "crossProducerWorker=missing" "${good/crossProducerWorker=1/crossProducerWorker=missing}"
-  prs2_expect_reject "crossed=no" "${good/crossed=yes/crossed=no}"
-  prs2_expect_reject "crossOwnerWorker=1" "${good/crossOwnerWorker=0/crossOwnerWorker=1}"
-  prs2_expect_reject "ownerWorker=1" "${good/ownerWorker=0/ownerWorker=1}"
-  prs2_expect_reject "chanOutcome=lost" "${good/chanOutcome=done/chanOutcome=lost}"
-  prs2_expect_reject "readOutcome=lost" "${good/readOutcome=done/readOutcome=lost}"
-  prs2_expect_reject "crossOutcome=lost" "${good/crossOutcome=done/crossOutcome=lost}"
-  prs2_expect_reject "repeated key" "$good|ownerWorker=0"
-  prs2_expect_reject "malformed key" "$good|bogus"
-  prs2_expect_reject "failure record" "tcpClient|pinnedrace2|failure=boom"
-  prs2_expect_reject "failure field on record" "$good|failure=boom"
-  return 0
-}
-
-prs2() {
-  local port output rc fixture_err
-  prs2_selftest
-  PRS2_CHAN_LATE='race2-late' PRS2_READ='race2-read' PRS2_CROSS_LATE='race2-cross-late' python3 -u -c '
-import os, socket
-chan_late = os.environ["PRS2_CHAN_LATE"].encode()
-read_payload = os.environ["PRS2_READ"].encode()
-cross_late = os.environ["PRS2_CROSS_LATE"].encode()
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", 0))
-s.listen(4)
-s.settimeout(2.0)
-print(s.getsockname()[1], flush=True)
-
-def accept():
-    try:
-        return s.accept()[0]
-    except socket.timeout:
-        raise RuntimeError("peer timed out waiting for a connection")
-
-def trigger(c, buf, expected):
-    c.settimeout(1.0)
-    while b"\n" not in buf[0]:
-        try:
-            chunk = c.recv(64)
-        except socket.timeout:
-            raise RuntimeError("peer timed out waiting for the %s trigger line" % expected.decode())
-        if not chunk:
-            raise RuntimeError("peer closed before its %s trigger line" % expected.decode())
-        buf[0] += chunk
-    line, rest = buf[0].split(b"\n", 1)
-    buf[0] = rest
-    if line != expected:
-        raise RuntimeError("trigger mismatch: expected %s got %s" % (expected.decode(), line.decode(errors="replace")))
-
-def wait_close(c):
-    c.settimeout(1.0)
-    try:
-        while c.recv(64):
-            pass
-    except socket.timeout:
-        pass
-    c.close()
-
-c = accept()
-buf = [b""]
-trigger(c, buf, b"pinnedrace2-chan")
-trigger(c, buf, b"pinnedrace2-chan-late")
-c.sendall(chan_late)
-wait_close(c)
-
-c = accept()
-buf = [b""]
-trigger(c, buf, b"pinnedrace2-read")
-c.sendall(read_payload)
-wait_close(c)
-
-c = accept()
-buf = [b""]
-trigger(c, buf, b"pinnedrace2-cross")
-trigger(c, buf, b"pinnedrace2-cross-late")
-c.sendall(cross_late)
-wait_close(c)
-s.close()
-' >"$tmp/prs2.port" 2>"$tmp/prs2.fixture.err" &
-  server_pid=$!
-  port="$(echo_port "$tmp/prs2.port")" || setup_error "the PRS2 fixture did not report its port"
-  output="$(bounded "$EXE" pinnedrace2 "$port" 2>"$tmp/prs2.client.err")"
-  rc=$?
-  if [ "$rc" -eq 124 ]; then
-    setup_error "the PRS2 invocation outlived the watchdog" \
-      "stdout: [$output]" "stderr: [$(tr '\n' ' ' <"$tmp/prs2.client.err")]" \
-      "fixture: [$(tr '\n' ' ' <"$tmp/prs2.fixture.err")]"
-  fi
-  kill "$server_pid" 2>/dev/null || true
-  wait "$server_pid" 2>/dev/null || true
-  server_pid=""
-  fixture_err="$(tr '\n' ' ' <"$tmp/prs2.fixture.err")"
-  if [ "$rc" -ne 0 ]; then
-    note "PRS2 exit=$rc stdout=[$output] stderr=[$(tr '\n' ' ' <"$tmp/prs2.client.err")] fixture=[$fixture_err]"
-    return 1
-  fi
-  if [ -n "$fixture_err" ]; then
-    note "PRS2 fixture did not complete cleanly: [$fixture_err]"
-    return 1
-  fi
-  case "$output" in
-    '' | *$'\n'*) note "PRS2 did not print exactly one client record line: [$output]"; return 1 ;;
-  esac
-  prs2_ok "$output" "PRS2 client record" || return 1
-  note "PRS2|ok|$output"
-}
-
 # --- PHC pinned-host resolver order and DNS-inclusive budget ---------------------------------------
 
 # Stop the current fixture process and clear server_pid. A setup_error exits before this runs and leaves
@@ -2071,12 +1852,11 @@ for id in "$@"; do
     PB3) pb3 || failures=$((failures + 1)) ;;
     PB4) pb4 || failures=$((failures + 1)) ;;
     PRS1) prs1 || failures=$((failures + 1)) ;;
-    PRS2) prs2 || failures=$((failures + 1)) ;;
-    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1, PRS2" ;;
+    *) setup_error "unknown scenario: $id" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1" ;;
   esac
 done
 
 if [ "$#" -eq 0 ]; then
-  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1, PRS2"
+  setup_error "no scenario named" "expected TC1-TC9, PH1-PH4, PHC1-PHC2, PS1-PS3, PB1-PB4, PRS1"
 fi
 exit "$failures"

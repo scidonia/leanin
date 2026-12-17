@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
 # DC1 — the internal CPS census count matches the pinned values. See tests/dogfood-census-contract.md.
+# DC2 — the retired pinned-selection symbols and contract tokens are absent, and the retirement reason is
+#       recorded in the TCP client contract page. See tests/dogfood-census-contract.md.
 #
 # A pure text scan over LeanIn/Exe/*.lean, LeanIn/Test/*.lean, tests/*.lean and tests/*.sh under LC_ALL=C.
 # Four per-marker line counts (grep -c, summed):
@@ -11,10 +13,12 @@
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/dogfood-census-contract.sh DC1
+#   nix develop -c bash tests/dogfood-census-contract.sh DC2
 #
-# Exit 0 when every total, ported-file arm and affirmative needle matches its pinned value; exit 1 when
-# DC1's own Then fails (a divergence is reported with the marker class or needle, found vs expected); exit 2
-# on a setup failure (usage other than DC1, a missing or empty scope glob family, or a detector read error).
+# Exit 0 when every pinned value, absence assertion, retirement-content check and affirmative control holds;
+# exit 1 when the selected scenario's own Then fails (a divergence is reported with the marker class, needle,
+# pattern or missing content, found vs expected); exit 2 on a setup failure (unknown usage, a missing or empty
+# scope glob family, a missing scan file, or a detector read error).
 
 set -uo pipefail
 export LC_ALL=C
@@ -36,18 +40,212 @@ setup_error() {
 }
 
 assertion_failed() {
-  printf 'dogfood-census-contract: DC1 assertion failed:\n' >&2
+  printf 'dogfood-census-contract: %s assertion failed:\n' "${scenario:-DC1}" >&2
   for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
   exit 1
 }
 
 scenario="${1:-}"
 case "$scenario" in
-  DC1) ;;
+  DC1|DC2) ;;
   *)
-    setup_error "usage: $0 DC1"
+    setup_error "usage: $0 DC1|DC2"
     ;;
 esac
+
+if [ "$scenario" = DC2 ]; then
+  # DC2 — absence scan over the Lean tree and the TCP client contract fixture, with the retirement reason
+  # required in the contract page. Every scanned token and synthetic control string is assembled from split
+  # quoted fragments so this fixture's own bytes never carry one contiguously.
+  tok_word="ra""ce""2"
+  tok_pin="pin""ned"
+  tok_Pin="Pin""ned"
+  tok_Race2="Ra""ce""2"
+  tok_pinrace="${tok_pin}${tok_word}"
+  tok_run="run""Pin""ned${tok_Race2}"
+  tok_arm="${tok_word}""Read""Arm"
+  tok_prs="PR""S2"
+  tok_prs_low="pr""s2"
+  tok_prs1="PR""S1"
+  tok_prs1_low="pr""s1"
+  tok_pinspawn="Pin""ned.spawn"
+  tok_pinrace_dot="${tok_Pin}.${tok_word}"
+
+  pat_word="(^|[^A-Za-z0-9_])${tok_word}([^A-Za-z0-9_]|\$)"
+  pat_deleted="${tok_pinrace}|${tok_run}|${tok_arm}"
+  pat_contract="${tok_prs}|${tok_prs_low}|${tok_pinrace}"
+  pat_spawn="${tok_Pin}"'\.'"spawn"
+  heading_pat="^## Retired: ${tok_prs}"
+
+  shopt -s globstar nullglob
+  lean_files=(LeanIn/**/*.lean)
+  if [ "${#lean_files[@]}" -eq 0 ]; then
+    setup_error "DC2 scan scope is missing or empty" "scope: LeanIn/**/*.lean"
+  fi
+  for file in "${lean_files[@]}" tests/tcp-client-contract.sh tests/tcp-client-contract.md; do
+    [ -r "$file" ] || setup_error "DC2 scan file is missing or unreadable: $file"
+  done
+
+  dc2_scan() { # <extended:0|1> <pattern> <file...>
+    local ext="$1" pat="$2"
+    shift 2
+    if [ "$ext" = 1 ]; then
+      grep -nHE -e "$pat" -- "$@"
+    else
+      grep -nH -e "$pat" -- "$@"
+    fi
+  }
+
+  dc2_read() { # <extended:0|1> <pattern> <file...>; sets dc2_out and dc2_status
+    local ext="$1" pat="$2"
+    shift 2
+    dc2_out="$(dc2_scan "$ext" "$pat" "$@")"
+    dc2_status=$?
+  }
+
+  dc2_count_lines() { # <string>
+    if [ -z "$1" ]; then
+      printf '0'
+    else
+      printf '%s\n' "$1" | wc -l | tr -d ' '
+    fi
+  }
+
+  dc2_hit_lines() { # <string>
+    if [ -n "$1" ]; then
+      printf '%s\n' "$1" | cut -d: -f1,2
+    fi
+  }
+
+  dc2_synth_matches() { # <extended:0|1> <pattern> <text>
+    local ext="$1" pat="$2" text="$3"
+    if [ "$ext" = 1 ]; then
+      grep -qE -e "$pat" <<< "$text"
+    else
+      grep -q -e "$pat" <<< "$text"
+    fi
+  }
+
+  dc2_require_hit() { # <label> <extended:0|1> <pattern> <text>
+    if ! dc2_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC2 detector-validity control failed: $1 was not flagged by the absence detector"
+    fi
+  }
+
+  dc2_require_nohit() { # <label> <extended:0|1> <pattern> <text>
+    if dc2_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC2 detector-validity control failed: $1 was flagged by the absence detector"
+    fi
+  }
+
+  # --- Same-run affirmative and synthetic detector-validity controls, before absence readings -----------
+  dc2_read 1 "$pat_spawn" "${lean_files[@]}"
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 affirmative control detector failed to read LeanIn/**/*.lean (grep status $dc2_status)"
+  fi
+  spawn_hits="$(dc2_hit_lines "$dc2_out")"
+  spawn_count="$(dc2_count_lines "$dc2_out")"
+  if [ "$spawn_count" -lt 1 ]; then
+    setup_error "DC2 affirmative control failed: pattern [$pat_spawn] found no hit in LeanIn/**/*.lean"
+  fi
+  if ! grep -q '^LeanIn/Runtime/Net\.lean:' <<< "$spawn_hits"; then
+    setup_error "DC2 affirmative control failed: pattern [$pat_spawn] has no hit in LeanIn/Runtime/Net.lean"
+  fi
+
+  dc2_read 1 "$tok_prs1" tests/tcp-client-contract.sh
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 affirmative control detector failed to read tests/tcp-client-contract.sh (grep status $dc2_status)"
+  fi
+  if [ "$(dc2_count_lines "$dc2_out")" -lt 1 ]; then
+    setup_error "DC2 affirmative control failed: pattern [$tok_prs1] found no hit in tests/tcp-client-contract.sh"
+  fi
+
+  syn_def="def ${tok_word}"
+  syn_runtime="Run""time.${tok_Pin}.${tok_word}"
+  syn_pinrace="${tok_pinrace}"
+  syn_run="${tok_run}"
+  syn_arm="${tok_arm}"
+  syn_benign_word="tr""ace""2_""unowned_failure_adoption_witness"
+  syn_spawn="${tok_pinspawn}"
+  syn_contract_both="${tok_prs}) ${tok_prs_low}"
+  syn_contract_pinrace="${tok_pinrace}"
+  syn_contract_retained="${tok_prs1}) ${tok_prs1_low}"
+
+  dc2_require_hit "near-miss word-boundary #1" 1 "$pat_word" "$syn_def"
+  dc2_require_hit "near-miss word-boundary #2" 1 "$pat_word" "$syn_runtime"
+  dc2_require_hit "near-miss deleted-name #1" 1 "$pat_deleted" "$syn_pinrace"
+  dc2_require_hit "near-miss deleted-name #2" 1 "$pat_deleted" "$syn_run"
+  dc2_require_hit "near-miss deleted-name #3" 1 "$pat_deleted" "$syn_arm"
+  dc2_require_nohit "benign word-boundary #1" 1 "$pat_word" "$syn_benign_word"
+  dc2_require_nohit "benign word-boundary #2" 1 "$pat_word" "$syn_spawn"
+  dc2_require_hit "near-miss contract-script #1" 1 "$pat_contract" "$syn_contract_both"
+  dc2_require_hit "near-miss contract-script #2" 1 "$pat_contract" "$syn_contract_pinrace"
+  dc2_require_nohit "benign contract-script #1" 1 "$pat_contract" "$syn_contract_retained"
+
+  # --- DC2 Then assertions: absence hits and the recorded retirement reason ------------------------------
+  failures=()
+
+  dc2_read 1 "$pat_word" "${lean_files[@]}"
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 detector failed to read LeanIn/**/*.lean (grep status $dc2_status)"
+  fi
+  hit_count="$(dc2_count_lines "$dc2_out")"
+  if [ "$hit_count" != 0 ]; then
+    failures+=("assertion 1: LeanIn/**/*.lean pattern [$pat_word]: found=$hit_count expected=0")
+    while IFS= read -r hit; do
+      [ -n "$hit" ] && failures+=("  hit: $hit")
+    done <<< "$(dc2_hit_lines "$dc2_out")"
+  fi
+
+  dc2_read 1 "$pat_deleted" "${lean_files[@]}"
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 detector failed to read LeanIn/**/*.lean (grep status $dc2_status)"
+  fi
+  hit_count="$(dc2_count_lines "$dc2_out")"
+  if [ "$hit_count" != 0 ]; then
+    failures+=("assertion 2: LeanIn/**/*.lean pattern [$pat_deleted]: found=$hit_count expected=0")
+    while IFS= read -r hit; do
+      [ -n "$hit" ] && failures+=("  hit: $hit")
+    done <<< "$(dc2_hit_lines "$dc2_out")"
+  fi
+
+  dc2_read 1 "$pat_contract" tests/tcp-client-contract.sh
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 detector failed to read tests/tcp-client-contract.sh (grep status $dc2_status)"
+  fi
+  hit_count="$(dc2_count_lines "$dc2_out")"
+  if [ "$hit_count" != 0 ]; then
+    failures+=("assertion 3: tests/tcp-client-contract.sh pattern [$pat_contract]: found=$hit_count expected=0")
+    while IFS= read -r hit; do
+      [ -n "$hit" ] && failures+=("  hit: $hit")
+    done <<< "$(dc2_hit_lines "$dc2_out")"
+  fi
+
+  dc2_read 1 "$heading_pat" tests/tcp-client-contract.md
+  if [ "$dc2_status" -gt 1 ]; then
+    setup_error "DC2 detector failed to read tests/tcp-client-contract.md (grep status $dc2_status)"
+  fi
+  if [ "$(dc2_count_lines "$dc2_out")" -lt 1 ]; then
+    failures+=("assertion 4: tests/tcp-client-contract.md missing line matching [$heading_pat] (found=0 expected>=1)")
+  fi
+  for needle in "persistent-read-probe" "$tok_pinrace_dot"; do
+    found="$(grep -cF -e "$needle" -- tests/tcp-client-contract.md)"
+    grep_status=$?
+    if [ "$grep_status" -gt 1 ]; then
+      setup_error "DC2 detector failed to read tests/tcp-client-contract.md (grep status $grep_status)"
+    fi
+    if [ "$found" -lt 1 ]; then
+      failures+=("assertion 4: tests/tcp-client-contract.md missing required content [$needle] (found=$found expected>=1)")
+    fi
+  done
+
+  if [ "${#failures[@]}" -ne 0 ]; then
+    assertion_failed "${failures[@]}"
+  fi
+
+  printf 'dc2 ok: LeanIn/**/*.lean absence 0/0; contract-script absence 0; retirement reason recorded; controls hold\n'
+  exit 0
+fi
 
 # Constructed so this fixture's own bytes under tests/*.sh carry none of the four marker patterns.
 m1_pat="$(printf '\342\237\250')fun"
@@ -182,7 +380,7 @@ fi
 # --- Pinned totals -----------------------------------------------------------------------------------------
 check_equal "total M1" "$total_m1" 142
 check_equal "total M2" "$total_m2" 134
-check_equal "total M3a" "$total_m3a" 522
+check_equal "total M3a" "$total_m3a" 521
 check_equal "total M3b" "$total_m3b" 261
 
 # --- Ported-file arms --------------------------------------------------------------------------------------

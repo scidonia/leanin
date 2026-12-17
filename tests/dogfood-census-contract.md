@@ -31,10 +31,16 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 142 |
 | M2 | 134 |
-| M3a | 522 |
+| M3a | 521 |
 | M3b | 261 |
 
-Sum of the four marker-line counts: 1059.
+Sum of the four marker-line counts: 1058.
+
+### Re-pin (2026-12-17) — Pinned.race2 and PRS2 retirement
+
+The retirement of `Pinned.race2`, the `pinnedrace2` mode and scenario `PRS2` re-pinned the M3a total on 2026-12-17, measured on the working tree based at `236d214f32ff0eb432106a4fd5a706d10918a521` (uncommitted at measurement time: `LeanIn/Runtime/Net.lean`, `LeanIn/Exe/TcpClient.lean`, `tests/tcp-client-contract.md`, `tests/tcp-client-contract.sh`, the owned/shared documentation updates, and this census edit). Old → new values: M1 142 → 142, M2 134 → 134, M3a 522 → 521, M3b 261 → 261, sum 1059 → 1058. The old M3a and sum values remain recorded above as withdrawn rather than erased. M1, M2 and M3b were re-measured unchanged; affirmative needle (b) (`LeanIn/Test/Control.lean` M1) remains 48; needles (a), (c) and (d), the ported-file arms, and the known non-source M2 lines are unchanged.
+
+Only `LeanIn/Exe/TcpClient.lean` removes a marker line: M3a −1, the deleted private `pinnedOwnerAsync` declaration (`:471` before deletion), which was race2-only. The deleted `runPinnedRace2` and its helpers carried no other census markers, `tests/tcp-client-contract.sh` loses no marker lines (the PRS2 detector/self-test/fixture carry none, and its PB helpers at `:428`/`:431`/`:433` are retained), and `tests/dogfood-census-contract.sh` carries 0/0/0/0 before and after this edit. Measured on 2026-12-17.
 
 ### Re-pin (2026-12-17) — machine-await contract additions
 
@@ -358,7 +364,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 142`, `M2 = 134`, `M3a = 522`, `M3b = 261`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 142`, `M2 = 134`, `M3a = 521`, `M3b = 261`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
@@ -380,15 +386,18 @@ The expected totals, ported-file arms and needle counts are contract values, not
 
 ```sh
 nix develop -c bash tests/dogfood-census-contract.sh DC1
+nix develop -c bash tests/dogfood-census-contract.sh DC2
 ```
+
+`DC1` pins the census totals, ported-file arms and affirmative needles. `DC2` asserts that the retired pinned-selection symbols and contract tokens are absent and that the retirement reason is recorded in the TCP client contract page, gated by same-run affirmative and synthetic detector-validity controls.
 
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
-| 0 | every total, ported-file arm and affirmative needle matches its pinned value |
-| 1 | DC1's own Then failed: a marker total, a ported-file arm or a needle count diverged from its pinned value, reported as a message naming the marker class (or needle) with the found and expected values |
-| 2 | setup failure: usage other than `DC1`, a missing or empty scope glob family, or the detector itself failing to read a file |
+| 0 | DC1: every total, ported-file arm and affirmative needle matches its pinned value. DC2: every absence assertion, retirement-content check and control holds |
+| 1 | the selected scenario's own Then failed: for DC1 a marker total, ported-file arm or needle count diverged from its pinned value, reported as a message naming the marker class (or needle) with the found and expected values; for DC2 an absence hit or missing required retirement-reason content, reported with the failed pattern, found count and offending `path:line` or missing content |
+| 2 | setup failure: usage other than `DC1` or `DC2`, a missing or empty scope glob family, a missing or unreadable scan file, the detector itself failing to read a file, or a DC2 affirmative or synthetic detector-validity control failure |
 
 Exit 1 is the scenario's own assertion failure; exit 2 is never a check result.
 
@@ -398,3 +407,48 @@ Exit 1 is the scenario's own assertion failure; exit 2 is never a check result.
 - **As-is line rule.** The count is line-based and deliberately mechanical: the sixteen documented non-source M2 lines (three comments, thirteen shell string literals) stay in the count, and a line carrying several occurrences of one marker counts once.
 - **Marker lines, not semantic classification.** The detector counts the four syntactic marker lines; the census disposition of a program (ported, residue or expressible-but-kept) is recorded by the per-file arms and the pins, not inferred by the scan.
 - **Affirmative control.** The four needles — `cpsEcho`, `Control.lean`'s M1 count, `AwaitControl.lean`'s typed declarations and the `multi-chunk-read-contract.sh` heredoc — run in the same invocation and gate the absence arms, so an empty or broken detector cannot pass by finding nothing.
+
+---
+
+## DC2 — the retired pinned-selection symbols and contract tokens are absent
+
+**Actor.** The fixture script `tests/dogfood-census-contract.sh` invoked as scenario `DC2`, reading the repository source tree.
+
+**Boundary.** One invocation of `nix develop -c bash tests/dogfood-census-contract.sh DC2` from the repository root, under `LC_ALL=C`. The scenario is a pure text scan: it reads files, runs no executable, opens no socket, reads no clock, and reaches no network or external system. It reaches only the repository's own tracked source and contract files named below.
+
+**Given.** The repository tree, scanned under `LC_ALL=C` over every `*.lean` file under `LeanIn/` (recursive `LeanIn/**/*.lean`), `tests/tcp-client-contract.sh`, and `tests/tcp-client-contract.md`.
+
+**When.** The fixture evaluates the same-run affirmative and synthetic detector-validity controls first, then runs the absence detectors and the retirement-reason content checks once.
+
+**Then.** Scope A — Lean code scope, case-sensitive ERE over `LeanIn/**/*.lean`:
+
+1. The retired combinator symbol is absent: `(^|[^A-Za-z0-9_])race2([^A-Za-z0-9_]|$)` reports **0 matching lines** across `LeanIn/**/*.lean`. The word boundary catches the base `def race2` definition in `LeanIn/Runtime/Net.lean` and every `Pinned.race2`/bare-`race2` definition or call site, while not matching the benign `trace2_unowned_failure_adoption_witness` near-miss.
+2. The retired mode, runner and observer names are absent: `pinnedrace2|runPinnedRace2|race2ReadArm` reports **0 matching lines** across `LeanIn/**/*.lean`.
+3. The retired fixture tokens are absent from `tests/tcp-client-contract.sh`: `PRS2|prs2|pinnedrace2` reports **0 matching lines** in that file.
+
+Scope B — recorded retirement reason, positive content check in `tests/tcp-client-contract.md`:
+
+4. The contract page contains a line matching `^## Retired: PRS2`, and contains at least one occurrence of `persistent-read-probe` (the replacement-contract pointer) and at least one occurrence of `Pinned.race2` (the named deleted combinator).
+
+The fixture exits 0 only when assertions 1–4 all hold. Assertion failures are DC2's own Then: exit **1**, with a message naming the failed pattern and found count together with the offending `path:line` for absence hits, or naming the missing required content. Absence totals are read only after these same-run controls hold:
+
+- **Positive symbol controls, same detectors and same scopes.** The same ERE detector over `LeanIn/**/*.lean` for `Pinned\.spawn` must report at least one hit, including a hit in `LeanIn/Runtime/Net.lean`; the same detector over `tests/tcp-client-contract.sh` for `PRS1` must report at least one hit.
+- **Synthetic near-miss detector-validity controls.** The absence detectors are run over synthetic in-memory strings: lines containing each of `def race2`, `Runtime.Pinned.race2`, `pinnedrace2`, `runPinnedRace2` and `race2ReadArm` must each be flagged; benign lines containing `trace2_unowned_failure_adoption_witness` and `Pinned.spawn` must be unflagged by the race2 word-boundary detector; for the contract-script scope, synthetic `PRS2) prs2` and `pinnedrace2` must be flagged while `PRS1) prs1` is unflagged.
+- A failed positive or synthetic control exits **2** with a setup/detector-invalid message naming the control, never 0.
+
+**Why.** The transitional `Pinned.race2` combinator, its `tcpClient pinnedrace2` mode and scenario `PRS2` are retired at the 0.20.0 cutover. The absence assertions keep the deletion from being silently undone, and the content check keeps the retirement reason and its replacement pointer recorded.
+
+**Mock/fake shape.** None. Pure text scan over repository files; synthetic near-miss inputs are in-memory shell variables; no executable under test, no socket, no network, no live clock.
+
+**Reachability — Classification: `red`.**
+
+**Base observation.** At base `236d214f32ff0eb432106a4fd5a706d10918a521`: `LeanIn/Runtime/Net.lean:1119` defines `def race2` inside `namespace Pinned` (docstring and private `onOwnerLane` at `:1071–1148`); `LeanIn/Exe/TcpClient.lean` calls `Runtime.Pinned.race2` at `:1110`, `:1196`, `:1281`, advertises the `pinnedrace2` mode in the header at `:42–43`, defines race2 helpers at `:471–577`, defines `runPinnedRace2` at `:1064–1370`, and dispatches `pinnedrace2` in `main`; `tests/tcp-client-contract.md` has the `PRS2` section at `:471–561` and no `## Retired: PRS2` heading; `tests/tcp-client-contract.sh` carries `PRS2` usage at `:27`, the PRS2 detector/self-test/function at `:1597–1813`, and dispatch at `:2074`. The same-run positive controls already hold at base (`Pinned.spawn` is present in `LeanIn/Runtime/Net.lean`; `PRS1` is present in `tests/tcp-client-contract.sh`), as do the synthetic detector controls.
+
+**Expected own-Then failure.** Running DC2 against an isolated copy of base `236d214f32ff0eb432106a4fd5a706d10918a521` with only these contract bytes added exits **1** from assertions 1–4, naming the positive absence hits (for example `race2` at `LeanIn/Runtime/Net.lean:1119` and the `LeanIn/Exe/TcpClient.lean` call sites/mode/runner lines, the `PRS2`/`prs2` hits in `tests/tcp-client-contract.sh`, and the missing retirement-reason content in `tests/tcp-client-contract.md`). Exit 2, a skip, a missing fixture or any failure before these assertions is not a valid red.
+
+**Limits.**
+
+- **Pure text scan.** No executable under test, no socket, no external system, no live clock and no network is reached.
+- **Case-sensitive line scan.** Each absence assertion is a case-sensitive ERE line count under `LC_ALL=C`; the word-boundary pattern deliberately matches neither the benign `trace2_unowned_failure_adoption_witness` nor the uppercase `runPinnedRace2` (the separate deleted-names pattern covers that name), and a line matching a pattern counts once.
+- **Fixture hygiene.** `tests/dogfood-census-contract.sh` is inside DC1's `tests/*.sh` scan scope; its DC2 patterns, tokens and synthetic near-miss strings are assembled from split quoted fragments so the script's own bytes carry none of them contiguously and contribute 0/0/0/0 to the DC1 markers.
+- **Affirmative control.** The same-run positive symbol controls and synthetic near-miss controls gate the absence readings, so a broken or empty detector exits 2 rather than passing by finding nothing.
