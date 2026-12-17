@@ -555,7 +555,7 @@ table, field relations, and artifact checks rather than token presence in concat
    keys are unique and non-empty; numeric fields are decimal.
 2. The parsed row set is exactly the 12 rows below, each `(shape, variant, path, capacity)` tuple appearing once:
    for capacities `1` and `64`, `stream/spsc-hot/hot-path`, `stream/spsc-full/full-handoff`,
-   `stream/channel/baseline`, `mailbox/home/baseline`, `mailbox/spsc-full/full-handoff`, and
+   `(stream, channel, baseline)`, `(mailbox, home, baseline)`, `(mailbox, spsc-full, full-handoff)`, and
    `mailbox/channel/baseline`. Both shapes (`stream`, `mailbox`), both capacities (`1`, `64`), and all four
    variants (`spsc-hot`, `spsc-full`, `channel`, `home`) appear.
 3. Every row has `iterations=2`, `repeats=2`, and decimal `minNsPerOp`, `medianNsPerOp`, `maxNsPerOp` with
