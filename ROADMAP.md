@@ -471,6 +471,58 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           ]
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#proposal",
+      "reason": "Include H214/HCORE/M215 reader-facing sync/channel pages and benchmark records in I217 scope.",
+      "changes": [
+        {
+          "item": "I217",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/design/03-synchronization.md",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/channels.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -609,9 +661,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/async-guide.md",
         "docs/interface.md"
       ],
-        "overlap": "advisory",
-        "order": 5,
-        "overlapNote": "Docs-only item after F205; shares docs/interface.md and adjacent pages with R209 under conductor merge.",
+      "overlap": "advisory",
+      "order": 5,
+      "overlapNote": "Docs-only item after F205; shares docs/interface.md and adjacent pages with R209 under conductor merge.",
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
@@ -795,11 +847,14 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
         "docs/design/00-glossary.md",
+        "docs/design/03-synchronization.md",
         "docs/design/04-pinning.md",
         "docs/design/06-io-and-timers.md",
+        "docs/channels.md",
         "docs/decisions.md",
         "docs/primitive-theory.md",
         "docs/proof-strategy.md",
+        "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md"
       ],
