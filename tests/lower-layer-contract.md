@@ -78,9 +78,11 @@ failure (exit `2`).
   required wording and bindings are present in their owning sections and the linked files agree;
   they do not prove the prose is mathematically sufficient.
 - LL4 checks the pure abstract protocol model's declarations, kernel-checked theorems, the listed
-  semantic evaluations and the axiom dependency sets of the required theorems/witnesses. It does not
-  prove the existing C state machines, refinement to the Lean wrappers, linearizability or a
-  weak-memory property; those remain the recorded refinement obligations.
+  semantic evaluations and the axiom dependency sets of the required theorems/witnesses, including
+  the identity-keyed ring, wake/notice, arm, slot, capacity-one channel, credit-ledger/composed
+  ownership, effect-trace/fast-path and identity-keyed I/O seam models. It does not prove the
+  existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
+  property; those remain the recorded refinement obligations.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -147,19 +149,34 @@ boundary, §2 ownership/reference counting, §3 atomic publication/slot reuse, �
 registration/park/unpark/targeted wake, §5 bounded primitives, §6 close/drain/backpressure/refusal/
 result vocabulary, §7 callback/threading/no-allocation fast paths, §8 backend-neutral event-loop/I/O
 capability seam, §9 trusted-base assumptions/refinement obligations, §10 non-goals/boundary). Each
-term is bound to its owning section body: §1 binds the policy that stays in Lean; §2 binds
-borrowed/owned, `lean_mark_mt`, `lean_inc`/`lean_dec`, idempotent destroy/finalizer and the corrected
-refusal fragment while forbidding `dropped on refusal`; §3 binds the slot lifecycle, ordering,
-reuse preconditions and tombstone/close; §4 binds the waiter phases, wake-is-a-hint, no-lost-wake,
-arm bit and both corrected per-route/strict-route fragments; §5 binds positive capacity,
-accepted = drained + buffered and the corrected mutex/semaphore fragment while forbidding the
-retired held-count/refusal identifiers; §6 binds the close lifecycle, idempotent close preserving
-buffered items, sticky/recoverable refusal classes and both corrected close/drain fragments; §7
-binds callback boundaries, no Lean work under a native lock and the corrected fast-path fragment;
-§8 binds the capability names and no-libuv-types/libuv-as-adapter statements; §9 binds the 10
-assumption ids, 8 obligation ids, undischarged obligations and issue links `#125`, `#188`, `#214`,
-`#215`, `#216`; §10 binds the non-goals. The moved-fragment and contradictory-wording copies must
-be rejected by the same matcher; the real document must be accepted.
+term is bound to its owning section body: §1 binds the policy that stays in Lean and the
+trusted-base/refinement-obligation scope; §2 binds borrowed/owned, `lean_mark_mt`,
+`lean_inc`/`lean_dec`, idempotent destroy/finalizer and the corrected refusal fragment while
+forbidding `dropped on refusal`, plus the zero-reference/pin lifetime, per-argument credit ledger,
+`ComposedOwnership` and residual-release repairs; §3 binds the slot lifecycle, ordering, reuse
+preconditions and tombstone/close plus extracting/safe-free/generation, stale-claimant, aborted
+payload, admission-irrevocable and weak-memory repairs; §4 binds the waiter phases, wake-is-a-hint,
+no-lost-wake, arm bit and both corrected per-route/strict-route fragments, plus state-and-lock
+notices, strict-refused outcomes, refusal-without-rollback, registration generations, detached
+notice conservation, single-waiter projection, separate SPSC subscription, abstraction map and
+capacity-one channel slice; §5 binds positive capacity, accepted = drained + buffered and the
+corrected mutex/semaphore fragment while forbidding the retired held-count/refusal identifiers,
+plus ghost item identity/ordering, commitment-versus-notification, `wakeFailed` inference,
+matched-acquisition mutex exclusion and net-count/permit-width wording; §6 binds the close
+lifecycle, idempotent close preserving buffered items, sticky/recoverable refusal classes and both
+corrected close/drain fragments, plus mailbox empty-take/public mapping, close-phase monotonicity
+and reopen mutant, sticky resource generations, post-commit failure, identity-keyed cancellation
+and eventuality premises; §7 binds callback boundaries, no Lean work under a native lock and the
+corrected fast-path fragment, plus short-lock ownership/effect guards, effect-derived callback
+context, zero-allocation scope/implementation gap and parking-versus-mutex distinction; §8 binds
+the capability names, no-libuv-types/libuv-as-adapter statements, identity-keyed histories,
+`CapabilityLaw`, constant-clock/always-refusing exclusion and cancellation/close ordering; §9
+binds the 12 categorized assumption ids with their three classes, 8 obligation ids, obligation
+specifications, `TraceRefinementCriterion` clauses, undischarged obligations, missing-dependency
+and liveness-only progress statements, A1–A7 cross-references and issue links `#125`, `#188`,
+`#214`, `#215`, `#216`; §10 binds the non-goals including no obligation discharge or enumeration
+as semantic evidence. The moved-fragment, §9 near-miss, retired-id and contradictory-wording copies
+must be rejected by the same matcher; the real document must be accepted.
 
 **Why.** A reader must find each normative boundary in the section that owns it, and the corrected
 mutex/semaphore, route/fallback, refusal, close/drain and fast-path statements must not be omitted or
@@ -186,8 +203,11 @@ declare the abstract parameters `Loop`, `Handle`, `Token`, `Listener`, `Stream`,
 14 capability operations (`readinessRegister`, `readinessCancel`, `cancel`, `closeHandle`,
 `timerArm`, `timerCancel`, `clockNow`, `wakeCrossThread`, `listenerBind`, `listenerAccept`,
 `streamConnect`, `streamRead`, `streamWrite`, `streamClose`) is bound to its §8 table entry and its
-model `CapabilitySeam` field and `CapabilityKind` constructor. Cancellation/close ordering is present
-in §8 and `IoPhase`/`IoHandleState` in the model. The adapter note sits outside the seam
+model `CapabilitySeam` field and `CapabilityKind` constructor; each non-clock capability field is bound
+to a state-history `SeamOutcome` return and `clockNow` to the explicit `IoSeamState → Nat` clock,
+and the model region carries `SeamEvent`, `SeamOutcome.WellFormed`, `IoSeamStep`, `IoSeamState`,
+`IoSeamInv`, `CapabilityLaw` and `capability_clock_determined`. Cancellation/close ordering is
+present in §8 and `IoPhase`/`IoHandleState` in the model. The adapter note sits outside the seam
 definitions, states `libuv is one adapter`, references `c/netuv.c`/`LeanIn/Runtime/Io.lean`, and says
 `epoll`, `io_uring` and `kqueue` remain future possibilities. A synthetic seam containing
 `uv_loop_t` is rejected by the same detector; a synthetic seam with the required capability names and
@@ -226,22 +246,25 @@ documents, and runs same-run controls on temporary copies.
   (`LeanIn.Task.Sync.Mutex.lock`, `LeanIn.Task.Sync.Mutex.unlock`,
   `LeanIn.Task.Sync.Semaphore.acquire`) remain present.
 - `docs/primitive-theory.md` has the lower-layer contract/assumption-register section linking the
-  contract, model and D38; it names the register data/theorems and all 10 assumption and 8 obligation
-  ids, bound to the model's `AssumptionId`/`assumptionRegister`/`ObligationId`/`obligationRegister`
-  declarations, states obligations are undischarged, and keeps the existing A1–A7 rows, native sync
-  core section and lane-handoff section present.
+  contract, model and D38; it names the register data/theorems, categories and all 12 assumption and
+  8 obligation ids, bound to the model's `AssumptionClass`/`assumptionClass`/
+  `AssumptionId`/`assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/
+  `TraceRefinementCriterion` declarations, states obligations are undischarged and progress premises
+  are liveness-only, and keeps the existing A1–A7 rows, native sync core section and lane-handoff
+  section present.
 - `docs/proof-strategy.md` has the D38 trusted-base/refinement-obligation paragraph linking the
-  contract and model, names the 8 obligations and states they are not discharged by the model for
-  the later cleanroom layer; its TCB heading/rows, P8 refinement row and `§4` refinement anchor
-  remain present.
+  contract and model, names the categorized 12 assumptions and 8 obligations with specifications and
+  the shared trace criterion, states they are not discharged by the model for the later cleanroom
+  layer, and keeps its TCB heading/rows, P8 refinement row and `§4` refinement anchor present.
 - `docs/decisions.md` has headings D0–D38 present in order with D38 after D37; D38 links the contract
-  and model paths, records the non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved
-  out of Lean, no libuv replacement, libuv one adapter, no libuv types in the seam), references
-  issues `#125`, `#188`, `#214`, `#215`, `#216`, contains the corrected per-route/strict-owner
-  fallback wording, and its `## Open` note names D38 as the register's last entry. The fallback-phrase
-  helper requires the corrected phrase
-  `targeted wake with per-route fallback/refusal (strict owner routes never shared fallback)` and
-  rejects the retired phrase `targeted wake with shared fallback/refusal`.
+  and model paths, records the categorized 12 assumptions/8 obligation ids/specifications and trace
+  criterion, non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean,
+  no libuv replacement, libuv one adapter, no libuv types in the seam), missing dependencies,
+  liveness-only progress premise and enumeration-not-evidence limits, references issues `#125`,
+  `#188`, `#214`, `#215`, `#216`, contains the corrected per-route/strict-owner fallback wording,
+  and its `## Open` note names D38 as the register's last entry. The fallback-phrase helper requires
+  the corrected phrase `targeted wake with per-route fallback/refusal (strict owner routes never
+  shared fallback)` and rejects the retired phrase `targeted wake with shared fallback/refusal`.
 - Same-run controls through the same helpers: a valid copy is accepted; a copy with a broken
   relative link is rejected; a copy with a missing awaitability heading is rejected; a synthetic
   interface paragraph making a positive replacement claim (`replaces libuv`) is rejected by the
@@ -249,9 +272,11 @@ documents, and runs same-run controls on temporary copies.
   lacking the negative statement is rejected; a copy of `docs/decisions.md` carrying the retired
   fallback phrase is rejected by the fallback-phrase helper, a copy carrying the corrected phrase
   with the retired phrase absent is accepted, and a copy with the corrected phrase removed is
-  rejected. The real `docs/interface.md` paragraph and `docs/decisions.md` are run through the
-  helpers for the positive-control check, and each control record is printed only after its helper
-  result is observed.
+  rejected. A categorized-register control accepts the real decisions copy through the fixed-term
+  checker and rejects a copy with the `platformGuarantee` class term removed. The real
+  `docs/interface.md` paragraph and `docs/decisions.md` are run through the helpers for the
+  positive-control check, and each control record is printed only after its helper result is
+  observed.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
 promises, axioms, TCB rows or D0–D37; link-target resolution and heading/register bindings establish
@@ -299,12 +324,120 @@ fields: borrowed acceptance has `retained = 1`, `stored = 1`, `dropped = 0`, `re
 `returned = true`, and a borrowed refusal with `preMark = true` leaves `state.marked = true` while
 `refs` is unchanged; the breaking controls are compile-checked at `badBorrowedRefusalDrop.dropped =
 1` and `badOwnedAcceptDoubleStore.stored = 2`, and the parsed `ll4|role=model-behavior|case=obj-handoff|...|done=1`
-record validates those named fields in the shell. The axiom audit confirms every required
-theorem/witness depends only on a subset of `{propext, Classical.choice, Quot.sound}` and contains
-no `sorryAx`. Same-run controls: a synthetic custom axiom is detected and rejected by the same
-auditor; a synthetic `sorry` reports `sorryAx` and is rejected; a nonexistent theorem probe fails
-compilation. Missing/failed declarations, build/compile failure, malformed checker records or
-failed controls are setup failures (exit `2`).
+record validates those named fields in the shell. The checker also requires the C12 trusted-base vocabulary and facts: `AssumptionClass` with
+`platformGuarantee`/`implementationDuty`/`optionalAdapter`, `assumptionClass`,
+`assumptionClass_counts` (5/4/3), `SchedulerAxiomId`/`schedulerAxiomRegister`/`assumptionPremises`,
+`PolicyBoundaryState`/`PolicyBoundaryOp`/`PolicyBoundaryStep`/`PolicyBoundaryInv`/
+`PolicyBoundaryReachable`/`policyBoundaryTakeoverMutant`, `ResponsibleLayer`, `ObservableEvent`,
+`TraceRefinementCriterion`, `traceRefinementCriterion`, `TraceRefinementCriterion.Valid`,
+`badTraceRefinementCriterion`, `ObligationSpec`, `obligationProposition`, `obligationAssumptions`,
+`obligationObservableEvents`, `obligationResponsibleLayer`, `obligationSpec`, and the theorems
+`assumptionClass_counts`, `schedulerAxiomRegister_nodup`/`schedulerAxiomRegister_complete`,
+`assumptionPremises_subset`, `policyBoundaryInitial_inv`, `policyBoundary_reachable_inv`,
+`policyBoundary_takeover_mutant_breaks`, `obligationSpecs_complete`, `obligationSpecs_nonempty`,
+`obligationSpecs_share_criterion`, `traceRefinementCriterion_holds` and
+`badTraceRefinementCriterion_rejected`. The repaired identity,
+commitment/notification, wake-protocol, arm-protocol and slot-lifecycle vocabulary and theorem
+witnesses: identity newtypes `PayloadId`, `OwnerId`, `WaiterId`, `NoticeId`, `Generation`,
+`RequestId`, `TokenId`; `CommitOutcome`/`NotifyOutcome`/`CommitRefusal`/`LegacyOfferTag` and the
+`RingState`/`RingStep` model with `ring_precommit_refusal_retains_nothing`,
+`ring_commit_notify_failure_retains_once`, `ring_offer_on_faulted_refused`,
+`ring_ab_acceptance_witness`, `ring_ab_swap_rejected` and
+`legacy_wake_failed_conservative_inference`; the multi-waiter
+`WakeProtoState`/`WakeProtoStep`/`WakeNotice` protocol with
+`wake_detached_notice_conservation`, `wake_notice_resolve_once`,
+`wake_commit_enabled_for_legal_parked_route`, `wake_commit_then_strict_refusal_witness`,
+`wake_repark_stale_notice_refused_witness`, `wake_shared_owner_route_no_silent_bypass` and the
+two-waiter/cancel/close witnesses; the separate `SpscArmState`/`ArmStep` protocol with
+`arm_projection_requires_empty`, `arm_then_park_legal_witness`,
+`publish_before_arm_recheck_witness`, `arm_then_publish_race_witness` and
+`close_while_armed_empty_witness`; and the extended slot model with
+`slot_claim_generation_fresh`, `slot_stale_claimant_refused`, `slot_take_once_exclusive`,
+`slot_aborted_payload_owner_witness`, `slot_tombstone_drain_safe_free_witness` and the
+identity-bearing two-cycle `slot_reuse_witness`. Regression guards checked and evaluated include
+`zero_ref_retain_refused`/`zero_ref_retain_regression_witness`,
+`allocate_under_lock_refused`/`resolve_wake_under_lock_refused`,
+`locked_allocation_regression_witness`, `io_stale_completion_refused`,
+`io_duplicate_completion_refused` and `io_duplicate_completion_regression_witness`. The repaired
+ownership, I/O and callback slices additionally require the credit ledger and composed ownership
+vocabulary and witnesses (`CreditId`, `Credit`, `CreditLedger`, `CreditStep`,
+`CreditLedgerReachable`, `ArgumentRole`, `preMarkPolicy`, `DetachedBatch`, `ComposedOwnership`,
+`ComposedReachable`, `credit_no_duplicate_owner`, `credit_teardown_disposes_all`,
+`credit_consumed_no_reuse`, `credit_duplicate_object_teardown_witness`,
+`composed_teardown_disposes_credits_once`, `composed_duplicate_object_teardown_witness`,
+`obj_finalize_only_release_once_witness`, `handoff_credit_identity` and
+`handoff_owned_accept_requires_authority`); the effect/fast-path slice (`Effect`, `ThreadOp`,
+`thread_step_records_effect`, `finalizing_drop_under_lock_refused`,
+`forbidden_effect_under_lock_breaks_invariant`, `native_allocation_under_lock_witness`, the
+single-field `fast_path_*_rejected` negative controls and `callback_context_checked`); the capacity-
+one channel slice (`ChannelState`, `ChannelStep`, `ChannelReachable`,
+`channel_commit_under_lock_no_resolution`, `channel_resolve_requires_unlock`,
+`channel_refusal_preserves_commit`, `channel_take_requires_open_or_closing` and
+`capacity_one_channel_two_receivers_witness`); and the identity-keyed I/O seam
+(`HandleId`, `TimerId`, `RequestKey`, `IoTerminalKind`, `IoRequestStatus`, `IoSeamState`,
+`SeamEvent`, `SeamOutcome`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `IoCountProjection`,
+`CapabilityLaw`, `capability_clock_determined`, `ioSeam_reachable_inv`,
+`io_count_projection_partition`, `io_pending_terminal_disjoint`,
+`io_duplicate_terminal_refused`, `io_stale_identity_completion_refused`,
+`io_two_token_cancel_close_witness`, `io_readiness_interest_witness`,
+`io_bounded_read_eof_and_would_block_witness`, `io_timer_stale_generation_witness`,
+`io_loop_wake_coalesced_witness`, `io_logical_cancel_retire_witness`,
+`io_handle_reuse_generation_witness` and the extension of
+`io_closing_refuses_and_settles_witness` through completion and settlement). Evaluated
+behavior records additionally cover `ring-ab` (committed A with `kickFailed` retained/drainable
+once, distinct B refused pre-publication on the faulted ring, legacy `wakeFailed` conservative
+inference), `wake-protocol` (strict-refused resolution preserving committed state, owner
+stop/cleanup and re-parked generation), `spsc-arm` (projection only while empty, named obligation
+and fault), `slot-reuse` (extracting/tombstoned/drain-complete/safe-free fields, idempotent destroy,
+aborted payload owner and identity histories `[1, 2]`), `regression-guards` (zero-reference
+pin authority, locked allocation count, request-keyed completion removal), `credit-teardown` (two
+distinct credits on one object disposed once with identity-preserving teardown and a swapped-id
+negative control), `effects-fastpath` (forbidden-under-lock/forbidden-on-fast-path effect values
+and single-field bad fast-path controls), `channel-slice` (capacity-one payload A delivered once,
+waiter dispositions closed/done/cancelled, no detached notices, delivered-identity swap and
+duplicate-delivery negative controls), `io-seam` (pending/cancel-requested/terminal count
+projection, closed handle, released buffer and retired backend flags, timer/wake/readiness fields,
+terminal-history uniqueness and a swapped-token identity control) and `trusted-base` (12
+assumptions split 5/4/3, 8 obligation specifications with per-obligation assumption/event lengths
+and responsible layers, shared criterion, criterion validity, nonempty specs, all obligations
+undischarged and zero progress premises in safety obligations). The C11 trace-level protocol
+claims are checked with quantified transition properties, reachable premises and evaluated records:
+`MailboxStep`/`MailboxTrace` prove close-phase rank nondecreasing on every offer/take/close/settle
+edge and lifted to traces/reachable histories via `close_phase_monotone` (used positively on an
+actual close edge and quantified over all edges), `mailbox_trace_phase_monotone` and
+`mailbox_reachable_phase_monotone`; closed states never reopen on an edge or trace
+(`mailbox_never_reopens_closed_step`, `mailbox_never_reopens_closed_trace`), the stronger
+`MailboxInv.never_reopens` and `closed_iff_settled` invariants hold on reachable states, and
+`MailboxState.reopenMutant` is proved to break monotonicity and the invariant. The mailbox public
+mapping is pinned by `mailbox_public_take_mapping`,
+`mailbox_close_empty_take_observation` and `mailbox_drain_before_settle_observation` (internal
+`.empty` on closing-empty maps to public `.closed`, and repeated close is a no-op). The
+identity-bearing queue generalizes `QueueReachable.init n` to every positive capacity with
+`queue_create_zero_refused` (`queueCreate 0 = refused invalid`), capacity-one witness, FIFO head
+identity (`queue_take_returns_head`, `queue_sequential_fifo_witness`), concurrent-order
+unspecified witness, and order/identity mutations preserving totals but violating history order
+rejected by `QueueInv.history_order`. Matched-rights mutex exclusion replaces the arithmetic
+net-count claim: `sem_net_count_bound` is named as a net-count bound and
+`sem_unmatched_release_two_acquires_witness` keeps the old counterexample, while `MutexState`
+issues identified acquisition rights and proves `mutex_at_most_one_holder`/`mutex_exclusion` under
+matching release rights with `mutex_matched_witness`, `mutex_unmatched_release_refused_witness`,
+`mutex_second_acquire_refused_witness` and `badMutexTwoHeld_breaks_invariant`. Sticky refusal is
+proved for the same resource generation across offer and take retries
+(`resource_closed_sticky_across_retries`, `resource_closed_offer_take_sticky`,
+`resource_permanent_failure_sticky_same_generation`), with the taxonomy separating
+corrected-input, state-change, new-attempt and same-generation sticky recovery and witnesses for
+each; `TakeOutcome.refusal?` classifies takes beside offers. New evaluated behavior records are
+parsed and field-asserted in the shell: `mailbox-public`, `queue-identity` (ghost order `[1, 2]`
+vs mutations `[2, 1]` and `[1, 1]` with equal totals and false history detector), `mutex-matched`
+(net-count old counterexample versus matched refusal/exclusion), and `refusal-sticky` (closed
+offer/take/retry outcomes, same-generation preservation, new-generation success and all recovery
+classes), plus a `quantified-transition` record marking the compiled quantified checks. The axiom
+audit confirms every required theorem/witness depends only on a subset of
+`{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Same-run controls: a
+synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
+`sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
+declarations, build/compile failure, malformed checker records or failed controls are setup
+failures (exit `2`).
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
@@ -316,8 +449,9 @@ with a negative control establishes the boundary.
 non-goals with the Lean model register and issue requirements.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §9–§10 and
-`LeanIn/Model/RuntimeContract.lean`'s `AssumptionId`/`assumptionRegister`/`ObligationId`/
-`obligationRegister`/`obligationDischarged` declarations and model docstring non-claims.
+`LeanIn/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
+`assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/`obligationSpec`/
+`TraceRefinementCriterion`/`obligationDischarged` declarations and model docstring non-claims.
 
 **Given.** The contract §9 table/obligation list, §10 non-goals and Lean register declarations are
 present; the fixture parses both files.
@@ -326,28 +460,41 @@ present; the fixture parses both files.
 the Lean constructors and register lists, checks cross-file id equality, register sizes/theorems,
 undischarged facts and §10 non-goals, and runs same-run negative controls on copies.
 
-**Then.** The 10 trusted-base ids (`c11AtomicOrdering`, `c11AtomicLifetime`, `pthreadMutex`,
-`pthreadCondvar`, `pthreadThreads`, `leanRuntimeRefcount`, `leanMarkMt`, `leanExternalClass`,
-`leanRuntimeAllocatorGc`, `leanRuntimeFinalizer`) are present exactly once in the §9 table and are
-the exact `AssumptionId` constructors and `assumptionRegister` list (10 total, with
-`assumptionRegister_nodup`/`assumptionRegister_complete`). The 8 obligations (`objectOwnership`,
+**Then.** The 12 trusted-base ids (`c11AtomicOrdering`, `c11AtomicLifetime`, `leanRuntimeAbi`,
+`leanRuntimeGc`, `compilerFfiLayout`, `markMtPublicationDuty`, `externalClassRegistrationDuty`,
+`finalizerResidualDuty`, `atomicReclamationDuty`, `pthreadBackend`, `eventLoopTransportProfile`,
+`progressFairnessPremise`) are present exactly once in the §9 table with a class column and are the
+exact `AssumptionId` constructors and `assumptionRegister` list (12 total, with
+`assumptionRegister_nodup`/`assumptionRegister_complete`). The §9 row classes bind exactly to the
+model's `AssumptionClass` constructors and `assumptionClass` mapping and split 5
+`platformGuarantee` / 4 `implementationDuty` / 3 `optionalAdapter` (`assumptionClass_counts`); the
+contract and model class maps agree entry-for-entry. The 8 obligations (`objectOwnership`,
 `atomicPublication`, `waiterProtocol`, `boundedPrimitives`, `closeDrainVocabulary`,
 `callbackBoundary`, `ioCapabilitySeam`, `leanPolicyBoundary`) are present as a numbered list in §9
 and are the exact `ObligationId` constructors and `obligationRegister` list (8 total, with
-`obligationRegister_nodup`/`obligationRegister_complete`). `register_sizes` states
-`assumptionRegister.length = 10` and `obligationRegister.length = 8`; `obligationDischarged` returns
-`false`; `no_obligation_discharged` states `obligationDischarged o = false`; §9 says obligations
-remain open/not discharged and makes no weak-memory or refinement proof claim; the model docstring
-non-claims state the model is not a proof of the existing C implementation, not a refinement claim
-and not a weak-memory proof, with all obligations marked undischarged. §10 covers all listed
-non-goals (no Sealean/zigolean implementation; no scheduler/cancellation policy moved out of Lean;
-no libuv replacement and no libuv types in the seam; libuv one adapter with epoll/io_uring/kqueue
-future; no runtime implementation edits; no new Lean axioms beyond Lean built-ins, no `sorry`, no
-`@[extern]`, no FFI/IO; no public API/README/CLI/performance claim). §9 references issues `#125`,
-`#188`, `#214`, `#215`, `#216` and the owned cross-doc pages. A temporary copy with one assumption
-row removed is rejected by the same detector, and a copy with `obligationDischarged` changed to
-`true` is rejected; the real files are accepted.
+`obligationRegister_nodup`/`obligationRegister_complete`). The model carries the `ObligationSpec`
+record fields, `ObservableEvent`/`ResponsibleLayer`/`TraceRefinementCriterion` vocabulary and the
+`obligationSpecs_complete`/`obligationSpecs_nonempty`/`obligationSpecs_share_criterion`/
+`traceRefinementCriterion_holds`/`badTraceRefinementCriterion_rejected` facts; `register_sizes`
+states `assumptionRegister.length = 12` and `obligationRegister.length = 8`;
+`obligationDischarged` returns `false`; `no_obligation_discharged` states
+`obligationDischarged o = false`; §9 says obligations remain open/not discharged, records missing
+dependencies and liveness-only progress, and makes no weak-memory or refinement proof claim; the
+model docstring non-claims state the model is not a proof of the existing C implementation, not a
+refinement claim and not a weak-memory proof, with all obligations marked undischarged. §10 covers
+all listed non-goals (no Sealean/zigolean implementation; no
+scheduler/cancellation policy moved out of Lean; no libuv replacement and no libuv types in the
+seam; libuv one adapter with epoll/io_uring/kqueue future; no runtime implementation edits; no new
+Lean axioms beyond Lean built-ins, no `sorry`, no `@[extern]`, no FFI/IO; no obligation discharge or
+enumeration as semantic evidence with progress premises liveness-only; no public API/README/CLI/
+performance claim). §9 references issues `#125`, `#188`, `#214`, `#215`, `#216` and the owned
+cross-doc pages. A temporary copy with one assumption row removed is rejected by the same detector,
+a copy with a mismatched contract row class is rejected against the model mapping, a copy with a
+mismatched model `assumptionClass` entry is rejected against the contract, and a copy with
+`obligationDischarged` changed to `true` is rejected; the real files are accepted.
 
-**Why.** The issue requires an explicit trusted-base inventory naming C11 atomics/pthreads/Lean
-runtime RC/GC/allocator limits, undischarged refinement obligations and recorded non-goals, with the
-contract and model register agreeing item-for-item.
+**Why.** The issue requires an explicit categorized trusted-base inventory naming platform
+guarantees, implementation duties and optional adapter choices, missing dependencies, liveness-only
+progress premises, undischarged refinement obligations with propositions/events/layers and a shared
+trace-refinement criterion, and recorded non-goals, with the contract and model register agreeing
+item-for-item.

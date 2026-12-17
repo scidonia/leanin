@@ -268,31 +268,31 @@ ll1_match() {
 
   # §1: Lean-native boundary and the policy that stays in Lean.
   local lit
-  for lit in "scheduler policy" "cancellation claims" "typed outcomes" "route selection" "lifecycle" "stay in Lean"; do
+  for lit in "scheduler policy" "cancellation claims" "typed outcomes" "route selection" "lifecycle" "stay in Lean" "trusted-base assumptions" "refinement obligations"; do
     need sec1 "$lit"
   done
 
-  # §2: ownership/refcounting and corrected refusal wording.
-  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once"; do
+  # §2: ownership/refcounting, corrected refusal wording and the repaired lifetime/credit rules.
+  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once" "Zero-reference lifetime" "pin" "Per-argument credit ledger" "ComposedOwnership" "residual release"; do
     need sec2 "$lit"
   done
   need_exact sec2 "$frag_s2"
   forbid sec2 "dropped on refusal"
 
-  # §3: slot lifecycle, ordering, reuse and tombstone.
-  for lit in "empty" "claimed" "ready" "closed" "release" "acquire" "mark before release" "Slot reuse preconditions" "close" "tombstone" "destroy"; do
+  # §3: slot lifecycle, ordering, reuse, tombstone and the repaired extraction/abort rules.
+  for lit in "empty" "claimed" "ready" "closed" "release" "acquire" "mark before release" "Slot reuse preconditions" "close" "tombstone" "destroy" "extracting" "safe-free" "generation" "stale claimant" "aborted payload" "drain-complete" "admission irrevocable" "Weak-memory assumptions"; do
     need sec3 "$lit"
   done
 
-  # §4: waiter phases, wake hint, no-lost-wake, arm bit and both route fragments.
-  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit"; do
+  # §4: waiter phases, wake hint, no-lost-wake, arm bit, both route fragments and the commit/notice repairs.
+  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit" "State-and-lock protocol" "uniquely identified notice" "strictRefused" "never rolls back a committed send" "registration generation" "Detached notices are conserved by identity" "single-waiter" "separate SPSC subscription" "explicit abstraction map" "named cleanup owner" "Capacity-one channel slice"; do
     need sec4 "$lit"
   done
   need_exact sec4 "$frag_s4a"
   need_exact sec4 "$frag_s4b"
 
-  # §5: capacity/accounting and corrected mutex/semaphore discipline.
-  for lit in "positive capacity" "accepted = drained + buffered" "mutex" "semaphore"; do
+  # §5: capacity/accounting, corrected mutex/semaphore discipline and the repaired identity/ring/mutex rules.
+  for lit in "positive capacity" "accepted = drained + buffered" "mutex" "semaphore" "Ghost item identity" "offeredItems" "concurrent producer arrival order" "Commitment and notification" "wakeFailed" "matched-acquisition model" "linear release rights" "net-count bound" "Permit width"; do
     need sec5 "$lit"
   done
   need_exact sec5 "$frag_s5"
@@ -301,22 +301,22 @@ ll1_match() {
   forbid sec5 "held ≤"
   forbid sec5 "held <="
 
-  # §6: close ordering, idempotence, refusal classes and both corrected fragments.
-  for lit in "open" "closing" "closed" "never reopen" "idempotent and never" "sticky" "recoverable"; do
+  # §6: close ordering, idempotence, refusal classes, both corrected fragments and the repaired vocabulary.
+  for lit in "open" "closing" "closed" "never reopen" "idempotent and never" "sticky" "recoverable" "Mailbox empty-take observation" "publicTakeOutcome" "Close-phase monotonicity" "reopenMutant" "Sticky refusal across resource generations" "Post-commit failure and close" "Identity-keyed cancellation and close" "cancel-requested" "cancel-won" "Eventual settlement is a premise" "no backend use occurs after release"; do
     need sec6 "$lit"
   done
   need_exact sec6 "$frag_s6a"
   need_exact sec6 "$frag_s6b"
   forbid sec6 "(a closed handoff still drained)"
 
-  # §7: callback/threading boundary and no-allocation fast path.
-  for lit in "permitted boundary" "native lock" "MUST NOT" "lean_apply_*"; do
+  # §7: callback/threading boundary, no-allocation fast path and the repaired effect/parking rules.
+  for lit in "permitted boundary" "native lock" "MUST NOT" "lean_apply_*" "Short-lock ownership operations and effect guards" "non-reentrant" "Effect-derived fast-path predicate" "callbackContextSafe" "Zero-allocation scope" "implementation gap" "operationSpec" "Parking a computation through the waiter protocol is distinct"; do
     need sec7 "$lit"
   done
   need_exact sec7 "$frag_s7"
 
-  # §8: backend-neutral capability seam names and adapter statement.
-  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue"; do
+  # §8: backend-neutral capability seam names, adapter statement and identity-keyed history rules.
+  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering"; do
     need sec8 "$lit"
   done
   local cap
@@ -324,17 +324,21 @@ ll1_match() {
     need sec8 "$cap"
   done
 
-  # §9: trusted-base/obligation ids, undischarged wording and issue links.
+  # §9: categorized trusted-base ids, obligations, specifications, trace criterion and issue links.
   local id
-  for id in c11AtomicOrdering c11AtomicLifetime pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
+  for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
     need sec9 "$id"
   done
   for id in objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary callbackBoundary ioCapabilitySeam leanPolicyBoundary; do
     need sec9 "$id"
   done
-  for lit in "not discharged" "#125" "#188" "#214" "#215" "#216"; do
+  for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216"; do
     need sec9 "$lit"
   done
+  for id in pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
+    forbid sec9 "$id"
+  done
+  forbid sec9 "10 entries"
 
   # §10: non-goals and boundary.
   for lit in \
@@ -357,6 +361,9 @@ ll1_match() {
     "sorry" \
     "@[extern]" \
     "FFI/IO" \
+    "No obligation discharge or semantic evidence from enumeration" \
+    "no_obligation_discharged" \
+    "never safety" \
     "No public API route" \
     "README/CLI help" \
     "performance claim" \
@@ -399,6 +406,30 @@ run_ll1() {
     setup_error "LL1 contradictory-wording control was not rejected" "$(cat "$work/contradiction.log")"
   fi
   printf 'll1|role=detector-control|case=contradictory-wording|rejected=1|done=1\n'
+
+  # Negative near-miss: move a §9 trace-criterion term out of §9 into §10.
+  local traced_frag="real-time order for nonoverlapping concrete calls"
+  if ! FRAG="$traced_frag" perl -0777 -pe 's/\Q$ENV{FRAG}\E/real-time ordering./g' "$contract_rel" >"$work/move-s9.md"; then
+    setup_error "LL1 §9 near-miss copy could not be written"
+  fi
+  printf '\n%s\n' "$traced_frag" >>"$work/move-s9.md"
+  if ll1_match "$work/move-s9.md" "$work/move-s9" "$work/move-s9.log"; then
+    setup_error "LL1 §9 near-miss control moved the trace-criterion term out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-trace-criterion|rejected=1|done=1\n'
+
+  # Negative control: inject a retired flat-register assumption id into §9.
+  awk '
+    { print }
+    $0 == "## 9. Trusted-base assumptions and refinement obligations" {
+      print "| `pthreadMutex` | `platformGuarantee` | retired flat-register row. |"
+    }
+  ' "$contract_rel" >"$work/retired-id.md"
+  if ll1_match "$work/retired-id.md" "$work/retired-id" "$work/retired-id.log"; then
+    setup_error "LL1 retired-assumption-id control was not rejected" "$(cat "$work/retired-id.log")"
+  fi
+  printf 'll1|role=detector-control|case=retired-assumption-id|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL1 assertions hold\n'
 }
 
@@ -515,17 +546,37 @@ run_ll2() {
   [ "$missing" -eq 0 ] ||
     setup_error "capability record is missing required binding(s):$missing_list"
 
-  # Cancellation/close ordering in the contract and I/O state vocabulary in the model.
+  # Bind each model capability field to a state-history result, not immediate data; clockNow
+  # reads the explicit state clock rather than an unconstrained Loop.
+  local field_line
+  for cap in "${capabilities[@]}"; do
+    field_line="$(grep -E "^[[:space:]]+$cap[[:space:]]*:" "$work/modelcap" | head -n 1 || true)"
+    [ -n "$field_line" ] || continue
+    if [ "$cap" = "clockNow" ]; then
+      if ! printf '%s\n' "$field_line" | grep -Fq -- "IoSeamState → Nat"; then
+        printf 'model clockNow field is not tied to explicit state: %s\n' "$field_line" >>"$real_log"
+        failed=1
+      fi
+    else
+      if ! printf '%s\n' "$field_line" | grep -Fq -- "SeamOutcome"; then
+        printf 'model capability field is not a state transition: %s\n' "$field_line" >>"$real_log"
+        failed=1
+      fi
+    fi
+  done
+
+  # Cancellation/close ordering in the contract, identity-keyed histories/law terms and the model
+  # I/O state-history vocabulary.
   local lit
-  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted"; do
+  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted" "Identity-keyed submission and terminal histories" "Buffer access ends at the terminal event" "no backend use is allowed after release" "CapabilityLaw" "constant-clock" "always-refusing"; do
     if ! grep -Fq -- "$lit" "$work/seam"; then
       printf '§8 cancellation/close ordering missing literal: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
-  for lit in "IoPhase" "IoHandleState" "close" "closing"; do
+  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused"; do
     if ! grep -Fq -- "$lit" "$work/modelcap"; then
-      printf 'model capability region missing I/O closure vocabulary: %s\n' "$lit" >>"$real_log"
+      printf 'model capability region missing I/O state-history vocabulary: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
@@ -538,7 +589,7 @@ run_ll2() {
     failed=1
   fi
   [ "$failed" -eq 0 ] || assertion_failed "capability seam relations failed" "$(cat "$real_log")"
-  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|done=1\n' \
+  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|lawTerms=checked|done=1\n' \
     "$contract_rel" "$seam_uv" "$model_uv"
 
   # Same-run positive/negative controls on synthetic copies.
@@ -798,9 +849,17 @@ run_ll3() {
       "assumptionRegister" "obligationRegister" \
       "assumptionRegister_nodup" "assumptionRegister_complete" \
       "obligationRegister_nodup" "obligationRegister_complete" \
-      "obligationDischarged" "no_obligation_discharged" "undischarged" || failed=1
+      "obligationDischarged" "no_obligation_discharged" "undischarged" \
+      "AssumptionClass" "assumptionClass" "assumptionClass_counts" \
+      "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" \
+      "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" \
+      "TraceRefinementCriterion" "traceRefinementCriterion" \
+      "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
+      "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
+      "assumptionPremises" "A1–A7" "liveness claims only" "not semantic evidence" \
+      "Missing dependencies" "platformGuarantee" "implementationDuty" "optionalAdapter" || failed=1
     local id
-    for id in c11AtomicOrdering c11AtomicLifetime pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
+    for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/primitive-section" || {
         printf 'primitive-theory section missing assumption id %s\n' "$id" >>"$real_log"; failed=1
       }
@@ -815,10 +874,23 @@ run_ll3() {
   model_flat="$(tr '\n' ' ' <"$model_rel" | tr -s ' ')"
   local decl
   for decl in \
+    "inductive AssumptionClass where" \
     "inductive AssumptionId where" \
     "def assumptionRegister : List AssumptionId :=" \
+    "def assumptionClass : AssumptionId → AssumptionClass" \
+    "theorem assumptionClass_counts" \
     "inductive ObligationId where" \
-    "def obligationRegister : List ObligationId :="; do
+    "def obligationRegister : List ObligationId :=" \
+    "structure ObligationSpec where" \
+    "def obligationSpec (o : ObligationId) : ObligationSpec :=" \
+    "inductive ObservableEvent where" \
+    "inductive ResponsibleLayer where" \
+    "structure TraceRefinementCriterion where" \
+    "def traceRefinementCriterion : TraceRefinementCriterion :=" \
+    "def assumptionPremises : AssumptionId → List SchedulerAxiomId" \
+    "theorem obligationSpecs_complete" \
+    "theorem obligationSpecs_share_criterion" \
+    "theorem traceRefinementCriterion_holds"; do
     if ! printf '%s\n' "$model_flat" | grep -Fq -- "$decl"; then
       printf 'model register declaration missing: %s\n' "$decl" >>"$real_log"
       failed=1
@@ -837,7 +909,29 @@ run_ll3() {
     check_fixed_terms "$work/proof-block" "$real_log" \
       "object ownership" "atomic publication" "waiter protocol" "bounded primitives" \
       "close/drain vocabulary" "callback boundary" "I/O capability seam" "Lean policy boundary" \
-      "later cleanroom" "not** discharged by this model" "D38" || failed=1
+      "later cleanroom" "not** discharged by this model" "D38" \
+      "AssumptionClass" "assumptionClass" "assumptionClass_counts" \
+      "12 trusted-base assumptions in three classes" \
+      "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" \
+      "platformGuarantee" "implementationDuty" "optionalAdapter" \
+      "compilerFfiLayout" "eventLoopTransportProfile" "progressFairnessPremise" \
+      "liveness premise" "never safety" "assumptionPremises" "A1–A7" \
+      "ObligationSpec" "obligationSpec" "TraceRefinementCriterion" "traceRefinementCriterion" \
+      "internal stuttering" "real-time order for nonoverlapping calls" "intermediate ownership" \
+      "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
+      "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
+      "not semantic evidence" || failed=1
+    local id
+    for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
+      grep -Fq -- "$id" "$work/proof-block" || {
+        printf 'proof-strategy D38 paragraph missing assumption id %s\n' "$id" >>"$real_log"; failed=1
+      }
+    done
+    for id in objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary callbackBoundary ioCapabilitySeam leanPolicyBoundary; do
+      grep -Fq -- "$id" "$work/proof-block" || {
+        printf 'proof-strategy D38 paragraph missing obligation id %s\n' "$id" >>"$real_log"; failed=1
+      }
+    done
   fi
   check_fixed_terms "$proof_rel" "$real_log" \
     "## 2. The TCB, stated plainly" \
@@ -864,8 +958,29 @@ run_ll3() {
     check_fixed_terms "$work/d38-block" "$real_log" \
       "Sealean/zigolean" "no scheduler policy" "cancellation claims" "typed outcomes" \
       "route selection" "lifecycle" "no libuv replacement" \
-      "libuv is recorded only as one adapter" "no libuv type" || failed=1
+      "libuv is recorded only as one adapter" "no libuv type" \
+      "AssumptionClass" "assumptionClass" "assumptionClass_counts" \
+      "12 trusted-base assumptions" "5 platform guarantees" "4 implementation duties" \
+      "3 optional adapter choices" "platformGuarantee" "implementationDuty" "optionalAdapter" \
+      "ObligationSpec" "obligationSpec" "TraceRefinementCriterion" \
+      "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping calls" \
+      "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" \
+      "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" \
+      "badTraceRefinementCriterion_rejected" "compilerFfiLayout" "eventLoopTransportProfile" \
+      "progressFairnessPremise" "liveness premise" "never safety" "assumptionPremises" "A1–A7" \
+      "enumerates constructors only" "not semantic evidence" || failed=1
     decisions_fallback_phrases_ok "$work/d38-block" "$real_log" || failed=1
+    local id
+    for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
+      grep -Fq -- "$id" "$work/d38-block" || {
+        printf 'D38 block missing assumption id %s\n' "$id" >>"$real_log"; failed=1
+      }
+    done
+    for id in objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary callbackBoundary ioCapabilitySeam leanPolicyBoundary; do
+      grep -Fq -- "$id" "$work/d38-block" || {
+        printf 'D38 block missing obligation id %s\n' "$id" >>"$real_log"; failed=1
+      }
+    done
     local issue
     for issue in 125 188 214 215 216; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/d38-block"; then
@@ -966,6 +1081,30 @@ EOF
     setup_error "LL3 missing-corrected-phrase control was not rejected" "$(cat "$work/missing-corrected-phrase.log")"
   fi
   printf 'll3|role=detector-control|case=missing-corrected-fallback-phrase|rejected=1|done=1\n'
+
+  # Same-run control for the new categorized-register term relation: a valid copy is accepted and
+  # a copy missing a new trusted-base class term is rejected by the same fixed-term checker.
+  cp "$decisions_rel" "$work/valid-register.md" || setup_error "cannot copy decisions for register control"
+  : >"$work/valid-register.log"
+  if ! check_fixed_terms "$work/valid-register.md" "$work/valid-register.log" \
+    "AssumptionClass" "assumptionClass_counts" "platformGuarantee" "implementationDuty" \
+    "optionalAdapter" "ObligationSpec" "TraceRefinementCriterion" "compilerFfiLayout"; then
+    setup_error "LL3 valid categorized-register control was not accepted" "$(cat "$work/valid-register.log")"
+  fi
+  printf 'll3|role=detector-control|case=valid-categorized-register|accepted=1|done=1\n'
+
+  if ! perl -0777 -pe 's/platformGuarantee/platform_class_removed/g' "$decisions_rel" >"$work/missing-register-term.md"; then
+    setup_error "cannot write missing-register-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/missing-register-term.md"; then
+    setup_error "LL3 missing-register-term control did not change the class term"
+  fi
+  : >"$work/missing-register-term.log"
+  if check_fixed_terms "$work/missing-register-term.md" "$work/missing-register-term.log" \
+    "AssumptionClass" "platformGuarantee" "implementationDuty" "optionalAdapter"; then
+    setup_error "LL3 missing-register-term control was not rejected" "$(cat "$work/missing-register-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-categorized-register-term|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL3 assertions hold\n'
 }
 
@@ -976,17 +1115,22 @@ EOF
 audit_record() {
   # audit_record <log> <printed-name> <out-axioms> — 0 parsed, 2 absent/malformed.
   local log="$1" name="$2" out="$3"
-  local matches count line inner
+  local matches count chunk inner
   matches="$(grep -F -- "'$name'" "$log" || true)"
   [ -n "$matches" ] || return 2
   count="$(printf '%s\n' "$matches" | grep -F -c -- "'$name'" || true)"
   [ "$count" -eq 1 ] || return 2
-  line="$matches"
-  if [[ "$line" == *"does not depend on any axioms"* ]]; then
+  chunk="$(awk -v pat="'$name'" '
+    index($0, pat) { show = 1 }
+    show { print }
+    show && (/\]/ || /does not depend on any axioms/) { exit }
+  ' "$log")"
+  chunk="$(printf '%s' "$chunk" | tr '\n' ' ' | tr -s ' ')"
+  if [[ "$chunk" == *"does not depend on any axioms"* ]]; then
     : >"$out"
     return 0
   fi
-  if [[ "$line" =~ depends\ on\ axioms:\ \[([^]]*)\] ]]; then
+  if [[ "$chunk" =~ depends\ on\ axioms:\ \[([^]]*)\] ]]; then
     inner="${BASH_REMATCH[1]}"
     printf '%s' "$inner" >"$out"
     return 0
@@ -1053,20 +1197,53 @@ run_ll4() {
 
   # Required vocabulary and declarations.
   local -a vocab=(
+    PayloadId OwnerId WaiterId NoticeId Generation RequestId TokenId
+    CommitRefusal CommitOutcome NotifyOutcome LegacyOfferTag LegacyInference
+    RingState RingOp RingStep RingObservation RingReachable
+    ResolutionOutcome WakeProtoWaiter DetachedWaiter NoticeStatus WakeNotice
+    WakeProtoState WakeProtoOp WakeProtoStep WakeProtoInv WakeProtoReachable
+    SpscArmState ArmOp ArmStep ArmReachable
     RefKind ObjState ObjOp ObjStep ObjInv ObjReachable
     HandoffOutcome HandoffResult HandoffStep HandoffInv
     badBorrowedRefusalDrop badOwnedAcceptDoubleStore
     SlotState SlotTable SlotOp SlotStep SlotInv SlotReachable
     WaiterPhase Waiter RoutePolicy WakeState WakeOp WakeStep
     WakeState.NoLostWake WakeState.StrictNoFallback WakeState.refuseOwnerWithFallback WakeInv WakeReachable
-    OfferOutcome TakeOutcome QueueState QueueInv QueueReachable SemState SemInv SemReachable SemState.outstanding
+    OfferOutcome TakeOutcome QueueState QueueInv QueueReachable QueueTakeResult queueCreate queueOfCapacity
+    QueueState.takeItem QueueState.mutateDrainOrder QueueState.mutateDrainIdentity
+    SemState SemInv SemReachable SemState.outstanding
+    AcquisitionId MutexRight MutexState MutexInv MutexReachable
+    TakeOutcome.refusal? RefusalDisposition ResourceState ResourceReachable
+    ResourceState.repeatOffers ResourceState.repeatTakes ResourceState.closeResource
     ClosePhase RefusalClass Outcome DrainResult MailboxState MailboxInv MailboxReachable
+    MailboxOp MailboxStep MailboxTrace MailboxState.publicTakeOutcome MailboxState.takePublic
+    MailboxState.reopenMutant
     Boundary OperationSpec OperationSpec.NativeLockSafe OperationSpec.FastPath
     spscOfferFast spscTakeFast mpscCoordinatorLocked badLockedLean
     ThreadingState ThreadOp ThreadStep ThreadingInv ThreadReachable
     CapabilitySeam CapabilityKind capabilityRegister
     IoPhase IoHandleState IoOp IoStep IoInv IoReachable
     AssumptionId assumptionRegister ObligationId obligationRegister obligationDischarged
+    AssumptionClass AssumptionClass.platformGuarantee AssumptionClass.implementationDuty
+    AssumptionClass.optionalAdapter assumptionClass SchedulerAxiomId schedulerAxiomRegister
+    assumptionPremises PolicyBoundaryState PolicyBoundaryOp PolicyBoundaryStep PolicyBoundaryInv
+    PolicyBoundaryReachable policyBoundaryInitial policyBoundaryTakeoverMutant
+    ResponsibleLayer ObservableEvent TraceRefinementCriterion traceRefinementCriterion
+    TraceRefinementCriterion.Valid badTraceRefinementCriterion ObligationSpec
+    obligationProposition obligationAssumptions obligationObservableEvents
+    obligationResponsibleLayer obligationSpec
+    CreditId CreditAction CreditTarget Credit CreditLedger CreditLedgerInv CreditOp CreditStep
+    CreditLedgerReachable ArgumentRole AdmissionResult PreMarkPolicy argumentCreditAction preMarkPolicy
+    DetachedBatch ComposedOwnership ComposedOp ComposedStep ComposedReachable ComposedInv
+    Effect OperationSpec.effectsAllowedWhileLocked OperationSpec.effectsAllowedOnFastPath
+    OperationSpec.callbackContextSafe
+    badFastInvokesLean badFastHeldLock badFastDrops badFastTakesLock badFastAllocates
+    badFastControlCell badFastForeignCallback badFastDropEffect
+    ChannelWaiter ChannelNoticeKind ChannelNotice ChannelState ChannelOp ChannelStep ChannelReachable
+    HandleId TimerId RequestKey IoTerminalKind IoRequestStatus IoHandleEntry IoRequestEntry
+    IoReadinessEntry IoTimerEntry IoSeamState ioSeamInitial SeamEvent SeamOutcome
+    SeamOutcome.WellFormed IoSeamStep IoSeamInv IoSeamReachable IoCountProjection CapabilityLaw
+    writeSuffix
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -1076,16 +1253,66 @@ run_ll4() {
     owned_refusal_returns_reference_witness handoff_unmarked_publish_refused
     borrowed_refusal_drop_breaks_invariant owned_accept_double_store_breaks_invariant
     slot_destroy_idempotent slot_claim_ready_refused slot_publish_unmarked_refused
-    slot_reachable_inv slot_reuse_witness
+    slot_reachable_inv slot_reuse_witness slot_closed_claim_refused
+    slot_claim_generation_fresh slot_stale_claimant_refused slot_take_once_exclusive
+    slot_close_idempotent slot_abort_after_publish_refused slot_abort_discharges_once
+    slot_aborted_payload_owner_witness slot_tombstone_drain_safe_free_witness
+    zero_ref_retain_refused zero_ref_retain_with_pin_witness
+    zero_ref_retain_regression_witness
     wake_no_lost_wake wake_hint_preserves_ready wake_shared_preserves_ready
     wake_targeted_witness wake_refusal_fallback_witness wake_strict_refusal_witness
     wake_ownerless_fallback_witness park_requires_not_ready
     park_ignoring_ready_breaks_no_lost_wake strict_refusal_fallback_breaks_strict_inv
-    queue_reachable_inv queue_closed_refuses_offer queue_buffered_values_drain_after_close
-    queue_full_refuses queue_witness sem_reachable_inv mutex_at_most_one_holder
-    sem_mutex_witness sem_unmatched_release_witness
-    closed_sticky unrecoverable_sticky backpressure_recoverable offer_refusal_classification
-    close_phase_monotone mailbox_reachable_inv mailbox_close_refuses_offer
+    wake_strict_ownerless_commit_witness wake_shared_refuses_owner_route
+    wakeProtoInitial_inv wakeProto_reachable_inv wake_detached_notice_conservation
+    wake_notice_resolve_once wake_resolve_preserves_commit
+    wake_commit_enabled_for_legal_parked_route wake_stopped_owner_park_refused
+    wake_shared_owner_route_no_silent_bypass wake_owner_stop_cleanup_witness
+    wake_proto_strict_ownerless_commit_witness wake_commit_then_strict_refusal_witness
+    wake_two_waiters_competing_take_witness wake_cancel_after_detach_witness
+    wake_close_wakes_all_witness wake_repark_stale_notice_refused_witness
+    wake_shared_owner_route_refused_witness
+    wake_strict_ownerless_commit_regression_witness
+    arm_projection_requires_empty arm_then_park_legal_witness
+    publish_before_arm_recheck_witness arm_then_publish_race_witness
+    close_while_armed_empty_witness arm_publish_after_close_refused
+    arm_race_obligation_or_observation
+    ring_precommit_refusal_retains_nothing ring_commit_notify_failure_retains_once
+    ring_offer_on_faulted_refused ring_drain_exactly_once
+    ring_close_notify_failure_preserves_commit ring_wake_batch_failure_preserves_commit
+    ring_ab_acceptance_witness ring_ab_swap_rejected
+    legacy_wake_failed_conservative_inference two_wake_failed_histories_distinct
+    allocate_under_lock_refused resolve_wake_under_lock_refused
+    locked_allocation_regression_witness unlocked_allocation_and_resolution_witness
+    io_stale_completion_refused io_duplicate_completion_refused
+    io_duplicate_completion_regression_witness
+    queueOfCapacity_inv queue_reachable_inv queue_closed_refuses_offer
+    queue_buffered_values_drain_after_close queue_full_refuses queue_witness
+    queue_create_zero_refused queue_any_positive_capacity_witness
+    queue_reachable_capacity_pos queue_take_returns_head queue_sequential_fifo_witness
+    queue_concurrent_order_unspecified_witness queue_capacity_one_witness
+    queue_order_mutation_rejected_preserving_totals
+    queue_identity_mutation_rejected_preserving_totals
+    sem_reachable_inv sem_net_count_bound sem_mutex_witness sem_unmatched_release_witness
+    sem_unmatched_release_two_acquires_witness
+    mutexInitial_inv mutex_reachable_inv mutex_at_most_one_holder mutex_exclusion
+    mutex_release_requires_matching_right mutex_matched_witness
+    mutex_unmatched_release_refused_witness mutex_second_acquire_refused_witness
+    badMutexTwoHeld_breaks_invariant mutex_old_counterexample_not_matched_holding
+    closed_sticky unrecoverable_sticky backpressure_recoverable wouldBlock_recoverable
+    busy_recoverable invalid_recoverable attemptFailed_recoverable refusal_disposition_taxonomy
+    offer_refusal_classification take_refusal_classification
+    resource_closed_offer_take_sticky resource_closed_sticky_across_retries
+    resource_invalid_corrected_request_witness resource_pressure_state_change_witness
+    resource_attempt_failure_new_attempt_witness
+    resource_permanent_failure_sticky_same_generation
+    resource_closed_sticky_with_new_generation_witness
+    close_phase_monotone mailbox_trace_phase_monotone mailbox_never_reopens_closed_step
+    mailbox_never_reopens_closed_trace mailbox_reachable_inv mailbox_reachable_trace
+    mailbox_reachable_phase_monotone mailbox_reopen_mutant_breaks_monotonicity
+    mailbox_reopen_mutant_breaks_invariant mailbox_public_take_mapping
+    mailbox_close_empty_take_observation mailbox_drain_before_settle_observation
+    mailbox_close_refuses_offer
     mailbox_close_idempotent mailbox_drain_witness mailbox_closing_blocked_witness
     fast_paths_take_no_lock_no_alloc spsc_fast_path_ownership_work_not_allocation
     mpsc_coordinator_safe bad_locked_lean_violates no_lean_under_native_lock
@@ -1093,8 +1320,41 @@ run_ll4() {
     capabilityRegister_nodup capabilityRegister_complete
     io_reachable_inv io_close_idempotent io_close_refuses_submit io_cancel_close_witness
     io_closing_refuses_and_settles_witness
-    assumptionRegister_nodup assumptionRegister_complete
+    obj_finalize_only_release_once_witness handoff_credit_identity
+    handoff_owned_accept_requires_authority
+    credit_step_inv creditLedger_reachable_inv credit_no_duplicate_owner
+    credit_teardown_idempotent credit_teardown_disposes_all credit_consumed_no_reuse
+    credit_duplicate_object_teardown_witness borrowed_accept_creates_one_stored_credit
+    owned_accept_moves_one_credit take_moves_credit_to_caller discard_consumes_credit
+    refused_owned_payload_returned_for_slot_publication
+    refused_owned_waiter_descriptor_consumed_after_unlock pre_mark_refusal_classified
+    composedInitial_inv composed_step_inv composed_reachable_inv
+    composed_teardown_disposes_credits_once composed_duplicate_object_teardown_witness
+    fast_path_invokes_lean_rejected fast_path_held_lock_rejected fast_path_drops_rejected
+    fast_path_takes_lock_rejected fast_path_allocates_rejected fast_path_control_cell_rejected
+    fast_path_foreign_callback_rejected fast_path_drop_effect_rejected callback_context_checked
+    thread_step_records_effect thread_step_inv thread_reachable_inv
+    finalizing_drop_under_lock_refused forbidden_effect_under_lock_breaks_invariant
+    native_allocation_under_lock_witness effect_policy_classification
+    channel_commit_under_lock_no_resolution channel_resolve_requires_unlock
+    channel_wake_requires_unlock channel_refusal_preserves_commit
+    channel_take_requires_open_or_closing capacity_one_channel_two_receivers_witness
+    capability_clock_determined ioSeam_reachable_inv io_count_projection_partition
+    io_pending_terminal_disjoint io_duplicate_terminal_refused
+    io_stale_identity_completion_refused io_closing_refuses_submission
+    io_readiness_observation_non_consuming io_write_prefix_bounds io_write_suffix_ownership
+    io_clock_monotone_step io_clock_advances_only_by_event io_would_block_refusal_wellformed
+    io_two_token_cancel_close_witness io_readiness_interest_witness
+    io_bounded_read_eof_and_would_block_witness io_timer_stale_generation_witness
+    io_loop_wake_coalesced_witness io_logical_cancel_retire_witness
+    io_handle_reuse_generation_witness
+    assumptionRegister_nodup assumptionRegister_complete assumptionClass_counts
+    schedulerAxiomRegister_nodup schedulerAxiomRegister_complete assumptionPremises_subset
+    policyBoundaryInitial_inv policyBoundary_reachable_inv
+    policyBoundary_takeover_mutant_breaks
     obligationRegister_nodup obligationRegister_complete no_obligation_discharged register_sizes
+    traceRefinementCriterion_holds badTraceRefinementCriterion_rejected
+    obligationSpecs_complete obligationSpecs_nonempty obligationSpecs_share_criterion
   )
 
   {
@@ -1156,46 +1416,64 @@ def rcWakeRecord : String :=
   let polTag := match broken.policy with | .strict => "strict" | .fallback => "fallback"
   s!"rc|role=model-behavior|case=wake-breaking|policy={polTag}|fallbackWakes={broken.fallbackWakes}|refusedOwnerWakes={broken.refusedOwnerWakes}|breaksStrict={broken.fallbackWakes != 0}"
 
--- Borrowed/owned handoff behavior: every step of each branch has the branch's accounting fields.
-example {s : ObjState} {r : HandoffResult} (h : HandoffStep .borrowed true s r) :
+-- Borrowed/owned handoff behavior: every step of each branch has the branch's accounting fields
+-- and explicit credit identity/owner facts.
+def rcCredit : CreditId := CreditId.mk 7
+def rcOwner : OwnerId := OwnerId.mk 7
+
+example {s : ObjState} {r : HandoffResult}
+    (h : HandoffStep .borrowed true rcCredit rcOwner s r) :
     r.outcome = .accepted ∧ r.retained = 1 ∧ r.stored = 1 ∧ r.dropped = 0 ∧
       r.returned = false ∧ r.state.refs = s.refs + 1 ∧
-      r.state.published = true ∧ r.state.marked = true := by
+      r.state.published = true ∧ r.state.marked = true ∧
+      r.credit = rcCredit ∧ r.creditAction = .createStored ∧
+      r.creditOwner = some rcOwner := by
   cases h with
-  | borrowedAccepted _ _ marked _ =>
-      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, marked⟩
+  | borrowedAccepted _ _ marked _ _ =>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, marked, rfl, rfl, rfl⟩
 
-example {s : ObjState} {r : HandoffResult} (h : HandoffStep .owned true s r) :
+example {s : ObjState} {r : HandoffResult}
+    (h : HandoffStep .owned true rcCredit rcOwner s r) :
     r.outcome = .accepted ∧ r.retained = 0 ∧ r.stored = 1 ∧ r.dropped = 0 ∧
       r.returned = false ∧ r.state.refs = s.refs ∧
-      r.state.published = true ∧ r.state.marked = true := by
+      r.state.published = true ∧ r.state.marked = true ∧
+      r.creditAction = .moveStored ∧ r.creditOwner = some rcOwner := by
   cases h with
-  | ownedAccepted _ _ marked _ =>
-      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, marked⟩
+  | ownedAccepted _ _ marked _ _ =>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, marked, rfl, rfl⟩
 
-example {s : ObjState} {r : HandoffResult} (h : HandoffStep .borrowed false s r) :
+example {s : ObjState} {r : HandoffResult}
+    (h : HandoffStep .borrowed false rcCredit rcOwner s r) :
     r.outcome = .refused ∧ r.retained = 0 ∧ r.dropped = 0 ∧ r.stored = 0 ∧
       r.returned = true ∧ r.state.refs = s.refs ∧ r.state.drops = s.drops ∧
-      r.state.published = s.published := by
+      r.state.published = s.published ∧ r.creditAction = .returnToCaller ∧
+      r.creditOwner = none := by
   cases h with
-  | borrowedRefused _ => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | borrowedRefused _ =>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-example {s : ObjState} {r : HandoffResult} (h : HandoffStep .owned false s r) :
+example {s : ObjState} {r : HandoffResult}
+    (h : HandoffStep .owned false rcCredit rcOwner s r) :
     r.outcome = .refused ∧ r.retained = 0 ∧ r.dropped = 0 ∧ r.stored = 0 ∧
       r.returned = true ∧ r.state.refs = s.refs ∧ r.state.drops = s.drops ∧
-      r.state.published = s.published := by
+      r.state.published = s.published ∧ r.creditAction = .returnForSlotPublication ∧
+      r.creditOwner = none := by
   cases h with
-  | ownedRefused _ => exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | ownedRefused _ =>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 example (live : objInitial.destroyed = false) :
     ∃ r : HandoffResult,
-      HandoffStep .borrowed false objInitial r ∧ r.outcome = .refused ∧
+      HandoffStep .borrowed false rcCredit rcOwner objInitial r ∧ r.outcome = .refused ∧
         r.state.marked = true ∧ r.state.refs = objInitial.refs ∧
-        r.retained = 0 ∧ r.dropped = 0 ∧ r.stored = 0 ∧ r.returned = true := by
+        r.retained = 0 ∧ r.dropped = 0 ∧ r.stored = 0 ∧ r.returned = true ∧
+        r.creditAction = .returnToCaller ∧ r.creditOwner = none := by
   refine ⟨{ state := { objInitial with marked := objInitial.marked || true },
-            outcome := .refused, retained := 0, dropped := 0, stored := 0, returned := true },
-          ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  exact HandoffStep.borrowedRefused (s := objInitial) (preMark := true) (by intro _; exact live)
+            outcome := .refused, retained := 0, dropped := 0, stored := 0, returned := true,
+            credit := rcCredit, creditAction := .returnToCaller, creditOwner := none },
+          ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact HandoffStep.borrowedRefused (credit := rcCredit) (owner := rcOwner)
+    (s := objInitial) (preMark := true) (by intro _; exact live)
 
 example : badBorrowedRefusalDrop.dropped = 1 := rfl
 example : badOwnedAcceptDoubleStore.stored = 2 := rfl
@@ -1208,10 +1486,14 @@ def rcHandoffBorrowedAccepted : HandoffResult :=
     retained := 1
     dropped := 0
     stored := 1
-    returned := false }
+    returned := false
+    credit := rcCredit
+    creditAction := .createStored
+    creditOwner := some rcOwner }
 
-example : HandoffStep .borrowed true rcHandoffSampleState rcHandoffBorrowedAccepted :=
-  HandoffStep.borrowedAccepted (by decide) (by decide) (by decide) (by decide)
+example : HandoffStep .borrowed true rcCredit rcOwner
+    rcHandoffSampleState rcHandoffBorrowedAccepted :=
+  HandoffStep.borrowedAccepted (by decide) (by decide) (by decide) (by decide) (by decide)
 
 def rcHandoffOwnedAccepted : HandoffResult :=
   { state := { rcHandoffSampleState with published := true }
@@ -1219,10 +1501,14 @@ def rcHandoffOwnedAccepted : HandoffResult :=
     retained := 0
     dropped := 0
     stored := 1
-    returned := false }
+    returned := false
+    credit := rcCredit
+    creditAction := .moveStored
+    creditOwner := some rcOwner }
 
-example : HandoffStep .owned true rcHandoffSampleState rcHandoffOwnedAccepted :=
-  HandoffStep.ownedAccepted (by decide) (by decide) (by decide) (by decide)
+example : HandoffStep .owned true rcCredit rcOwner
+    rcHandoffSampleState rcHandoffOwnedAccepted :=
+  HandoffStep.ownedAccepted (by decide) (by decide) (by decide) (by decide) (by decide)
 
 def rcHandoffBorrowedRefused : HandoffResult :=
   { state := { rcHandoffSampleState with marked := rcHandoffSampleState.marked || false }
@@ -1230,10 +1516,15 @@ def rcHandoffBorrowedRefused : HandoffResult :=
     retained := 0
     dropped := 0
     stored := 0
-    returned := true }
+    returned := true
+    credit := rcCredit
+    creditAction := .returnToCaller
+    creditOwner := none }
 
-example : HandoffStep .borrowed false rcHandoffSampleState rcHandoffBorrowedRefused :=
-  HandoffStep.borrowedRefused (preMark := false) (by decide)
+example : HandoffStep .borrowed false rcCredit rcOwner
+    rcHandoffSampleState rcHandoffBorrowedRefused :=
+  HandoffStep.borrowedRefused (credit := rcCredit) (owner := rcOwner)
+    (preMark := false) (by decide)
 
 def rcHandoffBorrowedPreMark : HandoffResult :=
   { state := { objInitial with marked := objInitial.marked || true }
@@ -1241,10 +1532,15 @@ def rcHandoffBorrowedPreMark : HandoffResult :=
     retained := 0
     dropped := 0
     stored := 0
-    returned := true }
+    returned := true
+    credit := rcCredit
+    creditAction := .returnToCaller
+    creditOwner := none }
 
-example : HandoffStep .borrowed false objInitial rcHandoffBorrowedPreMark :=
-  HandoffStep.borrowedRefused (s := objInitial) (preMark := true) (by decide)
+example : HandoffStep .borrowed false rcCredit rcOwner
+    objInitial rcHandoffBorrowedPreMark :=
+  HandoffStep.borrowedRefused (credit := rcCredit) (owner := rcOwner)
+    (s := objInitial) (preMark := true) (by decide)
 
 def rcHandoffOwnedRefused : HandoffResult :=
   { state := { rcHandoffSampleState with marked := rcHandoffSampleState.marked || false }
@@ -1252,10 +1548,15 @@ def rcHandoffOwnedRefused : HandoffResult :=
     retained := 0
     dropped := 0
     stored := 0
-    returned := true }
+    returned := true
+    credit := rcCredit
+    creditAction := .returnForSlotPublication
+    creditOwner := none }
 
-example : HandoffStep .owned false rcHandoffSampleState rcHandoffOwnedRefused :=
-  HandoffStep.ownedRefused (preMark := false) (by decide)
+example : HandoffStep .owned false rcCredit rcOwner
+    rcHandoffSampleState rcHandoffOwnedRefused :=
+  HandoffStep.ownedRefused (credit := rcCredit) (owner := rcOwner)
+    (preMark := false) (by decide)
 
 def rcHandoffRecord : String :=
   let outcomeTag : HandoffOutcome → String
@@ -1263,10 +1564,538 @@ def rcHandoffRecord : String :=
     | .refused => "refused"
   s!"rc|role=model-behavior|case=obj-handoff|borrowedOutcome={outcomeTag rcHandoffBorrowedAccepted.outcome}|borrowedRetained={rcHandoffBorrowedAccepted.retained}|borrowedStored={rcHandoffBorrowedAccepted.stored}|borrowedDropped={rcHandoffBorrowedAccepted.dropped}|borrowedReturned={rcHandoffBorrowedAccepted.returned}|borrowedRefsDelta={rcHandoffBorrowedAccepted.state.refs - rcHandoffSampleState.refs}|borrowedPublished={rcHandoffBorrowedAccepted.state.published}|borrowedMarked={rcHandoffBorrowedAccepted.state.marked}|ownedOutcome={outcomeTag rcHandoffOwnedAccepted.outcome}|ownedRetained={rcHandoffOwnedAccepted.retained}|ownedStored={rcHandoffOwnedAccepted.stored}|ownedDropped={rcHandoffOwnedAccepted.dropped}|ownedReturned={rcHandoffOwnedAccepted.returned}|ownedRefsDelta={rcHandoffOwnedAccepted.state.refs - rcHandoffSampleState.refs}|ownedPublished={rcHandoffOwnedAccepted.state.published}|ownedMarked={rcHandoffOwnedAccepted.state.marked}|borrowedRefusedOutcome={outcomeTag rcHandoffBorrowedRefused.outcome}|borrowedRefusedRetained={rcHandoffBorrowedRefused.retained}|borrowedRefusedDropped={rcHandoffBorrowedRefused.dropped}|borrowedRefusedStored={rcHandoffBorrowedRefused.stored}|borrowedRefusedReturned={rcHandoffBorrowedRefused.returned}|borrowedRefusedRefsDelta={rcHandoffBorrowedRefused.state.refs - rcHandoffSampleState.refs}|borrowedRefusedDropsDelta={rcHandoffBorrowedRefused.state.drops - rcHandoffSampleState.drops}|borrowedRefusedPublishedUnchanged={rcHandoffBorrowedRefused.state.published == rcHandoffSampleState.published}|borrowedPreMarkMarked={rcHandoffBorrowedPreMark.state.marked}|borrowedPreMarkRefsDelta={rcHandoffBorrowedPreMark.state.refs - objInitial.refs}|ownedRefusedOutcome={outcomeTag rcHandoffOwnedRefused.outcome}|ownedRefusedRetained={rcHandoffOwnedRefused.retained}|ownedRefusedDropped={rcHandoffOwnedRefused.dropped}|ownedRefusedStored={rcHandoffOwnedRefused.stored}|ownedRefusedReturned={rcHandoffOwnedRefused.returned}|ownedRefusedRefsDelta={rcHandoffOwnedRefused.state.refs - rcHandoffSampleState.refs}|ownedRefusedDropsDelta={rcHandoffOwnedRefused.state.drops - rcHandoffSampleState.drops}|ownedRefusedPublishedUnchanged={rcHandoffOwnedRefused.state.published == rcHandoffSampleState.published}|badBorrowedRefusalDropDropped={badBorrowedRefusalDrop.dropped}|badOwnedAcceptDoubleStoreStored={badOwnedAcceptDoubleStore.stored}|branchExamples=checked|breakingControlExamples=checked"
 
+def rcRingABRecord : String :=
+  let a : PayloadId := PayloadId.mk 1
+  let b : PayloadId := PayloadId.mk 2
+  let sA : RingState :=
+    { ringInitial with
+      retained := [a]
+      drainable := [a]
+      accepted := [a]
+      armed := false
+      phase := .closing
+      faulted := true
+      faultedPayload := some a
+      faultedCommits := [a]
+      notificationFailures := [(a, .kickFailed)] }
+  let sB : RingState := { sA with refusedPayloads := [b] }
+  let sDrain : RingState := { sB with retained := [], drainable := [], drained := [a] }
+  let sClosed : RingState := { sDrain with phase := .closed }
+  let obsA : RingObservation := RingState.observe sA (some (.committed a)) (some .kickFailed)
+  let obsB : RingObservation := RingState.observe sB (some (.refusedBeforeCommit .faulted)) none
+  let tag : LegacyOfferTag → String
+    | .accepted => "accepted"
+    | .full => "full"
+    | .closed => "closed"
+    | .wakeFailed => "wakeFailed"
+  let commitTag : Option CommitOutcome → String
+    | some (.committed p) => s!"committed:{p.val}"
+    | some (.refusedBeforeCommit r) =>
+        match r with
+        | .full => "refused:full"
+        | .closed => "refused:closed"
+        | .faulted => "refused:faulted"
+        | .wrongOwner => "refused:wrongOwner"
+    | none => "none"
+  let phaseTag : ClosePhase → String
+    | .open => "open"
+    | .closing => "closing"
+    | .closed => "closed"
+  let notifyTag : Option NotifyOutcome → String
+    | some .kickFailed => "kickFailed"
+    | some .delivered => "delivered"
+    | some .batchFailed => "batchFailed"
+    | some .closeBatchFailed => "closeBatchFailed"
+    | some _ => "other"
+    | none => "none"
+  s!"rc|role=model-behavior|case=ring-ab|commitA={commitTag obsA.commit}|notifyA={notifyTag obsA.notify}|phaseA={phaseTag sA.phase}|faultedA={sA.faulted}|retainedA={sA.retained.map PayloadId.val}|drainableA={sA.drainable.map PayloadId.val}|commitB={commitTag obsB.commit}|bRetained={decide (b ∈ sB.retained)}|bDrainable={decide (b ∈ sB.drainable)}|retainedB={sB.retained.map PayloadId.val}|drained={sDrain.drained.map PayloadId.val}|closedPhase={phaseTag sClosed.phase}|legacyA={tag obsA.legacyTag}|legacyB={tag obsB.legacyTag}|rollbackAllowed={obsA.legacyTag.inference.rollbackAllowed}|payloadMayBeRetained={obsA.legacyTag.inference.payloadMayBeRetained}"
+
+def rcWakeProtoRecord : String :=
+  let o7 : OwnerId := OwnerId.mk 7
+  let o9 : OwnerId := OwnerId.mk 9
+  let w0 : WaiterId := WaiterId.mk 0
+  let pid : PayloadId := PayloadId.mk 1
+  let committed : WakeProtoState :=
+    { wakeProtoInitial with
+      committed := true
+      ready := true
+      committedPayload := some pid
+      waiters := [{ id := w0, phase := .taken, owner := some o7, policy := .strict,
+                    generation := Generation.mk 0 }]
+      notices := [{ noticeId := NoticeId.mk 0, payload := some pid,
+                    waiters := [{ waiterId := w0, owner := some o7, policy := .strict,
+                                  generation := Generation.mk 0 }],
+                    status := .detached }]
+      nextNoticeId := 1
+      admittedOwners := [o7, o9]
+      stoppedOwners := [(o7, o9)] }
+  let resolved : WakeProtoState :=
+    { committed with notices := committed.resolveNotice (NoticeId.mk 0) .strictRefused }
+  let statusTag : NoticeStatus → String
+    | .detached => "detached"
+    | .delivered .accepted => "delivered:accepted"
+    | .delivered .fallback => "delivered:fallback"
+    | .delivered .strictRefused => "delivered:strictRefused"
+    | .retired => "retired"
+  let noticeStatus := match resolved.notices with
+    | [n] => statusTag n.status
+    | _ => "other"
+  let reparked := updateWaiterRepark resolved.waiters w0 (Generation.mk 1)
+  let regen := match reparked with
+    | [w] => w.generation.val
+    | _ => 999
+  s!"rc|role=model-behavior|case=wake-protocol|committed={resolved.committed}|ready={resolved.ready}|payload={match resolved.committedPayload with | some p => p.val | none => 0}|noticeStatus={noticeStatus}|ownerAdmitted={decide (o7 ∈ resolved.admittedOwners)}|stoppedCleanup={decide ((o7, o9) ∈ resolved.stoppedOwners)}|reparkedGeneration={regen}|sharedWakes={resolved.sharedWakeWakes}|sharedRefusals={resolved.sharedWakeRefusals}"
+
+def rcArmRecord : String :=
+  let w0 : WaiterId := WaiterId.mk 0
+  let pid : PayloadId := PayloadId.mk 1
+  let armed : SpscArmState :=
+    { spscArmInitial with subscription := true, subscriber := some w0, ready := false }
+  let parked : SpscArmState := { armed with parkedWaiter := some w0 }
+  let published : SpscArmState :=
+    { armed with
+      subscription := false
+      subscriber := none
+      queued := [pid]
+      ready := true
+      obligation := some (w0, pid) }
+  let faulted : SpscArmState := { published with explicitFault := true, obligation := none }
+  let queuedOnly : SpscArmState := { spscArmInitial with queued := [pid], ready := true }
+  s!"rc|role=model-behavior|case=spsc-arm|armedProjection={armed.projectedWakeArmed}|parkedSubscription={parked.subscription}|parkedProjection={parked.projectedWakeArmed}|publishedSubscription={published.subscription}|publishedProjection={published.projectedWakeArmed}|obligation={match published.obligation with | some (w, p) => s!"{w.val}:{p.val}" | none => "none"}|faulted={faulted.explicitFault}|queuedProjection={queuedOnly.projectedWakeArmed}"
+
+def rcSlotRecord : String :=
+  let a : PayloadId := PayloadId.mk 1
+  let b : PayloadId := PayloadId.mk 2
+  let extracting : SlotTable :=
+    { slotInitial with
+      state := .extracting
+      claimant := some (WaiterId.mk 1)
+      payloadId := some a
+      generation := Generation.mk 1
+      published := 1
+      taken := 1
+      publishedPayloads := [a]
+      takenPayloads := [a]
+      discharged := [Generation.mk 1]
+      drainComplete := true
+      safeFree := false }
+  let destroyed := extracting.destroy
+  let released : SlotTable :=
+    { destroyed with
+      state := .closed
+      marked := false
+      initialized := false
+      closed := true
+      payloadId := none
+      claimant := none
+      safeFree := true }
+  let reused : SlotTable :=
+    { slotInitial with
+      published := 2
+      taken := 2
+      publishedPayloads := [a, b]
+      takenPayloads := [a, b]
+      discharged := [Generation.mk 1, Generation.mk 2]
+      safeFree := true }
+  let aborted : SlotTable :=
+    { slotInitial with
+      state := .empty
+      abortedPayload := some (a, OwnerId.mk 7)
+      discharged := [Generation.mk 1]
+      drainComplete := true
+      safeFree := true }
+  let slotStateTag : SlotState → String
+    | .empty => "empty"
+    | .claimed => "claimed"
+    | .ready => "ready"
+    | .extracting => "extracting"
+    | .closed => "closed"
+  s!"rc|role=model-behavior|case=slot-reuse|extractedState={slotStateTag extracting.state}|extractedSafeFree={extracting.safeFree}|destroyedTombstoned={destroyed.tombstoned}|destroyedDrainComplete={destroyed.drainComplete}|destroyedSafeFree={destroyed.safeFree}|destroyedState={slotStateTag destroyed.state}|destroyIdempotent={destroyed.destroy == destroyed}|releasedState={slotStateTag released.state}|releasedSafeFree={released.safeFree}|abortedOwner={match aborted.abortedPayload with | some (p, o) => s!"{p.val}:{o.val}" | none => "none"}|discharged={aborted.discharged.map Generation.val}|publishedPayloads={reused.publishedPayloads.map PayloadId.val}|takenPayloads={reused.takenPayloads.map PayloadId.val}|reuseDischarged={reused.discharged.map Generation.val}"
+
+def rcGuardsRecord : String :=
+  let zeroObj : ObjState := { objInitial with refs := 0, pins := 0 }
+  let pinnedObj : ObjState := { objInitial with refs := 0, pins := 1 }
+  let locked : ThreadingState := { threadingInitial with holdingNativeLock := true }
+  let rid : RequestId := RequestId.mk 0
+  let tok : TokenId := TokenId.mk 0
+  let pending : IoHandleState :=
+    { ioInitial with
+      pending := 1
+      submitted := 1
+      pendingRequests := [(rid, tok)] }
+  let afterComplete : IoHandleState :=
+    { pending with
+      pending := 0
+      completed := 1
+      pendingRequests := pending.removePending rid tok
+      completedRequests := [(rid, tok)] }
+  s!"rc|role=model-behavior|case=regression-guards|zeroRefs={zeroObj.refs}|zeroPins={zeroObj.pins}|pinnedPins={pinnedObj.pins}|locked={locked.holdingNativeLock}|allocations={locked.allocations}|pendingBefore={pending.pendingRequests.length}|pendingAfterComplete={afterComplete.pendingRequests.length}|completedAfterComplete={afterComplete.completedRequests.length}|pendingKnown={pending.knownRequestIds.map RequestId.val}|completedKnown={afterComplete.knownRequestIds.map RequestId.val}|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked"
+
+-- C9 ownership credits: same object offered through two distinct credits, teardown dispositions
+-- and identity-preserving negative controls.
+def rcCreditObj : PayloadId := PayloadId.mk 9
+def rcCredit1 : Credit :=
+  { id := CreditId.mk 1, objectId := rcCreditObj, target := .storedForPublication,
+    owner := some (OwnerId.mk 1), consumed := false }
+def rcCredit2 : Credit :=
+  { id := CreditId.mk 2, objectId := rcCreditObj, target := .slotPublication,
+    owner := some (OwnerId.mk 2), consumed := false }
+def rcLedger : CreditLedger := { credits := [rcCredit1, rcCredit2] }
+def rcLedgerTeardown : CreditLedger := rcLedger.teardown
+def rcSwappedLedger : CreditLedger := { credits := [rcCredit2, rcCredit1] }
+
+def rcCreditRecord : String :=
+  s!"rc|role=model-behavior|case=credit-teardown|credits={rcLedger.credits.length}|sameObject={rcLedger.credits.map Credit.objectId == [rcCreditObj, rcCreditObj]}|ids={rcLedger.credits.map (fun c => c.id.val)}|teardownIds={rcLedgerTeardown.credits.map (fun c => c.id.val)}|teardownConsumed={rcLedgerTeardown.credits.map (fun c => c.consumed)}|teardownOwnersCleared={rcLedgerTeardown.credits.all (fun c => c.owner == none)}|residualLive={rcLedgerTeardown.residualLiveCount}|idempotent={rcLedgerTeardown.teardown == rcLedgerTeardown}|swappedIds={rcSwappedLedger.credits.map (fun c => c.id.val)}|swappedDiffers={decide (rcSwappedLedger.credits.map (fun c => c.id.val) ≠ rcLedger.credits.map (fun c => c.id.val))}"
+
+example : ∀ r : HandoffResult,
+    ¬ HandoffStep .owned true rcCredit (OwnerId.mk 1)
+      { objInitial with refs := 0, pins := 0, marked := true, initialized := true } r := by
+  intro r h
+  exact handoff_owned_accept_requires_authority (credit := rcCredit)
+    (owner := OwnerId.mk 1) (r := r) (s :=
+      { objInitial with refs := 0, pins := 0, marked := true, initialized := true })
+    (by decide) (by decide) h
+
+example : CreditId.mk 1 ≠ CreditId.mk 2 := by decide
+example : ∀ r : HandoffResult,
+    ¬ HandoffStep .borrowed true (CreditId.mk 1) (OwnerId.mk 1)
+      { objInitial with marked := false } r := by
+  intro r h
+  exact handoff_unmarked_publish_refused (credit := CreditId.mk 1) (owner := OwnerId.mk 1)
+    (s := { objInitial with marked := false }) (r := r) (by decide) h
+
+-- C10 effects and single-field fast-path negative controls.
+def rcEffectRecord : String :=
+  s!"rc|role=model-behavior|case=effects-fastpath|leanInvokeLocked={Effect.leanInvoke.forbiddenUnderLock}|leanAllocLocked={Effect.leanAllocate.forbiddenUnderLock}|finalDropLocked={Effect.leanFinalizingDrop.forbiddenUnderLock}|wakeResolveLocked={Effect.wakeResolve.forbiddenUnderLock}|nativeAllocLocked={Effect.nativeAllocate.forbiddenUnderLock}|nativeOwnershipLocked={Effect.nativeOwnership.forbiddenUnderLock}|ownershipFastPath={Effect.nativeOwnership.forbiddenOnFastPath}|finalDropFastPath={Effect.leanFinalizingDrop.forbiddenOnFastPath}|badInvokesLean={badFastInvokesLean.invokesLean}|badHeldLock={badFastHeldLock.runsWhileNativeLockHeld}|badDrops={badFastDrops.dropsReference}|badTakesLock={badFastTakesLock.takesNativeLock}|badAllocates={badFastAllocates.allocates}|badControlCell={badFastControlCell.createsControlCell}|badDropEffectCount={badFastDropEffect.effects.length}|offerOwnershipWork={spscOfferFast.ownershipWork}|coordLocked={mpscCoordinatorLocked.runsWhileNativeLockHeld}"
+
+example : ¬ badFastInvokesLean.FastPath := fast_path_invokes_lean_rejected
+example : ¬ badFastHeldLock.FastPath := fast_path_held_lock_rejected
+example : ¬ badFastDrops.FastPath := fast_path_drops_rejected
+example : ¬ badFastTakesLock.FastPath := fast_path_takes_lock_rejected
+example : ¬ badFastAllocates.FastPath := fast_path_allocates_rejected
+example : ¬ badFastControlCell.FastPath := fast_path_control_cell_rejected
+example : ¬ badFastForeignCallback.FastPath := fast_path_foreign_callback_rejected
+example : ¬ badFastDropEffect.FastPath := fast_path_drop_effect_rejected
+example : ¬ (∃ t, ThreadStep .finalizingDrop
+    { threadingInitial with holdingNativeLock := true } t) := by
+  rintro ⟨t, ht⟩
+  exact finalizing_drop_under_lock_refused _ t (by decide) ht
+example : ¬ (∃ t, ThreadStep .allocate
+    { threadingInitial with holdingNativeLock := true } t) := by
+  rintro ⟨t, ht⟩
+  exact allocate_under_lock_refused _ t (by decide) ht
+example : ¬ (∃ t, ThreadStep .resolveWake
+    { threadingInitial with holdingNativeLock := true } t) := by
+  rintro ⟨t, ht⟩
+  exact resolve_wake_under_lock_refused _ t (by decide) ht
+
+-- C8 capacity-one channel disposition record and identity-swap controls.
+def rcChannelA : PayloadId := PayloadId.mk 1
+def rcChannelW0 : WaiterId := WaiterId.mk 0
+def rcChannelW1 : WaiterId := WaiterId.mk 1
+def rcChannelW2 : WaiterId := WaiterId.mk 2
+def rcChannelW3 : WaiterId := WaiterId.mk 3
+def rcChannelSample : ChannelState :=
+  { capacity := 1
+    phase := .closed
+    closed := true
+    buffer := []
+    committedPayloads := [rcChannelA]
+    deliveredPayloads := [(rcChannelA, rcChannelW1)]
+    retainedCount := 1
+    waiters :=
+      [{ id := rcChannelW0, phase := .closed },
+       { id := rcChannelW1, phase := .done },
+       { id := rcChannelW2, phase := .cancelled },
+       { id := rcChannelW3, phase := .closed }]
+    notices :=
+      [{ noticeId := NoticeId.mk 10, kind := .wake, payload := some rcChannelA,
+         waiterIds := [rcChannelW0], status := .delivered .strictRefused },
+       { noticeId := NoticeId.mk 11, kind := .close, payload := none,
+         waiterIds := [rcChannelW0, rcChannelW3], status := .retired }]
+    stoppedOwners := [(OwnerId.mk 7, OwnerId.mk 9)]
+    refusedOwnerWakes := 1
+    thread := { threadingInitial with wakeResolutions := 2 } }
+def rcChannelSwapped : ChannelState :=
+  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW0)] }
+def rcChannelDuplicate : ChannelState :=
+  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW1), (rcChannelA, rcChannelW1)] }
+def rcChannelRecord : String :=
+  let phaseTag : Option WaiterPhase → String
+    | some .closed => "closed"
+    | some .done => "done"
+    | some .cancelled => "cancelled"
+    | some .taken => "taken"
+    | some .parked => "parked"
+    | some .preparing => "preparing"
+    | none => "none"
+  let noticeTag : NoticeStatus → String
+    | .detached => "detached"
+    | .delivered .strictRefused => "delivered:strictRefused"
+    | .delivered .accepted => "delivered:accepted"
+    | .delivered .fallback => "delivered:fallback"
+    | .retired => "retired"
+  let wakeNotice := match rcChannelSample.notices with
+    | n :: _ => noticeTag n.status
+    | [] => "none"
+  let closeNotice := match rcChannelSample.notices with
+    | _ :: n :: _ => noticeTag n.status
+    | _ => "none"
+  s!"rc|role=model-behavior|case=channel-slice|capacity={rcChannelSample.capacity}|phaseClosed={rcChannelSample.phase == .closed}|closed={rcChannelSample.closed}|bufferCount={rcChannelSample.buffer.length}|committed={rcChannelSample.committedPayloads.map PayloadId.val}|delivered={rcChannelSample.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (rcChannelSample.phaseOf rcChannelW0)}|w1={phaseTag (rcChannelSample.phaseOf rcChannelW1)}|w2={phaseTag (rcChannelSample.phaseOf rcChannelW2)}|w3={phaseTag (rcChannelSample.phaseOf rcChannelW3)}|refusedOwnerWakes={rcChannelSample.refusedOwnerWakes}|noDetached={rcChannelSample.notices.all (fun n => decide (n.status ≠ .detached))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|holdingLock={rcChannelSample.thread.holdingNativeLock}|wakeResolutions={rcChannelSample.thread.wakeResolutions}|swapRejected={decide (rcChannelSwapped.deliveredPayloads ≠ rcChannelSample.deliveredPayloads)}|duplicateRejected={decide (rcChannelDuplicate.deliveredPayloads.length ≠ 1)}"
+
+-- C7 identity-keyed I/O histories, count projection and identity mutations.
+def rcIOKey1 : RequestKey :=
+  { handleId := HandleId.mk 1, generation := Generation.mk 0,
+    requestId := RequestId.mk 1, tokenId := TokenId.mk 1 }
+def rcIOKey2 : RequestKey :=
+  { handleId := HandleId.mk 1, generation := Generation.mk 0,
+    requestId := RequestId.mk 2, tokenId := TokenId.mk 2 }
+def rcIOSwappedKey : RequestKey := { rcIOKey1 with tokenId := TokenId.mk 99 }
+def rcIOSeamSample : IoSeamState :=
+  { clock := 5
+    handles := [{ id := HandleId.mk 1, generation := Generation.mk 0, phase := .closed,
+                  isListener := false, isStream := false, bound := false }]
+    requests :=
+      [{ key := rcIOKey1, bound := 8, status := .terminal .cancelled,
+         bufferReleased := true, backendRetired := true },
+       { key := rcIOKey2, bound := 4, status := .pending,
+         bufferReleased := false, backendRetired := false }]
+    readiness := [{ handleId := HandleId.mk 1, generation := Generation.mk 0,
+                    tokenId := TokenId.mk 1, active := true }]
+    readinessObservations := 1
+    timers := [{ id := TimerId.mk 1, generation := Generation.mk 0,
+                 tokenId := TokenId.mk 1, due := 5, armed := false, fired := true }]
+    loopWakePending := false
+    loopWakeCoalesced := 1
+    terminalEvents := [(rcIOKey1, .cancelled)] }
+def rcIOTerminalSample : IoSeamState :=
+  { ioSeamInitial with
+    requests := [{ key := rcIOKey2, bound := 4, status := .terminal .cancelled,
+                   bufferReleased := false, backendRetired := false }]
+    terminalEvents := [(rcIOKey2, .cancelled)] }
+example : ¬ (∃ u, IoSeamStep (.terminal rcIOKey2 (.readCompleted 0 false))
+    rcIOTerminalSample u) := by
+  have h := io_stale_identity_completion_refused rcIOTerminalSample rcIOKey2
+    (.readCompleted 0 false) (by decide)
+  exact h.1
+example : rcIOSeamSample.requestStatusOf rcIOSwappedKey = none := by decide
+example : rcIOKey1.requestId ≠ rcIOKey2.requestId := by decide
+example : rcIOSeamSample.countProjection.submitted = 2 := by decide
+example : rcIOSeamSample.countProjection.pending = 1 := by decide
+example : rcIOSeamSample.countProjection.terminal = 1 := by decide
+def rcIoSeamRecord : String :=
+  let c := rcIOSeamSample.countProjection
+  let statusTag : Option IoRequestStatus → String
+    | some .pending => "pending"
+    | some .cancelRequested => "cancelRequested"
+    | some (.terminal .cancelled) => "terminal:cancelled"
+    | some (.terminal _) => "terminal:other"
+    | none => "none"
+  let phaseTag : Option IoPhase → String
+    | some .open => "open"
+    | some .closing => "closing"
+    | some .closed => "closed"
+    | none => "none"
+  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey1)}|k2Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey2)}|swappedStatus={statusTag (rcIOSeamSample.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (rcIOSeamSample.handlePhaseOf (HandleId.mk 1))}|bufferReleased={rcIOSeamSample.bufferReleasedOf rcIOKey1}|backendRetired={rcIOSeamSample.backendRetiredOf rcIOKey1}|clock={rcIOSeamSample.clock}|timerFired={match rcIOSeamSample.timers with | [t] => t.fired | _ => false}|wakePending={rcIOSeamSample.loopWakePending}|wakeCoalesced={rcIOSeamSample.loopWakeCoalesced}|readinessObs={rcIOSeamSample.readinessObservations}|terminalEvents={rcIOSeamSample.terminalEvents.length}|terminalKeysUnique={decide ((rcIOSeamSample.terminalEvents.map Prod.fst).Nodup)}"
+
+-- C11 quantified transition properties with positive reachability of their premises.
+example : ClosePhase.rank mailboxInitial.phase ≤ ClosePhase.rank mailboxInitial.close.phase :=
+  close_phase_monotone (MailboxStep.close mailboxInitial)
+
+example {op : MailboxOp} {m m' : MailboxState} (h : MailboxStep op m m') :
+    ClosePhase.rank m.phase ≤ ClosePhase.rank m'.phase :=
+  close_phase_monotone h
+
+example : ∃ m : MailboxState, MailboxReachable m ∧ m.phase = .closing ∧ m.settled = 0 := by
+  refine ⟨(mailboxInitial.offer.1).close, ?_, by decide, by decide⟩
+  exact MailboxReachable.close (MailboxReachable.offer MailboxReachable.init)
+
+example : ∃ ops : List MailboxOp,
+    MailboxTrace mailboxInitial ops ((mailboxInitial.offer.1).close) := by
+  exact mailbox_reachable_trace
+    (MailboxReachable.close (MailboxReachable.offer MailboxReachable.init))
+
+example (n : Nat) (pos : 0 < n) :
+    ∃ q : QueueState, QueueReachable q ∧ q.capacity = n ∧ QueueInv q := by
+  rcases queue_any_positive_capacity_witness n pos with ⟨q, _, hr, hcap, hinv⟩
+  exact ⟨q, hr, hcap, hinv⟩
+
+example : ∃ q : QueueState, QueueReachable q ∧ ¬ QueueInv q.mutateDrainOrder := by
+  rcases queue_order_mutation_rejected_preserving_totals with ⟨q, hr, _, _, _, _, hnot⟩
+  exact ⟨q, hr, hnot⟩
+
+example : ∃ q : QueueState, QueueReachable q ∧ ¬ QueueInv q.mutateDrainIdentity := by
+  rcases queue_identity_mutation_rejected_preserving_totals with ⟨q, hr, _, _, _, _, hnot⟩
+  exact ⟨q, hr, hnot⟩
+
+example : ∀ {m : MutexState}, MutexReachable m → m.held.length ≤ 1 :=
+  fun h => mutex_at_most_one_holder h
+
+example : ∃ m : MutexState, MutexReachable m ∧ m.held.length = 1 := by
+  rcases mutex_matched_witness with ⟨r, m1, m2, hr1, hr2, acq, hheld, hlen, rel, h2, hrel⟩
+  exact ⟨m1, hr1, hlen⟩
+
+example : ResourceReachable resourceInitial.closeResource :=
+  ResourceReachable.closeResource ResourceReachable.init
+
+example : (resourceInitial.closeResource.repeatOffers true 3).closed = true :=
+  (resource_closed_sticky_across_retries resourceInitial.closeResource (by decide) true 3).1
+
+-- C11 mailbox public mapping and reopen mutant behavior.
+def rcMailboxPublicRecord : String :=
+  let m0 := mailboxInitial
+  let mClosed := m0.close
+  let closeTake := mClosed.take.2
+  let publicCloseTake := mClosed.publicTakeOutcome closeTake
+  let mBuffered := (m0.offer).1
+  let mBufferedClosed := mBuffered.close
+  let drainTake := mBufferedClosed.take.2
+  let mDrained := mBufferedClosed.take.1
+  let secondTake := mDrained.take.2
+  let publicSecond := mDrained.publicTakeOutcome secondTake
+  let mReopen := mBufferedClosed.reopenMutant
+  let takeTag : TakeOutcome → String
+    | .item => "item"
+    | .empty => "empty"
+    | .closed => "closed"
+  let phaseTag : ClosePhase → String
+    | .open => "open"
+    | .closing => "closing"
+    | .closed => "closed"
+  s!"rc|role=model-behavior|case=mailbox-public|closePhase={phaseTag mClosed.phase}|closeTake={takeTag closeTake}|publicCloseTake={takeTag publicCloseTake}|drainTake={takeTag drainTake}|secondTake={takeTag secondTake}|publicSecondTake={takeTag publicSecond}|beforeSettlePhase={phaseTag mDrained.phase}|reopenPhase={phaseTag mReopen.phase}|reopenMonotone={decide (ClosePhase.rank mBufferedClosed.phase ≤ ClosePhase.rank mReopen.phase)}|reopenBreaksInv={decide (mReopen.closedOnce && (mReopen.phase == .open))}|repeatCloseNoop={decide (mBufferedClosed.close = mBufferedClosed)}"
+
+-- C11 queue ghost identity, capacity and order/identity mutations.
+def rcQueuePayloadA : PayloadId := PayloadId.mk 1
+def rcQueuePayloadB : PayloadId := PayloadId.mk 2
+
+def rcQueueHistoryDetector (q : QueueState) : Bool :=
+  q.drainedItems ++ q.items == q.offeredItems
+
+def rcQueueRecord : String :=
+  let q0 := queueOfCapacity 4
+  let qAB := ((q0.offer rcQueuePayloadA).1.offer rcQueuePayloadB).1
+  let q1 := (qAB.takeItem).state
+  let q2 := (q1.takeItem).state
+  let qOrder := q2.mutateDrainOrder
+  let qId := q2.mutateDrainIdentity
+  let qCap1 := ((queueOfCapacity 1).offer rcQueuePayloadA).1
+  let zeroRefused := match queueCreate 0 with
+    | .refused .invalid => true
+    | _ => false
+  s!"rc|role=model-behavior|case=queue-identity|fifoOrder={q2.drainedItems.map PayloadId.val}|orderMutantOrder={qOrder.drainedItems.map PayloadId.val}|identityMutantOrder={qId.drainedItems.map PayloadId.val}|orderTotalsSame={decide (qOrder.length = q2.length ∧ qOrder.drained = q2.drained ∧ qOrder.accepted = q2.accepted)}|orderHistoryMatches={rcQueueHistoryDetector qOrder}|identityTotalsSame={decide (qId.length = q2.length ∧ qId.drained = q2.drained ∧ qId.accepted = q2.accepted)}|identityHistoryMatches={rcQueueHistoryDetector qId}|capacityOneFull={(qCap1.offer rcQueuePayloadB).2 == .full}|zeroCreateRefused={zeroRefused}|acceptedCount={q2.accepted}|drainedCount={q2.drained}|bufferLength={q2.length}"
+
+-- C11 matched-rights mutex versus net-count bound.
+def rcMutexRight1 : MutexRight := { id := AcquisitionId.mk 1, actor := OwnerId.mk 7 }
+def rcMutexRight2 : MutexRight := { id := AcquisitionId.mk 2, actor := OwnerId.mk 9 }
+
+def rcMutexRecord : String :=
+  let s0 := SemState.initial 1
+  let s1 := s0.release
+  let sa := s1.acquire
+  let sb := sa.1.acquire
+  let m0 := mutexInitial
+  let mAcq := m0.acquireRight rcMutexRight1.id rcMutexRight1.actor
+  let mSecond := mAcq.1.acquireRight rcMutexRight2.id rcMutexRight2.actor
+  let mRel := mAcq.1.releaseRight rcMutexRight1.id rcMutexRight1.actor
+  let mUnmatched := m0.releaseRight rcMutexRight2.id rcMutexRight2.actor
+  s!"rc|role=model-behavior|case=mutex-matched|oldReleasePermits={s1.permits}|oldFirstAccept={sa.2}|oldSecondAccept={sb.2}|oldAcquired={sb.1.acquired}|oldReleased={sb.1.released}|oldOutstanding={sb.1.outstanding}|oldPermits={sb.1.permits}|matchedFirstAccept={mAcq.2}|matchedHeldAfterFirst={mAcq.1.held.length}|matchedSecondAccept={mSecond.2}|matchedHeldAfterSecond={mSecond.1.held.length}|matchedReleaseAccept={mRel.2}|matchedHeldAfterRelease={mRel.1.held.length}|matchedReleasedCount={mRel.1.released.length}|unmatchedReleaseAccept={mUnmatched.2}|unmatchedHeldAfter={mUnmatched.1.held.length}|twoHeldLength={badMutexTwoHeld.held.length}|oldCounterexampleNotMatched=checked"
+
+-- C11 resource-generation sticky refusal behavior.
+def rcRefusalTag : RefusalClass → String
+  | .backpressure => "backpressure"
+  | .closed => "closed"
+  | .wouldBlock => "wouldBlock"
+  | .busy => "busy"
+  | .invalid => "invalid"
+  | .attemptFailed => "attemptFailed"
+  | .unrecoverable => "unrecoverable"
+
+def rcOutcomeUnitTag : Outcome Unit → String
+  | .ok () => "ok"
+  | .refused r => rcRefusalTag r
+
+def rcRefusalRecord : String :=
+  let sClosed := resourceInitial.closeResource
+  let sPressure := resourceInitial.withPressure
+  let sAttempt := resourceInitial.withAttemptFailed
+  let sPerm := resourceInitial.permanentFail
+  let sRetry := sClosed.repeatOffers true 3
+  let sRetryTake := sClosed.repeatTakes 2
+  s!"rc|role=model-behavior|case=refusal-sticky|closedOffer={rcOutcomeUnitTag (sClosed.offer true).2}|closedTake={rcOutcomeUnitTag sClosed.take.2}|closedRetryOffer={rcOutcomeUnitTag (sRetry.offer true).2}|closedRetryTake={rcOutcomeUnitTag sRetryTake.take.2}|sameGeneration={decide (sRetry.generation = sClosed.generation ∧ sRetryTake.generation = sClosed.generation)}|newGenerationOffer={rcOutcomeUnitTag (sClosed.newGeneration.offer true).2}|newGenerationAdvanced={decide (sClosed.newGeneration.generation.val = sClosed.generation.val + 1)}|invalidOffer={rcOutcomeUnitTag (resourceInitial.offer false).2}|correctedOffer={rcOutcomeUnitTag (resourceInitial.offer true).2}|pressureOffer={rcOutcomeUnitTag (sPressure.offer true).2}|pressureTake={rcOutcomeUnitTag sPressure.take.2}|relievedTake={rcOutcomeUnitTag (sPressure.relievePressure.take).2}|attemptFailureOffer={rcOutcomeUnitTag (sAttempt.offer true).2}|newAttemptOffer={rcOutcomeUnitTag (sAttempt.newAttempt.offer true).2}|permanentOffer={rcOutcomeUnitTag (sPerm.offer true).2}|permanentTake={rcOutcomeUnitTag sPerm.take.2}|permanentNewGeneration={rcOutcomeUnitTag (sPerm.newGeneration.offer true).2}|closedSticky={RefusalClass.closed.isSticky}|attemptRecoverable={RefusalClass.attemptFailed.isRecoverable}|takeEmptyClass={match TakeOutcome.empty.refusal? with | some r => rcRefusalTag r | none => "none"}|takeClosedClass={match TakeOutcome.closed.refusal? with | some r => rcRefusalTag r | none => "none"}"
+
+-- C12 trusted-base categories, obligation specifications and the shared trace-refinement criterion.
+example : assumptionRegister.length = 12 := by decide
+example : obligationRegister.length = 8 := by decide
+example :
+    (assumptionRegister.filter (fun a => assumptionClass a == .platformGuarantee)).length = 5 := by
+  decide
+example :
+    (assumptionRegister.filter (fun a => assumptionClass a == .implementationDuty)).length = 4 := by
+  decide
+example :
+    (assumptionRegister.filter (fun a => assumptionClass a == .optionalAdapter)).length = 3 := by
+  decide
+example : traceRefinementCriterion.Valid = true := traceRefinementCriterion_holds
+example : badTraceRefinementCriterion.Valid = false := badTraceRefinementCriterion_rejected
+example (o : ObligationId) :
+    (obligationSpec o).assumptions ≠ [] ∧ (obligationSpec o).observableEvents ≠ [] :=
+  obligationSpecs_nonempty o
+example (o : ObligationId) :
+    (obligationSpec o).criterion = traceRefinementCriterion :=
+  obligationSpecs_share_criterion o
+example (o : ObligationId) : o ∈ obligationRegister := obligationRegister_complete o
+example : policyBoundaryTakeoverMutant.nativeDecisions = 1 := rfl
+example : ¬ PolicyBoundaryInv policyBoundaryTakeoverMutant := policyBoundary_takeover_mutant_breaks
+
+def rcAssumptionClassTag : AssumptionClass → String
+  | .platformGuarantee => "platformGuarantee"
+  | .implementationDuty => "implementationDuty"
+  | .optionalAdapter => "optionalAdapter"
+
+def rcResponsibleLayerTag : ResponsibleLayer → String
+  | .leanModel => "leanModel"
+  | .leanWrapper => "leanWrapper"
+  | .nativeCore => "nativeCore"
+  | .nativeShim => "nativeShim"
+  | .backendAdapter => "backendAdapter"
+
+def rcTrustedBaseRecord : String :=
+  let reg := assumptionRegister
+  let platform := reg.filter fun a => assumptionClass a == .platformGuarantee
+  let implementation := reg.filter fun a => assumptionClass a == .implementationDuty
+  let optional := reg.filter fun a => assumptionClass a == .optionalAdapter
+  let specAssumptions := obligationRegister.map fun o => (obligationSpec o).assumptions.length
+  let specEvents := obligationRegister.map fun o => (obligationSpec o).observableEvents.length
+  let specLayers := obligationRegister.map fun o =>
+    rcResponsibleLayerTag (obligationSpec o).responsibleLayer
+  let sharedCriterion := obligationRegister.all fun o =>
+    (obligationSpec o).criterion == traceRefinementCriterion
+  let nonEmpty := obligationRegister.all fun o =>
+    ((obligationSpec o).assumptions.length > 0) &&
+      ((obligationSpec o).observableEvents.length > 0)
+  let undischarged := obligationRegister.all fun o => obligationDischarged o == false
+  let progressSafety := obligationRegister.filter fun o =>
+    decide (.progressFairnessPremise ∈ (obligationSpec o).assumptions)
+  s!"rc|role=model-behavior|case=trusted-base|assumptions={reg.length}|obligations={obligationRegister.length}|platform={platform.length}|implementation={implementation.length}|optional={optional.length}|specAssumptions={specAssumptions}|specEvents={specEvents}|specLayers={specLayers}|sharedCriterion={sharedCriterion}|criterionValid={traceRefinementCriterion.Valid}|nonEmpty={nonEmpty}|undischarged={undischarged}|progressInSafety={progressSafety.length}"
+
 #eval IO.println rcSemRecord
 #eval IO.println rcMailboxRecord
 #eval IO.println rcWakeRecord
 #eval IO.println rcHandoffRecord
+#eval IO.println rcRingABRecord
+#eval IO.println rcWakeProtoRecord
+#eval IO.println rcArmRecord
+#eval IO.println rcSlotRecord
+#eval IO.println rcGuardsRecord
+#eval IO.println rcCreditRecord
+#eval IO.println rcEffectRecord
+#eval IO.println rcChannelRecord
+#eval IO.println rcIoSeamRecord
+#eval IO.println rcMailboxPublicRecord
+#eval IO.println rcQueueRecord
+#eval IO.println rcMutexRecord
+#eval IO.println rcRefusalRecord
+#eval IO.println rcTrustedBaseRecord
 
 LEAN
     for name in "${theorems[@]}"; do
@@ -1285,12 +2114,34 @@ LEAN
 
   # Model behavior records from #eval.
   local sem_rec mailbox_rec breaking_rec handoff_rec
+  local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
+  local credit_rec effect_rec channel_rec io_seam_rec
+  local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
   handoff_rec="$(grep -F 'rc|role=model-behavior|case=obj-handoff|' "$work/checker.log" || true)"
+  ring_rec="$(grep -F 'rc|role=model-behavior|case=ring-ab|' "$work/checker.log" || true)"
+  wake_proto_rec="$(grep -F 'rc|role=model-behavior|case=wake-protocol|' "$work/checker.log" || true)"
+  arm_rec="$(grep -F 'rc|role=model-behavior|case=spsc-arm|' "$work/checker.log" || true)"
+  slot_rec="$(grep -F 'rc|role=model-behavior|case=slot-reuse|' "$work/checker.log" || true)"
+  guards_rec="$(grep -F 'rc|role=model-behavior|case=regression-guards|' "$work/checker.log" || true)"
+  credit_rec="$(grep -F 'rc|role=model-behavior|case=credit-teardown|' "$work/checker.log" || true)"
+  effect_rec="$(grep -F 'rc|role=model-behavior|case=effects-fastpath|' "$work/checker.log" || true)"
+  channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
+  io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
+  mailbox_public_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-public|' "$work/checker.log" || true)"
+  queue_rec="$(grep -F 'rc|role=model-behavior|case=queue-identity|' "$work/checker.log" || true)"
+  mutex_rec="$(grep -F 'rc|role=model-behavior|case=mutex-matched|' "$work/checker.log" || true)"
+  refusal_rec="$(grep -F 'rc|role=model-behavior|case=refusal-sticky|' "$work/checker.log" || true)"
+  trusted_base_rec="$(grep -F 'rc|role=model-behavior|case=trusted-base|' "$work/checker.log" || true)"
   local n
-  for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec"; do
+  for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
+    "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
+    "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
+    "channel:$channel_rec" "io-seam:$io_seam_rec" "mailbox-public:$mailbox_public_rec" \
+    "queue-identity:$queue_rec" "mutex-matched:$mutex_rec" "refusal-sticky:$refusal_rec" \
+    "trusted-base:$trusted_base_rec"; do
     local label="${n%%:*}" rec="${n#*:}"
     if [ -z "$rec" ]; then
       setup_error "LL4 checker produced no model-behavior record for $label" "$(tail -n 30 "$work/checker.log")"
@@ -1358,8 +2209,231 @@ LEAN
   assert_field "$handoff_rec" badOwnedAcceptDoubleStoreStored 2
   assert_field "$handoff_rec" branchExamples checked
   assert_field "$handoff_rec" breakingControlExamples checked
+  assert_field "$ring_rec" commitA committed:1
+  assert_field "$ring_rec" notifyA kickFailed
+  assert_field "$ring_rec" phaseA closing
+  assert_field "$ring_rec" faultedA true
+  assert_field "$ring_rec" retainedA '[1]'
+  assert_field "$ring_rec" drainableA '[1]'
+  assert_field "$ring_rec" commitB refused:faulted
+  assert_field "$ring_rec" bRetained false
+  assert_field "$ring_rec" bDrainable false
+  assert_field "$ring_rec" retainedB '[1]'
+  assert_field "$ring_rec" drained '[1]'
+  assert_field "$ring_rec" closedPhase closed
+  assert_field "$ring_rec" legacyA wakeFailed
+  assert_field "$ring_rec" legacyB wakeFailed
+  assert_field "$ring_rec" rollbackAllowed false
+  assert_field "$ring_rec" payloadMayBeRetained true
+  printf 'll4|role=model-behavior|case=ring-ab|commitA=committed:1|notifyA=kickFailed|phaseA=closing|faultedA=true|retainedA=[1]|drainableA=[1]|commitB=refused:faulted|bRetained=false|bDrainable=false|retainedB=[1]|drained=[1]|closedPhase=closed|legacyA=wakeFailed|legacyB=wakeFailed|rollbackAllowed=false|done=1\n'
+
+  assert_field "$wake_proto_rec" committed true
+  assert_field "$wake_proto_rec" ready true
+  assert_field "$wake_proto_rec" payload 1
+  assert_field "$wake_proto_rec" noticeStatus delivered:strictRefused
+  assert_field "$wake_proto_rec" ownerAdmitted true
+  assert_field "$wake_proto_rec" stoppedCleanup true
+  assert_field "$wake_proto_rec" reparkedGeneration 1
+  assert_field "$wake_proto_rec" sharedWakes 0
+  assert_field "$wake_proto_rec" sharedRefusals 0
+  printf 'll4|role=model-behavior|case=wake-protocol|committed=true|ready=true|payload=1|noticeStatus=delivered:strictRefused|ownerAdmitted=true|stoppedCleanup=true|reparkedGeneration=1|done=1\n'
+
+  assert_field "$arm_rec" armedProjection true
+  assert_field "$arm_rec" parkedSubscription true
+  assert_field "$arm_rec" parkedProjection true
+  assert_field "$arm_rec" publishedSubscription false
+  assert_field "$arm_rec" publishedProjection false
+  assert_field "$arm_rec" obligation 0:1
+  assert_field "$arm_rec" faulted true
+  assert_field "$arm_rec" queuedProjection false
+  printf 'll4|role=model-behavior|case=spsc-arm|armedProjection=true|parkedSubscription=true|parkedProjection=true|publishedSubscription=false|publishedProjection=false|obligation=0:1|faulted=true|queuedProjection=false|done=1\n'
+
+  assert_field "$slot_rec" extractedState extracting
+  assert_field "$slot_rec" extractedSafeFree false
+  assert_field "$slot_rec" destroyedTombstoned true
+  assert_field "$slot_rec" destroyedDrainComplete true
+  assert_field "$slot_rec" destroyedSafeFree false
+  assert_field "$slot_rec" destroyedState extracting
+  assert_field "$slot_rec" destroyIdempotent true
+  assert_field "$slot_rec" releasedState closed
+  assert_field "$slot_rec" releasedSafeFree true
+  assert_field "$slot_rec" abortedOwner 1:7
+  assert_field "$slot_rec" discharged '[1]'
+  assert_field "$slot_rec" publishedPayloads '[1, 2]'
+  assert_field "$slot_rec" takenPayloads '[1, 2]'
+  assert_field "$slot_rec" reuseDischarged '[1, 2]'
+  printf 'll4|role=model-behavior|case=slot-reuse|extractedState=extracting|destroyedTombstoned=true|destroyedDrainComplete=true|destroyedSafeFree=false|releasedState=closed|releasedSafeFree=true|abortedOwner=1:7|publishedPayloads=[1, 2]|takenPayloads=[1, 2]|done=1\n'
+
+  assert_field "$guards_rec" zeroRefs 0
+  assert_field "$guards_rec" zeroPins 0
+  assert_field "$guards_rec" pinnedPins 1
+  assert_field "$guards_rec" locked true
+  assert_field "$guards_rec" allocations 0
+  assert_field "$guards_rec" pendingBefore 1
+  assert_field "$guards_rec" pendingAfterComplete 0
+  assert_field "$guards_rec" completedAfterComplete 1
+  assert_field "$guards_rec" pendingKnown '[0]'
+  assert_field "$guards_rec" completedKnown '[0]'
+  assert_field "$guards_rec" staleCompletionRefusedProof checked
+  assert_field "$guards_rec" duplicateCompletionRefusedProof checked
+  printf 'll4|role=model-behavior|case=regression-guards|zeroRefs=0|zeroPins=0|pinnedPins=1|locked=true|allocations=0|pendingAfterComplete=0|completedAfterComplete=1|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked|done=1\n'
+  assert_field "$credit_rec" credits 2
+  assert_field "$credit_rec" sameObject true
+  assert_field "$credit_rec" ids '[1, 2]'
+  assert_field "$credit_rec" teardownIds '[1, 2]'
+  assert_field "$credit_rec" teardownConsumed '[true, true]'
+  assert_field "$credit_rec" teardownOwnersCleared true
+  assert_field "$credit_rec" residualLive 0
+  assert_field "$credit_rec" idempotent true
+  assert_field "$credit_rec" swappedIds '[2, 1]'
+  assert_field "$credit_rec" swappedDiffers true
+  printf 'll4|role=model-behavior|case=credit-teardown|credits=2|sameObject=true|ids=[1, 2]|teardownIds=[1, 2]|teardownConsumed=[true, true]|residualLive=0|idempotent=true|swappedDiffers=true|done=1\n'
+
+  assert_field "$effect_rec" leanInvokeLocked true
+  assert_field "$effect_rec" leanAllocLocked true
+  assert_field "$effect_rec" finalDropLocked true
+  assert_field "$effect_rec" wakeResolveLocked true
+  assert_field "$effect_rec" nativeAllocLocked false
+  assert_field "$effect_rec" nativeOwnershipLocked false
+  assert_field "$effect_rec" ownershipFastPath false
+  assert_field "$effect_rec" finalDropFastPath true
+  assert_field "$effect_rec" badInvokesLean true
+  assert_field "$effect_rec" badHeldLock true
+  assert_field "$effect_rec" badDrops true
+  assert_field "$effect_rec" badTakesLock true
+  assert_field "$effect_rec" badAllocates true
+  assert_field "$effect_rec" badControlCell true
+  assert_field "$effect_rec" badDropEffectCount 1
+  assert_field "$effect_rec" offerOwnershipWork true
+  assert_field "$effect_rec" coordLocked true
+  printf 'll4|role=model-behavior|case=effects-fastpath|leanInvokeLocked=true|leanAllocLocked=true|finalDropLocked=true|wakeResolveLocked=true|nativeAllocLocked=false|nativeOwnershipLocked=false|ownershipFastPath=false|finalDropFastPath=true|badInvokesLean=true|badHeldLock=true|badDrops=true|badTakesLock=true|badAllocates=true|badControlCell=true|done=1\n'
+
+  assert_field "$channel_rec" capacity 1
+  assert_field "$channel_rec" phaseClosed true
+  assert_field "$channel_rec" closed true
+  assert_field "$channel_rec" bufferCount 0
+  assert_field "$channel_rec" committed '[1]'
+  assert_field "$channel_rec" delivered '[1:1]'
+  assert_field "$channel_rec" w0 closed
+  assert_field "$channel_rec" w1 done
+  assert_field "$channel_rec" w2 cancelled
+  assert_field "$channel_rec" w3 closed
+  assert_field "$channel_rec" refusedOwnerWakes 1
+  assert_field "$channel_rec" noDetached true
+  assert_field "$channel_rec" wakeNotice delivered:strictRefused
+  assert_field "$channel_rec" closeNotice retired
+  assert_field "$channel_rec" holdingLock false
+  assert_field "$channel_rec" wakeResolutions 2
+  assert_field "$channel_rec" swapRejected true
+  assert_field "$channel_rec" duplicateRejected true
+  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=closed|w1=done|w2=cancelled|w3=closed|refusedOwnerWakes=1|noDetached=true|wakeNotice=delivered:strictRefused|closeNotice=retired|swapRejected=true|duplicateRejected=true|done=1\n'
+
+  assert_field "$io_seam_rec" submitted 2
+  assert_field "$io_seam_rec" pending 1
+  assert_field "$io_seam_rec" cancelRequested 0
+  assert_field "$io_seam_rec" terminal 1
+  assert_field "$io_seam_rec" k1Status terminal:cancelled
+  assert_field "$io_seam_rec" k2Status pending
+  assert_field "$io_seam_rec" swappedStatus none
+  assert_field "$io_seam_rec" handlePhase closed
+  assert_field "$io_seam_rec" bufferReleased true
+  assert_field "$io_seam_rec" backendRetired true
+  assert_field "$io_seam_rec" clock 5
+  assert_field "$io_seam_rec" timerFired true
+  assert_field "$io_seam_rec" wakePending false
+  assert_field "$io_seam_rec" wakeCoalesced 1
+  assert_field "$io_seam_rec" readinessObs 1
+  assert_field "$io_seam_rec" terminalEvents 1
+  assert_field "$io_seam_rec" terminalKeysUnique true
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closed|bufferReleased=true|backendRetired=true|clock=5|timerFired=true|wakePending=false|wakeCoalesced=1|readinessObs=1|terminalEvents=1|terminalKeysUnique=true|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|branchExamples=checked|breakingControlExamples=checked|done=1\n'
   printf 'll4|role=model-behavior|case=wake-route-proofs|strictNoFallback=checked|genericFallback=checked|strictBreakingControl=checked|done=1\n'
+
+  assert_field "$mailbox_public_rec" closePhase closing
+  assert_field "$mailbox_public_rec" closeTake empty
+  assert_field "$mailbox_public_rec" publicCloseTake closed
+  assert_field "$mailbox_public_rec" drainTake item
+  assert_field "$mailbox_public_rec" secondTake empty
+  assert_field "$mailbox_public_rec" publicSecondTake closed
+  assert_field "$mailbox_public_rec" beforeSettlePhase closing
+  assert_field "$mailbox_public_rec" reopenPhase open
+  assert_field "$mailbox_public_rec" reopenMonotone false
+  assert_field "$mailbox_public_rec" reopenBreaksInv true
+  assert_field "$mailbox_public_rec" repeatCloseNoop true
+  printf 'll4|role=model-behavior|case=mailbox-public|closePhase=closing|closeTake=empty|publicCloseTake=closed|drainTake=item|secondTake=empty|publicSecondTake=closed|reopenPhase=open|reopenMonotone=false|reopenBreaksInv=true|done=1\n'
+
+  assert_field "$queue_rec" fifoOrder '[1, 2]'
+  assert_field "$queue_rec" orderMutantOrder '[2, 1]'
+  assert_field "$queue_rec" identityMutantOrder '[1, 1]'
+  assert_field "$queue_rec" orderTotalsSame true
+  assert_field "$queue_rec" orderHistoryMatches false
+  assert_field "$queue_rec" identityTotalsSame true
+  assert_field "$queue_rec" identityHistoryMatches false
+  assert_field "$queue_rec" capacityOneFull true
+  assert_field "$queue_rec" zeroCreateRefused true
+  assert_field "$queue_rec" acceptedCount 2
+  assert_field "$queue_rec" drainedCount 2
+  assert_field "$queue_rec" bufferLength 0
+  printf 'll4|role=model-behavior|case=queue-identity|fifoOrder=[1, 2]|orderMutantOrder=[2, 1]|identityMutantOrder=[1, 1]|orderTotalsSame=true|orderHistoryMatches=false|identityTotalsSame=true|identityHistoryMatches=false|capacityOneFull=true|zeroCreateRefused=true|done=1\n'
+
+  assert_field "$mutex_rec" oldReleasePermits 2
+  assert_field "$mutex_rec" oldFirstAccept true
+  assert_field "$mutex_rec" oldSecondAccept true
+  assert_field "$mutex_rec" oldAcquired 2
+  assert_field "$mutex_rec" oldReleased 1
+  assert_field "$mutex_rec" oldOutstanding 1
+  assert_field "$mutex_rec" oldPermits 0
+  assert_field "$mutex_rec" matchedFirstAccept true
+  assert_field "$mutex_rec" matchedHeldAfterFirst 1
+  assert_field "$mutex_rec" matchedSecondAccept false
+  assert_field "$mutex_rec" matchedHeldAfterSecond 1
+  assert_field "$mutex_rec" matchedReleaseAccept true
+  assert_field "$mutex_rec" matchedHeldAfterRelease 0
+  assert_field "$mutex_rec" matchedReleasedCount 1
+  assert_field "$mutex_rec" unmatchedReleaseAccept false
+  assert_field "$mutex_rec" unmatchedHeldAfter 0
+  assert_field "$mutex_rec" twoHeldLength 2
+  assert_field "$mutex_rec" oldCounterexampleNotMatched checked
+  printf 'll4|role=model-behavior|case=mutex-matched|oldSecondAccept=true|oldOutstanding=1|matchedSecondAccept=false|matchedHeldAfterSecond=1|matchedReleaseAccept=true|unmatchedReleaseAccept=false|twoHeldLength=2|done=1\n'
+
+  assert_field "$refusal_rec" closedOffer closed
+  assert_field "$refusal_rec" closedTake closed
+  assert_field "$refusal_rec" closedRetryOffer closed
+  assert_field "$refusal_rec" closedRetryTake closed
+  assert_field "$refusal_rec" sameGeneration true
+  assert_field "$refusal_rec" newGenerationOffer ok
+  assert_field "$refusal_rec" newGenerationAdvanced true
+  assert_field "$refusal_rec" invalidOffer invalid
+  assert_field "$refusal_rec" correctedOffer ok
+  assert_field "$refusal_rec" pressureOffer backpressure
+  assert_field "$refusal_rec" pressureTake wouldBlock
+  assert_field "$refusal_rec" relievedTake ok
+  assert_field "$refusal_rec" attemptFailureOffer attemptFailed
+  assert_field "$refusal_rec" newAttemptOffer ok
+  assert_field "$refusal_rec" permanentOffer unrecoverable
+  assert_field "$refusal_rec" permanentTake unrecoverable
+  assert_field "$refusal_rec" permanentNewGeneration ok
+  assert_field "$refusal_rec" closedSticky true
+  assert_field "$refusal_rec" attemptRecoverable true
+  assert_field "$refusal_rec" takeEmptyClass wouldBlock
+  assert_field "$refusal_rec" takeClosedClass closed
+  printf 'll4|role=model-behavior|case=refusal-sticky|closedOffer=closed|closedTake=closed|closedRetryOffer=closed|closedRetryTake=closed|sameGeneration=true|newGenerationOffer=ok|invalidOffer=invalid|correctedOffer=ok|pressureOffer=backpressure|attemptFailureOffer=attemptFailed|permanentOffer=unrecoverable|permanentNewGeneration=ok|done=1\n'
+
+  assert_field "$trusted_base_rec" assumptions 12
+  assert_field "$trusted_base_rec" obligations 8
+  assert_field "$trusted_base_rec" platform 5
+  assert_field "$trusted_base_rec" implementation 4
+  assert_field "$trusted_base_rec" optional 3
+  assert_field "$trusted_base_rec" specAssumptions '[5, 5, 4, 3, 3, 5, 4, 2]'
+  assert_field "$trusted_base_rec" specEvents '[5, 4, 5, 4, 5, 4, 6, 4]'
+  assert_field "$trusted_base_rec" specLayers '[nativeCore, nativeCore, nativeCore, nativeCore, leanWrapper, nativeCore, backendAdapter, leanModel]'
+  assert_field "$trusted_base_rec" sharedCriterion true
+  assert_field "$trusted_base_rec" criterionValid true
+  assert_field "$trusted_base_rec" nonEmpty true
+  assert_field "$trusted_base_rec" undischarged true
+  assert_field "$trusted_base_rec" progressInSafety 0
+  printf 'll4|role=model-behavior|case=trusted-base|assumptions=12|obligations=8|platform=5|implementation=4|optional=3|sharedCriterion=true|criterionValid=true|nonEmpty=true|undischarged=true|progressInSafety=0|done=1\n'
+  printf 'll4|role=quantified-transition|closeEdge=checked|closeTrace=checked|queueAnyCapacity=checked|queueMutations=checked|mutexMatched=checked|refusalSticky=checked|trustedBaseClasses=checked|obligationSpecs=checked|traceCriterion=checked|done=1\n'
 
   # Axiom audit over every required theorem/witness.
   local theorem axioms_file bad_file audit_rc killed=0
@@ -1489,16 +2563,32 @@ check_ll5() {
   fi
 
   local -a assumptions=(
-    c11AtomicOrdering c11AtomicLifetime pthreadMutex pthreadCondvar pthreadThreads
-    leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer
+    c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout
+    markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty
+    atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise
   )
   local -a obligations=(
     objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary
     callbackBoundary ioCapabilitySeam leanPolicyBoundary
   )
 
-  # Contract §9 table rows bind the 10 assumption ids; the numbered list binds 8 obligations.
-  grep -oE '^\| `[A-Za-z0-9_]+` \|' "$work/sec9" | sed -E 's/^\| `([^`]+)` \|/\1/' >"$work/contract-assumptions" || true
+  # Contract §9 table rows bind the 12 assumption ids with their classes; the numbered list binds
+  # the 8 obligations.
+  grep -E '^\| `[A-Za-z0-9_]+` \| `[A-Za-z0-9_]+` \|' "$work/sec9" \
+    | sed -E 's/^\| `([^`]+)` \| `([^`]+)` \|.*/\1=\2/' >"$work/contract-assumption-rows" || true
+  local row_count unique_rows
+  row_count="$(wc -l <"$work/contract-assumption-rows" | tr -d ' ')"
+  [ "$row_count" -eq "${#assumptions[@]}" ] || {
+    printf '§9 assumption table row count=%s expected %s\n' "$row_count" "${#assumptions[@]}" >>"$log"
+    failed=1
+  }
+  sort "$work/contract-assumption-rows" >"$work/contract-assumption-map"
+  unique_rows="$(uniq "$work/contract-assumption-map" | wc -l | tr -d ' ')"
+  [ "$unique_rows" -eq "$row_count" ] || {
+    printf '§9 assumption table has duplicate id/class rows\n' >>"$log"
+    failed=1
+  }
+  sed -E 's/^([^=]+)=.*/\1/' "$work/contract-assumption-map" >"$work/contract-assumptions"
   grep -E '^[0-9]+\. `[A-Za-z0-9_]+`' "$work/sec9" | sed -E 's/^[0-9]+\. `([^`]+)`.*/\1/' >"$work/contract-obligations" || true
   local got_assumptions got_obligations want_assumptions want_obligations
   got_assumptions="$(sorted_set_of_file "$work/contract-assumptions")"
@@ -1519,6 +2609,14 @@ check_ll5() {
   extract_register_list "$model" assumptionRegister "$work/model-assumption-register"
   extract_inductive_ctors "$model" ObligationId "$work/model-obligation-ctors"
   extract_register_list "$model" obligationRegister "$work/model-obligation-register"
+  extract_inductive_ctors "$model" AssumptionClass "$work/model-assumption-class-ctors"
+  local want_classes got_classes
+  want_classes="$(expected_set platformGuarantee implementationDuty optionalAdapter)"
+  got_classes="$(sorted_set_of_file "$work/model-assumption-class-ctors")"
+  [ "$got_classes" = "$want_classes" ] || {
+    printf 'model AssumptionClass constructors [%s], expected [%s]\n' "$got_classes" "$want_classes" >>"$log"
+    failed=1
+  }
   local check_pair name got want
   for check_pair in \
     "assumption-ctors:$work/model-assumption-ctors:$want_assumptions" \
@@ -1535,17 +2633,72 @@ check_ll5() {
     }
   done
 
-  # Register theorem declarations, sizes and undischarged facts.
+  # Assumption class split 5/4/3 binds the contract §9 rows/classes to the model's
+  # AssumptionClass constructors and `assumptionClass` mapping.
+  awk '
+    /def assumptionClass : AssumptionId → AssumptionClass/ { captured = 1; next }
+    captured && /^$/ { exit }
+    captured && /^  \| \./ {
+      line = $0
+      sub(/^  \| \./, "", line)
+      sub(/ => \./, "=", line)
+      sub(/[[:space:]]+$/, "", line)
+      print line
+    }
+  ' "$model" | sort >"$work/model-assumption-class-map"
+  if ! cmp -s "$work/contract-assumption-map" "$work/model-assumption-class-map"; then
+    printf '§9 assumption row classes differ from model assumptionClass mapping\n' >>"$log"
+    failed=1
+  fi
+  local contract_platform contract_implementation contract_optional
+  local model_platform model_implementation model_optional
+  contract_platform="$(grep -c '=platformGuarantee$' "$work/contract-assumption-map" || true)"
+  contract_implementation="$(grep -c '=implementationDuty$' "$work/contract-assumption-map" || true)"
+  contract_optional="$(grep -c '=optionalAdapter$' "$work/contract-assumption-map" || true)"
+  model_platform="$(grep -c '=platformGuarantee$' "$work/model-assumption-class-map" || true)"
+  model_implementation="$(grep -c '=implementationDuty$' "$work/model-assumption-class-map" || true)"
+  model_optional="$(grep -c '=optionalAdapter$' "$work/model-assumption-class-map" || true)"
+  if [ "$contract_platform" -ne 5 ] || [ "$contract_implementation" -ne 4 ] || [ "$contract_optional" -ne 3 ]; then
+    printf '§9 class split contract=%s/%s/%s expected 5/4/3\n' "$contract_platform" "$contract_implementation" "$contract_optional" >>"$log"
+    failed=1
+  fi
+  if [ "$model_platform" -ne 5 ] || [ "$model_implementation" -ne 4 ] || [ "$model_optional" -ne 3 ]; then
+    printf 'model class split=%s/%s/%s expected 5/4/3\n' "$model_platform" "$model_implementation" "$model_optional" >>"$log"
+    failed=1
+  fi
+  [ "$(grep -c '^' "$work/model-assumption-class-map" || true)" -eq "${#assumptions[@]}" ] || {
+    printf 'model assumptionClass mapping has wrong entry count\n' >>"$log"
+    failed=1
+  }
+
+  # Register theorem declarations, class split, sizes, obligation specifications and undischarged facts.
   local lit
   for lit in \
     "theorem assumptionRegister_nodup" \
     "theorem assumptionRegister_complete" \
+    "theorem assumptionClass_counts" \
     "theorem obligationRegister_nodup" \
     "theorem obligationRegister_complete" \
     "theorem no_obligation_discharged" \
     "theorem register_sizes" \
-    "assumptionRegister.length = 10" \
-    "obligationRegister.length = 8"; do
+    "assumptionRegister.length = 12" \
+    "obligationRegister.length = 8" \
+    "inductive AssumptionClass where" \
+    "def assumptionClass : AssumptionId → AssumptionClass" \
+    ".platformGuarantee)).length = 5" \
+    ".implementationDuty)).length = 4" \
+    ".optionalAdapter)).length = 3" \
+    "structure ObligationSpec where" \
+    "def obligationSpec (o : ObligationId) : ObligationSpec" \
+    "observableEvents : List ObservableEvent" \
+    "responsibleLayer : ResponsibleLayer" \
+    "criterion : TraceRefinementCriterion" \
+    "structure TraceRefinementCriterion where" \
+    "theorem obligationSpecs_complete" \
+    "theorem obligationSpecs_nonempty" \
+    "theorem obligationSpecs_share_criterion" \
+    "theorem traceRefinementCriterion_holds" \
+    "theorem badTraceRefinementCriterion_rejected"; do
     if ! grep -Fq -- "$lit" "$model"; then
       printf 'model missing register theorem/size literal: %s\n' "$lit" >>"$log"
       failed=1
@@ -1560,17 +2713,31 @@ check_ll5() {
     failed=1
   fi
 
-  # Contract §9 undischarged wording and non-claims; model docstring non-claims.
+  # Contract §9 undischarged wording, classes, specifications and non-claims; model docstring non-claims.
   check_fixed_terms "$work/sec9" "$log" \
     "not discharged" "obligationDischarged" "false" "remain open" \
     "No weak-memory proof" "refinement proof" \
+    "AssumptionClass" "assumptionClass" "assumptionClass_counts" "12 entries" \
+    "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" \
+    "platformGuarantee" "implementationDuty" "optionalAdapter" \
+    "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" \
+    "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" \
+    "real-time order for nonoverlapping concrete calls" "intermediate ownership" \
+    "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
+    "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
+    "compilerFfiLayout" "eventLoopTransportProfile" "progressFairnessPremise" \
+    "Missing dependency recorded explicitly" "liveness claims only" "never a safety" \
+    "assumptionPremises" "A1–A7" "transparent status marker" "enumeration-only" \
+    "not semantic evidence" \
     "#125" "#188" "#214" "#215" "#216" \
     "../interface.md" "../primitive-theory.md" "../proof-strategy.md" "../decisions.md" || failed=1
   check_fixed_terms "$model" "$log" \
     "a proof of the existing C implementation" \
     "not a refinement claim" \
     "not a weak-memory proof" \
-    "all marked undischarged" || failed=1
+    "all marked undischarged" \
+    "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" \
+    "specification records" "trace-refinement criterion" || failed=1
 
   # §10 non-goals and boundaries.
   check_fixed_terms "$work/sec10" "$log" \
@@ -1583,6 +2750,8 @@ check_ll5() {
     "No runtime implementation edits" \
     "No new Lean axioms" "propext" "Classical.choice" "Quot.sound" \
     "sorry" "@[extern]" "FFI/IO" \
+    "No obligation discharge or semantic evidence from enumeration" \
+    "no_obligation_discharged" "never safety" \
     "No public API route" "README/CLI help" "performance claim" || failed=1
   return "$failed"
 }
@@ -1596,12 +2765,12 @@ run_ll5() {
   if ! check_ll5 "$contract_rel" "$model_rel" "$work/real" "$log"; then
     assertion_failed "assumption/obligation register or non-goal relations failed" "$(cat "$log")"
   fi
-  printf 'll5|role=positive-control|contract=%s|model=%s|assumptions=10|obligations=8|done=1\n' "$contract_rel" "$model_rel"
+  printf 'll5|role=positive-control|contract=%s|model=%s|assumptions=12|obligations=8|platform=5|implementation=4|optional=3|obligationSpecs=8|done=1\n' "$contract_rel" "$model_rel"
 
   # Negative control: remove one assumption row from a temporary copy.
-  grep -v -F -- '| `leanMarkMt` |' "$contract_rel" >"$work/neg-assume.md" ||
+  grep -v -F -- '| `markMtPublicationDuty` |' "$contract_rel" >"$work/neg-assume.md" ||
     setup_error "LL5 removed-row control copy failed"
-  if [ "$(count_fixed "$contract_rel" '| `leanMarkMt` |')" -eq "$(count_fixed "$work/neg-assume.md" '| `leanMarkMt` |')" ]; then
+  if [ "$(count_fixed "$contract_rel" '| `markMtPublicationDuty` |')" -eq "$(count_fixed "$work/neg-assume.md" '| `markMtPublicationDuty` |')" ]; then
     setup_error "LL5 removed-row control did not remove the assumption row"
   fi
   : >"$work/neg-assume.log"
@@ -1609,6 +2778,31 @@ run_ll5() {
     setup_error "LL5 removed-assumption-row control was not rejected"
   fi
   printf 'll5|role=detector-control|case=removed-assumption-row|rejected=1|done=1\n'
+
+  # Negative control: a contract row class that disagrees with the model class split is rejected.
+  if ! perl -0777 -pe 's/\| `c11AtomicOrdering` \| `platformGuarantee` \|/| `c11AtomicOrdering` | `optionalAdapter` |/' "$contract_rel" >"$work/neg-class.md"; then
+    setup_error "LL5 class-mismatch control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-class.md"; then
+    setup_error "LL5 class-mismatch control did not change the row class"
+  fi
+  : >"$work/neg-class.log"
+  if check_ll5 "$work/neg-class.md" "$model_rel" "$work/neg-class" "$work/neg-class.log"; then
+    setup_error "LL5 class-mismatch control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=class-split-mismatch|rejected=1|done=1\n'
+
+  # Negative control: a model assumptionClass mapping that disagrees with the contract is rejected.
+  sed 's/| \.c11AtomicOrdering => \.platformGuarantee/| .c11AtomicOrdering => .optionalAdapter/' "$model_rel" >"$work/neg-model-class.lean" ||
+    setup_error "LL5 model-class control copy failed"
+  if cmp -s "$model_rel" "$work/neg-model-class.lean"; then
+    setup_error "LL5 model-class control did not change assumptionClass"
+  fi
+  : >"$work/neg-model-class.log"
+  if check_ll5 "$contract_rel" "$work/neg-model-class.lean" "$work/neg-model-class" "$work/neg-model-class.log"; then
+    setup_error "LL5 model-class control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=model-class-mismatch|rejected=1|done=1\n'
 
   # Negative control: mark obligations discharged in a temporary model copy.
   sed 's/fun _ => false/fun _ => true/g' "$model_rel" >"$work/neg-discharged.lean" ||
