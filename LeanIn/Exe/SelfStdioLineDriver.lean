@@ -27,7 +27,7 @@ The modes are:
   the capped oversize leg at a larger `maxLen`.
 * `SL4 plain` — one process with two sequential plain `Runtime.run e` calls: the first adopts `selfStdout` and
   writes `P1\n`; the second re-returns the stored connection and fails with
-  `Io: the libuv loop has been stopped` (`variant=plain`).
+  `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop` (`variant=plain`).
 * `SL4 carrier` — one process with `Runtime.withCarrierLoop` and two sequential `Runtime.runOn lp e` calls over
   the adopted connection: both writes succeed (`variant=carrier`). Each invocation is a fresh process because the
   adoption singleton cell is process-global per end.
@@ -374,7 +374,7 @@ private def sl4Plain : IO UInt32 := do
   say (s!"record:selfstdioline|case=SL4|variant=plain|plainFirst={pf}|plainSecond={ps}" ++
     s!"|plainSecondVoice={voice}")
   let ok := pf == "ok" && ps == "refused" &&
-    voice == "Io: the libuv loop has been stopped"
+    voice == LeanIn.Runtime.Io.stoppedLoopMessage
   if ok then
     pure 0
   else do

@@ -7,10 +7,12 @@
 # Then run one scenario from the repository root:
 #   nix develop -c bash tests/refusal-message-contract.sh RM1
 #   nix develop -c bash tests/refusal-message-contract.sh RM2
+#   nix develop -c bash tests/refusal-message-contract.sh RM3
+#   nix develop -c bash tests/refusal-message-contract.sh RM4
 #   nix develop -c bash tests/refusal-message-contract.sh RM5
 #
-# RM1 and RM5 compile and link a Lean observation probe carried by this fixture, using only public APIs,
-# against the tree's built library and the `controls` link response. RM2 reads the public
+# RM1, RM3, RM4 and RM5 compile and link a Lean observation probe carried by this fixture, using only public
+# APIs, against the tree's built library and the `controls` link response. RM2 reads the public
 # `controls --refusal-message table` record lines. Same-process loopback only; no external service, model or
 # live clock is reached.
 #
@@ -36,9 +38,9 @@ readonly EXE=".lake/build/bin/controls"
 readonly RSP=".lake/build/bin/controls.rsp"
 
 case "$scenario" in
-  RM1 | RM2 | RM5) ;;
+  RM1 | RM2 | RM3 | RM4 | RM5) ;;
   *)
-    printf 'setup error: usage: %s RM1|RM2|RM5\n' "$0" >&2
+    printf 'setup error: usage: %s RM1|RM2|RM3|RM4|RM5\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -208,6 +210,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Net.Tcp
 import LeanIn.Net.Process
+import LeanIn.Net.Pipe
 import LeanIn.Sched.Executor
 
 namespace RefusalMessageProbe
@@ -311,6 +314,46 @@ private def ioErrorKind : IO.Error → String
 
 private def ioBody {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def ioErrorText : IO.Error → String
+  | .userError m => m
+  | other => toString other
+
+private def yesNo (b : Bool) : String := if b then "yes" else "no"
+
+private def optU64Text : Option UInt64 → String
+  | some v => toString v
+  | none => "none"
+
+private def outcomeText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => ioErrorText e
+
+private def unitOutcome : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error _ => "refused"
+
+private def ioOutcomeKind {α : Type} : Option (Except IO.Error α) → String
+  | some (.ok _) => "ok"
+  | some (.error e) => ioErrorKind e
+  | none => "parked"
+
+private def ioOutcomeMessage {α : Type} : Option (Except IO.Error α) → String
+  | some (.error e) => ioErrorText e
+  | _ => "-"
+
+private def ioOutcomeAffinity {α : Type} : Option (Except IO.Error α) → String
+  | some (.error e) => yesNo (LeanIn.Runtime.Io.isAffinityNoCarrier e)
+  | _ => "no"
+
+private def probeMainCtx : IO LeanIn.Task.Ctx := do
+  let cancel ← LeanIn.Task.Cancel.new
+  pure (LeanIn.Task.Ctx.unbound cancel (fun _ => pure ()))
+
+private def stdoutWrite (text : String) : LeanIn.Task.EAsync IO.Error Unit := do
+  let conn ← LeanIn.Runtime.selfStdout
+  let _ ← LeanIn.Net.Pipe.connectedStream.write conn text.toUTF8
+  pure ()
 
 private def ownerIO (pc : LeanIn.Runtime.PinnedConn) (act : IO α) : LeanIn.Runtime.Pinned α := do
   match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => do
@@ -515,13 +558,209 @@ private def runRM5 : IO UInt32 := do
     s!"|placeOnResumedOnOwner={if placeResumedOwnerBool then "yes" else "no"}")
   return 0
 
+private def runRM3 : IO UInt32 := do
+  let ctx ← probeMainCtx
+  let stdoutRes ← stepWithCtx ctx LeanIn.Runtime.selfStdout
+  let stdinRes ← stepWithCtx ctx LeanIn.Runtime.selfStdin
+  let stderrRes ← stepWithCtx ctx LeanIn.Runtime.selfStderr
+  let affinityRes : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.Io.setCarrierAffinity [0]
+      pure (.ok ())
+    catch err => pure (.error err)
+  let stdoutKind := ioOutcomeKind stdoutRes
+  let stdoutMsg := ioOutcomeMessage stdoutRes
+  let stdoutAff := ioOutcomeAffinity stdoutRes
+  let stdinKind := ioOutcomeKind stdinRes
+  let stdinMsg := ioOutcomeMessage stdinRes
+  let stdinAff := ioOutcomeAffinity stdinRes
+  let stderrKind := ioOutcomeKind stderrRes
+  let stderrMsg := ioOutcomeMessage stderrRes
+  let stderrAff := ioOutcomeAffinity stderrRes
+  let affinityKind := match affinityRes with
+    | .ok () => "ok"
+    | .error err => ioErrorKind err
+  let affinityMsg := outcomeText affinityRes
+  let affinityIs := match affinityRes with
+    | .error err => yesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | .ok () => "no"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let adoptProg : LeanIn.Task.EAsync IO.Error (Option UInt64 × Option UInt64 × String) := do
+    let first ← LeanIn.Runtime.selfStdout
+    let firstCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? first)
+    let second ← LeanIn.Runtime.selfStdout
+    let secondCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? second)
+    let closeOutcome : String ←
+      try
+        let _ ← LeanIn.Runtime.Io.closeWait first
+        pure "ok"
+      catch err => pure s!"failed:{escapeField (ioErrorText err)}"
+    pure (firstCtx, secondCtx, closeOutcome)
+  let adoption : Except IO.Error (UInt64 × Option UInt64 × Option UInt64 × String) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let res ← LeanIn.Runtime.runOn lp e adoptProg
+        match res with
+        | .ok (firstCtx, secondCtx, closeOutcome) =>
+            pure (.ok (lp.nativeHandle, firstCtx, secondCtx, closeOutcome))
+        | .error err => pure (.error err)
+    catch err => pure (.error err)
+  let (adoptOutcome, adoptMsg, adoptAff, loopCtx, firstCtx, secondCtx, sameCtx, ctxMatches, closeText) :=
+    match adoption with
+    | .ok (loopHandle, firstCtx, secondCtx, closeOutcome) =>
+        let fc := optU64Text firstCtx
+        let sc := optU64Text secondCtx
+        let same := firstCtx.isSome && firstCtx == secondCtx
+        let matchesLoop := firstCtx == some loopHandle
+        ("adopted", "-", "no", toString loopHandle, fc, sc,
+         yesNo same, yesNo matchesLoop, closeOutcome)
+    | .error err =>
+        ("failed", ioErrorText err,
+         yesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err),
+         "none", "none", "none", "no", "no", "-")
+  let oldAdoptionVoice := "Io: the calling thread owns no carrier loop"
+  let newAdoptionVoice := stdoutMsg
+  IO.println (s!"record:refusal|case=RM3" ++
+    s!"|stdoutKind={stdoutKind}|stdoutMessage={escapeField stdoutMsg}|stdoutIsAffinityNoCarrier={stdoutAff}" ++
+    s!"|stdinKind={stdinKind}|stdinMessage={escapeField stdinMsg}|stdinIsAffinityNoCarrier={stdinAff}" ++
+    s!"|stderrKind={stderrKind}|stderrMessage={escapeField stderrMsg}|stderrIsAffinityNoCarrier={stderrAff}" ++
+    s!"|affinityKind={affinityKind}|affinityMessage={escapeField affinityMsg}" ++
+    s!"|affinityIsAffinityNoCarrier={affinityIs}" ++
+    s!"|affinityConstant={escapeField LeanIn.Runtime.Io.affinityNoCarrierMessage}" ++
+    s!"|adoptionOutcome={adoptOutcome}|adoptionMessage={escapeField adoptMsg}" ++
+    s!"|adoptionIsAffinityNoCarrier={adoptAff}" ++
+    s!"|loopContext={loopCtx}|adoptionFirstContext={firstCtx}|adoptionSecondContext={secondCtx}" ++
+    s!"|adoptionSameContext={sameCtx}|adoptionContextMatchesLoop={ctxMatches}" ++
+    s!"|adoptionCloseOutcome={escapeField closeText}" ++
+    s!"|newAdoptionVoice={escapeField newAdoptionVoice}" ++
+    s!"|oldAdoptionVoice={escapeField oldAdoptionVoice}" ++
+    s!"|oldEqualsAffinity={yesNo (oldAdoptionVoice == LeanIn.Runtime.Io.affinityNoCarrierMessage)}" ++
+    s!"|newDiffersFromOld={yesNo (newAdoptionVoice != oldAdoptionVoice)}")
+  return 0
+
+private def expectedStoppedLoopVoice : String :=
+  "Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop"
+
+private def runRM4Plain : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let first : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (stdoutWrite "P1\n")
+    catch err => pure (.error err)
+  let second : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (stdoutWrite "P2\n")
+    catch err => pure (.error err)
+  let secondKind := match second with
+    | .ok () => "ok"
+    | .error err => ioErrorKind err
+  let secondMsg := outcomeText second
+  let secondIsStopped := yesNo (secondMsg == expectedStoppedLoopVoice)
+  let oldVoice := "Io: the libuv loop has been stopped"
+  IO.println (s!"record:refusal|case=RM4|leg=plain" ++
+    s!"|firstOutcome={unitOutcome first}|firstMessage={escapeField (outcomeText first)}" ++
+    s!"|secondOutcome={unitOutcome second}|secondMessage={escapeField secondMsg}" ++
+    s!"|secondKind={secondKind}|secondIsStoppedLoop={secondIsStopped}" ++
+    s!"|newStoppedVoice={escapeField secondMsg}|oldStoppedVoice={escapeField oldVoice}" ++
+    s!"|oldVoiceDiffers={yesNo (secondMsg != oldVoice)}")
+  return 0
+
+private def runRM4Carrier : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let result : Except IO.Error (Except IO.Error Unit × Except IO.Error Unit) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let r1 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (stdoutWrite "C1\n")
+          catch err => pure (.error err)
+        let r2 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (stdoutWrite "C2\n")
+          catch err => pure (.error err)
+        pure (.ok (r1, r2))
+    catch err => pure (.error err)
+  match result with
+  | .ok (r1, r2) =>
+      IO.println (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome={unitOutcome r1}|firstMessage={escapeField (outcomeText r1)}" ++
+        s!"|secondOutcome={unitOutcome r2}|secondMessage={escapeField (outcomeText r2)}")
+  | .error err =>
+      let msg := escapeField (ioErrorText err)
+      IO.println (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome=failed|firstMessage={msg}" ++
+        s!"|secondOutcome=failed|secondMessage={msg}")
+  return 0
+
+private def runRM4Nested : IO UInt32 := do
+  let result : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun _ => do
+        let inner : Except IO.Error Unit ←
+          try
+            LeanIn.Runtime.withCarrierLoop fun _ => pure ()
+            pure (.ok ())
+          catch err => pure (.error err)
+        pure inner
+    catch err => pure (.error err)
+  let (kind, msg) := match result with
+    | .ok () => ("ok", "-")
+    | .error err => (ioErrorKind err, ioErrorText err)
+  let oldVoice := "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn"
+  IO.println (s!"record:refusal|case=RM4|leg=nested|kind={kind}" ++
+    s!"|message={escapeField msg}" ++
+    s!"|oldNestedVoice={escapeField oldVoice}" ++
+    s!"|oldVoiceDiffers={yesNo (msg != oldVoice)}")
+  return 0
+
+private def runRM4Drive : IO UInt32 := do
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.newUnbound
+  let ownerIdP ← (IO.Promise.new : IO (IO.Promise Nat))
+  let attached ← eventNew
+  let detach ← eventNew
+  let worker ← IO.asTask (do
+    LeanIn.Runtime.Io.CarrierLoop.bindOwner lp
+    LeanIn.Runtime.Io.CarrierLoop.bootstrap lp
+    let tid := (← IO.getTID).toNat
+    IO.Promise.resolve tid ownerIdP
+    eventSignal attached
+    eventWait detach
+    LeanIn.Runtime.Io.CarrierLoop.shutdownAndFree lp) _root_.Task.Priority.dedicated
+  eventWait attached
+  let ownerTid ← match ← IO.wait ownerIdP.result? with
+    | some tid => pure tid
+    | none => throw (IO.userError "RM4 drive: owner thread did not report its thread id")
+  let hereTid := (← IO.getTID).toNat
+  let driveRes : Except IO.Error Bool ←
+    try
+      let _ ← LeanIn.Runtime.Io.CarrierLoop.driveOnce lp true
+      pure (.ok true)
+    catch err => pure (.error err)
+  eventSignal detach
+  let _ ← IO.wait worker
+  let (kind, msg) := match driveRes with
+    | .ok _ => ("ok", "-")
+    | .error err => (ioErrorKind err, ioErrorText err)
+  let oldVoice := s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({ownerTid}), not {hereTid}"
+  IO.println (s!"record:refusal|case=RM4|leg=drive|kind={kind}" ++
+    s!"|message={escapeField msg}|ownerTid={ownerTid}|hereTid={hereTid}" ++
+    s!"|oldOwnerVoice={escapeField oldVoice}" ++
+    s!"|oldVoiceDiffers={yesNo (msg != oldVoice)}")
+  return 0
+
 public def dispatch (args : List String) : IO UInt32 :=
   try
     match args with
     | "RM1" :: _ => runRM1
     | "RM5" :: _ => runRM5
+    | "RM3" :: _ => runRM3
+    | "RM4" :: rest =>
+        match rest with
+        | "plain" :: _ => runRM4Plain
+        | "carrier" :: _ => runRM4Carrier
+        | "nested" :: _ => runRM4Nested
+        | "drive" :: _ => runRM4Drive
+        | _ =>
+            IO.eprintln "the observation probe RM4 leg must be plain, carrier, nested or drive"
+            return 2
     | _ =>
-        IO.eprintln "the observation probe takes RM1 or RM5"
+        IO.eprintln "the observation probe takes RM1, RM3, RM4 or RM5"
         return 2
   catch err =>
     IO.eprintln s!"the observation probe failed: {err}"
@@ -542,7 +781,7 @@ build_probe() {
   grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" > "$link" ||
     setup_error "could not read the link response file: $rsp"
   local rel obj mod status
-  for rel in Runtime/Basic Runtime/Io Runtime/Net Net/Tcp Net/Process Sched/Executor; do
+  for rel in Runtime/Basic Runtime/Io Runtime/Net Net/Tcp Net/Pipe Net/Process Sched/Executor; do
     if ! grep -q "LeanIn/$rel\.c\.o\.export" "$link"; then
       obj="$repo_root/.lake/build/ir/LeanIn/$rel.c.o.export"
       if [[ ! -f "$obj" ]]; then
@@ -603,9 +842,10 @@ run_controls() {
 
 run_probe() {
   local case_id="$1" outfile="$2" errfile="$3"
+  shift 3
   local status=0
   : > "$errfile"
-  bounded "$WATCHDOG" "$tmp/refusal-probe" "$case_id" > "$outfile" 2> "$errfile" || status=$?
+  bounded "$WATCHDOG" "$tmp/refusal-probe" "$case_id" "$@" > "$outfile" 2> "$errfile" || status=$?
   if (( status == 124 )); then
     setup_error "watchdog expired running the $case_id observation probe"
   fi
@@ -992,8 +1232,389 @@ rm5() {
   printf 'refusal-message-contract: RM5 holds\n'
 }
 
+# --- RM3 — self-stdio adoption entry refusal (no carrier loop) with affinity control -----------------
+
+readonly RM3_MT35="Io.selfStdio: adoption requires the calling thread's registered carrier loop; the thread owns none; run inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)"
+readonly RM3_OLD_AFFINITY="Io: the calling thread owns no carrier loop"
+
+check_rm3_record() {
+  local record="$1"
+  parse_record_line "$record" case \
+    stdoutKind stdoutMessage stdoutIsAffinityNoCarrier \
+    stdinKind stdinMessage stdinIsAffinityNoCarrier \
+    stderrKind stderrMessage stderrIsAffinityNoCarrier \
+    affinityKind affinityMessage affinityIsAffinityNoCarrier affinityConstant \
+    adoptionOutcome adoptionMessage adoptionIsAffinityNoCarrier \
+    loopContext adoptionFirstContext adoptionSecondContext \
+    adoptionSameContext adoptionContextMatchesLoop adoptionCloseOutcome \
+    newAdoptionVoice oldAdoptionVoice oldEqualsAffinity newDiffersFromOld ||
+    setup_error "RM3 record is malformed" "record: $record"
+  require_field_eq case RM3
+  require_field_eq stdoutKind userError
+  require_field_eq stdinKind userError
+  require_field_eq stderrKind userError
+  require_field_eq stdoutIsAffinityNoCarrier yes
+  require_field_eq stdinIsAffinityNoCarrier yes
+  require_field_eq stderrIsAffinityNoCarrier yes
+  require_field_eq affinityKind userError
+  require_field_eq affinityMessage "$RM3_OLD_AFFINITY"
+  require_field_eq affinityConstant "$RM3_OLD_AFFINITY"
+  require_field_eq affinityIsAffinityNoCarrier yes
+  require_field_eq adoptionOutcome adopted
+  require_field_eq adoptionMessage -
+  require_field_eq adoptionIsAffinityNoCarrier no
+  require_field_eq adoptionSameContext yes
+  require_field_eq adoptionContextMatchesLoop yes
+  require_field_eq adoptionCloseOutcome ok
+  local field value
+  for field in loopContext adoptionFirstContext adoptionSecondContext; do
+    value="${REC[$field]:-}"
+    if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+      then_failed "$field is not a nonempty decimal value" "field: $field" "observed: $value"
+    fi
+  done
+  if [[ "${REC[adoptionFirstContext]}" != "${REC[adoptionSecondContext]}" ||
+        "${REC[adoptionFirstContext]}" != "${REC[loopContext]}" ]]; then
+    then_failed "adoption contexts do not match the carrier loop context" \
+      "loopContext: ${REC[loopContext]}" \
+      "adoptionFirstContext: ${REC[adoptionFirstContext]}" \
+      "adoptionSecondContext: ${REC[adoptionSecondContext]}"
+  fi
+  assert_message_field stdoutMessage "$RM3_MT35" "$RM3_OLD_AFFINITY" \
+    "Io.selfStdio: adoption requires" \
+    "thread owns none" \
+    "Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)"
+  assert_message_field stdinMessage "$RM3_MT35" "$RM3_OLD_AFFINITY" \
+    "Io.selfStdio: adoption requires" \
+    "thread owns none" \
+    "Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)"
+  assert_message_field stderrMessage "$RM3_MT35" "$RM3_OLD_AFFINITY" \
+    "Io.selfStdio: adoption requires" \
+    "thread owns none" \
+    "Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)"
+  require_field_eq newAdoptionVoice "$RM3_MT35"
+  if [[ "${REC[newAdoptionVoice]}" != "${REC[stdoutMessage]}" ]]; then
+    then_failed "newAdoptionVoice does not equal stdoutMessage" \
+      "newAdoptionVoice: ${REC[newAdoptionVoice]}" "stdoutMessage: ${REC[stdoutMessage]}"
+  fi
+  require_field_eq oldAdoptionVoice "$RM3_OLD_AFFINITY"
+  local old_eq=no
+  [[ "${REC[oldAdoptionVoice]}" == "${REC[affinityConstant]}" ]] && old_eq=yes
+  require_field_eq oldEqualsAffinity "$old_eq"
+  require_field_eq oldEqualsAffinity yes
+  local new_differs=no
+  [[ "${REC[newAdoptionVoice]}" != "${REC[oldAdoptionVoice]}" ]] && new_differs=yes
+  require_field_eq newDiffersFromOld "$new_differs"
+  require_field_eq newDiffersFromOld yes
+}
+
+rm3_stable_signature() {
+  local record="$1" outvar="$2" field sig=""
+  parse_record_line "$record" case \
+    stdoutKind stdoutMessage stdoutIsAffinityNoCarrier \
+    stdinKind stdinMessage stdinIsAffinityNoCarrier \
+    stderrKind stderrMessage stderrIsAffinityNoCarrier \
+    affinityKind affinityMessage affinityIsAffinityNoCarrier affinityConstant \
+    adoptionOutcome adoptionMessage adoptionIsAffinityNoCarrier \
+    loopContext adoptionFirstContext adoptionSecondContext \
+    adoptionSameContext adoptionContextMatchesLoop adoptionCloseOutcome \
+    newAdoptionVoice oldAdoptionVoice oldEqualsAffinity newDiffersFromOld ||
+    return 1
+  for field in case stdoutKind stdoutMessage stdoutIsAffinityNoCarrier \
+    stdinKind stdinMessage stdinIsAffinityNoCarrier \
+    stderrKind stderrMessage stderrIsAffinityNoCarrier \
+    affinityKind affinityMessage affinityIsAffinityNoCarrier affinityConstant \
+    adoptionOutcome adoptionMessage adoptionIsAffinityNoCarrier \
+    adoptionSameContext adoptionContextMatchesLoop adoptionCloseOutcome \
+    newAdoptionVoice oldAdoptionVoice oldEqualsAffinity newDiffersFromOld; do
+    sig+="${field}=${REC[$field]}|"
+  done
+  printf -v "$outvar" '%s' "$sig"
+}
+
+rm3() {
+  write_probe_source
+  build_probe
+  local probe_out="$tmp/rm3.probe.out" probe_err="$tmp/rm3.probe.err"
+  run_probe RM3 "$probe_out" "$probe_err"
+  local probe_record=""
+  extract_case_record "$probe_out" RM3 probe_record ||
+    setup_error "the RM3 observation probe did not print exactly one RM3 record" \
+      "$(tail -n 10 "$probe_out")"
+  check_rm3_record "$probe_record"
+  local controls_out="$tmp/rm3.controls.out"
+  run_controls "$controls_out" --refusal-message RM3
+  local controls_record=""
+  extract_case_record "$controls_out" RM3 controls_record ||
+    setup_error "controls --refusal-message RM3 did not print exactly one RM3 record" \
+      "$(tail -n 10 "$controls_out")"
+  check_rm3_record "$controls_record"
+  local probe_sig="" controls_sig=""
+  rm3_stable_signature "$probe_record" probe_sig ||
+    setup_error "the RM3 observation probe record could not be re-parsed"
+  rm3_stable_signature "$controls_record" controls_sig ||
+    setup_error "the RM3 controls record could not be re-parsed"
+  if [[ "$probe_sig" != "$controls_sig" ]]; then
+    then_failed "controls --refusal-message RM3 record differs from the observation probe on process-stable fields" \
+      "probe: $probe_sig" "controls: $controls_sig"
+  fi
+  printf 'refusal-message-contract: RM3 holds\n'
+}
+
+# --- RM4 — entry-form: plain Runtime.run post-return refusal vs withCarrierLoop, nested and non-owner drive -
+
+readonly RM4_MT37="Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop"
+readonly RM4_OLD_MT37="Io: the libuv loop has been stopped"
+readonly RM4_MT38="Runtime.withCarrierLoop: nested call refused because the calling thread already owns a carrier loop; run nested operations on that loop with Runtime.runOn instead of creating a second loop"
+readonly RM4_OLD_MT38="Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn"
+
+# split_rm4_stdout <file> <leg> <yes|no> <record_outvar> <remainder_file> — remove the optional controls
+# header when allowed and the single RM4 leg record line, preserving every other stdout byte exactly.
+split_rm4_stdout() {
+  local file="$1" leg="$2" allow_header="$3" outvar="$4" remainder_file="$5"
+  local line line_count=0 record_line="" record_count=0 size last_byte
+  [[ -f "$file" ]] || return 1
+  : > "$remainder_file" || return 1
+  size=$(wc -c < "$file") || return 1
+  (( size > 0 )) || return 1
+  last_byte=$(tail -c 1 "$file" | od -An -tx1 | tr -d ' \n') || return 1
+  [[ "$last_byte" == "0a" ]] || return 1
+  while IFS= read -r line; do
+    line_count=$((line_count + 1))
+    [[ "$line" != *$'\r'* ]] || return 1
+    if (( line_count == 1 )) && [[ "$allow_header" == yes ]] && [[ "$line" == "controls for the bridge axioms" ]]; then
+      continue
+    fi
+    if [[ "$line" == "record:refusal|case=RM4|leg=${leg}|"* ]]; then
+      record_count=$((record_count + 1))
+      record_line="$line"
+      continue
+    fi
+    printf '%s\n' "$line" >> "$remainder_file" || return 1
+  done < "$file"
+  (( record_count == 1 )) || return 1
+  printf -v "$outvar" '%s' "$record_line"
+  return 0
+}
+
+assert_remainder_bytes() {
+  local file="$1" expected_literal="$2" label="$3"
+  local expected_file="$tmp/rm4.expected.bytes"
+  printf '%b' "$expected_literal" > "$expected_file" ||
+    setup_error "could not write the expected captured stdout bytes"
+  if ! cmp -s "$file" "$expected_file"; then
+    then_failed "$label captured stdout bytes differ" \
+      "expected bytes: $(od -An -tx1 "$expected_file" | tr -d '\n')" \
+      "observed bytes: $(od -An -tx1 "$file" | tr -d '\n')"
+  fi
+}
+
+check_rm4_plain_record() {
+  local record="$1" rem="$2"
+  parse_record_line "$record" case leg \
+    firstOutcome firstMessage secondOutcome secondMessage secondKind secondIsStoppedLoop \
+    newStoppedVoice oldStoppedVoice oldVoiceDiffers ||
+    setup_error "RM4 plain record is malformed" "record: $record"
+  require_field_eq case RM4
+  require_field_eq leg plain
+  require_field_eq firstOutcome ok
+  require_field_eq firstMessage -
+  require_field_eq secondOutcome refused
+  require_field_eq secondKind userError
+  assert_message_field secondMessage "$RM4_MT37" "$RM4_OLD_MT37" \
+    "Io: the handle's carrier loop has been released" \
+    "(for example after plain Runtime.run returned), so the operation cannot submit" \
+    "Runtime.withCarrierLoop and use Runtime.runOn"
+  require_field_eq newStoppedVoice "$RM4_MT37"
+  if [[ "${REC[newStoppedVoice]}" != "${REC[secondMessage]}" ]]; then
+    then_failed "newStoppedVoice does not equal secondMessage" \
+      "newStoppedVoice: ${REC[newStoppedVoice]}" "secondMessage: ${REC[secondMessage]}"
+  fi
+  require_field_eq oldStoppedVoice "$RM4_OLD_MT37"
+  local differs=no
+  [[ "${REC[secondMessage]}" != "${REC[oldStoppedVoice]}" ]] && differs=yes
+  require_field_eq oldVoiceDiffers "$differs"
+  require_field_eq oldVoiceDiffers yes
+  require_field_eq secondIsStoppedLoop yes
+  assert_remainder_bytes "$rem" 'P1\n' "plain leg"
+}
+
+check_rm4_carrier_record() {
+  local record="$1" rem="$2"
+  parse_record_line "$record" case leg firstOutcome firstMessage secondOutcome secondMessage ||
+    setup_error "RM4 carrier record is malformed" "record: $record"
+  require_field_eq case RM4
+  require_field_eq leg carrier
+  require_field_eq firstOutcome ok
+  require_field_eq firstMessage -
+  require_field_eq secondOutcome ok
+  require_field_eq secondMessage -
+  assert_remainder_bytes "$rem" 'C1\nC2\n' "carrier leg"
+}
+
+check_rm4_nested_record() {
+  local record="$1" rem="$2"
+  parse_record_line "$record" case leg kind message oldNestedVoice oldVoiceDiffers ||
+    setup_error "RM4 nested record is malformed" "record: $record"
+  require_field_eq case RM4
+  require_field_eq leg nested
+  require_field_eq kind userError
+  assert_message_field message "$RM4_MT38" "$RM4_OLD_MT38" \
+    "Runtime.withCarrierLoop: nested call refused" \
+    "already owns a carrier loop" \
+    "Runtime.runOn"
+  require_field_eq oldNestedVoice "$RM4_OLD_MT38"
+  local differs=no
+  [[ "${REC[message]}" != "${REC[oldNestedVoice]}" ]] && differs=yes
+  require_field_eq oldVoiceDiffers "$differs"
+  require_field_eq oldVoiceDiffers yes
+  assert_remainder_bytes "$rem" '' "nested leg"
+}
+
+check_rm4_drive_record() {
+  local record="$1"
+  parse_record_line "$record" case leg kind message ownerTid hereTid oldOwnerVoice oldVoiceDiffers ||
+    setup_error "RM4 drive record is malformed" "record: $record"
+  require_field_eq case RM4
+  require_field_eq leg drive
+  require_field_eq kind userError
+  local field value
+  for field in ownerTid hereTid; do
+    value="${REC[$field]:-}"
+    if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+      then_failed "$field is not a nonempty decimal value" "field: $field" "observed: $value"
+    fi
+  done
+  if [[ "${REC[ownerTid]}" == "${REC[hereTid]}" ]]; then
+    then_failed "ownerTid and hereTid are not distinct" \
+      "ownerTid: ${REC[ownerTid]}" "hereTid: ${REC[hereTid]}"
+  fi
+  local expected_new="" expected_old=""
+  printf -v expected_new 'Io.CarrierLoop: a loop is driven only by its owning carrier thread (%s), not %s; drive it on its owner thread inside Runtime.withCarrierLoop with Runtime.runOn' \
+    "${REC[ownerTid]}" "${REC[hereTid]}"
+  printf -v expected_old 'Io.CarrierLoop: a loop is driven only by its owning carrier thread (%s), not %s' \
+    "${REC[ownerTid]}" "${REC[hereTid]}"
+  assert_message_field message "$expected_new" "$expected_old" \
+    "Io.CarrierLoop: a loop is driven only by its owning carrier thread" \
+    "not ${REC[hereTid]}" \
+    "drive it on its owner thread inside Runtime.withCarrierLoop with Runtime.runOn"
+  require_field_eq oldOwnerVoice "$expected_old"
+  local differs=no
+  [[ "${REC[message]}" != "${REC[oldOwnerVoice]}" ]] && differs=yes
+  require_field_eq oldVoiceDiffers "$differs"
+  require_field_eq oldVoiceDiffers yes
+}
+
+rm4_drive_signature() {
+  local record="$1" outvar="$2"
+  parse_record_line "$record" case leg kind message ownerTid hereTid oldOwnerVoice oldVoiceDiffers ||
+    return 1
+  printf -v "$outvar" 'kind=%s|oldVoiceDiffers=%s' "${REC[kind]}" "${REC[oldVoiceDiffers]}"
+}
+
+run_rm4_probe_leg() {
+  local leg="$1"
+  local out="$tmp/rm4.probe.$leg.out" err="$tmp/rm4.probe.$leg.err"
+  local record="" rem="$tmp/rm4.probe.$leg.rem"
+  run_probe RM4 "$out" "$err" "$leg"
+  split_rm4_stdout "$out" "$leg" no record "$rem" ||
+    setup_error "the RM4 $leg observation probe printed malformed output" "$(tail -n 10 "$out")"
+  printf '%s' "$record" > "$tmp/rm4.probe.$leg.record" ||
+    setup_error "could not save the RM4 $leg observation probe record"
+  case "$leg" in
+    plain) check_rm4_plain_record "$record" "$rem" ;;
+    carrier) check_rm4_carrier_record "$record" "$rem" ;;
+    nested) check_rm4_nested_record "$record" "$rem" ;;
+    drive) check_rm4_drive_record "$record" ;;
+  esac
+}
+
+run_rm4_controls_leg() {
+  local leg="$1"
+  local out="$tmp/rm4.controls.$leg.out"
+  local record="" rem="$tmp/rm4.controls.$leg.rem"
+  run_controls "$out" --refusal-message RM4 "$leg"
+  split_rm4_stdout "$out" "$leg" yes record "$rem" ||
+    setup_error "controls --refusal-message RM4 $leg printed malformed output" "$(tail -n 10 "$out")"
+  local probe_record=""
+  probe_record="$(cat "$tmp/rm4.probe.$leg.record")" ||
+    setup_error "could not read the RM4 $leg observation probe record"
+  case "$leg" in
+    plain)
+      check_rm4_plain_record "$record" "$rem"
+      if [[ "$record" != "$probe_record" ]]; then
+        then_failed "controls --refusal-message RM4 plain record differs from the observation probe record" \
+          "probe: $probe_record" "controls: $record"
+      fi
+      ;;
+    carrier)
+      check_rm4_carrier_record "$record" "$rem"
+      if [[ "$record" != "$probe_record" ]]; then
+        then_failed "controls --refusal-message RM4 carrier record differs from the observation probe record" \
+          "probe: $probe_record" "controls: $record"
+      fi
+      ;;
+    nested)
+      check_rm4_nested_record "$record" "$rem"
+      if [[ "$record" != "$probe_record" ]]; then
+        then_failed "controls --refusal-message RM4 nested record differs from the observation probe record" \
+          "probe: $probe_record" "controls: $record"
+      fi
+      ;;
+    drive)
+      check_rm4_drive_record "$record"
+      local probe_sig="" controls_sig=""
+      rm4_drive_signature "$probe_record" probe_sig ||
+        setup_error "the RM4 drive observation probe record could not be re-parsed"
+      rm4_drive_signature "$record" controls_sig ||
+        setup_error "the RM4 drive controls record could not be re-parsed"
+      if [[ "$probe_sig" != "$controls_sig" ]]; then
+        then_failed "controls --refusal-message RM4 drive record disagrees with the observation probe on kind or old/new relation" \
+          "probe: $probe_sig" "controls: $controls_sig"
+      fi
+      ;;
+  esac
+}
+
+rm4() {
+  write_probe_source
+  build_probe
+  local -a failed_legs=()
+  local leg status
+  for leg in plain carrier nested drive; do
+    status=0
+    ( run_rm4_probe_leg "$leg" ) || status=$?
+    if (( status == 2 )); then
+      exit 2
+    fi
+    if (( status != 0 )); then
+      failed_legs+=("$leg")
+    fi
+  done
+  if (( ${#failed_legs[@]} > 0 )); then
+    then_failed "observation probe legs failed their Then" "legs: ${failed_legs[*]}"
+  fi
+  failed_legs=()
+  for leg in plain carrier nested drive; do
+    status=0
+    ( run_rm4_controls_leg "$leg" ) || status=$?
+    if (( status == 2 )); then
+      exit 2
+    fi
+    if (( status != 0 )); then
+      failed_legs+=("$leg")
+    fi
+  done
+  if (( ${#failed_legs[@]} > 0 )); then
+    then_failed "controls cross-check legs failed their Then" "legs: ${failed_legs[*]}"
+  fi
+  printf 'refusal-message-contract: RM4 holds\n'
+}
+
 case "$scenario" in
   RM1) rm1 ;;
   RM2) rm2 ;;
+  RM3) rm3 ;;
+  RM4) rm4 ;;
   RM5) rm5 ;;
 esac

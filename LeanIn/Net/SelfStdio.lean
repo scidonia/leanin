@@ -27,9 +27,11 @@ bytes as-is. `maxLen` is mandatory at every call site.
 **Carried across calls.** Adopting self-stdio under plain `Runtime.run` supports a complete single-run exchange
 (the fresh branch registers and drives a loop for the calling thread, `Basic.lean:800-815`), but that loop is
 released when `run` returns (`shutdownAndFree` in `finally`) while the adoption's singleton cell keeps returning
-the stored connection — a later plain `run` re-returns it and its first operation fails with `Io: the libuv loop
-has been stopped`. Carrying the adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated
-`Runtime.runOn lp e` (loop lifetime spans the continuation, `Basic.lean:881-893`).
+the stored connection — a later plain `run` re-returns it and its first operation fails with
+`Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation
+cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`. Carrying the
+adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e` (loop
+lifetime spans the continuation, `Basic.lean:881-893`).
 -/
 
 namespace LeanIn.Net.SelfStdio
@@ -78,7 +80,9 @@ caller owns the line's content. Whole delivery is the contract, so nothing is re
 
 Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns
 while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first
-operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires
+operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned),
+so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same
+loop`; carrying the connection across calls requires
 `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. -/
 def sendLine {α : Type} (stream : ConnectedStream IO.Error α) (conn : α)
     (line : String) : Task.EAsync IO.Error Unit := do
@@ -91,7 +95,9 @@ def sendLine {α : Type} (stream : ConnectedStream IO.Error α) (conn : α)
 Adopting self-stdio under plain `Runtime.run` supports a complete single-run exchange (the fresh branch registers
 and drives a loop for the calling thread, `Basic.lean:800-815`), but that loop is released when `run` returns
 (`shutdownAndFree` in `finally`) while the adoption's singleton cell keeps returning the stored connection — a
-later plain `run` re-returns it and its first operation fails with `Io: the libuv loop has been stopped`. Carrying
+later plain `run` re-returns it and its first operation fails with `Io: the handle's carrier loop has been
+released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under
+Runtime.withCarrierLoop and use Runtime.runOn on the same loop`. Carrying
 the adopted connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e` (loop
 lifetime spans the continuation, `Basic.lean:881-893`). -/
 def stdinReader : Task.EAsync IO.Error (BufReader IO.Error Runtime.Conn) := do

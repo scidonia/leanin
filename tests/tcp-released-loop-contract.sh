@@ -34,7 +34,7 @@ readonly WATCHDOG="${LEANIN_WATCHDOG:-120}"
 readonly BUILD_WATCHDOG="${LEANIN_BUILD_WATCHDOG:-900}"
 readonly MARKER_WATCHDOG="${LEANIN_MARKER_WATCHDOG:-20}"
 readonly SIGNAL_WATCHDOG="${LEANIN_SIGNAL_WATCHDOG:-30}"
-readonly RAW_REFUSAL_MESSAGE='Io: the libuv loop has been stopped'
+readonly RAW_REFUSAL_MESSAGE='Io: the handle'\''s carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop'
 
 tmp="$(mktemp -d)"
 peer_pids=()

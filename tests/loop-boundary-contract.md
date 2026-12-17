@@ -96,7 +96,7 @@ field reader.
 
 **Then.** For `plain`: the record has the plain shape with `variant=plain`, `outcome=adopted`,
 `isAffinityNoCarrier=no`, `error=none`, decimal `loopContext`, `withinRunSend=ok`, `withinRunBytes=21`,
-`withinRunError=none`, `postReturnSend=failed`, and `postReturnError=Io: the libuv loop has been stopped`; the
+`withinRunError=none`, `postReturnSend=failed`, and `postReturnError=Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; the
 captured stdout holds exactly one `LB1-PLAIN-WITHIN:END` line and zero `LB1-PLAIN-POST:END` lines. For `carrier`:
 the record has the carrier shape with `variant=carrier`, `outcome=adopted`, `isAffinityNoCarrier=no`,
 `error=none`, decimal `loopContext` and `connContext` equal to each other, `sameContext=yes`, `withinRunSend=ok`,

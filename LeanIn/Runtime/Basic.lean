@@ -896,6 +896,13 @@ def runOn (lp : Io.CarrierLoop) (e : Executor cap) (a : Task.Async α) : IO α :
   installOwnerWake e 0 lp
   runDrivingShared e a (fun finished => Driver.blockOnCarrierLoop e lp IO.monoNanosNow finished)
 
+/-- The refusal `withCarrierLoop` reports when the calling thread already owns a carrier loop. -/
+def withCarrierLoopNestedMessage : String :=
+  "Runtime.withCarrierLoop: nested call refused because the calling thread already owns a carrier loop; run nested operations on that loop with Runtime.runOn instead of creating a second loop"
+
+/-- The `IO.Error` form of `withCarrierLoopNestedMessage`. -/
+def withCarrierLoopNestedError : IO.Error := .userError withCarrierLoopNestedMessage
+
 /-- **Give a carrier loop a lifetime that spans several operations.** Creates a fresh loop of the calling
 thread's own, binds it to this thread, bootstraps it, records it for this thread's carrier identity, and runs `k`
 with it; `shutdownAndFree` runs in a `finally`, so the loop — and every handle whose operations submit on it —
@@ -909,13 +916,12 @@ Runtime.withCarrierLoop fun lp => do
 ```
 
 Call it with no loop already registered for the calling thread: a nested call would replace the outer thread's
-registration, so it is refused instead. A listener bound before this entry keeps its own default-context loop, and
-that loop is untouched here. **Entry-form classification:** loop-required for handles whose lifetime spans operations — this entry creates and registers the calling thread's carrier loop for the continuation and releases it at the end; see `docs/interface.md` §7.
+registration, so it is refused instead with `withCarrierLoopNestedMessage`. A listener bound before this entry
+keeps its own default-context loop, and that loop is untouched here. **Entry-form classification:** loop-required for handles whose lifetime spans operations — this entry creates and registers the calling thread's carrier loop for the continuation and releases it at the end; see `docs/interface.md` §7.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def withCarrierLoop (k : Io.CarrierLoop → IO α) : IO α := do
   if ← Io.ownsCarrierLoop then
-    throw (IO.userError
-      "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn")
+    throw withCarrierLoopNestedError
   let lp ← Io.CarrierLoop.new
   try
     lp.bootstrap

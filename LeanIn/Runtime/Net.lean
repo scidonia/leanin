@@ -217,8 +217,9 @@ def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn
 /-- **The process's own standard output as an async connection.** The first awaiting call adopts descriptor `1`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -229,7 +230,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
@@ -237,8 +238,9 @@ def selfStdout : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard input as an async connection.** The first awaiting call adopts descriptor `0`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -247,7 +249,7 @@ performs no adoption at all.
 whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
 connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
 queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
-rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdin : Task.EAsync IO.Error Conn :=
   Io.selfStdinEntry
@@ -255,8 +257,9 @@ def selfStdin : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard error as an async connection.** The first awaiting call adopts descriptor `2`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -267,7 +270,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the affinity voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §7.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry

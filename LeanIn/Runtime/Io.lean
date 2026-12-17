@@ -2450,16 +2450,26 @@ def listenerLoopGoneMessage : String := "Io: the listener's carrier loop is no l
 /-- The `IO.Error` form of `listenerLoopGoneMessage`. -/
 def listenerLoopGoneError : IO.Error := .userError listenerLoopGoneMessage
 
-/-- The `IO.Error` a loop stopped before the operation could be parked has always reported. A released carrier
-loop reports `loopGoneError` instead; a close attempt records that canonical refusal and each caller maps it to
-its own contract, while an ordinary close keeps reporting this legacy failure. -/
-def stoppedLoopError : IO.Error := .userError "Io: the libuv loop has been stopped"
+/-- **The failure an operation reports when its carrier loop has been released or stopped before it can
+submit.** A released carrier loop reports `loopGoneError` instead; a close attempt records that canonical refusal
+and each caller maps it to its own contract, while an ordinary close keeps reporting this stopped-loop refusal. -/
+def stoppedLoopMessage : String :=
+  "Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop"
+
+/-- The `IO.Error` form of `stoppedLoopMessage`, so every stopped-loop refusal site reports the same failure. -/
+def stoppedLoopError : IO.Error := .userError stoppedLoopMessage
 
 /-- Whether `e` is the dead-loop refusal. The runtime has no closed constructor on `IO.Error`, so the fixed
 message above is the identity a transport classifies on. -/
 def isLoopGone (e : IO.Error) : Bool :=
   match e with
   | .userError m => m == loopGoneMessage
+  | _ => false
+
+/-- Whether `e` is the stopped-loop refusal. -/
+def isStoppedLoop (e : IO.Error) : Bool :=
+  match e with
+  | .userError m => m == stoppedLoopMessage
   | _ => false
 
 /-- **End a native park on every live carrier's loop.** An executor push from a thread that owns no carrier loop
@@ -2475,6 +2485,10 @@ def wakeCarrierLoops : BaseIO Unit :=
     for p in (← get).byHandle do
       npUvCtxWheelWake p.2.nativeHandle
 
+/-- The owner refusal `CarrierLoop` operations report on a thread other than the loop's bound owner. -/
+def carrierLoopOwnerRefusedMessage (owner here : Nat) : String :=
+  s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({owner}), not {here}; drive it on its owner thread inside Runtime.withCarrierLoop with Runtime.runOn"
+
 /-- Refuse a drive from a thread other than the loop's owner. A shim context is driven on one thread
 (`c/netuv.c:26-34`), so a second driver would race the owner rather than widen it. -/
 private def CarrierLoop.requireOwner (l : CarrierLoop) : IO Unit := do
@@ -2484,7 +2498,7 @@ private def CarrierLoop.requireOwner (l : CarrierLoop) : IO Unit := do
   | some tid =>
       let here := (← IO.getTID).toNat
       unless here == tid do
-        throw (.userError s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({tid}), not {here}")
+        throw (.userError (carrierLoopOwnerRefusedMessage tid here))
 
 /-- Allocate the next connect token on this loop. A token names the waiter of one connect submitted on the
 loop, so two loops cannot consume each other's token space.
@@ -3161,7 +3175,7 @@ private def register (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket 
     (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
     (deferred : Bool := false) (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) :
     IO (Except IO.Error Unit) :=
-  parkUnlessStopped (.userError "Io: the libuv loop has been stopped") loop conn op ticket cell push
+  parkUnlessStopped stoppedLoopError loop conn op ticket cell push
     deferred route
 
 /-- **Park a connection operation on the loop the handle names, or refuse it with `refusal`.** A connection with
@@ -3647,7 +3661,7 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
   li.loop.atomically do
     let t : Table ← get
     if registryGone then return .error listenerLoopGoneError
-    if t.stopped then return .error (.userError "Io: the libuv loop has been stopped")
+    if t.stopped then return .error stoppedLoopError
     if t.acceptStopped then return .error (.userError "Io: the listener's accept loop was stopped")
     match t.acceptError with
     | some e => set { t with acceptError := none }; return .error e
@@ -6457,7 +6471,7 @@ private def submitResolve (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt3
     (owner : Task.Cancel) : IO ResolveSubmit :=
   loop.atomically do
     let t : Table ← get
-    if t.stopped then return .refused (.userError "Io: the libuv loop has been stopped")
+    if t.stopped then return .refused stoppedLoopError
     if ← owner.isSet then return .cancelled
     let entry : Parked :=
       { conn := token, op := .resolve, ticket := ticket, cell := cell, push := push, owner := some owner,
@@ -8306,7 +8320,7 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
 /-- **Send several buffers as one write.** One submission carrying every buffer, in order, so the peer reads one
 segment: the buffers are written back to back inside one `uv_write`, which is both what the operation means and
 what keeps Nagle out of it — two separate writes on a connection with unacknowledged data are two segments, and
-the second waits on the peer's delayed ACK. A released loop keeps this operation's legacy stopped-loop refusal;
+the second waits on the peer's delayed ACK. A released loop keeps this operation's stopped-loop refusal;
 a caller that reports its own closed identity uses `sendAllWithRefusal`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def sendAll (c : Conn) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit :=
@@ -8390,7 +8404,7 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
 
 /-- **Close and await the native close acknowledgement.** The shim's close callback is the point at which the
 slot is released, so this distinction matters for a caller that reuses a slot or reports a clean close. A
-released loop keeps this operation's legacy stopped-loop refusal; a caller that needs its own closed identity
+released loop keeps this operation's stopped-loop refusal; a caller that needs its own closed identity
 uses `closeWaitWithRefusal`.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def closeWait (c : Conn) : Task.EAsync IO.Error Unit :=
@@ -8495,7 +8509,7 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
     let submit : ProcessSpawnSubmit ← table.atomically do
       let t ← get
       if t.stopped then
-        return .refused (.userError "Io: the libuv loop has been stopped")
+        return .refused stoppedLoopError
       if ← owner.isSet then
         return .cancelled
       let entry : Parked :=
@@ -8663,7 +8677,7 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
     let submit : ProcessSpawnSubmit ← table.atomically do
       let t ← get
       if t.stopped then
-        return .refused (.userError "Io: the libuv loop has been stopped")
+        return .refused stoppedLoopError
       if ← owner.isSet then
         return .cancelled
       let entry : Parked :=
@@ -8746,14 +8760,19 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
                 k (.error (.userError spawnPinnedMismatchedCompletionMessage)) ctx'
             | .error e => k (.error e) ctx') ctx⟩
 
-/-- The affinity no-carrier refusal voice for self-stdio adoption. Byte-identical to `affinityNoCarrierMessage`
-(`LeanIn/Runtime/Io.lean:8944`), which is declared later in this file and outside the owned spawn-adoption region,
-so this constant is duplicated here to keep the declaration order. The two must stay identical: `isAffinityNoCarrier`
-matches on message text and the self-stdio refusal keeps the affinity voice. -/
-private def selfStdioNoCarrierMessage : String := "Io: the calling thread owns no carrier loop"
+/-- The refusal self-stdio adoption reports when the calling thread owns no registered carrier loop. It has its
+own voice distinct from `affinityNoCarrierMessage`; `isAffinityNoCarrier` accepts both so callers that classify
+adoption refusals keep the same predicate. -/
+def selfStdioNoCarrierMessage : String :=
+  "Io.selfStdio: adoption requires the calling thread's registered carrier loop; the thread owns none; run inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)"
 
 /-- The `IO.Error` form of `selfStdioNoCarrierMessage`. -/
-private def selfStdioNoCarrierError : IO.Error := .userError selfStdioNoCarrierMessage
+def selfStdioNoCarrierError : IO.Error := .userError selfStdioNoCarrierMessage
+
+/-- The refusal self-stdio adoption reports when the standard descriptor could not be duplicated. `fd` is the
+standard descriptor and `e` the native duplicate failure; the real descriptor was left untouched. -/
+def selfStdioDuplicateMessage (fd : Nat) (e : String) : String :=
+  s!"Io.selfStdio: could not duplicate standard descriptor {fd} for adoption: {e}; the descriptor was left untouched; run adoption where standard descriptors can be duplicated"
 
 /-- Duplicate standard descriptor `fd` for adoption. The exported shim function raises a native duplicate
 failure as an `IO.Error`; the returned descriptor is the only one the adoption owns and the original descriptor
@@ -8790,8 +8809,8 @@ private initialize selfStderrCell : Std.Mutex (Option Conn) ← Std.Mutex.new no
 /-- **Adopt one standard descriptor on the calling thread's own carrier loop.** Internal runtime plumbing used by
 the public self-stdio surface in `LeanIn.Runtime` (`LeanIn/Runtime/Net.lean`); not a supported consumer entry
 and has no stability promise. The first call resolves
-`currentCarrierLoop?`; a thread with no carrier loop receives the affinity no-carrier refusal and nothing is
-duplicated or adopted. Otherwise the real descriptor is duplicated through `npUvStdioDup` and only the
+`currentCarrierLoop?`; a thread with no carrier loop receives the self-stdio adoption no-carrier refusal (still
+matched by `isAffinityNoCarrier`) and nothing is duplicated or adopted. Otherwise the real descriptor is duplicated through `npUvStdioDup` and only the
 duplicate is handed to `adoptPipe`, which adopts it as a connection on that loop through the existing
 `SUB_PIPE_OPEN` path. The cell stores the returned connection; every later call returns the stored connection
 without a further duplicate or adoption.
@@ -8822,8 +8841,7 @@ private def adoptSelfStdio (fd : UInt32) (cell : Std.Mutex (Option Conn)) :
             pure (.error e)
         match dupResult with
         | .error e =>
-            k (.error (.userError
-              s!"Io.selfStdio: could not duplicate standard descriptor {fd}: {e}")) ctx
+            k (.error (.userError (selfStdioDuplicateMessage fd.toNat (toString e)))) ctx
         | .ok dup =>
             (adoptPipe dup loop).step (fun r ctx' => do
               match r with
@@ -9385,10 +9403,11 @@ def affinityNoCarrierMessage : String := "Io: the calling thread owns no carrier
 /-- The `IO.Error` form of `affinityNoCarrierMessage`. -/
 def affinityNoCarrierError : IO.Error := .userError affinityNoCarrierMessage
 
-/-- Whether `e` is the no-carrier refusal. -/
+/-- Whether `e` is a no-carrier refusal: either the affinity verb's voice or the distinct self-stdio adoption
+voice. -/
 def isAffinityNoCarrier (e : IO.Error) : Bool :=
   match e with
-  | .userError m => m == affinityNoCarrierMessage
+  | .userError m => m == affinityNoCarrierMessage || m == selfStdioNoCarrierMessage
   | _ => false
 
 /-- **CPU affinity unavailable.** The refusal the affinity operations report when the platform cannot set or

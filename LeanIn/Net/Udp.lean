@@ -83,10 +83,9 @@ private def busyError : IO.Error :=
 /-- Whether a runtime failure is the owning loop's terminal state rather than a failed operation: the loop was
 released, stopped, or aborted the parked operation. `recvFrom` reports that terminal state as `none`. -/
 private def udpTerminal (e : IO.Error) : Bool :=
-  Runtime.Io.isLoopGone e ||
+  Runtime.Io.isLoopGone e || Runtime.Io.isStoppedLoop e ||
     match e with
     | .userError m =>
-        m == "Io: the libuv loop has been stopped" ||
         m == "Io: the loop aborted an operation that was parked"
     | _ => false
 

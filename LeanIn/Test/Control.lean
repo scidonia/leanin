@@ -16,6 +16,7 @@ public import LeanIn.Test.Machines
 public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
+public import LeanIn.Net.Pipe
 public import LeanIn.Net.Tcp
 public import LeanIn.Net.Udp
 public import LeanIn.Net.Process
@@ -18009,6 +18010,269 @@ private def refusalRM5 : IO UInt32 := do
     s!"|placeOnResumedOnOwner={if placeResumedOwnerBool then "yes" else "no"}")
   return 0
 
+/-- Escape-safe yes/no text for a named-field refusal record. -/
+private def refusalYesNo (b : Bool) : String := if b then "yes" else "no"
+
+private def refusalOptU64 : Option UInt64 → String
+  | some v => toString v
+  | none => "none"
+
+private def refusalErrorText : IO.Error → String
+  | .userError m => m
+  | other => toString other
+
+private def refusalOutcomeText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => refusalErrorText e
+
+private def refusalUnitOutcome : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error _ => "refused"
+
+private def refusalPrintLine (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def refusalMainCtx : IO Task.Ctx := do
+  let cancel ← Task.Cancel.new
+  pure (Task.Ctx.unbound cancel (fun _ => pure ()))
+
+private def refusalOldAffinityVoice : String :=
+  "Io: the calling thread owns no carrier loop"
+
+private def refusalOldStoppedLoopVoice : String :=
+  "Io: the libuv loop has been stopped"
+
+private def refusalOldNestedWithCarrierLoopVoice : String :=
+  "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn"
+
+/-- **RM3 — self-stdio adoption entry refusal (no carrier loop) with affinity control.** Steps public
+`Runtime.selfStdout`/`selfStdin`/`selfStderr` on the main thread, which owns no carrier loop, records the refusal
+and the `isAffinityNoCarrier` predicate, calls the public affinity verb on the same thread as the unchanged
+affinity-voice control, then adopts `Runtime.selfStdout` twice under `withCarrierLoop`/`runOn` and closes the
+duplicate cleanly. Prints one named-field refusal record. -/
+private def refusalRM3 : IO UInt32 := do
+  let ctx ← refusalMainCtx
+  let stdoutRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStdout
+  let stdinRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStdin
+  let stderrRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStderr
+  let affinityRes : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.Io.setCarrierAffinity [0]
+      pure (.ok ())
+    catch err => pure (.error err)
+  let stdoutKind := match stdoutRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stdoutMsg := match stdoutRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stdoutAff := match stdoutRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let stdinKind := match stdinRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stdinMsg := match stdinRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stdinAff := match stdinRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let stderrKind := match stderrRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stderrMsg := match stderrRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stderrAff := match stderrRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let affinityKind := match affinityRes with
+    | .ok () => "ok"
+    | .error err => parkedLaneIOErrorKind err
+  let affinityMsg := refusalOutcomeText affinityRes
+  let affinityIs := match affinityRes with
+    | .error err => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | .ok () => "no"
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let adoptProg : LeanIn.Task.EAsync IO.Error (Option UInt64 × Option UInt64 × String) := do
+    let first ← LeanIn.Runtime.selfStdout
+    let firstCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? first)
+    let second ← LeanIn.Runtime.selfStdout
+    let secondCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? second)
+    let closeOutcome : String ←
+      try
+        let _ ← LeanIn.Runtime.Io.closeWait first
+        pure "ok"
+      catch err => pure s!"failed:{refusalField (refusalErrorText err)}"
+    pure (firstCtx, secondCtx, closeOutcome)
+  let adoption : Except IO.Error (UInt64 × Option UInt64 × Option UInt64 × String) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let res ← LeanIn.Runtime.runOn lp e adoptProg
+        match res with
+        | .ok (firstCtx, secondCtx, closeOutcome) =>
+            pure (.ok (lp.nativeHandle, firstCtx, secondCtx, closeOutcome))
+        | .error err => pure (.error err)
+    catch err => pure (.error err)
+  let (adoptOutcome, adoptMsg, adoptAff, loopCtx, firstCtx, secondCtx, sameCtx, ctxMatches, closeText) :=
+    match adoption with
+    | .ok (loopHandle, firstCtx, secondCtx, closeOutcome) =>
+        let fc := refusalOptU64 firstCtx
+        let sc := refusalOptU64 secondCtx
+        let same := firstCtx.isSome && firstCtx == secondCtx
+        let matchesLoop := firstCtx == some loopHandle
+        ("adopted", "-", "no", toString loopHandle, fc, sc,
+         refusalYesNo same, refusalYesNo matchesLoop, closeOutcome)
+    | .error err =>
+        ("failed", refusalErrorText err,
+         refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err),
+         "none", "none", "none", "no", "no", "-")
+  let oldAdoptionVoice := refusalOldAffinityVoice
+  let newAdoptionVoice := stdoutMsg
+  refusalPrintLine (s!"record:refusal|case=RM3" ++
+    s!"|stdoutKind={stdoutKind}|stdoutMessage={refusalField stdoutMsg}|stdoutIsAffinityNoCarrier={stdoutAff}" ++
+    s!"|stdinKind={stdinKind}|stdinMessage={refusalField stdinMsg}|stdinIsAffinityNoCarrier={stdinAff}" ++
+    s!"|stderrKind={stderrKind}|stderrMessage={refusalField stderrMsg}|stderrIsAffinityNoCarrier={stderrAff}" ++
+    s!"|affinityKind={affinityKind}|affinityMessage={refusalField affinityMsg}" ++
+    s!"|affinityIsAffinityNoCarrier={affinityIs}" ++
+    s!"|affinityConstant={refusalField LeanIn.Runtime.Io.affinityNoCarrierMessage}" ++
+    s!"|adoptionOutcome={adoptOutcome}|adoptionMessage={refusalField adoptMsg}" ++
+    s!"|adoptionIsAffinityNoCarrier={adoptAff}" ++
+    s!"|loopContext={loopCtx}|adoptionFirstContext={firstCtx}|adoptionSecondContext={secondCtx}" ++
+    s!"|adoptionSameContext={sameCtx}|adoptionContextMatchesLoop={ctxMatches}" ++
+    s!"|adoptionCloseOutcome={refusalField closeText}" ++
+    s!"|newAdoptionVoice={refusalField newAdoptionVoice}" ++
+    s!"|oldAdoptionVoice={refusalField oldAdoptionVoice}" ++
+    s!"|oldEqualsAffinity={refusalYesNo (oldAdoptionVoice == LeanIn.Runtime.Io.affinityNoCarrierMessage)}" ++
+    s!"|newDiffersFromOld={refusalYesNo (newAdoptionVoice != oldAdoptionVoice)}")
+  return 0
+
+private def refusalStdoutWrite (text : String) : LeanIn.Task.EAsync IO.Error Unit := do
+  let conn ← LeanIn.Runtime.selfStdout
+  let _ ← LeanIn.Net.Pipe.connectedStream.write conn text.toUTF8
+  pure ()
+
+/-- **RM4 plain — a post-return write on a plain-run adopted connection.** Runs two sequential plain
+`Runtime.run e` calls adopting `Runtime.selfStdout`: the first writes `P1\n`, the second writes `P2\n` and is
+refused. Prints one named-field refusal record. -/
+private def refusalRM4Plain : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let first : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (refusalStdoutWrite "P1\n")
+    catch err => pure (.error err)
+  let second : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (refusalStdoutWrite "P2\n")
+    catch err => pure (.error err)
+  let secondKind := match second with
+    | .ok () => "ok"
+    | .error err => parkedLaneIOErrorKind err
+  let secondMsg := refusalOutcomeText second
+  let secondIsStopped := match second with
+    | .error err => refusalYesNo (LeanIn.Runtime.Io.isStoppedLoop err)
+    | .ok () => "no"
+  let oldVoice := refusalOldStoppedLoopVoice
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=plain" ++
+    s!"|firstOutcome={refusalUnitOutcome first}|firstMessage={refusalField (refusalOutcomeText first)}" ++
+    s!"|secondOutcome={refusalUnitOutcome second}|secondMessage={refusalField secondMsg}" ++
+    s!"|secondKind={secondKind}|secondIsStoppedLoop={secondIsStopped}" ++
+    s!"|newStoppedVoice={refusalField secondMsg}|oldStoppedVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (secondMsg != oldVoice)}")
+  return 0
+
+/-- **RM4 carrier — two sequential writes on one carrier loop.** Runs `withCarrierLoop` with two sequential
+`runOn lp e` calls adopting `Runtime.selfStdout` and writing `C1\n` then `C2\n`. Prints one named-field refusal
+record. -/
+private def refusalRM4Carrier : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let result : Except IO.Error (Except IO.Error Unit × Except IO.Error Unit) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let r1 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (refusalStdoutWrite "C1\n")
+          catch err => pure (.error err)
+        let r2 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (refusalStdoutWrite "C2\n")
+          catch err => pure (.error err)
+        pure (.ok (r1, r2))
+    catch err => pure (.error err)
+  match result with
+  | .ok (r1, r2) =>
+      refusalPrintLine (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome={refusalUnitOutcome r1}|firstMessage={refusalField (refusalOutcomeText r1)}" ++
+        s!"|secondOutcome={refusalUnitOutcome r2}|secondMessage={refusalField (refusalOutcomeText r2)}")
+  | .error err =>
+      let msg := refusalField (refusalErrorText err)
+      refusalPrintLine (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome=failed|firstMessage={msg}" ++
+        s!"|secondOutcome=failed|secondMessage={msg}")
+  return 0
+
+/-- **RM4 nested — a nested `withCarrierLoop` call.** Inside one carrier loop, calls `withCarrierLoop` again and
+records the refusal. Prints one named-field refusal record. -/
+private def refusalRM4Nested : IO UInt32 := do
+  let result : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun _ => do
+        let inner : Except IO.Error Unit ←
+          try
+            LeanIn.Runtime.withCarrierLoop fun _ => pure ()
+            pure (.ok ())
+          catch err => pure (.error err)
+        pure inner
+    catch err => pure (.error err)
+  let (kind, msg) := match result with
+    | .ok () => ("ok", "-")
+    | .error err => (parkedLaneIOErrorKind err, refusalErrorText err)
+  let oldVoice := refusalOldNestedWithCarrierLoopVoice
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=nested|kind={kind}" ++
+    s!"|message={refusalField msg}" ++
+    s!"|oldNestedVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (msg != oldVoice)}")
+  return 0
+
+/-- **RM4 drive — a non-owner drive refusal.** A loop is created unbound, bound and bootstrapped by a worker
+thread, and the main thread calls public `CarrierLoop.driveOnce` while that worker waits on a detach gate.
+Prints one named-field refusal record with the owner and caller thread ids. -/
+private def refusalRM4Drive : IO UInt32 := do
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.newUnbound
+  let ownerIdP ← (IO.Promise.new : IO (IO.Promise Nat))
+  let attached ← refusalEventNew
+  let detach ← refusalEventNew
+  let worker ← IO.asTask (do
+    LeanIn.Runtime.Io.CarrierLoop.bindOwner lp
+    LeanIn.Runtime.Io.CarrierLoop.bootstrap lp
+    let tid := (← IO.getTID).toNat
+    IO.Promise.resolve tid ownerIdP
+    refusalEventSignal attached
+    refusalEventWait detach
+    LeanIn.Runtime.Io.CarrierLoop.shutdownAndFree lp) _root_.Task.Priority.dedicated
+  refusalEventWait attached
+  let ownerTid ← match ← IO.wait ownerIdP.result? with
+    | some tid => pure tid
+    | none => throw (IO.userError "RM4 drive: owner thread did not report its thread id")
+  let hereTid := (← IO.getTID).toNat
+  let driveRes : Except IO.Error Bool ←
+    try
+      let _ ← LeanIn.Runtime.Io.CarrierLoop.driveOnce lp true
+      pure (.ok true)
+    catch err => pure (.error err)
+  refusalEventSignal detach
+  let _ ← IO.wait worker
+  let (kind, msg) := match driveRes with
+    | .ok _ => ("ok", "-")
+    | .error err => (parkedLaneIOErrorKind err, refusalErrorText err)
+  let oldVoice := s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({ownerTid}), not {hereTid}"
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=drive|kind={kind}" ++
+    s!"|message={refusalField msg}|ownerTid={ownerTid}|hereTid={hereTid}" ++
+    s!"|oldOwnerVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (msg != oldVoice)}")
+  return 0
+
 /-- **RM2 — stable-voice message table.** Prints one `record:refusal` row per concrete MT01–MT26
 instantiation, with the production new message, its recorded old voice, the definition site of the public
 constant or builder, and the unchanged marker. -/
@@ -18098,22 +18362,34 @@ private def refusalTable : IO UInt32 := do
       s!"|controlSite={controlSite}|unchanged={unchanged}")
   return 0
 
-/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM5|table>` prints the named-field
-refusal records for the requested case; `RM2` is an alias for `table`. -/
+/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM2|RM3|RM4|RM5|table>` prints the
+named-field refusal records for the requested case; `RM4` takes a `plain`, `carrier`, `nested` or `drive` leg,
+and `RM2` is an alias for `table`. -/
 private def refusalMessageMode (args : List String) : IO UInt32 := do
   match args with
   | "RM1" :: _ => refusalRM1
   | "RM5" :: _ => refusalRM5
+  | "RM3" :: _ => refusalRM3
+  | "RM4" :: rest =>
+      match rest with
+      | "plain" :: _ => refusalRM4Plain
+      | "carrier" :: _ => refusalRM4Carrier
+      | "nested" :: _ => refusalRM4Nested
+      | "drive" :: _ => refusalRM4Drive
+      | _ =>
+          IO.eprintln "controls --refusal-message RM4 takes plain, carrier, nested or drive"
+          return 2
   | "RM2" :: _ => refusalTable
   | "table" :: _ => refusalTable
   | _ =>
-      IO.eprintln "controls --refusal-message takes RM1, RM2, RM5 or table"
+      IO.eprintln "controls --refusal-message takes RM1, RM2, RM3, RM4, RM5 or table"
       return 2
 
 /-- Entry point for `controls --refusal-message <case|table>`, keeping the standard controls baseline
 header before the observation. -/
 def refusalMessageRun (args : List String) : IO UInt32 := do
   IO.println "controls for the bridge axioms"
+  (← IO.getStdout).flush
   refusalMessageMode args
 
 /-- Run every control that can be run, or one executor scenario when named. -/

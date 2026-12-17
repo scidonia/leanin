@@ -36,7 +36,7 @@ cd "$repo_root" || {
 readonly WATCHDOG="${LEANIN_WATCHDOG:-120}"
 readonly EXE=".lake/build/bin/selfStdioLineTest"
 readonly scenario="${1:-}"
-readonly EXPECTED_LOOP_STOPPED_VOICE='Io: the libuv loop has been stopped'
+readonly EXPECTED_LOOP_STOPPED_VOICE='Io: the handle'\''s carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop'
 readonly DELIMITER_DECISION='strip-lf-and-one-cr'
 
 setup_error() {
