@@ -51,6 +51,98 @@ Numeric fields are decimal; `dataHex` is lower-case hexadecimal of the bytes the
 
 The intended boundary is established at the S1 change.
 
+## S2 scenarios PR-b through PR-f
+
+The S2 scenarios exercise the public machine-awaitable receive surface on `LeanIn.Runtime.PinnedConn`: the per-call control record `PinnedRecvControls` (`size`, `deadline`, `stop`) and `PinnedConn.recvWith? (pc : PinnedConn) (clock : Clock) (controls : PinnedRecvControls := {}) : Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))`. Each scenario prints one `record:pinnedRecv|case=<id>|...|done=1` line; the shell rejects a missing, repeated, extra or malformed record or field, validates every numeric field, checks affirmative controls before absence assertions, and binds every comparison to a named field. Numeric fields are decimal; `*Hex` fields are lower-case hexadecimal paired with their `*Len` field; `*Class` is `data` (`some (some bytes)`), `eof` (`some none`), `none` (outer `none`), or `error` with its typed `*ErrKind` constructor (`cancelled`, `closed`, `deadline`, `io`, ...). All S2 scenarios use an in-process local loopback TCP fixture (`tests/pinned-recv/PR-bf-peer.c`) on `127.0.0.1` only, explicit condition-variable completion events, and real `Runtime.HarnessClock` values; no live clock, external network, private field, internal table or test-only hook is reached. A watchdog only bounds a hang and is never the `Then`.
+
+### Common S2 base observation — new surface at `94604e0`
+
+The nominated pre-S2 base is the S1 commit `94604e0` (`94604e0f4e917640f3ebd6f068e0930affeb6180`). In an isolated throwaway archive copy of that revision the public-import/elaboration probe and the exact-name search detector establish both roles, with the equivalent-exposure check beside them:
+
+- *Absence evidence.* The exact-name search over `LeanIn/` finds zero occurrences of `PinnedRecvControls` and zero occurrences of `PinnedConn.recvWith?` (grep exit 1 for each), and the elaboration probe importing `LeanIn.Runtime.Net` and naming `LeanIn.Runtime.PinnedRecvControls` and `LeanIn.Runtime.PinnedConn.recvWith?` (`tests/pinned-recv/PR-bf-base-probe.lean`) fails with `error(lean.unknownIdentifier): Unknown identifier 'LeanIn.Runtime.PinnedRecvControls'` and `Unknown constant 'LeanIn.Runtime.PinnedConn.recvWith?'` (exit 1). The only `recvWith` names in `LeanIn/` at base are `Io.recvWithdrawable`.
+- *Detector-validity control.* On the same base revision, the same search finds `PinnedConn.recv?` (10 matches), `PinnedConn.recvTimeout` (4) and `PinnedConn.recvTimeoutAfterSubmit` (1), and the same public import/compile probe naming those three (`tests/pinned-recv/PR-bf-base-control.lean`) resolves all three signatures and exits `0`: each returns `Pinned (Option (Option ByteArray))`. This control is on the same detector the absence evidence used and carries the separate control role; it does not itself establish absence.
+- *Equivalent exposure check.* At base, `PinnedConn.recv?`, `PinnedConn.recvTimeout` and `PinnedConn.recvTimeoutAfterSubmit` are `Pinned`-monad operations (not machine-awaitable `Task.EAsync`) and expose no per-call caller stop plus per-call deadline control: `recv?` races owner close rather than a caller `Task.Task Unit`, `recvTimeout` has no caller stop, and `recvTimeoutAfterSubmit` has no caller stop. No public `PinnedConn` declaration returns `Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))` with per-call deadline and stop controls. The intended boundary is established at S2 and is pinned green on the S2 bytes with no reconstructed cut or waiver.
+
+### PR-b — machine-op data, short read, clean EOF and typed transport failure through compiled pinned-body await
+
+**Actor.** A public Lean caller in the temporary `PR-bf-caller` executable, running a compiled pinned-body machine whose carried connection parameter is `PinnedConn` on a carrier loop, served through the public `Runtime.serveGroupCarriers` route with one local loopback client peer on `127.0.0.1` only.
+
+**Boundary.** Public `PinnedConn.recvWith?` awaited inside the compiled pinned body as `await (LeanIn.Async.awaitOp push (PinnedConn.recvWith? pc clock controls))`, lowered through `PinnedConnRoute.awaitOp` on the connection owner lane, inside `(PinnedConn.route pc).run`.
+
+**Given.** One fresh carrier loop/executor and owner-lane connection with a real `Runtime.HarnessClock`; one local loopback peer with synchronized episodes; records of the handler's owner thread identity (`ownerTid`), the executor worker-0 carrier identity (`metric0Tid`), and each resumed continuation's thread identity.
+
+**When.** In separate synchronized episodes the peer (1) sends a short payload (`prb-short`, 9 bytes) for a requested size of 64, (2) shuts down its write side for a clean EOF, and (3) aborts the connection with no data in flight (`SO_LINGER` reset). Each episode counts every continuation call and records its result; episode 1 also sends late data after completion.
+
+**Then.** Episode 1 completes once as `.ok (some (some bytes))` with the peer's exact payload and `len < size` (no hidden retry or accumulation); episode 2 completes once as `.ok (some none)`; episode 3 completes once as `.error (.io detail)` with a non-empty carrier description (`errKind = io`, `errDetailLen > 0`). The resumed continuation's thread identity equals the connection owner lane's recorded identity (`resumeTidN = ownerTid = metric0Tid`) in every episode, and each continuation count is one after the late peer data. The affirmative data and EOF fields are checked before the duplicate-result assertions.
+
+**Reachability / Base observation.** `new surface` at `94604e0`: the common S2 absence evidence (`PR-bf-base-probe.lean` failing unknown identifier for `PinnedRecvControls`/`PinnedConn.recvWith?`, zero exact-name grep hits), detector-validity control on existing `PinnedConn.recv?`/`recvTimeout`/`recvTimeoutAfterSubmit` (`PR-bf-base-control.lean`, exit 0), and equivalent-exposure check above.
+
+**Mock/fake shape.** Real local loopback TCP peer and harness clock; explicit condition-variable readiness/completion cells; no live clock or non-loopback address. A watchdog only bounds a hang.
+
+### PR-c — per-call deadline: swept and scheduled branches identical, and no-deadline arms no timer
+
+**Actor.** A public Lean caller in the temporary `PR-bf-caller` executable on an owner carrier-loop connection, exercising `PinnedConn.recvWith?` through its public machine-op/monadic boundary with both the swept and scheduled clock branches.
+
+**Boundary.** Public `PinnedConn.recvWith? pc clock controls` with `controls.deadline = some d` and `controls.stop = none`, plus a separate `deadline = none` episode, over local loopback connections on fresh owner carrier-loop routes. For the swept branch the supplied clock has `swept = true` and the read uses the carrier loop's swept stall slot under a `Runtime.HarnessClock` installed on the loop wheel; for the scheduled branch `swept = false` and the read uses `Io.recvTimeoutWithdrawable` with `clock.scheduleCancel` on the harness clock.
+
+**Given.** Fresh loop/connection and harness clock for each branch with no live clock; a scripted loopback peer; `HarnessClock.pending` and settlement counts captured before and after completion; a fresh clock/loop reserved for the `deadline = none` timer-absence control.
+
+**When.** For each branch, in separate synchronized connections the peer drives (1) data before expiry, (2) clean EOF before expiry, and (3) silence until the harness wheel/timer reaches `d`; after the stall episode the peer sends late data and the harness is advanced again over a marker. The `deadline = none` arm completes one data read and records pending while parked and after completion.
+
+**Then.** The swept and scheduled branches produce identical observable classifications and settlement counts for data (`some (some bytes)`), EOF (`some none`) and stall expiry (outer `none`, once); stall expiry is never `.deadline`, and a later advance and late payload leave the count at one. Every branch returns `HarnessClock.pending` to `0` after completion (the losing timer/stall marker is retired). With `deadline = none` the pending count is `0` while parked and after completion; the same-run affirmative control shows the pending detector non-zero while the scheduled deadline is armed (`scDataPendArmed > 0`, `scStallPendArmed > 0`). No branch leaves an accepted read or cell unsettled.
+
+**Reachability / Base observation.** `new surface` at `94604e0`: common S2 absence evidence, detector-validity control, and equivalent-exposure check above; the existing `Io.recvTimeoutWithdrawable`/`Io.recvStallWithdrawable` seams are the same-run controls for the branch behavior, not the absence evidence.
+
+**Mock/fake shape.** Local loopback peer plus real `Runtime.HarnessClock` values with `swept := true` and `swept := false`; deterministic wheel/timer advance and explicit completion barriers; no live clock or network.
+
+### PR-d — caller stop arm `Task.Task Unit` on ready and parked paths
+
+**Actor.** A public Lean caller in the temporary `PR-bf-caller` executable, using a caller-owned `Task.Task Unit` stop handle (cell plus token) against `PinnedConn.recvWith?` on an owner carrier-loop loopback connection, with stop firing from another thread and from the same synchronized caller.
+
+**Boundary.** Public `PinnedConn.recvWith? pc clock { controls with stop := some stop }` on the owner lane; the caller's stop handle is `Task.Task.mk stopCell stopToken`, and firing is observed through both public surfaces: `Task.Task.cancel stop push ()` (sets/drains the token and resolves the cell) and direct `Join.resolveFirst stop.cell push ()` without setting the token.
+
+**Given.** Fresh stop cell/token and connection per episode; loopback peer initially silent then driven to send late data; a harness clock, `HarnessClock.pending` and `Join.waiterCount stop.cell` captured before and after firing; one ready-fire episode, one parked-token episode, one parked direct-cell episode, and one read-win episode whose stop is fired afterward through both token and cell.
+
+**When.** (1) Parked token firing from the caller thread: `Task.Task.cancel stop push ()` is invoked while the receive is parked and the markers are read immediately when it returns. (2) Parked direct-cell firing: `Join.resolveFirst stop.cell push ()` is invoked with the token left unset. (3) Ready firing: stop is fired before `recvWith?` is invoked. (4) Read-win: peer data completes the receive first, then stop is fired through both token and cell.
+
+**Then.** Token firing returns only after the accepted read's ticket and timer are cleaned up and the single `.error .cancelled` settlement is committed/queued: immediately after `Task.Task.cancel` returns `Join.waiterCount stop.cell = 0` and `HarnessClock.pending = 0`, the result is typed `.error .cancelled` once (`tokCount = 1`), and late data plus a later advance leave the count at one. Direct cell resolution yields the same typed `.cancelled` once with `cellTokenUnset = 1`, zero waiter count and zero pending. Ready firing returns `.error .cancelled` once with no read submitted and no observer left (`readyPendArmed = 0`, `readyWaiterArmed = 0`, `readyWaiterDone = 0`, `readyPendDone = 0`). After a read win, the data result arrives once, `Join.waiterCount stop.cell = 0`, the losing timer is retired (`rwPendAfter = 0`), and firing stop through both token and cell afterward leaves the count at one. Each episode asserts the affirmative armed waiter/timer controls before firing.
+
+**Reachability / Base observation.** `new surface` at `94604e0`: common S2 absence evidence, detector-validity control, and equivalent-exposure check above; the existing `Task.Task Unit` stop-handle behavior at `PinnedConn.recv?` is a same-run affirmative control that the stop-cell waiter observer can be populated, not evidence for the new API's absence.
+
+**Mock/fake shape.** Local loopback peer, harness clock/timer counter, explicit barriers and a dedicated stop-firing task where needed; no live clock or network.
+
+### PR-e — owner executor close: `.closed`, cleanup once, and preserved compiled-route abort
+
+**Actor.** A public Lean caller in the temporary `PR-bf-caller` executable on an owner carrier-loop connection, invoking `PinnedConn.recvWith?` through the public direct/monadic and route-run owner-lane paths, plus a compiled pinned-body machine control for the existing route closed-abort behavior.
+
+**Boundary.** Public `PinnedConn.recvWith?` awaited directly/monadically on the owner lane (including an owner-lane `PinnedConn.route.run` step) with a local loopback connection; the close event is produced by the public owner-executor close path `Sched.Executor.stop`; a compiled pinned-body `PinnedConnRoute.awaitOp` control is driven for the existing route closed-abort semantics.
+
+**Given.** A fresh owner connection/executor per episode with a harness clock and optional stop/deadline controls; a synchronized close barrier; records for result classification/count, timer pending, stop waiter count, and the route's outer closed settlement. The ready episode takes the owner close before registration; the parked episode has a parked read with deadline and stop armed so multiple losers exist; the route-run episode steps `recvWith?` directly inside `route.run`; the compiled episode awaits through `route.awaitOp` and records the abort destination.
+
+**When.** (1) The owner executor is stopped before the direct call registers, then equal `recvWith?` is stepped on the owner-lane context. (2) The owner executor is stopped while a direct/monadic receive is parked with deadline and stop armed. (3) The same operation is stepped inside an owner-lane `route.run` step while the owner closes. (4) The same operation is awaited by a compiled pinned-body machine through `route.awaitOp` while the owner closes.
+
+**Then.** On the direct/monadic and route-run paths the operation's own arbitration returns typed `.error .closed` exactly once on both ready and parked paths; on the parked path the read ticket is withdrawn, timer retired and stop observer detached (`parkedPendAfter = 0`, `parkedWaiterAfter = 0`), and a later stop or late peer completion produces no second result (`parkedCountAfterLate = 1`). The route-run step observes the operation's `.error .closed` once while the route's outer settlement is the typed `userError` closed error with a non-empty detail. The compiled pinned-body control preserves the existing `PinnedConnRoute.awaitOp` closed abort: the abort destination runs once with the typed route closed error, the machine body is not resumed (`abortResumeCount = 0`), and the route body reports its closed settlement; no `.cancelled` or `.io` replaces `.closed`, and no double settlement occurs.
+
+**Reachability / Base observation.** `new surface` at `94604e0`: common S2 absence evidence, detector-validity control, and equivalent-exposure check above; the existing compiled-route closed behavior is preserved under the same-run compiled control and cited by `tests/machine-await-contract.sh MA8`/MA10/MA11.
+
+**Mock/fake shape.** Local loopback peer, owner executor close barrier, harness clock, explicit stop/cancel cells; no live clock or network. A watchdog only bounds a hang.
+
+### PR-f — typed expiry preservation and retained PinnedConn APIs
+
+**Actor.** A public Lean caller in the temporary `PR-bf-caller` executable driving both the existing typed TCP/pinned-client deadline path and the new `PinnedConn.recvWith?` path against the same silent local loopback peer under a harness clock.
+
+**Boundary.** Public `Tcp.PinnedClient.connect`/`Tcp.PinnedClient.recv?` (the existing typed idle-deadline path) and public `PinnedConn.recvWith?` on separate fresh connections to the same silent loopback peer, plus the existing public `PinnedConn.recv?`, `PinnedConn.recvTimeout` and `PinnedConn.recvTimeoutAfterSubmit` operations on a retained connection.
+
+**Given.** One local loopback peer that accepts connections and stays silent; a harness clock driving deadlines on the carrier loop; separate connections for the typed path, the new receive's deadline/data/EOF/transport-failure/stop/close outcomes, and the retained operations; records binding each result's constructor name (`*Class`/`*ErrKind`), not printed message text.
+
+**When.** The caller arms `Tcp.PinnedClient.recv?` with an idle deadline on the silent peer and advances the harness to expiry; it arms `PinnedConn.recvWith?` with a per-call deadline on the same silent peer/clock and advances to expiry; it exercises data, clean EOF, transport reset, caller stop, and owner close on the new receive; and it runs retained `PinnedConn.recv?` (data), `PinnedConn.recvTimeout` (expiry) and `PinnedConn.recvTimeoutAfterSubmit` (expiry) checks.
+
+**Then.** The existing typed path reports typed `.error .deadline` (`typedClass = error`, `typedErrKind = deadline`), while `PinnedConn.recvWith?` reports outer `.ok none` on the same silent peer/clock (`newDeadlineClass = none`, `newDeadlineErrKind = none`, count one). `PinnedConn.recvWith?` preserves the Option shape (`newDataClass = data` with the peer bytes, `newEofClass = eof`, outer `none` for deadline) and typed `.cancelled`/`.closed`/`.io` constructors with a non-empty `.io` description (`newErrErrDetailLen > 0`), each settled once. The retained `PinnedConn.recv?` returns the peer data, and `recvTimeout`/`recvTimeoutAfterSubmit` expiry map to `none`; existing `Io.connectPinnedChecked`/`classifyPinnedConnect` mapping to `ConnectFailure.timedOut` and the CS1 connect-budget `.deadline` route remain green and are cited in the verification record (`tests/clock-seam-contract.sh CS1`), as are `PRS1`, `RV2`–`RV5`, and `PL1`–`PL2`. No receive change collapses typed `.deadline` into the new receive's stall/none.
+
+**Reachability / Base observation.** `new surface` for `PinnedConn.recvWith?` at `94604e0` (common S2 absence evidence, detector-validity control, and equivalent-exposure check above); the existing typed `.deadline` routes are present-and-green controls at base, not new-surface rows.
+
+**Mock/fake shape.** Local loopback silent peer, harness clock, explicit completion barriers; no live clock or external network. Retained checks use their existing public fixtures; no private access.
+
 ## Command and exit status
 
 In a clean checkout run the setup step once; it resolves local dependencies and builds the executable the fixture links against, without `lake update` or manifest changes:
@@ -59,10 +151,15 @@ In a clean checkout run the setup step once; it resolves local dependencies and 
 nix develop -c lake build controls
 ```
 
-Then run the scenario:
+Then run a scenario:
 
 ```bash
 nix develop -c bash tests/pinned-recv-contract.sh PR-a
+nix develop -c bash tests/pinned-recv-contract.sh PR-b
+nix develop -c bash tests/pinned-recv-contract.sh PR-c
+nix develop -c bash tests/pinned-recv-contract.sh PR-d
+nix develop -c bash tests/pinned-recv-contract.sh PR-e
+nix develop -c bash tests/pinned-recv-contract.sh PR-f
 ```
 
 Exit status: `0` when the record and every assertion hold; `1` when the scenario's own `Then` does not hold; `2` on a setup condition before the assertion (build, compile, link, caller failure, watchdog or a missing, repeated, extra or malformed record or field).

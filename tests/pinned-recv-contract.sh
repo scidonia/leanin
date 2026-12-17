@@ -31,9 +31,9 @@ readonly watchdog="${LEANIN_PINNED_RECV_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_RECV_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  PR-a) ;;
+  PR-a | PR-b | PR-c | PR-d | PR-e | PR-f) ;;
   *)
-    printf 'setup error: usage: %s PR-a\n' "$0" >&2
+    printf 'setup error: usage: %s PR-a|PR-b|PR-c|PR-d|PR-e|PR-f\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -50,6 +50,13 @@ assertion_failed() {
   shift
   for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
   exit 1
+}
+
+assert_eq() {
+  local key="$1" want="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  [ "$got" = "$want" ] ||
+    assertion_failed "$what (field $key=$got, want $want)" "record=[$record]"
 }
 
 bounded_build() {
@@ -128,6 +135,419 @@ build_driver() {
   [ -x "$tmp/caller" ] || setup_error "the PR-a caller was not produced"
 }
 
+build_prbf_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/link.rsp" obj name
+  bounded_build lake build controls >"$tmp/build.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/build.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: nix develop -c lake build controls"
+  [ -f "$netuv_lib" ] ||
+    setup_error "missing socket shim archive: $netuv_lib" "run: nix develop -c lake build controls"
+  bounded_build cc -shared -fPIC -o "$loader_so" "$atomic_obj" "$netuv_lib" -luv \
+    >"$tmp/loader.log" 2>&1 ||
+    setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
+
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  for name in Runtime/Basic Runtime/Io Runtime/Multi Runtime/VM Runtime/Leaf Runtime/Clock \
+    Runtime/Time Runtime/Net Task/Basic Task/Send Task/Error Sched/Basic Sched/Executor; do
+    if ! grep -q "LeanIn/$name\.c\.o\.export" "$link"; then
+      obj="$repo_root/.lake/build/ir/LeanIn/$name.c.o.export"
+      [ -f "$obj" ] ||
+        setup_error "the $name object is absent from the link response and the build tree" "$obj"
+      printf '"%s"\n' "$obj" >>"$link"
+    fi
+  done
+
+  bounded_build cc -c -O2 -I"$(lean --print-prefix)/include" -o "$tmp/peer.o" \
+    tests/pinned-recv/PR-bf-peer.c >"$tmp/peer.log" 2>&1 ||
+    setup_error "the PR-bf loopback peer fixture did not compile" "$(tail -n 30 "$tmp/peer.log")"
+
+  bounded_build lake env lean --load-dynlib="$loader_so" --stdin -c "$tmp/PR-bf-caller.c" \
+    <tests/pinned-recv/PR-bf-caller.lean >"$tmp/lean.log" 2>&1 ||
+    setup_error "the PR-bf caller did not compile" "$(tail -n 60 "$tmp/lean.log")"
+  [ -s "$tmp/PR-bf-caller.c" ] || setup_error "the PR-bf caller produced no C output"
+  bounded_build lake env leanc -o "$tmp/caller" "$tmp/PR-bf-caller.c" "$tmp/peer.o" "@$link" \
+    >"$tmp/link.log" 2>&1 ||
+    setup_error "the PR-bf caller did not link" "$(tail -n 40 "$tmp/link.log")"
+  [ -x "$tmp/caller" ] || setup_error "the PR-bf caller was not produced"
+}
+
+run_prbf_scenario() {
+  timeout "$watchdog" "$tmp/caller" "$scenario" >"$tmp/run.log" 2>"$tmp/run.err"
+  local rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "the $scenario caller did not finish within ${watchdog}s" "$(tail -n 20 "$tmp/run.log")" "$(tail -n 20 "$tmp/run.err")"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    setup_error "the $scenario caller exited $rc before the scenario's assertion" \
+      "$(tail -n 30 "$tmp/run.log")" "$(tail -n 30 "$tmp/run.err")"
+  fi
+}
+
+# load_prbf_record <case-id> <expected-key>...: exactly one structured record for the case with the exact
+# expected keys in order; a missing, repeated, extra or malformed record or key is a setup error.
+load_prbf_record() {
+  local case_id="$1"
+  shift
+  local expected_keys=("$@")
+  local count token i key tok
+  count="$(grep -c "^record:pinnedRecv|case=$case_id|" "$tmp/run.log" || true)"
+  [ "$count" -eq 1 ] ||
+    setup_error "expected exactly one record:pinnedRecv|case=$case_id record, found $count" "$(cat "$tmp/run.log")"
+  record="$(grep "^record:pinnedRecv|case=$case_id|" "$tmp/run.log" | head -1)"
+  IFS='|' read -r -a tokens <<<"$record"
+  [ "${tokens[0]:-}" = "record:pinnedRecv" ] ||
+    setup_error "record does not begin with record:pinnedRecv" "record=[$record]"
+  [ "${tokens[1]:-}" = "case=$case_id" ] ||
+    setup_error "record does not carry case=$case_id" "record=[$record]"
+  [ "${#tokens[@]}" -eq "$((2 + ${#expected_keys[@]}))" ] ||
+    setup_error "record has ${#tokens[@]} members, expected $((2 + ${#expected_keys[@]}))" "record=[$record]"
+  for i in "${!expected_keys[@]}"; do
+    key="${expected_keys[$i]}"
+    tok="${tokens[$((i + 2))]}"
+    case "$tok" in
+      "$key="?*) ;;
+      *) setup_error "record member $((i + 2)) is not a nonempty $key field" "record=[$record]" ;;
+    esac
+  done
+}
+
+assert_key_nat() {
+  local key="$1"
+  is_nat "$(field "$record" "$key")" ||
+    setup_error "record field '$key' is not decimal" "record=[$record]"
+}
+
+assert_pr_b() {
+  local case_id="PR-b"
+  load_prbf_record "$case_id" ownerTid metric0Tid \
+    class0 hex0 len0 resumeCount0 resumeTid0 \
+    class1 resumeCount1 resumeTid1 \
+    class2 errKind2 errDetailLen2 resumeCount2 resumeTid2 \
+    dataSize done
+  local key
+  for key in ownerTid metric0Tid len0 resumeCount0 resumeTid0 resumeCount1 resumeTid1 \
+    errDetailLen2 resumeCount2 resumeTid2 dataSize done; do
+    assert_key_nat "$key"
+  done
+  local payload="prb-short" expected_hex expected_len
+  expected_hex="$(printf '%s' "$payload" | od -An -v -tx1 | tr -d ' \n')"
+  expected_len="${#payload}"
+  # Affirmative data and EOF fields first.
+  assert_eq class0 data "the short-read episode did not complete as data"
+  assert_eq dataSize 64 "the request size field is not the requested 64"
+  assert_eq len0 "$expected_len" "the data completion did not carry the peer's payload length"
+  assert_eq hex0 "$expected_hex" "the data completion did not carry the peer's payload bytes"
+  [ "$(field "$record" len0)" -lt "$(field "$record" dataSize)" ] ||
+    assertion_failed "the data completion was not a short read (len $(field "$record" len0), size $(field "$record" dataSize))" "record=[$record]"
+  assert_eq resumeCount0 1 "the data receive did not resume the caller exactly once"
+  assert_eq class1 eof "the clean EOF episode did not complete as EOF"
+  assert_eq resumeCount1 1 "the EOF receive did not resume the caller exactly once"
+  # Negative/transport episode.
+  assert_eq class2 error "the reset episode did not complete as an error"
+  assert_eq errKind2 io "the reset episode did not report the typed io error constructor"
+  [ "$(field "$record" errDetailLen2)" -gt 0 ] ||
+    assertion_failed "the transport error carried an empty carrier description (errDetailLen2=0)" "record=[$record]"
+  assert_eq resumeCount2 1 "the reset receive did not resume the caller exactly once"
+  # Owner-lane delivery identity in every episode.
+  assert_eq ownerTid "$(field "$record" metric0Tid)" "the handler did not run on the executor's worker 0 carrier"
+  assert_eq resumeTid0 "$(field "$record" ownerTid)" "the data continuation did not run on the connection owner lane"
+  assert_eq resumeTid1 "$(field "$record" ownerTid)" "the EOF continuation did not run on the connection owner lane"
+  assert_eq resumeTid2 "$(field "$record" ownerTid)" "the error continuation did not run on the connection owner lane"
+  assert_eq done 1 "the record did not complete"
+  printf 'pinned-recv-contract|PR-b|dataClass=%s|dataLen=%s|eofClass=%s|errKind=%s|resumeCounts=%s,%s,%s|ok=1\n' \
+    "$(field "$record" class0)" "$(field "$record" len0)" "$(field "$record" class1)" \
+    "$(field "$record" errKind2)" "$(field "$record" resumeCount0)" \
+    "$(field "$record" resumeCount1)" "$(field "$record" resumeCount2)"
+}
+
+assert_pr_c() {
+  local case_id="PR-c"
+  load_prbf_record "$case_id" \
+    swDataClass swDataHex swDataLen swDataCount swDataPendArmed swDataPendAfter \
+    swEofClass swEofCount swEofPendArmed swEofPendAfter \
+    swStallClass swStallCount swStallPendArmed swStallPendAfter swStallAfterLate \
+    scDataClass scDataHex scDataLen scDataCount scDataPendArmed scDataPendAfter \
+    scEofClass scEofCount scEofPendArmed scEofPendAfter \
+    scStallClass scStallCount scStallPendArmed scStallPendAfter scStallAfterLate \
+    ndDataClass ndDataHex ndDataLen ndDataCount ndDataPendArmed ndDataPendAfter \
+    done
+  local key
+  for key in swDataLen swDataCount swDataPendArmed swDataPendAfter \
+    swEofCount swEofPendArmed swEofPendAfter \
+    swStallCount swStallPendArmed swStallPendAfter swStallAfterLate \
+    scDataLen scDataCount scDataPendArmed scDataPendAfter \
+    scEofCount scEofPendArmed scEofPendAfter \
+    scStallCount scStallPendArmed scStallPendAfter scStallAfterLate \
+    ndDataLen ndDataCount ndDataPendArmed ndDataPendAfter done; do
+    assert_key_nat "$key"
+  done
+  local payload="prc-payload" expected_hex expected_len
+  expected_hex="$(printf '%s' "$payload" | od -An -v -tx1 | tr -d ' \n')"
+  expected_len="${#payload}"
+  # Affirmative completions first, on both branches and the no-deadline arm.
+  assert_eq swDataClass data "the swept data receive did not complete as data"
+  assert_eq swDataLen "$expected_len" "the swept data receive did not carry the peer payload length"
+  assert_eq swDataHex "$expected_hex" "the swept data receive did not carry the peer payload bytes"
+  assert_eq swDataCount 1 "the swept data receive did not settle exactly once"
+  assert_eq swEofClass eof "the swept EOF receive did not complete as EOF"
+  assert_eq swEofCount 1 "the swept EOF receive did not settle exactly once"
+  assert_eq swStallClass none "the swept stall expiry did not map to outer none"
+  assert_eq swStallCount 1 "the swept stall expiry did not settle exactly once"
+  assert_eq swStallAfterLate 1 "the swept stall receive settled again after late data and a later advance"
+  assert_eq scDataClass data "the scheduled data receive did not complete as data"
+  assert_eq scDataLen "$expected_len" "the scheduled data receive did not carry the peer payload length"
+  assert_eq scDataHex "$expected_hex" "the scheduled data receive did not carry the peer payload bytes"
+  assert_eq scDataCount 1 "the scheduled data receive did not settle exactly once"
+  assert_eq scEofClass eof "the scheduled EOF receive did not complete as EOF"
+  assert_eq scEofCount 1 "the scheduled EOF receive did not settle exactly once"
+  assert_eq scStallClass none "the scheduled stall expiry did not map to outer none"
+  assert_eq scStallCount 1 "the scheduled stall expiry did not settle exactly once"
+  assert_eq scStallAfterLate 1 "the scheduled stall receive settled again after late data and a later advance"
+  # Identical observable branch relation.
+  assert_eq swDataClass "$(field "$record" scDataClass)" "the swept and scheduled data classifications differ"
+  assert_eq swDataHex "$(field "$record" scDataHex)" "the swept and scheduled data bytes differ"
+  assert_eq swDataLen "$(field "$record" scDataLen)" "the swept and scheduled data lengths differ"
+  assert_eq swDataCount "$(field "$record" scDataCount)" "the swept and scheduled data settlement counts differ"
+  assert_eq swEofClass "$(field "$record" scEofClass)" "the swept and scheduled EOF classifications differ"
+  assert_eq swEofCount "$(field "$record" scEofCount)" "the swept and scheduled EOF settlement counts differ"
+  assert_eq swStallClass "$(field "$record" scStallClass)" "the swept and scheduled stall classifications differ"
+  assert_eq swStallCount "$(field "$record" scStallCount)" "the swept and scheduled stall settlement counts differ"
+  assert_eq swStallAfterLate "$(field "$record" scStallAfterLate)" "the swept and scheduled post-late settlement counts differ"
+  # Both branches retire the losing timer/stall slot on a normal completion: pending returns to zero.
+  for key in swDataPendAfter swEofPendAfter swStallPendAfter \
+    scDataPendAfter scEofPendAfter scStallPendAfter; do
+    assert_eq "$key" 0 "a receive left a timer/stall marker pending after completion"
+  done
+  # Same-run affirmative control for the pending detector: the scheduled arm shows an armed deadline.
+  [ "$(field "$record" scDataPendArmed)" -gt 0 ] ||
+    assertion_failed "the pending detector did not see the armed scheduled deadline (scDataPendArmed=0)" "record=[$record]"
+  [ "$(field "$record" scStallPendArmed)" -gt 0 ] ||
+    assertion_failed "the pending detector did not see the armed scheduled stall deadline (scStallPendArmed=0)" "record=[$record]"
+  # No-deadline arm: data completion affirmative, then no timer armed.
+  assert_eq ndDataClass data "the no-deadline receive did not complete as data"
+  assert_eq ndDataLen "$expected_len" "the no-deadline receive did not carry the peer payload length"
+  assert_eq ndDataHex "$expected_hex" "the no-deadline receive did not carry the peer payload bytes"
+  assert_eq ndDataCount 1 "the no-deadline receive did not settle exactly once"
+  assert_eq ndDataPendArmed 0 "the no-deadline receive armed a timer while parked"
+  assert_eq ndDataPendAfter 0 "the no-deadline receive left a timer pending"
+  assert_eq done 1 "the record did not complete"
+  printf 'pinned-recv-contract|PR-c|swData=%s|scData=%s|swEof=%s|scEof=%s|swStall=%s|scStall=%s|ndPending=%s|ok=1\n' \
+    "$(field "$record" swDataClass)" "$(field "$record" scDataClass)" \
+    "$(field "$record" swEofClass)" "$(field "$record" scEofClass)" \
+    "$(field "$record" swStallClass)" "$(field "$record" scStallClass)" \
+    "$(field "$record" ndDataPendArmed)"
+}
+
+assert_pr_d() {
+  local case_id="PR-d"
+  load_prbf_record "$case_id" \
+    tokClass tokCount tokErrKind tokErrDetailLen tokPendArmed tokWaiterArmed \
+    tokWaiterBefore tokPendBefore tokWaiterAfterCancel tokPendAfterCancel \
+    tokPendAfter tokWaiterAfter tokAfterLate \
+    cellClass cellCount cellErrKind cellErrDetailLen cellPendArmed cellWaiterArmed cellWaiterBefore \
+    cellTokenUnset cellPendAfter cellWaiterAfter cellAfterLate \
+    readyClass readyCount readyErrKind readyErrDetailLen readyPendArmed readyWaiterArmed \
+    readyTokenSet readyWaiterDone readyPendDone \
+    rwClass rwHex rwLen rwCount rwPendArmed rwWaiterArmed \
+    rwPendAfter rwWaiterAfterResult rwWaiterAfterStop rwPendDone rwAfterLate \
+    done
+  local key
+  for key in tokCount tokErrDetailLen tokPendArmed tokWaiterArmed tokWaiterBefore tokPendBefore \
+    tokWaiterAfterCancel tokPendAfterCancel tokPendAfter tokWaiterAfter tokAfterLate \
+    cellCount cellErrDetailLen cellPendArmed cellWaiterArmed cellWaiterBefore cellTokenUnset \
+    cellPendAfter cellWaiterAfter cellAfterLate \
+    readyCount readyErrDetailLen readyPendArmed readyWaiterArmed readyTokenSet readyWaiterDone readyPendDone \
+    rwLen rwCount rwPendArmed rwWaiterArmed rwPendAfter rwWaiterAfterResult \
+    rwWaiterAfterStop rwPendDone rwAfterLate done; do
+    assert_key_nat "$key"
+  done
+  # Same-run affirmative controls: the stop-cell waiter observer is populated and the deadline timer is
+  # armed before firing on the parked episodes.
+  [ "$(field "$record" tokWaiterArmed)" -ge 1 ] ||
+    assertion_failed "the stop-cell waiter was not registered before the token firing (tokWaiterArmed=$(field "$record" tokWaiterArmed))" "record=[$record]"
+  [ "$(field "$record" tokPendArmed)" -gt 0 ] ||
+    assertion_failed "the receive timer was not armed before the token firing (tokPendArmed=$(field "$record" tokPendArmed))" "record=[$record]"
+  [ "$(field "$record" tokWaiterBefore)" -ge 1 ] ||
+    assertion_failed "the stop-cell waiter was not present before Task.cancel (tokWaiterBefore=$(field "$record" tokWaiterBefore))" "record=[$record]"
+  [ "$(field "$record" tokPendBefore)" -gt 0 ] ||
+    assertion_failed "the receive timer was not pending before Task.cancel (tokPendBefore=$(field "$record" tokPendBefore))" "record=[$record]"
+  # Episode 0: token firing returns only after cleanup and the single settlement is committed/queued.
+  assert_eq tokClass error "the token-firing receive did not settle on the error channel"
+  assert_eq tokErrKind cancelled "the token-firing receive did not settle with the typed cancelled constructor"
+  assert_eq tokCount 1 "the token-firing receive did not settle exactly once"
+  assert_eq tokWaiterAfterCancel 0 "the stop cell still had a waiter immediately after Task.cancel returned"
+  assert_eq tokPendAfterCancel 0 "a receive timer was still pending immediately after Task.cancel returned"
+  assert_eq tokWaiterAfter 0 "the stop-cell waiter remained after the token winner"
+  assert_eq tokPendAfter 0 "a receive timer remained pending after the token winner"
+  assert_eq tokAfterLate 1 "the token-firing receive settled again after late data and a later advance"
+  # Episode 1: direct cell firing without setting the token.
+  [ "$(field "$record" cellWaiterArmed)" -ge 1 ] ||
+    assertion_failed "the stop-cell waiter was not registered before the direct cell resolution (cellWaiterArmed=$(field "$record" cellWaiterArmed))" "record=[$record]"
+  assert_eq cellClass error "the direct-cell receive did not settle on the error channel"
+  assert_eq cellErrKind cancelled "the direct-cell receive did not settle with the typed cancelled constructor"
+  assert_eq cellCount 1 "the direct-cell receive did not settle exactly once"
+  assert_eq cellTokenUnset 1 "the direct-cell firing set the stop token"
+  assert_eq cellWaiterAfter 0 "the stop-cell waiter remained after the direct-cell winner"
+  assert_eq cellPendAfter 0 "a receive timer remained pending after the direct-cell winner"
+  assert_eq cellAfterLate 1 "the direct-cell receive settled again after late data and a later advance"
+  # Episode 2: ready firing submits no read and leaves no observer.
+  assert_eq readyClass error "the ready-fired receive did not settle on the error channel"
+  assert_eq readyErrKind cancelled "the ready-fired receive did not settle with the typed cancelled constructor"
+  assert_eq readyCount 1 "the ready-fired receive did not settle exactly once"
+  assert_eq readyPendArmed 0 "the ready-fired receive armed a timer"
+  assert_eq readyWaiterArmed 0 "the ready-fired receive left a stop-cell waiter"
+  assert_eq readyTokenSet 1 "the ready stop handle did not carry the pre-fired token"
+  assert_eq readyWaiterDone 0 "the ready-fired receive left a stop-cell waiter after completion"
+  assert_eq readyPendDone 0 "the ready-fired receive left a timer pending after completion"
+  # Episode 3: read win detaches the stop observers; later token+cell firing produces no second result.
+  local payload="prd-win" expected_hex expected_len
+  expected_hex="$(printf '%s' "$payload" | od -An -v -tx1 | tr -d ' \n')"
+  expected_len="${#payload}"
+  assert_eq rwClass data "the read-win episode did not complete as data"
+  assert_eq rwHex "$expected_hex" "the read-win episode did not carry the peer payload bytes"
+  assert_eq rwLen "$expected_len" "the read-win episode did not carry the peer payload length"
+  assert_eq rwCount 1 "the read-win receive did not settle exactly once"
+  [ "$(field "$record" rwPendArmed)" -gt 0 ] ||
+    assertion_failed "the read-win episode had no armed timer before the read won (rwPendArmed=0)" "record=[$record]"
+  assert_eq rwPendAfter 0 "the read win did not retire the losing receive timer"
+  assert_eq rwWaiterAfterResult 0 "the read win left the stop-cell waiter attached"
+  assert_eq rwWaiterAfterStop 0 "firing the stop after the read win left a stop-cell waiter"
+  assert_eq rwPendDone 0 "the read-win episode left a timer pending"
+  assert_eq rwAfterLate 1 "firing the stop after the read win produced a second settlement"
+  assert_eq done 1 "the record did not complete"
+  printf 'pinned-recv-contract|PR-d|tok=%s|cell=%s|ready=%s|readwin=%s|ok=1\n' \
+    "$(field "$record" tokClass)" "$(field "$record" cellClass)" \
+    "$(field "$record" readyClass)" "$(field "$record" rwClass)"
+}
+
+assert_pr_e() {
+  local case_id="PR-e"
+  load_prbf_record "$case_id" \
+    readyClass readyErrKind readyErrDetailLen readyCount readyWaiter readyPending \
+    parkedClass parkedErrKind parkedErrDetailLen parkedCount \
+    parkedPendArmed parkedWaiterArmed parkedPendAfter parkedWaiterAfter \
+    parkedAdvanceMoved parkedCountAfterLate parkedWaiterAfterLate \
+    rrClass rrErrKind rrErrDetailLen rrCount rrOuterKind rrOuterDetailLen \
+    abortCount abortKind abortDetailLen abortResumeCount abortOuterKind \
+    done
+  local key
+  for key in readyErrDetailLen readyCount readyWaiter readyPending \
+    parkedErrDetailLen parkedCount parkedPendArmed parkedWaiterArmed parkedPendAfter \
+    parkedWaiterAfter parkedAdvanceMoved parkedCountAfterLate parkedWaiterAfterLate \
+    rrErrDetailLen rrCount rrOuterDetailLen \
+    abortCount abortDetailLen abortResumeCount done; do
+    assert_key_nat "$key"
+  done
+  # Ready path: the owner close was taken before registration; the operation returns .closed inline.
+  assert_eq readyClass error "the ready-close receive did not settle on the error channel"
+  assert_eq readyErrKind closed "the ready-close receive did not settle with the typed closed constructor"
+  assert_eq readyCount 1 "the ready-close receive did not settle exactly once"
+  assert_eq readyWaiter 0 "the ready-close receive left a stop waiter"
+  assert_eq readyPending 0 "the ready-close receive left a timer pending"
+  # Parked path: affirmative armed controls before the close, then .closed once with every loser cleaned.
+  [ "$(field "$record" parkedPendArmed)" -gt 0 ] ||
+    assertion_failed "the parked receive had no armed deadline before the owner close (parkedPendArmed=0)" "record=[$record]"
+  [ "$(field "$record" parkedWaiterArmed)" -ge 1 ] ||
+    assertion_failed "the parked receive had no stop-cell waiter before the owner close (parkedWaiterArmed=$(field "$record" parkedWaiterArmed))" "record=[$record]"
+  assert_eq parkedClass error "the parked-close receive did not settle on the error channel"
+  assert_eq parkedErrKind closed "the parked-close receive did not settle with the typed closed constructor"
+  assert_eq parkedCount 1 "the parked-close receive did not settle exactly once"
+  assert_eq parkedPendAfter 0 "the parked-close receive left a timer pending"
+  assert_eq parkedWaiterAfter 0 "the parked-close receive left a stop-cell waiter"
+  assert_eq parkedCountAfterLate 1 "a later stop or late peer completion produced a second settlement"
+  assert_eq parkedWaiterAfterLate 0 "a later stop or late peer completion left a stop-cell waiter"
+  # Owner-lane route-run step: the operation's own .closed is observed while the route settlement is closedError.
+  assert_eq rrClass error "the route-run receive did not settle on the error channel"
+  assert_eq rrErrKind closed "the route-run receive did not settle with the typed closed constructor"
+  assert_eq rrCount 1 "the route-run receive did not settle exactly once"
+  assert_eq rrOuterKind userError "the route-run closed settlement was not the typed closed error"
+  [ "$(field "$record" rrOuterDetailLen)" -gt 0 ] ||
+    assertion_failed "the route-run closed error carried an empty detail (rrOuterDetailLen=0)" "record=[$record]"
+  # Compiled pinned-body route control: the existing route closed abort runs, the caller body is not resumed.
+  assert_eq abortCount 1 "the compiled route closed abort did not run exactly once"
+  assert_eq abortKind userError "the compiled route closed abort was not the typed route closed error"
+  [ "$(field "$record" abortDetailLen)" -gt 0 ] ||
+    assertion_failed "the compiled route closed abort carried an empty detail (abortDetailLen=0)" "record=[$record]"
+  assert_eq abortResumeCount 0 "the compiled route control resumed the machine body after the route abort"
+  assert_eq abortOuterKind closedError "the compiled route body did not report the route closed settlement"
+  assert_eq done 1 "the record did not complete"
+  printf 'pinned-recv-contract|PR-e|ready=%s/%s|parked=%s/%s|rr=%s/%s|abort=%s|resume=%s|ok=1\n' \
+    "$(field "$record" readyClass)" "$(field "$record" readyErrKind)" \
+    "$(field "$record" parkedClass)" "$(field "$record" parkedErrKind)" \
+    "$(field "$record" rrClass)" "$(field "$record" rrErrKind)" \
+    "$(field "$record" abortKind)" "$(field "$record" abortResumeCount)"
+}
+
+assert_pr_f() {
+  local case_id="PR-f"
+  load_prbf_record "$case_id" \
+    typedClass typedErrKind typedErrDetailLen \
+    newDeadlineClass newDeadlineErrKind newDeadlineCount \
+    newDataClass newDataHex newDataLen newDataCount \
+    newEofClass newEofCount \
+    newErrClass newErrErrKind newErrErrDetailLen newErrCount \
+    newCancelledClass newCancelledErrKind newCancelledCount \
+    newClosedClass newClosedErrKind newClosedCount \
+    retainedDataClass retainedDataHex retainedDataLen \
+    retainedTimeoutClass retainedTimeoutErrKind \
+    retainedAfterClass retainedAfterErrKind \
+    done
+  local key
+  for key in typedErrDetailLen newDeadlineCount newDataLen newDataCount newEofCount \
+    newErrErrDetailLen newErrCount newCancelledCount newClosedCount retainedDataLen done; do
+    assert_key_nat "$key"
+  done
+  # Existing typed path reports the typed deadline constructor while the new receive maps its per-call
+  # deadline to outer none on the same silent peer/clock.
+  assert_eq typedClass error "the existing typed deadline path did not settle on the error channel"
+  assert_eq typedErrKind deadline "the existing typed path did not report the typed deadline constructor"
+  assert_eq newDeadlineClass none "the new receive per-call deadline did not map to outer none"
+  assert_eq newDeadlineErrKind none "the new receive per-call deadline produced an error classification"
+  assert_eq newDeadlineCount 1 "the new receive deadline episode did not settle exactly once"
+  # Option shapes and typed constructors.
+  local payload="prf-data" expected_hex expected_len
+  expected_hex="$(printf '%s' "$payload" | od -An -v -tx1 | tr -d ' \n')"
+  expected_len="${#payload}"
+  assert_eq newDataClass data "the data receive did not complete as data"
+  assert_eq newDataLen "$expected_len" "the data completion did not carry the peer payload length"
+  assert_eq newDataHex "$expected_hex" "the data completion did not carry the peer payload bytes"
+  assert_eq newDataCount 1 "the data receive did not settle exactly once"
+  assert_eq newEofClass eof "the clean EOF receive did not complete as EOF"
+  assert_eq newEofCount 1 "the EOF receive did not settle exactly once"
+  assert_eq newErrClass error "the transport-failure receive did not settle on the error channel"
+  assert_eq newErrErrKind io "the transport failure did not keep the typed io constructor"
+  [ "$(field "$record" newErrErrDetailLen)" -gt 0 ] ||
+    assertion_failed "the transport failure carried an empty io description (newErrErrDetailLen=0)" "record=[$record]"
+  assert_eq newErrCount 1 "the transport-failure receive did not settle exactly once"
+  assert_eq newCancelledClass error "the stopped receive did not settle on the error channel"
+  assert_eq newCancelledErrKind cancelled "the stopped receive did not keep the typed cancelled constructor"
+  assert_eq newCancelledCount 1 "the stopped receive did not settle exactly once"
+  assert_eq newClosedClass error "the closed receive did not settle on the error channel"
+  assert_eq newClosedErrKind closed "the closed receive did not keep the typed closed constructor"
+  assert_eq newClosedCount 1 "the closed receive did not settle exactly once"
+  # Retained PinnedConn operations keep their shapes and outcomes.
+  assert_eq retainedDataClass data "the retained PinnedConn.recv? did not complete as data"
+  assert_eq retainedDataLen "$expected_len" "the retained recv? did not carry the peer payload length"
+  assert_eq retainedDataHex "$expected_hex" "the retained recv? did not carry the peer payload bytes"
+  assert_eq retainedTimeoutClass none "the retained PinnedConn.recvTimeout expiry did not map to none"
+  assert_eq retainedTimeoutErrKind none "the retained PinnedConn.recvTimeout produced an error classification"
+  assert_eq retainedAfterClass none "the retained PinnedConn.recvTimeoutAfterSubmit expiry did not map to none"
+  assert_eq retainedAfterErrKind none "the retained recvTimeoutAfterSubmit produced an error classification"
+  assert_eq done 1 "the record did not complete"
+  printf 'pinned-recv-contract|PR-f|typed=%s/%s|newDeadline=%s|data=%s|eof=%s|err=%s|closed=%s|retained=%s/%s/%s|ok=1\n' \
+    "$(field "$record" typedClass)" "$(field "$record" typedErrKind)" \
+    "$(field "$record" newDeadlineClass)" "$(field "$record" newDataClass)" \
+    "$(field "$record" newEofClass)" "$(field "$record" newErrErrKind)" \
+    "$(field "$record" newClosedErrKind)" "$(field "$record" retainedDataClass)" \
+    "$(field "$record" retainedTimeoutClass)" "$(field "$record" retainedAfterClass)"
+}
+
+if [ "$scenario" = "PR-a" ]; then
 build_driver
 
 timeout "$watchdog" "$tmp/caller" PR-a >"$tmp/run.log" 2>"$tmp/run.err"
@@ -236,3 +656,14 @@ assert_eq done 1 "the record did not complete"
 printf 'pinned-recv-contract|PR-a|dataClass=%s|dataLen=%s|eofClass=%s|sweepClass=%s|withdrawLate=%s|refusalRoute=%s|ok=1\n' \
   "$(field "$record" dataClass)" "$(field "$record" dataLen)" "$(field "$record" eofClass)" \
   "$(field "$record" sweepClass)" "$(field "$record" withdrawLateCount)" "$(field "$record" refusalRoute)"
+else
+  build_prbf_driver
+  run_prbf_scenario
+  case "$scenario" in
+    PR-b) assert_pr_b ;;
+    PR-c) assert_pr_c ;;
+    PR-d) assert_pr_d ;;
+    PR-e) assert_pr_e ;;
+    PR-f) assert_pr_f ;;
+  esac
+fi
