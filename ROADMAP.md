@@ -2,7 +2,7 @@
 
 The 0.21.0 branch carries the v0.20.0 benchmark baseline already; this roadmap carries the follow-up work that landed in the next-release draft PR #206. The base is `21fcda4` (benchmark baseline); accepted items merge here and are pushed to `release/0.21.0` for the draft pull request.
 
-The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
+The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
 
 Benchmark and diagnostic records remain printed and compared, not asserted; every recorded row names its commit, shape, load and device. The gate is `nix develop -c lake build`.
 
@@ -143,6 +143,65 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "links and anchors verified"
       ],
       "commit": "docs: state the heterogeneous-awaitable select idiom"
+    },
+    {
+      "id": "B213",
+      "title": "Benchmark coverage expansion (#213)",
+      "outcome": "The benchmark instrument adds matched-worker peer executor suites (Tokio current_thread and multi-thread with matched carrier counts, Node where meaningful), carrier-count scaling (1/2/4/8), the worker0 contention/saturator arm, per-stream dispatch with inline/shared/mailbox and outcome-cell variants, wake-path decomposition, p50/p99/p999 plus perf-stat counters, a two-worker echo topology with a LeanIn bind-host option, and per-stream lifecycle microbenchmarks; raw records, protocol and performance-map documentation name commit, device, load and limits.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/",
+        "LeanIn/Exe/PerfBench.lean",
+        "LeanIn/Exe/PerfWorkloads.lean",
+        "LeanIn/Exe/DefuncEcho.lean",
+        "lakefile.lean",
+        "docs/PERFORMANCE.md",
+        "tests/"
+      ],
+      "overlap": "serialize",
+      "order": 6,
+      "overlapNote": "Shares bench/tests and PerfWorkloads with F207; serializes after the earlier compiler/runtime items.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "matched-worker peer executor rows state worker/carrier counts and client topology",
+        "carrier scaling and worker0 contention rows recorded on a fixed worker",
+        "per-stream dispatch inline/shared/mailbox variants and wake decomposition recorded",
+        "latency percentiles, perf-stat counters and separate-host echo recorded",
+        "bench/PROTOCOL.md and docs/PERFORMANCE.md updated with methods, raw records and limits"
+      ],
+      "commit": "bench: expand executor, scaling, contention and dispatch coverage"
+    },
+    {
+      "id": "H214",
+      "title": "Single-producer/single-consumer lane handoff fast path (#214)",
+      "outcome": "A distinct single-producer/single-consumer lane handoff primitive serves the h2/nats dispatcher topology with bounded backpressure, close/cancel/drain settlement, owner-lane wake delivery and no-lost-wakeup while keeping ParkedLane.Home's general MPMC semantics unchanged; benchmarks compare it with Home/Channel on the same shapes and focused contracts pin misuse refusal and lifecycle guarantees.",
+      "dependsOn": ["B213"],
+      "ownedPaths": [
+        "LeanIn/Runtime/LaneHandoff.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/AtomicUInt64.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/decisions.md"
+      ],
+      "overlap": "serialize",
+      "order": 7,
+      "overlapNote": "Shares docs/interface.md, tests/ and runtime lifecycle surfaces with the earlier items; consumes B213's per-stream dispatch shape and baseline.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, no lost wakeup and owner-lane delivery",
+        "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
+        "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes",
+        "ParkedLane.Home MPMC behavior and existing tests unchanged"
+      ],
+      "commit": "runtime: add the single-producer/single-consumer lane handoff"
     }
   ]
 }
