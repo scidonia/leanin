@@ -166,14 +166,27 @@ arm instead, or spawn a runner machine that performs the suspension under its fu
 staged cell. A compiled machine whose carried connection parameter's declared type resolves to the public opaque
 `LeanIn.Runtime.PinnedConn` is a **pinned-body machine**: its op-route awaits, spawn joins and spawn-awaits
 lower through the connection route `(LeanIn.Runtime.PinnedConn.route c)` (`awaitOp`, `commitStart`,
-`commitStart2`) instead of the plain `Machine.awaitOp`, `RawCell.await` and `spawnAwaitWithAbort` forms. Each
+`commitStart2`) instead of the plain `Machine.awaitOp`, `RawCell.await` and `spawnAwaitWithAbort` forms
+(a collapsed immediate spawn+join uses `commitStart2` so its both-delivered `Except` value branches commit
+to the owner lane, and the explicit `spawnAwait` form uses `commitStart2` for its done/fail continuations). Each
 helper registers a closed settlement item under the connection owner's stop capability before starting,
 commits the caller's continuation through that registration onto the connection owner lane, and drops a
 refused commit so no caller code runs on the completing carrier; internal delivery work, child steps and child
 completion callbacks may run on the completing carrier. Non-pinned machines emit the base lowering unchanged.
 An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
-machine entry name `Foo c args` remains unclassified. Field types are inferred
+machine entry name `Foo c args` remains unclassified. When an awaited `Foo.spawn` into a simple cell binder
+is immediately followed in the same item list by an awaited `RawCell.await` of that cell, the cell handle
+is single-use and non-escaping (its only occurrence is the join operand and it is not referenced after the
+join), and both items are in the same try extent, the pair collapses to the generated internal
+`spawnAwaitWithAbort` directly: no completion cell is allocated, the child's done and typed fail deliver
+`.ok v` and `.error e` to the same join continuation typed `Except ε R` (a parent typed catch handler is not
+entered by a child failure delivered as an `.error` value), the child inherits the caller's abort
+destination, a spawn-cell ascription is still checked at elaboration, and in a pinned body the settlement
+is registered through `commitStart2` so both branches commit onto the owner lane while the child's fail
+continuation stays unused. Escaping, multi-use, unbound, non-adjacent, control-flow-separated or
+cross-branch spawn+join keeps the existing cell, `spawnWithAbort` and `RawCell.await` lowering. Field types
+are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
 type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
 `Option (Except IO.Error (Option ByteArray))`, a `sendRaw`/`sendAllRaw`-bound one is `Except IO.Error Unit`,
@@ -960,7 +973,7 @@ private inductive Eff where
   | selectOp (push : Term) (arm : Term) (arms : Term)  -- awaited `Runtime.select arm arms` → `ρ`
   | runMachine (fn : Term) (args : List Term)  -- a callback-style `Foo.run a b …` → the callee's callback payload
   | runMachineResult (callee : Name) (withAbort : Name) (args : List Term)  -- a result machine's resolved `run` and generated `runWithAbort`
-  | spawn (push : Term) (withAbort : Name) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → its with-abort runner and the completion cell
+  | spawn (push : Term) (withAbort : Name) (awaitWithAbort : Name) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → its with-abort runner, spawn-await-with-abort runner and completion cell element
   | spawnAwait (push : Term) (withAbort : Name) (args : List Term) (res : Term)  -- `Foo.spawnAwait push a …` → its with-abort runner and the result `R`
   | timerRaw (push : Term) (clock : Term) (d : Term) (cancel : Term) (cell : Term) (v : Term)  -- `LeanIn.Runtime.timerRaw push clock d cancel cell v` → the retirement action (`IO Unit`; in-step)
   | timeout (push : Term) (clock : Term) (d : Term) (body : Eff) (elem? : Option Term)  -- `LeanIn.Runtime.timeoutRaw push clock d body` → the race result `Option α` (α from the body's mapping, when known)
@@ -1244,8 +1257,11 @@ private meta partial def classify (ctx : Ctx) (e : Syntax) : MacroM Eff :=
         let withAbort := declaredName ctx.env (machine ++ `spawnWithAbort)
         unless ctx.env.contains withAbort do
           Macro.throwError s!"async: internal: the compiled machine `{resolved}` has no generated `spawnWithAbort`"
+        let awaitWithAbort := declaredName ctx.env (machine ++ `spawnAwaitWithAbort)
+        unless ctx.env.contains awaitWithAbort do
+          Macro.throwError s!"async: internal: the compiled machine `{resolved}` has no generated `spawnAwaitWithAbort`"
         let res ← `(%spawnResultType $(mkIdent resolved))
-        pure (.spawn ⟨args[0]!⟩ withAbort (List.drop 1 args.toList) res)
+        pure (.spawn ⟨args[0]!⟩ withAbort awaitWithAbort (List.drop 1 args.toList) res)
     else if fn.getId.getString! == "spawnAwait" then do
       -- A spawn-awaited machine: the generator emits `Foo.spawnAwait` beside every callable `Foo.run`
       -- next to its `spawn`, so the surface exists exactly where the sibling `spawn` is tagged. The
@@ -2080,7 +2096,7 @@ private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   | .chanRecvOp _ _ (some elem) => .chanRecvRes elem
   | .chanRecvOp _ _ none => .pureB
   | .mutexLockOp .. | .semaphoreAcquireOp .. => .unitRes
-  | .spawn _ _ _ res => .spawnCell res
+  | .spawn _ _ _ _ res => .spawnCell res
   | .spawnAwait _ _ _ res => .spawnAwaitRes res
   | .timerRaw .. => .timerRetire
   | .timeout _ _ _ (.join h) _ =>
@@ -2453,7 +2469,7 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let target := mkIdent ((ctx.parent ++ cb ++ `run).eraseMacroScopes)
     let abortId := mkIdent asyncAbortField
     `($target $cId $capArgs* $k $fail $abortId)
-  | .spawn push withAbort args _ =>
+  | .spawn push withAbort _ args _ =>
     -- A spawned machine: the spawner allocates the completion cell, pushes the machine's first step onto
     -- the executor through the app's own inject, and hands the cell back as the handle. Nothing suspends
     -- here — the handle is a value, and the join is the suspension. The child starts through the generated
@@ -2666,6 +2682,61 @@ private meta def bindTypeTerm? : Bind → Option Term
   | _ => none
 
 mutual
+/-- Whether a do-item mentions the local `f` anywhere, including patterns and type ascriptions. -/
+private meta partial def itemMentionsName (f : Name) : Item → Bool
+  | .pureBind pat ty? e =>
+    containsName f pat || ty?.any (fun t => containsName f t.raw) || containsName f e
+  | .pureStmt e => containsName f e
+  | .await b ty? e =>
+    b.any (fun n => n.eraseMacroScopes == f.eraseMacroScopes) ||
+      ty?.any (fun t => containsName f t.raw) || containsName f e
+  | .if_ c t e => containsName f c || itemsMentionName f t || itemsMentionName f e
+  | .match_ s arms =>
+    containsName f s || arms.any (fun (nd, b) => containsName f nd || itemsMentionName f b)
+  | .while_ c b => containsName f c || itemsMentionName f b
+  | .for_ x xs b =>
+    x.getId.eraseMacroScopes == f.eraseMacroScopes || containsName f xs || itemsMentionName f b
+  | .doTry b pat h =>
+    itemsMentionName f b || containsName f pat || itemsMentionName f h
+  | .return_ e => containsName f e
+  | .throw_ e => containsName f e
+  | .callback _ ty b => containsName f ty.raw || itemsMentionName f b
+  | .finally b => itemsMentionName f b
+  | .goto _ args =>
+    args.any (fun n => n.eraseMacroScopes == f.eraseMacroScopes ||
+      n.getRoot.eraseMacroScopes == f.eraseMacroScopes)
+  | .contStmt t => containsName f t.raw
+  | _ => false
+
+/-- Whether a list of do-items mentions the local `f` anywhere. -/
+private meta partial def itemsMentionName (f : Name) (items : List Item) : Bool :=
+  items.any (itemMentionsName f)
+end
+
+/-- The join item of an immediate single-use bound spawn+join: the item list after the spawn must start
+with an awaited `RawCell.await` whose handle is the spawn's cell binder, and no occurrence of that cell
+handle (reference, ascription or nested binder) may appear in the join ascription or after the join. -/
+private meta def immediateSpawnJoin? (ctx : Ctx) (cellBnd : Option Name) (rest : List Item) :
+    MacroM (Option (Option Name × Option Term × List Item)) := do
+  match cellBnd with
+  | none => pure none
+  | some cell =>
+    if cell.isAnonymous || cell == `_ then return none
+    match rest with
+    | .await joinBnd joinTy? joinE :: rest2 => do
+      match ← classify ctx joinE with
+      | .join h =>
+        match unparen h.raw with
+        | .ident _ _ n _ =>
+          if n.eraseMacroScopes != cell.eraseMacroScopes then return none
+          if joinTy?.any (fun t => containsName cell t.raw) then return none
+          if itemsMentionName cell rest2 then return none
+          pure (some (joinBnd, joinTy?, rest2))
+        | _ => pure none
+      | _ => pure none
+    | _ => pure none
+
+mutual
 /-- Compile an inlined completion callback at its single invocation site into the caller's state list,
 mapping `return e` to the call-site awaited binder and continuation and `throw e` to the caller's fail
 route. The callback body is alpha-renamed and its captured authored parameters resolve through the caller's
@@ -2834,15 +2905,67 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
           else throw (IO.userError "async: the loop refused the connection's close submission")))
     | .unknown => Macro.throwError "async: unsupported effect in await"
     | eff => do
-      let scope' := scope ++ bnd.toList.map (fun n =>
-        (n, match ty? with | some t => .typed t | none => resultBind scope eff))
-      let cont ← genCont ctx rest scope'
       match eff with
+      | .spawn push _withAbort awaitWithAbort args res =>
+        match ← immediateSpawnJoin? ctx bnd rest with
+        | some (joinBnd, joinTy?, rest2) => do
+          -- Immediate single-use bound spawn+join: the join continuation consumes the spawn's
+          -- `Except ε R` value, so the child's done/fail map into `.ok`/`.error` on the same
+          -- continuation through `spawnAwaitWithAbort` and no completion cell is allocated.
+          let joinName? := joinBnd.filter (fun n => !n.isAnonymous && n != `_)
+          let scopeJoin := scope ++ joinName?.toList.map (fun n =>
+            (n, match joinTy? with | some t => .typed t | none => .spawnJoin res))
+          let cont ← genCont ctx rest2 scopeJoin
+          let kJoin ← match joinName?, joinTy? with
+            | some bv, some t => `(fun ($(mkIdent bv) : $t) => $cont)
+            | some bv, none => `(fun ($(mkIdent bv) : $res) => $cont)
+            | none, some t => `(fun (_ : $t) => $cont)
+            | none, none => `(fun (_ : $res) => $cont)
+          let argTs := args.toArray
+          let abortId := mkIdent asyncAbortField
+          let body ← if ctx.pinnedBody then do
+              let cId := mkIdent ctx.conn
+              let doneKId ← freshTermIdent ctx
+              let failKId ← freshTermIdent ctx
+              let compDoneId ← freshTermIdent ctx
+              let compFailId ← freshTermIdent ctx
+              let failTerm ← typedFailTerm ctx
+              `((LeanIn.Runtime.PinnedConn.route $cId).commitStart2 $abortId
+                (fun $doneKId $failKId =>
+                  $(mkIdent awaitWithAbort) $push $argTs*
+                    ({ done := fun $compDoneId => $doneKId (.ok $compDoneId),
+                       fail := fun $compFailId => $doneKId (.error $compFailId) } :
+                      LeanIn.Async.CompletionOf _ _)
+                    $abortId)
+                $kJoin $failTerm)
+            else do
+              let doneValId ← freshTermIdent ctx
+              let failErrId ← freshTermIdent ctx
+              `($(mkIdent awaitWithAbort) $push $argTs*
+                ({ done := fun $doneValId => $kJoin (.ok $doneValId),
+                   fail := fun $failErrId => $kJoin (.error $failErrId) } :
+                  LeanIn.Async.CompletionOf _ _)
+                $abortId)
+          match ty? with
+          | some t => `(have _ : $t = LeanIn.Runtime.RawCell $res := rfl; $body)
+          | none => pure body
+        | none => do
+          let scope' := scope ++ bnd.toList.map (fun n =>
+            (n, match ty? with | some t => .typed t | none => resultBind scope eff))
+          let cont ← genCont ctx rest scope'
+          suspendTerm ctx eff bnd ty? cont
       | .callback cb resTy _ =>
+        let scope' := scope ++ bnd.toList.map (fun n =>
+          (n, match ty? with | some t => .typed t | none => resultBind scope eff))
+        let cont ← genCont ctx rest scope'
         if ctx.inlineCallbacks.contains cb then
           compileInlineCallback ctx cb resTy bnd ty? cont rest scope
         else suspendTerm ctx eff bnd ty? cont
-      | _ => suspendTerm ctx eff bnd ty? cont
+      | _ =>
+        let scope' := scope ++ bnd.toList.map (fun n =>
+          (n, match ty? with | some t => .typed t | none => resultBind scope eff))
+        let cont ← genCont ctx rest scope'
+        suspendTerm ctx eff bnd ty? cont
   | .if_ c t e :: rest => do
     let cont? ← hoistCont ctx rest scope
     let suffix := cont?.toList

@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 177 |
-| M2 | 168 |
-| M3a | 630 |
-| M3b | 354 |
+| M1 | 180 |
+| M2 | 172 |
+| M3a | 632 |
+| M3b | 358 |
 
-Sum of the four marker-line counts: 1329.
+Sum of the four marker-line counts: 1342.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -101,6 +101,39 @@ M1 continuation lambda `⟨fun k ctx =>` moved from `:2006` to `:2368`; the new 
 DM4 probe adds no M2 or M3a marker line. Affirmative needle (b) (`LeanIn/Test/Control.lean` M1)
 remains 58; needles (a), (c) and (d), the ported-file arms and the migrated-surface arms are
 unchanged and still hold. Measured on 2026-12-17; `DC1` exits 0 with `M1=177 M2=168 M3a=630 M3b=354`.
+
+### Re-pin (2026-12-17) — M227 slice 3 direct-machine fast-path DM5 and NA1 fixtures
+
+The M227 slice 3 DM5 fixture additions in `tests/direct-machine-fast-path-contract.sh` and the NA1
+adjacent/non-adjacent update in `tests/native-abort-contract.sh` re-pinned the M1, M2, M3a and M3b
+totals on 2026-12-17, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` on the working tree
+based at `03206ed1c5bc1f24b9ba0acb96f2c05585453408` (uncommitted at measurement time:
+`LeanIn/Async.lean`, `tests/direct-machine-fast-path-contract.sh`,
+`tests/direct-machine-fast-path-contract.md`, `tests/native-abort-contract.sh`,
+`tests/native-abort-contract.md`, `tests/machine-await-contract.md`,
+`tests/dogfood-census-contract.sh`, `tests/dogfood-census-contract.md`). Old → new values: M1
+`177 → 180`, M2 `168 → 172`, M3a `630 → 632`, M3b `354 → 358`, sum `1329 → 1342`; the scope remains
+184 files. The old values remain recorded above as withdrawn rather than erased. Measured per-file
+provenance:
+
+- `tests/direct-machine-fast-path-contract.sh`: slice 2 `2/0/0/4` → current `5/0/2/8`. New M1
+  lines: `:3520` (`awaitJoin5` continuation lambda `⟨fun k ctx => do`), `:4023` (pinned arm body
+  lambda) and `:4132` (pinned stop handler body lambda). New M2 lines: none. New M3a lines: `:4022`
+  (`let body : LeanIn.Task.EAsync IO.Error (Except IO.Error Nat)`) and `:4138` (the abort placement
+  `LeanIn.Task.EAsync` annotation). New M3b lines: `:3519` (`awaitJoin5` typed `Task.Async`),
+  `:3602` (custom-runner program), `:3964` and `:3988` (the two public spawn/await parity reference
+  programs).
+- `tests/native-abort-contract.sh`: slice 2 `0/9/0/0` → current `0/13/0/0`. The four net new M2
+  lines are shell text in the NA1 detector's diagnose/good-dump controls (`:732`, `:735`, `:739`,
+  `:742`; the good-dump `def nbSpawnParent.step` line at `:886` replaces the earlier diagnostic line
+  at `:711`); no CPS source line is added. The documented non-source M2 lines therefore increase
+  from forty-seven to fifty-one of the 172 M2 lines (thirteen shell text lines in
+  `tests/native-abort-contract.sh`).
+- `tests/dogfood-census-contract.sh`: `0/0/0/0` before and after this re-pin. Affirmative needle
+  (b) (`LeanIn/Test/Control.lean` M1) remains 58; needles (a), (c) and (d), the ported-file arms and
+  the migrated-surface arms are unchanged and still hold. Measured on 2026-12-17; `DC1` exits 0
+  with `M1=180 M2=172 M3a=632 M3b=358`.
 
 ### Re-pin (2026-12-17) — Item B migration final census
 
@@ -770,11 +803,11 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **Boundary.** One invocation of `nix develop -c bash tests/dogfood-census-contract.sh DC1`, which runs the detector over the internal tree and the shell fixtures and asserts on its count record. Nothing reaches into private runtime internals and no executable is run.
 
-**Given.** The repository tree, scanned under `LC_ALL=C` over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` with the four marker commands above. The affirmative needles and the forty-seven known non-source M2 lines are part of the tree as stated.
+**Given.** The repository tree, scanned under `LC_ALL=C` over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` with the four marker commands above. The affirmative needles and the fifty-one known non-source M2 lines are part of the tree as stated.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 177`, `M2 = 168`, `M3a = 630`, `M3b = 354`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 180`, `M2 = 172`, `M3a = 632`, `M3b = 358`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
@@ -790,7 +823,7 @@ No pre-fix red is reconstructed: the contract is pinned green on the final bytes
 
 ## Count is a contract
 
-The expected totals, ported-file arms and needle counts are contract values, not snapshots. If a later correction or port moves a file or program out of the CPS column, or an edit touches any counted line (including one of the forty-seven known non-source M2 lines), the expected values in this file and in `tests/dogfood-census-contract.sh` are updated in the same commit as the change that moved it. The fixture script itself is under the `tests/*.sh` scope and contains no line matching any of the four marker detectors.
+The expected totals, ported-file arms and needle counts are contract values, not snapshots. If a later correction or port moves a file or program out of the CPS column, or an edit touches any counted line (including one of the fifty-one known non-source M2 lines), the expected values in this file and in `tests/dogfood-census-contract.sh` are updated in the same commit as the change that moved it. The fixture script itself is under the `tests/*.sh` scope and contains no line matching any of the four marker detectors.
 
 ## Running
 
@@ -817,7 +850,7 @@ Exit 1 is the scenario's own assertion failure; exit 2 is never a check result.
 ## Limits
 
 - **Pure text scan.** No executable under test, no socket, no external system, no live clock and no network is reached.
-- **As-is line rule.** The count is line-based and deliberately mechanical: the forty-seven documented non-source M2 lines (three comments, thirteen shell string literals, nine shell text lines in `tests/native-abort-contract.sh`, and twenty-two shell expected-dump/case-pattern lines in `tests/machine-bracket-contract.sh`) stay in the count, and a line carrying several occurrences of one marker counts once.
+- **As-is line rule.** The count is line-based and deliberately mechanical: the fifty-one documented non-source M2 lines (three comments, thirteen shell string literals, thirteen shell text lines in `tests/native-abort-contract.sh`, and twenty-two shell expected-dump/case-pattern lines in `tests/machine-bracket-contract.sh`) stay in the count, and a line carrying several occurrences of one marker counts once.
 - **Marker lines, not semantic classification.** The detector counts the four syntactic marker lines; the census disposition of a program (ported, residue or expressible-but-kept) is recorded by the per-file arms and the pins, not inferred by the scan.
 - **Affirmative control.** The four needles — `cpsEcho`, `Control.lean`'s M1 count, `AwaitControl.lean`'s typed declarations and the `multi-chunk-read-contract.sh` heredoc — run in the same invocation and gate the absence arms, so an empty or broken detector cannot pass by finding nothing.
 

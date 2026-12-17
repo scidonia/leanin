@@ -13,13 +13,16 @@
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
+#   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5
 #
 # DM1 drives the built perfDispatch executable and bench/dispatch.sh. DM2 reads the benchmark record,
 # design chapter, PERFORMANCE section and campaign sidecar only; it builds nothing. DM3 elaborates a
 # fixture-local probe module, inspects the generated step declarations and runs a fixture-local caller
 # over public runtime operations. DM4 elaborates select probe machines, inspects the generated ready
 # scan and wrapped fallback, and drives the temporary caller over public select, cell, timer and
-# loopback-handler operations.
+# loopback-handler operations. DM5 elaborates spawn+join probe machines, inspects the collapsed direct
+# lowering and its non-collapsed controls, checks ascription elaboration, and drives the temporary
+# caller over public child, cell, gate, abort and loopback-handler operations.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable, scratch or watchdog timeout).
@@ -37,9 +40,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  DM1 | DM2 | DM3 | DM4) ;;
+  DM1 | DM2 | DM3 | DM4 | DM5) ;;
   *)
-    printf 'usage: %s DM1|DM2|DM3|DM4\n' "$0" >&2
+    printf 'usage: %s DM1|DM2|DM3|DM4|DM5\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -779,6 +782,10 @@ dm4_unique() { dm_unique_prefix "$1" dm4 "$2"; }
 dm4_val() { dm_val_prefix "$1" dm4 "$2" "$3"; }
 dm4_need() { dm_need_prefix DM4 "$1" dm4 "$2" "$3" "$4"; }
 dm4_nat_field() { dm_nat_field_prefix DM4 "$1" dm4 "$2" "$3"; }
+dm5_unique() { dm_unique_prefix "$1" dm5 "$2"; }
+dm5_val() { dm_val_prefix "$1" dm5 "$2" "$3"; }
+dm5_need() { dm_need_prefix DM5 "$1" dm5 "$2" "$3" "$4"; }
+dm5_nat_field() { dm_nat_field_prefix DM5 "$1" dm5 "$2" "$3"; }
 
 dm_run_pinned_generic() {
   local label="$1" caller="$2" prefix="$3" sel="$4"
@@ -1321,6 +1328,304 @@ public async def dmSelPinned (c : LeanIn.Runtime.PinnedConn)
 
 end DM4
 
+namespace DM5
+
+private def bump5 (c : Std.Mutex Nat) : IO Unit :=
+  c.atomically do modify (fun n => n + 1)
+
+private def pushTid5 (tids : Std.Mutex (List Nat)) : IO Unit := do
+  let t ← IO.getTID
+  tids.atomically do modify (fun xs => t.toNat :: xs)
+
+private def nextSeq5 (seq : Std.Mutex Nat) : IO Nat :=
+  seq.atomically do
+    let n ← get
+    set (n + 1)
+    return (n + 1)
+
+private def errorText5 : IO.Error → String
+  | .userError msg => msg
+  | e => toString e
+
+public async def dm5ValueChild (u : Unit) (x : Nat) (ran : Std.Mutex Nat)
+    (ctids : Std.Mutex (List Nat)) : Nat := do
+  bump5 ran
+  pushTid5 ctids
+  return x
+
+public async def dm5FailChild (u : Unit) (msg : String) (ran : Std.Mutex Nat)
+    (ctids : Std.Mutex (List Nat)) : Nat := do
+  bump5 ran
+  pushTid5 ctids
+  throw (IO.userError msg)
+
+public async def dm5SendChild (c : LeanIn.Async.Op.Interface) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) : Nat := do
+  bump5 ran
+  pushTid5 ctids
+  let r : Except IO.Error Unit := await (LeanIn.Async.Op.send c "dm5-child".toUTF8)
+  match r with
+  | .ok () => return x
+  | .error e => throw e
+
+public async def dm5SendFailChild (c : LeanIn.Async.Op.Interface) (msg : String)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) : Nat := do
+  bump5 ran
+  pushTid5 ctids
+  let r : Except IO.Error Unit := await (LeanIn.Async.Op.send c "dm5-child".toUTF8)
+  match r with
+  | .ok () => throw (IO.userError msg)
+  | .error e => throw e
+
+public async def dm5GateChild (u : Unit) (x : Nat) (gate : DM3.Gate)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) : Nat := do
+  bump5 ran
+  pushTid5 ctids
+  (do
+    let _ ← DM3.Gate.wait gate
+    pure ())
+  pushTid5 ctids
+  return x
+
+public async def dm5Plain (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  pushTid5 tids
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5Ascribed (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  pushTid5 tids
+  let cell : LeanIn.Runtime.RawCell (Except IO.Error Nat) :=
+    await (dm5ValueChild.spawn push () x ran ctids)
+  let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5Discard (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  pushTid5 tids
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return 5
+
+private async def dm5CallbackHost (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (x : Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  pushTid5 tids
+  callback work : Except IO.Error Nat := do
+    let cell := await (dm5ValueChild.spawn push () x ran ctids)
+    let r := await (LeanIn.Runtime.RawCell.await cell)
+    return r
+  let r : Except IO.Error Nat := await (callback work)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5Final (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  pushTid5 tids
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5ChildErr (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (msg : String) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  let cell := await (dm5FailChild.spawn push () msg ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5TryChildErr (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (msg : String) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (handlers : Std.Mutex Nat) :
+    Except IO.Error Nat := do
+  try
+    let cell := await (dm5FailChild.spawn push () msg ran ctids)
+    let r := await (LeanIn.Runtime.RawCell.await cell)
+    bump5 after
+    return r
+  catch e =>
+    bump5 handlers
+    return .error e
+
+public async def dm5RethrowChildErr (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (msg : String) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (handlers : Std.Mutex Nat)
+    (caught : Std.Mutex (List String)) : Nat := do
+  try
+    let cell := await (dm5FailChild.spawn push () msg ran ctids)
+    let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+    match r with
+    | .ok v => return v
+    | .error e => throw e
+  catch e =>
+    bump5 handlers
+    caught.atomically do modify (fun xs => errorText5 e :: xs)
+    return 42
+
+public async def dm5OpFailParent (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (iface : LeanIn.Async.Op.Interface) (msg : String)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  let cell := await (dm5SendFailChild.spawn push iface msg ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5AbortParent (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (iface : LeanIn.Async.Op.Interface) (x : Nat)
+    (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  let cell := await (dm5SendChild.spawn push iface x ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5FinalChildErr (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (msg : String) (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  let cell := await (dm5FailChild.spawn push () msg ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5FinalParentFail (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (x : Nat) (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  match r with
+  | .ok _ => throw (IO.userError "dm5-parent-fail")
+  | .error e => throw e
+
+public async def dm5Escape (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) :
+    Nat × LeanIn.Runtime.RawCell (Except IO.Error Nat) := do
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  match r with
+  | .ok v => return (v, cell)
+  | .error e => throw e
+
+public async def dm5TwoJoins (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) :
+    Except IO.Error Nat × Except IO.Error Nat := do
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let a : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  let b : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return (a, b)
+
+public async def dm5NonAdjacent (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (iface : LeanIn.Async.Op.Interface) (x : Nat) (nearJoin : DM3.Event)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  let cell := await (dm5SendChild.spawn push iface x ran ctids)
+  (do DM3.Event.signal nearJoin)
+  (do IO.eprintln "dm5mark|tag=nonadj")
+  let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5Unbound (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Nat := do
+  await (dm5ValueChild.spawn push () x ran ctids)
+  bump5 after
+  return 7
+
+public async def dm5MentionAscent (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (x : Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r : (let cell := Nat; Except IO.Error Nat) :=
+    await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  return r
+
+public async def dm5PassedCell (u : Unit)
+    (h : LeanIn.Runtime.RawCell (Except IO.Error Nat))
+    (after : Std.Mutex Nat) : Except IO.Error Nat := do
+  let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await h)
+  bump5 after
+  return r
+
+public async def dm5ExplicitAwait (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (x : Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) : Nat := do
+  let v : Nat := await (dm5ValueChild.spawnAwait push () x ran ctids)
+  return v
+
+public async def dm5Pinned (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  pushTid5 tids
+  let cell := await (dm5ValueChild.spawn push () x ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5PinnedFail (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (msg : String)
+    (fin : Std.Mutex Nat) (ran : Std.Mutex Nat) (ctids : Std.Mutex (List Nat)) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) :
+    Except IO.Error Nat := do
+  finally do
+    (do fin.atomically do modify (fun n => n + 1))
+    return ()
+  pushTid5 tids
+  let cell := await (dm5FailChild.spawn push () msg ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  bump5 after
+  pushTid5 tids
+  return r
+
+public async def dm5PinnedStop (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (x : Nat)
+    (childGate : DM3.Gate) (nearCollapsed : DM3.Event)
+    (scope : LeanIn.Runtime.Scope) (lateFlag : Std.Mutex Bool)
+    (ran : Std.Mutex Nat) (after : Std.Mutex Nat) (cleanupRun : Std.Mutex Nat) (lateCall : Std.Mutex Nat)
+    (ctids : Std.Mutex (List Nat)) (tids : Std.Mutex (List Nat)) (cleanupTids : Std.Mutex (List Nat))
+    (seq : Std.Mutex Nat) (cleanupSeq : Std.Mutex Nat) : Except IO.Error Nat := do
+  (do
+    LeanIn.Runtime.Scope.onExit scope (do
+      pushTid5 cleanupTids
+      bump5 cleanupRun
+      let s ← nextSeq5 seq
+      cleanupSeq.atomically do set s)
+    DM3.Event.signal nearCollapsed)
+  let cell := await (dm5GateChild.spawn push () x childGate ran ctids)
+  let r := await (LeanIn.Runtime.RawCell.await cell)
+  (do
+    let late ← lateFlag.atomically do pure (← get)
+    if late then bump5 lateCall
+    bump5 after
+    pushTid5 tids)
+  return r
+
+end DM5
+
 namespace DM3Report
 
 open Lean
@@ -1662,6 +1967,175 @@ open Lean Elab Command in
           names := rel :: names
     let sorted := names.mergeSort (· < ·)
     logInfo m!"dm4decls|probe={probe}|names={String.intercalate "," sorted}"
+
+namespace DM5Report
+
+open Lean
+
+meta def stripPrivateName (s : String) : String :=
+  match s.splitOn "." with
+  | "_private" :: _mod :: _idx :: rest => String.intercalate "." rest
+  | _ => s
+
+meta def findConstantNamed (env : Environment) (full : String) : Option ConstantInfo :=
+  env.constants.toList.findSome? fun (cn, ci) =>
+    if stripPrivateName cn.toString == full then some ci else none
+
+meta def declNames (env : Environment) (probeFull : String) : List String :=
+  let names := env.constants.toList.foldl (fun acc (cn, _) =>
+    let s := stripPrivateName cn.toString
+    if s == probeFull || s.startsWith (probeFull ++ ".") then
+      let rel := if s == probeFull then "entry" else (s.drop (probeFull.length + 1)).toString
+      let parts := rel.splitOn "."
+      let aux := parts.any fun p => p.startsWith "match_" || p.startsWith "_proof_"
+      if rel != "St" && !rel.startsWith "St." &&
+         rel != "finally.St" && !rel.startsWith "finally.St." && !aux then
+        rel :: acc
+      else acc
+    else acc) []
+  names.mergeSort (· < ·)
+
+meta partial def listGet? {α : Type} (xs : List α) (i : Nat) : Option α :=
+  match xs, i with
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: rest, n + 1 => listGet? rest n
+
+meta partial def suffixCount (e : Expr) (suffix : String) : Nat :=
+  match e with
+  | .const c _ => if c.toString.endsWith suffix then 1 else 0
+  | .app f a => suffixCount f suffix + suffixCount a suffix
+  | .lam _ t b _ => suffixCount t suffix + suffixCount b suffix
+  | .forallE _ t b _ => suffixCount t suffix + suffixCount b suffix
+  | .letE _ t v b _ => suffixCount t suffix + suffixCount v suffix + suffixCount b suffix
+  | .mdata _ b => suffixCount b suffix
+  | .proj _ _ b => suffixCount b suffix
+  | _ => 0
+
+meta partial def collectCalls (stack : List Name) (e : Expr) :
+    List (Name × List Expr × List Name) :=
+  match e with
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs.toList
+    let here := match fn with
+      | .const c _ =>
+        let s := c.toString
+        if s.endsWith ".spawnAwaitWithAbort" || s.endsWith ".spawnWithAbort" ||
+           c == `LeanIn.Runtime.PinnedConnRoute.commitStart2 then
+          [(c, args, stack)]
+        else []
+      | _ => []
+    let children := args.flatMap (fun a => collectCalls stack a) ++ collectCalls stack fn
+    here ++ children
+  | .lam n t b _ => collectCalls stack t ++ collectCalls (n :: stack) b
+  | .forallE n t b _ => collectCalls stack t ++ collectCalls (n :: stack) b
+  | .letE n t v b _ =>
+    collectCalls stack t ++ collectCalls stack v ++ collectCalls (n :: stack) b
+  | .mdata _ b => collectCalls stack b
+  | .proj _ _ b => collectCalls stack b
+  | _ => []
+
+meta def argBinderName? (stack : List Name) (a : Expr) : Option Name :=
+  match a with
+  | .bvar i => listGet? stack i
+  | _ => none
+
+meta def hasConstHead (n : Name) (a : Expr) : Bool :=
+  match a.getAppFn with
+  | .const c _ => c == n
+  | _ => false
+
+meta def completionArg? (args : List Expr) : Option Expr :=
+  args.find? fun a => hasConstHead `LeanIn.Async.CompletionOf.mk a
+
+meta def exactCount (e : Expr) (n : Name) : Nat :=
+  ((DM3Report.constCounts e {}).find? n).getD 0
+
+meta def stepValue? (env : Environment) (full : String) : Option Expr :=
+  let valueOf (ci : ConstantInfo) : Option Expr :=
+    match ci with
+    | .defnInfo d => some d.value
+    | _ => none
+  match findConstantNamed env (full ++ ".step._unsafe_rec") with
+  | some ci => valueOf ci
+  | none =>
+    match findConstantNamed env (full ++ ".step") with
+    | some ci => valueOf ci
+    | none => none
+
+end DM5Report
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let probes : List String := [
+    "dm5ValueChild", "dm5FailChild", "dm5SendChild", "dm5SendFailChild", "dm5GateChild",
+    "dm5Plain", "dm5Ascribed", "dm5Discard", "dm5CallbackHost", "dm5Final",
+    "dm5ChildErr", "dm5TryChildErr", "dm5RethrowChildErr", "dm5OpFailParent",
+    "dm5AbortParent", "dm5FinalChildErr", "dm5FinalParentFail", "dm5Escape",
+    "dm5TwoJoins", "dm5NonAdjacent", "dm5Unbound", "dm5MentionAscent",
+    "dm5PassedCell", "dm5ExplicitAwait", "dm5Pinned", "dm5PinnedFail", "dm5PinnedStop"
+  ]
+  for probe in probes do
+    let full := "DM5." ++ probe
+    let some val := DM5Report.stepValue? env full
+      | throwError "missing DM5 probe step for {full}"
+    let counts := DM3Report.constCounts val {}
+    let exact := fun (n : Name) => (counts.find? n).getD 0
+    let sa := DM5Report.suffixCount val ".spawnAwaitWithAbort"
+    let sw := DM5Report.suffixCount val ".spawnWithAbort"
+    let rawAwait := exact `LeanIn.Runtime.RawCell.await
+    let rawResolve := exact `LeanIn.Runtime.RawCell.resolve
+    let rawType := exact `LeanIn.Runtime.RawCell
+    let commitStart2 := exact `LeanIn.Runtime.PinnedConnRoute.commitStart2
+    let route := exact `LeanIn.Runtime.PinnedConn.route
+    let unscoped := exact `LeanIn.Async.AbortDestination.unscoped
+    let calls := DM5Report.collectCalls [] val
+    let saCalls := calls.filter fun (fn, _, _) => fn.toString.endsWith ".spawnAwaitWithAbort"
+    let swCalls := calls.filter fun (fn, _, _) => fn.toString.endsWith ".spawnWithAbort"
+    let rawNewInSpawn := swCalls.foldl (fun (acc : Nat) (fn, _, _) =>
+      match env.constants.find? fn with
+      | some (.defnInfo d) => acc + DM5Report.exactCount d.value `LeanIn.Runtime.RawCell.new
+      | _ => acc) (0 : Nat)
+    let rawNew := exact `LeanIn.Runtime.RawCell.new + rawNewInSpawn
+    let csCalls := calls.filter fun (fn, _, _) =>
+      fn == `LeanIn.Runtime.PinnedConnRoute.commitStart2
+    let saAbortOk := (saCalls.filter fun (_, args, stack) =>
+      match args.getLast? with
+      | some a => DM5Report.argBinderName? stack a == some `__asyncAbort
+      | none => false).length
+    let swAbortOk := (swCalls.filter fun (_, args, stack) =>
+      match args.getLast? with
+      | some a => DM5Report.argBinderName? stack a == some `__asyncAbort
+      | none => false).length
+    let mapOk : Nat := saCalls.foldl (fun (acc : Nat) (_, args, _) =>
+      match DM5Report.completionArg? args with
+      | some comp => acc + DM5Report.exactCount comp `Except.ok
+      | none => acc) (0 : Nat)
+    let mapErr : Nat := saCalls.foldl (fun (acc : Nat) (_, args, _) =>
+      match DM5Report.completionArg? args with
+      | some comp => acc + DM5Report.exactCount comp `Except.error
+      | none => acc) (0 : Nat)
+    let commitRouteStart := (csCalls.filter fun (_, args, _) =>
+      let hasRoute := args.any fun a => DM5Report.hasConstHead `LeanIn.Runtime.PinnedConn.route a
+      let hasStart := args.any fun a =>
+        match a with
+        | .lam _ _ b _ => DM5Report.suffixCount b ".spawnAwaitWithAbort" > 0
+        | _ => false
+      hasRoute && hasStart).length
+    let stRaw : Nat := env.constants.toList.foldl (fun (acc : Nat) (cn, ci) =>
+      let s := DM5Report.stripPrivateName cn.toString
+      if s.startsWith (full ++ ".St.") then
+        match ci with
+        | .ctorInfo c => acc + DM5Report.exactCount c.type `LeanIn.Runtime.RawCell
+        | _ => acc
+      else acc) (0 : Nat)
+    logInfo m!"dm5struct|probe={probe}|spawnAwait={sa}|spawnWithAbort={sw}|rawNew={rawNew}|rawAwait={rawAwait}|rawResolve={rawResolve}|rawType={rawType}|stRawCell={stRaw}|commitStart2={commitStart2}|route={route}|commitRouteStart={commitRouteStart}|unscoped={unscoped}|abortOk={saAbortOk}|spawnAbortOk={swAbortOk}|mapOk={mapOk}|mapErr={mapErr}"
+  for probe in probes do
+    let names := DM5Report.declNames env ("DM5." ++ probe)
+    logInfo m!"dm5decls|probe={probe}|names={String.intercalate "," names}"
+
 namespace DM3
 
 public structure Rec where
@@ -2992,6 +3466,744 @@ private def runPinnedFallback4 : IO UInt32 := do
 
 end DM4
 
+namespace DM5Caller
+
+private def say5 (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def tid5 : IO Nat := do return (← IO.getTID).toNat
+
+private def readNat5 (c : Std.Mutex Nat) : IO Nat := c.atomically do pure (← get)
+
+private def readTids5 (c : Std.Mutex (List Nat)) : IO (List Nat) :=
+  c.atomically do pure (← get)
+
+private def readStrs5 (c : Std.Mutex (List String)) : IO (List String) :=
+  c.atomically do pure (← get)
+
+private def bumpM5 (c : Std.Mutex Nat) : IO Unit :=
+  c.atomically do modify (fun n => n + 1)
+
+private def errorText5 : IO.Error → String
+  | .userError msg => msg
+  | e => toString e
+
+private def exceptNatText5 (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok v => s!"ok:{v}"
+  | .error e => s!"error:{DM3.errorKind e}:{errorText5 e}"
+
+private def exceptNatErrText5 (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok _ => "none"
+  | .error e => errorText5 e
+
+private def boolText5 (b : Bool) : String := if b then "yes" else "no"
+
+private def tidsAllSame5 (ts : List Nat) : Bool :=
+  match ts with
+  | [] => false
+  | x :: xs => xs.all (fun y => y == x)
+
+private def firstTid5 (tids : List Nat) : String :=
+  match tids.reverse with
+  | [] => "none"
+  | x :: _ => toString x
+
+private def formatStrs5 (xs : List String) : String :=
+  match xs.reverse with
+  | [] => "none"
+  | ys => String.intercalate "," ys
+
+private def awaitJoin5 {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? cell with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady cell ctx k⟩
+
+private structure OpState where
+  mode : String
+  payload : String
+  slot : Std.Mutex (Option (Except IO.Error Unit → IO Unit))
+  gate : DM3.Gate
+
+private def makeOps5 (mode payload : String) (gate : DM3.Gate) :
+    IO (LeanIn.Async.Op.Interface × OpState) := do
+  let slot ← Std.Mutex.new (none : Option (Except IO.Error Unit → IO Unit))
+  let st : OpState := { mode := mode, payload := payload, slot := slot, gate := gate }
+  let ops : LeanIn.Async.Op.Interface :=
+    { readFn := fun _ _ resume => resume none
+      sendFn := fun _ resume => do
+        match st.mode with
+        | "ready-ok" => resume (.ok ())
+        | "ready-error" => resume (.error (IO.userError st.payload))
+        | "parked" => do
+            st.slot.atomically do set (some resume)
+            DM3.Gate.signal st.gate "parked"
+        | _ => resume (.error (IO.userError "dm5-bad-op-mode"))
+      sendAllFn := fun _ resume => resume (.error (IO.userError "dm5-unused-send-all"))
+      closeFn := fun _ => pure () }
+  return (ops, st)
+
+private def releaseParked5 (st : OpState) (r : Except IO.Error Unit) : IO Unit := do
+  let stored? ← st.slot.atomically do
+    let v ← get
+    set (none : Option (Except IO.Error Unit → IO Unit))
+    pure v
+  match stored? with
+  | some resume => resume r
+  | none => throw (IO.userError "dm5: parked operation had no stored resume")
+
+private structure CustomObs where
+  doneCount : Nat
+  failCount : Nat
+  abortCount : Nat
+  fin : Nat
+  finAtSettle : Nat
+  doneText : String
+  failText : String
+  abortKind : String
+  abortText : String
+
+private def runCustom5 (e : Sched.Executor LeanIn.Task.Item 256) (fin : Std.Mutex Nat)
+    (start : LeanIn.Async.CompletionOf IO.Error (Except IO.Error Nat) →
+      LeanIn.Async.AbortDestination → IO Unit) : IO CustomObs := do
+  let doneC ← Std.Mutex.new 0
+  let failC ← Std.Mutex.new 0
+  let abortC ← Std.Mutex.new 0
+  let doneT ← Std.Mutex.new "none"
+  let failT ← Std.Mutex.new "none"
+  let abortK ← Std.Mutex.new "none"
+  let abortT ← Std.Mutex.new "none"
+  let finSettle ← Std.Mutex.new 0
+  let settled ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let push := Runtime.sharedPush e
+  let recordSettle : IO Unit := do
+    let f ← readNat5 fin
+    finSettle.atomically do set f
+  let comp : LeanIn.Async.CompletionOf IO.Error (Except IO.Error Nat) :=
+    { done := fun v => do
+        recordSettle
+        doneC.atomically do modify (fun n => n + 1)
+        doneT.atomically do set (exceptNatText5 v)
+        LeanIn.Task.Join.resolve settled push ()
+      fail := fun err => do
+        recordSettle
+        failC.atomically do modify (fun n => n + 1)
+        failT.atomically do set s!"{DM3.errorKind err}:{errorText5 err}"
+        LeanIn.Task.Join.resolve settled push () }
+  let abortCb : LeanIn.Async.AbortDestination := fun reason => do
+    recordSettle
+    abortC.atomically do modify (fun n => n + 1)
+    abortK.atomically do set (DM3.errorKind reason)
+    abortT.atomically do set (errorText5 reason)
+    LeanIn.Task.Join.resolve settled push ()
+  let program : LeanIn.Task.Async Unit := do
+    monadLift (start comp abortCb)
+    let _ ← awaitJoin5 settled
+    pure ()
+  let _ ← Runtime.run e program
+  let dc ← readNat5 doneC
+  let fc ← readNat5 failC
+  let ac ← readNat5 abortC
+  let f ← readNat5 fin
+  let fs ← readNat5 finSettle
+  let dt ← doneT.atomically do pure (← get)
+  let ft ← failT.atomically do pure (← get)
+  let ak ← abortK.atomically do pure (← get)
+  let abt ← abortT.atomically do pure (← get)
+  return { doneCount := dc, failCount := fc, abortCount := ac,
+           fin := f, finAtSettle := fs, doneText := dt, failText := ft,
+           abortKind := ak, abortText := abt }
+
+private def attemptPlace5 {α : Type} (call : Runtime.Pinned (Except IO.Error α)) :
+    Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  Runtime.Pinned.handle
+    (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+private def recordPlaceResult5 {α : Type} (rec : DM3.Rec) (fmt : α → String)
+    (res : Except IO.Error (Except IO.Error α)) : IO Unit := do
+  match res with
+  | .error err =>
+      rec.put "error" (DM3.errorKind err)
+      rec.put "resultChannel" "thrown"
+      rec.put "errorMessage" (errorText5 err)
+  | .ok (.ok v) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "ok"
+      rec.put "resultValue" (fmt v)
+  | .ok (.error err) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "exceptValue"
+      rec.put "closed" "yes"
+      rec.put "errorMessage" (errorText5 err)
+
+private def runAllRuntime5 : IO UInt32 := do
+  -- plain
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5Plain () push 17 ran ctids after tids)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let ts ← readTids5 tids
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=plain|channel=ok|result={exceptNatText5 r}|ran={rn}|after={a}|tidCount={ts.length}|tidMatch={boolText5 (tidsAllSame5 ts)}"
+    | .error err => say5 s!"dm5|case=plain|channel=error|errorKind={DM3.errorKind err}"
+  -- ascribed
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5Ascribed () push 18 ran ctids after tids)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let ts ← readTids5 tids
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=ascribed|channel=ok|result={exceptNatText5 r}|ran={rn}|after={a}|tidCount={ts.length}|tidMatch={boolText5 (tidsAllSame5 ts)}"
+    | .error err => say5 s!"dm5|case=ascribed|channel=error|errorKind={DM3.errorKind err}"
+  -- discard
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5Discard () push 19 ran ctids after tids)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let ts ← readTids5 tids
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=discard|channel=ok|result={r}|ran={rn}|after={a}|tidCount={ts.length}|tidMatch={boolText5 (tidsAllSame5 ts)}"
+    | .error err => say5 s!"dm5|case=discard|channel=error|errorKind={DM3.errorKind err}"
+  -- callback host
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5CallbackHost () push 20 ran ctids after tids)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let ts ← readTids5 tids
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=callback|channel=ok|result={exceptNatText5 r}|ran={rn}|after={a}|tidCount={ts.length}|tidMatch={boolText5 (tidsAllSame5 ts)}"
+    | .error err => say5 s!"dm5|case=callback|channel=error|errorKind={DM3.errorKind err}"
+  -- child typed failure as .error value
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e (DM5.dm5ChildErr () push "dm5-child-error" ran ctids after)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=childErr|channel=ok|result={exceptNatText5 r}|errText={exceptNatErrText5 r}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=childErr|channel=error|errorKind={DM3.errorKind err}"
+  -- parent try/catch around collapsed pair
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let handlers ← Std.Mutex.new 0
+    let out ← Runtime.run e
+      (DM5.dm5TryChildErr () push "dm5-try-child-error" ran ctids after handlers)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let h ← readNat5 handlers
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=tryChildErr|channel=ok|result={exceptNatText5 r}|errText={exceptNatErrText5 r}|ran={rn}|after={a}|handlers={h}"
+    | .error err => say5 s!"dm5|case=tryChildErr|channel=error|errorKind={DM3.errorKind err}"
+  -- parent match .error and rethrow inside try
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let handlers ← Std.Mutex.new 0
+    let caught ← Std.Mutex.new ([] : List String)
+    let out ← Runtime.run e
+      (DM5.dm5RethrowChildErr () push "dm5-rethrow-child-error" ran ctids handlers caught)
+    let rn ← readNat5 ran
+    let h ← readNat5 handlers
+    let cs ← readStrs5 caught
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=rethrowChildErr|channel=ok|result={r}|ran={rn}|handlers={h}|caught={formatStrs5 cs}"
+    | .error err => say5 s!"dm5|case=rethrowChildErr|channel=error|errorKind={DM3.errorKind err}"
+  -- child Op.send ready ok then typed failure
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let gate ← DM3.Gate.new
+    let (ops, _) ← makeOps5 "ready-ok" "" gate
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e
+      (DM5.dm5OpFailParent () push ops "dm5-op-child-fail" ran ctids after)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=opSendChildFail|channel=ok|result={exceptNatText5 r}|errText={exceptNatErrText5 r}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=opSendChildFail|channel=error|errorKind={DM3.errorKind err}"
+  -- abort ready
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let gate ← DM3.Gate.new
+    let (ops, _) ← makeOps5 "ready-error" "dm5-abort-ready" gate
+    let fin ← Std.Mutex.new 0
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let obs ← runCustom5 e fin (fun comp abort =>
+      DM5.dm5AbortParent.runWithAbort () push ops 9 fin ran ctids after comp abort)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    say5 s!"dm5|case=abortReady|abortCount={obs.abortCount}|abortKind={obs.abortKind}|abortText={obs.abortText}|doneCount={obs.doneCount}|failCount={obs.failCount}|after={a}|ran={rn}|fin={obs.fin}|finAtSettle={obs.finAtSettle}"
+  -- abort parked
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let gate ← DM3.Gate.new
+    let (ops, st) ← makeOps5 "parked" "dm5-abort-parked" gate
+    let fin ← Std.Mutex.new 0
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let released ← Std.Mutex.new (false : Bool)
+    let coord ← IO.asTask (do
+      let _ ← DM3.Gate.wait gate
+      releaseParked5 st (.error (IO.userError "dm5-abort-parked"))
+      released.atomically do set true) _root_.Task.Priority.dedicated
+    let obs ← runCustom5 e fin (fun comp abort =>
+      DM5.dm5AbortParent.runWithAbort () push ops 9 fin ran ctids after comp abort)
+    let _ ← IO.wait coord
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let rel ← released.atomically do pure (← get)
+    say5 s!"dm5|case=abortParked|abortCount={obs.abortCount}|abortKind={obs.abortKind}|abortText={obs.abortText}|doneCount={obs.doneCount}|failCount={obs.failCount}|after={a}|ran={rn}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|released={boolText5 rel}"
+  -- finalizer: child success
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let fin ← Std.Mutex.new 0
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let obs ← runCustom5 e fin (fun comp abort =>
+      DM5.dm5Final.runWithAbort () push 29 fin ran ctids after tids comp abort)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    let ts ← readTids5 tids
+    say5 s!"dm5|case=finSuccess|doneText={obs.doneText}|doneCount={obs.doneCount}|failCount={obs.failCount}|abortCount={obs.abortCount}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|ran={rn}|after={a}|tidCount={ts.length}|tidMatch={boolText5 (tidsAllSame5 ts)}"
+  -- finalizer: child typed failure as .error value
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let fin ← Std.Mutex.new 0
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let obs ← runCustom5 e fin (fun comp abort =>
+      DM5.dm5FinalChildErr.runWithAbort () push "dm5-final-child-error" fin ran ctids after comp abort)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    say5 s!"dm5|case=finChildErr|doneText={obs.doneText}|doneCount={obs.doneCount}|failCount={obs.failCount}|abortCount={obs.abortCount}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|ran={rn}|after={a}"
+  -- finalizer: parent typed failure after join
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let fin ← Std.Mutex.new 0
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let obs ← runCustom5 e fin (fun comp abort =>
+      DM5.dm5FinalParentFail.runWithAbort () push 31 fin ran ctids after comp abort)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    say5 s!"dm5|case=finParentFail|failText={obs.failText}|doneCount={obs.doneCount}|failCount={obs.failCount}|abortCount={obs.abortCount}|fin={obs.fin}|finAtSettle={obs.finAtSettle}|ran={rn}|after={a}"
+  -- non-adjacent cell path with intervening marker and parked child
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let gate ← DM3.Gate.new
+    let (ops, st) ← makeOps5 "parked" "" gate
+    let nearJoin ← DM3.Event.new
+    let fence ← DM3.Gate.new
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let coord ← IO.asTask (do
+      DM3.Event.wait nearJoin
+      push (LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence"))
+      let _ ← DM3.Gate.wait fence
+      let _ ← DM3.Gate.wait gate
+      releaseParked5 st (.ok ())) _root_.Task.Priority.dedicated
+    let out ← Runtime.run e
+      (DM5.dm5NonAdjacent () push ops 31 nearJoin ran ctids after)
+    let _ ← IO.wait coord
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=nonadj|channel=ok|result={exceptNatText5 r}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=nonadj|channel=error|errorKind={DM3.errorKind err}"
+  -- multi-use cell
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e (DM5.dm5TwoJoins () push 37 ran ctids after)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok (r1, r2) =>
+        say5 s!"dm5|case=multiUse|channel=ok|left={exceptNatText5 r1}|right={exceptNatText5 r2}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=multiUse|channel=error|errorKind={DM3.errorKind err}"
+  -- escaping handle
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e (DM5.dm5Escape () push 41 ran ctids after)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok (v, cell) =>
+        let later ← Std.Mutex.new (none : Option (Except IO.Error Nat))
+        LeanIn.Runtime.RawCell.await cell (fun r => later.atomically do set (some r))
+        let got? ← later.atomically do pure (← get)
+        let laterText := match got? with
+          | some r => exceptNatText5 r
+          | none => "none"
+        say5 s!"dm5|case=escape|channel=ok|value={v}|later={laterText}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=escape|channel=error|errorKind={DM3.errorKind err}"
+  -- join-ascription mentions cell
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e (DM5.dm5MentionAscent () push 43 ran ctids after)
+    let rn ← readNat5 ran
+    let a ← readNat5 after
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=mention|channel=ok|result={exceptNatText5 r}|ran={rn}|after={a}"
+    | .error err => say5 s!"dm5|case=mention|channel=error|errorKind={DM3.errorKind err}"
+  -- passed-cell RawCell.await control
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let cell ← LeanIn.Runtime.RawCell.new
+    LeanIn.Runtime.RawCell.resolve cell (.ok 47)
+    let after ← Std.Mutex.new 0
+    let out ← Runtime.run e (DM5.dm5PassedCell () cell after)
+    let a ← readNat5 after
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=passedCell|channel=ok|result={exceptNatText5 r}|after={a}"
+    | .error err => say5 s!"dm5|case=passedCell|channel=error|errorKind={DM3.errorKind err}"
+  -- explicit spawnAwait control
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5ExplicitAwait () push 53 ran ctids)
+    let rn ← readNat5 ran
+    match out with
+    | .ok v => say5 s!"dm5|case=explicitAwait|channel=ok|result={v}|ran={rn}"
+    | .error err => say5 s!"dm5|case=explicitAwait|channel=error|errorKind={DM3.errorKind err}"
+  -- parity: collapsed value shape versus public spawn/join/await reference
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let out ← Runtime.run e (DM5.dm5Plain () push 17 ran ctids after tids)
+    match out with
+    | .ok r => say5 s!"dm5|case=parityValueCompiled|channel=ok|outcome={exceptNatText5 r}"
+    | .error err => say5 s!"dm5|case=parityValueCompiled|channel=error|errorKind={DM3.errorKind err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let program : LeanIn.Task.Async (Except IO.Error Nat) := do
+      let child ← LeanIn.Task.Async.spawn
+        (do return (Except.ok (17 : Nat) : Except IO.Error Nat))
+      let r ← LeanIn.Task.Async.await child
+      return r
+    let out ← Runtime.run e program
+    say5 s!"dm5|case=parityValueReference|channel=ok|outcome={exceptNatText5 out}"
+  -- parity: collapsed child typed-failure value shape versus public spawn/join/await reference
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let ran ← Std.Mutex.new 0
+    let ctids ← Std.Mutex.new ([] : List Nat)
+    let after ← Std.Mutex.new 0
+    let handlers ← Std.Mutex.new 0
+    let out ← Runtime.run e
+      (DM5.dm5TryChildErr () push "dm5-parity-error" ran ctids after handlers)
+    let h ← readNat5 handlers
+    match out with
+    | .ok r =>
+        say5 s!"dm5|case=parityErrCompiled|channel=ok|outcome={exceptNatText5 r}|handlers={h}"
+    | .error err => say5 s!"dm5|case=parityErrCompiled|channel=error|errorKind={DM3.errorKind err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let program : LeanIn.Task.Async (Except IO.Error Nat × Nat) := do
+      let child ← LeanIn.Task.Async.spawn
+        (do
+          let r : Except IO.Error Nat :=
+            Except.error (IO.userError "dm5-parity-error")
+          return r)
+      let r ← LeanIn.Task.Async.await child
+      let handlers := 0
+      return (r, handlers)
+    let out ← Runtime.run e program
+    say5 s!"dm5|case=parityErrReference|channel=ok|outcome={exceptNatText5 out.1}|handlers={out.2}"
+  return 0
+
+private def runPinnedArm5 (caseName : String) (isFail : Bool) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let fin ← Std.Mutex.new 0
+  let ran ← Std.Mutex.new 0
+  let ctids ← Std.Mutex.new ([] : List Nat)
+  let after ← Std.Mutex.new 0
+  let tids ← Std.Mutex.new ([] : List Nat)
+  let doneC ← Std.Mutex.new 0
+  let failC ← Std.Mutex.new 0
+  let abortC ← Std.Mutex.new 0
+  let rec ← DM3.Rec.new [
+    ("handlerTid", "none"), ("valChannel", "none"), ("valOutcome", "none"),
+    ("valError", "none"), ("finAtSettle", "0"), ("fin", "0"),
+    ("doneCount", "0"), ("failCount", "0"), ("abortCount", "0"),
+    ("joinTid", "none"), ("joinCount", "0"), ("tidCount", "0"),
+    ("tidMatch", "none"), ("childTid", "none"), ("childCount", "0")]
+  let childPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← e.tryPushPinnedRaw 1 (LeanIn.Task.Item.sendable it).val
+    pure ()
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← DM3.ownerTry pc (do rec.put "handlerTid" (toString (← tid5)))
+    let body : LeanIn.Task.EAsync IO.Error (Except IO.Error Nat) :=
+      ⟨fun k ctx =>
+        let comp : LeanIn.Async.CompletionOf IO.Error (Except IO.Error Nat) :=
+          { done := fun v => do
+              let f ← readNat5 fin
+              rec.put "finAtSettle" (toString f)
+              bumpM5 doneC
+              k (.ok v) ctx,
+            fail := fun err => do
+              let f ← readNat5 fin
+              rec.put "finAtSettle" (toString f)
+              bumpM5 failC
+              rec.put "failKind" (DM3.errorKind err)
+              k (.error err) ctx }
+        let abortDest : LeanIn.Async.AbortDestination := fun reason => do
+          let f ← readNat5 fin
+          rec.put "finAtSettle" (toString f)
+          bumpM5 abortC
+          rec.put "abortKind" (DM3.errorKind reason)
+          k (.error reason) ctx
+        if isFail then
+          DM5.dm5PinnedFail.runWithAbort pc childPush "dm5-pinned-error"
+            fin ran ctids after tids comp abortDest
+        else
+          DM5.dm5Pinned.runWithAbort pc childPush 23
+            fin ran ctids after tids comp abortDest⟩
+    let res ← DM3.runOnRoute pc (fun _ => body)
+    let _ ← DM3.ownerTry pc (DM3.recordPlace rec "val" exceptNatText5 res)
+    pure ()
+  let server ← DM3.startPinnedRoute e 2 handler "dm5"
+  let _ ← IO.wait server
+  let ts ← readTids5 tids
+  let cts ← readTids5 ctids
+  let rn ← readNat5 ran
+  let a ← readNat5 after
+  let f ← readNat5 fin
+  let dc ← readNat5 doneC
+  let fc ← readNat5 failC
+  let ac ← readNat5 abortC
+  rec.put "childTid" (firstTid5 cts)
+  rec.put "childCount" (toString rn)
+  rec.put "joinTid" (firstTid5 ts)
+  rec.put "joinCount" (toString a)
+  rec.put "tidCount" (toString ts.length)
+  rec.put "tidMatch" (boolText5 (tidsAllSame5 ts))
+  rec.put "fin" (toString f)
+  rec.put "doneCount" (toString dc)
+  rec.put "failCount" (toString fc)
+  rec.put "abortCount" (toString ac)
+  let line ← DM3.Rec.line rec s!"dm5|case={caseName}" [
+    "handlerTid", "childTid", "childCount", "valChannel", "valOutcome",
+    "valError", "finAtSettle", "fin", "doneCount", "failCount", "abortCount",
+    "joinTid", "joinCount", "tidCount", "tidMatch"]
+  say5 line
+  return 0
+
+private def runPinnedValue5 : IO UInt32 := runPinnedArm5 "pinnedValue" false
+private def runPinnedFail5 : IO UInt32 := runPinnedArm5 "pinnedFail" true
+
+private def runPinnedStop5 : IO UInt32 := do
+  let e1 ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let e2 ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let c2 ← Runtime.startCarriers e2 1
+  let rec ← DM3.Rec.new [
+    ("handlerTid", "none"), ("abortTid", "none"), ("abortReasonKind", "none"),
+    ("abortReason", ""), ("abortCount", "0"), ("abortCountAfterChild", "0"),
+    ("cleanupRunCount", "0"), ("cleanupRunCountAfterChild", "0"),
+    ("cleanupTid", "none"), ("cleanupSeq", "0"), ("abortSettleSeq", "0"),
+    ("childTid", "none"), ("childTidCount", "0"), ("childTidMatch", "none"),
+    ("childCount", "0"), ("handlerClosedCount", "0"), ("handlerClosedKind", "none"),
+    ("routeSettledCount", "0"), ("callerActionCount", "0"),
+    ("lateCallerActionCount", "0"), ("joinTid", "none"), ("lateChildCompletionCount", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("closed", "none"),
+    ("error", "none"), ("errorMessage", "")]
+  let nearCollapsed ← DM3.Event.new
+  let parkedFence ← DM3.Gate.new
+  let childGate ← DM3.Gate.new
+  let childDone ← DM3.Event.new
+  let lateFlag ← Std.Mutex.new (false : Bool)
+  let scope ← LeanIn.Runtime.Scope.new
+  let seq ← Std.Mutex.new 0
+  let cleanupSeqBox ← Std.Mutex.new 0
+  let cleanupRun ← Std.Mutex.new 0
+  let cleanupTids ← Std.Mutex.new ([] : List Nat)
+  let ran ← Std.Mutex.new 0
+  let after ← Std.Mutex.new 0
+  let lateCall ← Std.Mutex.new 0
+  let ctids ← Std.Mutex.new ([] : List Nat)
+  let tids ← Std.Mutex.new ([] : List Nat)
+  let abortCount ← Std.Mutex.new 0
+  let handlerClosedC ← Std.Mutex.new 0
+  let routeSettledC ← Std.Mutex.new 0
+  let lateChildC ← Std.Mutex.new 0
+  let childPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    e2.pushPinnedRaw 0 (LeanIn.Task.Item.sendable it).val
+  let abortCb : LeanIn.Async.AbortDestination := fun reason => do
+    rec.put "abortTid" (toString (← tid5))
+    rec.put "abortReasonKind" (DM3.errorKind reason)
+    rec.put "abortReason" (errorText5 reason)
+    LeanIn.Runtime.Scope.exit scope
+    let s ← seq.atomically do
+      let n ← get
+      set (n + 1)
+      pure (n + 1)
+    rec.put "abortSettleSeq" (toString s)
+    bumpM5 abortCount
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← DM3.ownerTry pc (do rec.put "handlerTid" (toString (← tid5)))
+    let res ← attemptPlace5
+      (Runtime.Pinned.placeOn 0 .strict
+        (⟨fun k ctx =>
+            DM5.dm5PinnedStop.runWithAbort pc childPush 59 childGate nearCollapsed scope
+              lateFlag ran after cleanupRun lateCall ctids tids cleanupTids seq cleanupSeqBox
+              ({ done := fun v => k (.ok v) ctx,
+                 fail := fun err => k (.error err) ctx } :
+                LeanIn.Async.CompletionOf IO.Error (Except IO.Error Nat))
+              abortCb⟩ : LeanIn.Task.EAsync IO.Error (Except IO.Error Nat)))
+    let _ ← DM3.ownerTry pc (do
+      recordPlaceResult5 rec exceptNatText5 res
+      match res with
+      | .ok (.error err) =>
+          rec.put "handlerClosedKind" (DM3.errorKind err)
+          bumpM5 handlerClosedC
+      | _ => pure ())
+    pure ()
+  let server ← DM3.startPinnedRoute e1 2 handler "dm5"
+  let _ ← DM3.Event.wait nearCollapsed
+  let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (DM3.Gate.signal parkedFence "fence")
+  let _ ← e1.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+  let _ ← DM3.Gate.wait parkedFence
+  let _ ← LeanIn.Runtime.Scope.addWait scope (Sched.Executor.stop e1)
+  LeanIn.Runtime.Scope.cancelNow scope
+  let _ ← IO.wait server
+  bumpM5 routeSettledC
+  let ac0 ← readNat5 abortCount
+  let cc0 ← readNat5 cleanupRun
+  rec.put "abortCount" (toString ac0)
+  rec.put "cleanupRunCount" (toString cc0)
+  lateFlag.atomically do set true
+  DM3.Gate.signal childGate "release"
+  let marker : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (DM3.Event.signal childDone)
+  e2.pushPinnedRaw 0 (LeanIn.Task.Item.sendable marker).val
+  let _ ← DM3.Event.wait childDone
+  bumpM5 lateChildC
+  Runtime.Carriers.stop c2
+  Runtime.Carriers.join c2
+  let ac1 ← readNat5 abortCount
+  let cc1 ← readNat5 cleanupRun
+  let rn ← readNat5 ran
+  let a ← readNat5 after
+  let lc ← readNat5 lateCall
+  let cts ← readTids5 ctids
+  let ts ← readTids5 tids
+  let clTids ← readTids5 cleanupTids
+  let hc ← readNat5 handlerClosedC
+  let rsc ← readNat5 routeSettledC
+  let lcc ← readNat5 lateChildC
+  let cs ← cleanupSeqBox.atomically do pure (← get)
+  rec.put "abortCountAfterChild" (toString ac1)
+  rec.put "cleanupRunCountAfterChild" (toString cc1)
+  rec.put "cleanupTid" (firstTid5 clTids)
+  rec.put "cleanupSeq" (toString cs)
+  rec.put "childTid" (firstTid5 cts)
+  rec.put "childTidCount" (toString cts.length)
+  rec.put "childTidMatch" (boolText5 (tidsAllSame5 cts))
+  rec.put "childCount" (toString rn)
+  rec.put "handlerClosedCount" (toString hc)
+  rec.put "routeSettledCount" (toString rsc)
+  rec.put "callerActionCount" (toString a)
+  rec.put "lateCallerActionCount" (toString lc)
+  rec.put "joinTid" (firstTid5 ts)
+  rec.put "lateChildCompletionCount" (toString lcc)
+  let line ← DM3.Rec.line rec "dm5|case=pinnedStop" [
+    "handlerTid", "abortTid", "abortReasonKind", "abortReason", "abortCount",
+    "abortCountAfterChild", "cleanupRunCount", "cleanupRunCountAfterChild",
+    "cleanupTid", "cleanupSeq", "abortSettleSeq", "childTid", "childTidCount",
+    "childTidMatch", "childCount", "handlerClosedCount", "handlerClosedKind",
+    "routeSettledCount", "callerActionCount", "lateCallerActionCount",
+    "joinTid", "lateChildCompletionCount", "resultChannel", "resultValue",
+    "closed", "error", "errorMessage"]
+  say5 line
+  return 0
+
+end DM5Caller
+
 public def main (args : List String) : IO UInt32 :=
   try
     match args with
@@ -3002,12 +4214,17 @@ public def main (args : List String) : IO UInt32 :=
     | ["dm4-runtime"] => DM4.runAllRuntime4
     | ["dm4-pinned-ready"] => DM4.runPinnedReady4
     | ["dm4-pinned-fallback"] => DM4.runPinnedFallback4
+    | ["dm5-runtime"] => DM5Caller.runAllRuntime5
+    | ["dm5-pinned-value"] => DM5Caller.runPinnedValue5
+    | ["dm5-pinned-fail"] => DM5Caller.runPinnedFail5
+    | ["dm5-pinned-stop"] => DM5Caller.runPinnedStop5
     | _ =>
         IO.println "dm3|usage=runtime|pinned-ready|pinned-fallback|pinned-stop"
         return 2
   catch err =>
     let pref := match args with
       | ["dm4-runtime"] | ["dm4-pinned-ready"] | ["dm4-pinned-fallback"] => "dm4"
+      | ["dm5-runtime"] | ["dm5-pinned-value"] | ["dm5-pinned-fail"] | ["dm5-pinned-stop"] => "dm5"
       | _ => "dm3"
     IO.println s!"{pref}|case=fatal|error={toString err}"
     return 0
@@ -3993,9 +5210,638 @@ EOF
   dm4_check_probe dmSelPinned pinned 0 2 1 0
 }
 
+# --- DM5 — single-use immediate spawn+join collapse with non-collapsed controls ---------------
+
+DM5_FAMILY="entry,run,runWithAbort,spawn,spawnAwait,spawnAwaitWithAbort,spawnWithAbort,step"
+DM5_FAMILY_FIN="entry,finally.run,finally.step,run,runWithAbort,spawn,spawnAwait,spawnAwaitWithAbort,spawnWithAbort,step"
+
+dm5_expect_field() {
+  local probe="$1" line="$2" key="$3" exp="$4" msg="$5" val
+  val="$(field "$line" "$key")" ||
+    then_failed "DM5 $probe Then: structural record has no unique $key" "record=[$line]"
+  [ "$val" = "$exp" ] ||
+    then_failed "DM5 $probe Then: $msg" "$key=$val, expected $exp" "record=[$line]"
+}
+
+dm5_names_base() {
+  printf '%s\n' "$1" | tr ',' '\n' | grep -v '^step\._unsafe_rec$' | paste -sd, -
+}
+
+dm5_check_collapsed() {
+  local probe="$1" pinned="$2" line
+  line="$(dm_struct_line dm5struct "$probe")" ||
+    then_failed "DM5 $probe Then: expected one structural record for the probe" "file=$tmp/lean.out"
+  dm5_expect_field "$probe" "$line" spawnAwait 1 \
+    "generated step lacks its collapsed spawnAwaitWithAbort call"
+  dm5_expect_field "$probe" "$line" spawnWithAbort 0 \
+    "collapsed step still emits spawnWithAbort"
+  dm5_expect_field "$probe" "$line" rawNew 0 \
+    "collapsed pair still allocates RawCell.new"
+  dm5_expect_field "$probe" "$line" rawAwait 0 \
+    "collapsed pair still emits RawCell.await"
+  dm5_expect_field "$probe" "$line" rawResolve 0 \
+    "collapsed pair still emits RawCell.resolve"
+  dm5_expect_field "$probe" "$line" stRawCell 0 \
+    "collapsed probe state carries a RawCell completion-cell field"
+  dm5_expect_field "$probe" "$line" unscoped 0 \
+    "collapsed step carries an unscoped abort destination"
+  dm5_expect_field "$probe" "$line" abortOk 1 \
+    "collapsed spawnAwaitWithAbort does not carry the caller __asyncAbort"
+  dm5_expect_field "$probe" "$line" mapOk 1 \
+    "collapsed completion does not map child done to Except.ok"
+  dm5_expect_field "$probe" "$line" mapErr 1 \
+    "collapsed completion does not map child fail to Except.error"
+  if [ "$pinned" = pinned ]; then
+    dm5_expect_field "$probe" "$line" commitStart2 1 \
+      "pinned collapsed step does not carry exactly one commitStart2"
+    dm5_expect_field "$probe" "$line" route 1 \
+      "pinned collapsed step does not carry PinnedConn.route"
+    dm5_expect_field "$probe" "$line" commitRouteStart 1 \
+      "pinned commitStart2 receiver/start lambda does not route the collapsed spawnAwaitWithAbort"
+  else
+    dm5_expect_field "$probe" "$line" commitStart2 0 \
+      "non-pinned collapsed step carries commitStart2"
+    dm5_expect_field "$probe" "$line" route 0 \
+      "non-pinned collapsed step carries PinnedConn.route"
+    dm5_expect_field "$probe" "$line" commitRouteStart 0 \
+      "non-pinned collapsed step carries a pinned route commit"
+  fi
+}
+
+dm5_check_control() {
+  local probe="$1" sw="$2" sa="$3" rawn="$4" rawaw="$5" rawres="$6" line
+  line="$(dm_struct_line dm5struct "$probe")" ||
+    then_failed "DM5 $probe Then: expected one structural record for the control" "file=$tmp/lean.out"
+  dm5_expect_field "$probe" "$line" spawnWithAbort "$sw" \
+    "non-collapsed control spawnWithAbort count changed"
+  dm5_expect_field "$probe" "$line" spawnAwait "$sa" \
+    "non-collapsed control spawnAwaitWithAbort count changed"
+  dm5_expect_field "$probe" "$line" rawNew "$rawn" \
+    "non-collapsed control RawCell.new allocation count changed"
+  dm5_expect_field "$probe" "$line" rawAwait "$rawaw" \
+    "non-collapsed control RawCell.await count changed"
+  dm5_expect_field "$probe" "$line" rawResolve "$rawres" \
+    "non-collapsed control RawCell.resolve count changed"
+  if [ "$sw" = 1 ]; then
+    dm5_expect_field "$probe" "$line" spawnAbortOk 1 \
+      "non-collapsed spawnWithAbort does not carry the caller __asyncAbort"
+  else
+    dm5_expect_field "$probe" "$line" spawnAbortOk 0 \
+      "non-spawn control carries a spawnWithAbort abort argument"
+  fi
+  dm5_expect_field "$probe" "$line" abortOk "$sa" \
+    "non-collapsed control spawnAwaitWithAbort abort relation changed"
+  dm5_expect_field "$probe" "$line" mapOk 0 \
+    "non-collapsed control carries a collapsed done mapping"
+  dm5_expect_field "$probe" "$line" mapErr 0 \
+    "non-collapsed control carries a collapsed fail mapping"
+}
+
+dm5_check_explicit() {
+  local probe="$1" line
+  line="$(dm_struct_line dm5struct "$probe")" ||
+    then_failed "DM5 $probe Then: expected one structural record for the explicit spawnAwait control" \
+      "file=$tmp/lean.out"
+  dm5_expect_field "$probe" "$line" spawnAwait 1 \
+    "explicit spawnAwait control does not emit spawnAwaitWithAbort"
+  dm5_expect_field "$probe" "$line" spawnWithAbort 0 \
+    "explicit spawnAwait control emits spawnWithAbort"
+  dm5_expect_field "$probe" "$line" rawNew 0 \
+    "explicit spawnAwait control allocates RawCell.new"
+  dm5_expect_field "$probe" "$line" rawAwait 0 \
+    "explicit spawnAwait control emits RawCell.await"
+  dm5_expect_field "$probe" "$line" rawResolve 0 \
+    "explicit spawnAwait control emits RawCell.resolve"
+  dm5_expect_field "$probe" "$line" stRawCell 0 \
+    "explicit spawnAwait control carries a RawCell state field"
+  dm5_expect_field "$probe" "$line" commitStart2 0 \
+    "explicit spawnAwait control carries commitStart2"
+  dm5_expect_field "$probe" "$line" route 0 \
+    "explicit spawnAwait control carries PinnedConn.route"
+  dm5_expect_field "$probe" "$line" unscoped 0 \
+    "explicit spawnAwait control carries an unscoped abort destination"
+  dm5_expect_field "$probe" "$line" abortOk 1 \
+    "explicit spawnAwait control does not carry the caller __asyncAbort"
+  dm5_expect_field "$probe" "$line" mapOk 0 \
+    "explicit spawnAwait value shape changed to a collapsed ok mapping"
+  dm5_expect_field "$probe" "$line" mapErr 0 \
+    "explicit spawnAwait value shape changed to a collapsed fail mapping"
+}
+
+run_DM5() {
+  DM_PROBE_ONLY=1 run_DM3
+  local probe_out="$tmp/lean.out" runtime_out="$tmp/dm5-runtime.out" runtime_err="$tmp/dm5-runtime.err"
+  local diff_out runtime_lines async_lines asyncdecls_count decls_count
+
+  # Shared structural no-new-surface controls: classifier groups, public declaration set, probe declaration sets.
+  cat >"$tmp/dm5-runtime.expected" <<'EOF'
+LeanIn.Runtime.Io.acceptRaw
+LeanIn.Runtime.Io.closeRaw
+LeanIn.Runtime.Io.recvRaw
+LeanIn.Runtime.Io.recvStallRaw
+LeanIn.Runtime.Io.recvTimeoutRaw
+LeanIn.Runtime.Io.sendAllRaw
+LeanIn.Runtime.Io.sendRaw
+LeanIn.Runtime.Io.sleepRaw
+LeanIn.Runtime.RawCell.await
+LeanIn.Runtime.RawCell.new
+LeanIn.Runtime.RawCell.resolve
+LeanIn.Runtime.VM.runAsync
+LeanIn.Runtime.selectRaw
+LeanIn.Runtime.timeoutRaw
+LeanIn.Runtime.timerRaw
+EOF
+  cat >"$tmp/dm5-async.expected" <<'EOF'
+LeanIn.Async.Machine.awaitOp
+LeanIn.Async.Op.close
+LeanIn.Async.Op.read
+LeanIn.Async.Op.send
+LeanIn.Async.Op.sendAll
+LeanIn.Async.awaitOp
+EOF
+  dm3_extract_classifier_group LeanIn/Async.lean Runtime >"$tmp/dm5-runtime.txt"
+  dm3_extract_classifier_group LeanIn/Async.lean Async >"$tmp/dm5-async.txt"
+  runtime_lines=$(grep -Ec '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Runtime\.' LeanIn/Async.lean || true)
+  async_lines=$(grep -Ec '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Async\.' LeanIn/Async.lean || true)
+  [ "$runtime_lines" -eq 17 ] ||
+    then_failed "DM5 structural no-new-surface Then: classifier Runtime pattern lines=$runtime_lines, expected 17"
+  [ "$async_lines" -eq 6 ] ||
+    then_failed "DM5 structural no-new-surface Then: classifier Async pattern lines=$async_lines, expected 6"
+  if grep -nE '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Runtime\.' LeanIn/Async.lean |
+      grep -vE 'LeanIn\.Runtime\.(Io\.(acceptRaw|closeRaw|recvRaw|recvStallRaw|recvTimeoutRaw|sendAllRaw|sendRaw|sleepRaw)|RawCell\.(await|new|resolve)|VM\.runAsync|selectRaw|timeoutRaw|timerRaw)' >/dev/null; then
+    then_failed "DM5 structural no-new-surface Then: a classifier Runtime pattern names an unpinned Runtime constant"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm5-runtime.expected" "$tmp/dm5-runtime.txt")"; then
+    then_failed "DM5 structural no-new-surface Then: classifier Runtime group differs from the pinned fifteen names" "$diff_out"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm5-async.expected" "$tmp/dm5-async.txt")"; then
+    then_failed "DM5 structural no-new-surface Then: classifier Async group differs from the pinned six names" "$diff_out"
+  fi
+  grep -Fxq 'LeanIn.Runtime.Io.sleepRaw' "$tmp/dm5-runtime.txt" ||
+    setup_error "DM5 classifier detector affirmative control: existing Runtime pattern was not extracted"
+  grep -Fxq 'LeanIn.Async.awaitOp' "$tmp/dm5-async.txt" ||
+    setup_error "DM5 classifier detector affirmative control: existing Async pattern was not extracted"
+  cp LeanIn/Async.lean "$tmp/dm5-async-mutant.lean"
+  printf '  | `(LeanIn.Runtime.Dm5Bogus.op) => pure (.unknown)\n' >>"$tmp/dm5-async-mutant.lean"
+  dm3_extract_classifier_group "$tmp/dm5-async-mutant.lean" Runtime >"$tmp/dm5-runtime-mutant.txt"
+  if diff -q "$tmp/dm5-runtime.expected" "$tmp/dm5-runtime-mutant.txt" >/dev/null 2>&1; then
+    setup_error "DM5 classifier detector near-miss control did not reject an added Runtime pattern"
+  fi
+  grep -Fxq 'LeanIn.Runtime.Dm5Bogus.op' "$tmp/dm5-runtime-mutant.txt" ||
+    setup_error "DM5 classifier detector near-miss control did not extract the added Runtime pattern"
+
+  cat >"$tmp/dm5-asyncdecls.expected" <<'EOF'
+LeanIn.Async.Op.leanIn
+LeanIn.Async.asyncCallbackDecl
+LeanIn.Async.asyncCallbackInvoke
+LeanIn.Async.asyncFinallyDecl
+LeanIn.Async.awaitOp
+LeanIn.Async.computedInlining
+LeanIn.Async.elabMachineRunResultType
+LeanIn.Async.elabSpawnAwaitResultType
+LeanIn.Async.elabSpawnResultType
+LeanIn.Async.finallyDirect
+LeanIn.Async.finallyEntry
+LeanIn.Async.finallyEntryPinned
+LeanIn.Async.instAwaitableForallItemBaseIOUnitAsync
+LeanIn.Async.instInhabitedCallbackSig.default
+LeanIn.Async.instInhabitedFreeInfo.default
+LeanIn.Async.instInhabitedItem.default
+LeanIn.Async.machineRunResultType
+LeanIn.Async.mergeBound
+LeanIn.Async.pruneDeadCaptures
+LeanIn.Async.reportInlining
+LeanIn.Async.spawnAwaitResultType
+LeanIn.Async.spawnResultType
+LeanIn.Async.«_aux_LeanIn_Async___elabRules_LeanIn_Async_command__AsyncDef_(_:_)_:_Raises_:=__1»
+LeanIn.Async.«command__AsyncDef_(_:_)_:_Raises_:=_»
+EOF
+  asyncdecls_count=$(grep -c '^dm3asyncdecls|names=' "$probe_out" || true)
+  [ "$asyncdecls_count" -eq 1 ] ||
+    then_failed "DM5 structural no-new-surface Then: expected one LeanIn.Async declaration record" \
+      "found=$asyncdecls_count"
+  grep '^dm3asyncdecls|names=' "$probe_out" | sed 's/^dm3asyncdecls|names=//' | tr ',' '\n' >"$tmp/dm5-asyncdecls.actual"
+  grep -Fxq 'LeanIn.Async.awaitOp' "$tmp/dm5-asyncdecls.actual" ||
+    setup_error "DM5 declaration detector affirmative control: existing LeanIn.Async.awaitOp missing"
+  grep -Fxq 'LeanIn.Async.finallyDirect' "$tmp/dm5-asyncdecls.actual" ||
+    setup_error "DM5 declaration detector affirmative control: existing LeanIn.Async.finallyDirect missing"
+  cp "$tmp/dm5-asyncdecls.actual" "$tmp/dm5-asyncdecls.mutant"
+  printf 'LeanIn.Async.dm5BogusReady\n' >>"$tmp/dm5-asyncdecls.mutant"
+  sort -u -o "$tmp/dm5-asyncdecls.mutant" "$tmp/dm5-asyncdecls.mutant"
+  if diff -q "$tmp/dm5-asyncdecls.expected" "$tmp/dm5-asyncdecls.mutant" >/dev/null 2>&1; then
+    setup_error "DM5 declaration detector near-miss control did not reject an added LeanIn.Async declaration"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm5-asyncdecls.expected" "$tmp/dm5-asyncdecls.actual")"; then
+    then_failed "DM5 structural no-new-surface Then: LeanIn/Async.lean public declaration set changed" "$diff_out"
+  fi
+
+  cat >"$tmp/dm5-decls.expected" <<EOF
+dm5ValueChild|$DM5_FAMILY
+dm5FailChild|$DM5_FAMILY
+dm5SendChild|$DM5_FAMILY
+dm5SendFailChild|$DM5_FAMILY
+dm5GateChild|$DM5_FAMILY
+dm5Plain|$DM5_FAMILY
+dm5Ascribed|$DM5_FAMILY
+dm5Discard|$DM5_FAMILY
+dm5CallbackHost|$DM5_FAMILY
+dm5Final|$DM5_FAMILY_FIN
+dm5ChildErr|$DM5_FAMILY
+dm5TryChildErr|$DM5_FAMILY
+dm5RethrowChildErr|$DM5_FAMILY
+dm5OpFailParent|$DM5_FAMILY
+dm5AbortParent|$DM5_FAMILY_FIN
+dm5FinalChildErr|$DM5_FAMILY_FIN
+dm5FinalParentFail|$DM5_FAMILY_FIN
+dm5Escape|$DM5_FAMILY
+dm5TwoJoins|$DM5_FAMILY
+dm5NonAdjacent|$DM5_FAMILY
+dm5Unbound|$DM5_FAMILY
+dm5MentionAscent|$DM5_FAMILY
+dm5PassedCell|$DM5_FAMILY
+dm5ExplicitAwait|$DM5_FAMILY
+dm5Pinned|$DM5_FAMILY_FIN
+dm5PinnedFail|$DM5_FAMILY_FIN
+dm5PinnedStop|$DM5_FAMILY
+EOF
+  decls_count=$(grep -c '^dm5decls|' "$probe_out" || true)
+  [ "$decls_count" -eq 27 ] ||
+    then_failed "DM5 structural no-new-surface Then: expected one generated-declaration record per DM5 probe" \
+      "found=$decls_count, expected=27"
+  local dm5PlainDecls dm5PlainExpected dm5PlainMutant dm5PlainBase dm5PlainExpectedBase
+  dm5PlainDecls="$(grep '^dm5decls|probe=dm5Plain|' "$probe_out" | sed 's/^dm5decls|probe=dm5Plain|names=//')"
+  dm5PlainExpected="$(sed -n 's/^dm5Plain|//p' "$tmp/dm5-decls.expected")"
+  case "$dm5PlainDecls" in
+    *entry*step*) : ;;
+    *) setup_error "DM5 declaration-set detector affirmative control: dm5Plain family names missing entry/step" ;;
+  esac
+  dm5PlainBase="$(dm5_names_base "$dm5PlainDecls")"
+  dm5PlainExpectedBase="$(dm5_names_base "$dm5PlainExpected")"
+  [ "$dm5PlainBase" = "$dm5PlainExpectedBase" ] ||
+    setup_error "DM5 declaration-set detector affirmative control: unmutated dm5Plain names do not match expected family" \
+      "got=[$dm5PlainBase]" "expected=[$dm5PlainExpectedBase]"
+  dm5PlainMutant="$dm5PlainDecls,dm5BogusReady"
+  if [ "$(dm5_names_base "$dm5PlainMutant")" = "$dm5PlainExpectedBase" ]; then
+    setup_error "DM5 declaration-set detector near-miss control accepted an added generated name"
+  fi
+  local probe expected got got_base expected_base
+  while IFS='|' read -r probe expected; do
+    got="$(grep -E "^dm5decls\|probe=${probe}\|" "$probe_out" | sed -n "s/^dm5decls|probe=${probe}|names=//p")"
+    got_base="$(dm5_names_base "$got")"
+    expected_base="$(dm5_names_base "$expected")"
+    [ "$got_base" = "$expected_base" ] ||
+      then_failed "DM5 structural no-new-surface Then: generated declaration-name set for $probe differs" \
+        "got=[$got]" "expected=[$expected]"
+  done <"$tmp/dm5-decls.expected"
+
+  # Wrong-cell-ascription negative control: separate scratch module must fail elaboration at the ascription check.
+  cat >"$tmp/DM5Wrong.lean" <<'LEAN'
+module
+
+public import LeanIn.Async
+public import LeanIn.Async.Op
+
+open LeanIn
+
+namespace DM5Wrong
+
+public async def wrongChild (u : Unit) : Nat := do
+  return 1
+
+public async def wrongParent (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  let cell : Nat := await (wrongChild.spawn push ())
+  let _r := await (LeanIn.Runtime.RawCell.await cell)
+  return ()
+
+end DM5Wrong
+LEAN
+  local wrong_out wrong_status=0
+  wrong_out="$(timeout --kill-after=5 "$build_watchdog_seconds" lake env lean "$tmp/DM5Wrong.lean" 2>&1)" || wrong_status=$?
+  if [ "$wrong_status" -eq 124 ] || [ "$wrong_status" -eq 137 ]; then
+    setup_error "watchdog: the DM5 wrong-ascription probe did not elaborate within ${build_watchdog_seconds}s"
+  fi
+  [ "$wrong_status" -ne 0 ] ||
+    then_failed "DM5 wrong-ascription Then: the mismatched spawn-cell ascription elaborated instead of failing at the ascription check"
+  if grep -Eq 'unknown identifier|unknown constant|unknown namespace|no such file|No directory' <<<"$wrong_out"; then
+    setup_error "DM5 wrong-ascription probe failed for a missing-declaration or setup cause, not its ascription check" \
+      "$(tail -n 20 <<<"$wrong_out")"
+  fi
+  grep -Eq 'Type mismatch|rfl|definitionally equal|expected to have type' <<<"$wrong_out" ||
+    then_failed "DM5 wrong-ascription Then: elaboration failed without a type/rfl mismatch diagnostic" \
+      "$(tail -n 20 <<<"$wrong_out")"
+
+  # Runtime outcomes on public executors, gates, scripted Op.Interface and RawCell operations.
+  timeout --kill-after=5 "$watchdog_seconds" env LD_LIBRARY_PATH="$lib_path" \
+    "$tmp/dm3caller" dm5-runtime >"$runtime_out" 2>"$runtime_err"
+  local rc
+  rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "watchdog: the DM5 runtime caller did not finish within ${watchdog_seconds}s"
+  fi
+  [ "$rc" -eq 0 ] ||
+    setup_error "the DM5 runtime caller exited $rc" \
+      "stdout=[$(tail -n 10 "$runtime_out")]" "stderr=[$(tail -n 10 "$runtime_err")]"
+  if grep -q '^dm5|case=fatal|' "$runtime_out"; then
+    then_failed "DM5 runtime Then: the caller reported a fatal observation" \
+      "record=[$(grep '^dm5|case=fatal|' "$runtime_out" | head -n 1)]"
+  fi
+  local expected_cases=(plain ascribed discard callback childErr tryChildErr rethrowChildErr \
+    opSendChildFail abortReady abortParked finSuccess finChildErr finParentFail \
+    nonadj multiUse escape mention passedCell explicitAwait \
+    parityValueCompiled parityValueReference parityErrCompiled parityErrReference)
+  local runtime_lines_count
+  runtime_lines_count=$(wc -l <"$runtime_out" | tr -d ' ')
+  [ "$runtime_lines_count" -eq "${#expected_cases[@]}" ] ||
+    then_failed "DM5 runtime Then: expected ${#expected_cases[@]} named records, got $runtime_lines_count" \
+      "stdout=[$(head -n 30 "$runtime_out")]"
+  local caseId
+  for caseId in "${expected_cases[@]}"; do
+    dm5_unique "$runtime_out" "$caseId" >/dev/null ||
+      then_failed "DM5 runtime Then: expected exactly one required case record" "case=$caseId"
+  done
+
+  dm5_need "$runtime_out" plain channel ok
+  dm5_need "$runtime_out" plain result ok:17
+  dm5_need "$runtime_out" plain ran 1
+  dm5_need "$runtime_out" plain after 1
+  dm5_need "$runtime_out" plain tidCount 2
+  dm5_need "$runtime_out" plain tidMatch yes
+  dm5_need "$runtime_out" ascribed channel ok
+  dm5_need "$runtime_out" ascribed result ok:18
+  dm5_need "$runtime_out" ascribed ran 1
+  dm5_need "$runtime_out" ascribed after 1
+  dm5_need "$runtime_out" ascribed tidCount 2
+  dm5_need "$runtime_out" ascribed tidMatch yes
+  dm5_need "$runtime_out" discard channel ok
+  dm5_need "$runtime_out" discard result 5
+  dm5_need "$runtime_out" discard ran 1
+  dm5_need "$runtime_out" discard after 1
+  dm5_need "$runtime_out" discard tidCount 2
+  dm5_need "$runtime_out" discard tidMatch yes
+  dm5_need "$runtime_out" callback channel ok
+  dm5_need "$runtime_out" callback result ok:20
+  dm5_need "$runtime_out" callback ran 1
+  dm5_need "$runtime_out" callback after 1
+  dm5_need "$runtime_out" callback tidCount 2
+  dm5_need "$runtime_out" callback tidMatch yes
+  dm5_need "$runtime_out" childErr channel ok
+  dm5_need "$runtime_out" childErr result error:userError:dm5-child-error
+  dm5_need "$runtime_out" childErr errText dm5-child-error
+  dm5_need "$runtime_out" childErr ran 1
+  dm5_need "$runtime_out" childErr after 1
+  dm5_need "$runtime_out" tryChildErr channel ok
+  dm5_need "$runtime_out" tryChildErr result error:userError:dm5-try-child-error
+  dm5_need "$runtime_out" tryChildErr errText dm5-try-child-error
+  dm5_need "$runtime_out" tryChildErr ran 1
+  dm5_need "$runtime_out" tryChildErr after 1
+  dm5_need "$runtime_out" tryChildErr handlers 0
+  dm5_need "$runtime_out" rethrowChildErr channel ok
+  dm5_need "$runtime_out" rethrowChildErr result 42
+  dm5_need "$runtime_out" rethrowChildErr ran 1
+  dm5_need "$runtime_out" rethrowChildErr handlers 1
+  dm5_need "$runtime_out" rethrowChildErr caught dm5-rethrow-child-error
+  dm5_need "$runtime_out" opSendChildFail channel ok
+  dm5_need "$runtime_out" opSendChildFail result error:userError:dm5-op-child-fail
+  dm5_need "$runtime_out" opSendChildFail errText dm5-op-child-fail
+  dm5_need "$runtime_out" opSendChildFail ran 1
+  dm5_need "$runtime_out" opSendChildFail after 1
+  dm5_need "$runtime_out" abortReady abortCount 1
+  dm5_need "$runtime_out" abortReady abortKind userError
+  dm5_need "$runtime_out" abortReady abortText dm5-abort-ready
+  dm5_need "$runtime_out" abortReady doneCount 0
+  dm5_need "$runtime_out" abortReady failCount 0
+  dm5_need "$runtime_out" abortReady after 0
+  dm5_need "$runtime_out" abortReady ran 1
+  dm5_need "$runtime_out" abortReady fin 1
+  dm5_need "$runtime_out" abortReady finAtSettle 1
+  dm5_need "$runtime_out" abortParked abortCount 1
+  dm5_need "$runtime_out" abortParked abortKind userError
+  dm5_need "$runtime_out" abortParked abortText dm5-abort-parked
+  dm5_need "$runtime_out" abortParked doneCount 0
+  dm5_need "$runtime_out" abortParked failCount 0
+  dm5_need "$runtime_out" abortParked after 0
+  dm5_need "$runtime_out" abortParked ran 1
+  dm5_need "$runtime_out" abortParked fin 1
+  dm5_need "$runtime_out" abortParked finAtSettle 1
+  dm5_need "$runtime_out" abortParked released yes
+  dm5_need "$runtime_out" finSuccess doneText ok:29
+  dm5_need "$runtime_out" finSuccess doneCount 1
+  dm5_need "$runtime_out" finSuccess failCount 0
+  dm5_need "$runtime_out" finSuccess abortCount 0
+  dm5_need "$runtime_out" finSuccess fin 1
+  dm5_need "$runtime_out" finSuccess finAtSettle 1
+  dm5_need "$runtime_out" finSuccess ran 1
+  dm5_need "$runtime_out" finSuccess after 1
+  dm5_need "$runtime_out" finSuccess tidCount 2
+  dm5_need "$runtime_out" finSuccess tidMatch yes
+  dm5_need "$runtime_out" finChildErr doneText error:userError:dm5-final-child-error
+  dm5_need "$runtime_out" finChildErr doneCount 1
+  dm5_need "$runtime_out" finChildErr failCount 0
+  dm5_need "$runtime_out" finChildErr abortCount 0
+  dm5_need "$runtime_out" finChildErr fin 1
+  dm5_need "$runtime_out" finChildErr finAtSettle 1
+  dm5_need "$runtime_out" finChildErr ran 1
+  dm5_need "$runtime_out" finChildErr after 1
+  dm5_need "$runtime_out" finParentFail failText userError:dm5-parent-fail
+  dm5_need "$runtime_out" finParentFail doneCount 0
+  dm5_need "$runtime_out" finParentFail failCount 1
+  dm5_need "$runtime_out" finParentFail abortCount 0
+  dm5_need "$runtime_out" finParentFail fin 1
+  dm5_need "$runtime_out" finParentFail finAtSettle 1
+  dm5_need "$runtime_out" finParentFail ran 1
+  dm5_need "$runtime_out" finParentFail after 1
+  dm5_need "$runtime_out" nonadj channel ok
+  dm5_need "$runtime_out" nonadj result ok:31
+  dm5_need "$runtime_out" nonadj ran 1
+  dm5_need "$runtime_out" nonadj after 1
+  dm5_need "$runtime_out" multiUse channel ok
+  dm5_need "$runtime_out" multiUse left ok:37
+  dm5_need "$runtime_out" multiUse right ok:37
+  dm5_need "$runtime_out" multiUse ran 1
+  dm5_need "$runtime_out" multiUse after 2
+  dm5_need "$runtime_out" escape channel ok
+  dm5_need "$runtime_out" escape value 41
+  dm5_need "$runtime_out" escape later ok:41
+  dm5_need "$runtime_out" escape ran 1
+  dm5_need "$runtime_out" escape after 1
+  dm5_need "$runtime_out" mention channel ok
+  dm5_need "$runtime_out" mention result ok:43
+  dm5_need "$runtime_out" mention ran 1
+  dm5_need "$runtime_out" mention after 1
+  dm5_need "$runtime_out" passedCell channel ok
+  dm5_need "$runtime_out" passedCell result ok:47
+  dm5_need "$runtime_out" passedCell after 1
+  dm5_need "$runtime_out" explicitAwait channel ok
+  dm5_need "$runtime_out" explicitAwait result 53
+  dm5_need "$runtime_out" explicitAwait ran 1
+  dm5_need "$runtime_out" parityValueCompiled channel ok
+  dm5_need "$runtime_out" parityValueCompiled outcome ok:17
+  dm5_need "$runtime_out" parityValueReference channel ok
+  dm5_need "$runtime_out" parityValueReference outcome ok:17
+  local parity_compiled parity_reference
+  parity_compiled="$(dm5_val "$runtime_out" parityValueCompiled outcome)"
+  parity_reference="$(dm5_val "$runtime_out" parityValueReference outcome)"
+  [ "$parity_compiled" = "$parity_reference" ] ||
+    then_failed "DM5 parity Then: compiled and reference value outcomes differ" \
+      "compiled=[$parity_compiled]" "reference=[$parity_reference]"
+  dm5_need "$runtime_out" parityErrCompiled channel ok
+  dm5_need "$runtime_out" parityErrCompiled outcome error:userError:dm5-parity-error
+  dm5_need "$runtime_out" parityErrCompiled handlers 0
+  dm5_need "$runtime_out" parityErrReference channel ok
+  dm5_need "$runtime_out" parityErrReference outcome error:userError:dm5-parity-error
+  dm5_need "$runtime_out" parityErrReference handlers 0
+  parity_compiled="$(dm5_val "$runtime_out" parityErrCompiled outcome)"
+  parity_reference="$(dm5_val "$runtime_out" parityErrReference outcome)"
+  [ "$parity_compiled" = "$parity_reference" ] ||
+    then_failed "DM5 parity Then: compiled and reference typed-failure outcomes differ" \
+      "compiled=[$parity_compiled]" "reference=[$parity_reference]"
+
+  local marker_line_count count
+  marker_line_count=$(wc -l <"$runtime_err" | tr -d ' ')
+  [ "$marker_line_count" -eq 1 ] ||
+    then_failed "DM5 non-adjacent Then: expected exactly one intervening marker line, got $marker_line_count" \
+      "stderr=[$(head -n 20 "$runtime_err")]"
+  count=$(grep -Fxc 'dm5mark|tag=nonadj' "$runtime_err" || true)
+  [ "$count" -eq 1 ] ||
+    then_failed "DM5 non-adjacent Then: intervening marker occurred $count times, expected 1" \
+      "stderr=[$(head -n 20 "$runtime_err")]"
+  if grep -Ev '^dm5mark\|tag=nonadj$' "$runtime_err" >/dev/null 2>&1; then
+    then_failed "DM5 non-adjacent Then: unexpected non-marker stderr output" \
+      "stderr=[$(head -n 10 "$runtime_err")]"
+  fi
+
+  # Pinned-body collapsed arms and stopped-owner arm through the same-host loopback handler.
+  dm_run_pinned_generic DM5 "$tmp/dm3caller" dm5 dm5-pinned-value
+  dm_run_pinned_generic DM5 "$tmp/dm3caller" dm5 dm5-pinned-fail
+  dm_run_pinned_generic DM5 "$tmp/dm3caller" dm5 dm5-pinned-stop
+  local out h c jt cs aseq cr ts
+  out="$tmp/dm5-pinned-value.out"
+  if grep -Eq '^dm5\|case=(fatal|routeError)\|' "$out"; then
+    then_failed "DM5 pinnedValue Then: the route reported a fatal observation" \
+      "record=[$(grep -E '^dm5\|case=(fatal|routeError)\|' "$out" | head -n 1)]"
+  fi
+  h="$(dm5_nat_field "$out" pinnedValue handlerTid)"
+  c="$(dm5_nat_field "$out" pinnedValue childTid)"
+  jt="$(dm5_val "$out" pinnedValue joinTid)"
+  [ "$jt" = "$h" ] ||
+    then_failed "DM5 pinnedValue Then: the join continuation did not run on the owner-lane handler thread" \
+      "joinTid=$jt, handlerTid=$h"
+  [ "$c" != "$h" ] ||
+    then_failed "DM5 pinnedValue Then: the child did not run on a distinct carrier" \
+      "childTid=$c, handlerTid=$h"
+  dm5_need "$out" pinnedValue childCount 1
+  dm5_need "$out" pinnedValue joinCount 1
+  dm5_need "$out" pinnedValue tidCount 2
+  dm5_need "$out" pinnedValue tidMatch yes
+  dm5_need "$out" pinnedValue valChannel ok
+  dm5_need "$out" pinnedValue valOutcome ok:23
+  dm5_need "$out" pinnedValue valError none
+  dm5_need "$out" pinnedValue finAtSettle 1
+  dm5_need "$out" pinnedValue fin 1
+  dm5_need "$out" pinnedValue doneCount 1
+  dm5_need "$out" pinnedValue failCount 0
+  dm5_need "$out" pinnedValue abortCount 0
+
+  out="$tmp/dm5-pinned-fail.out"
+  if grep -Eq '^dm5\|case=(fatal|routeError)\|' "$out"; then
+    then_failed "DM5 pinnedFail Then: the route reported a fatal observation" \
+      "record=[$(grep -E '^dm5\|case=(fatal|routeError)\|' "$out" | head -n 1)]"
+  fi
+  h="$(dm5_nat_field "$out" pinnedFail handlerTid)"
+  c="$(dm5_nat_field "$out" pinnedFail childTid)"
+  jt="$(dm5_val "$out" pinnedFail joinTid)"
+  [ "$jt" = "$h" ] ||
+    then_failed "DM5 pinnedFail Then: the join continuation did not run on the owner-lane handler thread" \
+      "joinTid=$jt, handlerTid=$h"
+  [ "$c" != "$h" ] ||
+    then_failed "DM5 pinnedFail Then: the child did not run on a distinct carrier" \
+      "childTid=$c, handlerTid=$h"
+  dm5_need "$out" pinnedFail childCount 1
+  dm5_need "$out" pinnedFail joinCount 1
+  dm5_need "$out" pinnedFail tidCount 2
+  dm5_need "$out" pinnedFail tidMatch yes
+  dm5_need "$out" pinnedFail valChannel ok
+  dm5_need "$out" pinnedFail valOutcome error:userError:dm5-pinned-error
+  dm5_need "$out" pinnedFail valError none
+  dm5_need "$out" pinnedFail finAtSettle 1
+  dm5_need "$out" pinnedFail fin 1
+  dm5_need "$out" pinnedFail doneCount 1
+  dm5_need "$out" pinnedFail failCount 0
+  dm5_need "$out" pinnedFail abortCount 0
+
+  out="$tmp/dm5-pinned-stop.out"
+  if grep -Eq '^dm5\|case=(fatal|routeError)\|' "$out"; then
+    then_failed "DM5 pinnedStop Then: the route reported a fatal observation" \
+      "record=[$(grep -E '^dm5\|case=(fatal|routeError)\|' "$out" | head -n 1)]"
+  fi
+  h="$(dm5_nat_field "$out" pinnedStop handlerTid)"
+  local at
+  at="$(dm5_nat_field "$out" pinnedStop abortTid)"
+  [ "$at" = "$h" ] ||
+    then_failed "DM5 pinnedStop Then: the parent abort destination did not run on the owner-lane thread" \
+      "abortTid=$at, handlerTid=$h"
+  c="$(dm5_nat_field "$out" pinnedStop childTid)"
+  [ "$c" != "$h" ] ||
+    then_failed "DM5 pinnedStop Then: the gated child did not run on the second executor's distinct carrier" \
+      "childTid=$c, handlerTid=$h"
+  local cleanup_tid
+  cleanup_tid="$(dm5_val "$out" pinnedStop cleanupTid)"
+  [ "$cleanup_tid" = "$h" ] ||
+    then_failed "DM5 pinnedStop Then: cleanup did not run on the owner-lane thread" \
+      "cleanupTid=$cleanup_tid, handlerTid=$h"
+  cs="$(dm5_nat_field "$out" pinnedStop cleanupSeq)"
+  aseq="$(dm5_nat_field "$out" pinnedStop abortSettleSeq)"
+  [ "$cs" -lt "$aseq" ] ||
+    then_failed "DM5 pinnedStop Then: cleanup did not run before abort settlement" \
+      "cleanupSeq=$cs, abortSettleSeq=$aseq"
+  [ -n "$(dm5_val "$out" pinnedStop abortReason)" ] ||
+    then_failed "DM5 pinnedStop Then: the abort reason was empty"
+  dm5_need "$out" pinnedStop abortReasonKind userError
+  dm5_need "$out" pinnedStop abortCount 1
+  dm5_need "$out" pinnedStop abortCountAfterChild 1
+  dm5_need "$out" pinnedStop cleanupRunCount 1
+  dm5_need "$out" pinnedStop cleanupRunCountAfterChild 1
+  dm5_need "$out" pinnedStop childTidCount 2
+  dm5_need "$out" pinnedStop childTidMatch yes
+  dm5_need "$out" pinnedStop childCount 1
+  dm5_need "$out" pinnedStop handlerClosedCount 1
+  dm5_need "$out" pinnedStop handlerClosedKind userError
+  dm5_need "$out" pinnedStop routeSettledCount 1
+  dm5_need "$out" pinnedStop callerActionCount 0
+  dm5_need "$out" pinnedStop lateCallerActionCount 0
+  dm5_need "$out" pinnedStop joinTid none
+  dm5_need "$out" pinnedStop lateChildCompletionCount 1
+  dm5_need "$out" pinnedStop resultChannel exceptValue
+  dm5_need "$out" pinnedStop closed yes
+  dm5_need "$out" pinnedStop error none
+
+  # Structural direct-lowering assertions (the red at the pre-item revision).
+  local struct_lines
+  struct_lines=$(grep -c '^dm5struct|' "$probe_out" || true)
+  [ "$struct_lines" -eq 27 ] ||
+    then_failed "DM5 structural Then: expected 27 probe structural records, got $struct_lines"
+  local probe
+  for probe in dm5Plain dm5Ascribed dm5Discard dm5CallbackHost dm5Final \
+    dm5ChildErr dm5TryChildErr dm5RethrowChildErr dm5OpFailParent \
+    dm5AbortParent dm5FinalChildErr dm5FinalParentFail; do
+    dm5_check_collapsed "$probe" plain
+  done
+  for probe in dm5Pinned dm5PinnedFail dm5PinnedStop; do
+    dm5_check_collapsed "$probe" pinned
+  done
+  dm5_check_control dm5Escape 1 0 1 1 0
+  dm5_check_control dm5TwoJoins 1 0 1 2 0
+  dm5_check_control dm5NonAdjacent 1 0 1 1 0
+  dm5_check_control dm5Unbound 1 0 1 0 0
+  dm5_check_control dm5MentionAscent 1 0 1 1 0
+  dm5_check_control dm5PassedCell 0 0 0 1 0
+  dm5_check_explicit dm5ExplicitAwait
+}
+
 case "$selector" in
   DM1) run_DM1; exit 0 ;;
   DM2) run_DM2; exit 0 ;;
   DM3) run_DM3; exit 0 ;;
   DM4) run_DM4; exit 0 ;;
+  DM5) run_DM5; exit 0 ;;
 esac

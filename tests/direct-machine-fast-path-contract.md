@@ -9,6 +9,7 @@ nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5
 ```
 
 The fixture drives only external boundaries: DM1 invokes the built `perfDispatch` executable and
@@ -313,5 +314,113 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
   not exercised here (no standalone-timer control claim); the loopback peer is the same-host public
   transport used only to obtain a `PinnedConn`.
 - **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
+
+## DM5 — spawn+join collapse with escaping/multi-use/non-adjacent fallback and pinned/owner-lane/abort preservation
+
+- **Actor:** module author elaborating `async def` spawn/join probes through `lake env lean`, and
+  an operator running the fixture's temporary compiled caller on fresh executors, public child
+  machines, public gates/events, a scripted public `LeanIn.Async.Op.Interface`, public
+  `Runtime.Scope`, public `RawCell`/`Task.Item` sinks, and the same-host loopback handler for the
+  pinned-body probes.
+- **Boundary:** elaborate-time output of the generated machine declarations (each probe's generated
+  `step` structural relations, declaration-name set, the classifier and `LeanIn/Async.lean` public
+  declaration set, and the separate wrong-ascription elaboration diagnostic), plus public runtime
+  records and exit status of the temporary caller, and the generated `#print` structural relations of
+  `tests/native-abort-contract.sh` in NA1. No internal Lean entry point, private queue/waiter/state
+  field, live clock, external network or model is read.
+- **Given:** non-pinned adjacent probe machines over `async def` child machines (`ε = IO.Error`) with
+  a single adjacent `let cell := await Child.spawn push …; let r := await RawCell.await cell` (plain,
+  cell+join ascribed, discard join, a callback path inlined into its host, a `finally do` main body,
+  and runtime try/catch, rethrow, abort and finalizer shapes); pinned-body adjacent machines carrying
+  `(c : LeanIn.Runtime.PinnedConn)` with an owner-lane value arm, child typed-failure arm and a
+  stopped-owner arm with a gated child on a second one-worker metered executor; non-collapsed
+  control probes (escaping handle, two joins, non-adjacent intervening action, unbound/anonymous
+  spawn, join-ascription mentioning the cell name, non-spawn passed-`RawCell.await`, and explicit
+  `Child.spawnAwait`); fresh public executors, public gates/events, public scripted `Op.Interface`,
+  public `Runtime.Scope`, public `Task.Item` push sinks, and one same-host raw loopback peer only to
+  obtain a `PinnedConn` handler for the pinned-body probes.
+- **When:** elaborate the probe module and extract each probe's generated `step` relations (generated
+  `spawnAwaitWithAbort`/`spawnWithAbort` calls, `RawCell.new`/`await`/`resolve` and RawCell state
+  fields, `PinnedConn.route`/`commitStart2` receiver-and-start relation, caller `__asyncAbort`
+  argument, `Except.ok`/`Except.error` completion mapping, and generated declaration-name sets);
+  elaborate a separate wrong-cell-ascription scratch module; run the temporary caller across
+  collapsed value/ascribed/discard/callback cases, child typed failure as an `.error` value with
+  try/catch and rethrow, child `Op.send` typed failure, child transport abort on ready and parked
+  arms, finalizer once on success/child-error/parent-fail/abort, non-adjacent/multi-use/escaping/
+  passed-cell/join-ascription-mention paths, compiled-vs-reference value/error parity, and the
+  pinned ready value/failure arms and stopped-owner arm through the loopback handler.
+- **Then:**
+  - Each collapsed non-pinned probe's generated `step` calls `spawnAwaitWithAbort` exactly once with
+    the caller's `__asyncAbort` and child done/fail mapped to `.ok`/`.error`, and carries zero
+    `spawnWithAbort`, `RawCell.new`, `RawCell.await`, `RawCell.resolve`, `RawCell` state field,
+    unscoped abort destination or pinned route/commit.
+  - Each pinned collapsed probe's generated `step` carries `PinnedConn.route`, exactly one
+    `commitStart2` whose receiver is the route and whose start lambda calls `spawnAwaitWithAbort`
+    with the caller's `__asyncAbort`, done/fail mapped to `.ok`/`.error`, and zero
+    `spawnWithAbort`/`RawCell.*`/state field/unscoped destination.
+  - The escaping-after-join, two-joins, non-adjacent, join-ascription-mention and unbound/anonymous
+    controls emit `spawnWithAbort` with zero `spawnAwaitWithAbort`, and the passed-cell control
+    emits no spawn; each control's `RawCell.await` count is two for two joins, one for escaping,
+    non-adjacent, join-ascription-mention and passed-cell, and zero for unbound. The fixture's
+    `rawNew` field is composite: it is the parent step's own `RawCell.new` count plus the
+    `RawCell.new` count in the called generated `spawnWithAbort` declaration's definition, so the
+    non-collapsed cell-path controls record `rawNew=1` from the callee and the collapsed steps
+    record `rawNew=0`; the explicit `spawnAwait` control keeps `spawnAwaitWithAbort` with
+    `rawNew=0`, `rawAwait=0`, `rawResolve=0`, no `commitStart2`, and the bare `R`/typed-fail
+    completion shape.
+  - The classifier group equals the pinned Runtime fifteen unique names (17 pattern lines) and
+    Async six names, the `LeanIn/Async.lean` public declaration set is unchanged, and every DM5
+    probe's generated declaration-name set stays the existing family
+    (`entry`, `run`, `runWithAbort`, `spawn`, `spawnAwait`, `spawnAwaitWithAbort`, `spawnWithAbort`,
+    `step`, plus `finally.run`/`finally.step` where declared), with same-run affirmative hits and
+    synthetic near-miss rejection. `step._unsafe_rec` is stripped from both the observed and
+    expected name sets for base compatibility, so the family check pins neither its presence nor
+    its absence.
+  - The correct cell+join ascription adjacent probe compiles and collapses; the mismatched
+    spawn-cell ascription fails elaboration with a type/rfl mismatch diagnostic, not a missing
+    declaration or setup failure.
+  - Collapsed value, ascribed and discard pairs run the child once, deliver the child value as
+    `Except.ok v` to the join continuation once on the invoking step's thread, run the after-join
+    continuation once, and keep no late continuation; the callback host and finalizer-bearing value
+    path behave the same. A child typed `IO.Error` arrives as an `Except.error e` value with the
+    exact error text: a parent `try`/`catch` records zero handler entries, a separate parent that
+    matches `.error` and re-throws catches once with the same error and completes its recovery path,
+    and a child `Op.send` `.ok ()` failure also arrives as an `.error` value.
+  - A child transport abort through the scripted public `Op.Interface` reaches the collapsed
+    parent's inherited abort destination once with the original payload (`abortCount=1`) on both
+    the ready and parked driver-released arms, with parent done/fail counts zero, no join
+    continuation, and the finalizer run once before abort settlement; no late continuation runs
+    after settlement.
+  - A `finally do` machine with the collapsed pair records finalizer count `1` at settlement on
+    child success, child typed-failure value, parent typed failure thrown after the join, and child
+    transport abort; no path runs it twice or after settlement.
+  - The non-adjacent probe runs its intervening observable stderr action once, parks/resumes on the
+    cell and returns `Except.ok v`; the two-joins probe resolves both joins to `.ok v` with two
+    continuations; the escaping probe returns its cell handle and a later public `RawCell.await`
+    receives `ok`; the join-ascription-mention probe runs the cell path and returns `.ok v`.
+  - On the metered executor's owner lane through the loopback handler, the pinned ready value arm
+    runs the join continuation on the owner-lane handler thread (distinct from the completing child
+    carrier's thread) with `.ok v`, once, with finalizer count one at settlement; the pinned ready
+    child typed-failure arm delivers `.error e` as a value on the owner-lane handler thread once,
+    with no parent typed fail/abort and finalizer once at settlement. In the stopped-owner arm the
+    parent abort destination runs once on the owner lane, cleanup runs once on the owner lane before
+    abort settlement, the handler/route settles once closed, and the late child completion on the
+    second executor runs no caller continuation or done/fail code while the late child completion
+    marker is observed once.
+  - A compiled adjacent collapsed value pair and typed-failing pair and equivalent hand-written
+    public `Task.Async` spawn/await programs on fresh executors record identical `Except` outcomes
+    (`.ok v` and `.error e`) and typed-catch observations, with no timing assertion.
+- **Why:** pins the single-use immediate spawn+join collapse, its `Except` value shape, inherited
+  abort destination, pinned `commitStart2` owner-lane settlement and ascription elaboration check,
+  together with the non-collapsed fallback shapes and the unchanged public surface.
+- **Limits:** no timing magnitude, elapsed duration, live clock, external network/model or private
+  state is asserted; the collapse predicate is pinned only through the public source forms stated
+  here, explicit `spawnAwait` lowering and the non-adjacent/escaping/multi-use cell paths remain
+  unchanged, and no new public declaration, classifier pattern, generated declaration family or
+  awaitability row is claimed; the loopback peer is the same-host public transport used only to
+  obtain a `PinnedConn`.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5`.
 - **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
   `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
