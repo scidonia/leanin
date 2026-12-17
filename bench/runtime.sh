@@ -8,8 +8,9 @@
 #
 # The executable runs exactly one scenario/mode in one process and prints one `bench|...` record
 # line. This driver emits the calibration control records first for each selected mode, then every
-# selected applicable scenario/mode pair for each repeat. Only `bench|...` records and --list/--help
-# text go to stdout; diagnostics and build output go to stderr.
+# selected applicable scenario/mode pair for each selected axis value and repeat. Only `bench|...`
+# records and --list/--help text go to stdout; diagnostics, build output and unavailable sidecar
+# lines not redirected by --perf-stat-out go to stderr.
 #
 # Exit 0: every expected record was produced.
 # Exit 1: an executable invocation failed, or a record was missing or malformed.
@@ -26,7 +27,7 @@ cd "$repo_root" || {
   exit 2
 }
 
-SCENARIOS=(calibration spawn-join cross-worker-wake channel mailbox mutex semaphore timer pinned-lane owner-lane cancellation-cleanup)
+SCENARIOS=(calibration spawn-join cross-worker-wake channel mailbox mutex semaphore timer pinned-lane owner-lane cancellation-cleanup carrier-scaling worker0-contention wake-same-carrier wake-cross-worker wake-owner-lane wake-timer)
 ALL_MODES=(async cps vm)
 
 # Options with environment defaults (CLI overrides the environment).
@@ -38,8 +39,27 @@ repeats_arg="${BENCH_REPEATS:-1}"
 pin_arg="${BENCH_PIN_CPUS:-first}"
 binary_arg="${BENCH_BINARY:-.lake/build/bin/perfBench}"
 build_force="${BENCH_BUILD:-0}"
+carriers_arg="${BENCH_CARRIERS:-default}"
+waiters_arg="${BENCH_WAITERS:-1}"
+stage_arg="${BENCH_WAKE_STAGE:-full}"
+saturator_arg="${BENCH_SATURATOR:-off}"
+saturator_spins_arg="${BENCH_SATURATOR_SPINS:-10000}"
+latency_env="${BENCH_LATENCY:-0}"
+perf_stat_env="${BENCH_PERF_STAT:-0}"
+perf_stat_out="${BENCH_PERF_STAT_OUT:-}"
 list_flag=0
 help_flag=0
+
+carriers_given=0
+waiters_given=0
+stage_given=0
+saturator_given=0
+saturator_spins_given=0
+[[ -n "${BENCH_CARRIERS:-}" ]] && carriers_given=1
+[[ -n "${BENCH_WAITERS:-}" ]] && waiters_given=1
+[[ -n "${BENCH_WAKE_STAGE:-}" ]] && stage_given=1
+[[ -n "${BENCH_SATURATOR:-}" ]] && saturator_given=1
+[[ -n "${BENCH_SATURATOR_SPINS:-}" ]] && saturator_spins_given=1
 
 case "$build_force" in
   0 | 1) ;;
@@ -99,6 +119,50 @@ while (($# > 0)); do
       binary_arg="$2"
       shift 2
       ;;
+    --carriers)
+      (($# >= 2)) || bad_arg "--carriers needs a value"
+      carriers_arg="$2"
+      carriers_given=1
+      shift 2
+      ;;
+    --waiters)
+      (($# >= 2)) || bad_arg "--waiters needs a value"
+      waiters_arg="$2"
+      waiters_given=1
+      shift 2
+      ;;
+    --stage)
+      (($# >= 2)) || bad_arg "--stage needs a value"
+      stage_arg="$2"
+      stage_given=1
+      shift 2
+      ;;
+    --saturator)
+      (($# >= 2)) || bad_arg "--saturator needs a value"
+      saturator_arg="$2"
+      saturator_given=1
+      shift 2
+      ;;
+    --saturator-spins)
+      (($# >= 2)) || bad_arg "--saturator-spins needs a value"
+      saturator_spins_arg="$2"
+      saturator_spins_given=1
+      shift 2
+      ;;
+    --latency)
+      latency_env=1
+      shift
+      ;;
+    --perf-stat)
+      perf_stat_env=1
+      shift
+      ;;
+    --perf-stat-out)
+      (($# >= 2)) || bad_arg "--perf-stat-out needs a value"
+      [[ -n "$2" ]] || bad_arg "--perf-stat-out needs a nonempty value"
+      perf_stat_out="$2"
+      shift 2
+      ;;
     --build)
       build_force=1
       shift
@@ -132,6 +196,14 @@ Options:
   --repeats <N>               repeated invocations per pair, repeat=1..N (default 1; env BENCH_REPEATS)
   --pin-cpus <csv|first|none> CPU pinning for each invocation (default first; env BENCH_PIN_CPUS)
   --binary <path>             perfBench executable (default .lake/build/bin/perfBench; env BENCH_BINARY)
+  --carriers <csv|default>    carrier counts (default default; env BENCH_CARRIERS)
+  --waiters <csv>             waiter counts for carrier-scaling and wake-* (default 1; env BENCH_WAITERS)
+  --stage <csv>               stages for wake-* (full, park, placement, wake; default full; env BENCH_WAKE_STAGE)
+  --saturator <off|on>        saturator arm for worker0-contention (default off; env BENCH_SATURATOR)
+  --saturator-spins <N>       spin count for worker0-contention (default 10000; env BENCH_SATURATOR_SPINS)
+  --latency                   collect per-operation latency percentiles (env BENCH_LATENCY=1)
+  --perf-stat                 emit a perfstat| sidecar line per invocation (env BENCH_PERF_STAT=1)
+  --perf-stat-out <path>      append perfstat| lines to path instead of stderr (env BENCH_PERF_STAT_OUT)
   --build                     force `nix develop -c lake build perfBench` (env BENCH_BUILD=1)
   --list                      print the scenario/mode list and exit
   --help                      print this help and exit
@@ -139,7 +211,9 @@ Options:
 Set at most one of --mode/--modes (or BENCH_MODE/BENCH_MODES). Relative --binary paths resolve from
 the repository root. Unsupported scenario/mode pairs are skipped with a stderr note when the
 selection also contains applicable pairs; a specific scenario with no applicable selected mode is
-an error (exit 2).
+an error (exit 2). Selection order: calibration records first for each selected mode and repeat;
+then selected scenarios in canonical order, selected modes, carrier values, waiter values, stage
+values, saturator value and repeat 1..R.
 EOF
 }
 
@@ -156,6 +230,12 @@ scenario|timer|modes=async,cps,vm|description=N sequential timer waits on a virt
 scenario|pinned-lane|modes=async,cps,vm|description=N pinned-lane push and take deliveries; mode is a label only
 scenario|owner-lane|modes=cps|description=N channel-owner-lane wake deliveries with the retry on the recorded owner
 scenario|cancellation-cleanup|modes=async,cps,vm|description=N cancellations with finalizer or scope cleanup observed exactly once
+scenario|carrier-scaling|modes=cps|description=N cross-carrier Join-wake deliveries across carriers and waiters
+scenario|worker0-contention|modes=cps|description=N cross-worker Join-wake deliveries with an optional worker-0 pinned-lane CPU saturator
+scenario|wake-same-carrier|modes=cps|description=N same-carrier Channel wake deliveries with stage decomposition
+scenario|wake-cross-worker|modes=cps|description=N worker-0 Join wakes from worker 1 with stage decomposition
+scenario|wake-owner-lane|modes=cps|description=N owner-lane Channel.recv wake deliveries with stage decomposition
+scenario|wake-timer|modes=cps|description=N virtual HarnessClock timer wakes with stage decomposition
 EOF
 }
 
@@ -175,10 +255,80 @@ is_positive_nat() {
   [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 > 0))
 }
 
+parse_csv_nats() {
+  local label="$1" csv="$2" min="$3" max="$4" out_name="$5"
+  local -n out_arr="$out_name"
+  out_arr=()
+  [[ -n "$csv" ]] || bad_arg "$label must not be empty"
+  local IFS=','
+  local -a raw_tokens=()
+  read -r -a raw_tokens <<<"$csv"
+  local tok n
+  for tok in "${raw_tokens[@]}"; do
+    if [[ ! "$tok" =~ ^[0-9]+$ ]]; then
+      bad_arg "$label must be a comma-separated list of integers in $min..$max, got '$tok'"
+    fi
+    n=$((10#$tok))
+    if ((n < min || n > max)); then
+      bad_arg "$label value $n is outside $min..$max"
+    fi
+    out_arr+=("$n")
+  done
+  ((${#out_arr[@]} > 0)) || bad_arg "$label must select at least one value"
+}
+
+parse_stages() {
+  local csv="$1"
+  SELECTED_STAGES=()
+  [[ -n "$csv" ]] || bad_arg "--stage/BENCH_WAKE_STAGE must not be empty"
+  local IFS=','
+  local -a raw_tokens=()
+  read -r -a raw_tokens <<<"$csv"
+  local tok
+  for tok in "${raw_tokens[@]}"; do
+    case "$tok" in
+      full | park | placement | wake) SELECTED_STAGES+=("$tok") ;;
+      *)
+        bad_arg "--stage/BENCH_WAKE_STAGE must be a comma-separated list of full, park, placement, wake, got '$tok'"
+        ;;
+    esac
+  done
+  ((${#SELECTED_STAGES[@]} > 0)) || bad_arg "--stage/BENCH_WAKE_STAGE must select at least one stage"
+}
+
 is_positive_nat "$iterations_arg" || bad_arg "--iterations/BENCH_ITERATIONS must be a positive integer, got '$iterations_arg'"
 is_positive_nat "$repeats_arg" || bad_arg "--repeats/BENCH_REPEATS must be a positive integer, got '$repeats_arg'"
+is_positive_nat "$saturator_spins_arg" || bad_arg "--saturator-spins/BENCH_SATURATOR_SPINS must be a positive integer, got '$saturator_spins_arg'"
 iterations=$((10#$iterations_arg))
 repeats=$((10#$repeats_arg))
+saturator_spins=$((10#$saturator_spins_arg))
+
+case "$latency_env" in
+  0 | '') latency_flag=0 ;;
+  1) latency_flag=1 ;;
+  *) bad_arg "BENCH_LATENCY must be 0 or 1, got '$latency_env'" ;;
+esac
+case "$perf_stat_env" in
+  0 | '') perf_stat_flag=0 ;;
+  1) perf_stat_flag=1 ;;
+  *) bad_arg "BENCH_PERF_STAT must be 0 or 1, got '$perf_stat_env'" ;;
+esac
+
+case "$saturator_arg" in
+  off) saturator_on=0 ;;
+  on) saturator_on=1 ;;
+  *) bad_arg "--saturator/BENCH_SATURATOR must be off or on, got '$saturator_arg'" ;;
+esac
+
+if [[ "$carriers_arg" == "default" ]]; then
+  carriers_default=1
+  SELECTED_CARRIERS=()
+else
+  carriers_default=0
+  parse_csv_nats "--carriers/BENCH_CARRIERS" "$carriers_arg" 1 64 SELECTED_CARRIERS
+fi
+parse_csv_nats "--waiters/BENCH_WAITERS" "$waiters_arg" 1 256 SELECTED_WAITERS
+parse_stages "$stage_arg"
 
 scenario_known() {
   local s
@@ -239,6 +389,7 @@ scenario_modes() {
     calibration | timer | pinned-lane | cancellation-cleanup) printf '%s\n' "async cps vm" ;;
     spawn-join | cross-worker-wake | channel | mutex | semaphore) printf '%s\n' "async cps" ;;
     mailbox | owner-lane) printf '%s\n' "cps" ;;
+    carrier-scaling | worker0-contention | wake-same-carrier | wake-cross-worker | wake-owner-lane | wake-timer) printf '%s\n' "cps" ;;
     *) return 1 ;;
   esac
 }
@@ -250,6 +401,57 @@ scenario_supports_mode() {
   done < <(scenario_modes "$s" | tr ' ' '\n')
   return 1
 }
+
+scenario_supports_waiters() {
+  case "$1" in
+    carrier-scaling | wake-same-carrier | wake-cross-worker | wake-owner-lane | wake-timer) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+scenario_supports_stage() {
+  case "$1" in
+    wake-same-carrier | wake-cross-worker | wake-owner-lane | wake-timer) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+scenario_requires_two_carriers() {
+  case "$1" in
+    cross-worker-wake | owner-lane | worker0-contention | wake-cross-worker) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+scenario_is_new() {
+  case "$1" in
+    carrier-scaling | worker0-contention | wake-same-carrier | wake-cross-worker | wake-owner-lane | wake-timer) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Explicit scenario with unsupported axis is an argument error.
+if [[ "$scenario_arg" != "all" ]]; then
+  if [[ "$scenario_arg" == "calibration" ]] && ((carriers_given)) && [[ "$carriers_arg" != "default" ]]; then
+    bad_arg "--carriers is not supported for calibration"
+  fi
+  if ((waiters_given)) && ! scenario_supports_waiters "$scenario_arg"; then
+    bad_arg "--waiters is not supported for scenario '$scenario_arg'"
+  fi
+  if ((stage_given)) && ! scenario_supports_stage "$scenario_arg"; then
+    bad_arg "--stage is not supported for scenario '$scenario_arg'"
+  fi
+  if ((saturator_given || saturator_spins_given)) && [[ "$scenario_arg" != "worker0-contention" ]]; then
+    bad_arg "--saturator/--saturator-spins are only supported for worker0-contention"
+  fi
+  if [[ "$scenario_arg" != "calibration" ]] && scenario_requires_two_carriers "$scenario_arg" && ((carriers_default == 0)); then
+    for c in "${SELECTED_CARRIERS[@]}"; do
+      if ((c < 2)); then
+        bad_arg "scenario '$scenario_arg' requires carrier counts >= 2, got $c"
+      fi
+    done
+  fi
+fi
 
 # A specific scenario with no applicable selected mode is an argument/selection error.
 if [[ "$scenario_arg" != "all" ]]; then
@@ -314,7 +516,7 @@ fi
 
 [[ -f "$binary_arg" && -x "$binary_arg" ]] || setup_error "perfBench executable not found or not executable at $binary_arg"
 
-# --- records ---------------------------------------------------------------------------------
+# --- temporary space, perf-stat preflight ----------------------------------------------------
 
 tmpdir="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 cleanup() {
@@ -322,11 +524,113 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n "$perf_stat_out" ]]; then
+  if ! ( : >>"$perf_stat_out" ) 2>/dev/null; then
+    setup_error "cannot open --perf-stat-out path '$perf_stat_out' for append"
+  fi
+fi
+
+perf_available=0
+perf_reason=""
+if ((perf_stat_flag)); then
+  if ! command -v perf >/dev/null 2>&1; then
+    perf_reason="perf-not-found"
+  else
+    probe_err="$tmpdir/perf-probe.err"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 10 perf stat -e cycles -x, -- true >/dev/null 2>"$probe_err"
+      probe_status=$?
+    else
+      perf stat -e cycles -x, -- true >/dev/null 2>"$probe_err"
+      probe_status=$?
+    fi
+    if ((probe_status == 0)); then
+      perf_available=1
+    elif grep -qiE 'permission|paranoid|not allowed|access denied|denied' "$probe_err" 2>/dev/null; then
+      perf_reason="perf-refused"
+    else
+      perf_reason="perf-failed"
+    fi
+    rm -f "$probe_err"
+  fi
+fi
+
+# --- records ---------------------------------------------------------------------------------
+
 out_file="$tmpdir/record.out"
 
+sanitize_value() {
+  local s="$1"
+  s="${s//|//}"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
+parse_perf_counts() {
+  local path="$1"
+  awk '
+    BEGIN { cyc = ""; ins = ""; ctx = ""; pf = "" }
+    /^#/ { next }
+    {
+      n = split($0, f, ",")
+      for (i = 1; i <= n; i++) { gsub(/^[ \t]+|[ \t]+$/, "", f[i]) }
+      event = ""; idx = 0
+      for (i = 1; i <= n; i++) {
+        if (f[i] == "cycles" || index(f[i], "cycles:") == 1) {
+          event = "cycles"; idx = i; break
+        }
+        if (f[i] == "instructions" || index(f[i], "instructions:") == 1) {
+          event = "instructions"; idx = i; break
+        }
+        if (f[i] == "context-switches" || index(f[i], "context-switches:") == 1) {
+          event = "context-switches"; idx = i; break
+        }
+        if (f[i] == "page-faults" || index(f[i], "page-faults:") == 1) {
+          event = "page-faults"; idx = i; break
+        }
+      }
+      if (event == "") next
+      val = ""
+      for (j = 1; j < idx; j++) if (f[j] ~ /^[0-9]+$/) { val = f[j]; break }
+      if (val == "") for (j = idx + 1; j <= n; j++) if (f[j] ~ /^[0-9]+$/) { val = f[j]; break }
+      if (val == "") next
+      if (event == "cycles") cyc = val
+      else if (event == "instructions") ins = val
+      else if (event == "context-switches") ctx = val
+      else if (event == "page-faults") pf = val
+    }
+    END {
+      if (cyc == "" || ins == "" || ctx == "" || pf == "") exit 1
+      printf "%s %s %s %s\n", cyc, ins, ctx, pf
+    }
+  ' "$path"
+}
+
+emit_perfstat() {
+  local scenario="$1" mode="$2" repeat="$3" status="$4" reason="$5"
+  local cycles="$6" instructions="$7" ctx="$8" pf="$9" rss="${10}" cmd="${11}"
+  local line
+  if [[ "$status" == "ok" ]]; then
+    line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+  else
+    line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=$reason|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+  fi
+  if [[ -n "$perf_stat_out" ]]; then
+    printf '%s\n' "$line" >>"$perf_stat_out"
+  else
+    printf '%s\n' "$line" >&2
+  fi
+}
+
 validate_record() {
-  local scenario="$1" mode="$2" repeat="$3" record="$4"
-  printf '%s\n' "$record" | awk -v es="$scenario" -v em="$mode" -v er="$repeat" -v en="$iterations" '
+  local scenario="$1" mode="$2" repeat="$3" record="$4" opt_keys="$5"
+  local exp_carriers="$6" exp_waiters="$7" exp_stage="$8" exp_sat="$9" exp_spins="${10}"
+  printf '%s\n' "$record" | awk \
+    -v es="$scenario" -v em="$mode" -v er="$repeat" -v en="$iterations" \
+    -v optkeys="$opt_keys" \
+    -v ecarriers="$exp_carriers" -v ewaiters="$exp_waiters" -v estage="$exp_stage" \
+    -v esat="$exp_sat" -v espins="$exp_spins" '
     BEGIN {
       required[1]="protocol"; required[2]="repeat"; required[3]="scenario"; required[4]="mode"
       required[5]="iterations"; required[6]="wallNs"; required[7]="nsPerOp"; required[8]="processWallMs"
@@ -334,6 +638,8 @@ validate_record() {
       required[12]="cores"; required[13]="pinning"; required[14]="commit"; required[15]="kernel"
       required[16]="cpuPlatform"; required[17]="loadBefore"; required[18]="loadAfter"
       bad = ""
+      nopt = 0
+      if (optkeys != "") nopt = split(optkeys, optarr, ",")
     }
     {
       n = split($0, parts, "|")
@@ -368,6 +674,57 @@ validate_record() {
         k = numeric[i]
         if (vals[k] !~ /^[0-9]+$/) { bad = "non-numeric value for " k; exit }
       }
+      actual_opt = n - 19
+      if (actual_opt != nopt) {
+        bad = "expected " nopt " optional field(s), got " actual_opt; exit
+      }
+      for (j = 1; j <= nopt; j++) {
+        i = 19 + j
+        tok = parts[i]
+        p = index(tok, "=")
+        key = substr(tok, 1, p - 1)
+        val = substr(tok, p + 1)
+        if (key != optarr[j]) {
+          bad = "optional field " j " is " key ", expected " optarr[j]; exit
+        }
+        ovals[key] = val
+      }
+      if ("carriers" in ovals) {
+        if (ovals["carriers"] !~ /^[0-9]+$/) { bad = "non-numeric carriers"; exit }
+        if (ovals["carriers"] != ecarriers) { bad = "carriers mismatch"; exit }
+      }
+      if ("waiters" in ovals) {
+        if (ovals["waiters"] !~ /^[0-9]+$/) { bad = "non-numeric waiters"; exit }
+        if (ovals["waiters"] != ewaiters) { bad = "waiters mismatch"; exit }
+      }
+      if ("stage" in ovals) {
+        if (ovals["stage"] != estage) { bad = "stage mismatch"; exit }
+      }
+      if ("saturator" in ovals) {
+        if (ovals["saturator"] !~ /^[0-9]+$/) { bad = "non-numeric saturator"; exit }
+        if (ovals["saturator"] != esat) { bad = "saturator mismatch"; exit }
+      }
+      if ("saturatorSpins" in ovals) {
+        if (ovals["saturatorSpins"] !~ /^[0-9]+$/) { bad = "non-numeric saturatorSpins"; exit }
+        if (ovals["saturatorSpins"] != espins) { bad = "saturatorSpins mismatch"; exit }
+      }
+      if ("samples" in ovals) {
+        if (ovals["samples"] !~ /^[0-9]+$/) { bad = "non-numeric samples"; exit }
+        if (ovals["samples"] != en) {
+          bad = "samples mismatch: got " ovals["samples"] ", expected " en; exit
+        }
+        pkeys[1]="p50Ns"; pkeys[2]="p99Ns"; pkeys[3]="p999Ns"
+        for (j = 1; j <= 3; j++) {
+          k = pkeys[j]
+          if (!(k in ovals) || ovals[k] !~ /^[0-9]+$/) {
+            bad = "missing or non-numeric " k; exit
+          }
+        }
+        if (ovals["p50Ns"] + 0 > ovals["p99Ns"] + 0 ||
+            ovals["p99Ns"] + 0 > ovals["p999Ns"] + 0) {
+          bad = "percentiles not ordered"; exit
+        }
+      }
     }
     END {
       if (bad != "") {
@@ -382,22 +739,65 @@ validate_record() {
   '
 }
 
+expected_opt_keys() {
+  local s="$1" lat="$2"
+  case "$s" in
+    carrier-scaling) printf 'carriers,waiters,samples,p50Ns,p99Ns,p999Ns' ;;
+    worker0-contention) printf 'carriers,saturator,saturatorSpins,samples,p50Ns,p99Ns,p999Ns' ;;
+    wake-same-carrier | wake-cross-worker | wake-owner-lane | wake-timer)
+      printf 'carriers,waiters,stage,samples,p50Ns,p99Ns,p999Ns' ;;
+    *)
+      if ((lat)); then printf 'carriers,samples,p50Ns,p99Ns,p999Ns'
+      else printf 'carriers'; fi
+      ;;
+  esac
+}
+
 emit_invocation() {
-  local scenario="$1" mode="$2" repeat="$3"
+  local scenario="$1" mode="$2" repeat="$3" opt_keys="$4"
+  local exp_carriers="$5" exp_waiters="$6" exp_stage="$7" exp_sat="$8" exp_spins="$9"
+  shift 9
+  local extra_args=("$@")
   local args=(--scenario "$scenario" --mode "$mode" --iterations "$iterations" --repeat "$repeat")
-  local status=0
+  args+=("${extra_args[@]}")
   local existing_lib_path="${LD_LIBRARY_PATH:-}"
   local child_lib_path="$repo_root/.lake/build/lib"
   if [[ -n "$existing_lib_path" ]]; then
     child_lib_path="$child_lib_path:$existing_lib_path"
   fi
-  : >"$out_file"
+  local cmd_display="$binary_arg ${args[*]}"
   if [[ -n "$pin_cpus" ]]; then
-    LD_LIBRARY_PATH="$child_lib_path" taskset -c "$pin_cpus" "$binary_arg" "${args[@]}" >"$out_file"
+    cmd_display="taskset -c $pin_cpus $cmd_display"
+  fi
+  cmd_display="$(sanitize_value "$cmd_display")"
+  : >"$out_file"
+  local status=0
+  local perf_metrics_tmp="" perf_rss_tmp=""
+  if ((perf_stat_flag)) && ((perf_available)); then
+    perf_metrics_tmp="$tmpdir/perf-metrics.out"
+    perf_rss_tmp="$tmpdir/perf-rss.out"
+    : >"$perf_metrics_tmp"
+    : >"$perf_rss_tmp"
+    local -a wrapped=()
+    if [[ -x /usr/bin/time ]]; then
+      wrapped+=(/usr/bin/time -o "$perf_rss_tmp" -f '__RSS__%M')
+    fi
+    if [[ -n "$pin_cpus" ]]; then
+      wrapped+=(taskset -c "$pin_cpus")
+    fi
+    wrapped+=("$binary_arg" "${args[@]}")
+    LD_LIBRARY_PATH="$child_lib_path" perf stat \
+      -e cycles,instructions,context-switches,page-faults -x, -o "$perf_metrics_tmp" \
+      -- "${wrapped[@]}" >"$out_file"
     status=$?
   else
-    LD_LIBRARY_PATH="$child_lib_path" "$binary_arg" "${args[@]}" >"$out_file"
-    status=$?
+    if [[ -n "$pin_cpus" ]]; then
+      LD_LIBRARY_PATH="$child_lib_path" taskset -c "$pin_cpus" "$binary_arg" "${args[@]}" >"$out_file"
+      status=$?
+    else
+      LD_LIBRARY_PATH="$child_lib_path" "$binary_arg" "${args[@]}" >"$out_file"
+      status=$?
+    fi
   fi
   if ((status != 0)); then
     printf 'runtime.sh: executable failed: scenario=%s mode=%s repeat=%s status=%d\n' \
@@ -411,20 +811,75 @@ emit_invocation() {
     exit 1
   fi
   local record="${rec_lines[0]}"
-  validate_record "$scenario" "$mode" "$repeat" "$record" || exit 1
+  validate_record "$scenario" "$mode" "$repeat" "$record" "$opt_keys" \
+    "$exp_carriers" "$exp_waiters" "$exp_stage" "$exp_sat" "$exp_spins" || exit 1
   printf '%s\n' "$record"
+  if ((perf_stat_flag)); then
+    if ((perf_available)); then
+      local counts=""
+      if counts="$(parse_perf_counts "$perf_metrics_tmp")"; then
+        local perf_cycles="" perf_instr="" perf_ctx="" perf_pf=""
+        read -r perf_cycles perf_instr perf_ctx perf_pf <<<"$counts"
+        local rss="na"
+        if [[ -s "$perf_rss_tmp" ]]; then
+          local raw
+          raw="$(tr -d '\r\n' <"$perf_rss_tmp")"
+          if [[ "$raw" =~ ^__RSS__([0-9]+)$ ]]; then
+            rss="${BASH_REMATCH[1]}"
+          fi
+        fi
+        if [[ "$perf_cycles" =~ ^[0-9]+$ && "$perf_instr" =~ ^[0-9]+$ &&
+              "$perf_ctx" =~ ^[0-9]+$ && "$perf_pf" =~ ^[0-9]+$ ]]; then
+          emit_perfstat "$scenario" "$mode" "$repeat" "ok" "" \
+            "$perf_cycles" "$perf_instr" "$perf_ctx" "$perf_pf" "$rss" "$cmd_display"
+        else
+          emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
+            "" "" "" "" "na" "$cmd_display"
+        fi
+      else
+        emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
+          "" "" "" "" "na" "$cmd_display"
+      fi
+      rm -f "$perf_metrics_tmp" "$perf_rss_tmp"
+    else
+      emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "$perf_reason" \
+        "" "" "" "" "na" "$cmd_display"
+    fi
+  fi
 }
 
 # --- selection order -------------------------------------------------------------------------
 
+if [[ "$scenario_arg" == "all" ]]; then
+  if ((carriers_default == 0)); then
+    printf 'runtime.sh: skipping carriers axis for scenario=calibration\n' >&2
+  fi
+  if ((waiters_given)); then
+    printf 'runtime.sh: skipping waiters axis for scenario=calibration\n' >&2
+  fi
+  if ((stage_given)); then
+    printf 'runtime.sh: skipping stage axis for scenario=calibration\n' >&2
+  fi
+  if ((saturator_given || saturator_spins_given)); then
+    printf 'runtime.sh: skipping saturator axis for scenario=calibration\n' >&2
+  fi
+fi
+
 # Phase 1: calibration control records first for each selected mode, repeat=1..N.
+calib_extra=()
+calib_keys=""
+if ((latency_flag)); then
+  calib_extra+=(--latency)
+  calib_keys="samples,p50Ns,p99Ns,p999Ns"
+fi
 for m in "${selected_modes[@]}"; do
   for ((r = 1; r <= repeats; r++)); do
-    emit_invocation calibration "$m" "$r"
+    emit_invocation calibration "$m" "$r" "$calib_keys" "" "" "" "" "" "${calib_extra[@]}"
   done
 done
 
-# Phase 2: selected scenarios in canonical order, each applicable selected mode, repeat=1..N.
+# Phase 2: selected scenarios in canonical order, each applicable selected mode, carrier values,
+# waiter values, stage values, saturator value, repeat=1..N.
 if [[ "$scenario_arg" != "calibration" ]]; then
   selected_scenarios=()
   if [[ "$scenario_arg" == "all" ]]; then
@@ -436,13 +891,96 @@ if [[ "$scenario_arg" != "calibration" ]]; then
     selected_scenarios=("$scenario_arg")
   fi
   for s in "${selected_scenarios[@]}"; do
+    if ((carriers_default)); then
+      if scenario_requires_two_carriers "$s"; then
+        carrier_values=(2)
+      else
+        carrier_values=(1)
+      fi
+    else
+      carrier_values=()
+      for c in "${SELECTED_CARRIERS[@]}"; do
+        if scenario_requires_two_carriers "$s" && ((c < 2)); then
+          printf 'runtime.sh: skipping carriers=%s for scenario=%s (requires carriers >= 2)\n' "$c" "$s" >&2
+        else
+          carrier_values+=("$c")
+        fi
+      done
+      if ((${#carrier_values[@]} == 0)); then
+        printf 'runtime.sh: skipping scenario=%s: no selected carrier count satisfies its minimum\n' "$s" >&2
+        continue
+      fi
+    fi
+    if scenario_supports_waiters "$s"; then
+      waiter_values=("${SELECTED_WAITERS[@]}")
+    else
+      if ((waiters_given)); then
+        printf 'runtime.sh: skipping waiters axis for scenario=%s\n' "$s" >&2
+      fi
+      waiter_values=(1)
+    fi
+    if scenario_supports_stage "$s"; then
+      stage_values=("${SELECTED_STAGES[@]}")
+    else
+      if ((stage_given)); then
+        printf 'runtime.sh: skipping stage axis for scenario=%s\n' "$s" >&2
+      fi
+      stage_values=("full")
+    fi
+    if [[ "$s" == "worker0-contention" ]]; then
+      sat_values=("$saturator_on")
+    else
+      if ((saturator_given || saturator_spins_given)); then
+        printf 'runtime.sh: skipping saturator axis for scenario=%s\n' "$s" >&2
+      fi
+      sat_values=(0)
+    fi
     for m in "${selected_modes[@]}"; do
       if ! scenario_supports_mode "$s" "$m"; then
         printf 'runtime.sh: skipping unsupported pair scenario=%s mode=%s\n' "$s" "$m" >&2
         continue
       fi
-      for ((r = 1; r <= repeats; r++)); do
-        emit_invocation "$s" "$m" "$r"
+      for c in "${carrier_values[@]}"; do
+        for w in "${waiter_values[@]}"; do
+          for st in "${stage_values[@]}"; do
+            for sat in "${sat_values[@]}"; do
+              expected_latency=0
+              if scenario_is_new "$s"; then
+                expected_latency=1
+              elif ((latency_flag)); then
+                expected_latency=1
+              fi
+              opt_keys="$(expected_opt_keys "$s" "$expected_latency")"
+              for ((r = 1; r <= repeats; r++)); do
+                extra_args=()
+                if ((latency_flag)); then extra_args+=(--latency); fi
+                extra_args+=(--carriers "$c")
+                exp_waiters=""
+                exp_stage=""
+                exp_sat=""
+                exp_spins=""
+                if scenario_supports_waiters "$s"; then
+                  extra_args+=(--waiters "$w")
+                  exp_waiters="$w"
+                fi
+                if scenario_supports_stage "$s"; then
+                  extra_args+=(--stage "$st")
+                  exp_stage="$st"
+                fi
+                if [[ "$s" == "worker0-contention" ]]; then
+                  if ((sat == 1)); then
+                    extra_args+=(--saturator 1)
+                  fi
+                  extra_args+=(--saturator-spins "$saturator_spins")
+                  exp_sat="$sat"
+                  exp_spins="$saturator_spins"
+                fi
+                emit_invocation "$s" "$m" "$r" "$opt_keys" "$c" \
+                  "$exp_waiters" "$exp_stage" "$exp_sat" "$exp_spins" "${extra_args[@]}"
+              done
+            done
+          done
+        done
       done
     done
   done
