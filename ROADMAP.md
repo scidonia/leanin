@@ -609,9 +609,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/async-guide.md",
         "docs/interface.md"
       ],
-      "overlap": "serialize",
-      "order": 5,
-      "overlapNote": "Final machine-spec wording should follow F205; shares docs/interface.md with F205/D208.",
+        "overlap": "advisory",
+        "order": 5,
+        "overlapNote": "Docs-only item after F205; shares docs/interface.md and adjacent pages with R209 under conductor merge.",
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
@@ -732,14 +732,16 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Exe/Controls.lean",
         "LeanIn/Test/Control.lean",
-        "tests/",
+        "tests/pinned-recv-contract.md",
+        "tests/pinned-recv-contract.sh",
+        "tests/pinned-recv/",
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 10,
-      "overlapNote": "Shares PinnedConn/runtime and docs/tests surfaces with F205 and H214; follows F205 and serializes with the handoff items.",
+      "overlapNote": "Follows F205; source paths are disjoint from running handoff/sync items; shares docs pages with S211 and I217 under conductor merge.",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
