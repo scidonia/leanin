@@ -12,11 +12,14 @@
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
+#   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
 #
 # DM1 drives the built perfDispatch executable and bench/dispatch.sh. DM2 reads the benchmark record,
 # design chapter, PERFORMANCE section and campaign sidecar only; it builds nothing. DM3 elaborates a
 # fixture-local probe module, inspects the generated step declarations and runs a fixture-local caller
-# over public runtime operations.
+# over public runtime operations. DM4 elaborates select probe machines, inspects the generated ready
+# scan and wrapped fallback, and drives the temporary caller over public select, cell, timer and
+# loopback-handler operations.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable, scratch or watchdog timeout).
@@ -34,9 +37,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  DM1 | DM2 | DM3) ;;
+  DM1 | DM2 | DM3 | DM4) ;;
   *)
-    printf 'usage: %s DM1|DM2|DM3\n' "$0" >&2
+    printf 'usage: %s DM1|DM2|DM3|DM4\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -684,22 +687,26 @@ dm3_extract_classifier_group() {
     sort -u
 }
 
-dm3_struct_line() {
-  local probe="$1" n
-  n=$(grep -Ec "^dm3struct\|probe=${probe}\|" "$tmp/lean.out" || true)
+dm_struct_line() {
+  local recprefix="$1" probe="$2" n
+  n=$(grep -Ec "^${recprefix}\|probe=${probe}\|" "$tmp/lean.out" || true)
   [ "$n" -eq 1 ] || return 1
-  grep -E "^dm3struct\|probe=${probe}\|" "$tmp/lean.out" | head -n 1
+  grep -E "^${recprefix}\|probe=${probe}\|" "$tmp/lean.out" | head -n 1
 }
 
-dm3_struct_require() {
-  local probe="$1" key="$2" exp="$3" line val
-  line="$(dm3_struct_line "$probe")" ||
-    then_failed "DM3 structural Then: expected one structural record for $probe" "file=$tmp/lean.out"
+dm3_struct_line() { dm_struct_line dm3struct "$1"; }
+
+dm_struct_require() {
+  local label="$1" recprefix="$2" probe="$3" key="$4" exp="$5" line val
+  line="$(dm_struct_line "$recprefix" "$probe")" ||
+    then_failed "$label structural Then: expected one structural record for $probe" "file=$tmp/lean.out"
   val="$(field "$line" "$key")" ||
-    then_failed "DM3 $probe Then: structural record has no unique field $key" "record=[$line]"
+    then_failed "$label $probe Then: structural record has no unique field $key" "record=[$line]"
   [ "$val" = "$exp" ] ||
-    then_failed "DM3 $probe Then: structural $key=$val, expected $exp" "record=[$line]"
+    then_failed "$label $probe Then: structural $key=$val, expected $exp" "record=[$line]"
 }
+
+dm3_struct_require() { dm_struct_require DM3 dm3struct "$1" "$2" "$3"; }
 
 dm3_check_probe() {
   local probe="$1" tryName="$2" wrapName="$3" via="$4" deadline="$5" line tryCount fallbackCount leak deadlineCount
@@ -729,52 +736,62 @@ dm3_check_probe() {
       "readyLeak=$leak, expected 0" "record=[$line]"
 }
 
-dm3_unique() {
-  local file="$1" caseId="$2" n
-  n=$(grep -Ec "^dm3\|case=${caseId}\|" "$file" || true)
+dm_unique_prefix() {
+  local file="$1" prefix="$2" caseId="$3" n
+  n=$(grep -Ec "^${prefix}\|case=${caseId}\|" "$file" || true)
   [ "$n" -eq 1 ] || return 1
-  grep -E "^dm3\|case=${caseId}\|" "$file" | head -n 1
+  grep -E "^${prefix}\|case=${caseId}\|" "$file" | head -n 1
 }
 
-dm3_val() {
-  local file="$1" caseId="$2" key="$3" line
-  line="$(dm3_unique "$file" "$caseId")" || return 1
+dm_val_prefix() {
+  local file="$1" prefix="$2" caseId="$3" key="$4" line
+  line="$(dm_unique_prefix "$file" "$prefix" "$caseId")" || return 1
   field "$line" "$key"
 }
 
-dm3_need() {
-  local file="$1" caseId="$2" key="$3" exp="$4" line val
-  line="$(dm3_unique "$file" "$caseId")" ||
-    then_failed "DM3 $caseId Then: expected exactly one named record" "file=$file"
+dm_need_prefix() {
+  local label="$1" file="$2" prefix="$3" caseId="$4" key="$5" exp="$6" line val
+  line="$(dm_unique_prefix "$file" "$prefix" "$caseId")" ||
+    then_failed "$label $caseId Then: expected exactly one named record" "file=$file"
   val="$(field "$line" "$key")" ||
-    then_failed "DM3 $caseId Then: missing or duplicate field $key" "line=[$line]"
+    then_failed "$label $caseId Then: missing or duplicate field $key" "line=[$line]"
   [ "$val" = "$exp" ] ||
-    then_failed "DM3 $caseId Then: $key=$val, expected $exp" "line=[$line]"
+    then_failed "$label $caseId Then: $key=$val, expected $exp" "line=[$line]"
 }
 
-dm3_nat_field() {
-  local file="$1" caseId="$2" key="$3" val
-  val="$(dm3_val "$file" "$caseId" "$key")" ||
-    then_failed "DM3 $caseId Then: missing field $key" "file=$file"
+dm_nat_field_prefix() {
+  local label="$1" file="$2" prefix="$3" caseId="$4" key="$5" val
+  val="$(dm_val_prefix "$file" "$prefix" "$caseId" "$key")" ||
+    then_failed "$label $caseId Then: missing field $key" "file=$file"
   case "$val" in
     '' | *[!0-9]*)
-      then_failed "DM3 $caseId Then: $key is not a decimal thread id" "value=[$val]"
+      then_failed "$label $caseId Then: $key is not a decimal thread id" "value=[$val]"
       ;;
   esac
   printf '%s' "$val"
 }
 
-dm3_run_pinned() {
-  local sel="$1" out="$tmp/$1.out" err="$tmp/$1.err" pid ready addr port i rc
+dm3_unique() { dm_unique_prefix "$1" dm3 "$2"; }
+dm3_val() { dm_val_prefix "$1" dm3 "$2" "$3"; }
+dm3_need() { dm_need_prefix DM3 "$1" dm3 "$2" "$3" "$4"; }
+dm3_nat_field() { dm_nat_field_prefix DM3 "$1" dm3 "$2" "$3"; }
+dm4_unique() { dm_unique_prefix "$1" dm4 "$2"; }
+dm4_val() { dm_val_prefix "$1" dm4 "$2" "$3"; }
+dm4_need() { dm_need_prefix DM4 "$1" dm4 "$2" "$3" "$4"; }
+dm4_nat_field() { dm_nat_field_prefix DM4 "$1" dm4 "$2" "$3"; }
+
+dm_run_pinned_generic() {
+  local label="$1" caller="$2" prefix="$3" sel="$4"
+  local out="$tmp/$sel.out" err="$tmp/$sel.err" pid ready addr port i rc
   : >"$out"
   : >"$err"
   timeout --kill-after=5 "$watchdog_seconds" env LD_LIBRARY_PATH="$lib_path" \
-    "$tmp/dm3caller" "$sel" >"$out" 2>"$err" &
+    "$caller" "$sel" >"$out" 2>"$err" &
   pid=$!
   ready=0
   i=0
   while [ "$i" -lt 600 ]; do
-    if grep -Eq '^dm3\|ready=127\.0\.0\.1:[0-9]+$' "$out" 2>/dev/null; then
+    if grep -Eq "^${prefix}\|ready=127\.0\.0\.1:[0-9]+$" "$out" 2>/dev/null; then
       ready=1
       break
     fi
@@ -783,31 +800,33 @@ dm3_run_pinned() {
     i=$((i + 1))
   done
   if [ "$ready" -ne 1 ]; then
-    if grep -q '^dm3|case=fatal|' "$out" 2>/dev/null; then
+    if grep -q "^${prefix}|case=fatal|" "$out" 2>/dev/null; then
       wait "$pid" || true
-      then_failed "DM3 $sel Then: the pinned probe did not start" \
+      then_failed "$label $sel Then: the pinned probe did not start" \
         "stdout=[$(tail -n 5 "$out")]" "stderr=[$(tail -n 5 "$err")]"
     fi
     wait "$pid" || true
-    setup_error "DM3 $sel: the pinned probe did not publish its ready address" \
+    setup_error "$label $sel: the pinned probe did not publish its ready address" \
       "stdout=[$(tail -n 5 "$out")]" "stderr=[$(tail -n 5 "$err")]"
   fi
-  addr="$(sed -n 's/^dm3|ready=//p' "$out" | head -n 1)"
+  addr="$(sed -n "s/^${prefix}|ready=//p" "$out" | head -n 1)"
   port="${addr##*:}"
   if ! timeout --kill-after=5 "$watchdog_seconds" python3 "$tmp/client.py" "$port" \
       >"$tmp/$sel-client.log" 2>&1; then
     wait "$pid" || true
-    setup_error "DM3 $sel: the loopback peer did not run" "$(tail -n 10 "$tmp/$sel-client.log")"
+    setup_error "$label $sel: the loopback peer did not run" "$(tail -n 10 "$tmp/$sel-client.log")"
   fi
   wait "$pid"
   rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    setup_error "watchdog: DM3 $sel did not finish within ${watchdog_seconds}s"
+    setup_error "watchdog: $label $sel did not finish within ${watchdog_seconds}s"
   fi
   [ "$rc" -eq 0 ] ||
-    setup_error "DM3 $sel: the caller exited $rc" \
+    setup_error "$label $sel: the caller exited $rc" \
       "stdout=[$(tail -n 10 "$out")]" "stderr=[$(tail -n 10 "$err")]"
 }
+
+dm3_run_pinned() { dm_run_pinned_generic DM3 "$tmp/dm3caller" dm3 "$1"; }
 
 run_DM3() {
   local rsp="$repo_root/.lake/build/bin/controls.rsp" link="$tmp/link.rsp" obj name rc
@@ -1136,6 +1155,172 @@ public async def dmRoundTrip (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit
   return s!"{esend s},{erecv r}"
 
 end DM3
+
+namespace DM4
+
+def offset4 (ms : Nat) : Std.Time.Millisecond.Offset :=
+  Std.Time.Millisecond.Offset.ofNat ms
+
+private def bump4 (c : Std.Mutex Nat) : IO Unit :=
+  c.atomically do modify (fun n => n + 1)
+
+private def pushTid4 (tids : Std.Mutex (List Nat)) : IO Unit := do
+  let t ← IO.getTID
+  tids.atomically do modify (fun xs => t.toNat :: xs)
+
+private def markNat4 (tag : String) (n : Nat) : Nat :=
+  dbg_trace s!"dm4mark|tag={tag}"
+  n
+
+private structure PushBox4 where
+  n : Nat
+  push : LeanIn.Task.Item → BaseIO Unit
+
+private def markPushBox4 (tag : String) (p : LeanIn.Task.Item → BaseIO Unit) : PushBox4 :=
+  let n := markNat4 s!"{tag}" 0
+  { n := n,
+    push := if n == 0 then p else fun _ => pure () }
+
+private def markArm4 (tag : String) (a : LeanIn.Runtime.SelectArm Nat) :
+    LeanIn.Runtime.SelectArm Nat :=
+  dbg_trace s!"dm4mark|tag={tag}"
+  a
+
+private def markArms4 (tag : String) (xs : List (LeanIn.Runtime.SelectArm Nat)) :
+    List (LeanIn.Runtime.SelectArm Nat) :=
+  dbg_trace s!"dm4mark|tag={tag}"
+  xs
+
+public async def dmSelList (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (c1 : LeanIn.Task.Join Nat) (c2 : LeanIn.Task.Join Nat) (c3 : LeanIn.Task.Join Nat)
+    (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell c1 (fun n => n * 10))
+        [ LeanIn.Runtime.SelectArm.cell c2 (fun n => n * 100),
+          LeanIn.Runtime.SelectArm.cell c3 (fun n => n * 1000) ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelListRev (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (c1 : LeanIn.Task.Join Nat) (c2 : LeanIn.Task.Join Nat) (c3 : LeanIn.Task.Join Nat)
+    (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell c3 (fun n => n * 1000))
+        [ LeanIn.Runtime.SelectArm.cell c2 (fun n => n * 100),
+          LeanIn.Runtime.SelectArm.cell c1 (fun n => n * 10) ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelTimerFirst (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (c1 : LeanIn.Task.Join Nat) (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.Machine.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.timer clock (offset4 100000) 900)
+        [ LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 1) ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelPendingFirst (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (c1 : LeanIn.Task.Join Nat) (c2 : LeanIn.Task.Join Nat) (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10))
+        [ LeanIn.Runtime.SelectArm.cell c2 (fun n => n + 20) ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelNoReady (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock) (c1 : LeanIn.Task.Join Nat) (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10))
+        [ LeanIn.Runtime.SelectArm.timer clock (offset4 5) 99 ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelParam (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (arm : LeanIn.Runtime.SelectArm Nat) (arms : List (LeanIn.Runtime.SelectArm Nat))
+    (armed : DM3.Event) (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.select arm arms))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelRaw (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (h0 : LeanIn.Runtime.RawCell Nat) (h1 : LeanIn.Runtime.RawCell Nat) : Nat × Nat := do
+  let pair : Nat × Nat := await (LeanIn.Runtime.selectRaw h0 h1)
+  return pair
+
+public async def dmSelTimeout (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (hc : LeanIn.Runtime.HarnessClock) (clock : LeanIn.Runtime.Clock)
+    (gate : LeanIn.Task.Join Unit)
+    (arm : LeanIn.Runtime.SelectArm Nat) (arms : List (LeanIn.Runtime.SelectArm Nat))
+    (pending : Std.Mutex Nat) (after : Std.Mutex Nat) : Option Nat := do
+  (do
+    let _ ← LeanIn.Task.Join.resolveFirst gate push ()
+    pure ())
+  let r : Option Nat :=
+    await (LeanIn.Runtime.timeoutRaw push clock (offset4 1000)
+      (LeanIn.Async.awaitOp push (LeanIn.Runtime.select arm arms)))
+  (do
+    let p ← LeanIn.Runtime.HarnessClock.pending hc
+    pending.atomically do set p)
+  bump4 after
+  return r
+
+public async def dmSelMarked (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (arm : LeanIn.Runtime.SelectArm Nat) (arms : List (LeanIn.Runtime.SelectArm Nat))
+    (armed : DM3.Event) (tag : String) (after : Std.Mutex Nat)
+    (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp ((markPushBox4 s!"{tag}:push" push).push)
+      (LeanIn.Runtime.select (markArm4 s!"{tag}:arm" arm) (markArms4 s!"{tag}:arms" arms)))
+  bump4 after
+  pushTid4 tids
+  return r
+
+public async def dmSelPinned (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (clock : LeanIn.Runtime.Clock)
+    (c1 : LeanIn.Task.Join Nat) (c2 : LeanIn.Task.Join Nat) (armed : DM3.Event)
+    (after : Std.Mutex Nat) (tids : Std.Mutex (List Nat)) : Nat := do
+  (do DM3.Event.signal armed)
+  let r : Nat :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10))
+        [ LeanIn.Runtime.SelectArm.cell c2 (fun n => n + 20),
+          LeanIn.Runtime.SelectArm.timer clock (offset4 100000) 99 ]))
+  bump4 after
+  pushTid4 tids
+  return r
+
+end DM4
+
 namespace DM3Report
 
 open Lean
@@ -1300,6 +1485,183 @@ open Lean Elab Command in
         if !s.startsWith "_private" then modNames := s :: modNames
     let sorted := modNames.mergeSort (· < ·)
     logInfo m!"dm3asyncdecls|names={String.intercalate "," sorted}"
+
+namespace DM4Report
+
+open Lean
+
+meta partial def findDeadlineStart (e : Expr) : Option Expr :=
+  match e with
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    match fn with
+    | .const c _ =>
+      if c == `LeanIn.Runtime.deadlineCell then
+        args.toList.getLast?
+      else
+        match args.toList.findSome? (fun a => findDeadlineStart a) with
+        | some r => some r
+        | none => findDeadlineStart fn
+    | _ =>
+      match args.toList.findSome? (fun a => findDeadlineStart a) with
+      | some r => some r
+      | none => findDeadlineStart fn
+  | .lam _ t b _ =>
+    match findDeadlineStart t with
+    | some r => some r
+    | none => findDeadlineStart b
+  | .forallE _ t b _ =>
+    match findDeadlineStart t with
+    | some r => some r
+    | none => findDeadlineStart b
+  | .letE _ t v b _ =>
+    match findDeadlineStart t with
+    | some r => some r
+    | none =>
+      match findDeadlineStart v with
+      | some r => some r
+      | none => findDeadlineStart b
+  | .mdata _ b => findDeadlineStart b
+  | .proj _ _ b => findDeadlineStart b
+  | _ => none
+
+meta partial def leakCount (e : Expr) (forbidden : List Name) : Nat :=
+  match e with
+  | .const c _ => if forbidden.contains c then 1 else 0
+  | .app .. =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    let recurseArgs := (args.toList.map (fun a => leakCount a forbidden)).foldl (· + ·) 0
+    match fn with
+    | .const c _ =>
+      if c == `LeanIn.Async.Machine.awaitOp then
+        if args.any (fun a => DM3Report.argHead? a == some `LeanIn.Runtime.select) then
+          0
+        else
+          1 + recurseArgs
+      else if c == `LeanIn.Runtime.PinnedConnRoute.awaitOp then
+        let hasWrapper := args.any (fun a => DM3Report.argHead? a == some `LeanIn.Runtime.select)
+        let hasRoute := args.any (fun a => DM3Report.argHead? a == some `LeanIn.Runtime.PinnedConn.route)
+        if hasWrapper && hasRoute then
+          0
+        else
+          1 + recurseArgs
+      else
+        (if forbidden.contains c then 1 else 0) + recurseArgs
+    | _ => leakCount fn forbidden + recurseArgs
+  | .lam _ t b _ => leakCount t forbidden + leakCount b forbidden
+  | .forallE _ t b _ => leakCount t forbidden + leakCount b forbidden
+  | .letE _ t v b _ => leakCount t forbidden + leakCount v forbidden + leakCount b forbidden
+  | .mdata _ b => leakCount b forbidden
+  | .proj _ _ b => leakCount b forbidden
+  | _ => 0
+
+end DM4Report
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let specs : List (String × Name) := [
+    ("dmSelList", `DM4.dmSelList.step),
+    ("dmSelListRev", `DM4.dmSelListRev.step),
+    ("dmSelTimerFirst", `DM4.dmSelTimerFirst.step),
+    ("dmSelPendingFirst", `DM4.dmSelPendingFirst.step),
+    ("dmSelNoReady", `DM4.dmSelNoReady.step),
+    ("dmSelParam", `DM4.dmSelParam.step),
+    ("dmSelRaw", `DM4.dmSelRaw.step),
+    ("dmSelTimeout", `DM4.dmSelTimeout.step),
+    ("dmSelMarked", `DM4.dmSelMarked.step),
+    ("dmSelPinned", `DM4.dmSelPinned.step)
+  ]
+  let forbidden : List Name := [
+    `LeanIn.Task.Cancel.new,
+    `LeanIn.Task.Join.onReady,
+    `LeanIn.Task.Join.resolve,
+    `LeanIn.Task.Join.resolveFirst?,
+    `LeanIn.Runtime.RawCell.new,
+    `LeanIn.Task.Ctx,
+    `LeanIn.Runtime.PinnedConn.route,
+    `LeanIn.Runtime.PinnedConnRoute.onStopItem,
+    `LeanIn.Runtime.PinnedConnRoute.commitStop,
+    `LeanIn.Runtime.PinnedConnRoute.commitStopOwner,
+    `LeanIn.Runtime.PinnedConnRoute.cancelStop,
+    `LeanIn.Runtime.PinnedConnRoute.admissionPush,
+    `LeanIn.Runtime.PinnedConnRoute.pinnedPush,
+    `LeanIn.Runtime.PinnedConnRoute.newOpCtx,
+    `LeanIn.Runtime.PinnedConnRoute.opCtx,
+    `LeanIn.Runtime.PinnedConnRoute.awaitOp,
+    `LeanIn.Runtime.PinnedConnRoute.commitStart,
+    `LeanIn.Runtime.PinnedConnRoute.commitStart2,
+    `LeanIn.Async.Machine.awaitOp,
+    `LeanIn.Async.awaitOp,
+    `LeanIn.Runtime.timerRaw,
+    `LeanIn.Runtime.Clock.schedule,
+    `LeanIn.Runtime.Clock.scheduleCancel,
+    `LeanIn.Runtime.Clock.scheduleId,
+    `LeanIn.Runtime.Clock.scheduleWheel,
+    `LeanIn.Runtime.Clock.now
+  ]
+  for (probe, stepName) in specs do
+    let some ci := env.constants.find? stepName
+      | throwError "missing DM4 probe step {stepName}"
+    let val ← match ci with
+      | .defnInfo v => pure v.value
+      | _ => throwError "not defn {stepName}"
+    let counts := DM3Report.constCounts val {}
+    let joinCount := (counts.find? `LeanIn.Task.Join.value?).getD 0
+    let wrapperCount := (counts.find? `LeanIn.Runtime.select).getD 0
+    let selectRawCount := (counts.find? `LeanIn.Runtime.selectRaw).getD 0
+    let cellCtors := (counts.find? `LeanIn.Runtime.SelectArm.cell).getD 0
+    let timerCtors := (counts.find? `LeanIn.Runtime.SelectArm.timer).getD 0
+    let deadlineCount := (counts.find? `LeanIn.Runtime.deadlineCell).getD 0
+    let (machineFb, pinnedFb) := DM3Report.fallbackScan val `LeanIn.Runtime.select (0, 0)
+    let via :=
+      if machineFb > 0 && pinnedFb > 0 then "both"
+      else if machineFb > 0 then "machine"
+      else if pinnedFb > 0 then "pinned"
+      else "none"
+    let fbCount := machineFb + pinnedFb
+    let leak := DM4Report.leakCount val forbidden
+    let start? := DM4Report.findDeadlineStart val
+    let (startJoin, startVia, startFb) :=
+      match start? with
+      | none => (0, "none", 0)
+      | some s =>
+        let sc := DM3Report.constCounts s {}
+        let sj := (sc.find? `LeanIn.Task.Join.value?).getD 0
+        let (sm, sp) := DM3Report.fallbackScan s `LeanIn.Runtime.select (0, 0)
+        let sv :=
+          if sm > 0 && sp > 0 then "both"
+          else if sm > 0 then "machine"
+          else if sp > 0 then "pinned"
+          else "none"
+        (sj, sv, sm + sp)
+    logInfo m!"dm4struct|probe={probe}|joinValueCount={joinCount}|wrapperCount={wrapperCount}|wrapper=LeanIn.Runtime.select|fallbackVia={via}|fallbackCount={fbCount}|deadlineCell={deadlineCount}|readyLeak={leak}|selectRawCount={selectRawCount}|cellCtors={cellCtors}|timerCtors={timerCtors}|startScanCount={startJoin}|startFallbackVia={startVia}|startFallbackCount={startFb}"
+  let machineEntries : List (String × Name) := [
+    ("dmSelList", `DM4.dmSelList),
+    ("dmSelListRev", `DM4.dmSelListRev),
+    ("dmSelTimerFirst", `DM4.dmSelTimerFirst),
+    ("dmSelPendingFirst", `DM4.dmSelPendingFirst),
+    ("dmSelNoReady", `DM4.dmSelNoReady),
+    ("dmSelParam", `DM4.dmSelParam),
+    ("dmSelRaw", `DM4.dmSelRaw),
+    ("dmSelTimeout", `DM4.dmSelTimeout),
+    ("dmSelMarked", `DM4.dmSelMarked),
+    ("dmSelPinned", `DM4.dmSelPinned)
+  ]
+  for (probe, entry) in machineEntries do
+    let pre := entry.toString
+    let mut names : List String := []
+    for (cn, _) in env.constants.toList do
+      let s := cn.toString
+      if !s.startsWith "_private" && (s == pre || s.startsWith (pre ++ ".")) then
+        if s != pre ++ ".St" && !s.startsWith (pre ++ ".St.") &&
+           s != pre ++ ".finally.St" && !s.startsWith (pre ++ ".finally.St.") then
+          let rel := if s == pre then "entry" else (s.drop (pre.length + 1)).toString
+          names := rel :: names
+    let sorted := names.mergeSort (· < ·)
+    logInfo m!"dm4decls|probe={probe}|names={String.intercalate "," sorted}"
 namespace DM3
 
 public structure Rec where
@@ -1325,13 +1687,13 @@ public def Rec.line (r : Rec) (head : String) (keys : List String) : IO String :
     line := line ++ "|" ++ k ++ "=" ++ v
   pure line
 
-private def say (line : String) : IO Unit := do
+public def say (line : String) : IO Unit := do
   IO.println line
   (← IO.getStdout).flush
 
-private def tidNow : IO Nat := do return (← IO.getTID).toNat
+public def tidNow : IO Nat := do return (← IO.getTID).toNat
 
-private def errorKind : IO.Error → String
+public def errorKind : IO.Error → String
   | .userError _ => "userError"
   | _ => "other"
 
@@ -1340,9 +1702,9 @@ private def errorText (e : IO.Error) : String :=
   | .userError msg => msg
   | _ => toString e
 
-private def readNat (c : Std.Mutex Nat) : IO Nat := c.atomically do pure (← get)
+public def readNat (c : Std.Mutex Nat) : IO Nat := c.atomically do pure (← get)
 
-private def readTids (c : Std.Mutex (List Nat)) : IO (List Nat) := c.atomically do pure (← get)
+public def readTids (c : Std.Mutex (List Nat)) : IO (List Nat) := c.atomically do pure (← get)
 
 private def sendText : LeanIn.Task.Sync.SendResult → String
   | .sent => "sent"
@@ -1375,7 +1737,7 @@ private def addrText : Std.Net.SocketAddress → String
   | .v4 a => s!"127.0.0.1:{a.port}"
   | .v6 _ => "127.0.0.1:0"
 
-private def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
+public def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α := do
   match ← Runtime.PinnedConn.awaitLeaf pc (fun resume => do
       let r ←
         try
@@ -1390,7 +1752,7 @@ private def ownerIO (pc : Runtime.PinnedConn) (act : IO α) : Runtime.Pinned α 
   | .error e => throw e
   | .abort e => throw e
 
-private def ownerTry {α : Type} (pc : Runtime.PinnedConn) (act : IO α) :
+public def ownerTry {α : Type} (pc : Runtime.PinnedConn) (act : IO α) :
     Runtime.Pinned (Option α) :=
   Runtime.Pinned.handle
     (do
@@ -1405,7 +1767,7 @@ private def attemptPlace {α : Type} (call : Runtime.Pinned (Except IO.Error α)
       pure (.ok r))
     (fun err => pure (.error err))
 
-private def runOnRoute {α : Type} (pc : Runtime.PinnedConn)
+public def runOnRoute {α : Type} (pc : Runtime.PinnedConn)
     (body : Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α) :
     Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
   Runtime.Pinned.handle
@@ -1414,7 +1776,7 @@ private def runOnRoute {α : Type} (pc : Runtime.PinnedConn)
       pure (.ok r))
     (fun err => pure (.error err))
 
-private def recordPlace {α : Type} (rec : Rec) (label : String) (fmt : α → String)
+public def recordPlace {α : Type} (rec : Rec) (label : String) (fmt : α → String)
     (res : Except IO.Error (Except IO.Error α)) : IO Unit := do
   match res with
   | .error err =>
@@ -1427,8 +1789,8 @@ private def recordPlace {α : Type} (rec : Rec) (label : String) (fmt : α → S
       rec.put s!"{label}Channel" "exceptValue"
       rec.put s!"{label}Error" (errorKind err)
 
-private def startPinnedRoute (e : Sched.Executor LeanIn.Task.Item 256) (carriers : Nat)
-    (body : Runtime.PinnedConn → Runtime.Pinned Unit) :
+public def startPinnedRoute (e : Sched.Executor LeanIn.Task.Item 256) (carriers : Nat)
+    (body : Runtime.PinnedConn → Runtime.Pinned Unit) (routePrefix : String) :
     IO (Task (Except IO.Error Unit)) := do
   let addrCell ← Std.Mutex.new (none : Option String)
   let addrEv ← Event.new
@@ -1440,11 +1802,11 @@ private def startPinnedRoute (e : Sched.Executor LeanIn.Task.Item 256) (carriers
         (Runtime.loopback 0) (some 1) true announce body
       match outcome with
       | .ok () => pure ()
-      | .error err => say s!"dm3|case=routeError|errorKind={errorKind err}") _root_.Task.Priority.dedicated
+      | .error err => say s!"{routePrefix}|case=routeError|errorKind={errorKind err}") _root_.Task.Priority.dedicated
   Event.wait addrEv
   let some addr ← addrCell.atomically do pure (← get)
-    | throw (IO.userError "dm3: route published no address")
-  say s!"dm3|ready={addr}"
+    | throw (IO.userError s!"{routePrefix}: route published no address")
+  say s!"{routePrefix}|ready={addr}"
   pure server
 
 private def runFallbackSend : IO Unit := do
@@ -1917,7 +2279,7 @@ private def runPinnedReady : IO UInt32 := do
       let extra ← LeanIn.Task.Sync.Semaphore.tryAcquire s
       rec.put "consumed" (if extra then "no" else "yes"))
     pure ()
-  let server ← startPinnedRoute e 2 handler
+  let server ← startPinnedRoute e 2 handler "dm3"
   let _ ← IO.wait server
   let a ← readNat after
   let ts ← readTids tids
@@ -1960,7 +2322,7 @@ private def runPinnedFallback : IO UInt32 := do
     let res ← runOnRoute pc (fun pc' => dmSendPinned pc' push ch 7 armed after tids)
     let _ ← ownerTry pc (recordPlace rec "send" sendText res)
     pure ()
-  let server ← startPinnedRoute e 2 handler
+  let server ← startPinnedRoute e 2 handler "dm3"
   let _ ← IO.wait server
   let _ ← IO.wait coord
   let a ← readNat after
@@ -2021,7 +2383,7 @@ private def runPinnedStop : IO UInt32 := do
     let res ← runOnRoute pc body
     let _ ← ownerTry pc (recordPlace rec "place" (fun (_ : Unit) => "unit") res)
     pure ()
-  let server ← startPinnedRoute e 2 handler
+  let server ← startPinnedRoute e 2 handler "dm3"
   let _ ← IO.wait server
   let _ ← IO.wait coord
   let f ← readNat fin
@@ -2054,6 +2416,582 @@ private def runAllRuntime : IO UInt32 := do
 
 end DM3
 
+namespace DM4
+
+private def say4 (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def tid4 : IO Nat := do return (← IO.getTID).toNat
+
+private def readNat4 (c : Std.Mutex Nat) : IO Nat := c.atomically do pure (← get)
+
+private def readTids4 (c : Std.Mutex (List Nat)) : IO (List Nat) := c.atomically do pure (← get)
+
+private def firstTid4 (tids : List Nat) : String :=
+  match tids.reverse with
+  | [] => "none"
+  | x :: _ => toString x
+
+private def formatTids4 (tids : List Nat) : String :=
+  match tids.reverse with
+  | [] => "none"
+  | xs => String.intercalate "," (xs.map toString)
+
+private def optNat4 : Option Nat → String
+  | some n => s!"some:{n}"
+  | none => "none"
+
+private def boolText4 (b : Bool) : String := if b then "yes" else "no"
+
+private def errorKind4 : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "other"
+
+private def awaitJoin4 {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? cell with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady cell ctx k⟩
+
+
+private def runReady4 : IO Unit := do
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 1
+    let c2 ← LeanIn.Task.Join.resolved (α := Nat) 2
+    let c3 ← LeanIn.Task.Join.resolved (α := Nat) 3
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let invoke ← tid4
+    let out ← Runtime.run e (dmSelList () push c1 c2 c3 armed after tids)
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let w3 ← LeanIn.Task.Join.waiterCount c3
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      let v3 ← LeanIn.Task.Join.value? c3
+      let tm := boolText4 (firstTid4 ts == toString invoke)
+      say4 s!"dm4|case=selListOrder|channel=ok|outcome={r}|after={a}|count={ts.length}|tidMatch={tm}|waiter1={w1}|waiter2={w2}|waiter3={w3}|value1={optNat4 v1}|value2={optNat4 v2}|value3={optNat4 v3}"
+    | .error err => say4 s!"dm4|case=selListOrder|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 1
+    let c2 ← LeanIn.Task.Join.resolved (α := Nat) 2
+    let c3 ← LeanIn.Task.Join.resolved (α := Nat) 3
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let invoke ← tid4
+    let out ← Runtime.run e (dmSelListRev () push c1 c2 c3 armed after tids)
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let w3 ← LeanIn.Task.Join.waiterCount c3
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      let v3 ← LeanIn.Task.Join.value? c3
+      let tm := boolText4 (firstTid4 ts == toString invoke)
+      say4 s!"dm4|case=selListRevOrder|channel=ok|outcome={r}|after={a}|count={ts.length}|tidMatch={tm}|waiter1={w1}|waiter2={w2}|waiter3={w3}|value1={optNat4 v1}|value2={optNat4 v2}|value3={optNat4 v3}"
+    | .error err => say4 s!"dm4|case=selListRevOrder|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 5
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let invoke ← tid4
+    let out ← Runtime.run e (dmSelTimerFirst () push clock c1 armed after tids)
+    let p ← Runtime.HarnessClock.pending hc
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let v1 ← LeanIn.Task.Join.value? c1
+      let tm := boolText4 (firstTid4 ts == toString invoke)
+      say4 s!"dm4|case=selTimerBeforeReady|channel=ok|outcome={r}|after={a}|pending={p}|count={ts.length}|tidMatch={tm}|waiter1={w1}|value1={optNat4 v1}"
+    | .error err => say4 s!"dm4|case=selTimerBeforeReady|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let c2 ← LeanIn.Task.Join.resolved (α := Nat) 4
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let invoke ← tid4
+    let out ← Runtime.run e (dmSelPendingFirst () push c1 c2 armed after tids)
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      LeanIn.Task.Join.resolve c1 push 7
+      let laterVal ← LeanIn.Task.Join.value? c1
+      let tm := boolText4 (firstTid4 ts == toString invoke)
+      say4 s!"dm4|case=selPendingBeforeReady|channel=ok|outcome={r}|after={a}|count={ts.length}|tidMatch={tm}|waiter1={w1}|waiter2={w2}|value1={optNat4 v1}|value2={optNat4 v2}|laterValue1={optNat4 laterVal}"
+    | .error err => say4 s!"dm4|case=selPendingBeforeReady|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 2
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let invoke ← tid4
+    let arm := LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 100)
+    let arms : List (LeanIn.Runtime.SelectArm Nat) :=
+      [ LeanIn.Runtime.SelectArm.timer clock (DM4.offset4 100000) 900 ]
+    let out ← Runtime.run e (dmSelParam () push arm arms armed after tids)
+    let p ← Runtime.HarnessClock.pending hc
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let v1 ← LeanIn.Task.Join.value? c1
+      let tm := boolText4 (firstTid4 ts == toString invoke)
+      say4 s!"dm4|case=selParamReady|channel=ok|outcome={r}|after={a}|pending={p}|count={ts.length}|tidMatch={tm}|waiter1={w1}|value1={optNat4 v1}"
+    | .error err => say4 s!"dm4|case=selParamReady|channel=error|errorKind={errorKind4 err}"
+
+private def runFallback4 : IO Unit := do
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let c2 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let c3 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let armed ← DM3.Event.new
+    let fence ← DM3.Gate.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let coord ← IO.asTask (do
+        DM3.Event.wait armed
+        push (LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence"))
+        let _ ← DM3.Gate.wait fence
+        let p1 ← LeanIn.Task.Join.waiterCount c1
+        let p2 ← LeanIn.Task.Join.waiterCount c2
+        let p3 ← LeanIn.Task.Join.waiterCount c3
+        LeanIn.Task.Join.resolve c2 push 4
+        pure (p1, p2, p3)) _root_.Task.Priority.dedicated
+    let out ← Runtime.run e (dmSelList () push c1 c2 c3 armed after tids)
+    let released ← IO.wait coord
+    match out, released with
+    | .ok r, .ok (p1, p2, p3) =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let w3 ← LeanIn.Task.Join.waiterCount c3
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      let v3 ← LeanIn.Task.Join.value? c3
+      LeanIn.Task.Join.resolve c3 push 9
+      let v3Later ← LeanIn.Task.Join.value? c3
+      let eLater ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let laterAwait ← Runtime.run eLater (awaitJoin4 c3)
+      let eProd ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let prodAwait ← Runtime.run eProd (awaitJoin4 c2)
+      say4 s!"dm4|case=selFallbackCell|channel=ok|outcome={r}|after={a}|count={ts.length}|pre1={p1}|pre2={p2}|pre3={p3}|post1={w1}|post2={w2}|post3={w3}|v1={optNat4 v1}|v2={optNat4 v2}|v3={optNat4 v3}|laterValue3={optNat4 v3Later}|laterAwait={laterAwait}|producerValue={optNat4 v2}|producerAwait={prodAwait}"
+    | .error err, _ => say4 s!"dm4|case=selFallbackCell|channel=error|errorKind={errorKind4 err}"
+    | _, .error err => say4 s!"dm4|case=selFallbackCell|channel=coordError|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let armed ← DM3.Event.new
+    let fence ← DM3.Gate.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let coord ← IO.asTask (do
+        DM3.Event.wait armed
+        push (LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence"))
+        let _ ← DM3.Gate.wait fence
+        let pw ← LeanIn.Task.Join.waiterCount c1
+        let pp ← Runtime.HarnessClock.pending hc
+        LeanIn.Task.Join.resolve c1 push 5
+        pure (pw, pp)) _root_.Task.Priority.dedicated
+    let out ← Runtime.run e (dmSelNoReady () push clock c1 armed after tids)
+    let released ← IO.wait coord
+    match out, released with
+    | .ok r, .ok (pw, pp) =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let postW ← LeanIn.Task.Join.waiterCount c1
+      let postP ← Runtime.HarnessClock.pending hc
+      let v1 ← LeanIn.Task.Join.value? c1
+      let _ ← Runtime.HarnessClock.advance hc
+      let latePending ← Runtime.HarnessClock.pending hc
+      let lateAfter ← readNat4 after
+      say4 s!"dm4|case=selFallbackTimerCell|channel=ok|outcome={r}|after={a}|count={ts.length}|preW={pw}|preP={pp}|postW={postW}|postP={postP}|v1={optNat4 v1}|latePending={latePending}|lateAfter={lateAfter}"
+    | .error err, _ => say4 s!"dm4|case=selFallbackTimerCell|channel=error|errorKind={errorKind4 err}"
+    | _, .error err => say4 s!"dm4|case=selFallbackTimerCell|channel=coordError|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let armed ← DM3.Event.new
+    let fence ← DM3.Gate.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let coord ← IO.asTask (do
+        DM3.Event.wait armed
+        push (LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence"))
+        let _ ← DM3.Gate.wait fence
+        let pw ← LeanIn.Task.Join.waiterCount c1
+        let pp ← Runtime.HarnessClock.pending hc
+        let adv ← Runtime.HarnessClock.advance hc
+        pure (pw, pp, adv)) _root_.Task.Priority.dedicated
+    let out ← Runtime.run e (dmSelNoReady () push clock c1 armed after tids)
+    let released ← IO.wait coord
+    match out, released with
+    | .ok r, .ok (pw, pp, adv) =>
+      let a ← readNat4 after
+      let ts ← readTids4 tids
+      let postW ← LeanIn.Task.Join.waiterCount c1
+      let postP ← Runtime.HarnessClock.pending hc
+      let v1 ← LeanIn.Task.Join.value? c1
+      LeanIn.Task.Join.resolve c1 push 7
+      let v1Later ← LeanIn.Task.Join.value? c1
+      let eLater ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let laterAwait ← Runtime.run eLater (awaitJoin4 c1)
+      let _ ← Runtime.HarnessClock.advance hc
+      let latePending ← Runtime.HarnessClock.pending hc
+      let lateAfter ← readNat4 after
+      say4 s!"dm4|case=selFallbackTimerFire|channel=ok|outcome={r}|after={a}|count={ts.length}|preW={pw}|preP={pp}|advance={boolText4 adv}|postW={postW}|postP={postP}|v1={optNat4 v1}|laterValue1={optNat4 v1Later}|laterAwait={laterAwait}|latePending={latePending}|lateAfter={lateAfter}"
+    | .error err, _ => say4 s!"dm4|case=selFallbackTimerFire|channel=error|errorKind={errorKind4 err}"
+    | _, .error err => say4 s!"dm4|case=selFallbackTimerFire|channel=coordError|errorKind={errorKind4 err}"
+  do
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let program : LeanIn.Task.Async String := do
+      let c1 ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+      let c2 ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+      let gate ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+      let cont ← monadLift (Std.Mutex.new (0 : Nat))
+      let child ← LeanIn.Task.Async.spawn (show LeanIn.Task.Async Unit from do
+        let childPush ← LeanIn.Task.Async.push
+        monadLift (LeanIn.Task.Join.resolveFirst gate childPush ())
+        let _ ← LeanIn.Runtime.select
+          (LeanIn.Runtime.SelectArm.cell c1 (fun (_ : Nat) => ()))
+          [ LeanIn.Runtime.SelectArm.cell c2 (fun (_ : Nat) => ()),
+            LeanIn.Runtime.SelectArm.timer clock (DM4.offset4 5) () ]
+        monadLift (show IO Unit from cont.atomically do set ((← get) + 1))
+        pure ())
+      let _ ← awaitJoin4 gate
+      let pre1 ← monadLift (LeanIn.Task.Join.waiterCount c1)
+      let pre2 ← monadLift (LeanIn.Task.Join.waiterCount c2)
+      let preP ← monadLift (Runtime.HarnessClock.pending hc)
+      let push ← LeanIn.Task.Async.push
+      monadLift (LeanIn.Task.Task.cancel child push ())
+      let _ ← LeanIn.Task.Async.await child
+      let post1 ← monadLift (LeanIn.Task.Join.waiterCount c1)
+      let post2 ← monadLift (LeanIn.Task.Join.waiterCount c2)
+      let postP ← monadLift (Runtime.HarnessClock.pending hc)
+      let preValue1 ← monadLift (LeanIn.Task.Join.value? c1)
+      let preValue2 ← monadLift (LeanIn.Task.Join.value? c2)
+      let adv ← monadLift (Runtime.HarnessClock.advance hc)
+      let cNow ← monadLift (show IO Nat from cont.atomically do get)
+      monadLift (LeanIn.Task.Join.resolve c1 push 11)
+      monadLift (LeanIn.Task.Join.resolve c2 push 22)
+      let v1 ← monadLift (LeanIn.Task.Join.value? c1)
+      let v2 ← monadLift (LeanIn.Task.Join.value? c2)
+      let cAfter ← monadLift (show IO Nat from cont.atomically do get)
+      return s!"dm4|case=selCancel|channel=ok|pre1={pre1}|pre2={pre2}|preP={preP}|post1={post1}|post2={post2}|postP={postP}|preValue1={optNat4 preValue1}|preValue2={optNat4 preValue2}|advance={boolText4 adv}|cont={cNow}|laterValue1={optNat4 v1}|laterValue2={optNat4 v2}|laterCont={cAfter}"
+    let line ← Runtime.run e program
+    say4 line
+
+private def runMarked4 : IO Unit := do
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 3
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let arm := LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10)
+    let arms : List (LeanIn.Runtime.SelectArm Nat) := []
+    let out ← Runtime.run e (dmSelMarked () push arm arms armed "mready" after tids)
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      say4 s!"dm4|case=markedSelReady|channel=ok|outcome={r}|after={a}"
+    | .error err => say4 s!"dm4|case=markedSelReady|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let armed ← DM3.Event.new
+    let fence ← DM3.Gate.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let arm := LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10)
+    let arms : List (LeanIn.Runtime.SelectArm Nat) := []
+    let coord ← IO.asTask (do
+        DM3.Event.wait armed
+        push (LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence"))
+        let _ ← DM3.Gate.wait fence
+        let p1 ← LeanIn.Task.Join.waiterCount c1
+        LeanIn.Task.Join.resolve c1 push 5
+        pure p1) _root_.Task.Priority.dedicated
+    let out ← Runtime.run e (dmSelMarked () push arm arms armed "mfb" after tids)
+    let released ← IO.wait coord
+    match out, released with
+    | .ok r, .ok p1 =>
+      let a ← readNat4 after
+      let post ← LeanIn.Task.Join.waiterCount c1
+      say4 s!"dm4|case=markedSelFallback|channel=ok|outcome={r}|after={a}|preW={p1}|postW={post}"
+    | .error err, _ => say4 s!"dm4|case=markedSelFallback|channel=error|errorKind={errorKind4 err}"
+    | _, .error err => say4 s!"dm4|case=markedSelFallback|channel=coordError|errorKind={errorKind4 err}"
+
+private def runParity4 : IO Unit := do
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let producer ← LeanIn.Task.Join.resolved (α := Nat) 4
+    let loser ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let armed ← DM3.Event.new
+    let after ← Std.Mutex.new 0
+    let tids ← Std.Mutex.new ([] : List Nat)
+    let arm := LeanIn.Runtime.SelectArm.cell producer (fun n => n * 10)
+    let arms : List (LeanIn.Runtime.SelectArm Nat) :=
+      [ LeanIn.Runtime.SelectArm.timer clock (DM4.offset4 100000) 999,
+        LeanIn.Runtime.SelectArm.cell loser (fun n => n + 5) ]
+    let out ← Runtime.run e (dmSelParam () push arm arms armed after tids)
+    let lv ← LeanIn.Task.Join.value? loser
+    let lw ← LeanIn.Task.Join.waiterCount loser
+    let pv ← LeanIn.Task.Join.value? producer
+    let pw ← LeanIn.Task.Join.waiterCount producer
+    let pp ← Runtime.HarnessClock.pending hc
+    let a ← readNat4 after
+    match out with
+    | .ok r => say4 s!"dm4|case=parityCompiled|channel=ok|outcome={r}|loserValue={optNat4 lv}|loserWaiters={lw}|producerValue={optNat4 pv}|producerWaiters={pw}|pending={pp}|after={a}"
+    | .error err => say4 s!"dm4|case=parityCompiled|channel=error|errorKind={errorKind4 err}"
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let producer ← LeanIn.Task.Join.resolved (α := Nat) 4
+    let loser ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+    let program : LeanIn.Task.Async String := do
+      let arm := LeanIn.Runtime.SelectArm.cell producer (fun n => n * 10)
+      let arms : List (LeanIn.Runtime.SelectArm Nat) :=
+        [ LeanIn.Runtime.SelectArm.timer clock (DM4.offset4 100000) 999,
+          LeanIn.Runtime.SelectArm.cell loser (fun n => n + 5) ]
+      let r ← LeanIn.Runtime.select arm arms
+      let lv ← monadLift (LeanIn.Task.Join.value? loser)
+      let lw ← monadLift (LeanIn.Task.Join.waiterCount loser)
+      let pv ← monadLift (LeanIn.Task.Join.value? producer)
+      let pw ← monadLift (LeanIn.Task.Join.waiterCount producer)
+      let pp ← monadLift (Runtime.HarnessClock.pending hc)
+      return s!"dm4|case=parityReference|channel=ok|outcome={r}|loserValue={optNat4 lv}|loserWaiters={lw}|producerValue={optNat4 pv}|producerWaiters={pw}|pending={pp}|after=1"
+    let line ← Runtime.run e program
+    say4 line
+
+private def runTimeout4 : IO Unit := do
+  do
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := Runtime.sharedPush e
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let c1 ← LeanIn.Task.Join.resolved (α := Nat) 9
+    let pending ← Std.Mutex.new 0
+    let after ← Std.Mutex.new 0
+    let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let arm := LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10)
+    let arms : List (LeanIn.Runtime.SelectArm Nat) := []
+    let out ← Runtime.run e (dmSelTimeout () push hc clock gate arm arms pending after)
+    let p ← readNat4 pending
+    match out with
+    | .ok r =>
+      let a ← readNat4 after
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let v1 ← LeanIn.Task.Join.value? c1
+      say4 s!"dm4|case=timeoutSelectReady|channel=ok|outcome={optNat4 r}|after={a}|pending={p}|waiter1={w1}|value1={optNat4 v1}"
+    | .error err => say4 s!"dm4|case=timeoutSelectReady|channel=error|errorKind={errorKind4 err}"
+  do
+    let hc ← Runtime.HarnessClock.new
+    let clock := Runtime.HarnessClock.clock hc
+    let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+    let program : LeanIn.Task.Async String := do
+      let c1 ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+      let c2 ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+      let gate← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+      let pending ← monadLift (Std.Mutex.new 0)
+      let after ← monadLift (Std.Mutex.new 0)
+      let arm := LeanIn.Runtime.SelectArm.cell c1 (fun n => n + 10)
+      let arms : List (LeanIn.Runtime.SelectArm Nat) :=
+        [ LeanIn.Runtime.SelectArm.cell c2 (fun n => n + 20) ]
+      let push ← LeanIn.Task.Async.push
+      let child ← LeanIn.Task.Async.spawn
+        (dmSelTimeout () push hc clock gate arm arms pending after)
+      let _ ← awaitJoin4 gate
+      let pre1 ← monadLift (LeanIn.Task.Join.waiterCount c1)
+      let pre2 ← monadLift (LeanIn.Task.Join.waiterCount c2)
+      let preP ← monadLift (Runtime.HarnessClock.pending hc)
+      let adv ← monadLift (Runtime.HarnessClock.advance hc)
+      let res ← LeanIn.Task.Async.await child
+      let a ← monadLift (readNat4 after)
+      let p ← monadLift (readNat4 pending)
+      let post1 ← monadLift (LeanIn.Task.Join.waiterCount c1)
+      let post2 ← monadLift (LeanIn.Task.Join.waiterCount c2)
+      let postHc ← monadLift (Runtime.HarnessClock.pending hc)
+      monadLift (LeanIn.Task.Join.resolve c1 push 11)
+      let v1 ← monadLift (LeanIn.Task.Join.value? c1)
+      let lateAfter ← monadLift (readNat4 after)
+      match res with
+      | .ok r =>
+        return s!"dm4|case=timeoutSelectDeadline|channel=ok|outcome={optNat4 r}|after={a}|pending={p}|preW1={pre1}|preW2={pre2}|preP={preP}|advance={boolText4 adv}|postW1={post1}|postW2={post2}|postHc={postHc}|laterValue1={optNat4 v1}|lateAfter={lateAfter}"
+      | .error err =>
+        return s!"dm4|case=timeoutSelectDeadline|channel=error|errorKind={errorKind4 err}"
+    let line ← Runtime.runVirtual hc e program
+    say4 line
+
+private def runAllRuntime4 : IO UInt32 := do
+  runReady4
+  runFallback4
+  runMarked4
+  runParity4
+  runTimeout4
+  return 0
+
+private def runPinnedReady4 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let push := Runtime.sharedPush e
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let c1 ← LeanIn.Task.Join.resolved (α := Nat) 5
+  let c2 ← LeanIn.Task.Join.resolved (α := Nat) 7
+  let armed ← DM3.Event.new
+  let after ← Std.Mutex.new 0
+  let tids ← Std.Mutex.new ([] : List Nat)
+  let rec ← DM3.Rec.new [
+    ("handlerTid", "none"), ("selChannel", "none"), ("selOutcome", "none"),
+    ("selError", "none"), ("waiter1", "none"), ("waiter2", "none"),
+    ("value1", "none"), ("value2", "none"), ("pending", "none"),
+    ("after", "0"), ("resumeCount", "0"), ("resumeTid", "none"), ("resumeTids", "none")]
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← DM3.ownerTry pc (do rec.put "handlerTid" (toString (← DM3.tidNow)))
+    let res ← DM3.runOnRoute pc (fun pc' => dmSelPinned pc' push clock c1 c2 armed after tids)
+    let _ ← DM3.ownerTry pc (DM3.recordPlace rec "sel" (fun n => toString n) res)
+    let _ ← DM3.ownerTry pc (do
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      let p ← Runtime.HarnessClock.pending hc
+      rec.put "waiter1" (toString w1)
+      rec.put "waiter2" (toString w2)
+      rec.put "value1" (optNat4 v1)
+      rec.put "value2" (optNat4 v2)
+      rec.put "pending" (toString p))
+    pure ()
+  let server ← DM3.startPinnedRoute e 2 handler "dm4"
+  let _ ← IO.wait server
+  let a ← readNat4 after
+  let ts ← readTids4 tids
+  rec.put "after" (toString a)
+  rec.put "resumeCount" (toString ts.length)
+  rec.put "resumeTid" (firstTid4 ts)
+  rec.put "resumeTids" (formatTids4 ts)
+  let line ← DM3.Rec.line rec "dm4|case=pinnedReady" [
+    "handlerTid", "selChannel", "selOutcome", "selError", "waiter1", "waiter2",
+    "value1", "value2", "pending", "after", "resumeCount", "resumeTid", "resumeTids"]
+  say4 line
+  return 0
+
+private def runPinnedFallback4 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let push := Runtime.sharedPush e
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let c1 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+  let c2 ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+  let armed ← DM3.Event.new
+  let fence ← DM3.Gate.new
+  let after ← Std.Mutex.new 0
+  let tids ← Std.Mutex.new ([] : List Nat)
+  let rec ← DM3.Rec.new [
+    ("handlerTid", "none"), ("releaseTid", "none"), ("preW1", "none"),
+    ("preW2", "none"), ("prePending", "none"), ("selChannel", "none"),
+    ("selOutcome", "none"), ("selError", "none"), ("postW1", "none"),
+    ("postW2", "none"), ("postPending", "none"), ("value1", "none"),
+    ("value2", "none"), ("after", "0"), ("resumeCount", "0"),
+    ("resumeTid", "none"), ("resumeTids", "none")]
+  let coord ← IO.asTask (do
+      DM3.Event.wait armed
+      let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (DM3.Gate.signal fence "fence")
+      let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable item).val
+      let _ ← DM3.Gate.wait fence
+      rec.put "releaseTid" (toString (← DM3.tidNow))
+      let p1 ← LeanIn.Task.Join.waiterCount c1
+      let p2 ← LeanIn.Task.Join.waiterCount c2
+      let pp ← Runtime.HarnessClock.pending hc
+      rec.put "preW1" (toString p1)
+      rec.put "preW2" (toString p2)
+      rec.put "prePending" (toString pp)
+      LeanIn.Task.Join.resolve c2 push 7) _root_.Task.Priority.dedicated
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← DM3.ownerTry pc (do rec.put "handlerTid" (toString (← DM3.tidNow)))
+    let res ← DM3.runOnRoute pc (fun pc' => dmSelPinned pc' push clock c1 c2 armed after tids)
+    let _ ← DM3.ownerTry pc (DM3.recordPlace rec "sel" (fun n => toString n) res)
+    let _ ← DM3.ownerTry pc (do
+      let w1 ← LeanIn.Task.Join.waiterCount c1
+      let w2 ← LeanIn.Task.Join.waiterCount c2
+      let v1 ← LeanIn.Task.Join.value? c1
+      let v2 ← LeanIn.Task.Join.value? c2
+      let p ← Runtime.HarnessClock.pending hc
+      rec.put "postW1" (toString w1)
+      rec.put "postW2" (toString w2)
+      rec.put "postPending" (toString p)
+      rec.put "value1" (optNat4 v1)
+      rec.put "value2" (optNat4 v2))
+    pure ()
+  let server ← DM3.startPinnedRoute e 2 handler "dm4"
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  let a ← readNat4 after
+  let ts ← readTids4 tids
+  rec.put "after" (toString a)
+  rec.put "resumeCount" (toString ts.length)
+  rec.put "resumeTid" (firstTid4 ts)
+  rec.put "resumeTids" (formatTids4 ts)
+  let line ← DM3.Rec.line rec "dm4|case=pinnedFallback" [
+    "handlerTid", "releaseTid", "preW1", "preW2", "prePending",
+    "selChannel", "selOutcome", "selError", "postW1", "postW2",
+    "postPending", "value1", "value2", "after", "resumeCount",
+    "resumeTid", "resumeTids"]
+  say4 line
+  return 0
+
+end DM4
+
 public def main (args : List String) : IO UInt32 :=
   try
     match args with
@@ -2061,11 +2999,17 @@ public def main (args : List String) : IO UInt32 :=
     | ["pinned-ready"] => DM3.runPinnedReady
     | ["pinned-fallback"] => DM3.runPinnedFallback
     | ["pinned-stop"] => DM3.runPinnedStop
+    | ["dm4-runtime"] => DM4.runAllRuntime4
+    | ["dm4-pinned-ready"] => DM4.runPinnedReady4
+    | ["dm4-pinned-fallback"] => DM4.runPinnedFallback4
     | _ =>
         IO.println "dm3|usage=runtime|pinned-ready|pinned-fallback|pinned-stop"
         return 2
   catch err =>
-    IO.println s!"dm3|case=fatal|error={toString err}"
+    let pref := match args with
+      | ["dm4-runtime"] | ["dm4-pinned-ready"] | ["dm4-pinned-fallback"] => "dm4"
+      | _ => "dm3"
+    IO.println s!"{pref}|case=fatal|error={toString err}"
     return 0
 LEAN
 
@@ -2102,6 +3046,7 @@ PY
   [ "$rc" -eq 0 ] ||
     setup_error "the DM3 caller did not link" "$(tail -n 30 "$tmp/link.out")"
   [ -x "$tmp/dm3caller" ] || setup_error "the DM3 caller was not produced"
+  [ "${DM_PROBE_ONLY:-0}" = 1 ] && return 0
 
   # Structural no-new-surface controls: classifier groups, public declaration set, probe declaration sets.
   cat >"$tmp/dm3-runtime.expected" <<'EOF'
@@ -2514,8 +3459,543 @@ EOF
   dm3_check_probe dmFinPinnedParked LeanIn.Task.Sync.Channel.trySend LeanIn.Task.Sync.Channel.send pinned 0
 }
 
+# --- DM4 — ready-first select lowering with wrapped fallback -------------------------------
+
+dm4_struct_require() { dm_struct_require DM4 dm4struct "$1" "$2" "$3"; }
+
+dm4_check_probe() {
+  local probe="$1" via="$2" deadline="$3" cell="$4" timer="$5" scan="$6"
+  local line joinCount wrapperCount fallbackCount deadlineCount leak selectRawCount
+  local cellCtors timerCtors startScan startVia startCount
+  line="$(dm_struct_line dm4struct "$probe")" ||
+    then_failed "DM4 $probe Then: expected one structural record for the probe" "file=$tmp/lean.out"
+  joinCount="$(field "$line" joinValueCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique joinValueCount" "record=[$line]"
+  [ "$joinCount" = 1 ] ||
+    then_failed "DM4 $probe Then: generated step lacks its direct LeanIn.Task.Join.value? readiness scan" \
+      "joinValueCount=$joinCount, expected 1" "record=[$line]"
+  wrapperCount="$(field "$line" wrapperCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique wrapperCount" "record=[$line]"
+  [ "$wrapperCount" = 1 ] ||
+    then_failed "DM4 $probe Then: generated step does not carry exactly one LeanIn.Runtime.select wrapper" \
+      "wrapperCount=$wrapperCount, expected 1" "record=[$line]"
+  dm4_struct_require "$probe" wrapper LeanIn.Runtime.select
+  dm4_struct_require "$probe" fallbackVia "$via"
+  fallbackCount="$(field "$line" fallbackCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique fallbackCount" "record=[$line]"
+  [ "$fallbackCount" = 1 ] ||
+    then_failed "DM4 $probe Then: the Runtime.select wrapper is not the op operand of exactly one await wrapper" \
+      "fallbackCount=$fallbackCount, via=$via" "record=[$line]"
+  deadlineCount="$(field "$line" deadlineCell)" ||
+    then_failed "DM4 $probe Then: structural record has no unique deadlineCell" "record=[$line]"
+  [ "$deadlineCount" = "$deadline" ] ||
+    then_failed "DM4 $probe Then: deadlineCell count=$deadlineCount, expected $deadline" "record=[$line]"
+  leak="$(field "$line" readyLeak)" ||
+    then_failed "DM4 $probe Then: structural record has no unique readyLeak" "record=[$line]"
+  [ "$leak" = 0 ] ||
+    then_failed "DM4 $probe Then: the ready branch outside the fallback carries suspension/registration/readiness constants" \
+      "readyLeak=$leak, expected 0" "record=[$line]"
+  selectRawCount="$(field "$line" selectRawCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique selectRawCount" "record=[$line]"
+  [ "$selectRawCount" = 0 ] ||
+    then_failed "DM4 $probe Then: generated step carries an unexpected selectRaw lowering" \
+      "selectRawCount=$selectRawCount, expected 0" "record=[$line]"
+  cellCtors="$(field "$line" cellCtors)" ||
+    then_failed "DM4 $probe Then: structural record has no unique cellCtors" "record=[$line]"
+  [ "$cellCtors" = "$cell" ] ||
+    then_failed "DM4 $probe Then: SelectArm.cell constructor count=$cellCtors, expected $cell" "record=[$line]"
+  timerCtors="$(field "$line" timerCtors)" ||
+    then_failed "DM4 $probe Then: structural record has no unique timerCtors" "record=[$line]"
+  [ "$timerCtors" = "$timer" ] ||
+    then_failed "DM4 $probe Then: SelectArm.timer constructor count=$timerCtors, expected $timer" "record=[$line]"
+  startScan="$(field "$line" startScanCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startScanCount" "record=[$line]"
+  startVia="$(field "$line" startFallbackVia)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startFallbackVia" "record=[$line]"
+  startCount="$(field "$line" startFallbackCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startFallbackCount" "record=[$line]"
+  if [ "$scan" = 1 ]; then
+    [ "$startScan" = 1 ] ||
+      then_failed "DM4 $probe Then: timeout start closure lacks its direct Task.Join.value? scan" \
+        "startScanCount=$startScan, expected 1" "record=[$line]"
+    dm4_struct_require "$probe" startFallbackVia "$via"
+    [ "$startCount" = 1 ] ||
+      then_failed "DM4 $probe Then: timeout start closure does not carry exactly one Runtime.select fallback" \
+        "startFallbackCount=$startCount, expected 1" "record=[$line]"
+  else
+    [ "$startScan" = 0 ] ||
+      then_failed "DM4 $probe Then: non-timeout probe carries an unexpected deadline start scan" \
+        "startScanCount=$startScan, expected 0" "record=[$line]"
+    [ "$startVia" = none ] && [ "$startCount" = 0 ] ||
+      then_failed "DM4 $probe Then: non-timeout probe carries an unexpected deadline start fallback" \
+        "startFallbackVia=$startVia, startFallbackCount=$startCount" "record=[$line]"
+  fi
+}
+
+dm4_check_raw_probe() {
+  local probe="$1"
+  local line joinCount wrapperCount fallbackCount deadlineCount leak selectRawCount
+  local cellCtors timerCtors startScan startVia startCount
+  line="$(dm_struct_line dm4struct "$probe")" ||
+    then_failed "DM4 $probe Then: expected one structural record for the selectRaw control" "file=$tmp/lean.out"
+  joinCount="$(field "$line" joinValueCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique joinValueCount" "record=[$line]"
+  wrapperCount="$(field "$line" wrapperCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique wrapperCount" "record=[$line]"
+  fallbackCount="$(field "$line" fallbackCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique fallbackCount" "record=[$line]"
+  selectRawCount="$(field "$line" selectRawCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique selectRawCount" "record=[$line]"
+  [ "$selectRawCount" = 1 ] && [ "$joinCount" = 0 ] && [ "$wrapperCount" = 0 ] && [ "$fallbackCount" = 0 ] ||
+    then_failed "DM4 $probe Then: selectRaw preservation control changed lowering" \
+      "selectRawCount=$selectRawCount, joinValueCount=$joinCount, wrapperCount=$wrapperCount, fallbackCount=$fallbackCount" \
+      "record=[$line]"
+  dm4_struct_require "$probe" fallbackVia none
+  deadlineCount="$(field "$line" deadlineCell)" ||
+    then_failed "DM4 $probe Then: structural record has no unique deadlineCell" "record=[$line]"
+  [ "$deadlineCount" = 0 ] ||
+    then_failed "DM4 $probe Then: selectRaw preservation control has deadlineCell=$deadlineCount" "record=[$line]"
+  leak="$(field "$line" readyLeak)" ||
+    then_failed "DM4 $probe Then: structural record has no unique readyLeak" "record=[$line]"
+  cellCtors="$(field "$line" cellCtors)" ||
+    then_failed "DM4 $probe Then: structural record has no unique cellCtors" "record=[$line]"
+  timerCtors="$(field "$line" timerCtors)" ||
+    then_failed "DM4 $probe Then: structural record has no unique timerCtors" "record=[$line]"
+  startScan="$(field "$line" startScanCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startScanCount" "record=[$line]"
+  startVia="$(field "$line" startFallbackVia)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startFallbackVia" "record=[$line]"
+  startCount="$(field "$line" startFallbackCount)" ||
+    then_failed "DM4 $probe Then: structural record has no unique startFallbackCount" "record=[$line]"
+  [ "$leak" = 0 ] && [ "$cellCtors" = 0 ] && [ "$timerCtors" = 0 ] &&
+    [ "$startScan" = 0 ] && [ "$startVia" = none ] && [ "$startCount" = 0 ] ||
+    then_failed "DM4 $probe Then: selectRaw preservation control carries extra scan/arm constants" "record=[$line]"
+}
+
+run_DM4() {
+  DM_PROBE_ONLY=1 run_DM3
+  local probe_out="$tmp/lean.out" runtime_out="$tmp/dm4-runtime.out" runtime_err="$tmp/dm4-runtime.err"
+  local diff_out runtime_lines async_lines asyncdecls_count decls_count
+
+  # Shared structural no-new-surface controls: classifier groups, public declaration set, probe declaration sets.
+  cat >"$tmp/dm4-runtime.expected" <<'EOF'
+LeanIn.Runtime.Io.acceptRaw
+LeanIn.Runtime.Io.closeRaw
+LeanIn.Runtime.Io.recvRaw
+LeanIn.Runtime.Io.recvStallRaw
+LeanIn.Runtime.Io.recvTimeoutRaw
+LeanIn.Runtime.Io.sendAllRaw
+LeanIn.Runtime.Io.sendRaw
+LeanIn.Runtime.Io.sleepRaw
+LeanIn.Runtime.RawCell.await
+LeanIn.Runtime.RawCell.new
+LeanIn.Runtime.RawCell.resolve
+LeanIn.Runtime.VM.runAsync
+LeanIn.Runtime.selectRaw
+LeanIn.Runtime.timeoutRaw
+LeanIn.Runtime.timerRaw
+EOF
+  cat >"$tmp/dm4-async.expected" <<'EOF'
+LeanIn.Async.Machine.awaitOp
+LeanIn.Async.Op.close
+LeanIn.Async.Op.read
+LeanIn.Async.Op.send
+LeanIn.Async.Op.sendAll
+LeanIn.Async.awaitOp
+EOF
+  dm3_extract_classifier_group LeanIn/Async.lean Runtime >"$tmp/dm4-runtime.txt"
+  dm3_extract_classifier_group LeanIn/Async.lean Async >"$tmp/dm4-async.txt"
+  runtime_lines=$(grep -Ec '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Runtime\.' LeanIn/Async.lean || true)
+  async_lines=$(grep -Ec '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Async\.' LeanIn/Async.lean || true)
+  [ "$runtime_lines" -eq 17 ] ||
+    then_failed "DM4 structural no-new-surface Then: classifier Runtime pattern lines=$runtime_lines, expected 17"
+  [ "$async_lines" -eq 6 ] ||
+    then_failed "DM4 structural no-new-surface Then: classifier Async pattern lines=$async_lines, expected 6"
+  if grep -nE '^[[:space:]]*\|[[:space:]]*`\(LeanIn\.Runtime\.' LeanIn/Async.lean |
+      grep -vE 'LeanIn\.Runtime\.(Io\.(acceptRaw|closeRaw|recvRaw|recvStallRaw|recvTimeoutRaw|sendAllRaw|sendRaw|sleepRaw)|RawCell\.(await|new|resolve)|VM\.runAsync|selectRaw|timeoutRaw|timerRaw)' >/dev/null; then
+    then_failed "DM4 structural no-new-surface Then: a classifier Runtime pattern names an unpinned Runtime constant"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm4-runtime.expected" "$tmp/dm4-runtime.txt")"; then
+    then_failed "DM4 structural no-new-surface Then: classifier Runtime group differs from the pinned fifteen names" "$diff_out"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm4-async.expected" "$tmp/dm4-async.txt")"; then
+    then_failed "DM4 structural no-new-surface Then: classifier Async group differs from the pinned six names" "$diff_out"
+  fi
+  grep -Fxq 'LeanIn.Runtime.Io.sleepRaw' "$tmp/dm4-runtime.txt" ||
+    setup_error "DM4 classifier detector affirmative control: existing Runtime pattern was not extracted"
+  grep -Fxq 'LeanIn.Async.awaitOp' "$tmp/dm4-async.txt" ||
+    setup_error "DM4 classifier detector affirmative control: existing Async pattern was not extracted"
+  cp LeanIn/Async.lean "$tmp/dm4-async-mutant.lean"
+  printf '  | `(LeanIn.Runtime.Dm4Bogus.op) => pure (.unknown)\n' >>"$tmp/dm4-async-mutant.lean"
+  dm3_extract_classifier_group "$tmp/dm4-async-mutant.lean" Runtime >"$tmp/dm4-runtime-mutant.txt"
+  if diff -q "$tmp/dm4-runtime.expected" "$tmp/dm4-runtime-mutant.txt" >/dev/null 2>&1; then
+    setup_error "DM4 classifier detector near-miss control did not reject an added Runtime pattern"
+  fi
+  grep -Fxq 'LeanIn.Runtime.Dm4Bogus.op' "$tmp/dm4-runtime-mutant.txt" ||
+    setup_error "DM4 classifier detector near-miss control did not extract the added Runtime pattern"
+
+  cat >"$tmp/dm4-asyncdecls.expected" <<'EOF'
+LeanIn.Async.Op.leanIn
+LeanIn.Async.asyncCallbackDecl
+LeanIn.Async.asyncCallbackInvoke
+LeanIn.Async.asyncFinallyDecl
+LeanIn.Async.awaitOp
+LeanIn.Async.computedInlining
+LeanIn.Async.elabMachineRunResultType
+LeanIn.Async.elabSpawnAwaitResultType
+LeanIn.Async.elabSpawnResultType
+LeanIn.Async.finallyDirect
+LeanIn.Async.finallyEntry
+LeanIn.Async.finallyEntryPinned
+LeanIn.Async.instAwaitableForallItemBaseIOUnitAsync
+LeanIn.Async.instInhabitedCallbackSig.default
+LeanIn.Async.instInhabitedFreeInfo.default
+LeanIn.Async.instInhabitedItem.default
+LeanIn.Async.machineRunResultType
+LeanIn.Async.mergeBound
+LeanIn.Async.pruneDeadCaptures
+LeanIn.Async.reportInlining
+LeanIn.Async.spawnAwaitResultType
+LeanIn.Async.spawnResultType
+LeanIn.Async.«_aux_LeanIn_Async___elabRules_LeanIn_Async_command__AsyncDef_(_:_)_:_Raises_:=__1»
+LeanIn.Async.«command__AsyncDef_(_:_)_:_Raises_:=_»
+EOF
+  asyncdecls_count=$(grep -c '^dm3asyncdecls|names=' "$probe_out" || true)
+  [ "$asyncdecls_count" -eq 1 ] ||
+    then_failed "DM4 structural no-new-surface Then: expected one LeanIn.Async declaration record" \
+      "found=$asyncdecls_count"
+  grep '^dm3asyncdecls|names=' "$probe_out" | sed 's/^dm3asyncdecls|names=//' | tr ',' '\n' >"$tmp/dm4-asyncdecls.actual"
+  grep -Fxq 'LeanIn.Async.awaitOp' "$tmp/dm4-asyncdecls.actual" ||
+    setup_error "DM4 declaration detector affirmative control: existing LeanIn.Async.awaitOp missing"
+  grep -Fxq 'LeanIn.Async.finallyDirect' "$tmp/dm4-asyncdecls.actual" ||
+    setup_error "DM4 declaration detector affirmative control: existing LeanIn.Async.finallyDirect missing"
+  cp "$tmp/dm4-asyncdecls.actual" "$tmp/dm4-asyncdecls.mutant"
+  printf 'LeanIn.Async.dm4BogusReady\n' >>"$tmp/dm4-asyncdecls.mutant"
+  sort -u -o "$tmp/dm4-asyncdecls.mutant" "$tmp/dm4-asyncdecls.mutant"
+  if diff -q "$tmp/dm4-asyncdecls.expected" "$tmp/dm4-asyncdecls.mutant" >/dev/null 2>&1; then
+    setup_error "DM4 declaration detector near-miss control did not reject an added LeanIn.Async declaration"
+  fi
+  if ! diff_out="$(diff -u "$tmp/dm4-asyncdecls.expected" "$tmp/dm4-asyncdecls.actual")"; then
+    then_failed "DM4 structural no-new-surface Then: LeanIn/Async.lean public declaration set changed" "$diff_out"
+  fi
+
+  local dm4_probes=(dmSelList dmSelListRev dmSelTimerFirst dmSelPendingFirst dmSelNoReady \
+    dmSelParam dmSelRaw dmSelTimeout dmSelMarked dmSelPinned)
+  local dm4_expected_family="entry,run,runWithAbort,spawn,spawnAwait,spawnAwaitWithAbort,spawnWithAbort,step"
+  decls_count=$(grep -c '^dm4decls|' "$probe_out" || true)
+  [ "$decls_count" -eq "${#dm4_probes[@]}" ] ||
+    then_failed "DM4 structural no-new-surface Then: expected one generated-declaration record per DM4 probe" \
+      "found=$decls_count, expected=${#dm4_probes[@]}"
+  dm4_decl_names() { # <record-file> <probe>
+    grep -E "^dm4decls\|probe=$2\|" "$1" | sed -n "s/^dm4decls|probe=$2|names=//p"
+  }
+  dm4_decl_set_eq() { [ "$1" = "$2" ]; }
+  local dmSelListDecls
+  dmSelListDecls="$(dm4_decl_names "$probe_out" dmSelList)"
+  case "$dmSelListDecls" in
+    *entry*step*) : ;;
+    *) setup_error "DM4 declaration-set detector affirmative control: dmSelList family names missing entry/step" ;;
+  esac
+  printf 'dm4decls|probe=dmSelList|names=%s,readyHelper\n' "$dmSelListDecls" >"$tmp/dm4-decls-mutant.out"
+  local dmSelListMutant
+  dmSelListMutant="$(dm4_decl_names "$tmp/dm4-decls-mutant.out" dmSelList)"
+  if dm4_decl_set_eq "$dmSelListDecls" "$dmSelListMutant"; then
+    setup_error "DM4 declaration-set detector near-miss control accepted an added generated name"
+  fi
+  case "$dmSelListMutant" in
+    *,readyHelper) : ;;
+    *) setup_error "DM4 declaration-set detector near-miss control did not extract the added generated name" ;;
+  esac
+  local probe expected got
+  for probe in "${dm4_probes[@]}"; do
+    expected="$dm4_expected_family"
+    got="$(dm4_decl_names "$probe_out" "$probe")"
+    dm4_decl_set_eq "$got" "$expected" ||
+      then_failed "DM4 structural no-new-surface Then: generated declaration-name set for $probe differs" \
+        "got=[$got]" "expected=[$expected]"
+  done
+
+  # Runtime select outcomes on public cells, arms, executors, HarnessClock and loopback handlers.
+  timeout --kill-after=5 "$watchdog_seconds" env LD_LIBRARY_PATH="$lib_path" \
+    "$tmp/dm3caller" dm4-runtime >"$runtime_out" 2>"$runtime_err"
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    setup_error "watchdog: the DM4 runtime caller did not finish within ${watchdog_seconds}s"
+  fi
+  [ "$rc" -eq 0 ] ||
+    setup_error "the DM4 runtime caller exited $rc" \
+      "stdout=[$(tail -n 10 "$runtime_out")]" "stderr=[$(tail -n 10 "$runtime_err")]"
+  if grep -q '^dm4|case=fatal|' "$runtime_out"; then
+    then_failed "DM4 runtime Then: the caller reported a fatal observation" \
+      "record=[$(grep '^dm4|case=fatal|' "$runtime_out" | head -n 1)]"
+  fi
+  local expected_cases=(selListOrder selListRevOrder selTimerBeforeReady selPendingBeforeReady \
+    selParamReady selFallbackCell selFallbackTimerCell selFallbackTimerFire selCancel \
+    markedSelReady markedSelFallback parityCompiled parityReference \
+    timeoutSelectReady timeoutSelectDeadline)
+  local runtime_lines_count
+  runtime_lines_count=$(wc -l <"$runtime_out" | tr -d ' ')
+  [ "$runtime_lines_count" -eq "${#expected_cases[@]}" ] ||
+    then_failed "DM4 runtime Then: expected ${#expected_cases[@]} named records, got $runtime_lines_count" \
+      "stdout=[$(head -n 30 "$runtime_out")]"
+  local caseId
+  for caseId in "${expected_cases[@]}"; do
+    dm4_unique "$runtime_out" "$caseId" >/dev/null ||
+      then_failed "DM4 runtime Then: expected exactly one required case record" "case=$caseId"
+  done
+
+  dm4_need "$runtime_out" selListOrder channel ok
+  dm4_need "$runtime_out" selListOrder outcome 10
+  dm4_need "$runtime_out" selListOrder after 1
+  dm4_need "$runtime_out" selListOrder count 1
+  dm4_need "$runtime_out" selListOrder tidMatch yes
+  dm4_need "$runtime_out" selListOrder waiter1 0
+  dm4_need "$runtime_out" selListOrder waiter2 0
+  dm4_need "$runtime_out" selListOrder waiter3 0
+  dm4_need "$runtime_out" selListOrder value1 some:1
+  dm4_need "$runtime_out" selListOrder value2 some:2
+  dm4_need "$runtime_out" selListOrder value3 some:3
+  dm4_need "$runtime_out" selListRevOrder channel ok
+  dm4_need "$runtime_out" selListRevOrder outcome 3000
+  dm4_need "$runtime_out" selListRevOrder after 1
+  dm4_need "$runtime_out" selListRevOrder count 1
+  dm4_need "$runtime_out" selListRevOrder tidMatch yes
+  dm4_need "$runtime_out" selListRevOrder waiter1 0
+  dm4_need "$runtime_out" selListRevOrder waiter2 0
+  dm4_need "$runtime_out" selListRevOrder waiter3 0
+  dm4_need "$runtime_out" selListRevOrder value1 some:1
+  dm4_need "$runtime_out" selListRevOrder value2 some:2
+  dm4_need "$runtime_out" selListRevOrder value3 some:3
+  dm4_need "$runtime_out" selTimerBeforeReady channel ok
+  dm4_need "$runtime_out" selTimerBeforeReady outcome 6
+  dm4_need "$runtime_out" selTimerBeforeReady after 1
+  dm4_need "$runtime_out" selTimerBeforeReady pending 0
+  dm4_need "$runtime_out" selTimerBeforeReady count 1
+  dm4_need "$runtime_out" selTimerBeforeReady tidMatch yes
+  dm4_need "$runtime_out" selTimerBeforeReady waiter1 0
+  dm4_need "$runtime_out" selTimerBeforeReady value1 some:5
+  dm4_need "$runtime_out" selPendingBeforeReady channel ok
+  dm4_need "$runtime_out" selPendingBeforeReady outcome 24
+  dm4_need "$runtime_out" selPendingBeforeReady after 1
+  dm4_need "$runtime_out" selPendingBeforeReady count 1
+  dm4_need "$runtime_out" selPendingBeforeReady tidMatch yes
+  dm4_need "$runtime_out" selPendingBeforeReady waiter1 0
+  dm4_need "$runtime_out" selPendingBeforeReady waiter2 0
+  dm4_need "$runtime_out" selPendingBeforeReady value1 none
+  dm4_need "$runtime_out" selPendingBeforeReady value2 some:4
+  dm4_need "$runtime_out" selPendingBeforeReady laterValue1 some:7
+  dm4_need "$runtime_out" selParamReady channel ok
+  dm4_need "$runtime_out" selParamReady outcome 102
+  dm4_need "$runtime_out" selParamReady after 1
+  dm4_need "$runtime_out" selParamReady pending 0
+  dm4_need "$runtime_out" selParamReady count 1
+  dm4_need "$runtime_out" selParamReady tidMatch yes
+  dm4_need "$runtime_out" selParamReady waiter1 0
+  dm4_need "$runtime_out" selParamReady value1 some:2
+  dm4_need "$runtime_out" selFallbackCell channel ok
+  dm4_need "$runtime_out" selFallbackCell outcome 400
+  dm4_need "$runtime_out" selFallbackCell after 1
+  dm4_need "$runtime_out" selFallbackCell count 1
+  dm4_need "$runtime_out" selFallbackCell pre1 1
+  dm4_need "$runtime_out" selFallbackCell pre2 1
+  dm4_need "$runtime_out" selFallbackCell pre3 1
+  dm4_need "$runtime_out" selFallbackCell post1 0
+  dm4_need "$runtime_out" selFallbackCell post2 0
+  dm4_need "$runtime_out" selFallbackCell post3 0
+  dm4_need "$runtime_out" selFallbackCell v1 none
+  dm4_need "$runtime_out" selFallbackCell v2 some:4
+  dm4_need "$runtime_out" selFallbackCell v3 none
+  dm4_need "$runtime_out" selFallbackCell laterValue3 some:9
+  dm4_need "$runtime_out" selFallbackCell laterAwait 9
+  dm4_need "$runtime_out" selFallbackCell producerValue some:4
+  dm4_need "$runtime_out" selFallbackCell producerAwait 4
+  dm4_need "$runtime_out" selFallbackTimerCell channel ok
+  dm4_need "$runtime_out" selFallbackTimerCell outcome 15
+  dm4_need "$runtime_out" selFallbackTimerCell after 1
+  dm4_need "$runtime_out" selFallbackTimerCell count 1
+  dm4_need "$runtime_out" selFallbackTimerCell preW 1
+  dm4_need "$runtime_out" selFallbackTimerCell preP 1
+  dm4_need "$runtime_out" selFallbackTimerCell postW 0
+  dm4_need "$runtime_out" selFallbackTimerCell postP 0
+  dm4_need "$runtime_out" selFallbackTimerCell v1 some:5
+  dm4_need "$runtime_out" selFallbackTimerCell latePending 0
+  dm4_need "$runtime_out" selFallbackTimerCell lateAfter 1
+  dm4_need "$runtime_out" selFallbackTimerFire channel ok
+  dm4_need "$runtime_out" selFallbackTimerFire outcome 99
+  dm4_need "$runtime_out" selFallbackTimerFire after 1
+  dm4_need "$runtime_out" selFallbackTimerFire count 1
+  dm4_need "$runtime_out" selFallbackTimerFire preW 1
+  dm4_need "$runtime_out" selFallbackTimerFire preP 1
+  dm4_need "$runtime_out" selFallbackTimerFire advance yes
+  dm4_need "$runtime_out" selFallbackTimerFire postW 0
+  dm4_need "$runtime_out" selFallbackTimerFire postP 0
+  dm4_need "$runtime_out" selFallbackTimerFire v1 none
+  dm4_need "$runtime_out" selFallbackTimerFire laterValue1 some:7
+  dm4_need "$runtime_out" selFallbackTimerFire laterAwait 7
+  dm4_need "$runtime_out" selFallbackTimerFire latePending 0
+  dm4_need "$runtime_out" selFallbackTimerFire lateAfter 1
+  dm4_need "$runtime_out" selCancel channel ok
+  dm4_need "$runtime_out" selCancel pre1 1
+  dm4_need "$runtime_out" selCancel pre2 1
+  dm4_need "$runtime_out" selCancel preP 1
+  dm4_need "$runtime_out" selCancel post1 0
+  dm4_need "$runtime_out" selCancel post2 0
+  dm4_need "$runtime_out" selCancel postP 0
+  dm4_need "$runtime_out" selCancel preValue1 none
+  dm4_need "$runtime_out" selCancel preValue2 none
+  dm4_need "$runtime_out" selCancel cont 0
+  dm4_need "$runtime_out" selCancel laterValue1 some:11
+  dm4_need "$runtime_out" selCancel laterValue2 some:22
+  dm4_need "$runtime_out" selCancel laterCont 0
+  dm4_need "$runtime_out" markedSelReady channel ok
+  dm4_need "$runtime_out" markedSelReady outcome 13
+  dm4_need "$runtime_out" markedSelReady after 1
+  dm4_need "$runtime_out" markedSelFallback channel ok
+  dm4_need "$runtime_out" markedSelFallback outcome 15
+  dm4_need "$runtime_out" markedSelFallback after 1
+  dm4_need "$runtime_out" markedSelFallback preW 1
+  dm4_need "$runtime_out" markedSelFallback postW 0
+  dm4_need "$runtime_out" parityCompiled channel ok
+  dm4_need "$runtime_out" parityCompiled outcome 40
+  dm4_need "$runtime_out" parityCompiled loserValue none
+  dm4_need "$runtime_out" parityCompiled loserWaiters 0
+  dm4_need "$runtime_out" parityCompiled producerValue some:4
+  dm4_need "$runtime_out" parityCompiled producerWaiters 0
+  dm4_need "$runtime_out" parityCompiled pending 0
+  dm4_need "$runtime_out" parityCompiled after 1
+  dm4_need "$runtime_out" parityReference channel ok
+  dm4_need "$runtime_out" parityReference outcome 40
+  dm4_need "$runtime_out" parityReference loserValue none
+  dm4_need "$runtime_out" parityReference loserWaiters 0
+  dm4_need "$runtime_out" parityReference producerValue some:4
+  dm4_need "$runtime_out" parityReference producerWaiters 0
+  dm4_need "$runtime_out" parityReference pending 0
+  dm4_need "$runtime_out" parityReference after 1
+  local pfield pval cval
+  for pfield in outcome loserValue loserWaiters producerValue producerWaiters pending after; do
+    cval="$(dm4_val "$runtime_out" parityCompiled "$pfield")"
+    pval="$(dm4_val "$runtime_out" parityReference "$pfield")"
+    [ "$cval" = "$pval" ] ||
+      then_failed "DM4 parity Then: compiled and reference select observations differ on $pfield" \
+        "compiled=[$cval]" "reference=[$pval]"
+  done
+  dm4_need "$runtime_out" timeoutSelectReady channel ok
+  dm4_need "$runtime_out" timeoutSelectReady outcome some:19
+  dm4_need "$runtime_out" timeoutSelectReady after 1
+  dm4_need "$runtime_out" timeoutSelectReady pending 0
+  dm4_need "$runtime_out" timeoutSelectReady waiter1 0
+  dm4_need "$runtime_out" timeoutSelectReady value1 some:9
+  dm4_need "$runtime_out" timeoutSelectDeadline channel ok
+  dm4_need "$runtime_out" timeoutSelectDeadline outcome none
+  dm4_need "$runtime_out" timeoutSelectDeadline after 1
+  dm4_need "$runtime_out" timeoutSelectDeadline pending 0
+  dm4_need "$runtime_out" timeoutSelectDeadline preW1 1
+  dm4_need "$runtime_out" timeoutSelectDeadline preW2 1
+  dm4_need "$runtime_out" timeoutSelectDeadline preP 1
+  dm4_need "$runtime_out" timeoutSelectDeadline advance yes
+  dm4_need "$runtime_out" timeoutSelectDeadline postW1 1
+  dm4_need "$runtime_out" timeoutSelectDeadline postW2 1
+  dm4_need "$runtime_out" timeoutSelectDeadline postHc 0
+  dm4_need "$runtime_out" timeoutSelectDeadline laterValue1 some:11
+  dm4_need "$runtime_out" timeoutSelectDeadline lateAfter 1
+
+  local marker_tags=(mready:push mready:arm mready:arms mfb:push mfb:arm mfb:arms)
+  local marker_line_count tag count
+  marker_line_count=$(wc -l <"$runtime_err" | tr -d ' ')
+  [ "$marker_line_count" -eq "${#marker_tags[@]}" ] ||
+    then_failed "DM4 operand-once Then: expected ${#marker_tags[@]} operand marker lines, got $marker_line_count" \
+      "stderr=[$(head -n 30 "$runtime_err")]"
+  for tag in "${marker_tags[@]}"; do
+    count=$(grep -Fxc "dm4mark|tag=$tag" "$runtime_err" || true)
+    [ "$count" -eq 1 ] ||
+      then_failed "DM4 operand-once Then: operand marker tag=$tag occurred $count times, expected 1" \
+        "stderr=[$(head -n 30 "$runtime_err")]"
+  done
+  if grep -Ev '^dm4mark\|tag=' "$runtime_err" >/dev/null 2>&1; then
+    then_failed "DM4 operand-once Then: unexpected non-marker stderr output" \
+      "stderr=[$(head -n 10 "$runtime_err")]"
+  fi
+
+  dm_run_pinned_generic DM4 "$tmp/dm3caller" dm4 dm4-pinned-ready
+  dm_run_pinned_generic DM4 "$tmp/dm3caller" dm4 dm4-pinned-fallback
+  local out h tid rel res tids_list t_tid
+  out="$tmp/dm4-pinned-ready.out"
+  if grep -Eq '^dm4\|case=(fatal|routeError)\|' "$out"; then
+    then_failed "DM4 pinned-ready Then: the route reported a fatal observation" \
+      "record=[$(grep -E '^dm4\|case=(fatal|routeError)\|' "$out" | head -n 1)]"
+  fi
+  h="$(dm4_nat_field "$out" pinnedReady handlerTid)"
+  tid="$(dm4_val "$out" pinnedReady resumeTid)"
+  [ "$tid" = "$h" ] ||
+    then_failed "DM4 pinnedReady Then: the ready continuation did not run on the owner-lane thread" \
+      "resumeTid=$tid, handlerTid=$h"
+  dm4_need "$out" pinnedReady selChannel ok
+  dm4_need "$out" pinnedReady selOutcome 15
+  dm4_need "$out" pinnedReady selError none
+  dm4_need "$out" pinnedReady waiter1 0
+  dm4_need "$out" pinnedReady waiter2 0
+  dm4_need "$out" pinnedReady value1 some:5
+  dm4_need "$out" pinnedReady value2 some:7
+  dm4_need "$out" pinnedReady pending 0
+  dm4_need "$out" pinnedReady after 1
+  dm4_need "$out" pinnedReady resumeCount 1
+  tids_list="$(dm4_val "$out" pinnedReady resumeTids)"
+  [ "$tids_list" = "$h" ] ||
+    then_failed "DM4 pinnedReady Then: ready continuation thread list differs from the owner-lane thread" \
+      "resumeTids=$tids_list, handlerTid=$h"
+
+  out="$tmp/dm4-pinned-fallback.out"
+  if grep -Eq '^dm4\|case=(fatal|routeError)\|' "$out"; then
+    then_failed "DM4 pinned-fallback Then: the route reported a fatal observation" \
+      "record=[$(grep -E '^dm4\|case=(fatal|routeError)\|' "$out" | head -n 1)]"
+  fi
+  h="$(dm4_nat_field "$out" pinnedFallback handlerTid)"
+  rel="$(dm4_nat_field "$out" pinnedFallback releaseTid)"
+  res="$(dm4_val "$out" pinnedFallback resumeTid)"
+  [ "$res" = "$h" ] ||
+    then_failed "DM4 pinned-fallback Then: the fallback continuation did not resume on the owner-lane thread" \
+      "resumeTid=$res, handlerTid=$h"
+  [ "$rel" != "$h" ] ||
+    then_failed "DM4 pinned-fallback Then: the releasing carrier thread was the owner lane" \
+      "releaseTid=$rel, handlerTid=$h"
+  dm4_need "$out" pinnedFallback preW1 1
+  dm4_need "$out" pinnedFallback preW2 1
+  dm4_need "$out" pinnedFallback prePending 1
+  dm4_need "$out" pinnedFallback selChannel ok
+  dm4_need "$out" pinnedFallback selOutcome 27
+  dm4_need "$out" pinnedFallback selError none
+  dm4_need "$out" pinnedFallback postW1 0
+  dm4_need "$out" pinnedFallback postW2 0
+  dm4_need "$out" pinnedFallback postPending 0
+  dm4_need "$out" pinnedFallback value1 none
+  dm4_need "$out" pinnedFallback value2 some:7
+  dm4_need "$out" pinnedFallback after 1
+  dm4_need "$out" pinnedFallback resumeCount 1
+  tids_list="$(dm4_val "$out" pinnedFallback resumeTids)"
+  [ "$tids_list" = "$h" ] ||
+    then_failed "DM4 pinnedFallback Then: fallback continuation thread list differs from the owner-lane thread" \
+      "resumeTids=$tids_list, handlerTid=$h"
+
+  # Structural direct-lowering assertions (the red at the pre-item revision).
+  local struct_lines
+  struct_lines=$(grep -c '^dm4struct|' "$probe_out" || true)
+  [ "$struct_lines" -eq 10 ] ||
+    then_failed "DM4 structural Then: expected 10 probe structural records, got $struct_lines"
+  dm4_check_probe dmSelList machine 0 3 0 0
+  dm4_check_probe dmSelListRev machine 0 3 0 0
+  dm4_check_probe dmSelTimerFirst machine 0 1 1 0
+  dm4_check_probe dmSelPendingFirst machine 0 2 0 0
+  dm4_check_probe dmSelNoReady machine 0 1 1 0
+  dm4_check_probe dmSelParam machine 0 0 0 0
+  dm4_check_raw_probe dmSelRaw
+  dm4_check_probe dmSelTimeout machine 1 0 0 1
+  dm4_check_probe dmSelMarked machine 0 0 0 0
+  dm4_check_probe dmSelPinned pinned 0 2 1 0
+}
+
 case "$selector" in
   DM1) run_DM1; exit 0 ;;
   DM2) run_DM2; exit 0 ;;
   DM3) run_DM3; exit 0 ;;
+  DM4) run_DM4; exit 0 ;;
 esac

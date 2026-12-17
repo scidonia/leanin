@@ -957,6 +957,7 @@ private inductive Eff where
   | chanSendOp (push : Term) (ch : Term) (v : Term)  -- awaited `Channel.send ch v` → `SendResult`
   | mutexLockOp (push : Term) (m : Term)  -- awaited `Mutex.lock m` → `Unit`
   | semaphoreAcquireOp (push : Term) (s : Term)  -- awaited `Semaphore.acquire s` → `Unit`
+  | selectOp (push : Term) (arm : Term) (arms : Term)  -- awaited `Runtime.select arm arms` → `ρ`
   | runMachine (fn : Term) (args : List Term)  -- a callback-style `Foo.run a b …` → the callee's callback payload
   | runMachineResult (callee : Name) (withAbort : Name) (args : List Term)  -- a result machine's resolved `run` and generated `runWithAbort`
   | spawn (push : Term) (withAbort : Name) (args : List Term) (res : Term)  -- `Foo.spawn push a …` → its with-abort runner and the completion cell
@@ -1046,6 +1047,10 @@ private meta def classifyChannelOp (ctx : Ctx) (push : Syntax) (op : Syntax) : M
         if args.size != 1 then
           Macro.throwError s!"async: the awaited semaphore acquire `{resolved}` takes 1 argument, but {args.size} were supplied"
         pure (some (.semaphoreAcquireOp ⟨push⟩ ⟨args[0]!⟩))
+      else if resolved == `LeanIn.Runtime.select then
+        if args.size != 2 then
+          Macro.throwError s!"async: the awaited select `{resolved}` takes 2 arguments, but {args.size} were supplied"
+        pure (some (.selectOp ⟨push⟩ ⟨args[0]!⟩ ⟨args[1]!⟩))
       else pure none
     | none => pure none
   | _ => pure none
@@ -1062,6 +1067,7 @@ private meta def effLabel : Eff → String
   | .chanSendOp .. => "channel send"
   | .mutexLockOp .. => "mutex lock"
   | .semaphoreAcquireOp .. => "semaphore acquire"
+  | .selectOp .. => "select"
   | .runMachine .. | .runMachineResult .. => "a machine call"
   | .spawn .. => "spawn"
   | .spawnAwait .. => "spawnAwait"
@@ -1090,7 +1096,7 @@ suspension under its full policy and resolves a staged cell, raced against a `ti
 private meta def timeoutBodyTier1? : Eff → Bool
   | .runMachine .. | .runMachineResult .. | .spawnAwait .. => true
   | .awaitOp .. | .chanRecvOp .. | .chanSendOp .. => true
-  | .mutexLockOp .. | .semaphoreAcquireOp .. => true
+  | .mutexLockOp .. | .semaphoreAcquireOp .. | .selectOp .. => true
   | .sleep .. | .join .. => true
   | _ => false
 
@@ -2087,7 +2093,7 @@ private meta def resultBind (scope : List (Name × Bind)) (eff : Eff) : Bind :=
   | .timeout .. => .pureB
   | .join h => joinResultBind scope h
   | .callback _ res _ => .typed res
-  | .runMachine .. | .runMachineResult .. | .awaitOp .. => .pureB
+  | .runMachine .. | .runMachineResult .. | .awaitOp .. | .selectOp .. => .pureB
   | _ => .pureB
 
 /-- The fail slot for a raw `IO.Error` channel (`awaitOp`, channel ops, a `timeout` body), routed through
@@ -2137,9 +2143,9 @@ private meta def wrapTermLets (bindings : List (Ident × Term)) (body : Term) : 
     t ← `(let $id := $val; $t)
   pure t
 
-/-- The wrapper fallback for an awaited channel or sync operation whose in-step ready attempt found it
-not ready: the existing blocking wrapper on the already-bound push and wrapper op, through the neutral
-`Machine.awaitOp` or a pinned body's owner-lane route `awaitOp`. -/
+/-- The wrapper fallback for an awaited channel, sync or select operation whose in-step ready attempt
+found it not ready: the existing blocking wrapper on the already-bound push and wrapper op, through the
+neutral `Machine.awaitOp` or a pinned body's owner-lane route `awaitOp`. -/
 private meta def awaitFallbackTerm (ctx : Ctx) (fail : Term) (k : Term) (pushId : Ident)
     (op : Term) : MacroM Term := do
   if ctx.pinnedBody then
@@ -2207,6 +2213,40 @@ private meta def readyOpTerm (ctx : Ctx) (eff : Eff) (k : Term) : CompileM Term 
     wrapTermLets [(pId, push), (sId, s)] body
   | _ => Macro.throwError "async: internal: not a ready channel or sync operation"
 
+/-- The in-step ready lowering for an awaited `Runtime.select arm arms`: bind push, arm and arms
+once, scan `arm :: arms` in list order with the public `Task.Join.value?` over the `.cell` arms —
+`.timer` arms are skipped by the synchronous scan because a timer becomes ready only through an
+executor-delivered fire, so an already-resolved later cell still wins — and continue directly with
+the first ready cell's mapped value. When no cell is ready, fall back to the existing `Runtime.select`
+wrapper on the same bound locals through the neutral or pinned-body `awaitOp`. No select registration,
+withdrawal or claim runs in the ready scan; the fallback carries all of that behaviour. -/
+private meta def readySelectTerm (ctx : Ctx) (fail : Term) (k : Term)
+    (push arm arms : Term) : CompileM Term := do
+  let pId ← freshTermIdent ctx
+  let armId ← freshTermIdent ctx
+  let armsId ← freshTermIdent ctx
+  let foundId ← freshTermIdent ctx
+  let vId ← freshTermIdent ctx
+  let fb ← awaitFallbackTerm ctx fail k pId (← `(LeanIn.Runtime.select $armId $armsId))
+  let body ← `(
+    (($armId :: $armsId).foldlM
+      (fun acc a =>
+        match acc with
+        | some v => pure (some v)
+        | none =>
+          match a with
+          | .cell cell onValue =>
+            LeanIn.Task.Join.value? cell >>= fun v? =>
+              match v? with
+              | some v => pure (some (onValue v))
+              | none => pure none
+          | .timer _ _ _ => pure none)
+      none) >>= fun $foundId =>
+      (match $foundId:term with
+       | some $vId => $k $vId
+       | none => $fb))
+  wrapTermLets [(pId, push), (armId, arm), (armsId, arms)] body
+
 /-- The `start` form a Tier-1 `timeout` body lowers to: the body's plain completion form with the race's
 completion in the callee's done/continuation slot — `deadlineCell` itself wraps both arms' resolutions as
 executor steps, so the forms stay plain. The race's completion is ascribed to the body's element type `α`
@@ -2257,6 +2297,11 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : CompileM Term := do
   | .chanRecvOp .. | .chanSendOp .. | .mutexLockOp .. | .semaphoreAcquireOp .. =>
     let kId ← freshTermIdent ctx
     let inner ← readyOpTerm ctx body ⟨kId.raw⟩
+    `(fun $kId => $inner)
+  | .selectOp push arm arms =>
+    let fail ← ioFailTerm ctx
+    let kId ← freshTermIdent ctx
+    let inner ← readySelectTerm ctx fail ⟨kId.raw⟩ push arm arms
     `(fun $kId => $inner)
   | .sleep sched d =>
     `(fun (k : Unit → IO Unit) => LeanIn.Runtime.Io.sleepRaw $sched $d (k ()))
@@ -2347,6 +2392,14 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     let bv := bnd.getD `v
     let k ← annot bv
     readyOpTerm ctx eff k
+  | .selectOp push arm arms =>
+    -- Scan the select's cell arms in list order in-step on operands bound once; the first ready cell
+    -- continues directly with its mapped value, and no ready cell falls back to the existing
+    -- `Runtime.select` wrapper (pinned bodies keep their route `awaitOp`).
+    let bv := bnd.getD `v
+    let k ← annot bv
+    let fail ← ioFailTerm ctx
+    readySelectTerm ctx fail k push arm arms
   | .runMachine fn args =>
     -- Callback-style path left unchanged: a tagged generated `run` ends in `CompletionOf` (classified
     -- as `runMachineResult`), so a callback-shaped `run` keeps its plain continuation argument.

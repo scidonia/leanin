@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 176 |
+| M1 | 177 |
 | M2 | 168 |
 | M3a | 630 |
-| M3b | 350 |
+| M3b | 354 |
 
-Sum of the four marker-line counts: 1324.
+Sum of the four marker-line counts: 1329.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -81,6 +81,26 @@ probe's `Task.EAsync` wrapper, and the DM3 probe adds no M2, M3a or M3b marker l
 needle (b) (`LeanIn/Test/Control.lean` M1) remains 58; needles (a), (c) and (d), the ported-file
 arms and the migrated-surface arms are unchanged and still hold. Measured on 2026-12-17; `DC1`
 exits 0 with `M1=176 M2=168 M3a=630 M3b=350`.
+
+### Re-pin (2026-12-17) — M227 slice 2 direct-machine fast-path DM4 fixture
+
+The M227 slice 2 DM4 fixture additions in `tests/direct-machine-fast-path-contract.sh` re-pinned the
+M1 and M3b totals on 2026-12-17, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` on the working tree
+based at `50da67d2e4922647c8a8479d969ee7dc237ab4d3` (uncommitted at measurement time:
+`LeanIn/Async.lean`, `tests/direct-machine-fast-path-contract.sh`,
+`tests/direct-machine-fast-path-contract.md`, `tests/dogfood-census-contract.sh`,
+`tests/dogfood-census-contract.md`). Old → new values: M1 `176 → 177`, M2 `168 → 168`,
+M3a `630 → 630`, M3b `350 → 354`, sum `1324 → 1329`; the scope remains 184 files. The old values
+remain recorded above as withdrawn rather than erased. Measured per-file provenance for
+`tests/direct-machine-fast-path-contract.sh`: slice 1 `1/0/0/0` → current `2/0/0/4`. The DM3 pinned-stop
+M1 continuation lambda `⟨fun k ctx =>` moved from `:2006` to `:2368`; the new DM4 M1 line is the
+`awaitJoin4` continuation lambda `⟨fun k ctx => do` at `:2452`. The four new M3b lines are the typed
+`LeanIn.Task.Async` declarations at `:2451` (`awaitJoin4`), `:2691` (cancellation program), `:2802`
+(parity reference program) and `:2842` (timeout deadline program). The
+DM4 probe adds no M2 or M3a marker line. Affirmative needle (b) (`LeanIn/Test/Control.lean` M1)
+remains 58; needles (a), (c) and (d), the ported-file arms and the migrated-surface arms are
+unchanged and still hold. Measured on 2026-12-17; `DC1` exits 0 with `M1=177 M2=168 M3a=630 M3b=354`.
 
 ### Re-pin (2026-12-17) — Item B migration final census
 
@@ -754,7 +774,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 176`, `M2 = 168`, `M3a = 630`, `M3b = 350`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 177`, `M2 = 168`, `M3a = 630`, `M3b = 354`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
