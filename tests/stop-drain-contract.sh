@@ -1745,7 +1745,7 @@ message is `closed`; every other user error stays `userError`, and a non-user er
 private def settlementKind (e : IO.Error) : String :=
   match e with
   | .userError message =>
-      if message == "Pinned: the connection owner's executor closed before the awaited work settled" then
+      if message == "Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle" then
         "closed"
       else "userError"
   | _ => "otherError"

@@ -17,8 +17,8 @@ driver modes (`SS5`–`SS8`), `--vm-errors-raise-pair <case> --side <compiled|re
 raise-pair case, `--machine-composition <case> --side <compiled|reference>` runs one machine-composition
 case, `--machine-inlining <case> --side <compiled|reference>` runs one machine-inlining case,
 `--machine-inlining bench [--iterations N --pairs P]` runs the paired inlining/capture measurement
-driver, `--machine-inlining capture` runs the capture-lifetime controls, and every other invocation
-is the bridge-axiom controls, unchanged. -/
+driver, `--machine-inlining capture` runs the capture-lifetime controls, `--refusal-message <RM1|RM2|RM5|table>`
+runs the refusal-message observation mode, and every other invocation is the bridge-axiom controls, unchanged. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest
@@ -27,6 +27,7 @@ def main (args : List String) : IO UInt32 :=
   | "--vm-errors-raise-pair" :: rest => LeanIn.Test.vmErrorsRaisePair rest
   | "--machine-composition" :: rest => LeanIn.Test.machineComposition rest
   | "--machine-inlining" :: rest => LeanIn.Test.machineInlining rest
+  | "--refusal-message" :: rest => LeanIn.Test.refusalMessageRun rest
   | _ => LeanIn.Test.main args
 
 end

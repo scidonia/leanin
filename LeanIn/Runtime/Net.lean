@@ -289,11 +289,48 @@ redial. The route adds no select set, timer arm or wake primitive: the body park
 `PinnedConn` operations.
 -/
 
+/-- The refusal a pinned waiter reports when the connection owner's executor closed before the awaited work
+settled. -/
+def pinnedClosedMessage : String :=
+  "Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle"
+
+/-- The refusal a pinned finalizer reports when the owner's executor stopped admitting work before it started. -/
+def pinnedFinallyRefusedMessage : String :=
+  "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start; the finalizer was not enqueued; run the finalizer while the owner admits pinned work or account the cleanup on a live owner lane"
+
+/-- The refusal `Pinned.placeOn` reports when the target lane stopped admitting pinned work. -/
+def placeOnRefusedMessage (worker : Nat) : String :=
+  s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement because its executor stopped accepting pinned work; the placement was not enqueued; use PlacementPolicy.rerouteShared to deliver the body through the calling step's shared route, or place work while the executor admits pinned work"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's executor refused the request's enqueue. -/
+def pinnedCancelSharedNoAdmissionMessage : String :=
+  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request was enqueued; the cancellation was not delivered; request cancellation from the target's live owner lane before the executor stops"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's route is no longer available. -/
+def pinnedCancelSharedNoRouteMessage : String :=
+  "Pinned.cancelShared: the target owner's route is no longer available, so the cancellation was not enqueued; cancel from the target's owning executor while its route is live"
+
+/-- The owner check refusal when the calling step carries no current firing identity. -/
+def connectPinnedOwnerNoIdentityMessage (q : String) : String :=
+  s!"{q}: the calling step carries no current firing identity, so the connect's owner cannot be checked; call it from a runtime step on an executor lane"
+
+/-- The owner check refusal when the calling step fires on a different executor than the one supplied. -/
+def connectPinnedOwnerWrongExecutorMessage (q : String) : String :=
+  s!"{q}: the calling step fires on a different executor than the one given; an equal worker index is not ownership; pass the executor that owns the calling lane"
+
+/-- The owner check refusal when the calling thread is not registered as the supplied executor's lane. -/
+def connectPinnedOwnerNotRegisteredMessage (q : String) : String :=
+  s!"{q}: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified; call from a running carrier lane or Runtime.withCarrierLoop with Runtime.runOn"
+
+/-- The owner check refusal when the returned connection identity does not name the calling step's lane. -/
+def connectPinnedOwnerIdentityMismatchMessage (q : String) : String :=
+  s!"{q}: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership; call the connect on the lane that owns it"
+
 /-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
 settled. It is the public result of a `Pinned.await` whose child never completed, of a `Pinned.sleep` whose
 timer never fired, and of a `PinnedConn.awaitLeaf` whose effect never completed. -/
 private def closedError : IO.Error :=
-  .userError "Pinned: the connection owner's executor closed before the awaited work settled"
+  .userError pinnedClosedMessage
 
 /-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
 it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
@@ -729,7 +766,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             -- claimed must still be accounted, or the cancellation's terminal publication — which requires
             -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
             -- through the finalizer's own completion.
-            complete (.error (.userError "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start"))
+            complete (.error (.userError pinnedFinallyRefusedMessage))
       let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
         match cleanup with
         | .error e => .error e
@@ -953,11 +990,9 @@ def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except
                 (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e))) with
             | .accepted => k (.ok ()) ctx
             | .refused  =>
-                k (.error (.userError
-                  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the \
-                   request")) ctx
+                k (.error (.userError pinnedCancelSharedNoAdmissionMessage)) ctx
     else
-      k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
+      k (.error (.userError pinnedCancelSharedNoRouteMessage)) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
 child itself keeps running on its owner, and its `Except` outcome travels unchanged.
@@ -1048,8 +1083,7 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
               match policy with
               | .strict =>
                   let refusalError : IO.Error :=
-                    .userError s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement \
-                      because its executor stopped accepting pinned work"
+                    .userError (placeOnRefusedMessage worker)
                   let refusalItem : Task.Item :=
                     Task.Item.ofDeferred ctx fun ctx'' => do
                       if ← claim then k (.error refusalError) ctx'' else pure ()
@@ -2764,27 +2798,20 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   let worker ←
     match lane? with
     | none =>
-        throw (connectPipePinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPipePinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPipePinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPipePinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPipePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPipePinned"))
   let (c, ownerToken, owner) ← Io.connectPipePinnedChecked path timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPipePinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   pure (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
@@ -2877,27 +2904,20 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   let worker ←
     match lane? with
     | none =>
-        throw (connectPinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectPinnedBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPinned"))
   let (c, ownerToken, owner) ← Io.connectPinnedChecked addr timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)

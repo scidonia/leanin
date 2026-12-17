@@ -308,10 +308,12 @@ context with `Runtime.Io.stop`.
 * `process|stdio|route=pinned|case=owner-roundtrip|op=bytes|channel=stderr|bytes=<banner hex>`;
 * `process|stdio|route=pinned|case=owner-roundtrip|op=close|channel=stdin|result=ok`;
 * `process|wait|route=pinned|case=owner|result=exited|status=0`;
-* `process|spawn|route=pinned|case=no-capability|result=refused|message=Process.spawnPinned: a pinned spawn
-  requires an owning carrier` with no `pid` field;
-* `process|spawn|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: a pinned spawn
-  requires an owning carrier loop` with no `pid` field;
+* `process|spawn|route=pinned|case=no-capability|result=refused|message=Process.spawnPinned: pinned spawn
+  requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it
+  from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop` with no `pid` field;
+* `process|spawn|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: pinned spawn
+  requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under
+  Runtime.withCarrierLoop with Runtime.runOn` with no `pid` field;
 * `process|pump|case=no-carrier-loop|present=0|tid=none`, establishing that the loop-less refusal started no
   default-context pump;
 * `process|spawn|route=default|case=pump-control|result=ok|pid=<decimal>` and
@@ -789,7 +791,7 @@ the owner lane attempts the release.
 * `process|spawn|route=pinned|case=body|result=ok|pid=<decimal>|lane=<owner>` — the phase-A successful pinned
   spawn's record, the same-run affirmative control for the refused attempt's spawn-record absence detector;
 * `process|bracket|route=pinned|case=body|result=ok` — the bracket returned the body's value;
-* `process|bracket|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: a pinned spawn requires an owning carrier loop`
+* `process|bracket|route=pinned|case=no-carrier-loop|result=refused|message=Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn`
   with no `pid` — the byte-exact wording `spawnPinned` itself produces, and a `process|spawn|` record for this
   refused attempt does not exist (the refusal precedes any native submission, so no real child was spawned);
   the same per-case spawn-record detector finds phase A's `case=body` spawn record, proving the absence detector

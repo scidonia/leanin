@@ -18,6 +18,7 @@ public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
 public import LeanIn.Net.Tcp
 public import LeanIn.Net.Udp
+public import LeanIn.Net.Process
 public import LeanIn.Async.Service
 
 public section
@@ -14840,8 +14841,9 @@ private def parkedLanePK2 : IO UInt32 := do
     let read2Match := step2Kind == "data" && step2Text == read2Payload &&
       step2Len == payload2.size && step2Tid == ownerTid
     let secondBusy := secondKind == "busy"
-    let fwOwnerRefusal := fwKind == "io" && fwDetail == "PinnedClient: operation is not on its owning carrier"
-    let feOwnerRefusal := feKind == "io" && feDetail == "PinnedClient: operation is not on its owning carrier"
+    let ownerRefusalText := LeanIn.Net.Tcp.PinnedClient.pinnedClientOwnerRefusalMessage "PinnedClient.recv?"
+    let fwOwnerRefusal := fwKind == "io" && fwDetail == ownerRefusalText
+    let feOwnerRefusal := feKind == "io" && feDetail == ownerRefusalText
     let lineText :=
       s!"record:parkedlane|case=PK2|capacity=2|ownerTid={ownerTid}" ++
       s!"|worker1CarrierTid={worker1CarrierTid}|foreignExecCarrierTid={foreignExecCarrierTid}" ++
@@ -17726,6 +17728,394 @@ private def persistentReadPR2 : IO UInt32 := do
   | .error err =>
       IO.println s!"record:persistentread|case=PR2|setupError={selectContractEsc err}"
       return 2
+/-- Escape a refusal-message record field so one observation is one line and one `|`-delimited record. -/
+private def refusalField (s : String) : String := parkedLaneField s
+
+private def refusalEventNew : IO (Std.Mutex Bool × Std.Condvar) := do
+  return (← Std.Mutex.new false, ← Std.Condvar.new)
+
+private def refusalEventSignal (ev : Std.Mutex Bool × Std.Condvar) : IO Unit := do
+  ev.1.atomically do
+    set true
+    ev.2.notifyAll
+
+private def refusalEventWait (ev : Std.Mutex Bool × Std.Condvar) : IO Unit := do
+  ev.1.atomicallyOnce ev.2 (pred := do return (← get)) (k := pure ())
+
+/-- Step a computation with an explicit public context and return its first continuation value when the
+computation settles synchronously; `none` means it parked and the case did not reach its preflight refusal. -/
+private def refusalStepWithCtx {ε α : Type} (ctx : Task.Ctx) (a : Task.EAsync ε α) :
+    IO (Option (Except ε α)) := do
+  let cell ← Std.Mutex.new (none : Option (Except ε α))
+  a.step (fun r _ => cell.atomically do set (some r)) ctx
+  cell.atomically do pure (← get)
+
+/-- Build a public runtime-shaped context for one executor and firing worker, with the supplied settlement
+capability and identity lookup. -/
+private def refusalCtx (e : Sched.Executor LeanIn.Task.Item 256)
+    (ownerStop : Option (Sched.Executor.OwnerStop LeanIn.Task.Item))
+    (worker : Nat)
+    (ownerIdentities : Nat → Option Sched.Executor.WorkerId) : IO Task.Ctx := do
+  let cancel ← Task.Cancel.new
+  let shared := LeanIn.Runtime.sharedPush e
+  let ownerWake : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e n it
+  pure (Task.Ctx.at cancel (fun _ it => shared it) shared ownerWake
+    (Sched.Executor.ownerToken e) ({} : Task.Local) worker none ownerStop ownerIdentities)
+
+private def refusalConnectKind {α : Type} :
+    Option (Except LeanIn.Runtime.Io.ConnectFailure α) → String
+  | some (.error .timedOut) => "timedOut"
+  | some (.error (.failed _)) => "failed"
+  | some (.error (.local _)) => "local"
+  | some (.ok _) => "ok"
+  | none => "parked"
+
+private def refusalConnectMessage {α : Type} :
+    Option (Except LeanIn.Runtime.Io.ConnectFailure α) → String
+  | some (.error .timedOut) => "-"
+  | some (.error (.failed m)) => m
+  | some (.error (.local m)) => m
+  | some (.ok _) => "-"
+  | none => "-"
+
+private def refusalClientKind {α : Type} :
+    Option (Except LeanIn.Net.Error α) → String
+  | some (.ok _) => "ok"
+  | some (.error err) => parkedLaneNetKind err
+  | none => "parked"
+
+private def refusalClientMessage {α : Type} :
+    Option (Except LeanIn.Net.Error α) → String
+  | some (.error (.io m)) => m
+  | _ => "-"
+
+private def refusalClientConnectProgram (addr : Std.Net.SocketAddress) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  let pc ← LeanIn.Net.Tcp.PinnedClient.connect addr 1000
+  LeanIn.Net.Tcp.PinnedClient.close pc
+
+private def refusalSpawnKind :
+    Option (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) → String
+  | some (.error (.refused _)) => "refused"
+  | some (.error (.spawnFailed _ _)) => "spawnFailed"
+  | some (.ok _) => "ok"
+  | none => "parked"
+
+private def refusalSpawnMessage :
+    Option (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) → String
+  | some (.error (.refused m)) => m
+  | some (.error (.spawnFailed status name)) => s!"{status}:{name}"
+  | some (.ok _) => "-"
+  | none => "-"
+
+private def refusalIOBody {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def refusalAttemptPlaceOn {α : Type}
+    (call : LeanIn.Runtime.Pinned (Except IO.Error α)) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  LeanIn.Runtime.Pinned.handle
+    (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+/-- **RM1 — missing-ownerStop pinned connect refusal.** Steps public `Io.connectPinnedChecked` and
+`Io.connectPipePinnedChecked` under a public `Task.Ctx.at` context naming the executor and firing lane but
+carrying no `ownerStop`, then runs the same TCP connect under a runtime step inside `withCarrierLoop`/`runOn`
+as the owner-capable control. Prints one named-field refusal record. -/
+private def refusalRM1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ctxNoStop ← refusalCtx e none 0 (LeanIn.Runtime.ownerIdentities e)
+  let connectRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.Io.connectPinnedChecked (LeanIn.Runtime.loopback 0) 1000)
+  let pipeRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.Io.connectPipePinnedChecked "a198-refusal-pipe".toUTF8 1000)
+  let clientRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Net.Tcp.PinnedClient.connect (LeanIn.Runtime.loopback 0) 1000)
+  let (affirmative, clientAffirmative) ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+    let addr ← LeanIn.Runtime.Listener.sockName listener
+    let res ← LeanIn.Runtime.runOn lp e
+      (LeanIn.Runtime.Io.connectPinnedChecked addr 1000)
+    let outcome ← match res with
+      | .ok (conn, _, _) => do
+          let _ ← try LeanIn.Runtime.Io.close conn catch _ => pure ()
+          pure "connected"
+      | .error .timedOut => pure "timedOut"
+      | .error (.failed m) => pure s!"failed:{m}"
+      | .error (.local m) => pure s!"local:{m}"
+    let clientRes : Except LeanIn.Net.Error Unit ← LeanIn.Runtime.runOn lp e
+      (refusalClientConnectProgram addr)
+    let clientOutcome ← match clientRes with
+      | .ok () => pure "connected"
+      | .error err => pure s!"{parkedLaneNetKind err}:{parkedLaneNetDetail err}"
+    let _ ← try LeanIn.Runtime.Listener.close listener catch _ => pure ()
+    pure (outcome, clientOutcome)
+  IO.println (s!"record:refusal|case=RM1" ++
+    s!"|connectKind={refusalConnectKind connectRes}" ++
+    s!"|connectMessage={refusalField (refusalConnectMessage connectRes)}" ++
+    s!"|pipeKind={refusalConnectKind pipeRes}" ++
+    s!"|pipeMessage={refusalField (refusalConnectMessage pipeRes)}" ++
+    s!"|clientKind={refusalClientKind clientRes}" ++
+    s!"|clientMessage={refusalField (refusalClientMessage clientRes)}" ++
+    s!"|affirmativeOutcome={refusalField affirmative}" ++
+    s!"|clientAffirmativeOutcome={refusalField clientAffirmative}")
+  return 0
+
+/-- **RM5 — pinned spawn, strict placeOn and connectPinned owner-check refusals.** Drives the public
+`Process.spawnPinned` preflights under public contexts (missing owner stop, lane mismatch, no identity, and a
+lane-registered driver with no carrier loop), the public `Runtime.connectPinned`/`connectPipePinned` owner
+checks, and one public group route whose handler takes an accepted strict placement and then a refused strict
+placement after `Sched.Executor.stop`. Prints one named-field refusal record. -/
+private def refusalRM5 : IO UInt32 := do
+  let eSpawn ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let spawnCap := Sched.Executor.ownerStop eSpawn (Sched.Executor.workerId eSpawn 0)
+  let spawnNoOwnerCtx ← refusalCtx eSpawn none 0 (LeanIn.Runtime.ownerIdentities eSpawn)
+  let spawnLaneMismatchCtx ← refusalCtx eSpawn (some spawnCap) 1 (LeanIn.Runtime.ownerIdentities eSpawn)
+  let spawnNoIdentityCtx ← refusalCtx eSpawn (some spawnCap) 0 (fun _ => none)
+  let spawnNoOwnerRes ← refusalStepWithCtx spawnNoOwnerCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnLaneMismatchRes ← refusalStepWithCtx spawnLaneMismatchCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnNoIdentityRes ← refusalStepWithCtx spawnNoIdentityCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnNoLoopRes ← LeanIn.Runtime.runWith eSpawn (pure 0) (pure false)
+    (LeanIn.Net.Process.spawnPinned "true")
+  let eConn ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let eOther ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let connAddr := LeanIn.Runtime.loopback 0
+  let connBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+    fun _ => pure (.ok ())
+  let connNoIdentityCtx ← refusalCtx eConn none 0 (fun _ => none)
+  let connWrongExecutorCtx ← refusalCtx eOther none 0 (LeanIn.Runtime.ownerIdentities eOther)
+  let connNotRegisteredCtx ← refusalCtx eConn none 0 (LeanIn.Runtime.ownerIdentities eConn)
+  let connNoIdentityRes ← refusalStepWithCtx connNoIdentityCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let connWrongExecutorRes ← refusalStepWithCtx connWrongExecutorCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let connNotRegisteredRes ← refusalStepWithCtx connNotRegisteredCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let pipePath := "a198-refusal-pipe".toUTF8
+  let pipeNoIdentityRes ← refusalStepWithCtx connNoIdentityCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let pipeWrongExecutorRes ← refusalStepWithCtx connWrongExecutorCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let pipeNotRegisteredRes ← refusalStepWithCtx connNotRegisteredCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let ePlace ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let acceptedRuns ← Std.Mutex.new (0 : Nat)
+  let refusedBodyRuns ← Std.Mutex.new (0 : Nat)
+  let acceptedValue ← Std.Mutex.new "-"
+  let placeChannel ← Std.Mutex.new "-"
+  let placeKind ← Std.Mutex.new "-"
+  let placeMessage ← Std.Mutex.new "-"
+  let placeResumedOwner ← Std.Mutex.new false
+  let heldGate ← refusalEventNew
+  let releaseGate ← refusalEventNew
+  let handler : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    let body1 : LeanIn.Task.EAsync IO.Error Nat := refusalIOBody do
+      acceptedRuns.atomically do modify (fun n => n + 1)
+      pure (7 : Nat)
+    let res1 ← refusalAttemptPlaceOn (LeanIn.Runtime.Pinned.placeOn 1 (body := body1))
+    ownerIO pc (show IO Unit from do
+      match res1 with
+      | .ok (.ok v) => acceptedValue.atomically do set (toString v)
+      | .ok (.error err) =>
+          placeChannel.atomically do set "phase1-exceptValue"
+          placeMessage.atomically do set (toString err)
+      | .error err =>
+          placeChannel.atomically do set "phase1-thrown"
+          placeMessage.atomically do set (toString err))
+    ownerIO pc (refusalEventSignal heldGate)
+    ownerIO pc (refusalEventWait releaseGate)
+    let body2 : LeanIn.Task.EAsync IO.Error Nat := refusalIOBody do
+      refusedBodyRuns.atomically do modify (fun n => n + 1)
+      pure (9 : Nat)
+    let res2 ← refusalAttemptPlaceOn
+      (LeanIn.Runtime.Pinned.placeOn 1 LeanIn.Runtime.Pinned.PlacementPolicy.strict body2)
+    let tidAfter ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    ownerIO pc (show IO Unit from do
+      match res2 with
+      | .error err =>
+          placeChannel.atomically do set "thrown"
+          placeKind.atomically do set (parkedLaneIOErrorKind err)
+          placeMessage.atomically do set (match err with | .userError m => m | _ => toString err)
+      | .ok (.error err) =>
+          placeChannel.atomically do set "exceptValue"
+          placeKind.atomically do set (parkedLaneIOErrorKind err)
+          placeMessage.atomically do set (match err with | .userError m => m | _ => toString err)
+      | .ok (.ok v) =>
+          placeChannel.atomically do set "value"
+          placeMessage.atomically do set (toString v)
+      placeResumedOwner.atomically do set (tidAfter == ownerTid))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let server ← IO.asTask (do
+    let (_, outcome) ← LeanIn.Runtime.serveGroupCarriers ePlace hooks 2 (LeanIn.Runtime.loopback 0)
+      (some 1) true
+      (fun addr _ => IO.Promise.resolve (.ok addr : Except IO.Error Std.Net.SocketAddress) announced)
+      handler
+    pure outcome) _root_.Task.Priority.dedicated
+  let addr ← match ← IO.wait announced.result? with
+    | some (.ok a) => pure a
+    | some (.error err) => throw err
+    | none => throw (IO.userError "RM5: the group route announced no address")
+  let client ← IO.asTask (do
+    Std.Async.Async.block do
+      let c ← Std.Async.TCP.Socket.Client.mk
+      c.connect addr
+      c.shutdown) _root_.Task.Priority.dedicated
+  refusalEventWait heldGate
+  ePlace.stop
+  refusalEventSignal releaseGate
+  let _ ← IO.wait server
+  let _ ← IO.wait client
+  let acceptedRunsN ← acceptedRuns.atomically do pure (← get)
+  let refusedBodyRunsN ← refusedBodyRuns.atomically do pure (← get)
+  let acceptedValueText ← acceptedValue.atomically do pure (← get)
+  let placeChannelText ← placeChannel.atomically do pure (← get)
+  let placeKindText ← placeKind.atomically do pure (← get)
+  let placeMessageText ← placeMessage.atomically do pure (← get)
+  let placeResumedOwnerBool ← placeResumedOwner.atomically do pure (← get)
+  IO.println (s!"record:refusal|case=RM5" ++
+    s!"|spawnNoOwnerKind={refusalSpawnKind spawnNoOwnerRes}" ++
+    s!"|spawnNoOwnerMessage={refusalField (refusalSpawnMessage spawnNoOwnerRes)}" ++
+    s!"|spawnLaneMismatchKind={refusalSpawnKind spawnLaneMismatchRes}" ++
+    s!"|spawnLaneMismatchMessage={refusalField (refusalSpawnMessage spawnLaneMismatchRes)}" ++
+    s!"|spawnNoIdentityKind={refusalSpawnKind spawnNoIdentityRes}" ++
+    s!"|spawnNoIdentityMessage={refusalField (refusalSpawnMessage spawnNoIdentityRes)}" ++
+    s!"|spawnNoLoopKind={refusalSpawnKind (some spawnNoLoopRes)}" ++
+    s!"|spawnNoLoopMessage={refusalField (refusalSpawnMessage (some spawnNoLoopRes))}" ++
+    s!"|connectNoIdentityKind={refusalConnectKind connNoIdentityRes}" ++
+    s!"|connectNoIdentityMessage={refusalField (refusalConnectMessage connNoIdentityRes)}" ++
+    s!"|connectWrongExecutorKind={refusalConnectKind connWrongExecutorRes}" ++
+    s!"|connectWrongExecutorMessage={refusalField (refusalConnectMessage connWrongExecutorRes)}" ++
+    s!"|connectNotRegisteredKind={refusalConnectKind connNotRegisteredRes}" ++
+    s!"|connectNotRegisteredMessage={refusalField (refusalConnectMessage connNotRegisteredRes)}" ++
+    s!"|connectPipeNoIdentityMessage={refusalField (refusalConnectMessage pipeNoIdentityRes)}" ++
+    s!"|connectPipeWrongExecutorMessage={refusalField (refusalConnectMessage pipeWrongExecutorRes)}" ++
+    s!"|connectPipeNotRegisteredMessage={refusalField (refusalConnectMessage pipeNotRegisteredRes)}" ++
+    s!"|connectIdentityMismatch=not-stageable-via-public-context" ++
+    s!"|placeOnWorker=1" ++
+    s!"|placeOnAcceptedValue={refusalField acceptedValueText}" ++
+    s!"|placeOnAcceptedRuns={acceptedRunsN}" ++
+    s!"|placeOnRefusalBodyRuns={refusedBodyRunsN}" ++
+    s!"|placeOnChannel={placeChannelText}" ++
+    s!"|placeOnKind={placeKindText}" ++
+    s!"|placeOnMessage={refusalField placeMessageText}" ++
+    s!"|placeOnResumedOnOwner={if placeResumedOwnerBool then "yes" else "no"}")
+  return 0
+
+/-- **RM2 — stable-voice message table.** Prints one `record:refusal` row per concrete MT01–MT26
+instantiation, with the production new message, its recorded old voice, the definition site of the public
+constant or builder, and the unchanged marker. -/
+private def refusalTable : IO UInt32 := do
+  let rows : List (String × String × String × String × String × String) := [
+    ("MT01", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoOwnerMessage "Io.connect",
+      "Io.connect: a pinned connect requires an owning carrier", "LeanIn/Runtime/Io.lean:5971", "no"),
+    ("MT01", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoOwnerMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires an owning carrier", "LeanIn/Runtime/Io.lean:5971", "no"),
+    ("MT02", "Io.connect", LeanIn.Runtime.Io.connectPinnedLaneMismatchMessage "Io.connect",
+      "Io.connect: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:5975", "no"),
+    ("MT02", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedLaneMismatchMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:5975", "no"),
+    ("MT03", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoLaneIdentityMessage "Io.connect",
+      "Io.connect: a pinned connect requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:5979", "no"),
+    ("MT03", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoLaneIdentityMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:5979", "no"),
+    ("MT04", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoLoopMessage "Io.connect",
+      "Io.connect: a pinned connect requires an owning carrier loop", "LeanIn/Runtime/Io.lean:5983", "no"),
+    ("MT04", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoLoopMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires an owning carrier loop", "LeanIn/Runtime/Io.lean:5983", "no"),
+    ("MT05", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoTokenMessage "Io.connect",
+      "Io.connect: the connect-token space is exhausted", "LeanIn/Runtime/Io.lean:5987", "no"),
+    ("MT05", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoTokenMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the connect-token space is exhausted", "LeanIn/Runtime/Io.lean:5987", "no"),
+    ("MT06", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoTicketMessage "Io.connect",
+      "Io.connect: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:5991", "no"),
+    ("MT06", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoTicketMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:5991", "no"),
+    ("MT07a", "Io.connect", LeanIn.Runtime.Io.connectSubmissionRefusedMessage,
+      "Io.connect: the loop refused a connect submission", "LeanIn/Runtime/Io.lean:5995", "no"),
+    ("MT07b", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPipeSubmissionRefusedMessage,
+      "Io.connectPipePinned: the loop refused a path connect submission", "LeanIn/Runtime/Io.lean:5999", "no"),
+    ("MT08", "Io.connect", LeanIn.Runtime.Io.connectPinnedMismatchedCompletionMessage "Io.connect",
+      "Io.connect: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6003", "no"),
+    ("MT08", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedMismatchedCompletionMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6003", "no"),
+    ("MT09", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerNoIdentityMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling step carries no current firing identity, so the connect's owner cannot be checked", "LeanIn/Runtime/Net.lean:314", "no"),
+    ("MT09", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerNoIdentityMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling step carries no current firing identity, so the connect's owner cannot be checked", "LeanIn/Runtime/Net.lean:314", "no"),
+    ("MT10", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerWrongExecutorMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:318", "no"),
+    ("MT10", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerWrongExecutorMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:318", "no"),
+    ("MT11", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerNotRegisteredMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified", "LeanIn/Runtime/Net.lean:322", "no"),
+    ("MT11", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerNotRegisteredMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified", "LeanIn/Runtime/Net.lean:322", "no"),
+    ("MT12", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:326", "no"),
+    ("MT12", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:326", "no"),
+    ("MT13", "exact", LeanIn.Net.Tcp.PinnedClient.pinnedClientConnectNoOwnerMessage,
+      "PinnedClient.connect: the owning step carried no owner-stop capability", "LeanIn/Net/Tcp.lean:2551", "no"),
+    ("MT14", "op=PinnedClient.recv", LeanIn.Net.Tcp.PinnedClient.pinnedClientOwnerRefusalMessage "PinnedClient.recv",
+      "PinnedClient: operation is not on its owning carrier", "LeanIn/Net/Tcp.lean:2556", "no"),
+    ("MT15", "exact", LeanIn.Runtime.Io.spawnPinnedNoOwnerMessage,
+      "Process.spawnPinned: a pinned spawn requires an owning carrier", "LeanIn/Runtime/Io.lean:8566", "no"),
+    ("MT16", "exact", LeanIn.Runtime.Io.spawnPinnedLaneMismatchMessage,
+      "Process.spawnPinned: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:8570", "no"),
+    ("MT17", "exact", LeanIn.Runtime.Io.spawnPinnedNoLaneIdentityMessage,
+      "Process.spawnPinned: a pinned spawn requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:8574", "no"),
+    ("MT18", "exact", LeanIn.Runtime.Io.spawnPinnedNoLoopMessage,
+      "Process.spawnPinned: a pinned spawn requires an owning carrier loop", "LeanIn/Runtime/Io.lean:8578", "no"),
+    ("MT19", "exact", LeanIn.Runtime.Io.spawnPinnedNoTokenMessage,
+      "Process.spawnPinned: the spawn-token space is exhausted", "LeanIn/Runtime/Io.lean:8582", "no"),
+    ("MT20", "exact", LeanIn.Runtime.Io.spawnPinnedNoTicketMessage,
+      "Process.spawnPinned: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:8586", "no"),
+    ("MT21", "exact", LeanIn.Runtime.Io.spawnPinnedMismatchedCompletionMessage,
+      "Process.spawnPinned: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:8590", "no"),
+    ("MT22", "worker=1", LeanIn.Runtime.placeOnRefusedMessage 1,
+      "Pinned.placeOn: worker 1's pinned lane refused the placement because its executor stopped accepting pinned work", "LeanIn/Runtime/Net.lean:302", "no"),
+    ("MT23", "exact", LeanIn.Runtime.pinnedFinallyRefusedMessage,
+      "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start", "LeanIn/Runtime/Net.lean:298", "no"),
+    ("MT24", "exact", LeanIn.Runtime.pinnedCancelSharedNoAdmissionMessage,
+      "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request", "LeanIn/Runtime/Net.lean:306", "no"),
+    ("MT25", "exact", LeanIn.Runtime.pinnedCancelSharedNoRouteMessage,
+      "Pinned.cancelShared: the target owner's route is no longer available", "LeanIn/Runtime/Net.lean:310", "no"),
+    ("MT26", "exact", LeanIn.Runtime.pinnedClosedMessage,
+      "Pinned: the connection owner's executor closed before the awaited work settled", "LeanIn/Runtime/Net.lean:294", "no")
+  ]
+  for entry in rows do
+    let (row, inst, newText, oldText, controlSite, unchanged) := entry
+    IO.println (s!"record:refusal|row={row}|instance={inst}" ++
+      s!"|new={refusalField newText}|old={refusalField oldText}" ++
+      s!"|controlSite={controlSite}|unchanged={unchanged}")
+  return 0
+
+/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM5|table>` prints the named-field
+refusal records for the requested case; `RM2` is an alias for `table`. -/
+private def refusalMessageMode (args : List String) : IO UInt32 := do
+  match args with
+  | "RM1" :: _ => refusalRM1
+  | "RM5" :: _ => refusalRM5
+  | "RM2" :: _ => refusalTable
+  | "table" :: _ => refusalTable
+  | _ =>
+      IO.eprintln "controls --refusal-message takes RM1, RM2, RM5 or table"
+      return 2
+
+/-- Entry point for `controls --refusal-message <case|table>`, keeping the standard controls baseline
+header before the observation. -/
+def refusalMessageRun (args : List String) : IO UInt32 := do
+  IO.println "controls for the bridge axioms"
+  refusalMessageMode args
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -17867,6 +18257,8 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
         IO.eprintln "controls --persistent-read-probe takes PR1 or PR2"
         return 2
+  | "--refusal-message" :: rest =>
+    return ← refusalMessageMode rest
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1

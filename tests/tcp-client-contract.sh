@@ -586,7 +586,7 @@ s.close()
   output="$(bounded "$EXE" pinnedhost "$port" hello 2>&1)"
   rc=$?
   [ "$rc" -eq 0 ] || { note "PH1 exit=$rc output=$output"; return 1; }
-  [ "$output" = "tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient: operation is not on its owning carrier|ownerReceived=control|close=ok" ] || {
+  [ "$output" = "tcpClient|pinnedhost|connect=ok|sent=5|received=hello|foreignError=io|foreignDetail=PinnedClient.recv: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane|ownerReceived=control|close=ok" ] || {
     note "PH1 unexpected output: [$output]"
     return 1
   }
@@ -1214,7 +1214,7 @@ with open(os.environ["PB3_PEER_RECORD"], "w") as f:
   pb_require refusalType "PB3 client record" || return 1
   [ "$PB_VALUE" = local ] || { note "PB3 refusalType expected [local], got [$PB_VALUE] in [$output]"; return 1; }
   pb_require refusalDetail "PB3 client record" || return 1
-  [ "$PB_VALUE" = 'Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership' ] || {
+  [ "$PB_VALUE" = 'Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership; pass the executor that owns the calling lane' ] || {
     note "PB3 refusalDetail unexpected: [$PB_VALUE] in [$output]"
     return 1
   }

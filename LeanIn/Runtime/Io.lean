@@ -5966,6 +5966,43 @@ def connectPipe (path : ByteArray) (timeoutMs : UInt32 := 10000) : Task.EAsync I
       let e ← Task.EAsync.ofAsync (Task.Async.ofIO (libuvError "a path connect failed" status))
       throw e
 
+/-- The pinned-connect refusal for a step missing the owner-wake or owner-stop capability. `{op}` is the
+public connect operation (`Io.connect` or `Io.connectPipePinned`). -/
+def connectPinnedNoOwnerMessage (op : String) : String :=
+  s!"{op}: pinned connect requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+
+/-- The pinned-connect refusal when the recorded firing identity names a different lane than `Ctx.ownerStop`. -/
+def connectPinnedLaneMismatchMessage (op : String) : String :=
+  s!"{op}: pinned connect requires the recorded current firing identity to name the same lane as Ctx.ownerStop; the identity names another lane; run the connect on the lane whose Ctx.ownerStop the step carries"
+
+/-- The pinned-connect refusal when the step carries no recorded current lane identity. -/
+def connectPinnedNoLaneIdentityMessage (op : String) : String :=
+  s!"{op}: pinned connect requires a recorded current lane identity from Ctx.currentOwnerLane?; the step carries none; call it from a runtime step on an executor lane instead of a synthetic context"
+
+/-- The pinned-connect refusal when the calling thread owns no registered carrier loop. -/
+def connectPinnedNoLoopMessage (op : String) : String :=
+  s!"{op}: pinned connect requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn"
+
+/-- The pinned-connect refusal when the 32-bit connect-token space is exhausted. -/
+def connectPinnedNoTokenMessage (op : String) : String :=
+  s!"{op}: no connect token could be minted because the 32-bit connect-token space is exhausted; wait for an in-flight connect to settle before retrying"
+
+/-- The pinned-connect refusal when the 64-bit registration-ticket space is exhausted. -/
+def connectPinnedNoTicketMessage (op : String) : String :=
+  s!"{op}: no registration ticket could be minted because the 64-bit registration-ticket space is exhausted; wait for in-flight operations to settle before retrying"
+
+/-- The pinned-connect refusal when the loop refuses a connect submission. -/
+def connectSubmissionRefusedMessage : String :=
+  "Io.connect: the carrier loop refused the connect submission because its submission queue is full or it stopped; retry the connect on a live loop"
+
+/-- The pinned-connect refusal when the loop refuses a path connect submission. -/
+def connectPipeSubmissionRefusedMessage : String :=
+  "Io.connectPipePinned: the carrier loop refused the path connect submission because its submission queue is full or it stopped; retry the path connect on a live loop"
+
+/-- The pinned-connect refusal when the loop delivered a mismatched completion. -/
+def connectPinnedMismatchedCompletionMessage (op : String) : String :=
+  s!"{op}: the loop delivered a mismatched completion for the connect; no connection was produced; retry the connect on a live loop"
+
 /-- **One pinned filesystem-path connect attempt.**
 
 With an owner-stop capability the caller's continuation is settled through one registration made before the
@@ -5976,8 +6013,8 @@ took its registrations, so the attempt settles closed on its own (owner) thread.
 settles on the owner thread and retires the registration; no await has registered a waiter yet, so the closed
 item cannot call the continuation a second time.
 
-The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the established
-owning-carrier error before any loop, ticket or native submission, and no fallback route is consulted. The loop
+The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the
+missing-owner-capability error before any loop, ticket or native submission, and no fallback route is consulted. The loop
 is the calling thread's own carrier loop; a thread with no loop is refused and the default context is never used
 for a pinned path connect.
 
@@ -6007,37 +6044,35 @@ private def connectPipePinnedAttempt (path : ByteArray) (timeoutMs : UInt32) :
           | some true, some (token, index) => pure (token, index, wake, stopCap)
           | some false, _ =>
               -- A recorded identity names a lane other than the settlement capability: refuse.
-              k (.error (.userError
-                "Io.connectPipePinned: the recorded current identity names a different lane than the settlement capability")) ctx
+              k (.error (.userError (connectPinnedLaneMismatchMessage "Io.connectPipePinned"))) ctx
               return
           | _, _ =>
               -- No recorded current identity (or an identity/lane pair that cannot both be true): a pinned
               -- connect requires the identity to name its lane, and the writable worker index is never read as
               -- a substitute.
-              k (.error (.userError
-                "Io.connectPipePinned: a pinned connect requires a recorded current lane identity")) ctx
+              k (.error (.userError (connectPinnedNoLaneIdentityMessage "Io.connectPipePinned"))) ctx
               return
       | _, _ =>
           -- A pinned connect is settled and delivered through the connecting step's owner lane. A step without
           -- that capability (synthetic or unbound) is refused here, before any loop, ticket or native
           -- submission, rather than falling back to a route that cannot settle the attempt.
-          k (.error (.userError "Io.connectPipePinned: a pinned connect requires an owning carrier")) ctx
+          k (.error (.userError (connectPinnedNoOwnerMessage "Io.connectPipePinned"))) ctx
           return
     -- The native loop is the calling thread's own carrier loop, so with an identity present that thread is the
     -- lane the identity names and the selector itself reads no writable worker index; a thread with no loop is
     -- refused below and the default context is never used for a pinned connect.
     let (table, loopCtx) ← clientLoopForCaller
     if loopCtx == 0 then
-      k (.error (.userError "Io.connectPipePinned: a pinned connect requires an owning carrier loop")) ctx
+      k (.error (.userError (connectPinnedNoLoopMessage "Io.connectPipePinned"))) ctx
       return
     let token ← connectNext.modifyGet fun n => (n, n + 1)
     if token == 0 then
-      k (.error (.userError "Io.connectPipePinned: the connect-token space is exhausted")) ctx
+      k (.error (.userError (connectPinnedNoTokenMessage "Io.connectPipePinned"))) ctx
       return
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
-          k (.error (.userError "Io.connectPipePinned: the registration-ticket space is exhausted")) ctx
+          k (.error (.userError (connectPinnedNoTicketMessage "Io.connectPipePinned"))) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     -- The one-shot owner settlement is registered before the parked entry or the native submission exists:
@@ -6078,7 +6113,7 @@ private def connectPipePinnedAttempt (path : ByteArray) (timeoutMs : UInt32) :
         -- yet, so the closed item can never call the continuation; retiring the registration and reporting
         -- here settles it exactly once.
         Sched.Executor.OwnerStop.cancel stopCap stopId
-        k (.error (.userError "Io.connectPipePinned: the loop refused a path connect submission")) ctx
+        k (.error (.userError connectPipeSubmissionRefusedMessage)) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => do
@@ -6097,7 +6132,7 @@ private def connectPipePinnedAttempt (path : ByteArray) (timeoutMs : UInt32) :
                     (some stopCap)
                   pure (.ok (.ok (c, execToken, owner)))
               | .ok (.connectFailure st)  => pure (.ok (.error st))
-              | .ok _                     => pure (.error (.userError "Io.connectPipePinned: the loop delivered a mismatched completion"))
+              | .ok _                     => pure (.error (.userError (connectPinnedMismatchedCompletionMessage "Io.connectPipePinned")))
               | .error e                  => pure (.error e)
             k out ctx') ctx⟩
 
@@ -6204,8 +6239,8 @@ took its registrations, so the attempt settles closed on its own (owner) thread.
 settles on the owner thread and retires the registration; no await has registered a waiter yet, so the closed
 item cannot call the continuation a second time.
 
-The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the established
-owning-carrier error before any loop, ticket or native submission, and no fallback route is consulted.
+The capability is part of the preflight: a step without `Ctx.ownerStop` is refused with the
+missing-owner-capability error before any loop, ticket or native submission, and no fallback route is consulted.
 
 The returned connection records the native context, has its delivery route published before this returns, and
 travels beside the owner identity its handle's operations compare against — the executor's opaque token and the
@@ -6233,37 +6268,35 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
           | some true, some (token, index) => pure (token, index, wake, stopCap)
           | some false, _ =>
               -- A recorded identity names a lane other than the settlement capability: refuse.
-              k (.error (.userError
-                "Io.connect: the recorded current identity names a different lane than the settlement capability")) ctx
+              k (.error (.userError (connectPinnedLaneMismatchMessage "Io.connect"))) ctx
               return
           | _, _ =>
               -- No recorded current identity (or an identity/lane pair that cannot both be true): a pinned
               -- connect requires the identity to name its lane, and the writable worker index is never read as
               -- a substitute.
-              k (.error (.userError
-                "Io.connect: a pinned connect requires a recorded current lane identity")) ctx
+              k (.error (.userError (connectPinnedNoLaneIdentityMessage "Io.connect"))) ctx
               return
       | _, _ =>
           -- A pinned connect is settled and delivered through the connecting step's owner lane. A step without
           -- that capability (synthetic or unbound) is refused here, before any loop, ticket or native
           -- submission, rather than falling back to a route that cannot settle the attempt.
-          k (.error (.userError "Io.connect: a pinned connect requires an owning carrier")) ctx
+          k (.error (.userError (connectPinnedNoOwnerMessage "Io.connect"))) ctx
           return
     -- The native loop is the calling thread's own carrier loop, so with an identity present that thread is the
     -- lane the identity names and the selector itself reads no writable worker index; a thread with no loop is
     -- refused below and the default context is never used for a pinned connect.
     let (table, loopCtx) ← clientLoopForCaller
     if loopCtx == 0 then
-      k (.error (.userError "Io.connect: a pinned connect requires an owning carrier loop")) ctx
+      k (.error (.userError (connectPinnedNoLoopMessage "Io.connect"))) ctx
       return
     let token ← connectNext.modifyGet fun n => (n, n + 1)
     if token == 0 then
-      k (.error (.userError "Io.connect: the connect-token space is exhausted")) ctx
+      k (.error (.userError (connectPinnedNoTokenMessage "Io.connect"))) ctx
       return
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
-          k (.error (.userError "Io.connect: the registration-ticket space is exhausted")) ctx
+          k (.error (.userError (connectPinnedNoTicketMessage "Io.connect"))) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
     -- The one-shot owner settlement is registered before the parked entry or the native submission exists:
@@ -6312,7 +6345,7 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
         -- yet, so the closed item can never call the continuation; retiring the registration and reporting
         -- here settles it exactly once.
         Sched.Executor.OwnerStop.cancel stopCap stopId
-        k (.error (.userError "Io.connect: the loop refused a connect submission")) ctx
+        k (.error (.userError connectSubmissionRefusedMessage)) ctx
       else
         (Task.Async.await (show Task.Task (Except IO.Error Result) from ⟨cell, ctx.cancel⟩)).step
           (fun r ctx' => do
@@ -6331,7 +6364,7 @@ private def connectPinnedAttempt (addr : Std.Net.SocketAddress) (timeoutMs : UIn
                     (some stopCap)
                   pure (.ok (.ok (c, execToken, owner)))
               | .ok (.connectFailure st)  => pure (.ok (.error st))
-              | .ok _                     => pure (.error (.userError "Io.connect: the loop delivered a mismatched completion"))
+              | .ok _                     => pure (.error (.userError (connectPinnedMismatchedCompletionMessage "Io.connect")))
               | .error e                  => pure (.error e)
             k out ctx') ctx⟩
 
@@ -8529,11 +8562,39 @@ def processSpawn (file : String) (args : Array String) (cwd : String)
                   "Io.Process.spawn: the loop delivered a mismatched completion")) ctx'
             | .error e => k (.error e) ctx') ctx⟩
 
+/-- The pinned-spawn refusal for a step missing the owner-wake or owner-stop capability. -/
+def spawnPinnedNoOwnerMessage : String :=
+  "Process.spawnPinned: pinned spawn requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+
+/-- The pinned-spawn refusal when the recorded firing identity names a different lane than `Ctx.ownerStop`. -/
+def spawnPinnedLaneMismatchMessage : String :=
+  "Process.spawnPinned: pinned spawn requires the recorded current firing identity to name the same lane as Ctx.ownerStop; the identity names another lane; run the spawn on the lane whose Ctx.ownerStop the step carries"
+
+/-- The pinned-spawn refusal when the step carries no recorded current lane identity. -/
+def spawnPinnedNoLaneIdentityMessage : String :=
+  "Process.spawnPinned: pinned spawn requires a recorded current lane identity from Ctx.currentOwnerLane?; the step carries none; call it from a runtime step on an executor lane instead of a synthetic context"
+
+/-- The pinned-spawn refusal when the calling thread owns no registered carrier loop. -/
+def spawnPinnedNoLoopMessage : String :=
+  "Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn"
+
+/-- The pinned-spawn refusal when the 32-bit spawn-token space is exhausted. -/
+def spawnPinnedNoTokenMessage : String :=
+  "Process.spawnPinned: no spawn token could be minted because the 32-bit spawn-token space is exhausted; wait for in-flight spawns to settle before retrying"
+
+/-- The pinned-spawn refusal when the 64-bit registration-ticket space is exhausted. -/
+def spawnPinnedNoTicketMessage : String :=
+  "Process.spawnPinned: no registration ticket could be minted because the 64-bit registration-ticket space is exhausted; wait for in-flight operations to settle before retrying"
+
+/-- The pinned-spawn refusal when the loop delivered a mismatched completion. -/
+def spawnPinnedMismatchedCompletionMessage : String :=
+  "Process.spawnPinned: the loop delivered a mismatched completion; no process handle was produced; retry the spawn on a live loop"
+
 /-- **Launch one child process pinned to the calling step's owner lane.** The launch requires the step's
 owner-route capability: the step must carry `Ctx.ownerWake?` and `Ctx.ownerStop`, and its current firing
 identity must match the settlement capability's lane (`Ctx.matchesCurrentOwnerStop = some true`,
 `Ctx.currentOwnerLane? = some (token, index)`); a step without that capability is refused with the
-owning-carrier precondition. A pinned spawn has no default context, so a thread with no carrier loop is
+missing-owner-capability precondition. A pinned spawn has no default context, so a thread with no carrier loop is
 refused too. The spawn token, ticket, `ProcessWaits`, `Task.Join` cell, table critical section with
 `pendingSpawns` and native `npUvCtxProcessSpawnT` are the unpinned launch machinery; only the parking, the
 stdio connections and their delivery routes are pinned.
@@ -8560,19 +8621,17 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
           match laneMatch, ctx.currentOwnerLane? with
           | some true, some (token, index) => pure (token, index, wake, stopCap)
           | some false, _ =>
-              k (.error (.userError
-                "Process.spawnPinned: the recorded current identity names a different lane than the settlement capability")) ctx
+              k (.error (.userError spawnPinnedLaneMismatchMessage)) ctx
               return
           | _, _ =>
-              k (.error (.userError
-                "Process.spawnPinned: a pinned spawn requires a recorded current lane identity")) ctx
+              k (.error (.userError spawnPinnedNoLaneIdentityMessage)) ctx
               return
       | _, _ =>
-          k (.error (.userError "Process.spawnPinned: a pinned spawn requires an owning carrier")) ctx
+          k (.error (.userError spawnPinnedNoOwnerMessage)) ctx
           return
     match ← currentCarrierLoop? with
     | none =>
-        k (.error (.userError "Process.spawnPinned: a pinned spawn requires an owning carrier loop")) ctx
+        k (.error (.userError spawnPinnedNoLoopMessage)) ctx
         return
     | some _ => pure ()
     let (table, loopCtx) ← clientLoopForCaller
@@ -8580,12 +8639,12 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
     let token ← match ← freshProcessToken with
       | some t => pure t
       | none =>
-          k (.error (.userError "Process.spawnPinned: the spawn-token space is exhausted")) ctx
+          k (.error (.userError spawnPinnedNoTokenMessage)) ctx
           return
     let ticket ← match ← freshTicket with
       | some t => pure t
       | none =>
-          k (.error (.userError "Process.spawnPinned: the registration-ticket space is exhausted")) ctx
+          k (.error (.userError spawnPinnedNoTicketMessage)) ctx
           return
     let waits ← ProcessWaits.newPinned wake
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
@@ -8684,8 +8743,7 @@ def processSpawnPinned (file : String) (args : Array String) (cwd : String)
                         k (.error e) ctx'
             | .ok (.spawnFailed status) => k (.ok (.error (status, file))) ctx'
             | .ok _ =>
-                k (.error (.userError
-                  "Process.spawnPinned: the loop delivered a mismatched completion")) ctx'
+                k (.error (.userError spawnPinnedMismatchedCompletionMessage)) ctx'
             | .error e => k (.error e) ctx') ctx⟩
 
 /-- The affinity no-carrier refusal voice for self-stdio adoption. Byte-identical to `affinityNoCarrierMessage`

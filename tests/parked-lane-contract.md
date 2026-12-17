@@ -383,10 +383,10 @@ item 1 to `hP`, waits for the step to signal it is at the await, releases the wo
   read-admission `.busy` and not an owner refusal). No bytes were delivered to the second read (its record is
   the typed refusal, not data).
 - Captured-route owner checks on `PinnedClient`: the worker-1 actor is refused with `foreignWorkerKind=io`,
-  `foreignWorkerDetail=PinnedClient: operation is not on its owning carrier`, `foreignWorkerOwnerRefusal=yes`;
+  `foreignWorkerDetail=PinnedClient.recv?: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane`, `foreignWorkerOwnerRefusal=yes`;
   parsed `foreignWorkerTid` equals `worker1CarrierTid`, `foreignWorkerCarrierMatch=yes`, and
   `worker1CarrierTid != ownerTid`. The `e2` worker-0 actor is refused with `foreignExecKind=io`,
-  `foreignExecDetail=PinnedClient: operation is not on its owning carrier`, `foreignExecOwnerRefusal=yes`;
+  `foreignExecDetail=PinnedClient.recv?: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane`, `foreignExecOwnerRefusal=yes`;
   parsed `foreignExecTid` equals `foreignExecCarrierTid`, `foreignExecCarrierMatch=yes`. The owner-lane reads
   above succeeded with the peer's bytes as the affirmative control.
 - Task-entry `ParkedLane.attach` refusals are typed and name the verb: `unboundAttachKind=userError`,

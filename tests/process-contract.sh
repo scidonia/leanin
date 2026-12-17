@@ -1100,7 +1100,7 @@ pp1() {
   bound_field res result "$rec" "PP1 no-capability refusal"
   bound_field message message "$rec" "PP1 no-capability refusal"
   [ "$res" = refused ] || then_failed "PP1: the no-capability attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop" ] ||
     then_failed "PP1: the no-capability refusal wording was [$message]"
 
   rec="$(single_line "$out" "process|spawn|route=pinned|case=no-carrier-loop|" PP1)"
@@ -1109,7 +1109,7 @@ pp1() {
   bound_field res result "$rec" "PP1 no-carrier-loop refusal"
   bound_field message message "$rec" "PP1 no-carrier-loop refusal"
   [ "$res" = refused ] || then_failed "PP1: the no-carrier-loop attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier loop" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn" ] ||
     then_failed "PP1: the no-carrier-loop refusal wording was [$message]"
 
   rec="$(single_line "$out" "process|pump|case=no-carrier-loop|" PP1)"
@@ -2165,7 +2165,7 @@ ss4() {
   bound_field message message "$rec" "SS4 no-carrier-loop refusal"
   [ "$res" = refused ] ||
     then_failed "SS4: the loop-less pinned attempt was not refused: $rec"
-  [ "$message" = "Process.spawnPinned: a pinned spawn requires an owning carrier loop" ] ||
+  [ "$message" = "Process.spawnPinned: pinned spawn requires the calling thread's registered carrier loop; the thread owns none; run it inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn" ] ||
     then_failed "SS4: the loop-less refusal wording was [$message]"
 
   ctrl_spawns="$(ss4_spawn_records "$out" body)"
