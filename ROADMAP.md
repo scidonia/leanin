@@ -392,6 +392,33 @@ and no automated benchmark cadence is introduced.
         "effect-naming, lane-integration, machine-await and census gates remain green"
       ],
       "commit": "machine: lower ready select/channel/sync fast paths"
+    },
+    {
+      "id": "R228",
+      "title": "C218 runtime-contract/model remediation (#228)",
+      "outcome": "The C218 contract and Lean protocol model are repaired so they can serve as the cleanroom target: commitment and notification outcomes are separated and payloads remain identified across wakeFailed/refusal paths; owner admission/wake refusal, detached notices and re-park generations are modeled; the actual SPSC arm protocol and both directions of slot reuse/admission/destroy are specified; the I/O capability seam has identity-keyed submission/completion histories, cancellation and buffer-lifetime rules; ownership ledgers/lifetimes, callback/allocation negative guards, trace-level monotonicity/capacity/mutex/refusal claims, split trusted-base assumptions and the eight refinement obligations gain real propositions and a trace-refinement criterion. Regression witnesses and LL4 identity/order mutations pin the repaired gaps, and one capacity-one channel end-to-end slice plus a two-token cancel/close slice are recorded; native refinement remains explicitly undischarged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/design/13-runtime-contract.md",
+        "LeanIn/Model/RuntimeContract.lean",
+        "tests/lower-layer-contract.md",
+        "tests/lower-layer-contract.sh",
+        "docs/primitive-theory.md",
+        "docs/proof-strategy.md",
+        "docs/decisions.md"
+      ],
+      "overlap": "advisory",
+      "order": 6,
+      "overlapNote": "Shares docs/decisions.md with M227 under advisory merge; contract/model/test paths are otherwise disjoint from running B222 and M227.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "regression witnesses for strict ownerless park, commit-then-strict-refusal, two wakeFailed cases, zero-reference retain, locked allocation and duplicate token completion",
+        "commit/notification, owner admission/wake, arm protocol and slot reuse, ownership lifetime/credit, callback/allocation and I/O identity-history gaps repaired in contract/model",
+        "LL4 extended with quantified transition properties, positive reachability of premises and identity/ordering mutations; LL1-LL5 and base checks green",
+        "capacity-one channel two-receiver/owner-stop/close slice and two-token cancel/close slice recorded; trusted-base/obligation split and trace-refinement criterion recorded; native refinement obligations remain undischarged"
+      ],
+      "commit": "contract: repair runtime model and lower-layer obligations"
     }
   ]
 }
