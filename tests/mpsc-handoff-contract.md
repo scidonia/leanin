@@ -20,8 +20,13 @@ in-flight accounting, finish/phase/drain-settled observations, destroy release o
 finish-after-destroy blocked until an outstanding in-flight batch is settled. MH5 compiles the same public
 module together with a temporary native probe payload class generated
 under the fixture's temporary directory; the probe observes only a payload's own tag, MT flag, reference count,
-and finalizer count, never a `SlotTable` internal. No scenario reads source text, a private field, or a native
-pointer, and no scenario reaches a network service, a language model, or a live clock.
+and finalizer count, never a `SlotTable` internal. MH6 is the preservation control: a compiled Lean consumer
+importing only `LeanIn.Runtime.Net` and `LeanIn.Task.Sync` exercises `ParkedLane.Home` and `Task.Sync.Channel`
+at their public boundary on the base and final trees. MHB1 drives `tests/mpsc-handoff/bench.sh`, strictly
+validates and forwards the paired `BENCH-RECORD` rows for the six canonical arms and repeats, and prints the
+benchmark summary. No scenario reads source text, a private field, or a native pointer, and no scenario reaches
+a network service, a language model, or a live clock; the benchmark reads `IO.monoNanosNow` only for its
+measurements and never asserts a timing threshold.
 
 ## Command
 
@@ -33,6 +38,8 @@ nix develop -c bash tests/mpsc-handoff-contract.sh MH2
 nix develop -c bash tests/mpsc-handoff-contract.sh MH3
 nix develop -c bash tests/mpsc-handoff-contract.sh MH4
 nix develop -c bash tests/mpsc-handoff-contract.sh MH5
+nix develop -c bash tests/mpsc-handoff-contract.sh MH6
+nix develop -c bash tests/mpsc-handoff-contract.sh MHB1
 nix develop -c bash tests/mpsc-handoff-contract.sh base
 nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
 nix develop -c bash tests/mpsc-handoff-contract.sh base-i3
@@ -46,24 +53,31 @@ links it with
 lake env leanc -o <exe> <caller.c> [probe.o] -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_common -lpinned_cell -lnetuv -luv
 ```
 
-`lane_handoff_mpsc` precedes `lane_handoff_common` on the link line. MH5 compiles the probe with
-`cc -c -O2 -I"$(lean --print-prefix)/include"` and links its object into the temporary caller. The temporary
-Lean caller, the temporary native probe source and object, and every log live under a `mktemp -d` directory
-removed on exit; no tracked file is written outside the two contract files. Each invocation runs one caller once
-and does not run the wider suite.
+`lane_handoff_mpsc` precedes `lane_handoff_common` on the link line; on a tree whose candidate Mpsc sources are
+absent the fixture builds the existing targets and links the MH6 caller without `-llane_handoff_mpsc`. MH5
+compiles the probe with `cc -c -O2 -I"$(lean --print-prefix)/include"` and links its object into the temporary
+caller. MHB1 invokes `bash tests/mpsc-handoff/bench.sh` once with the default knobs and validates its
+`6*3` rows (the driver itself compiles a temporary Lean benchmark driver under its own `mktemp -d`). The
+temporary Lean caller, the temporary native probe source and object, and every log live under a `mktemp -d`
+directory removed on exit; no tracked file is written outside the contract files and fixture directory. Each
+invocation runs one caller or the one benchmark and does not run the wider suite.
 
 ### Base absence observations
 
 When `LeanIn/Runtime/LaneHandoff/Mpsc.lean` or `c/lane_handoff_mpsc.c` is absent, for example on the base
 revision `76c0340` in an isolated throwaway copy, the fixture runs the full-absence base observation instead of
-a scenario for the `base`, `MH1`, and `MH5` selectors. The selector `base` is accepted for this mode; `MH1` and
-`MH5` also keep the observation mode when the candidate sources are absent. `MH2` and `MH3` do not use this
-full-absence mode; they observe the post-I1 base with `base-i2` below. The fixture builds `LeanIn:static`,
-`netuv`, `pinned_cell`, and `lane_handoff_common`, runs the compile and file/grep detectors described in the
-base-observation roles, prints the separate `mh|role=...` records, and exits `3`. A check that the candidate
-sources are present but report absent, or that the existing-module control fails, is a setup failure (exit `2`),
-never a scenario result. In an archive copy without `.git`, set `MH_BASE_COMMIT` to the revision being observed;
-otherwise the fixture reads `git rev-parse HEAD`.
+a scenario for the `base`, `MH1`, `MH5`, and `MHB1` selectors. The selector `base` is accepted for this mode;
+`MH1`, `MH5`, and `MHB1` also keep the observation mode when the candidate sources are absent, and role 1 also
+checks that `tests/mpsc-handoff/bench.sh` and `tests/mpsc-handoff/bench.md` are absent (`benchShPresent=0`,
+`benchMdPresent=0`). `MH6` does **not** use the full-absence mode: on a tree with candidate sources absent it
+builds the existing targets (`LeanIn:static netuv pinned_cell lane_handoff_common`), links the MH6 preservation
+caller without `-llane_handoff_mpsc`, runs it, and exits `0`/`1`/`2` on its unchanged-behaviour record. `MH2`,
+`MH3`, and `MH4` are setup errors on a source-absent tree; they require `base-i2`/`base-i3` below. The fixture
+builds `LeanIn:static`, `netuv`, `pinned_cell`, and `lane_handoff_common`, runs the compile and file/grep
+detectors described in the base-observation roles, prints the separate `mh|role=...` records, and exits `3`. A
+check that the candidate sources are present but report absent, or that the existing-module control fails, is a
+setup failure (exit `2`), never a scenario result. In an archive copy without `.git`, set `MH_BASE_COMMIT` to the
+revision being observed; otherwise the fixture reads `git rev-parse HEAD`.
 
 When the post-I1 candidate sources are present but the I2 additions are absent, for example on the post-I1
 commit `c005f8d` in an isolated throwaway copy, run the separate selector `base-i2`. It records the MH2/MH3
@@ -85,7 +99,9 @@ named roles, prints the three `stage=post-i2` role records, and exits `3`. Run i
 the isolated archive with `MH_BASE_COMMIT` naming the observed post-I2 revision.
 
 The fixture never stages a cut or manufactures a failure. An absent boundary is reported by the base absence
-observation and its contract is accepted only when the same contract runs green on the final bytes.
+observation and its contract is accepted only when the same contract runs green on the final bytes. When the
+candidate sources are present, `MH1`–`MH6` and `MHB1` dispatch normally, and the base selectors are setup errors
+unless run on their named isolated base trees (`base-i2` at `c005f8d`, `base-i3` at `e18424d`).
 
 ## Exit status
 
@@ -94,7 +110,7 @@ observation and its contract is accepted only when the same contract runs green 
 | `0` | every relation of the selected scenario holds |
 | `1` | the selected scenario's own `Then` relation does not hold |
 | `2` | a setup failure before the scenario's `Then`: the library, archive, caller, or probe did not build, compile, or link; the caller exited nonzero; a record is absent, repeated, or malformed; a staged premise or same-run positive control did not hold; or the watchdog expired |
-| `3` | a base absence observation ran: for `base`/`MH1`/`MH5` on a tree whose candidate sources are absent, the `76c0340` absence-evidence, detector-validity-control, and equivalent-exposure-check records are printed; for `base-i2` on the post-I1 surface, the three `stage=post-i1` role records are printed; for `base-i3` on the post-I2 surface, the three `stage=post-i2` role records are printed. No scenario assertion is reported |
+| `3` | a base absence observation ran: for `base`/`MH1`/`MH5`/`MHB1` on a tree whose candidate sources are absent, the `76c0340` absence-evidence, detector-validity-control, and equivalent-exposure-check records are printed; for `base-i2` on the post-I1 surface, the three `stage=post-i1` role records are printed; for `base-i3` on the post-I2 surface, the three `stage=post-i2` role records are printed. No scenario assertion is reported |
 
 Exit `2` is never a check result: the run did not reach the scenario's own `Then`. A compile, link, run,
 watchdog, or positive-control failure is named as a setup failure and never reported as an assertion failure.
@@ -117,9 +133,10 @@ The base observation runs the same detectors in two separately named roles, plus
 - **Absence evidence (role 1).** The compile detector (`lake env lean --stdin -c` on a temporary caller
   containing `import LeanIn.Runtime.LaneHandoff.Mpsc` and `import LeanIn.Runtime.LaneHandoff.MpscControl`) is
   refused because the modules are absent; the file detector finds `LeanIn/Runtime/LaneHandoff/Mpsc.lean`,
-  `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, and `c/lane_handoff_mpsc.c` absent; `grep` over `LeanIn/` and
-  `c/` finds zero matches for `LaneHandoff.Mpsc`, `MpscControl`, and `np_lane_mpsc_`; and `lakefile.lean` has no
-  `lane_handoff_mpsc` target.
+  `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, and `c/lane_handoff_mpsc.c` absent and
+  `tests/mpsc-handoff/bench.sh` and `tests/mpsc-handoff/bench.md` absent (`benchShPresent=0`,
+  `benchMdPresent=0`); `grep` over `LeanIn/` and `c/` finds zero matches for `LaneHandoff.Mpsc`, `MpscControl`,
+  and `np_lane_mpsc_`; and `lakefile.lean` has no `lane_handoff_mpsc` target.
 - **Detector-validity control (role 2).** The same compile detector compiles a temporary caller importing
   `LeanIn.Runtime.LaneHandoff.Core`, `LeanIn.Runtime.PinnedCell`, and `LeanIn.Runtime.Net`; the same file
   detector finds `Core.lean`, `c/lane_handoff_common.c`, and `PinnedCell.lean`; the same grep finds
@@ -571,3 +588,102 @@ mh|scenario=MH5|controlTag=900|controlMt=0|finalizedBeforeControl=...|finalizedA
 `lane_handoff_common`; equivalent-exposure check over `ParkedLane.Home`/`Ticket`, `Task.Sync.Channel`,
 `PinnedCell`, `Core.WakeTarget`, and `Task.Ctx.ownerWake?` finding no equivalent ticketless bounded MPSC
 dispatch with a control lane and strict owner wake.
+
+### MH6 — `ParkedLane.Home` and `Task.Sync.Channel` unchanged
+
+**Actor.** A compiled Lean consumer importing only `LeanIn.Runtime.Net` and `LeanIn.Task.Sync` (no
+`Mpsc`, `MpscControl`, or `Core` import).
+
+**Boundary.** The public `Task.Sync.Channel.new`/`trySend`/`tryRecv`/`close` and
+`ParkedLane.Home.new`/`tryOffer`/`close` operations, with no Mpsc surface involved.
+
+**Given.** `home <- ParkedLane.Home.new 2`; `ch <- Task.Sync.Channel.new Nat 1`; the no-push route
+`fun _ => pure ()`.
+
+**When.** In one caller run: `home.tryOffer 5`; `home.close`; `home.tryOffer 6`; `ch.trySend 5 noPush`;
+`ch.tryRecv noPush`; `ch.tryRecv noPush` (empty); `ch.close`; `ch.trySend 6 noPush`; `ch.tryRecv noPush`.
+
+**Then.** Parse the one record and assert `homeOffer1=offered`, `homeOffer2=closed`, `channelSend=sent`,
+`channelRecvClass=value`, `channelRecvValue=5`, `channelRecvEmpty=empty`, `channelSendClosed=closed`,
+`channelRecvClosed=closed` — the same outcomes as HCORE C5. Values are bound to their named record fields and
+enumerated before the exact comparison.
+
+**Why.** The MPSC work must leave the existing public `ParkedLane.Home` mailbox/ticket/lane behaviour and
+`Task.Sync.Channel` bounded send/recv/close behaviour unchanged.
+
+**Base observation and classification.** `focused alternative`: the boundary exists at base `76c0340` and is
+already green; the criterion asserts preservation of existing semantics, so no pre-fix failure is possible or
+meaningful, and there is no scenario red. The focused check is this same pinned scenario run green against an
+isolated `76c0340` archive (fixture bytes copied in; source unchanged, existing targets built, caller linked
+without `-llane_handoff_mpsc`) and against the final tree. On a candidate-present tree the same caller runs with
+the candidate archive linked.
+
+**Mock shape.** None.
+
+**Expected record.**
+
+```text
+mh|scenario=MH6|homeOffer1=offered|homeOffer2=closed|channelSend=sent|channelRecvClass=value|channelRecvValue=5|channelRecvEmpty=empty|channelSendClosed=closed|channelRecvClosed=closed|done=1
+```
+
+### MHB1 — MPSC dispatch versus Channel/Home connection-dispatch benchmark
+
+**Actor.** `tests/mpsc-handoff/bench.sh`, which compiles a temporary Lean driver once under `mktemp -d` using
+only public APIs and runs one child process per arm.
+
+**Boundary.** Public `Mpsc`/`MpscControl`, `Task.Sync.Channel`, `ParkedLane.Home`/`ParkedLane.attach`/
+`Ticket.await`, `Runtime.runFresh` on a two-worker executor (owner on worker 0, shared producers on carrier 1),
+`Runtime.spawnShared`, and `IO.monoNanosNow` measurement sampling.
+
+**Given.** Default knobs `MHB_PRODUCERS=4`, `MHB_ITEMS=1000` per producer (total items `4000`),
+`MHB_REPEATS=3`, `MHB_CAPACITY_PARK=4`; hot capacity is the total item count (`4000`). Each producer submits
+identified `(producer, seq, payload)` records `seq=1..K` in order. One invocation runs repeats `1..R` × six arms
+interleaved in canonical order: `mpsc-hot`, `channel-hot`, `home-hot`, `mpsc-park`, `channel-park`, `home-park`.
+
+**When.** Each arm child prints one `bench|...` row and exits `0` only if every item was dispatched/completed
+once with per-producer FIFO verified; `mpsc-hot` uses large capacity with no owner route attached or armed,
+`mpsc-park` uses capacity 4 with `tryOffer`→blocking `offer` and a counting wrapper around the real
+`WakeTarget.ofCtx` owner push with `awaitOwner`/`MpscControl.turn` draining, Channel arms use
+`trySend`→blocking `send` on full and `tryRecv`/`recv`, and Home arms use `tryOffer`→blocking `offer` on full
+with `ParkedLane.attach` lane verification and `Ticket.await` ticket completion. The fixture invokes
+`bash tests/mpsc-handoff/bench.sh` once with those default knobs, captures all `6*3` raw rows, strictly parses
+the required prefix and optional fields in the exact order, validates them, forwards the raw rows to stdout, and
+prints the summary line.
+
+**Then.** Row fields, exact order: required prefix
+`bench|protocol=1|repeat=<R>|scenario=mpsc-dispatch|mode=cps|iterations=<totalItems>|wallNs=<N>|nsPerOp=<N>|processWallMs=<N>|processCpuUserMs=<N>|processCpuSysMs=<N>|processCpuMs=<N>|cores=<N>|pinning=<list>|commit=<sha>|kernel=<release>|cpuPlatform=<model>|loadBefore=<1/5/15>|loadAfter=<1/5/15>`,
+then optional fields exactly
+`arm=<arm>|workers=2|producers=<P>|itemsPerProducer=<K>|capacity=<C>|dispatched=<P*K>|completed=<P*K>|verified=1|fifo=per-producer|slowPathEntries=<N>|wakePushes=<N>|wakeRefusals=<N>|samples=<P*K>|p50Ns=<N>|p99Ns=<N>|p999Ns=<N>`.
+Assert `protocol=1`, `scenario=mpsc-dispatch`, `mode=cps`, arm/repeat/knob order and values,
+`dispatched=completed=iterations`, `verified=1`, `fifo=per-producer`, `samples=iterations`,
+`nsPerOp=floor(wallNs/iterations)`, `processCpuMs=processCpuUserMs+processCpuSysMs`, `cores>=1`,
+`p50Ns<=p99Ns<=p999Ns`, `wakeRefusals=0`, hot arms `slowPathEntries=0`, and `mpsc-hot` `wakePushes=0`. Park arms
+do not assert timing or a positive slow-path count, and no timing threshold is asserted anywhere. Required
+fields, optional field semantics, arm shapes, measurement boundaries, and limits are documented in
+`tests/mpsc-handoff/bench.md`; measured rows and numbers are reported in the run report/journal, not here.
+
+**Why.** A paired, interleaved invocation must compare MPSC connection-dispatch handoff against the Channel and
+Home baselines on the same shape, separate hot from slow/park paths, and verify every item exactly once in
+per-producer FIFO order without claiming a speedup from unpaired or host-dependent readings.
+
+**Base observation and classification.** `new surface` at `76c0340`: at that revision `Mpsc.lean`,
+`MpscControl.lean`, `c/lane_handoff_mpsc.c`, the `lane_handoff_mpsc` target, and the
+`tests/mpsc-handoff/bench.sh`/`bench.md` driver files are absent, so no MPSC dispatch arm exists under any name;
+role 1 records the full-absence observation (including `benchShPresent=0`/`benchMdPresent=0`), role 2 records
+the Core/PinnedCell/Net/Channel/Home detector control, and the equivalent-exposure check notes the existing
+`perfDispatch`/`perfWorkloads` Channel/Home shapes carry no MPSC arm. On a tree with candidate sources absent
+selector `MHB1` runs that full-absence observation and exits `3`. On the candidate-present tree `MHB1` runs the
+benchmark, verifies its rows, prints the summary, and exits `0`. The driver prints only rows (no timing
+assertion); the fixture exits `2` on setup/malformed/absent/repeated records and `1` on a row relation failure.
+A `bench.sh` verification failure (driver exit `1`) maps to an assertion failure (fixture exit `1`), while a
+`bench.sh` setup failure or structural record fault (driver exit `2`), an unexpected exit status, or the host
+watchdog is a setup failure (fixture exit `2`).
+
+**Mock shape.** None; the only fake is the benchmark's counting wrapper closure around the real captured owner
+push in `mpsc-park` (the shared fallback is never stored), and `mpsc-hot` attaches no owner route at all.
+
+**Expected summary.**
+
+```text
+mpsc-handoff-contract|MHB1|arms=6|repeats=3|verified=1|done=1
+```
