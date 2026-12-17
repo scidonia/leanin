@@ -11,12 +11,13 @@
 # ordering only and are never bounded or compared across rows.
 #
 # Usage, from the repository root:
-#   nix develop -c bash tests/lane-benchmark-contract.sh LB1      (also LB2-LB6)
-#   nix develop -c bash tests/lane-benchmark-contract.sh base-LB1 (also base-LB2-base-LB6)
+#   nix develop -c bash tests/lane-benchmark-contract.sh LB1      (also LB2-LB7)
+#   nix develop -c bash tests/lane-benchmark-contract.sh base-LB1 (also base-LB2-base-LB7)
 #
-# base-LB1..base-LB6 run in an isolated checkout of c893760 with this fixture copied in; each
-# emits three role records (absence-evidence, detector-validity-control, equivalent-exposure-check)
-# and exits 3 when all three hold.
+# base-LB1..base-LB6 run in an isolated checkout of c893760 with this fixture copied in; base-LB7
+# runs in an isolated checkout of 2e95c3a. Each base selector emits three role records
+# (absence-evidence, detector-validity-control, equivalent-exposure-check) and exits 3 when all
+# three hold.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable/helper, scratch or watchdog timeout);
@@ -35,9 +36,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  LB1 | LB2 | LB3 | LB4 | LB5 | LB6 | base-LB1 | base-LB2 | base-LB3 | base-LB4 | base-LB5 | base-LB6) ;;
+  LB1 | LB2 | LB3 | LB4 | LB5 | LB6 | LB7 | base-LB1 | base-LB2 | base-LB3 | base-LB4 | base-LB5 | base-LB6 | base-LB7) ;;
   *)
-    printf 'usage: %s LB1|LB2|LB3|LB4|LB5|LB6|base-LB1|base-LB2|base-LB3|base-LB4|base-LB5|base-LB6\n' "$0" >&2
+    printf 'usage: %s LB1|LB2|LB3|LB4|LB5|LB6|LB7|base-LB1|base-LB2|base-LB3|base-LB4|base-LB5|base-LB6|base-LB7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -76,6 +77,8 @@ then_failed() {
 lib_path="$repo_root/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 perf_bin="$repo_root/.lake/build/bin/perfDispatch"
 base_commit="c893760"
+campaign_commit_short="2e95c3a"
+campaign_commit_full="2e95c3a8859c3ba7c62f70b6897ef8422eeb8346"
 
 REQ_KEYS=(protocol repeat scenario mode iterations wallNs nsPerOp processWallMs processCpuUserMs processCpuSysMs processCpuMs cores pinning commit kernel cpuPlatform loadBefore loadAfter)
 HD_KEYS=(workers streams capacity burst arm path wakeMode tail dispatched completed samples p50Ns p99Ns p999Ns)
@@ -100,15 +103,19 @@ tokens() {
 }
 
 field() {
-  local rec="$1" key="$2" tok n=0 val=""
-  while IFS= read -r tok; do
+  local rec="$1" key="$2" rest tok n=0 val=""
+  rest="$rec"
+  while :; do
+    tok="${rest%%|*}"
     case "$tok" in
       "$key="*)
         n=$((n + 1))
         val="${tok#"$key="}"
         ;;
     esac
-  done < <(tokens "$rec")
+    if [ "$tok" = "$rest" ]; then break; fi
+    rest="${rest#*|}"
+  done
   [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
   printf '%s' "$val"
 }
@@ -1526,6 +1533,589 @@ EOF
   expect_driver_refusal "LB6 driver refusal unknown native-path" '--native-path/BENCH_DISPATCH_NATIVE_PATH' --scenario native-sync --native-path bogus --iterations "$iters"
 }
 
+# --- shared campaign artifact helpers (LB7 and base-LB7) -------------------------------------
+
+FIELD_VALUE=""
+fetch_field() {
+  local rec="$1" key="$2" rest tok n=0 val=""
+  rest="$rec"
+  while :; do
+    tok="${rest%%|*}"
+    case "$tok" in
+      "$key="*)
+        n=$((n + 1))
+        val="${tok#"$key="}"
+        ;;
+    esac
+    if [ "$tok" = "$rest" ]; then break; fi
+    rest="${rest#*|}"
+  done
+  if [ "$n" -ne 1 ] || [ -z "$val" ]; then
+    _err "missing, duplicate or empty field $key"
+    return 1
+  fi
+  FIELD_VALUE="$val"
+  return 0
+}
+
+is_power_two_num() {
+  local n=$((10#$1))
+  [ "$n" -gt 0 ] && [ $((n & (n - 1))) -eq 0 ]
+}
+
+check_int_range() {
+  local v="$1" lo="$2" hi="$3" label="$4" n
+  [[ "$v" =~ ^[0-9]+$ ]] || { _err "$label is not a nonnegative integer: $v"; return 1; }
+  n=$((10#$v))
+  if [ "$n" -lt "$lo" ] || [ "$n" -gt "$hi" ]; then
+    _err "$label=$v out of range $lo..$hi"
+    return 1
+  fi
+  return 0
+}
+
+load_nonblank() {
+  local file="$1" line
+  local -n _out="$2"
+  _out=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *[![:space:]]*) _out+=("$line") ;;
+    esac
+  done <"$file"
+}
+
+validate_campaign_line() {
+  local rec="$1" expected="$2" scenario mode iters repeat commit k
+  local w s cap burst disp comp samples arm path wake tail
+  local route handoff contention waiters family casev
+  scenario="$(field "$rec" scenario)" || { _err "missing, duplicate or empty field scenario"; return 1; }
+  [ "$scenario" = "$expected" ] || { _err "scenario=$scenario, expected $expected"; return 1; }
+  mode="$(field "$rec" mode)" || { _err "missing, duplicate or empty field mode"; return 1; }
+  iters="$(field "$rec" iterations)" || { _err "missing, duplicate or empty field iterations"; return 1; }
+  repeat="$(field "$rec" repeat)" || { _err "missing, duplicate or empty field repeat"; return 1; }
+  check_int_range "$iters" 1 1000000000 iterations || return 1
+  check_int_range "$repeat" 1 1000000000 repeat || return 1
+  case "$scenario" in
+    handoff-dispatch)
+      [ "$mode" = "cps" ] || { _err "handoff-dispatch mode=$mode, expected cps"; return 1; }
+      record_is "$rec" bench "${REQ_KEYS[@]}" "${HD_KEYS[@]}" || {
+        _err "handoff-dispatch line is not bench + required fields + handoff-dispatch optional chain in exact order"
+        return 1
+      }
+      ;;
+    handoff-matrix)
+      [ "$mode" = "cps" ] || { _err "handoff-matrix mode=$mode, expected cps"; return 1; }
+      record_is "$rec" bench "${REQ_KEYS[@]}" "${HM_KEYS[@]}" || {
+        _err "handoff-matrix line is not bench + required fields + handoff-matrix optional chain in exact order"
+        return 1
+      }
+      ;;
+    native-sync)
+      case "$mode" in
+        async | cps) ;;
+        *) _err "native-sync mode=$mode, expected async or cps"; return 1 ;;
+      esac
+      record_is "$rec" bench "${REQ_KEYS[@]}" "${NS_KEYS[@]}" || {
+        _err "native-sync line is not bench + required fields + native-sync optional chain in exact order"
+        return 1
+      }
+      ;;
+    *)
+      _err "unexpected campaign scenario '$scenario'"
+      return 1
+      ;;
+  esac
+  check_common "$rec" "$scenario" "$mode" "$iters" "$repeat" || return 1
+  commit="$(field "$rec" commit)" || { _err "missing, duplicate or empty field commit"; return 1; }
+  [ "$commit" = "$campaign_commit_full" ] || { _err "commit=$commit, expected $campaign_commit_full"; return 1; }
+
+  local iters_n=$((10#$iters))
+  case "$scenario" in
+    handoff-dispatch)
+      for k in workers streams capacity burst dispatched completed samples; do
+        check_numeric_field "$rec" "$k" || return 1
+      done
+      fetch_field "$rec" workers || return 1; w="$FIELD_VALUE"
+      fetch_field "$rec" streams || return 1; s="$FIELD_VALUE"
+      fetch_field "$rec" capacity || return 1; cap="$FIELD_VALUE"
+      fetch_field "$rec" burst || return 1; burst="$FIELD_VALUE"
+      fetch_field "$rec" dispatched || return 1; disp="$FIELD_VALUE"
+      fetch_field "$rec" completed || return 1; comp="$FIELD_VALUE"
+      fetch_field "$rec" samples || return 1; samples="$FIELD_VALUE"
+      fetch_field "$rec" arm || return 1; arm="$FIELD_VALUE"
+      fetch_field "$rec" path || return 1; path="$FIELD_VALUE"
+      fetch_field "$rec" wakeMode || return 1; wake="$FIELD_VALUE"
+      fetch_field "$rec" tail || return 1; tail="$FIELD_VALUE"
+      check_int_range "$w" 1 64 workers || return 1
+      check_int_range "$s" 1 "$iters_n" streams || return 1
+      check_int_range "$cap" 1 65536 capacity || return 1
+      check_int_range "$burst" 1 64 burst || return 1
+      local expected_items=$((iters_n * (10#$burst)))
+      [ "$((10#$disp))" -eq "$expected_items" ] || { _err "dispatched=$disp, expected iterations*burst=$expected_items"; return 1; }
+      [ "$((10#$comp))" -eq "$expected_items" ] || { _err "completed=$comp, expected iterations*burst=$expected_items"; return 1; }
+      [ "$((10#$samples))" -eq "$iters_n" ] || { _err "samples=$samples, expected iterations=$iters_n"; return 1; }
+      case "$arm" in spsc | mpsc | channel | home) ;; *) _err "invalid arm $arm"; return 1 ;; esac
+      case "$path" in public | ffi) ;; *) _err "invalid path $path"; return 1 ;; esac
+      case "$wake" in scheduler | native-poll | external | none) ;; *) _err "invalid wakeMode $wake"; return 1 ;; esac
+      case "$tail" in none | close | drain | cancel) ;; *) _err "invalid tail $tail"; return 1 ;; esac
+      case "$path" in
+        ffi)
+          if [ "$w" != 1 ] || [ "$s" != 1 ] || [ "$wake" != none ]; then
+            _err "ffi row must have workers=1, streams=1, wakeMode=none (got $w/$s/$wake)"
+            return 1
+          fi
+          [ "$arm" != home ] || { _err "ffi row arm home is unsupported"; return 1; }
+          ;;
+        public)
+          case "$wake" in scheduler | native-poll | external) ;; *) _err "public row wakeMode=$wake is unsupported"; return 1 ;; esac
+          ;;
+      esac
+      if [ "$arm" = "home" ]; then
+        [ "$wake" = "scheduler" ] || { _err "home arm requires scheduler wake, got $wake"; return 1; }
+        case "$tail" in none | close) ;; *) _err "home arm tail $tail is unsupported"; return 1 ;; esac
+      elif [ "$arm" = "spsc" ]; then
+        is_power_two_num "$cap" || { _err "spsc capacity $cap is not a power of two"; return 1; }
+      elif [ "$arm" = "mpsc" ] || [ "$arm" = "channel" ]; then
+        case "$tail" in none | close | drain) ;; *) _err "$arm arm tail $tail is unsupported"; return 1 ;; esac
+      fi
+      ;;
+    handoff-matrix)
+      for k in workers streams capacity burst contention dispatched completed samples; do
+        check_numeric_field "$rec" "$k" || return 1
+      done
+      fetch_field "$rec" workers || return 1; w="$FIELD_VALUE"
+      fetch_field "$rec" streams || return 1; s="$FIELD_VALUE"
+      fetch_field "$rec" capacity || return 1; cap="$FIELD_VALUE"
+      fetch_field "$rec" burst || return 1; burst="$FIELD_VALUE"
+      fetch_field "$rec" route || return 1; route="$FIELD_VALUE"
+      fetch_field "$rec" handoff || return 1; handoff="$FIELD_VALUE"
+      fetch_field "$rec" contention || return 1; contention="$FIELD_VALUE"
+      fetch_field "$rec" tail || return 1; tail="$FIELD_VALUE"
+      fetch_field "$rec" dispatched || return 1; disp="$FIELD_VALUE"
+      fetch_field "$rec" completed || return 1; comp="$FIELD_VALUE"
+      fetch_field "$rec" samples || return 1; samples="$FIELD_VALUE"
+      check_int_range "$w" 2 64 workers || return 1
+      check_int_range "$s" 1 "$iters_n" streams || return 1
+      check_int_range "$cap" 1 65536 capacity || return 1
+      check_int_range "$burst" 1 64 burst || return 1
+      case "$contention" in 0 | 1) ;; *) _err "invalid contention $contention"; return 1 ;; esac
+      case "$route" in pinned-to-shared | shared-to-pinned | external) ;; *) _err "invalid route $route"; return 1 ;; esac
+      case "$handoff" in inline | shared | mailbox | spsc | mpsc) ;; *) _err "invalid handoff $handoff"; return 1 ;; esac
+      case "$tail" in none | close | drain | cancel) ;; *) _err "invalid tail $tail"; return 1 ;; esac
+      case "$route:$handoff" in
+        pinned-to-shared:inline | pinned-to-shared:shared | shared-to-pinned:mailbox | shared-to-pinned:spsc | shared-to-pinned:mpsc | external:inline | external:spsc | external:mpsc) ;;
+        *) _err "invalid route/handoff pair $route/$handoff"; return 1 ;;
+      esac
+      case "$handoff:$tail" in
+        inline:none | shared:none | mailbox:none | mailbox:close | spsc:none | spsc:close | spsc:drain | spsc:cancel | mpsc:none | mpsc:close | mpsc:drain) ;;
+        *) _err "invalid handoff/tail pair $handoff/$tail"; return 1 ;;
+      esac
+      if [ "$handoff" = "spsc" ]; then
+        is_power_two_num "$cap" || { _err "spsc capacity $cap is not a power of two"; return 1; }
+      fi
+      local hm_items=$((iters_n * (10#$burst)))
+      [ "$((10#$disp))" -eq "$hm_items" ] || { _err "dispatched=$disp, expected iterations*burst=$hm_items"; return 1; }
+      [ "$((10#$comp))" -eq "$hm_items" ] || { _err "completed=$comp, expected iterations*burst=$hm_items"; return 1; }
+      [ "$((10#$samples))" -eq "$iters_n" ] || { _err "samples=$samples, expected iterations=$iters_n"; return 1; }
+      ;;
+    native-sync)
+      for k in waiters completed samples; do
+        check_numeric_field "$rec" "$k" || return 1
+      done
+      fetch_field "$rec" family || return 1; family="$FIELD_VALUE"
+      fetch_field "$rec" path || return 1; path="$FIELD_VALUE"
+      fetch_field "$rec" case || return 1; casev="$FIELD_VALUE"
+      fetch_field "$rec" waiters || return 1; waiters="$FIELD_VALUE"
+      fetch_field "$rec" completed || return 1; comp="$FIELD_VALUE"
+      fetch_field "$rec" samples || return 1; samples="$FIELD_VALUE"
+      check_int_range "$waiters" 1 256 waiters || return 1
+      case "$family" in channel | mutex | semaphore) ;; *) _err "invalid family $family"; return 1 ;; esac
+      case "$path" in public | c-direct) ;; *) _err "invalid path $path"; return 1 ;; esac
+      case "$casev" in contention | parked | cancel | close) ;; *) _err "invalid case $casev"; return 1 ;; esac
+      if [ "$casev" = "close" ] && [ "$family" != "channel" ]; then
+        _err "unsupported close case for family $family"
+        return 1
+      fi
+      [ "$((10#$comp))" -eq "$iters_n" ] || { _err "completed=$comp, expected iterations=$iters_n"; return 1; }
+      [ "$((10#$samples))" -eq "$iters_n" ] || { _err "samples=$samples, expected iterations=$iters_n"; return 1; }
+      ;;
+  esac
+  return 0
+}
+
+sidecar_common_sections_ok() {
+  local file="$1"
+  [ -f "$file" ] || { _err "sidecar missing: $file"; return 1; }
+  grep -q -E '^- \*\*Measured commit:\*\*' "$file" || { _err "sidecar missing Measured commit field"; return 1; }
+  grep -q -E '^## Commands$' "$file" || { _err "sidecar missing Commands section"; return 1; }
+  grep -q -E '^## Load ranges' "$file" || { _err "sidecar missing Load ranges section"; return 1; }
+  grep -q -E '^## File index$' "$file" || { _err "sidecar missing File index section"; return 1; }
+  return 0
+}
+
+extract_sidecar_section() {
+  local file="$1" heading_re="$2" out="$3"
+  awk -v h="$heading_re" '
+    $0 ~ h { insec = 1; next }
+    insec && /^## / { exit }
+    insec { print }
+  ' "$file" >"$out"
+  [ -s "$out" ]
+}
+
+assert_file_contains() {
+  local ctx="$1" file="$2" text="$3"
+  grep -Fq -- "$text" "$file" || then_failed "$ctx Then: required text is missing from artifact" "file=$file" "text=$text"
+}
+
+assert_file_matches() {
+  local ctx="$1" file="$2" re="$3"
+  grep -Eq -- "$re" "$file" || then_failed "$ctx Then: artifact does not match the required pattern" "file=$file" "pattern=$re"
+}
+
+load_minmax() {
+  local idx="$1" mode="$2"
+  shift 2
+  awk -v idx="$idx" -v mode="$mode" '
+    BEGIN { have = 0; mn = 0; mx = 0 }
+    {
+      n = split($0, parts, "|")
+      for (i = 1; i <= n; i++) {
+        if (parts[i] ~ /^loadBefore=/ || parts[i] ~ /^loadAfter=/) {
+          v = parts[i]
+          sub(/^[^=]*=/, "", v)
+          m = split(v, a, "/")
+          if (m >= 3) {
+            x = a[idx] + 0
+            if (!have) { mn = x; mx = x; have = 1 }
+            else { if (x < mn) mn = x; if (x > mx) mx = x }
+          }
+        }
+      }
+    }
+    END {
+      if (!have) exit 1
+      if (mode == "min") printf "%.2f", mn
+      else printf "%.2f", mx
+    }
+  ' "$@"
+}
+
+LOAD_MIN=""
+LOAD_MAX=""
+load_range_into() {
+  local idx="$1"
+  shift
+  LOAD_MIN="$(load_minmax "$idx" min "$@")" || return 1
+  LOAD_MAX="$(load_minmax "$idx" max "$@")" || return 1
+  return 0
+}
+
+sidecar_range_match() {
+  local ctx="$1" line="$2" label="$3" mn="$4" mx="$5"
+  local mn_esc="${mn//./\\.}" mx_esc="${mx//./\\.}"
+  local re="${label} ${mn_esc}[^0-9]+${mx_esc}"
+  if ! printf '%s\n' "$line" | grep -Eq -- "$re"; then
+    then_failed "$ctx Then: sidecar range does not match the raw records" \
+      "expected=$label $mn..$mx" "line=[$line]" "pattern=$re"
+  fi
+}
+
+trim_cell() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+attr_cell_ok() {
+  local cell="$1" i v
+  local -a parts=() nums=()
+  IFS='/' read -r -a parts <<<"$cell"
+  [ "${#parts[@]}" -eq 4 ] || { _err "attribution cell is not four slash-separated numbers: [$cell]"; return 1; }
+  for i in 0 1 2 3; do
+    v="$(trim_cell "${parts[$i]}")"
+    [[ "$v" =~ ^[0-9]+$ ]] || { _err "attribution cell has a non-numeric value: [$cell]"; return 1; }
+    nums[$i]="$v"
+  done
+  if [ "$((10#${nums[1]}))" -gt "$((10#${nums[2]}))" ] || [ "$((10#${nums[2]}))" -gt "$((10#${nums[3]}))" ]; then
+    _err "attribution cell percentile order violated: [$cell]"
+    return 1
+  fi
+  return 0
+}
+
+require_seen() {
+  local ctx="$1" desc="$2" arr_name="$3"
+  shift 3
+  local -n _seen="$arr_name"
+  local v
+  for v in "$@"; do
+    [ -n "${_seen[$v]:-}" ] || then_failed "$ctx Then: coverage is missing $desc=$v"
+  done
+}
+
+# --- LB7 — campaign raw records and metadata sidecar ------------------------------------------
+
+run_LB7() {
+  local hd_file="bench/results/handoff-dispatch-2e95c3a.txt"
+  local hm_file="bench/results/handoff-matrix-2e95c3a.txt"
+  local ns_file="bench/results/native-sync-2e95c3a.txt"
+  local sidecar="bench/results/campaign-2e95c3a.md"
+  local f
+  for f in "$hd_file" "$hm_file" "$ns_file" "$sidecar"; do
+    [ -f "$f" ] || then_failed "LB7 Then: campaign artifact is missing" "path=$f"
+  done
+
+  local -a hd_lines=() hm_lines=() ns_lines=()
+  load_nonblank "$hd_file" hd_lines
+  load_nonblank "$hm_file" hm_lines
+  load_nonblank "$ns_file" ns_lines
+  [ "${#hd_lines[@]}" -eq 144 ] || then_failed "LB7 Then: handoff-dispatch raw line count mismatch" "got=${#hd_lines[@]}" "expected=144"
+  [ "${#hm_lines[@]}" -eq 275 ] || then_failed "LB7 Then: handoff-matrix raw line count mismatch" "got=${#hm_lines[@]}" "expected=275"
+  [ "${#ns_lines[@]}" -eq 120 ] || then_failed "LB7 Then: native-sync raw line count mismatch" "got=${#ns_lines[@]}" "expected=120"
+
+  local -A hd_arms=() hd_paths=() hd_wakes=() hd_caps=() hd_bursts=() hd_workers=() hd_streams=() hd_tails=()
+  local i line arm path wake cap burst workers streams tail
+  for i in "${!hd_lines[@]}"; do
+    line="${hd_lines[$i]}"
+    validate_campaign_line "$line" handoff-dispatch ||
+      then_failed "LB7 handoff-dispatch line $((i + 1)) Then: record contract violated" "$CHECK_ERR" "line=[$line]"
+    fetch_field "$line" arm || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing arm" "$CHECK_ERR"
+    arm="$FIELD_VALUE"
+    fetch_field "$line" path || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing path" "$CHECK_ERR"; path="$FIELD_VALUE"
+    fetch_field "$line" wakeMode || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing wakeMode" "$CHECK_ERR"; wake="$FIELD_VALUE"
+    fetch_field "$line" capacity || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing capacity" "$CHECK_ERR"; cap="$FIELD_VALUE"
+    fetch_field "$line" burst || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing burst" "$CHECK_ERR"; burst="$FIELD_VALUE"
+    fetch_field "$line" workers || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing workers" "$CHECK_ERR"; workers="$FIELD_VALUE"
+    fetch_field "$line" streams || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing streams" "$CHECK_ERR"; streams="$FIELD_VALUE"
+    fetch_field "$line" tail || then_failed "LB7 handoff-dispatch line $((i + 1)) Then: missing tail" "$CHECK_ERR"; tail="$FIELD_VALUE"
+    hd_arms["$arm"]=1
+    hd_paths["$path"]=1
+    hd_wakes["$wake"]=1
+    hd_caps["$cap"]=1
+    hd_bursts["$burst"]=1
+    hd_workers["$workers"]=1
+    hd_streams["$streams"]=1
+    hd_tails["$tail"]=1
+  done
+  require_seen "LB7 handoff-dispatch" "arm" hd_arms spsc mpsc channel home
+  require_seen "LB7 handoff-dispatch" "path" hd_paths public ffi
+  require_seen "LB7 handoff-dispatch" "wakeMode" hd_wakes scheduler native-poll external none
+  require_seen "LB7 handoff-dispatch" "capacity" hd_caps 1 8 64 256
+  require_seen "LB7 handoff-dispatch" "burst" hd_bursts 1 8
+  require_seen "LB7 handoff-dispatch" "workers" hd_workers 1 2 4
+  require_seen "LB7 handoff-dispatch" "streams" hd_streams 1 4 16
+  require_seen "LB7 handoff-dispatch" "tail" hd_tails none close drain cancel
+
+  local -A hm_routes=() hm_handoffs=() hm_contention=() hm_caps=() hm_bursts=() hm_workers=() hm_streams=() hm_tails=()
+  local route handoff contention
+  for i in "${!hm_lines[@]}"; do
+    line="${hm_lines[$i]}"
+    validate_campaign_line "$line" handoff-matrix ||
+      then_failed "LB7 handoff-matrix line $((i + 1)) Then: record contract violated" "$CHECK_ERR" "line=[$line]"
+    fetch_field "$line" route || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing route" "$CHECK_ERR"; route="$FIELD_VALUE"
+    fetch_field "$line" handoff || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing handoff" "$CHECK_ERR"; handoff="$FIELD_VALUE"
+    fetch_field "$line" contention || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing contention" "$CHECK_ERR"; contention="$FIELD_VALUE"
+    fetch_field "$line" capacity || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing capacity" "$CHECK_ERR"; cap="$FIELD_VALUE"
+    fetch_field "$line" burst || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing burst" "$CHECK_ERR"; burst="$FIELD_VALUE"
+    fetch_field "$line" workers || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing workers" "$CHECK_ERR"; workers="$FIELD_VALUE"
+    fetch_field "$line" streams || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing streams" "$CHECK_ERR"; streams="$FIELD_VALUE"
+    fetch_field "$line" tail || then_failed "LB7 handoff-matrix line $((i + 1)) Then: missing tail" "$CHECK_ERR"; tail="$FIELD_VALUE"
+    hm_routes["$route"]=1
+    hm_handoffs["$handoff"]=1
+    hm_contention["$contention"]=1
+    hm_caps["$cap"]=1
+    hm_bursts["$burst"]=1
+    hm_workers["$workers"]=1
+    hm_streams["$streams"]=1
+    hm_tails["$tail"]=1
+  done
+  require_seen "LB7 handoff-matrix" "route" hm_routes pinned-to-shared shared-to-pinned external
+  require_seen "LB7 handoff-matrix" "handoff" hm_handoffs inline shared mailbox spsc mpsc
+  require_seen "LB7 handoff-matrix" "contention" hm_contention 0 1
+  require_seen "LB7 handoff-matrix" "capacity" hm_caps 8 64
+  require_seen "LB7 handoff-matrix" "burst" hm_bursts 1 8
+  require_seen "LB7 handoff-matrix" "workers" hm_workers 2 4
+  require_seen "LB7 handoff-matrix" "streams" hm_streams 1 4
+  require_seen "LB7 handoff-matrix" "tail" hm_tails none close drain cancel
+
+  local -A ns_modes=() ns_families=() ns_cases=() ns_waiters=() ns_paths=()
+  local mode family casev waiters
+  for i in "${!ns_lines[@]}"; do
+    line="${ns_lines[$i]}"
+    validate_campaign_line "$line" native-sync ||
+      then_failed "LB7 native-sync line $((i + 1)) Then: record contract violated" "$CHECK_ERR" "line=[$line]"
+    fetch_field "$line" mode || then_failed "LB7 native-sync line $((i + 1)) Then: missing mode" "$CHECK_ERR"; mode="$FIELD_VALUE"
+    fetch_field "$line" family || then_failed "LB7 native-sync line $((i + 1)) Then: missing family" "$CHECK_ERR"; family="$FIELD_VALUE"
+    fetch_field "$line" case || then_failed "LB7 native-sync line $((i + 1)) Then: missing case" "$CHECK_ERR"; casev="$FIELD_VALUE"
+    fetch_field "$line" waiters || then_failed "LB7 native-sync line $((i + 1)) Then: missing waiters" "$CHECK_ERR"; waiters="$FIELD_VALUE"
+    fetch_field "$line" path || then_failed "LB7 native-sync line $((i + 1)) Then: missing path" "$CHECK_ERR"; path="$FIELD_VALUE"
+    ns_modes["$mode"]=1
+    ns_families["$family"]=1
+    ns_cases["$casev"]=1
+    ns_waiters["$waiters"]=1
+    ns_paths["$path"]=1
+  done
+  require_seen "LB7 native-sync" "mode" ns_modes async cps
+  require_seen "LB7 native-sync" "family" ns_families channel mutex semaphore
+  require_seen "LB7 native-sync" "case" ns_cases contention parked cancel close
+  require_seen "LB7 native-sync" "waiters" ns_waiters 1 2 8
+  require_seen "LB7 native-sync" "path" ns_paths public c-direct
+
+  [ $(((${#ns_lines[@]}) % 2)) -eq 0 ] || then_failed "LB7 native-sync pairing Then: odd record count" "count=${#ns_lines[@]}"
+  local pub_line cd_line pub_path cd_path k pv cv
+  for ((i = 0; i < ${#ns_lines[@]}; i += 2)); do
+    pub_line="${ns_lines[$i]}"
+    cd_line="${ns_lines[$((i + 1))]}"
+    fetch_field "$pub_line" path || then_failed "LB7 native-sync pairing line $((i + 1)) Then: missing path" "$CHECK_ERR"; pub_path="$FIELD_VALUE"
+    fetch_field "$cd_line" path || then_failed "LB7 native-sync pairing line $((i + 2)) Then: missing path" "$CHECK_ERR"; cd_path="$FIELD_VALUE"
+    [ "$pub_path" = "public" ] || then_failed "LB7 native-sync pairing Then: even line is not public" "line=$((i + 1))" "path=$pub_path"
+    [ "$cd_path" = "c-direct" ] || then_failed "LB7 native-sync pairing Then: following line is not c-direct" "line=$((i + 2))" "path=$cd_path"
+    for k in family case waiters mode iterations; do
+      fetch_field "$pub_line" "$k" || then_failed "LB7 native-sync pairing Then: missing $k on public line" "$CHECK_ERR"
+      pv="$FIELD_VALUE"
+      fetch_field "$cd_line" "$k" || then_failed "LB7 native-sync pairing Then: missing $k on c-direct line" "$CHECK_ERR"
+      cv="$FIELD_VALUE"
+      [ "$pv" = "$cv" ] || then_failed "LB7 native-sync pairing Then: public and c-direct $k differ" "line=$((i + 1))" "public=$pv" "c-direct=$cv"
+    done
+  done
+
+  sidecar_common_sections_ok "$sidecar" || then_failed "LB7 sidecar Then: common sidecar fields missing" "$CHECK_ERR"
+  assert_file_contains "LB7 sidecar" "$sidecar" "$campaign_commit_full"
+  assert_file_matches "LB7 sidecar" "$sidecar" '`2e95c3a`'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'bec0b2a'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'c893760'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'guanyin'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'AMD Ryzen 9 7950X3D 16-Core Processor'
+  assert_file_contains "LB7 sidecar" "$sidecar" '6.18.67'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'NixOS 27.05'
+  assert_file_contains "LB7 sidecar" "$sidecar" 'pinning=0-31'
+  assert_file_matches "LB7 sidecar" "$sidecar" '32 online logical CPUs|cores=32'
+
+  local om1 ox1 om5 ox5 om15 ox15
+  load_range_into 1 "$hd_file" "$hm_file" "$ns_file" || then_failed "LB7 sidecar load ranges Then: cannot compute 1-minute overall range from raw records"
+  om1="$LOAD_MIN" ox1="$LOAD_MAX"
+  load_range_into 2 "$hd_file" "$hm_file" "$ns_file" || then_failed "LB7 sidecar load ranges Then: cannot compute 5-minute overall range from raw records"
+  om5="$LOAD_MIN" ox5="$LOAD_MAX"
+  load_range_into 3 "$hd_file" "$hm_file" "$ns_file" || then_failed "LB7 sidecar load ranges Then: cannot compute 15-minute overall range from raw records"
+  om15="$LOAD_MIN" ox15="$LOAD_MAX"
+  [ "$om1" = "1.19" ] && [ "$ox1" = "4.38" ] && [ "$om5" = "2.47" ] && [ "$ox5" = "3.23" ] && [ "$om15" = "2.78" ] && [ "$ox15" = "3.03" ] ||
+    then_failed "LB7 sidecar load ranges Then: computed overall ranges differ from the recorded campaign ranges" \
+      "computed=$om1-$ox1/$om5-$ox5/$om15-$ox15" "expected=1.19-4.38/2.47-3.23/2.78-3.03"
+  local overall_line
+  overall_line="$(grep -m1 -F -- '- **Campaign overall:**' "$sidecar" || true)"
+  [ -n "$overall_line" ] || then_failed "LB7 sidecar load ranges Then: missing Campaign overall line"
+  sidecar_range_match "LB7 sidecar load ranges" "$overall_line" "1-minute" "$om1" "$ox1"
+  sidecar_range_match "LB7 sidecar load ranges" "$overall_line" "5-minute" "$om5" "$ox5"
+  sidecar_range_match "LB7 sidecar load ranges" "$overall_line" "15-minute" "$om15" "$ox15"
+
+  local fp label label_file fm1 fx1 fm5 fx5 fm15 fx15 label_line
+  for fp in "handoff-dispatch:$hd_file" "handoff-matrix:$hm_file" "native-sync:$ns_file"; do
+    label="${fp%%:*}"
+    label_file="${fp#*:}"
+    load_range_into 1 "$label_file" || then_failed "LB7 sidecar load ranges Then: cannot compute $label 1-minute range"
+    fm1="$LOAD_MIN" fx1="$LOAD_MAX"
+    load_range_into 2 "$label_file" || then_failed "LB7 sidecar load ranges Then: cannot compute $label 5-minute range"
+    fm5="$LOAD_MIN" fx5="$LOAD_MAX"
+    load_range_into 3 "$label_file" || then_failed "LB7 sidecar load ranges Then: cannot compute $label 15-minute range"
+    fm15="$LOAD_MIN" fx15="$LOAD_MAX"
+    label_line="$(grep -m1 -E "^- \\*\\*${label}:\\*\\*" "$sidecar" || true)"
+    [ -n "$label_line" ] || then_failed "LB7 sidecar load ranges Then: missing per-file load range line" "label=$label"
+    sidecar_range_match "LB7 sidecar load ranges $label" "$label_line" "1-minute" "$fm1" "$fx1"
+    sidecar_range_match "LB7 sidecar load ranges $label" "$label_line" "5-minute" "$fm5" "$fx5"
+    sidecar_range_match "LB7 sidecar load ranges $label" "$label_line" "15-minute" "$fm15" "$fx15"
+  done
+
+  local cmd_file="$tmp/lb7-commands.txt"
+  extract_sidecar_section "$sidecar" '^## Commands$' "$cmd_file" || then_failed "LB7 sidecar Then: Commands section is missing or empty"
+  local text
+  for text in \
+    'bash bench/dispatch.sh --scenario handoff-dispatch' \
+    'bash bench/dispatch.sh --scenario handoff-matrix' \
+    'bash bench/dispatch.sh --scenario native-sync' \
+    '--commit' '--arm' '--lane-path' '--wake' '--capacity' '--burst' '--workers' '--streams' \
+    '--tail' '--route' '--handoff' '--contention' '--family' '--case' '--waiters' \
+    '--native-path' '--iterations' '--repeats' '--pin-cpus'; do
+    assert_file_contains "LB7 sidecar commands" "$cmd_file" "$text"
+  done
+
+  local coverage_file="$tmp/lb7-coverage.txt"
+  extract_sidecar_section "$sidecar" '^## Coverage$' "$coverage_file" || then_failed "LB7 sidecar Then: Coverage section is missing or empty"
+  for text in handoff-dispatch handoff-matrix native-sync arms paths 'wake modes' capacities bursts workers streams tails routes handoffs contention families cases waiters; do
+    assert_file_contains "LB7 sidecar coverage" "$coverage_file" "$text"
+  done
+
+  local limits_file="$tmp/lb7-limits.txt"
+  extract_sidecar_section "$sidecar" '^## Limits$' "$limits_file" || then_failed "LB7 sidecar Then: Limits section is missing or empty"
+  for text in 'Local host, not fixed-worker' 'Single repeat' 'iterations=200' 'No perfstat' '--perf-stat' \
+    SharedWake scheduler native-poll ExternalWorker external '**Tails.**' C-direct synchronous \
+    'bare native waiter nodes' 'attribution scopes' 'Compiled async cancel' 'FFI baselines' \
+    'Timing rows are printed evidence'; do
+    assert_file_contains "LB7 sidecar limits" "$limits_file" "$text"
+  done
+
+  local attr_file="$tmp/lb7-attribution.txt"
+  extract_sidecar_section "$sidecar" '^### native-sync: public versus C-direct attribution$' "$attr_file" ||
+    then_failed "LB7 sidecar Then: native-sync attribution section is missing or empty"
+  assert_file_contains "LB7 sidecar attribution" "$attr_file" '| mode | family | case | waiters | public | c-direct |'
+  local -A at_modes=() at_families=() at_cases=() at_waiters=()
+  local row row_mode row_family row_case row_waiters public_cell cd_cell attr_rows=0
+  while IFS= read -r row; do
+    case "$row" in
+      \|*) ;;
+      *) continue ;;
+    esac
+    local -a cells=()
+    IFS='|' read -r -a cells <<<"$row"
+    [ "${#cells[@]}" -eq 7 ] || continue
+    row_mode="$(trim_cell "${cells[1]}")"
+    case "$row_mode" in
+      mode | '' ) continue ;;
+    esac
+    if [[ "$row_mode" =~ ^-+$ ]]; then continue; fi
+    if ! [[ "$row_mode" =~ ^(async|cps)$ ]]; then
+      continue
+    fi
+    row_family="$(trim_cell "${cells[2]}")"
+    row_case="$(trim_cell "${cells[3]}")"
+    row_waiters="$(trim_cell "${cells[4]}")"
+    public_cell="$(trim_cell "${cells[5]}")"
+    cd_cell="$(trim_cell "${cells[6]}")"
+    case "$row_family" in channel | mutex | semaphore) ;; *) then_failed "LB7 sidecar attribution Then: invalid family in row" "row=$row" ;; esac
+    case "$row_case" in contention | parked | cancel | close) ;; *) then_failed "LB7 sidecar attribution Then: invalid case in row" "row=$row" ;; esac
+    case "$row_waiters" in 1 | 2 | 8) ;; *) then_failed "LB7 sidecar attribution Then: invalid waiters in row" "row=$row" ;; esac
+    attr_cell_ok "$public_cell" || then_failed "LB7 sidecar attribution Then: invalid public cell" "$CHECK_ERR" "row=$row"
+    attr_cell_ok "$cd_cell" || then_failed "LB7 sidecar attribution Then: invalid c-direct cell" "$CHECK_ERR" "row=$row"
+    at_modes["$row_mode"]=1
+    at_families["$row_family"]=1
+    at_cases["$row_case"]=1
+    at_waiters["$row_waiters"]=1
+    attr_rows=$((attr_rows + 1))
+  done <"$attr_file"
+  [ "$attr_rows" -eq 60 ] || then_failed "LB7 sidecar attribution Then: expected 60 paired attribution rows" "got=$attr_rows"
+  require_seen "LB7 sidecar attribution" "mode" at_modes async cps
+  require_seen "LB7 sidecar attribution" "family" at_families channel mutex semaphore
+  require_seen "LB7 sidecar attribution" "case" at_cases contention parked cancel close
+  require_seen "LB7 sidecar attribution" "waiters" at_waiters 1 2 8
+
+  local index_file="$tmp/lb7-fileindex.txt"
+  extract_sidecar_section "$sidecar" '^## File index$' "$index_file" || then_failed "LB7 sidecar Then: File index section is missing or empty"
+  for text in handoff-dispatch-2e95c3a.txt handoff-matrix-2e95c3a.txt native-sync-2e95c3a.txt campaign-2e95c3a.md; do
+    assert_file_contains "LB7 sidecar file index" "$index_file" "$text"
+  done
+  local hd_index hm_index ns_index
+  hd_index="$(grep -m1 -F -- 'handoff-dispatch-2e95c3a.txt' "$index_file" || true)"
+  hm_index="$(grep -m1 -F -- 'handoff-matrix-2e95c3a.txt' "$index_file" || true)"
+  ns_index="$(grep -m1 -F -- 'native-sync-2e95c3a.txt' "$index_file" || true)"
+  printf '%s\n' "$hd_index" | grep -Fq '144' || then_failed "LB7 sidecar file index Then: handoff-dispatch row does not bind count 144" "line=[$hd_index]"
+  printf '%s\n' "$hm_index" | grep -Fq '275' || then_failed "LB7 sidecar file index Then: handoff-matrix row does not bind count 275" "line=[$hm_index]"
+  printf '%s\n' "$ns_index" | grep -Fq '120' || then_failed "LB7 sidecar file index Then: native-sync row does not bind count 120" "line=[$ns_index]"
+
+  return 0
+}
+
 # --- base observation selectors (c893760) -----------------------------------------------------
 
 base_emit() {
@@ -2241,6 +2831,168 @@ run_base_LB6() {
   exit 3
 }
 
+run_base_LB7() {
+  base_commit="$campaign_commit_short"
+
+  # absence evidence: campaign artifacts absent at measured code commit 2e95c3a
+  local candidate
+  local -a candidates=(
+    bench/results/handoff-dispatch-2e95c3a.txt
+    bench/results/handoff-matrix-2e95c3a.txt
+    bench/results/native-sync-2e95c3a.txt
+    bench/results/campaign-2e95c3a.md
+  )
+  local absent_count=0
+  for candidate in "${candidates[@]}"; do
+    [ ! -e "$candidate" ] || then_failed "base-LB7 absence Then: candidate campaign artifact exists at commit 2e95c3a" "path=$candidate"
+    absent_count=$((absent_count + 1))
+  done
+
+  local name_occ=0 c
+  for candidate in handoff-dispatch-2e95c3a handoff-matrix-2e95c3a native-sync-2e95c3a campaign-2e95c3a; do
+    c="$(surface_grep_count "$candidate" bench/results)"
+    name_occ=$((name_occ + c))
+  done
+  [ "$name_occ" -eq 0 ] || then_failed "base-LB7 absence Then: candidate campaign filename occurs in base bench/results" "count=$name_occ"
+
+  local full_occ short_occ commit_rows
+  full_occ="$(surface_grep_count "$campaign_commit_full" bench/results)"
+  short_occ="$(surface_grep_count "$campaign_commit_short" bench/results)"
+  commit_rows="$(surface_grep_count "commit=$campaign_commit_short" bench/results)"
+  [ "$full_occ" -eq 0 ] || then_failed "base-LB7 absence Then: measured full commit occurs in base bench/results" "count=$full_occ"
+  [ "$short_occ" -eq 0 ] || then_failed "base-LB7 absence Then: measured short commit occurs in base bench/results" "count=$short_occ"
+  [ "$commit_rows" -eq 0 ] || then_failed "base-LB7 absence Then: raw record names measured commit at base" "count=$commit_rows"
+
+  base_emit absence-evidence LB7 \
+    "baseCommitFull=$campaign_commit_full" \
+    "candidateFilesAbsent=$absent_count" "candidateFilenameOccurrences=$name_occ" \
+    "measuredCommitFullOccurrences=$full_occ" "measuredCommitShortOccurrences=$short_occ" \
+    "commitRowOccurrences=$commit_rows" "artifactBoundary=absent"
+
+  # detector validity control: same file-presence, record-parser/count and sidecar-section detectors
+  local -a existing=(
+    bench/results/runtime-b4c4a0a.txt
+    bench/results/dispatch-b4c4a0a.txt
+    bench/results/campaign-b4c4a0a.md
+  )
+  local existing_count=0
+  for candidate in "${existing[@]}"; do
+    [ -f "$candidate" ] || then_failed "base-LB7 control Then: existing base artifact missing" "path=$candidate"
+    existing_count=$((existing_count + 1))
+  done
+
+  local existing_line existing_scenario existing_commit ew es ev eo ei er
+  existing_line="$(grep -m1 '^bench|' bench/results/dispatch-b4c4a0a.txt || true)"
+  [ -n "$existing_line" ] || then_failed "base-LB7 control Then: no BENCH-RECORD line found in existing dispatch campaign file"
+  existing_scenario="$(field "$existing_line" scenario)" || then_failed "base-LB7 control Then: cannot read scenario from existing dispatch record" "$CHECK_ERR"
+  ew="$(field "$existing_line" workers)" || then_failed "base-LB7 control Then: cannot read workers from existing dispatch record"
+  es="$(field "$existing_line" streams)" || then_failed "base-LB7 control Then: cannot read streams from existing dispatch record"
+  ei="$(field "$existing_line" iterations)" || then_failed "base-LB7 control Then: cannot read iterations from existing dispatch record"
+  er="$(field "$existing_line" repeat)" || then_failed "base-LB7 control Then: cannot read repeat from existing dispatch record"
+  existing_commit="$(field "$existing_line" commit)" || then_failed "base-LB7 control Then: cannot read commit from existing dispatch record"
+  case "$existing_scenario" in
+    dispatch)
+      ev="$(field "$existing_line" variant)" || then_failed "base-LB7 control Then: cannot read variant from existing dispatch record"
+      eo="$(field "$existing_line" outcomeCell)" || then_failed "base-LB7 control Then: cannot read outcomeCell from existing dispatch record"
+      expect_dispatch "$existing_line" "$ew" "$es" "$ev" "$eo" "$ei" "$er" ||
+        then_failed "base-LB7 control Then: existing dispatch record failed the shared parser" "$CHECK_ERR" "line=[$existing_line]"
+      ;;
+    lifecycle-join | lifecycle-rawcell | lifecycle-outcome | lifecycle-spawn-cancel)
+      expect_lifecycle "$existing_line" "$existing_scenario" "$ew" "$es" "$ei" "$er" ||
+        then_failed "base-LB7 control Then: existing lifecycle record failed the shared parser" "$CHECK_ERR" "line=[$existing_line]"
+      ;;
+    *)
+      then_failed "base-LB7 control Then: unexpected scenario in existing dispatch campaign file" "scenario=$existing_scenario"
+      ;;
+  esac
+  case "$existing_commit" in
+    b4c4a0a*) ;;
+    *) then_failed "base-LB7 control Then: existing dispatch record commit does not bind b4c4a0a" "commit=$existing_commit" ;;
+  esac
+
+  local -a existing_dispatch_lines=()
+  load_nonblank bench/results/dispatch-b4c4a0a.txt existing_dispatch_lines
+  local existing_dispatch_count=${#existing_dispatch_lines[@]}
+  [ "$existing_dispatch_count" -gt 0 ] || then_failed "base-LB7 control Then: count detector found no nonblank lines in existing dispatch campaign file"
+
+  sidecar_common_sections_ok bench/results/campaign-b4c4a0a.md ||
+    then_failed "base-LB7 control Then: existing sidecar failed the common section detector" "$CHECK_ERR"
+  grep -Fq -- 'b4c4a0a' bench/results/campaign-b4c4a0a.md ||
+    then_failed "base-LB7 control Then: existing sidecar lacks the b4c4a0a commit reference"
+
+  base_emit detector-validity-control LB7 \
+    "baseCommitFull=$campaign_commit_full" \
+    "existingArtifactsPresent=$existing_count" \
+    "existingDispatchScenario=$existing_scenario" "existingDispatchRecord=parsed" "existingDispatchCommit=b4c4a0a" \
+    "existingDispatchNonblankLines=$existing_dispatch_count" \
+    "sidecarSections=present" "sidecarCommitRef=b4c4a0a"
+
+  # equivalent exposure: prior campaigns present, different commits and pre-B218 scenarios; no 2e95c3a artifacts
+  local -a prior_campaigns=(
+    bench/results/campaign-88d4b13.md:88d4b13
+    bench/results/campaign-smoke-2780314.md:2780314
+    bench/results/campaign-b4c4a0a.md:b4c4a0a
+  )
+  local pair cf ck prior_campaign_count=0
+  for pair in "${prior_campaigns[@]}"; do
+    cf="${pair%%:*}"
+    ck="${pair#*:}"
+    [ -f "$cf" ] || then_failed "base-LB7 equivalent Then: prior campaign sidecar missing" "path=$cf"
+    grep -Fq -- "$ck" "$cf" || then_failed "base-LB7 equivalent Then: prior campaign sidecar does not name its measured commit" "path=$cf" "commit=$ck"
+    if grep -Fq -- "$campaign_commit_short" "$cf"; then
+      then_failed "base-LB7 equivalent Then: prior campaign sidecar unexpectedly names 2e95c3a" "path=$cf"
+    fi
+    prior_campaign_count=$((prior_campaign_count + 1))
+  done
+
+  local -a prior_raw=(
+    bench/results/runtime-88d4b13.txt
+    bench/results/dispatch-b4c4a0a.txt
+    bench/results/echo-b4c4a0a.txt
+    bench/results/runtime-b4c4a0a.txt
+    bench/results/perfstat-b4c4a0a.txt
+    bench/results/smoke-runtime-2780314.txt
+  )
+  local prior_raw_count=0
+  for candidate in "${prior_raw[@]}"; do
+    [ -f "$candidate" ] || then_failed "base-LB7 equivalent Then: prior raw artifact missing" "path=$candidate"
+    prior_raw_count=$((prior_raw_count + 1))
+  done
+
+  local results_name_occ=0
+  for candidate in handoff-dispatch-2e95c3a handoff-matrix-2e95c3a native-sync-2e95c3a campaign-2e95c3a; do
+    c="$(surface_grep_count "$candidate" bench/results)"
+    results_name_occ=$((results_name_occ + c))
+  done
+  [ "$results_name_occ" -eq 0 ] || then_failed "base-LB7 equivalent Then: candidate campaign filename occurs in base bench/results" "count=$results_name_occ"
+
+  local results_commit_occ new_scenario_occ nsv
+  results_commit_occ="$(surface_grep_count "$campaign_commit_short" bench/results)"
+  [ "$results_commit_occ" -eq 0 ] || then_failed "base-LB7 equivalent Then: 2e95c3a commit rows occur in base bench/results" "count=$results_commit_occ"
+  new_scenario_occ=0
+  for nsv in handoff-dispatch handoff-matrix native-sync; do
+    c="$(surface_grep_count "$nsv" bench/results)"
+    new_scenario_occ=$((new_scenario_occ + c))
+  done
+  [ "$new_scenario_occ" -eq 0 ] || then_failed "base-LB7 equivalent Then: B218 scenario names occur in base bench/results" "count=$new_scenario_occ"
+
+  grep -Fq -- 'handoff-dispatch' LeanIn/Exe/PerfDispatch.lean ||
+    then_failed "base-LB7 equivalent Then: slice-1 instrumentation missing from base PerfDispatch source"
+  grep -Fq -- 'handoff-dispatch' bench/dispatch.sh ||
+    then_failed "base-LB7 equivalent Then: slice-1 driver support missing from base dispatch.sh"
+  [ -f tests/lane-benchmark/native-sync-direct.lean ] ||
+    then_failed "base-LB7 equivalent Then: slice-1 native-sync helper source missing at base commit"
+
+  base_emit equivalent-exposure-check LB7 \
+    "baseCommitFull=$campaign_commit_full" \
+    "priorCampaignSidecars=$prior_campaign_count" "priorRawArtifacts=$prior_raw_count" \
+    "priorCommitRefs=$prior_campaign_count" "candidateFilenameOccurrences=$results_name_occ" \
+    "commitRowOccurrences=$results_commit_occ" "newScenarioResultsOccurrences=$new_scenario_occ" \
+    "slice1CodePresent=yes" "equivalentExposure=none"
+
+  exit 3
+}
+
 case "$selector" in
   LB1) run_LB1; exit 0 ;;
   LB2) run_LB2; exit 0 ;;
@@ -2248,10 +3000,12 @@ case "$selector" in
   LB4) run_LB4; exit 0 ;;
   LB5) run_LB5; exit 0 ;;
   LB6) run_LB6; exit 0 ;;
+  LB7) run_LB7; exit 0 ;;
   base-LB1) run_base_LB1 ;;
   base-LB2) run_base_LB2 ;;
   base-LB3) run_base_LB3 ;;
   base-LB4) run_base_LB4 ;;
   base-LB5) run_base_LB5 ;;
   base-LB6) run_base_LB6 ;;
+  base-LB7) run_base_LB7 ;;
 esac

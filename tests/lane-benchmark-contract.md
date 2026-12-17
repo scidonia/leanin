@@ -11,6 +11,7 @@ nix develop -c bash tests/lane-benchmark-contract.sh LB3
 nix develop -c bash tests/lane-benchmark-contract.sh LB4
 nix develop -c bash tests/lane-benchmark-contract.sh LB5
 nix develop -c bash tests/lane-benchmark-contract.sh LB6
+nix develop -c bash tests/lane-benchmark-contract.sh LB7
 ```
 
 The fixture drives only external boundaries: the built `perfDispatch` executable, `bench/dispatch.sh`
@@ -33,7 +34,7 @@ Fixture paths: `tests/lane-benchmark-contract.md` (this page) and
 | `0` | Every assertion of the selected scenario holds. |
 | `1` | The selected scenario's own `Then` assertion fails (record contract, knob binding, count identity, percentile ordering, refusal class or affirmative control). |
 | `2` | Setup failure before or around the assertion: build failure, missing executable or helper, scratch failure, or a watchdog timeout. A watchdog bounds a hang only; it is never a scenario pass or an assertion red. |
-| `3` | Base observation established: the three base roles of a `base-LB1`…`base-LB6` selector each hold. |
+| `3` | Base observation established: the three base roles of a `base-LB1`…`base-LB7` selector each hold (`base-LB1`…`base-LB6` at `c893760`; `base-LB7` at `2e95c3a`). |
 
 Any unknown or missing selector is a setup error (exit 2) with usage on stderr.
 
@@ -93,22 +94,26 @@ Parsing and binding rules shared by every positive record assertion:
 
 LB1–LB6 are classified `new surface` at revision `c893760`: the external boundaries they drive (the
 three new `perfDispatch` scenarios, their driver options, the helper and its `path=c-direct` records)
-are genuinely absent at that revision under any name. The base selector for each scenario is run in an
-isolated throwaway checkout extracted with `git archive c893760 | tar -x -C <mktemp dir>`, with these
-two fixture files copied into its `tests/` directory and no implementation change. No reconstructed cut
-is staged and no failure is manufactured; the approved contract is pinned green on the final bytes and
+are genuinely absent at that revision under any name. `base-LB7` is a separate `new surface`
+observation at commit `2e95c3a` for the campaign artifact boundary; its selector emits
+`lb|role=...|scenario=LB7|baseCommit=2e95c3a|baseCommitFull=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346|...`
+role records and needs no `perfDispatch` build. The base-LB1–base-LB6 selectors are run in an
+isolated throwaway checkout extracted with `git archive c893760 | tar -x -C <mktemp dir>`, and
+base-LB7 in one extracted with `git archive 2e95c3a | tar -x -C <mktemp dir>`, each with these two
+fixture files copied into its `tests/` directory and no implementation change. No reconstructed cut is
+staged and no failure is manufactured; the approved contract is pinned green on the final bytes and
 the base observation establishes the absent boundary.
 
-Each base selector builds `perfDispatch` in the extracted tree (build failure is setup error exit 2),
-runs the probes recorded in its scenario section, prints exactly three single-line role records with
-prefix:
+Each base selector prints exactly three single-line role records with prefix:
 
 ```text
-lb|role=<role>|scenario=<LBn>|baseCommit=c893760|<observed key=value fields>
+lb|role=<role>|scenario=<LBn>|baseCommit=<base short sha>|<observed key=value fields>
 ```
 
-and exits 3 when all three roles hold. A role's own assertion failure exits 1; a build or tooling setup
-failure exits 2.
+and exits 3 when all three roles hold. base-LB1–base-LB6 build `perfDispatch` in the extracted tree
+(build failure is setup error exit 2) and use `baseCommit=c893760`; base-LB7 needs no build and uses
+`baseCommit=2e95c3a` with `baseCommitFull=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`. A role's own
+assertion failure exits 1; a build or tooling setup failure exits 2.
 
 The three roles are separate and named:
 
@@ -521,3 +526,89 @@ The three roles are separate and named:
   (base: `nix develop -c bash tests/lane-benchmark-contract.sh base-LB6`).
 - **Fixture paths:** `tests/lane-benchmark-contract.md`, `tests/lane-benchmark-contract.sh`; helper
   source `tests/lane-benchmark/native-sync-direct.lean`; driver `bench/dispatch.sh`.
+
+## LB7 — campaign raw records and metadata sidecar
+
+- **Actor:** benchmark operator and repository artifact reader checking the committed clean-commit
+  campaign artifacts under `bench/results/`; no benchmark executable is invoked.
+- **Boundary:** committed artifact files and their parsed lines:
+  `bench/results/handoff-dispatch-2e95c3a.txt`, `bench/results/handoff-matrix-2e95c3a.txt`,
+  `bench/results/native-sync-2e95c3a.txt`, and `bench/results/campaign-2e95c3a.md`. The reader observes
+  file presence, nonblank line counts, parsed `BENCH-RECORD` fields/order/values, sidecar headings and
+  statements, and commit/sidecar/device/load/commands/limits/attribution coverage.
+- **Given:** the slice-2 artifacts at measured commit `M`, full
+  `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346` and short `2e95c3a`: `handoff-dispatch-2e95c3a.txt`
+  (144 `BENCH-RECORD` lines), `handoff-matrix-2e95c3a.txt` (275 lines), `native-sync-2e95c3a.txt`
+  (120 lines), and `campaign-2e95c3a.md`.
+- **When:** the fixture parses every nonblank line of all three raw files with the shared strict
+  record parser, checks their coverage and pairing, and reads the sidecar sections.
+- **Then:**
+  - Line counts bind exactly: 144 handoff-dispatch, 275 handoff-matrix, 120 native-sync. Every line
+    parses as the 19-token v1 required prefix plus the exact scenario optional chain, with
+    `commit=2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`, matching `scenario`/`mode`/`repeat`/
+    `iterations` form, count identities (`dispatched == completed == iterations * burst` for handoff
+    rows; `completed == samples == iterations` for native-sync), ordered nonnegative percentiles,
+    valid enum and range knobs, and present `cores`/`pinning`/kernel/cpuPlatform/load fields.
+    `path=ffi` handoff-dispatch rows require `workers=1, streams=1, wakeMode=none`; handoff-matrix
+    rows require `workers >= 2`; native-sync rows have `path` in `public|c-direct`. Unsupported
+    combinations (external/native-poll `home`, `cancel` for mpsc/channel/home, `close` for
+    mutex/semaphore, invalid route × handoff, unsupported tails) are rejected per row.
+  - Coverage sets bind: handoff-dispatch arms `spsc,mpsc,channel,home`, paths `public,ffi`, wake modes
+    `scheduler,native-poll,external,none`, capacities `1,8,64,256`, bursts `1,8`, workers `1,2,4`,
+    streams `1,4,16`, tails `none,close,drain,cancel`; handoff-matrix routes
+    `pinned-to-shared,shared-to-pinned,external`, handoffs `inline,shared,mailbox,spsc,mpsc`,
+    contention `0,1`, capacities `8,64`, bursts `1,8`, workers `2,4`, streams `1,4`, tails
+    `none,close,drain,cancel`; native-sync modes `async,cps`, families `channel,mutex,semaphore`,
+    cases `contention,parked,cancel,close`, waiters `1,2,8`, paths `public,c-direct`, with each
+    public line immediately followed by a c-direct line matching `family`, `case`, `waiters`, `mode`
+    and `iterations`. Every row carries p50/p99/p999 fields.
+  - Sidecar `campaign-2e95c3a.md` names measured commit full and short and prerequisite
+    `bec0b2a`/merge `c893760`; names host `guanyin`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+    32 CPUs, kernel `6.18.67`, `NixOS 27.05`, and `pinning=0-31`; records load ranges computed from
+    the raw records — overall 1-minute `1.19–4.38`, 5-minute `2.47–3.23`, 15-minute `2.78–3.03`, and
+    each per-file range line matched to the raw file's computed range; contains `## Commands` with
+    the exact `bench/dispatch.sh` commands for handoff-dispatch, handoff-matrix and native-sync with
+    `--commit` and knob options; contains `## Coverage` knob summary; contains `## Limits` covering
+    local host/not fixed-worker, single repeat/iterations, no perfstat, `SharedWake`
+    scheduler/native-poll and `ExternalWorker` external scopes, tails, C-direct synchronous and
+    bare-node attribution scope, compiled async cancel, FFI baselines and "Timing rows are printed
+    evidence"; contains 60 public-versus-c-direct attribution rows with four numeric fields per cell
+    and ordered p50/p99/p999 values; and contains file index rows binding all four artifact files
+    (with raw counts 144/275/120).
+  - No assertion compares elapsed durations, percentiles or ratios against a bound or asserts a
+    speedup ratio; timing magnitudes are read only as decimal/ordering form.
+- **Why:** pins the committed clean-commit campaign artifact boundary and its metadata sidecar so
+  reported benchmark evidence is traceable to raw records, commit, device, load, commands and limits.
+- **Limits:** artifact reader only; no executable, network, model or live clock is reached; no timing
+  threshold or cross-row ratio assertion.
+- **Base observation at `2e95c3a` (`base-LB7`):** classified `new surface` at measured code commit
+  `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`: the four campaign artifact paths are absent at that
+  revision and the raw outputs were captured clean at commit 1 and copied into the worktree for
+  commit 2, so the artifact boundary has no pre-change observation at commit 1.
+  - *absence-evidence:* in an isolated `git archive 2e95c3a` tree with the current fixture copied
+    in, the file-presence detector reports all four candidate paths absent; content search over
+    `bench/results/` finds zero occurrences of the four candidate filenames, zero occurrences of the
+    measured commit full/short and zero raw records naming that commit.
+  - *detector-validity-control (separate, same detectors):* the same file-presence detector finds
+    `bench/results/runtime-b4c4a0a.txt`, `bench/results/dispatch-b4c4a0a.txt` and
+    `bench/results/campaign-b4c4a0a.md`; the same shared record parser accepts a nonblank
+    `BENCH-RECORD` line from `dispatch-b4c4a0a.txt` with its dispatch/lifecycle optional chain and a
+    `b4c4a0a` commit; the same count detector counts its nonblank lines; the same sidecar section
+    detector finds `Measured commit`, `Commands`, `Load ranges`, `File index` and the `b4c4a0a`
+    reference in `campaign-b4c4a0a.md`.
+  - *equivalent-exposure-check:* prior campaign files (`campaign-88d4b13.md`,
+    `campaign-smoke-2780314.md`, `campaign-b4c4a0a.md`) and their runtime/dispatch/echo/perfstat raw
+    files are present at commit 1 and recorded as non-equivalent: they name different measured
+    commits (`88d4b13`, `2780314`, `b4c4a0a`), cover pre-B218 scenarios and contain no
+    `handoff-dispatch`/`handoff-matrix`/`native-sync` raw records or `2e95c3a` commit rows. Search
+    over `bench/results/` finds zero candidate filenames, zero `2e95c3a` rows and zero B218 scenario
+    names; the slice-1 instrumentation and helper source exist in code at commit 1, so the committed
+    campaign artifact boundary is absent under any name.
+- **Mock/stub shape:** none; file reader over committed artifacts using the shared strict record
+  parser and section detectors; no executable, network, model or live clock.
+- **Focused command:** `nix develop -c bash tests/lane-benchmark-contract.sh LB7`
+  (base: `nix develop -c bash tests/lane-benchmark-contract.sh base-LB7` in the extracted
+  `2e95c3a` tree).
+- **Fixture paths:** `tests/lane-benchmark-contract.md`, `tests/lane-benchmark-contract.sh`; artifacts
+  `bench/results/handoff-dispatch-2e95c3a.txt`, `bench/results/handoff-matrix-2e95c3a.txt`,
+  `bench/results/native-sync-2e95c3a.txt`, `bench/results/campaign-2e95c3a.md`.
