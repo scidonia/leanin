@@ -1671,8 +1671,8 @@ The first two rows came from `bench/runtime.sh --scenario wake-same-carrier ... 
 
 This section records the indicative handoff and native-sync instrumentation campaign measured on
 commit `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346` (`2e95c3a`), with prerequisite commit `bec0b2a`
-(the I217 S1 public wake-adapter API: `SharedWake`, `ExternalWorker`, `WakeRegistration` and friends)
-merged into `wi/b218` at `c893760`. The raw records are
+(the public wake-adapter API: `SharedWake`, `ExternalWorker`, `WakeRegistration` and friends)
+merged at `c893760`. The raw records are
 [`handoff-dispatch-2e95c3a.txt`](../bench/results/handoff-dispatch-2e95c3a.txt),
 [`handoff-matrix-2e95c3a.txt`](../bench/results/handoff-matrix-2e95c3a.txt) and
 [`native-sync-2e95c3a.txt`](../bench/results/native-sync-2e95c3a.txt); provenance, exact commands,
@@ -1684,8 +1684,8 @@ orders, applicability matrices, driver options and attribution limits are in
 **Provenance and limits stated up front.** Measured on 2026-12-17 on host `guanyin`, a local
 machine (no cloud worker or zone) with 32 online logical CPUs, AMD Ryzen 9 7950X3D 16-Core
 Processor, kernel `6.18.67` (`#1-NixOS SMP PREEMPT_DYNAMIC @1796515771 x86_64`), NixOS 27.05
-(Axolotl), branch `wi/b218`. Every invocation used `--pin-cpus none`; every record carries
-`cores=32` and `pinning=0-31`. The worktree was clean (`git status --porcelain` empty) at `2e95c3a`
+(Axolotl). Every invocation used `--pin-cpus none`; every record carries
+`cores=32` and `pinning=0-31`. The working tree was clean (`git status --porcelain` empty) at `2e95c3a`
 before and after the campaign, each driver invocation passed `--commit
 2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`, and every raw record names that commit. Recorded load
 ranges (1/5/15-minute) across the campaign were `1.19-4.38 / 2.47-3.23 / 2.78-3.03`: handoff-dispatch
@@ -1937,9 +1937,9 @@ All limits below apply to every row measured on `2e95c3a` in this section.
 - **No perfstat counters or profiles.** `--perf-stat` was not used; no PMU counters or `perf record`
   profiles back these rows.
 - **Wake modes.** `scheduler` and `native-poll` public rows use `Runtime.SharedWake` registrations on
-  a fixed shared worker; `scheduler` parks the owner computation through the carrier scheduler, and
+  fixed shared workers; `scheduler` parks the owner computation through the carrier scheduler, and
   `native-poll` uses the staged carrier native-poll boundary (`Runtime.Leaf.awaitSignal` +
-  `Scheduler.setCarrierWake`). `external` rows use `Runtime.ExternalWorker` on one dedicated OS
+  `Sched.Executor.setCarrierWake`). `external` rows use `Runtime.ExternalWorker` on one dedicated OS
   thread: MPSC attaches the owner through `Mpsc.attachOwner` with the registration target, SPSC uses
   an explicit `SpscConsumer.deliverWake` pump on the external thread (not an autonomous blocking SPSC
   consumer), and channel spawns a receiver task on the external worker via `ExternalWorker.spawn`

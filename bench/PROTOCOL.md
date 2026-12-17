@@ -444,20 +444,21 @@ multi-value driver selection, erroring only when nothing remains).
 Wake-mode mappings and limits:
 
 - `scheduler` (public path): `SharedWake.new e worker` + `attach` registers one live
-  `WakeRegistration` per stream with `routeKind = shared`; carriers start with
-  `Runtime.startCarriers`/`Runtime.runCarriers`. SPSC consumers arm and park; `tryOffer` publishes,
+  `WakeRegistration` per stream with `routeKind = shared`; carriers are started through
+  `Runtime.runCarriers`. SPSC consumers arm and park; `tryOffer` publishes,
   and the claimed doorbell kick is drained by `SpscConsumer.deliverWake` with the registration's
   strict owner `target`, whose accepted prompt resumes the owner lane and takes via `tryTake`. MPSC
   attaches the strict target with `Mpsc.attachOwner`, parks on `awaitOwner`, takes with
   `takeDataBatch`, verifies items and calls `settleInFlight`; blocked producers use `Mpsc.offer`.
   Channel uses `Channel.send`/`recv` on the owner lane with the recorded-owner route; drains use
   `trySend` plus owner-lane `tryRecv`. Home attaches a `ParkedLane.Home` lane directly.
-- `native-poll` (public path): mirrors the lane-integration native shape: one shared worker per
-  selected stream, a staged `Runtime.Leaf.awaitSignal .sigterm false` task on each worker so
-  `Executor.observe` reports `parked=0` and the carrier loop polls, `Sched.Executor.setCarrierWake e
-  Runtime.wakeOwnerLoops`, and the same `SharedWake` registration target feeding the handoff
-  operations. Arm `home` is not supported (ParkedLane attached-lane setup is not a SharedWake
-  registration path). The observed parked/poll condition is setup evidence, not a timing assertion.
+- `native-poll` (public path): mirrors the lane-integration native shape: `workers` shared workers
+  with a staged `Runtime.Leaf.awaitSignal .sigterm false` task on each worker (the handoff streams
+  run across those workers) so `Executor.observe` reports `parked=0` and the carrier loop polls,
+  `Sched.Executor.setCarrierWake e Runtime.wakeOwnerLoops`, and the same `SharedWake` registration
+  target feeding the handoff operations. Arm `home` is not supported (ParkedLane attached-lane
+  setup is not a SharedWake registration path). The observed parked/poll condition is setup
+  evidence, not a timing assertion.
 - `external` (public path): `ExternalWorker.new` and `attachWake` provide one dedicated OS thread and
   an external registration (`routeKind = external`, `ownerWorker? = none`, `matchesOwner = false`);
   owner tasks are spawned with `ExternalWorker.spawn`. MPSC uses `Mpsc.attachOwner` with the external
@@ -604,11 +605,12 @@ tails, workers, streams, then repeats; for `handoff-matrix`, routes, handoffs, c
 contention, tails, workers, streams, then repeats; for `native-sync`, families, cases, waiters,
 repeats with public then c-direct per selection. The driver validates every argument and knob before
 running: `--workers` values in `1..64` (`handoff-matrix` default 2 and requires `>= 2`; explicit `<2`
-with `handoff-matrix` is exit 2; under `all` lower values are skipped for `handoff-matrix` with a
-stderr note), `--streams` positive and `<= --iterations`, known scenario, `cps` mode except `async`
-for `native-sync` only, and scenario scoping for every new axis (explicit use with a non-supporting
-scenario is exit 2; under `--scenario all` the axis applies only to supporting scenarios and
-unsupported pairs/values are filtered with stderr notes, erroring only when nothing remains).
+with `handoff-matrix` is exit 2; under `all` values below 2 are skipped for `handoff-matrix`, with a
+stderr note when none remains), `--streams` positive and `<= --iterations`, known scenario, `cps`
+mode except `async` for `native-sync` only, and scenario scoping for every new axis (explicit use
+with a non-supporting scenario is exit 2; under `--scenario all` the axis applies only to supporting
+scenarios and unsupported pairs/values are filtered with stderr notes, erroring only when nothing
+remains).
 `--lane-path ffi` requires selected workers/streams exactly 1 and rejects explicit `--wake`;
 `native-sync` rejects explicit `--workers`/`--streams`. With `--binary` missing or not executable, or
 `--build` set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the
@@ -1006,6 +1008,13 @@ A recorded baseline campaign ships its raw streams and metadata sidecar under `b
 - `dispatch-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for `dispatch` and the
   `lifecycle-*` scenarios with the documented optional fields (including repeat=1 stdout records
   from any `--perf-stat` wrapped invocation).
+- `handoff-dispatch-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for
+  `handoff-dispatch` rows with the documented optional fields.
+- `handoff-matrix-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for `handoff-matrix`
+  rows with the documented optional fields.
+- `native-sync-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for `native-sync` rows
+  (paired public/c-direct records when `--native-path both` is selected) with the documented optional
+  fields.
 - `workloads-<short-sha>.txt` — `bench/workloads.sh` `BENCH-RECORD` lines with the documented optional
   fields.
 - `echo-<short-sha>.txt` — `bench/run.sh` echo `order|`/`session|`/`pair|`/`summary|` lines (and
@@ -1017,9 +1026,10 @@ A recorded baseline campaign ships its raw streams and metadata sidecar under `b
 - `profile-<target>.txt` — perf/profile summary files: target header, exact command, sample count and
   top self-time symbols; these are not `BENCH-RECORD` lines and their shares are not paired ratios.
 - `campaign-<short-sha>.md` — the metadata sidecar for the campaign: measured full commit and date,
-  worker name, zone, machine shape (vCPU/memory), CPU platform, kernel, OS, online CPUs, exact
-  commands, load ranges, observed setup issues/flakes, worker binary setup, setup limits (including
-  unavailable perf counters or a same-host two-step echo topology) and the file index. `BENCH-RECORD`
+  worker name and zone (or the local host when no cloud worker was used), machine shape (vCPU/memory
+  or local online CPUs), CPU platform, kernel, OS, online CPUs, exact commands, load ranges, observed
+  setup issues/flakes, worker binary setup, setup limits (including unavailable perf counters or a
+  same-host two-step echo topology) and the file index. `BENCH-RECORD`
   carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and `commit`, but has
   no worker-name, zone or machine-shape field, so the sidecar is the provenance source for those.
   Raw `perf.data` files are not part of `bench/results/` unless the campaign sidecar says they are
@@ -1040,4 +1050,7 @@ The v0.20.0 example is `bench/results/campaign-88d4b13.md` together with `runtim
 `echo-b4c4a0a.txt` and `perfstat-b4c4a0a.txt`, measured on
 `b4c4a0a4b369ee7bf27545e5ef30a5092698b1f4`. The 0.21.0 local smoke example is
 `bench/results/campaign-smoke-2780314.md` with the four `smoke-*-2780314.txt` files, measured on
-`2780314539dd96202297f55e747a74e0b4edd310`.
+`2780314539dd96202297f55e747a74e0b4edd310`. The 0.21.0 indicative handoff and native-sync
+example is `bench/results/campaign-2e95c3a.md` with `handoff-dispatch-2e95c3a.txt`,
+`handoff-matrix-2e95c3a.txt` and `native-sync-2e95c3a.txt`, measured on
+`2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`.

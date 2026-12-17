@@ -1,16 +1,16 @@
 # Handoff and native-sync instrumentation campaign — measured on `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`
 
-Campaign metadata sidecar for the B218 raw streams in this directory. The raw `BENCH-RECORD` lines carry
-`commit`, `kernel`, `cpuPlatform`, `cores`, `pinning` and `loadBefore`/`loadAfter`; this sidecar records the
-worker/device provenance, exact commands, load ranges, observed results, attribution rows and limits.
+Campaign metadata sidecar for the handoff and native-sync raw streams in this directory. The raw
+`BENCH-RECORD` lines carry `commit`, `kernel`, `cpuPlatform`, `cores`, `pinning` and
+`loadBefore`/`loadAfter`; this sidecar records the worker/device provenance, exact commands, load
+ranges, observed results, attribution rows and limits.
 
 ## Provenance
 
 - **Measured commit:** `2e95c3a8859c3ba7c62f70b6897ef8422eeb8346` (`2e95c3a`)
-- **Prerequisite commit:** `bec0b2a` (I217 S1 public wake adapters), merged into `wi/b218` at `c893760`
+- **Prerequisite commit:** `bec0b2a` (public wake adapters), merged at `c893760`
 - **Date:** 2026-12-17
-- **Branch:** `wi/b218`
-- **Clean-tree statement:** worktree clean (`git status --porcelain` empty) at `2e95c3a` before and after the
+- **Clean-tree statement:** working tree clean (`git status --porcelain` empty) at `2e95c3a` before and after the
   campaign; each driver invocation passed `--commit 2e95c3a8859c3ba7c62f70b6897ef8422eeb8346`, and every raw
   record names that commit.
 - **Host:** `guanyin` (local workstation; no cloud worker or zone)
@@ -248,9 +248,9 @@ The two columns measure different scopes (see Limits) and are attribution rows, 
   ratio or speedup claim is made across rows or invocations.
 - **No perfstat counters or profiles.** `--perf-stat` was not used; no PMU counters or `perf record` profiles
   back these rows.
-- **Wake modes.** `scheduler` and `native-poll` public rows use `Runtime.SharedWake` registrations on a fixed
-  shared worker; `scheduler` parks the owner computation through the carrier scheduler, `native-poll` uses the
-  staged carrier native-poll boundary (`Runtime.Leaf.awaitSignal` + `Scheduler.setCarrierWake`). `external`
+- **Wake modes.** `scheduler` and `native-poll` public rows use `Runtime.SharedWake` registrations on fixed
+  shared workers; `scheduler` parks the owner computation through the carrier scheduler, `native-poll` uses the
+  staged carrier native-poll boundary (`Runtime.Leaf.awaitSignal` + `Sched.Executor.setCarrierWake`). `external`
   rows use `Runtime.ExternalWorker` on one dedicated OS thread: MPSC attaches the owner through
   `Mpsc.attachOwner` with the registration target, SPSC uses an explicit `SpscConsumer.deliverWake` pump on
   the external thread (not an autonomous blocking SPSC consumer), and channel spawns a receiver task on the
