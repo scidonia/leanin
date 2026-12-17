@@ -18,8 +18,11 @@ public operations on scalar values; H7 imports `LeanIn.Runtime.Net` alongside th
 existing `ParkedLane.Home` and `Task.Sync.Channel` smoke. H8 checks the public result inductives, operations, and
 compiled archive symbols. H9 inspects the compiled `lane_handoff_spsc` object and the `pinned_cell` object built
 in the same invocation. H10 inspects the changed path set, the `lakefile.lean` diff, and protected shared paths.
-No scenario reads source text as behavior, a private field, or a native ring address, and no scenario reaches a
-network service, a language model, or a live clock.
+H11 runs the public benchmark runner once with small capacity, iteration, and repeat arguments, parses its
+`spsc-bench|...` stdout records, and checks the repository path set, isolated `TMPDIR`, runner cleanup shape, and
+`lakefile.lean` bench-target absence. H10 and H11 inspect artifact paths and build definitions rather than runtime
+behavior; no scenario reads source text as behavior, a private field, or a native ring address, and no scenario
+reaches a network service, a language model, or a live clock.
 
 ## Command
 
@@ -36,6 +39,7 @@ nix develop -c bash tests/spsc-handoff-contract.sh H7
 nix develop -c bash tests/spsc-handoff-contract.sh H8
 nix develop -c bash tests/spsc-handoff-contract.sh H9
 nix develop -c bash tests/spsc-handoff-contract.sh H10
+nix develop -c bash tests/spsc-handoff-contract.sh H11
 ```
 
 The setup step builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, and `lane_handoff_spsc`
@@ -50,8 +54,11 @@ The temporary Lean caller, the temporary native probe source and object, and eve
 directory removed on exit; no tracked file is written outside the two contract files. The probe is compiled with
 `cc -c -O2 -I"$(lean --print-prefix)/include"` and linked into the temporary caller for H1, H2, and H3. H8 joins
 the Lean caller's fields with the shell symbol and compile-detector fields into one `spsc|scenario=H8|...|done=1`
-record; H9 and H10 are shell-only and print their own single record. Each invocation runs one scenario once and
-does not run the wider suite.
+record; H9, H10, and H11 are shell-only and print their own single record. H11 invokes
+`bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2` once with an outer timeout and
+an isolated `TMPDIR` created under the fixture's `mktemp -d` workspace; the runner performs its own library build,
+driver compile with `lake env lean --stdin -c`, link with `lake env leanc`, and single driver run, with its
+temporary files under that `TMPDIR`. Each invocation runs one scenario once and does not run the wider suite.
 
 ### Base absence observation
 
@@ -60,10 +67,18 @@ revision `76c03401d3a23fbdd7e5362e92b99404c48e8bb9` in an isolated throwaway cop
 absence observation instead of a scenario. The selector `base` is valid for this mode; any valid scenario
 selector also keeps the observation mode when the candidate sources are absent. The fixture builds
 `LeanIn:static`, `netuv`, `pinned_cell`, and `lane_handoff_common`, runs the compile, file, lakefile, probe,
-existing-behavior, and object detectors described below, prints the separate `spsc|role=...` records, and exits
-`3`. A check that the candidate sources are present but report absent, or that a control fails, is a setup failure
-(exit `2`), never a scenario result. In an archive copy without `.git`, set `SPSC_BASE_COMMIT` to the revision
-being observed; the default is `76c03401d3a23fbdd7e5362e92b99404c48e8bb9`.
+existing-behavior, object, bench file, bench search, and bench lakefile detectors described below, prints the
+separate `spsc|role=...` records, and exits `3`. A check that the candidate sources are present but report absent,
+or that a control fails, is a setup failure (exit `2`), never a scenario result. In an archive copy without
+`.git`, set `SPSC_BASE_COMMIT` to the revision being observed; the default is
+`76c03401d3a23fbdd7e5362e92b99404c48e8bb9`.
+
+The base archive rerun copies the two contract files into a fresh
+`git archive 76c03401d3a23fbdd7e5362e92b99404c48e8bb9 | tar -x -C <temporary directory outside the repository>`
+with `.git` absent; with `SPSC_BASE_COMMIT=76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, both selector `base` and
+selector `H11` exit `3` and print the S1 role records plus the four bench role records. The bench search detector
+scans only `LeanIn`, `c`, and `bench`, never `tests`, so the copied contract files themselves do not affect the
+absence counts.
 
 The fixture never disables production behavior to induce a failure. An absent boundary is reported by the base
 absence observation; on a tree where the candidate sources are present, the fixture runs the selected scenario.
@@ -125,6 +140,32 @@ The base observation runs the same detectors in separately named roles, plus the
   finds matching lock symbols including `uv_mutex_lock` and `uv_mutex_unlock` and `uv_once`, and finds matching
   lock call targets in its disassembly, while no `lane_handoff_spsc.o` or `np_spsc_` symbol exists at base
   (`role=no-lock-detector-control`).
+- **Bench absence evidence (`role=bench-absence-evidence`).** The file detector finds `tests/spsc-handoff/`,
+  `tests/spsc-handoff/SpscBench.lean`, and `tests/spsc-handoff/run-bench.sh` absent; the same search detector over
+  `LeanIn/`, `c/`, and `bench/` (never `tests/`) finds zero matches for `Spsc`, `SpscBench`, and `spsc-bench`;
+  and the lakefile detector finds zero `SpscBench` and zero `lane_handoff_spsc` matches and no `lean_exe` target
+  for the bench driver. Combined with the S1 absence evidence, both the handoff module/native and the S2 bench
+  driver/runner are absent under any name.
+- **Bench detector-validity control (`role=bench-detector-validity-control`).** The same file detector finds
+  existing `bench/PROTOCOL.md`, `bench/runtime.sh`, `bench/workloads.sh`, `bench/dispatch.sh`, `bench/run.sh`,
+  `LeanIn/Exe/PerfBench.lean`, and `LeanIn/Exe/PerfWorkloads.lean`; the same search detector finds
+  `Task.Sync.Channel` and `ParkedLane` in `bench/PROTOCOL.md` and `ParkedLane` in `bench/runtime.sh`, plus
+  non-zero tree counts in `LeanIn/`, `c/`, and `bench/`; and the same lakefile detector finds `lean_exe perfBench`
+  and `lean_exe perfWorkloads`.
+- **Bench equivalent exposure under another name (`role=bench-equivalent-exposure-check`).** At the base revision
+  the existing benchmark suite compares `Task.Sync.Channel` and `Runtime.ParkedLane.Home` and other runtime shapes
+  (`bench/PROTOCOL.md` carries the `channel` and `mailbox` scenario rows; `bench/runtime.sh` lists both scenarios;
+  `bench/workloads.sh` lists `mailbox-loop`; `LeanIn/Exe/PerfBench.lean` has the channel loop;
+  `LeanIn/Exe/PerfWorkloads.lean` has `mailbox-loop`; `lakefile.lean` defines `lean_exe perfBench` and
+  `lean_exe perfWorkloads`), but it has no Spsc module/native under any name, no Spsc hot-path versus
+  full-handoff rows, no `spsc-bench|...` record prefix, no matching-capacity paired Spsc/Channel/Home
+  single-invocation runner, and no `tests/spsc-handoff/` driver. The role record binds those positive existing
+  markers with zero `SpscBench`/`spsc-bench` matches and absent bench files and directory.
+- **Existing-benchmark control (`role=existing-benchmark-control`).** The base existing benchmark suite is present
+  and unchanged: `bench/PROTOCOL.md` states the `BENCH-RECORD` protocol and carries the `channel` and `mailbox`
+  scenario rows, and `bench/runtime.sh`, `bench/workloads.sh`, `bench/dispatch.sh`, `bench/run.sh`,
+  `LeanIn/Exe/PerfBench.lean`, and `LeanIn/Exe/PerfWorkloads.lean` are present; the role record binds those
+  presence and protocol-marker checks together with zero `SpscBench`/`spsc-bench` matches.
 
 ## Scenarios
 
@@ -482,3 +523,97 @@ spsc|scenario=H10|ownedLeanPresent=1|ownedNativePresent=1|controlCorePresent=1|c
 **Base-observation roles.** Common absence evidence (the owned Spsc files and lakefile target are absent at base);
 detector-validity control (the same file detector finds `Core.lean` and `c/lane_handoff_common.c`, and the
 lakefile detector finds `lane_handoff_common`); the base protected shared paths are unchanged by definition.
+
+### H11 — Paired interleaved Spsc hot/full versus Channel/Home benchmark records
+
+**Actor.** Benchmark invocation client at the repository root running the public bench runner
+`tests/spsc-handoff/run-bench.sh` inside the development shell; no network service, language model, or external
+service.
+
+**Boundary.** One external invocation
+`bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2` from the repository root, its
+exit status, its stdout `spsc-bench|...` records, the repository path set before and after the invocation, the
+isolated `TMPDIR` after exit, the committed runner script's cleanup shape, and the `lakefile.lean` diff from base
+`76c03401d3a23fbdd7e5362e92b99404c48e8bb9`. No private Lean or native state is read.
+
+**Given.** A candidate worktree with `tests/spsc-handoff/SpscBench.lean` and `tests/spsc-handoff/run-bench.sh`
+present, existing `bench/` files and `LeanIn/Exe/PerfBench.lean` present, a before snapshot of
+`git status --porcelain=v1`, `git diff --name-only 76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, and
+`git ls-files --others --exclude-standard`; an isolated temporary `TMPDIR` created under the fixture's `mktemp -d`
+workspace; and explicit small `--capacities 1,64 --iterations 2 --repeats 2` arguments.
+
+**When.** The fixture runs the runner exactly once under an outer timeout with the isolated `TMPDIR`, captures
+stdout and stderr, records the exit status, takes the after repository and `TMPDIR` snapshots, and strictly parses
+each stdout line as a `spsc-bench|...` record. It binds parsed fields to their names and compares the parsed row
+table, field relations, and artifact checks rather than token presence in concatenated text.
+
+**Then.**
+
+1. The runner exits `0` and stdout contains exactly 12 well-formed `spsc-bench|...` records with no extra stdout
+   lines, missing record, or repeated record. Every record has the exact field order
+   `spsc-bench|shape=...|variant=...|path=...|capacity=...|iterations=...|repeats=...|minNsPerOp=...|medianNsPerOp=...|maxNsPerOp=...|commit=...|date=...|command=...|host=...|loadavg=...|limits=...`;
+   keys are unique and non-empty; numeric fields are decimal.
+2. The parsed row set is exactly the 12 rows below, each `(shape, variant, path, capacity)` tuple appearing once:
+   for capacities `1` and `64`, `stream/spsc-hot/hot-path`, `stream/spsc-full/full-handoff`,
+   `stream/channel/baseline`, `mailbox/home/baseline`, `mailbox/spsc-full/full-handoff`, and
+   `mailbox/channel/baseline`. Both shapes (`stream`, `mailbox`), both capacities (`1`, `64`), and all four
+   variants (`spsc-hot`, `spsc-full`, `channel`, `home`) appear.
+3. Every row has `iterations=2`, `repeats=2`, and decimal `minNsPerOp`, `medianNsPerOp`, `maxNsPerOp` with
+   `min <= median <= max`; no ratio field exists, and no timing ordering or speed ratio between variants is
+   asserted.
+4. All 12 rows share the same invocation metadata: `commit`, `date`, `command`, `host`, and `loadavg` are equal
+   across rows. `commit` matches sanitized `git rev-parse HEAD` when git is available and otherwise `unknown`;
+   `date` is a UTC RFC3339 `...Z` timestamp or `unknown`; `command` is exactly
+   `bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2`; `host` is nonempty;
+   `loadavg` is nonempty and either `unknown` or three slash-separated numeric load components; `limits` is
+   nonempty on every row.
+5. The affirmative separation control holds in the same invocation: `stream/spsc-hot` rows have `path=hot-path`
+   and `stream/spsc-full` rows have `path=full-handoff`; they are distinct rows with different path labels and
+   their `limits` fields differ at the same capacity. Both hot-path and full-handoff families appear; no speed
+   ratio is inferred. The `mailbox/spsc-full` rows carry `path=full-handoff` beside the matching-capacity `home`
+   and `channel` baseline rows.
+6. The `mailbox/home` row is present at both capacities with `path=baseline`, and its `limits` field states the
+   producer-side limit: it names that only the `Home.offer`+`Ticket.await` pair on an attached lane is timed and
+   that producer-only `tryOffer` has no settlement without the attached lane and is not a separate row, bound by
+   the phrases `producer-only` and `not a separate row`.
+7. The artifact and scope checks hold: the before and after repository path sets are equal, so the invocation
+   creates or modifies no tracked or untracked non-ignored repository path; `tests/spsc-handoff/` contains only
+   `SpscBench.lean` and `run-bench.sh` after the run; the isolated `TMPDIR` is empty after exit; the committed
+   runner script contains a `mktemp -d` allocation and an `rm -rf` cleanup trap; and `lakefile.lean` contains no
+   `SpscBench` reference and its diff from base adds no `lean_exe` or `lean_lib` target for the bench driver.
+
+**Why.** One paired, interleaved invocation must print complete, parseable Spsc, Channel, and Home records at both
+capacities without asserting a timing ratio, must separate the hot path from the full handoff, must state the
+producer-side limit for the Home row, and must leave the worktree and temporary directory clean without adding a
+lakefile target.
+
+**Expected record.**
+
+Shell summary record:
+
+```text
+spsc|scenario=H11|runnerExit=0|rowCount=12|streamRows=6|mailboxRows=6|hotRows=2|fullRows=4|baselineRows=6|capacities=1,64|variants=spsc-hot,spsc-full,channel,home|iterations=2|repeats=2|hotPath=hot-path|fullPath=full-handoff|homeLimit=producer-only|repoPathsUnchanged=1|tempDirEmpty=1|lakefileBenchTargets=0|done=1
+```
+
+Runner stdout record template, 15 fields after the `spsc-bench` prefix in exact order:
+
+```text
+spsc-bench|shape=<stream|mailbox>|variant=<spsc-hot|spsc-full|channel|home>|path=<hot-path|full-handoff|baseline>|capacity=<1|64>|iterations=2|repeats=2|minNsPerOp=<nat>|medianNsPerOp=<nat>|maxNsPerOp=<nat>|commit=<git-sha-or-unknown>|date=<utc-rfc3339-or-unknown>|command=bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2|host=<nonempty>|loadavg=<1/5/15-or-unknown>|limits=<nonempty construction and limits text>
+```
+
+The 12 stdout rows are the six tuples above at capacity `1` and at capacity `64`, each printed once.
+
+**Mock/probe shape.** No network, language model, or external service is used. The benchmark driver reads host
+metadata (`git`, `date -u`, `uname`, `/proc/loadavg`) and `IO.monoNanosNow` for raw nanosecond metrics; those are
+the instrument, not mocked, and the scenario asserts only record shape and relations, never a timing threshold,
+clock causality, or cross-variant ratio. The fixture supplies the isolated `TMPDIR` under its own `mktemp -d`
+workspace and uses shell record, path, and diff detectors; no tracked scratch file is written.
+
+**Base-observation roles.** Common absence evidence, detector-validity control, equivalent-exposure check, probe
+control, existing-behavior control, and no-lock detector control, plus the four bench roles: bench absence
+evidence (`role=bench-absence-evidence`), bench detector-validity control
+(`role=bench-detector-validity-control`), bench equivalent exposure (`role=bench-equivalent-exposure-check`),
+and existing-benchmark control (`role=existing-benchmark-control`). At base
+`76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, the Spsc handoff module/native and the `tests/spsc-handoff/`
+bench driver and runner are absent under any name, and no equivalent paired Spsc/Channel/Home benchmark exists;
+the base absence observation prints those role records and exits `3` without disabling production behavior.

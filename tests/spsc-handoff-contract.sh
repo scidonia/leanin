@@ -12,6 +12,7 @@
 # H8 ticketless result shape and absence of wasFull/producer-parking surface.
 # H9 no-mutex/lock check on the compiled hot-path object with same-run control.
 # H10 owned-path scope, lakefile block, and shared-file preservation.
+# H11 paired interleaved Spsc hot/full versus Channel/Home benchmark records.
 #
 # Every temporary caller, probe source/object and log lives under `mktemp -d`; no tracked file is written outside
 # this fixture and its Markdown page. Exit 0: selected scenario's relations hold; exit 1: the selected scenario's
@@ -30,6 +31,7 @@
 #   nix develop -c bash tests/spsc-handoff-contract.sh H8
 #   nix develop -c bash tests/spsc-handoff-contract.sh H9
 #   nix develop -c bash tests/spsc-handoff-contract.sh H10
+#   nix develop -c bash tests/spsc-handoff-contract.sh H11
 #   nix develop -c bash tests/spsc-handoff-contract.sh base
 
 set -uo pipefail
@@ -60,9 +62,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 | H9 | H10 | base) ;;
+H1 | H2 | H3 | H4 | H5 | H6 | H7 | H8 | H9 | H10 | H11 | base) ;;
 *)
-  printf 'spsc: setup error: usage: %s H1|H2|H3|H4|H5|H6|H7|H8|H9|H10|base\n' "$0" >&2
+  printf 'spsc: setup error: usage: %s H1|H2|H3|H4|H5|H6|H7|H8|H9|H10|H11|base\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -246,6 +248,23 @@ count_matches() {
 
 count_in_file() {
   { grep -F -- "$1" "$2" 2>/dev/null || true; } | wc -l | tr -d ' '
+}
+
+count_in_bench_sources() {
+  { grep -rF -- "$1" LeanIn c bench 2>/dev/null || true; } | wc -l | tr -d ' '
+}
+
+repo_path_snapshot() {
+  local dest="$1"
+  local status_file="$1.status" diff_file="$1.diff" others_file="$1.others"
+  git status --porcelain=v1 >"$status_file" 2>/dev/null || return 1
+  git diff --name-only "$base_commit" >"$diff_file" 2>/dev/null || return 1
+  git ls-files --others --exclude-standard >"$others_file" 2>/dev/null || return 1
+  {
+    sed -e 's/^...//' -e 's/ -> .*//' "$status_file"
+    cat "$diff_file"
+    cat "$others_file"
+  } | sed '/^$/d' | sort -u >"$dest"
 }
 
 compile_detector() {
@@ -780,6 +799,124 @@ LEAN
   [ "$pinned_lock_symbol_count" -gt 0 ] && pinned_lock_symbols=1
   [ "$pinned_lock_call_count" -gt 0 ] && pinned_lock_calls=1
 
+  # --- bench absence evidence: file, search (LeanIn/c/bench), and lakefile detectors over the bench driver ---
+  local bench_dir_present=0 bench_lean_present=0 bench_runner_present=0
+  [ -d tests/spsc-handoff ] && bench_dir_present=1
+  [ -f tests/spsc-handoff/SpscBench.lean ] && bench_lean_present=1
+  [ -f tests/spsc-handoff/run-bench.sh ] && bench_runner_present=1
+  local bench_search_spsc bench_search_spsc_bench bench_search_prefix
+  bench_search_spsc="$(count_in_bench_sources 'Spsc')"
+  bench_search_spsc_bench="$(count_in_bench_sources 'SpscBench')"
+  bench_search_prefix="$(count_in_bench_sources 'spsc-bench')"
+  local lake_spsc_bench_matches lake_lane_spsc_matches lake_bench_driver_targets
+  lake_spsc_bench_matches="$(count_in_file 'SpscBench' lakefile.lean)"
+  lake_lane_spsc_matches="$(count_in_file 'lane_handoff_spsc' lakefile.lean)"
+  lake_bench_driver_targets="$(grep -Eic '^lean_exe .*(SpscBench|spsc-bench|Spsc)' lakefile.lean || true)"
+  [ "$bench_dir_present" -eq 0 ] ||
+    setup_error "tests/spsc-handoff is present, so the base bench absence evidence is inconsistent"
+  [ "$bench_lean_present" -eq 0 ] ||
+    setup_error "tests/spsc-handoff/SpscBench.lean is present, so the base bench absence evidence is inconsistent"
+  [ "$bench_runner_present" -eq 0 ] ||
+    setup_error "tests/spsc-handoff/run-bench.sh is present, so the base bench absence evidence is inconsistent"
+  [ "$bench_search_spsc" -eq 0 ] ||
+    setup_error "the bench absence search detector found Spsc occurrences ($bench_search_spsc)"
+  [ "$bench_search_spsc_bench" -eq 0 ] ||
+    setup_error "the bench absence search detector found SpscBench occurrences ($bench_search_spsc_bench)"
+  [ "$bench_search_prefix" -eq 0 ] ||
+    setup_error "the bench absence search detector found spsc-bench occurrences ($bench_search_prefix)"
+  [ "$lake_spsc_bench_matches" -eq 0 ] ||
+    setup_error "lakefile.lean references SpscBench at base ($lake_spsc_bench_matches)"
+  [ "$lake_lane_spsc_matches" -eq 0 ] ||
+    setup_error "lakefile.lean has a lane_handoff_spsc target at base ($lake_lane_spsc_matches)"
+  [ "$lake_bench_driver_targets" -eq 0 ] ||
+    setup_error "lakefile.lean has a bench-driver lean_exe target at base ($lake_bench_driver_targets)"
+
+  # --- bench detector-validity control: same file, search, and lakefile detectors on existing bench artifacts ---
+  local bench_protocol_present=0 bench_runtime_present=0 bench_workloads_present=0
+  local bench_dispatch_present=0 bench_run_present=0 bench_perf_bench_present=0
+  local bench_perf_workloads_present=0
+  [ -f bench/PROTOCOL.md ] && bench_protocol_present=1
+  [ -f bench/runtime.sh ] && bench_runtime_present=1
+  [ -f bench/workloads.sh ] && bench_workloads_present=1
+  [ -f bench/dispatch.sh ] && bench_dispatch_present=1
+  [ -f bench/run.sh ] && bench_run_present=1
+  [ -f LeanIn/Exe/PerfBench.lean ] && bench_perf_bench_present=1
+  [ -f LeanIn/Exe/PerfWorkloads.lean ] && bench_perf_workloads_present=1
+  [ "$bench_protocol_present" -eq 1 ] ||
+    setup_error "bench/PROTOCOL.md is absent at base"
+  [ "$bench_runtime_present" -eq 1 ] ||
+    setup_error "bench/runtime.sh is absent at base"
+  [ "$bench_workloads_present" -eq 1 ] ||
+    setup_error "bench/workloads.sh is absent at base"
+  [ "$bench_dispatch_present" -eq 1 ] ||
+    setup_error "bench/dispatch.sh is absent at base"
+  [ "$bench_run_present" -eq 1 ] ||
+    setup_error "bench/run.sh is absent at base"
+  [ "$bench_perf_bench_present" -eq 1 ] ||
+    setup_error "LeanIn/Exe/PerfBench.lean is absent at base"
+  [ "$bench_perf_workloads_present" -eq 1 ] ||
+    setup_error "LeanIn/Exe/PerfWorkloads.lean is absent at base"
+
+  local bench_search_channel bench_search_parked_lane
+  bench_search_channel="$(count_in_bench_sources 'Task.Sync.Channel')"
+  bench_search_parked_lane="$(count_in_bench_sources 'ParkedLane')"
+  local bench_protocol_channel_matches bench_protocol_parked_matches bench_runtime_parked_matches
+  bench_protocol_channel_matches="$(count_in_file 'Task.Sync.Channel' bench/PROTOCOL.md)"
+  bench_protocol_parked_matches="$(count_in_file 'ParkedLane' bench/PROTOCOL.md)"
+  bench_runtime_parked_matches="$(count_in_file 'ParkedLane' bench/runtime.sh)"
+  local lake_perf_bench_exe_matches lake_perf_workloads_exe_matches
+  lake_perf_bench_exe_matches="$(count_in_file 'lean_exe perfBench' lakefile.lean)"
+  lake_perf_workloads_exe_matches="$(count_in_file 'lean_exe perfWorkloads' lakefile.lean)"
+  [ "$bench_search_channel" -gt 0 ] ||
+    setup_error "the bench detector-validity search control found no Task.Sync.Channel match"
+  [ "$bench_search_parked_lane" -gt 0 ] ||
+    setup_error "the bench detector-validity search control found no ParkedLane match"
+  [ "$bench_protocol_channel_matches" -gt 0 ] ||
+    setup_error "bench/PROTOCOL.md has no Task.Sync.Channel mention at base"
+  [ "$bench_protocol_parked_matches" -gt 0 ] ||
+    setup_error "bench/PROTOCOL.md has no ParkedLane mention at base"
+  [ "$bench_runtime_parked_matches" -gt 0 ] ||
+    setup_error "bench/runtime.sh has no ParkedLane mention at base"
+  [ "$lake_perf_bench_exe_matches" -ge 1 ] ||
+    setup_error "the lakefile detector found no lean_exe perfBench target at base"
+  [ "$lake_perf_workloads_exe_matches" -ge 1 ] ||
+    setup_error "the lakefile detector found no lean_exe perfWorkloads target at base"
+
+  # --- bench equivalent-exposure check: existing Channel/Home bench rows versus absent Spsc bench rows ---
+  local bench_protocol_channel_row_matches bench_protocol_mailbox_row_matches
+  local bench_runtime_channel_scenario_matches bench_runtime_mailbox_scenario_matches
+  local bench_workloads_mailbox_loop_matches bench_perf_bench_channel_loop_matches
+  local bench_perf_workloads_mailbox_loop_matches
+  bench_protocol_channel_row_matches="$(grep -Ec '^\| `channel` \|' bench/PROTOCOL.md || true)"
+  bench_protocol_mailbox_row_matches="$(grep -Ec '^\| `mailbox` \|' bench/PROTOCOL.md || true)"
+  bench_runtime_channel_scenario_matches="$(grep -Ec '^SCENARIOS=.*channel' bench/runtime.sh || true)"
+  bench_runtime_mailbox_scenario_matches="$(grep -Ec '^SCENARIOS=.*mailbox' bench/runtime.sh || true)"
+  bench_workloads_mailbox_loop_matches="$(grep -Ec '^SCENARIOS=.*mailbox-loop' bench/workloads.sh || true)"
+  bench_perf_bench_channel_loop_matches="$(grep -Ec 'def channelLoop' LeanIn/Exe/PerfBench.lean || true)"
+  bench_perf_workloads_mailbox_loop_matches="$(grep -Ec 'mailbox-loop' LeanIn/Exe/PerfWorkloads.lean || true)"
+  [ "$bench_protocol_channel_row_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no channel scenario row in bench/PROTOCOL.md"
+  [ "$bench_protocol_mailbox_row_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no mailbox scenario row in bench/PROTOCOL.md"
+  [ "$bench_runtime_channel_scenario_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no channel entry in bench/runtime.sh"
+  [ "$bench_runtime_mailbox_scenario_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no mailbox entry in bench/runtime.sh"
+  [ "$bench_workloads_mailbox_loop_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no mailbox-loop entry in bench/workloads.sh"
+  [ "$bench_perf_bench_channel_loop_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no channel loop in LeanIn/Exe/PerfBench.lean"
+  [ "$bench_perf_workloads_mailbox_loop_matches" -gt 0 ] ||
+    setup_error "the bench equivalent-exposure check found no mailbox-loop in LeanIn/Exe/PerfWorkloads.lean"
+
+  # --- existing-benchmark control: existing bench suite present and unchanged at base ---
+  local bench_protocol_marker_matches
+  bench_protocol_marker_matches="$(count_in_file 'BENCH-RECORD' bench/PROTOCOL.md)"
+  [ "$bench_protocol_marker_matches" -gt 0 ] ||
+    setup_error "bench/PROTOCOL.md carries no BENCH-RECORD protocol marker at base"
+  [ "$bench_search_spsc_bench" -eq 0 ] && [ "$bench_search_prefix" -eq 0 ] ||
+    setup_error "the existing-benchmark control found SpscBench or spsc-bench matches at base"
+
   printf 'spsc|role=absence-evidence|baseCommit=%s|compileRefused=1|spscSourcePresent=%s|nativeSourcePresent=%s|spscMatches=%s|npSpscMatches=%s|lakeTargetMatches=%s|done=1\n' \
     "$base_commit" "$spsc_lean_present" "$spsc_native_present" "$spsc_matches" "$np_spsc_matches" "$lake_spsc_matches"
   printf 'spsc|role=detector-validity-control|baseCommit=%s|compileAccepted=1|coreSourcePresent=%s|commonSourcePresent=%s|pinnedCellSourcePresent=%s|pinnedCellNativePresent=%s|lakeCommonTargetMatches=%s|done=1\n' \
@@ -790,6 +927,29 @@ LEAN
   printf 'spsc|role=no-lock-detector-control|baseCommit=%s|spscObjectPresent=%s|spscSymbolMatches=%s|pinnedLockSymbols=%s|pinnedLockCalls=%s|pinnedLockSymbolMatches=%s|pinnedLockCallMatches=%s|uvMutexLockPresent=%s|uvMutexUnlockPresent=%s|uvOncePresent=%s|done=1\n' \
     "$base_commit" "$spsc_object_present" "$np_spsc_matches" "$pinned_lock_symbols" "$pinned_lock_calls" \
     "$pinned_lock_symbol_count" "$pinned_lock_call_count" "$uv_mutex_lock_present" "$uv_mutex_unlock_present" "$uv_once_present"
+  printf 'spsc|role=bench-absence-evidence|baseCommit=%s|benchDirPresent=%s|spscBenchSourcePresent=%s|runnerSourcePresent=%s|spscMatches=%s|spscBenchMatches=%s|spscBenchPrefixMatches=%s|lakeSpscBenchMatches=%s|lakeLaneSpscMatches=%s|lakeBenchDriverTargets=%s|done=1\n' \
+    "$base_commit" "$bench_dir_present" "$bench_lean_present" "$bench_runner_present" \
+    "$bench_search_spsc" "$bench_search_spsc_bench" "$bench_search_prefix" \
+    "$lake_spsc_bench_matches" "$lake_lane_spsc_matches" "$lake_bench_driver_targets"
+  printf 'spsc|role=bench-detector-validity-control|baseCommit=%s|protocolPresent=%s|runtimeDriverPresent=%s|workloadsDriverPresent=%s|dispatchDriverPresent=%s|runDriverPresent=%s|perfBenchLeanPresent=%s|perfWorkloadsLeanPresent=%s|searchChannelMatches=%s|searchParkedLaneMatches=%s|protocolChannelMatches=%s|protocolParkedLaneMatches=%s|runtimeParkedLaneMatches=%s|lakePerfBenchExeMatches=%s|lakePerfWorkloadsExeMatches=%s|done=1\n' \
+    "$base_commit" "$bench_protocol_present" "$bench_runtime_present" "$bench_workloads_present" \
+    "$bench_dispatch_present" "$bench_run_present" "$bench_perf_bench_present" "$bench_perf_workloads_present" \
+    "$bench_search_channel" "$bench_search_parked_lane" "$bench_protocol_channel_matches" \
+    "$bench_protocol_parked_matches" "$bench_runtime_parked_matches" \
+    "$lake_perf_bench_exe_matches" "$lake_perf_workloads_exe_matches"
+  printf 'spsc|role=bench-equivalent-exposure-check|baseCommit=%s|protocolChannelRowMatches=%s|protocolMailboxRowMatches=%s|runtimeChannelScenarioMatches=%s|runtimeMailboxScenarioMatches=%s|workloadMailboxLoopMatches=%s|perfBenchChannelLoopMatches=%s|perfWorkloadsMailboxLoopMatches=%s|lakePerfBenchExeMatches=%s|lakePerfWorkloadsExeMatches=%s|spscBenchMatches=%s|spscBenchPrefixMatches=%s|benchDirPresent=%s|spscBenchSourcePresent=%s|runnerSourcePresent=%s|done=1\n' \
+    "$base_commit" "$bench_protocol_channel_row_matches" "$bench_protocol_mailbox_row_matches" \
+    "$bench_runtime_channel_scenario_matches" "$bench_runtime_mailbox_scenario_matches" \
+    "$bench_workloads_mailbox_loop_matches" "$bench_perf_bench_channel_loop_matches" \
+    "$bench_perf_workloads_mailbox_loop_matches" "$lake_perf_bench_exe_matches" \
+    "$lake_perf_workloads_exe_matches" "$bench_search_spsc_bench" "$bench_search_prefix" \
+    "$bench_dir_present" "$bench_lean_present" "$bench_runner_present"
+  printf 'spsc|role=existing-benchmark-control|baseCommit=%s|protocolPresent=%s|runtimeDriverPresent=%s|workloadsDriverPresent=%s|dispatchDriverPresent=%s|runDriverPresent=%s|perfBenchLeanPresent=%s|perfWorkloadsLeanPresent=%s|protocolMarkerMatches=%s|protocolChannelRowMatches=%s|protocolMailboxRowMatches=%s|spscBenchMatches=%s|spscBenchPrefixMatches=%s|done=1\n' \
+    "$base_commit" "$bench_protocol_present" "$bench_runtime_present" "$bench_workloads_present" \
+    "$bench_dispatch_present" "$bench_run_present" "$bench_perf_bench_present" \
+    "$bench_perf_workloads_present" "$bench_protocol_marker_matches" \
+    "$bench_protocol_channel_row_matches" "$bench_protocol_mailbox_row_matches" \
+    "$bench_search_spsc_bench" "$bench_search_prefix"
   printf '%s\n' "$probe_rec"
   printf '%s\n' "$existing_rec"
 }
@@ -2097,6 +2257,356 @@ check_h10() {
   printf '%s\n' "$rec"
 }
 
+# =====================================================================================================
+# H11 — Paired interleaved Spsc hot/full versus Channel/Home benchmark records
+# =====================================================================================================
+
+check_h11() {
+  git cat-file -e "$base_commit^{commit}" 2>/dev/null ||
+    setup_error "base commit $base_commit is not available in this checkout"
+  [ -f tests/spsc-handoff/SpscBench.lean ] ||
+    setup_error "tests/spsc-handoff/SpscBench.lean is absent"
+  [ -f tests/spsc-handoff/run-bench.sh ] ||
+    setup_error "tests/spsc-handoff/run-bench.sh is absent"
+  [ -f lakefile.lean ] || setup_error "lakefile.lean is absent"
+
+  local before_snapshot="$tmp/h11-before.txt"
+  local after_snapshot="$tmp/h11-after.txt"
+  repo_path_snapshot "$before_snapshot" ||
+    setup_error "the repository path snapshot before the benchmark invocation could not be taken"
+
+  local bench_workspace bench_tmpdir
+  bench_workspace="$(mktemp -d "$tmp/h11-workspace.XXXXXX")" ||
+    setup_error "the isolated benchmark workspace could not be created"
+  bench_tmpdir="$bench_workspace/tmpdir"
+  mkdir -p "$bench_tmpdir" ||
+    setup_error "the isolated benchmark TMPDIR could not be created"
+
+  local runner_rc=0
+  TMPDIR="$bench_tmpdir" timeout "$build_watchdog" \
+    bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2 \
+    >"$tmp/h11-runner.out" 2>"$tmp/h11-runner.err"
+  runner_rc=$?
+  [ "$runner_rc" -ne 124 ] ||
+    setup_error "the benchmark runner did not finish before the build watchdog" \
+      "$(tail -n 40 "$tmp/h11-runner.err")"
+  [ "$runner_rc" -eq 0 ] ||
+    setup_error "the benchmark runner exited $runner_rc" \
+      "$(tail -n 40 "$tmp/h11-runner.err")"
+
+  repo_path_snapshot "$after_snapshot" ||
+    setup_error "the repository path snapshot after the benchmark invocation could not be taken"
+
+  local -a raw_lines=()
+  mapfile -t raw_lines <"$tmp/h11-runner.out" || true
+
+  local -a expected_keys=(shape variant path capacity iterations repeats minNsPerOp medianNsPerOp maxNsPerOp commit date command host loadavg limits)
+  local -a numeric_keys=(capacity iterations repeats minNsPerOp medianNsPerOp maxNsPerOp)
+  : >"$tmp/h11-rows.tsv"
+  local line
+  for line in "${raw_lines[@]}"; do
+    local -a parts=()
+    IFS='|' read -r -a parts <<<"$line"
+    [ "${#parts[@]}" -eq 16 ] ||
+      setup_error "malformed benchmark record: expected 16 pipe-separated fields, found ${#parts[@]}" \
+        "record: [$line]"
+    [ "${parts[0]}" = "spsc-bench" ] ||
+      setup_error "malformed benchmark record: prefix is '${parts[0]}', expected 'spsc-bench'" \
+        "record: [$line]"
+    local -a vals=()
+    local idx key_token key val expected_key numeric nk
+    for ((idx = 1; idx < 16; idx++)); do
+      key_token="${parts[$idx]}"
+      [[ "$key_token" == *=* ]] ||
+        setup_error "malformed benchmark record field at position $idx" "record: [$line]"
+      key="${key_token%%=*}"
+      val="${key_token#*=}"
+      expected_key="${expected_keys[$((idx - 1))]}"
+      [ "$key" = "$expected_key" ] ||
+        setup_error "benchmark record field order has '$key' at position $idx, expected '$expected_key'" \
+          "record: [$line]"
+      [ -n "$val" ] ||
+        setup_error "benchmark record field '$key' is empty" "record: [$line]"
+      numeric=0
+      for nk in "${numeric_keys[@]}"; do
+        if [ "$key" = "$nk" ]; then numeric=1; break; fi
+      done
+      if [ "$numeric" -eq 1 ]; then
+        is_nat "$val" ||
+          setup_error "benchmark record field '$key' is not decimal: '$val'" "record: [$line]"
+      fi
+      vals+=("$val")
+    done
+    local row_line=""
+    local v
+    for v in "${vals[@]}"; do
+      if [ -z "$row_line" ]; then
+        row_line="$v"
+      else
+        row_line="$row_line"$'\t'"$v"
+      fi
+    done
+    printf '%s\n' "$row_line" >>"$tmp/h11-rows.tsv"
+  done
+
+  local -a row_shape=() row_variant=() row_path=() row_capacity=()
+  local -a row_iterations=() row_repeats=() row_min=() row_median=() row_max=()
+  local -a row_commit=() row_date=() row_command=() row_host=() row_loadavg=() row_limits=()
+  local s_shape s_variant s_path s_capacity s_iterations s_repeats s_min s_median s_max
+  local s_commit s_date s_command s_host s_loadavg s_limits
+  while IFS=$'\t' read -r s_shape s_variant s_path s_capacity s_iterations s_repeats \
+    s_min s_median s_max s_commit s_date s_command s_host s_loadavg s_limits; do
+    row_shape+=("$s_shape")
+    row_variant+=("$s_variant")
+    row_path+=("$s_path")
+    row_capacity+=("$s_capacity")
+    row_iterations+=("$s_iterations")
+    row_repeats+=("$s_repeats")
+    row_min+=("$s_min")
+    row_median+=("$s_median")
+    row_max+=("$s_max")
+    row_commit+=("$s_commit")
+    row_date+=("$s_date")
+    row_command+=("$s_command")
+    row_host+=("$s_host")
+    row_loadavg+=("$s_loadavg")
+    row_limits+=("$s_limits")
+  done <"$tmp/h11-rows.tsv"
+  local row_count="${#row_shape[@]}"
+
+  [ "$row_count" -eq 12 ] ||
+    assertion_failed "rowCount=$row_count, expected 12" "stdout benchmark records: $row_count"
+
+  local observed_rows_file="$tmp/h11-observed-rows.txt"
+  local expected_rows_file="$tmp/h11-expected-rows.txt"
+  : >"$observed_rows_file"
+  local i j
+  for ((i = 0; i < row_count; i++)); do
+    printf '%s|%s|%s|%s\n' "${row_shape[$i]}" "${row_variant[$i]}" "${row_path[$i]}" "${row_capacity[$i]}" >>"$observed_rows_file"
+  done
+  cat >"$expected_rows_file" <<'EOF'
+stream|spsc-hot|hot-path|1
+stream|spsc-full|full-handoff|1
+stream|channel|baseline|1
+mailbox|home|baseline|1
+mailbox|spsc-full|full-handoff|1
+mailbox|channel|baseline|1
+stream|spsc-hot|hot-path|64
+stream|spsc-full|full-handoff|64
+stream|channel|baseline|64
+mailbox|home|baseline|64
+mailbox|spsc-full|full-handoff|64
+mailbox|channel|baseline|64
+EOF
+  sort "$observed_rows_file" -o "$tmp/h11-observed-rows-sorted.txt"
+  sort "$expected_rows_file" -o "$tmp/h11-expected-rows-sorted.txt"
+  cmp -s "$tmp/h11-expected-rows-sorted.txt" "$tmp/h11-observed-rows-sorted.txt" ||
+    assertion_failed "parsed benchmark row set does not match the expected 12 (shape, variant, path, capacity) rows" \
+      "$(diff -u "$tmp/h11-expected-rows-sorted.txt" "$tmp/h11-observed-rows-sorted.txt" | head -n 60)"
+
+  local rmin rmed rmax
+  for ((i = 0; i < row_count; i++)); do
+    [ "${row_iterations[$i]}" = "2" ] ||
+      assertion_failed "row $i iterations=${row_iterations[$i]}, expected 2" \
+        "row: ${row_shape[$i]}/${row_variant[$i]}/${row_path[$i]}/${row_capacity[$i]}"
+    [ "${row_repeats[$i]}" = "2" ] ||
+      assertion_failed "row $i repeats=${row_repeats[$i]}, expected 2" \
+        "row: ${row_shape[$i]}/${row_variant[$i]}/${row_path[$i]}/${row_capacity[$i]}"
+    rmin="${row_min[$i]}"
+    rmed="${row_median[$i]}"
+    rmax="${row_max[$i]}"
+    if [ $((10#$rmin)) -gt $((10#$rmed)) ] || [ $((10#$rmed)) -gt $((10#$rmax)) ]; then
+      assertion_failed "row $i min/median/max nsPerOp are not monotone: $rmin/$rmed/$rmax" \
+        "row: ${row_shape[$i]}/${row_variant[$i]}/${row_path[$i]}/${row_capacity[$i]}"
+    fi
+  done
+
+  local meta_commit="${row_commit[0]}" meta_date="${row_date[0]}" meta_command="${row_command[0]}"
+  local meta_host="${row_host[0]}" meta_loadavg="${row_loadavg[0]}"
+  for ((i = 0; i < row_count; i++)); do
+    [ "${row_commit[$i]}" = "$meta_commit" ] ||
+      assertion_failed "row $i commit=${row_commit[$i]} differs from row 0 commit=$meta_commit"
+    [ "${row_date[$i]}" = "$meta_date" ] ||
+      assertion_failed "row $i date=${row_date[$i]} differs from row 0 date=$meta_date"
+    [ "${row_command[$i]}" = "$meta_command" ] ||
+      assertion_failed "row $i command=${row_command[$i]} differs from row 0 command=$meta_command"
+    [ "${row_host[$i]}" = "$meta_host" ] ||
+      assertion_failed "row $i host=${row_host[$i]} differs from row 0 host=$meta_host"
+    [ "${row_loadavg[$i]}" = "$meta_loadavg" ] ||
+      assertion_failed "row $i loadavg=${row_loadavg[$i]} differs from row 0 loadavg=$meta_loadavg"
+    [ -n "${row_limits[$i]}" ] ||
+      assertion_failed "row $i limits is empty"
+  done
+
+  local expected_commit="unknown"
+  if expected_commit="$(git rev-parse HEAD 2>/dev/null)" && [ -n "$expected_commit" ]; then
+    expected_commit="${expected_commit//|//}"
+  else
+    expected_commit="unknown"
+  fi
+  [ "$meta_commit" = "$expected_commit" ] ||
+    assertion_failed "commit=$meta_commit, expected repository HEAD $expected_commit"
+
+  local expected_command="bash tests/spsc-handoff/run-bench.sh --capacities 1,64 --iterations 2 --repeats 2"
+  [ "$meta_command" = "$expected_command" ] ||
+    assertion_failed "command=$meta_command, expected $expected_command"
+
+  [[ "$meta_date" =~ ^(unknown|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$ ]] ||
+    assertion_failed "date=$meta_date is neither a UTC RFC3339 ...Z timestamp nor unknown"
+
+  local loadavg_re='^(unknown|[0-9]+(\.[0-9]+)?/[0-9]+(\.[0-9]+)?/[0-9]+(\.[0-9]+)?)$'
+  [[ "$meta_loadavg" =~ $loadavg_re ]] ||
+    assertion_failed "loadavg=$meta_loadavg is neither unknown nor three slash-separated numeric load components"
+
+  local stream_rows=0 mailbox_rows=0 hot_rows=0 full_rows=0 baseline_rows=0
+  local hot_path_value="none" full_path_value="none"
+  local hot_stream_rows=0 full_spsc_rows=0 home_rows=0
+  for ((i = 0; i < row_count; i++)); do
+    case "${row_shape[$i]}" in
+    stream) stream_rows=$((stream_rows + 1)) ;;
+    mailbox) mailbox_rows=$((mailbox_rows + 1)) ;;
+    esac
+    case "${row_variant[$i]}" in
+    spsc-hot) hot_rows=$((hot_rows + 1)) ;;
+    spsc-full) full_rows=$((full_rows + 1)) ;;
+    esac
+    case "${row_path[$i]}" in
+    baseline) baseline_rows=$((baseline_rows + 1)) ;;
+    esac
+    if [ "${row_shape[$i]}" = "stream" ] && [ "${row_variant[$i]}" = "spsc-hot" ]; then
+      hot_stream_rows=$((hot_stream_rows + 1))
+      [ "${row_path[$i]}" = "hot-path" ] ||
+        assertion_failed "stream spsc-hot row at index $i has path=${row_path[$i]}, expected hot-path"
+      hot_path_value="${row_path[$i]}"
+    fi
+    if [ "${row_variant[$i]}" = "spsc-full" ]; then
+      full_spsc_rows=$((full_spsc_rows + 1))
+      [ "${row_path[$i]}" = "full-handoff" ] ||
+        assertion_failed "${row_shape[$i]} spsc-full row at index $i has path=${row_path[$i]}, expected full-handoff"
+      full_path_value="${row_path[$i]}"
+    fi
+    if [ "${row_shape[$i]}" = "mailbox" ] && [ "${row_variant[$i]}" = "home" ]; then
+      home_rows=$((home_rows + 1))
+      [ "${row_path[$i]}" = "baseline" ] ||
+        assertion_failed "mailbox home row at index $i has path=${row_path[$i]}, expected baseline"
+      case "${row_limits[$i]}" in
+      *"producer-only"*) ;;
+      *)
+        assertion_failed "mailbox home row at capacity ${row_capacity[$i]} limits do not state the producer-only limit" \
+          "limits: [${row_limits[$i]}]"
+        ;;
+      esac
+      case "${row_limits[$i]}" in
+      *"not a separate row"*) ;;
+      *)
+        assertion_failed "mailbox home row at capacity ${row_capacity[$i]} limits do not state that producer-only tryOffer is not a separate row" \
+          "limits: [${row_limits[$i]}]"
+        ;;
+      esac
+    fi
+  done
+
+  [ "$hot_stream_rows" -gt 0 ] ||
+    assertion_failed "no stream spsc-hot row was parsed for the hot-path/full-handoff separation control"
+  [ "$full_spsc_rows" -gt 0 ] ||
+    assertion_failed "no spsc-full row was parsed for the hot-path/full-handoff separation control"
+  [ "$home_rows" -eq 2 ] ||
+    assertion_failed "mailbox home row count is $home_rows, expected 2"
+  [ "$hot_path_value" != "$full_path_value" ] ||
+    assertion_failed "hot-path=$hot_path_value and full-handoff path labels are not distinct"
+
+  local hot_limit_match_found=0
+  for ((i = 0; i < row_count; i++)); do
+    if [ "${row_shape[$i]}" = "stream" ] && [ "${row_variant[$i]}" = "spsc-hot" ]; then
+      hot_limit_match_found=0
+      for ((j = 0; j < row_count; j++)); do
+        if [ "${row_shape[$j]}" = "stream" ] && [ "${row_variant[$j]}" = "spsc-full" ] &&
+          [ "${row_capacity[$j]}" = "${row_capacity[$i]}" ]; then
+          hot_limit_match_found=1
+          [ "${row_limits[$i]}" != "${row_limits[$j]}" ] ||
+            assertion_failed "stream spsc-hot and spsc-full limits are identical at capacity ${row_capacity[$i]}" \
+              "limits: [${row_limits[$i]}]"
+        fi
+      done
+      [ "$hot_limit_match_found" -eq 1 ] ||
+        assertion_failed "no matching stream spsc-full row at capacity ${row_capacity[$i]}"
+    fi
+  done
+
+  local capacities_join="none"
+  if [ "$row_count" -gt 0 ]; then
+    capacities_join="$(printf '%s\n' "${row_capacity[@]}" | sort -n -u | paste -sd, -)"
+  fi
+  local variants_join="none"
+  local v present
+  for v in spsc-hot spsc-full channel home; do
+    present=0
+    for ((i = 0; i < row_count; i++)); do
+      if [ "${row_variant[$i]}" = "$v" ]; then present=1; break; fi
+    done
+    if [ "$present" -eq 1 ]; then
+      if [ "$variants_join" = "none" ]; then
+        variants_join="$v"
+      else
+        variants_join="$variants_join,$v"
+      fi
+    fi
+  done
+
+  local repo_paths_unchanged=1
+  if ! cmp -s "$before_snapshot" "$after_snapshot"; then
+    repo_paths_unchanged=0
+    assertion_failed "the repository path set changed during the benchmark invocation" \
+      "$(diff -u "$before_snapshot" "$after_snapshot" | head -n 40)"
+  fi
+
+  local temp_dir_empty=1
+  local residual
+  residual="$(find "$bench_tmpdir" -mindepth 1 -print -quit 2>/dev/null || true)"
+  if [ -n "$residual" ]; then
+    temp_dir_empty=0
+    assertion_failed "the isolated benchmark TMPDIR is not empty after the invocation" \
+      "$(find "$bench_tmpdir" -mindepth 1 -maxdepth 3 | sort | head -n 20)"
+  fi
+
+  local handoff_listing
+  handoff_listing="$(find tests/spsc-handoff -mindepth 1 -maxdepth 1 -printf '%y %f\n' 2>/dev/null | sort | paste -sd, -)"
+  [ "$handoff_listing" = "f SpscBench.lean,f run-bench.sh" ] ||
+    assertion_failed "tests/spsc-handoff contains [$handoff_listing], expected only [f SpscBench.lean,f run-bench.sh]"
+
+  grep -qE 'mktemp[[:space:]]+-d' tests/spsc-handoff/run-bench.sh ||
+    assertion_failed "the benchmark runner script has no mktemp -d allocation"
+  grep -qE 'trap[[:space:]]+.+rm[[:space:]]+-rf' tests/spsc-handoff/run-bench.sh ||
+    assertion_failed "the benchmark runner script has no rm -rf cleanup trap"
+
+  local lake_spsc_bench_matches
+  lake_spsc_bench_matches="$(count_in_file 'SpscBench' lakefile.lean)"
+  [ "$lake_spsc_bench_matches" -eq 0 ] ||
+    assertion_failed "lakefile.lean references SpscBench $lake_spsc_bench_matches time(s), expected 0"
+
+  git diff "$base_commit" -- lakefile.lean >"$tmp/h11-lakefile.diff" 2>/dev/null ||
+    setup_error "git diff on lakefile.lean failed"
+  local lakefile_bench_targets
+  lakefile_bench_targets="$(grep -E '^\+[^+]' "$tmp/h11-lakefile.diff" | grep -Ec 'lean_(exe|lib)' || true)"
+  [ "$lakefile_bench_targets" -eq 0 ] ||
+    assertion_failed "lakefile.lean diff from base adds $lakefile_bench_targets lean_exe/lean_lib line(s), expected 0" \
+      "$(grep -E '^\+[^+]' "$tmp/h11-lakefile.diff" | grep -E 'lean_(exe|lib)' | head -n 10)"
+
+  local home_limit_value="producer-only"
+  local rec
+  rec="spsc|scenario=H11|runnerExit=${runner_rc}|rowCount=${row_count}|streamRows=${stream_rows}|mailboxRows=${mailbox_rows}|hotRows=${hot_rows}|fullRows=${full_rows}|baselineRows=${baseline_rows}|capacities=${capacities_join}|variants=${variants_join}|iterations=${row_iterations[0]}|repeats=${row_repeats[0]}|hotPath=${hot_path_value}|fullPath=${full_path_value}|homeLimit=${home_limit_value}|repoPathsUnchanged=${repo_paths_unchanged}|tempDirEmpty=${temp_dir_empty}|lakefileBenchTargets=${lakefile_bench_targets}|done=1"
+  require_spsc_fields "$rec" \
+    "scenario runnerExit rowCount streamRows mailboxRows hotRows fullRows baselineRows capacities variants iterations repeats hotPath fullPath homeLimit repoPathsUnchanged tempDirEmpty lakefileBenchTargets done"
+  require_numeric_fields_except "$rec" \
+    scenario capacities variants hotPath fullPath homeLimit
+  check_fields "$rec" assert \
+    scenario=H11 runnerExit=0 rowCount=12 streamRows=6 mailboxRows=6 hotRows=2 fullRows=4 \
+    baselineRows=6 capacities=1,64 variants=spsc-hot,spsc-full,channel,home \
+    iterations=2 repeats=2 hotPath=hot-path fullPath=full-handoff homeLimit=producer-only \
+    repoPathsUnchanged=1 tempDirEmpty=1 lakefileBenchTargets=0 done=1
+  printf '%s\n' "$rec"
+}
+
 case "$scenario" in
 H1)
   h1_source
@@ -2151,6 +2661,9 @@ H9)
   ;;
 H10)
   check_h10
+  ;;
+H11)
+  check_h11
   ;;
 esac
 
