@@ -16,6 +16,44 @@ and no automated benchmark cadence is introduced.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "C218 wiki found counting/index/reference pages stale after adding docs/design/13-runtime-contract.md and D38; add them to C218 scope for the same docs pass.",
+      "changes": [
+        {
+          "item": "C218",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "docs/design/13-runtime-contract.md",
+            "docs/interface.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh"
+          ],
+          "to": [
+            "docs/design/13-runtime-contract.md",
+            "docs/interface.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "README.md",
+            "docs/introduction.md",
+            "docs/design/00-glossary.md",
+            "docs/design/03-synchronization.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.22",
   "base": "65072940b3526cebdc3ae7163676362059f760ce",
   "merge": "merge",
@@ -37,7 +75,11 @@ and no automated benchmark cadence is introduced.
         "docs/decisions.md",
         "LeanIn/Model/RuntimeContract.lean",
         "tests/lower-layer-contract.md",
-        "tests/lower-layer-contract.sh"
+        "tests/lower-layer-contract.sh",
+        "README.md",
+        "docs/introduction.md",
+        "docs/design/00-glossary.md",
+        "docs/design/03-synchronization.md"
       ],
       "overlap": "serialize",
       "order": 0,
