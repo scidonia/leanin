@@ -1,0 +1,88 @@
+exec|i=1|shape=spawn-join|peer=leanin|flavor=cps|workers=1|carriers=1|iterations=20|nsPerOp=9495|p50Ns=6493|p99Ns=38424|p999Ns=38424|loadBefore=35.29 12.14 6.45|loadAfter=35.29 12.14 6.45
+exec|i=1|shape=spawn-join|peer=tokio|flavor=current_thread|workers=1|carriers=1|iterations=20|nsPerOp=1106|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=35.29 12.14 6.45|loadAfter=35.29 12.14 6.45
+execpair|i=1|shape=spawn-join|peer=tokio|flavor=current_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=9495|peerNsPerOp=1106|ratio=0.116|topology=local
+exec|i=1|shape=spawn-join|peer=tokio|flavor=multi_thread|workers=1|carriers=1|iterations=20|nsPerOp=435018|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=35.29 12.14 6.45|loadAfter=35.29 12.14 6.45
+execpair|i=1|shape=spawn-join|peer=tokio|flavor=multi_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=9495|peerNsPerOp=435018|ratio=45.815|topology=local
+exec|i=1|shape=spawn-join|peer=node|flavor=single_thread|workers=1|carriers=1|iterations=20|nsPerOp=2358|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=35.29 12.14 6.45|loadAfter=35.29 12.14 6.45
+execpair|i=1|shape=spawn-join|peer=node|flavor=single_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=9495|peerNsPerOp=2358|ratio=0.248|topology=local
+exec|i=2|shape=channel|peer=leanin|flavor=cps|workers=1|carriers=1|iterations=20|nsPerOp=3615|p50Ns=1703|p99Ns=14107|p999Ns=14107|loadBefore=35.29 12.14 6.45|loadAfter=37.75 13.03 6.77
+exec|i=2|shape=channel|peer=tokio|flavor=current_thread|workers=1|carriers=1|iterations=20|nsPerOp=568|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=2|shape=channel|peer=tokio|flavor=current_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=3615|peerNsPerOp=568|ratio=0.157|topology=local
+exec|i=2|shape=channel|peer=tokio|flavor=multi_thread|workers=1|carriers=1|iterations=20|nsPerOp=213|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=2|shape=channel|peer=tokio|flavor=multi_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=3615|peerNsPerOp=213|ratio=0.059|topology=local
+exec|i=2|shape=channel|peer=node|flavor=single_thread|workers=1|carriers=1|iterations=20|nsPerOp=7856|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=2|shape=channel|peer=node|flavor=single_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=3615|peerNsPerOp=7856|ratio=2.173|topology=local
+exec|i=3|shape=mutex|peer=leanin|flavor=cps|workers=1|carriers=1|iterations=20|nsPerOp=2753|p50Ns=611|p99Ns=6022|p999Ns=6022|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=3|shape=mutex|peer=tokio|flavor=current_thread|workers=1|carriers=1|iterations=20|nsPerOp=138|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=3|shape=mutex|peer=tokio|flavor=current_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=2753|peerNsPerOp=138|ratio=0.050|topology=local
+exec|i=3|shape=mutex|peer=tokio|flavor=multi_thread|workers=1|carriers=1|iterations=20|nsPerOp=135|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=3|shape=mutex|peer=tokio|flavor=multi_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=2753|peerNsPerOp=135|ratio=0.049|topology=local
+exec|i=4|shape=semaphore|peer=leanin|flavor=cps|workers=1|carriers=1|iterations=20|nsPerOp=3792|p50Ns=1213|p99Ns=12193|p999Ns=12193|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=4|shape=semaphore|peer=tokio|flavor=current_thread|workers=1|carriers=1|iterations=20|nsPerOp=175|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=4|shape=semaphore|peer=tokio|flavor=current_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=3792|peerNsPerOp=175|ratio=0.046|topology=local
+exec|i=4|shape=semaphore|peer=tokio|flavor=multi_thread|workers=1|carriers=1|iterations=20|nsPerOp=126|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=4|shape=semaphore|peer=tokio|flavor=multi_thread|leaninWorkers=1|leaninCarriers=1|peerWorkers=1|peerCarriers=1|leaninNsPerOp=3792|peerNsPerOp=126|ratio=0.033|topology=local
+exec|i=5|shape=timer|peer=leanin|flavor=cps|workers=1|carriers=1|iterations=20|nsPerOp=7029|p50Ns=4178|p99Ns=39205|p999Ns=39205|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=5|shape=timer|peer=tokio|flavor=current_thread|workers=1|carriers=1|iterations=20|nsPerOp=2285008|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=5|shape=timer|peer=tokio|flavor=multi_thread|workers=1|carriers=1|iterations=20|nsPerOp=2335825|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=5|shape=timer|peer=node|flavor=single_thread|workers=1|carriers=1|iterations=20|nsPerOp=1241822|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=6|shape=spawn-join|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=10171|p50Ns=7264|p99Ns=43292|p999Ns=43292|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=6|shape=spawn-join|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=650077|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+execpair|i=6|shape=spawn-join|peer=tokio|flavor=multi_thread|leaninWorkers=2|leaninCarriers=2|peerWorkers=2|peerCarriers=2|leaninNsPerOp=10171|peerNsPerOp=650077|ratio=63.915|topology=local
+exec|i=7|shape=cross-worker-wake|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=124515|p50Ns=61016|p99Ns=1257215|p999Ns=1257215|loadBefore=37.75 13.03 6.77|loadAfter=37.75 13.03 6.77
+exec|i=7|shape=cross-worker-wake|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=702590|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=37.75 13.03 6.77|loadAfter=40.01 13.91 7.09
+execpair|i=7|shape=cross-worker-wake|peer=tokio|flavor=multi_thread|leaninWorkers=2|leaninCarriers=2|peerWorkers=2|peerCarriers=2|leaninNsPerOp=124515|peerNsPerOp=702590|ratio=5.643|topology=local
+exec|i=8|shape=channel|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=2708|p50Ns=972|p99Ns=11602|p999Ns=11602|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+exec|i=8|shape=channel|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=361|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+execpair|i=8|shape=channel|peer=tokio|flavor=multi_thread|leaninWorkers=2|leaninCarriers=2|peerWorkers=2|peerCarriers=2|leaninNsPerOp=2708|peerNsPerOp=361|ratio=0.133|topology=local
+exec|i=9|shape=mutex|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=2790|p50Ns=571|p99Ns=6242|p999Ns=6242|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+exec|i=9|shape=mutex|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=149|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+execpair|i=9|shape=mutex|peer=tokio|flavor=multi_thread|leaninWorkers=2|leaninCarriers=2|peerWorkers=2|peerCarriers=2|leaninNsPerOp=2790|peerNsPerOp=149|ratio=0.053|topology=local
+exec|i=10|shape=semaphore|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=2771|p50Ns=862|p99Ns=5119|p999Ns=5119|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+exec|i=10|shape=semaphore|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=143|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+execpair|i=10|shape=semaphore|peer=tokio|flavor=multi_thread|leaninWorkers=2|leaninCarriers=2|peerWorkers=2|peerCarriers=2|leaninNsPerOp=2771|peerNsPerOp=143|ratio=0.052|topology=local
+exec|i=11|shape=timer|peer=leanin|flavor=cps|workers=2|carriers=2|iterations=20|nsPerOp=7026|p50Ns=4639|p99Ns=35488|p999Ns=35488|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+exec|i=11|shape=timer|peer=tokio|flavor=multi_thread|workers=2|carriers=2|iterations=20|nsPerOp=2218690|p50Ns=na|p99Ns=na|p999Ns=na|loadBefore=40.01 13.91 7.09|loadAfter=40.01 13.91 7.09
+execsummary|commit=2780314|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|cores=32|pinning=0-31|node=v24.22.3|tokio=1.54.2|clientTopology=local|peer=tokio|flavor=current_thread|workers=1|carriers=1|minLeaninNsPerOp=2753|minPeerNsPerOp=138
+execsummary|commit=2780314|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|cores=32|pinning=0-31|node=v24.22.3|tokio=1.54.2|clientTopology=local|peer=tokio|flavor=multi_thread|workers=1|carriers=1|minLeaninNsPerOp=2753|minPeerNsPerOp=126
+execsummary|commit=2780314|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|cores=32|pinning=0-31|node=v24.22.3|tokio=1.54.2|clientTopology=local|peer=node|flavor=single_thread|workers=1|carriers=1|minLeaninNsPerOp=3615|minPeerNsPerOp=2358
+execsummary|commit=2780314|kernel=6.18.67|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor|cores=32|pinning=0-31|node=v24.22.3|tokio=1.54.2|clientTopology=local|peer=tokio|flavor=multi_thread|workers=2|carriers=2|minLeaninNsPerOp=2708|minPeerNsPerOp=143
+order|A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling
+session|i=1|arm=A|mode=async|peer=leanin|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=local|rounds=200|rps=20893.0|loadBefore=40.97 14.55 7.33|loadAfter=40.97 14.55 7.33
+session|i=1|arm=B|mode=node|peer=node|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=local|rounds=200|rps=17109.0|loadBefore=40.97 14.55 7.33|loadAfter=40.97 14.55 7.33
+session|i=1|arm=C|mode=tokio|peer=tokio|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=local|rounds=200|rps=18313.9|loadBefore=40.97 14.55 7.33|loadAfter=40.97 14.55 7.33
+session|i=1|arm=D|mode=ceiling|peer=ceiling|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=local|rounds=200|rps=33760.3|loadBefore=40.97 14.55 7.33|loadAfter=40.97 14.55 7.33
+pair|i=1|mode=async|leaninRps=20893.0|nodeRps=17109.0|ratio=0.819|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=local
+pair|i=1|mode=async|leaninRps=20893.0|tokioRps=18313.9|ratio=0.877|leanWorkers=2|leanCarriers=2|peerWorkers=2|peerCarriers=2|bindHost=127.0.0.1|topology=local
+pair|i=1|mode=async|control=client-ceiling|leaninRps=20893.0|ceilingRps=33760.3|ratio=1.616|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=local
+summary|commit=2780314|node=v24.22.3|kernel=6.18.67|tokio=1.54.2|client=compiled|serverHost=127.0.0.1|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=127.0.0.1|topology=local|cores=32|pinning=0-31|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor
+summary|order=A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling
+summary|mode=async|pairs=1|leaninMinRps=20893.0|nodeMinRps=17109.0
+summary|mode=async|peer=tokio|pairs=1|leaninMinRps=20893.0|tokioMinRps=18313.9
+summary|mode=async|peer=ceiling|pairs=1|leaninMinRps=20893.0|ceilingMinRps=33760.3
+summary|mode=cps|pairs=0|leaninMinRps=na|nodeMinRps=na
+summary|mode=cps|peer=tokio|pairs=0|leaninMinRps=na|tokioMinRps=na
+summary|mode=cps|peer=ceiling|pairs=0|leaninMinRps=na|ceilingMinRps=na
+summary|mode=vm|pairs=0|leaninMinRps=na|nodeMinRps=na
+summary|mode=vm|peer=tokio|pairs=0|leaninMinRps=na|tokioMinRps=na
+summary|mode=vm|peer=ceiling|pairs=0|leaninMinRps=na|ceilingMinRps=na
+serve|host=127.0.0.1|ports=8391,8395,8396,8392,8393,8394|commit=2780314|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=1|nodeWorkers=1|bindHost=127.0.0.1|topology=two-worker
+order|A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling
+session|i=1|arm=A|mode=async|peer=leanin|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=200|rps=17671.5|loadBefore=41.69 15.13 7.56|loadAfter=41.69 15.13 7.56
+session|i=1|arm=B|mode=node|peer=node|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=200|rps=21005.4|loadBefore=41.69 15.13 7.56|loadAfter=44.52 16.16 7.94
+session|i=1|arm=C|mode=tokio|peer=tokio|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=200|rps=24314.0|loadBefore=44.52 16.16 7.94|loadAfter=44.52 16.16 7.94
+session|i=1|arm=D|mode=ceiling|peer=ceiling|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=200|rps=15450.2|loadBefore=44.52 16.16 7.94|loadAfter=44.52 16.16 7.94
+pair|i=1|mode=async|leaninRps=17671.5|nodeRps=21005.4|ratio=1.189|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+pair|i=1|mode=async|leaninRps=17671.5|tokioRps=24314.0|ratio=1.376|leanWorkers=2|leanCarriers=2|peerWorkers=2|peerCarriers=2|bindHost=127.0.0.1|topology=two-worker
+pair|i=1|mode=async|control=client-ceiling|leaninRps=17671.5|ceilingRps=15450.2|ratio=0.874|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+summary|commit=2780314|node=unobserved|kernel=6.18.67|tokio=1.54.2|client=compiled|serverHost=127.0.0.1|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=127.0.0.1|topology=two-worker|cores=32|pinning=0-31|cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor
+summary|order=A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling
+summary|mode=async|pairs=1|leaninMinRps=17671.5|nodeMinRps=21005.4
+summary|mode=async|peer=tokio|pairs=1|leaninMinRps=17671.5|tokioMinRps=24314.0
+summary|mode=async|peer=ceiling|pairs=1|leaninMinRps=17671.5|ceilingMinRps=15450.2
+summary|mode=cps|pairs=0|leaninMinRps=na|nodeMinRps=na
+summary|mode=cps|peer=tokio|pairs=0|leaninMinRps=na|tokioMinRps=na
+summary|mode=cps|peer=ceiling|pairs=0|leaninMinRps=na|ceilingMinRps=na
+summary|mode=vm|pairs=0|leaninMinRps=na|nodeMinRps=na
+summary|mode=vm|peer=tokio|pairs=0|leaninMinRps=na|tokioMinRps=na
+summary|mode=vm|peer=ceiling|pairs=0|leaninMinRps=na|ceilingMinRps=na

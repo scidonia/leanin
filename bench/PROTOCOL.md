@@ -1,16 +1,21 @@
 # BENCH-RECORD — the runtime benchmark record protocol
 
-`bench/PROTOCOL.md` defines the `BENCH-RECORD` interface produced by `LeanIn/Exe/PerfBench.lean`
-(`lake exe perfBench` / `perfBench`) and its driver `bench/runtime.sh`. Dependent-shaped workload
-benchmarks consume this protocol for their records, and the baseline campaign consumes records from
-both producers. Benchmarks are instruments: records are printed, compared, and reported with their
-host and commit, not asserted as test outcomes.
+`bench/PROTOCOL.md` defines the `BENCH-RECORD` interface produced by
+`LeanIn/Exe/PerfBench.lean` (`lake exe perfBench` / `perfBench`),
+`LeanIn/Exe/PerfDispatch.lean` (`lake exe perfDispatch` / `perfDispatch`) and
+`LeanIn/Exe/PerfWorkloads.lean` (`lake exe perfWorkloads` / `perfWorkloads`), with drivers
+`bench/runtime.sh`, `bench/dispatch.sh` and `bench/workloads.sh`; it also defines the record line
+grammars of the echo calibration and matched-worker peer executor suite in `bench/run.sh`. The
+baseline campaign consumes records from these producers. Benchmarks are instruments: records are
+printed, compared, and reported with their host and commit, not asserted as test outcomes.
 
-All scenario implementations live in the public runtime API. The timed scenario loops use no network
-and no live timer wait; the `timer` shapes advance a `Runtime.HarnessClock` only. Scenario
-synchronization uses event gates, except that `owner-lane` setup polls with a bounded `IO.sleep 1`
-until the carrier records its owner thread id. The executable does not pin itself: CPU pinning is a
-driver responsibility.
+All `perfBench` scenario implementations live in the public runtime API. The timed scenario loops
+use no network and no live timer wait; `timer` shapes advance a `Runtime.HarnessClock` only.
+`perfDispatch` uses the public runtime API except its documented local outcome-cell baseline, which
+is an explicit measured instrument cell and not a runtime primitive. The dependent-shaped workload
+and echo instruments have the transport shapes documented below. Scenario synchronization uses event
+gates, except that `owner-lane` setup polls with a bounded `IO.sleep 1` until the carrier records its
+owner thread id. The executables do not pin themselves: CPU pinning is a driver responsibility.
 
 ## Record grammar
 
@@ -22,9 +27,9 @@ bench|protocol=1|repeat=<R>|scenario=<name>|mode=<mode>|iterations=<N>|wallNs=<N
 
 - Prefix: the first `|`-separated token is the literal `bench`.
 - Every subsequent token is `key=value`; keys are unique.
-- Required fields appear in the exact order shown above. Optional scenario-specific fields, when a
-  producer defines them for a future scenario, follow `loadAfter` in a documented deterministic order
-  and use unique keys; they never replace or reorder the required fields.
+- Required fields appear in the exact order shown above. Optional scenario-specific fields follow
+  `loadAfter` in the exact documented order for the producing executable and scenario, and use unique
+  keys; they never replace or reorder the required fields.
 - Values contain no `|` and no newline. Host-derived strings (`commit`, `kernel`, `cpuPlatform`,
   `pinning`, and load components) are sanitized by replacing `|` with `/` and CR/LF with a space.
   Numeric fields are written in decimal without padding.
@@ -92,6 +97,12 @@ Canonical scenario order is the order printed by the executable's `--list-scenar
 | `pinned-lane` | `async`, `cps`, `vm` | Public `Sched.Executor` pinned-lane primitive: `pushPinnedRaw 0` followed by `takePinned 0`, checking the taken value matches. Mode-independent runtime primitive; the mode field labels the invocation. | N push/take deliveries |
 | `owner-lane` | `cps` | Channel-owner-lane wake deliveries: a waiter on worker 0's pinned lane parks in `Task.Sync.Channel.recv` under a runtime step context (which records its owner); a waker on worker 1's pinned lane performs `Channel.send`; the retry is committed to the recorded owner's lane and the executable fails if the retry's thread id is not worker 0's owner thread id. | N owner-lane wake deliveries |
 | `cancellation-cleanup` | `async`, `cps`, `vm` | N cancellations with exactly-once cleanup observed. `async`: compiled `async def` driver spawns a `Task.Async.finally`-wrapped child through `LeanIn.Async.awaitOp`, waits for its start signal, cancels with `Task.Task.cancel`, awaits the cancelled value, and requires the finalizer counter to be exactly 1. `cps`: the same child/finalizer shape hand-written in `EAsync`. `vm`: `Runtime.Scope` + `Runtime.Scope.onExit` + `VM.runAsyncScoped`/`VM.requestScope` holding a `VM.sleep` on a `HarnessClock`; the scope is cancelled before the 60 s virtual deadline, the outcome must be `.aborted`, the cleanup count must be 1 and remain 1 after a second `cancelNow`/`exit`, and no virtual timer may remain pending. | N cancel-and-cleanup cycles |
+| `carrier-scaling` | `cps` | N cross-carrier `Task.Join` wake deliveries distributed across `--carriers` executors and `--waiters` waiters, verifying each delivery value. | N cross-carrier deliveries |
+| `worker0-contention` | `cps` | N cross-worker `Task.Join` wake deliveries on two carriers with an optional CPU-spin saturator arm enqueued on worker 0's pinned lane that runs during the measured wake pass (`--saturator 1`, `--saturator-spins N`); every delivery value is verified and a mismatch exits 1. | N cross-worker deliveries |
+| `wake-same-carrier` | `cps` | N same-carrier `Task.Sync.Channel` wake deliveries with `--stage` decomposition (`full`, `park`, `placement`, `wake`). | N wake operations |
+| `wake-cross-worker` | `cps` | N worker-0 parked `Task.Join` wakes from worker 1 with `--stage` decomposition. | N wake operations |
+| `wake-owner-lane` | `cps` | N owner-lane `Task.Sync.Channel.recv` wake deliveries with `--stage` decomposition. | N wake operations |
+| `wake-timer` | `cps` | N virtual `Runtime.HarnessClock` timer wakes with `--stage` decomposition; no live wait, and the run verifies virtual-clock progress and that no timer remains pending. | N virtual timer wakes |
 
 Measurement boundaries: for the single-computation scenarios (`spawn-join`, `channel`, `mutex`,
 `semaphore`, timer and `cancellation-cleanup` in their supported modes), executor/clock/channel setup is
@@ -101,7 +112,42 @@ loop. `calibration` and `pinned-lane` time their direct IO loop. `cross-worker-w
 orchestration loop, which includes placement, synchronization and wake delivery. `timer` also advances
 the virtual clock; no host time passes for the sleeps. Every scenario verifies its own observable
 result (value, sent/received outcome, cleanup count, cancellation outcome, pinning of the retry on the
-owner) and exits nonzero if it differs.
+owner) and exits nonzero if it differs. The new `carrier-scaling`, `worker0-contention` and `wake-*`
+scenarios create executors, carriers and gates outside the span and time the per-operation loop;
+`wake-timer` advances only a virtual `Runtime.HarnessClock`. Every scenario collects one nanosecond
+sample per operation and reports nearest-rank `p50Ns`, `p99Ns` and `p999Ns` beside `nsPerOp`;
+latency sampling adds a per-iteration clock read and append and is reported separately from `nsPerOp`.
+
+### Optional record fields and latency percentiles
+
+Optional fields always follow `loadAfter` in the exact order below and never replace or reorder the
+required fields. Keys are unique; values contain no `|` or newline; every optional value is decimal
+except `stage=full|park|placement|wake`. The new scenarios always collect latency samples; existing
+scenarios collect them only when `--latency` is passed. `samples` is the number of per-operation
+nanosecond samples (`samples == iterations`); `p50Ns`, `p99Ns` and `p999Ns` are nearest-rank
+percentiles over the sorted samples: rank `ceil(p/100 * N)` clamped to `1..N`, index `rank - 1`, with
+`p50Ns <= p99Ns <= p999Ns`.
+
+| scenario | optional fields after `loadAfter`, in exact order |
+| --- | --- |
+| `calibration` | none; with `--latency`: `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `spawn-join`, `cross-worker-wake`, `channel`, `mailbox`, `mutex`, `semaphore`, `timer`, `pinned-lane`, `owner-lane`, `cancellation-cleanup` | `carriers` (configured executor carriers); with `--latency`, append `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `carrier-scaling` | `carriers`, `waiters`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `worker0-contention` | `carriers`, `saturator`, `saturatorSpins`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `wake-same-carrier`, `wake-cross-worker`, `wake-owner-lane`, `wake-timer` | `carriers`, `waiters`, `stage`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+
+Optional token values: `stage` is `full`, `park`, `placement` or `wake`; `saturator` is `0` or `1`;
+every other optional value is decimal. `carrier-scaling` runs N cross-carrier Join-wake deliveries
+distributed across `--carriers` workers with `--waiters` waiters, verifying each value.
+`worker0-contention` runs cross-worker Join-wake deliveries with an optional CPU-spin saturator arm on
+worker 0's pinned lane during the measured pass. `wake-same-carrier` uses a same-carrier
+`Task.Sync.Channel` wake; `wake-cross-worker` uses a worker-0 parked `Task.Join` woken from worker 1;
+`wake-owner-lane` uses `Task.Sync.Channel.recv` owner-lane retry; `wake-timer` uses
+`Runtime.HarnessClock` virtual timers only (no live wait) and verifies virtual-clock progress.
+Stage semantics: `full` = placement + park + wake + resume; `park` = entry placement until waiter
+parked; `placement` = enqueue/placement only with no wake wait; `wake` = already-parked waiter woken
+to resumed observation. Each stage sample is one operation; cleanup after the measured span drains
+the operation.
 
 ### Applicability matrix
 
@@ -121,6 +167,12 @@ owner) and exits nonzero if it differs.
 | `pinned-lane` | yes | yes | yes |
 | `owner-lane` | N/A | yes | N/A |
 | `cancellation-cleanup` | yes | yes | yes |
+| `carrier-scaling` | N/A | yes | N/A |
+| `worker0-contention` | N/A | yes | N/A |
+| `wake-same-carrier` | N/A | yes | N/A |
+| `wake-cross-worker` | N/A | yes | N/A |
+| `wake-owner-lane` | N/A | yes | N/A |
+| `wake-timer` | N/A | yes | N/A |
 
 Rationale for N/A pairs:
 
@@ -138,11 +190,17 @@ Rationale for N/A pairs:
 - `owner-lane` is `cps` only because the recorded owner-wake context is supplied by a runtime step
   (`Runtime.fired` on a carrier's pinned lane); the compiled `async def` `awaitOp` route uses an ownerless
   context, so it cannot register a recorded owner to wake, and VM has no runtime step context.
+- The `carrier-scaling`, `worker0-contention` and `wake-*` scenarios are `cps` only: they are
+  hand-written `Task.EAsync`/`EAsync` carrier and wake choreography over `Task.Join`,
+  `Task.Sync.Channel` and `Runtime.HarnessClock`; the compiled `async def` and `Runtime.VM` forms do not
+  expose the worker-0/worker-1 pinned-lane placement and stage decomposition these scenarios measure.
 
 ## Executable CLI
 
 ```
 perfBench --scenario <name> --mode <async|cps|vm> [--iterations N] [--repeat R] [--commit <sha>]
+         [--carriers N] [--waiters N] [--saturator 0|1] [--saturator-spins N]
+         [--stage full|park|placement|wake] [--latency]
 perfBench --list-scenarios
 perfBench --help
 ```
@@ -151,6 +209,20 @@ perfBench --help
   stdout on success. `--iterations` defaults to 1000 and must be positive. `--repeat` defaults to 1,
   must be positive, and is a label recorded in the record; it is not a loop count inside the executable.
   `--commit` overrides git commit detection; an empty value is an argument error.
+- `--carriers N` selects the executor carrier count, `1..64`; default 1 except
+  `cross-worker-wake`, `owner-lane`, `worker0-contention` and `wake-cross-worker`, which default 2 and
+  require `N >= 2`. `calibration` rejects an explicit `--carriers` (exit 2). Existing non-calibration
+  scenarios apply it to executor construction and record `carriers=<N>`.
+- `--waiters N` is in `1..256` (default 1) and is accepted only for `carrier-scaling` and the `wake-*`
+  scenarios; explicit use elsewhere is exit 2.
+- `--saturator 0|1` (default 0) and `--saturator-spins N` (positive, default 10000) are accepted only
+  for `worker0-contention`; explicit use elsewhere is exit 2. `saturator=1` enqueues a foreign CPU-spin
+  item on worker 0's pinned lane that runs during the measured wake pass, and the pass verifies every
+  wake value and exits 1 on mismatch.
+- `--stage full|park|placement|wake` (default `full`) is accepted only for `wake-*`; explicit use
+  elsewhere is exit 2.
+- `--latency` collects per-operation nanosecond samples and appends the latency percentile fields for
+  existing scenarios; the new scenarios always collect them.
 - `--list-scenarios` prints one line per scenario in canonical order:
 
   ```
@@ -195,6 +267,14 @@ Options and environment equivalents (CLI overrides the environment):
 | `--pin-cpus <csv\|first\|none>` | `BENCH_PIN_CPUS` | `first` | CPU affinity applied to each invocation |
 | `--binary <path>` | `BENCH_BINARY` | `.lake/build/bin/perfBench` | executable path; relative paths resolve from the repository root |
 | `--build` | `BENCH_BUILD=1` | off | force `nix develop -c lake build perfBench` |
+| `--carriers <csv\|default>` | `BENCH_CARRIERS` | `default` | carrier counts (e.g. `1,2,4,8`); `default` uses each scenario default; `calibration` runs once per mode/repeat |
+| `--waiters <csv>` | `BENCH_WAITERS` | `1` | waiter counts for `carrier-scaling` and `wake-*` (`1..256`) |
+| `--stage <csv>` | `BENCH_WAKE_STAGE` | `full` | stage(s) for `wake-*` (`full`, `park`, `placement`, `wake`) |
+| `--saturator <off\|on>` | `BENCH_SATURATOR` | `off` | saturator arm for `worker0-contention` (`on` passes `--saturator 1`) |
+| `--saturator-spins <N>` | `BENCH_SATURATOR_SPINS` | `10000` | positive spin count passed to `worker0-contention` |
+| `--latency` | `BENCH_LATENCY=1` | off | pass `--latency` to existing scenarios (new scenarios always sample) |
+| `--perf-stat` | `BENCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit one `perfstat\|` sidecar line per invocation (best-effort; unavailability never fails the record run) |
+| `--perf-stat-out <path>` | `BENCH_PERF_STAT_OUT` | none | append `perfstat\|` lines to path instead of stderr |
 | `--list` | — | — | print the scenario/mode list (same lines as `perfBench --list-scenarios`) and exit 0 |
 | `--help` | — | — | print driver usage and exit 0 |
 
@@ -218,18 +298,31 @@ Selection and order:
    requested scenario. When `--scenario calibration` is selected, only these calibration records are
    emitted.
 2. **Selected scenarios.** For each selected scenario in canonical scenario order excluding
-   `calibration`, for each selected applicable mode in canonical mode order, for each repeat `1..R`,
-   the driver invokes the executable and prints its record. `--scenario all` runs every applicable
-   scenario/mode pair (subject to the mode selection); unsupported pairs are skipped with a stderr note.
-   If a specific scenario is selected and none of the selected modes is applicable to it, the driver
-   exits 2 before emitting any record.
+   `calibration`, for each selected applicable mode in canonical mode order, for each selected carrier
+   value, waiter value, stage value and saturator value, for each repeat `1..R`, the driver invokes the
+   executable and prints its record. `--scenario all` runs every applicable scenario/mode pair (subject
+   to the mode selection); unsupported pairs are skipped with a stderr note. If a specific scenario is
+   selected and none of the selected modes is applicable to it, the driver exits 2 before emitting any
+   record. `--carriers default` uses each scenario's default carrier count (2 for
+   `cross-worker-wake`, `owner-lane`, `worker0-contention` and `wake-cross-worker`, otherwise 1);
+   `calibration` always runs once per selected mode and repeat and rejects an explicit non-default
+   `--carriers` (exit 2). The other axis values apply only to scenarios that accept them: an explicit
+   scenario with an unsupported axis (`--carriers` on calibration, `--waiters` outside
+   `carrier-scaling`/`wake-*`, `--stage` outside `wake-*`, or `--saturator`/`--saturator-spins`
+   outside `worker0-contention`) exits 2; under `--scenario all`, the unsupported axis is skipped with
+   a stderr note. Carrier values below 2 are skipped for scenarios that require at least 2 carriers
+   under `--scenario all` (and rejected under an explicit scenario).
 
 The driver knows the same scenario/mode applicability matrix as the executable. If a selection contains
 some applicable and some unsupported pairs, the unsupported cases are reported on stderr as skipped and
 do not fail the run. Each invocation must exit 0, print exactly one line, and satisfy the record grammar,
 required-key order, uniqueness, required value consistency (`protocol=1`, matching scenario, mode,
-repeat and iterations, numeric required fields); otherwise the driver exits 1 immediately with a
-diagnostic and does not swallow the nonzero status.
+repeat and iterations, numeric required fields), and the scenario's exact optional keys, order and
+values (`carriers`, `waiters`, `stage`, `saturator`, `saturatorSpins`, `samples == iterations`, and
+`p50Ns <= p99Ns <= p999Ns`); otherwise the driver exits 1 immediately with a diagnostic and does not
+swallow the nonzero status. With `--perf-stat`, the driver applies the shared `perfstat|` sidecar
+grammar documented below; an unavailable status never changes the record run's exit code or suppresses
+a record.
 
 Exit codes: `0` every expected record was produced and validated; `1` an executable invocation failed
 or its output was missing or malformed; `2` bad argument, no applicable mode for a specific scenario,
@@ -244,6 +337,132 @@ per-invocation). Across repeated invocations with the same selection, the determ
 and the record key order — are stable; only `repeat`, the measured wall/CPU fields and
 `loadBefore`/`loadAfter` vary with the run. Calibration records precede all scenario records and use
 the same required fields and key order.
+
+## Per-stream dispatch and lifecycle records (`perfDispatch` / `bench/dispatch.sh`)
+
+`perfDispatch` (`LeanIn/Exe/PerfDispatch.lean`) is a `BENCH-RECORD` (`protocol=1`) producer for a
+non-HTTP per-stream request/reply service and per-stream lifecycle microbenchmarks. One invocation runs
+one scenario in mode `cps` and prints one `bench|...` line; `wallNs` covers the N exchanges or
+operations after setup (`nsPerOp = wallNs / iterations`), and every scenario collects one nanosecond
+sample per operation and reports nearest-rank `p50Ns`, `p99Ns` and `p999Ns`.
+
+```
+perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel>
+             --mode cps [--iterations N] [--repeat R] [--commit <sha>]
+             [--workers N] [--streams C] [--variant inline|shared|mailbox]
+             [--outcome-cell join|cell]
+perfDispatch --list-scenarios
+perfDispatch --help
+```
+
+Canonical scenario order is the order of `--list-scenarios` and `bench/dispatch.sh --scenario all`:
+
+| scenario | modes | shape | iterations N means |
+| --- | --- | --- | --- |
+| `dispatch` | `cps` | Non-HTTP per-stream request/reply service: setup creates an executor with `workers` carriers and `streams` stream records; each stream performs its share of the N 8-byte request/reply exchanges, checks the byte-exact reply, and records its outcome. `inline`: handler body runs directly in the stream step on its carrier with no inject or mailbox crossing. `shared`: handler body is spawned through `Runtime.spawnShared`/shared inject and runs on any carrier. `mailbox`: request is offered to a capacity-1 `Runtime.ParkedLane.Home` attached through `Runtime.ParkedLane.attach`, and the stream awaits the `ParkedLane.Ticket`, checking its value and completion. `outcome-cell join`: each stream waits on a `Task.Join` resolved by handler completion (value/error checked). `outcome-cell cell`: each stream waits on a per-stream single-assignment outcome cell implemented locally in `PerfDispatch.lean` as one `Std.Mutex` holding `Option (Except IO.Error α)` plus a waiter list, with first-wins publish resuming registered waiters through `ctx.resumeShared` deferred items and no thread allocation per wait; no public `OutcomeCell` primitive exists in `LeanIn`, so this is a measured local baseline cell, not a runtime claim. | N request/reply exchanges |
+| `lifecycle-join` | `cps` | Per operation `Task.Join.new`, `Task.Join.resolve` through the shared push, `Task.Async.await` and value check; `streams` splits the N operations across streams. | N Join new/resolve/await cycles |
+| `lifecycle-rawcell` | `cps` | Per operation `Runtime.RawCell.new`, resolve, `Runtime.RawCell.await` and value check; `streams` splits N operations. | N RawCell new/resolve/await cycles |
+| `lifecycle-outcome` | `cps` | Per operation local single-assignment outcome cell new, publish, await and value check; `streams` splits N operations. | N outcome-cell new/publish/await cycles |
+| `lifecycle-spawn-cancel` | `cps` | Per operation `Task.Join.new` + `Task.Cancel.new` + `Task.Async.spawn` of a child parked on a never-resolved await with a `Task.Async.finally` counter, `Task.Task.cancel`, await settlement, cancelled-result requirement, and finalizer count exactly 1; `streams` splits N operations. | N spawn/cancel/settlement cycles |
+
+Each scenario verifies its `N` completions (`dispatched == completed == N` for `dispatch`,
+`completed == N` for lifecycle scenarios) and exits 1 on a shortfall or mismatch. Optional fields
+follow `loadAfter` in the exact order below; keys are unique, values contain no `|` or newline, and
+every optional value is decimal except `variant` and `outcomeCell`.
+
+| scenario | optional fields after `loadAfter`, in exact order |
+| --- | --- |
+| `dispatch` | `workers`, `streams`, `variant`, `outcomeCell`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `lifecycle-join`, `lifecycle-rawcell`, `lifecycle-outcome`, `lifecycle-spawn-cancel` | `workers`, `streams`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+
+Token values: `variant` is `inline|shared|mailbox`; `outcomeCell` is `join|cell`; `dispatched ==
+completed == N` for `dispatch`; `completed == N` for lifecycle scenarios; `samples == N` and
+`p50Ns <= p99Ns <= p999Ns` use the same nearest-rank rule as `perfBench`.
+
+Defaults and validation: `iterations=1000`, `repeat=1`, `workers=1` (`1..64`), `streams=1` (positive,
+`iterations >= streams`), `variant=inline`, `outcome-cell=join`. `--variant` and `--outcome-cell` are
+valid for `dispatch` only; an explicit value with a lifecycle scenario is exit 2. Only mode `cps` is
+supported. `--list-scenarios` prints `scenario|<name>|modes=cps|description=<text>` lines in canonical
+order, and `--help` prints usage. Exit codes: `0` record printed; `1` scenario runtime/verification
+failure; `2` bad argument, invalid knob, unsupported mode, unreadable host metadata or setup failure;
+no record is printed on exit 1 or 2.
+
+### Driver `bench/dispatch.sh`
+
+From the repository root:
+
+```bash
+nix develop -c bash bench/dispatch.sh [options]
+```
+
+Options and environment equivalents (CLI overrides the environment):
+
+| option | env | default | meaning |
+| --- | --- | --- | --- |
+| `--scenario <name\|all>` | `BENCH_DISPATCH_SCENARIO` | `all` | scenario selection, run in canonical order |
+| `--mode <cps>` | `BENCH_DISPATCH_MODE` | `cps` | mode passed to the executable (only `cps`) |
+| `--iterations <N>` | `BENCH_DISPATCH_ITERATIONS` | `1000` | iterations per invocation (positive) |
+| `--repeats <N>` | `BENCH_DISPATCH_REPEATS` | `1` | repeated invocations per selection, labelled `repeat=1..N` |
+| `--pin-cpus <csv\|first\|none>` | `BENCH_DISPATCH_PIN_CPUS` | `first` | CPU affinity for each invocation |
+| `--binary <path>` | `BENCH_DISPATCH_BINARY` | `.lake/build/bin/perfDispatch` | executable path (relative resolves from the repo root) |
+| `--build` | `BENCH_DISPATCH_BUILD=1` | off | force `nix develop -c lake build perfDispatch` (env accepts `0` or `1`) |
+| `--workers <csv\|default>` | `BENCH_DISPATCH_WORKERS` | `default` (1) | worker/carrier counts, each `1..64` |
+| `--streams <csv\|default>` | `BENCH_DISPATCH_STREAMS` | `default` (1) | stream counts, positive and `<= --iterations` |
+| `--variant <inline\|shared\|mailbox\|all>` | `BENCH_DISPATCH_VARIANT` | `all` | dispatch variant selection (dispatch only) |
+| `--outcome-cell <join\|cell\|all>` | `BENCH_DISPATCH_OUTCOME_CELL` | `all` | outcome-cell selection (dispatch only) |
+| `--perf-stat` | `BENCH_DISPATCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit `perfstat\|` sidecar lines |
+| `--perf-stat-out <path>` | `BENCH_DISPATCH_PERF_STAT_OUT` | none | append `perfstat\|` sidecar lines to path instead of stderr |
+| `--list` | — | — | print the scenario list (same lines as `perfDispatch --list-scenarios`) and exit 0 |
+| `--help` | — | — | print driver usage and exit 0 |
+
+Selection order: scenarios in canonical order; for `dispatch`, variants `inline`, `shared`,
+`mailbox`, outcome cells `join`, `cell`, worker counts, stream counts, then repeats `1..N` inside; for
+lifecycle scenarios, worker counts, stream counts, then repeats `1..N` inside. The driver validates
+every argument and knob before running: `--workers` values in `1..64`, `--streams` positive and no
+greater than `--iterations`, known scenario, `cps` mode, and that `--variant`/`--outcome-cell` are only
+set when a dispatch scenario is selected. With `--binary` missing or not executable, or `--build`
+set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the binary must
+exist and be executable afterwards. The driver prepends `<repo-root>/.lake/build/lib` to
+`LD_LIBRARY_PATH` for every child (preserving any existing value and leaving the caller's environment
+unchanged). Only `bench|...` records and `--list`/`--help` text go to stdout; build output, skip
+diagnostics and diagnostics go to stderr.
+
+Record validation: each invocation must exit 0, print exactly one line, and satisfy the required
+`bench|...` grammar, required-key order, uniqueness and value consistency (`protocol=1`, matching
+scenario, mode, repeat and iterations, numeric required fields), and the exact scenario optional keys
+in their documented order with values matching the selected knobs: for `dispatch`, `workers`,
+`streams`, `variant`, `outcomeCell`, `dispatched == completed == iterations`, `samples == iterations`
+and ordered percentiles; for lifecycle scenarios, `workers`, `streams`, `completed == iterations`,
+`samples == iterations` and ordered percentiles. Any mismatch or nonzero child status is exit 1.
+`--perf-stat` applies the shared sidecar grammar below. Exit codes: `0` every expected record was
+produced and validated; `1` an executable invocation failed, or a record was missing, extra or
+malformed; `2` bad argument, invalid knob, build failure or pinning setup failure.
+
+## `perfstat|` sidecar
+
+Shared by `bench/runtime.sh` and `bench/dispatch.sh` when `--perf-stat` is set. A bounded preflight
+checks `command -v perf` and probes `perf stat -e cycles -x, -- true`. When available, each child runs
+under `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> -- <child>`;
+`rssKb` is a best-effort `/usr/bin/time -f __RSS__%M` wrapper reading when `/usr/bin/time` exists
+(hence `rssKb=na` when it does not), not a perf event. The event parser accepts tokens equal to the
+event name or beginning with `name:` (for example `cycles:u`). One sidecar line is emitted per
+successful child invocation, in exact order:
+
+```
+perfstat|protocol=1|repeat=<R>|scenario=<s>|mode=<m>|status=ok|cycles=<N>|instructions=<N>|contextSwitches=<N>|pageFaults=<N>|rssKb=<N|na>|command=<sanitized>
+perfstat|protocol=1|repeat=<R>|scenario=<s>|mode=<m>|status=unavailable|reason=<perf-not-found|perf-refused|perf-failed>|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=<sanitized>
+```
+
+`command` is the sanitized child invocation (`|` replaced by `/`, CR/LF by spaces). Sidecar lines are
+appended to `--perf-stat-out <path>` when given, otherwise written to stderr; stdout stays
+records-only. `status=unavailable` (perf missing, preflight refused for permission/paranoid, probe or
+counter parse failed) never changes the driver exit code and never suppresses a `BENCH-RECORD`; a
+parsed `status=unavailable` with reason `perf-failed` is also emitted when a wrapped run's counters are
+missing or unparseable. A host whose `perf` exposes no supported `cycles`/`instructions` PMU events
+(for example a VM where the probe reports `Error: No supported events found. The cycles:u event is
+not supported.` and software events `task-clock,context-switches,page-faults` work individually) emits
+one `status=unavailable|reason=perf-failed` line per wrapped child with every counter field `na`;
+no counter value is fabricated. When `/usr/bin/time` is absent, `rssKb=na`.
 
 ## Dependent-shaped workload records
 
@@ -297,10 +516,11 @@ defaults to 1000 (positive); `--repeat` defaults to 1 (positive; a record label,
 `1..4294967295` (default 64). `--list-scenarios` prints one
 `scenario|<name>|modes=cps|description=<text>` line per shape in canonical order; `--help` prints
 usage. Exit codes: `0` record printed; `1` scenario runtime or verification failure; `2` bad argument,
-invalid knob, unsupported mode, unreadable host metadata or setup failure (including the observed
-intermittent `pinned-serve` setup failure `Io.Listener.abortAccept: the listener's accept side was not
-stopped (native status 0)`, which is a recorded campaign flake, not a contract). On exit 1 or 2 no
-record is printed and the diagnostic goes to stderr.
+invalid knob, unsupported mode, unreadable host metadata or setup failure. The intermittent
+`pinned-serve` setup failure `Io.Listener.abortAccept: the listener's accept side was not stopped
+(native status 0)` was observed in the recorded `88d4b13` campaign (3 of 13 pinned-serve invocations)
+and is fixed in #207 on `release/0.21.0`; it is historical campaign context, not a current contract
+caveat. On exit 1 or 2 no record is printed and the diagnostic goes to stderr.
 
 ### Driver `bench/workloads.sh`
 
@@ -368,69 +588,131 @@ producer: it emits its own line grammar below. Usage:
 nix develop -c bash bench/run.sh [--client compiled|python]
 nix develop -c bash bench/run.sh --server-host HOST [--client compiled|python]
 nix develop -c bash bench/run.sh --serve [--bind-host HOST]
+nix develop -c bash bench/run.sh --suite executor [--peer-carriers CSV] [--iterations N]
 ```
 
 - **Local mode** (default, no `--serve`/`--server-host`): launches and kills one peer per arm per
-  cycle on loopback `127.0.0.1`. LeanIn arms are `bench/echo-lean <port> <mode>` (the `defuncEcho`
+  cycle on the selected `--bind-host` (default `127.0.0.1`), with `topology=local`. LeanIn arms are
+  `bench/echo-lean <port> <mode> --bind-host <bindHost> --workers <lean-workers>` (the `defuncEcho`
   executable) for modes `async`, `cps` and `vm`; the Node arm is `node bench/echo-node.js <port>
-  127.0.0.1`; the Tokio arm is `bench/echo-tokio/target/release/echo-tokio <port> 127.0.0.1` (Tokio
-  version detected and reported, default string `1.54.2`); the client-ceiling arm is
-  `bench/echo-client --serve 127.0.0.1 <port>` (the compiled client against itself as a control, not a
-  target). Each cycle `c = 1..ROUNDS` selects LeanIn mode `MODES[(c-1) % 3]` cycling `async`, `cps`,
-  `vm`, runs arm A (LeanIn), then B (Node), then C (Tokio), then D (client-ceiling), each with the
-  selected load client (`bench/echo-client` or `bench/echo-client.py`).
+  <bindHost>` (`workers=1`, `carriers=1`); the Tokio arm is `bench/echo-tokio/target/release/echo-tokio
+  --flavor <tokio-flavor> --workers <tokio-workers> <port> <bindHost>` (`workers=carriers=<tokio-workers>`;
+  Tokio version detected and reported, default string `1.54.2`); the client-ceiling arm is
+  `bench/echo-client --serve <bindHost> <port>` (`workers=1`, `carriers=1`, the compiled client against
+  itself as a control, not a target). Each cycle `c = 1..ROUNDS` selects LeanIn mode `MODES[(c-1) % 3]`
+  cycling `async`, `cps`, `vm`, runs arm A (LeanIn), then B (Node), then C (Tokio), then D
+  (client-ceiling), each with the selected load client (`bench/echo-client` or
+  `bench/echo-client.py`). `connect_host` derives `127.0.0.1` from `0.0.0.0`, `::1` from `::`/`[::]`
+  and otherwise uses the bind host.
 - **`--client compiled|python`** (default `compiled`; env `CLIENT`, flag overrides) selects the load
   client. In compiled mode the helper builds `bench/echo-client` from `echo-client.rs` with `rustc -O`
   when missing or `BUILD=1`; in python mode it needs `python3`.
-- **`--server-host HOST`** (env `SERVER_HOST`): external load-generator mode. It launches no servers,
-  performs no local peer build and no local Node check/observation (`node=` is reported as
-  `unobserved`); it only needs the selected load client and detects the Tokio version if the binary
-  exists.
+- **`--server-host HOST`** (env `SERVER_HOST`): external load-generator mode with `topology=two-worker`.
+  It launches no servers, performs no local peer build and no local Node check/observation (`node=` is
+  reported as `unobserved`); it only needs the selected load client and detects the Tokio version if
+  the binary exists. The selected client connects to `HOST` and the server peer is expected to listen
+  there.
 - **`--serve`** (with optional `--bind-host HOST`, default `0.0.0.0`; env `BIND_HOST`): server-only
   mode. It validates Node is present (major >= 18), ports are free, and `defuncEcho` / compiled
-  client / Tokio peer exist (building on demand or `BUILD=1`), starts all six peers — LeanIn
-  `async`, `cps`, `vm`, Node, Tokio and client-ceiling — and waits until `SIGTERM`/`SIGINT`,
-  printing one `serve|` line when ready. LeanIn's `defuncEcho` binds loopback only, so a remote
-  LeanIn peer needs forwarding on the server host; Node, Tokio and the ceiling peer listen on
-  `--bind-host`. `--serve` and `--server-host` together are a bad argument (exit 2).
+  client / Tokio peer exist (building on demand or `BUILD=1`), starts all six peers — LeanIn `async`,
+  `cps`, `vm`, Node, Tokio and client-ceiling — and waits until `SIGTERM`/`SIGINT`, printing one
+  `serve|` line when ready. Every peer, including LeanIn's `defuncEcho`, receives `--bind-host <bind>`
+  (LeanIn also receives `--workers <lean-workers>`); `--serve` records `topology=two-worker`.
+  `--serve` and `--server-host` together are a bad argument (exit 2).
+- **`--suite echo|executor`** (default `echo`; env `SUITE`) selects the echo calibration suite or the
+  matched-worker peer executor suite (`--suite executor`, documented below). `--lean-workers N`
+  (env `LEAN_WORKERS`, default 1, `1..64`) sets the LeanIn `defuncEcho` carrier/worker count;
+  `--tokio-flavor current_thread|multi_thread` (env `TOKIO_FLAVOR`, default `multi_thread`) and
+  `--tokio-workers N` (env `TOKIO_WORKERS`, default 1, `1..64`; `current_thread` requires `N=1`) set
+  the Tokio peer; `--peer-carriers CSV` (env `PEER_CARRIERS`, default `1,2,4,8`, each `1..64`) and
+  `--iterations N` (env `ITERATIONS`, default 1000) configure the executor suite. `--bind-host` sets
+  the local bind host (default `127.0.0.1`; `--serve` default `0.0.0.0`).
 - Environment knobs: `ROUNDS` (cycles, default 3), `CONNS` (8), `REQS` (10 000),
   `PAYLOAD` (1024 bytes), `BUILD` (0), `CLIENT_TIMEOUT` (120 s), `NODE_KILL` (0; `1` is a
   contract self-check that kills the first Node server once it listens, forcing the unpaired-run
   failure path in local mode), ports `LEAN_PORT` 8391, `NODE_PORT` 8392, `TOKIO_PORT` 8393,
-  `CEILING_PORT` 8394, `LEAN_CPS_PORT` 8395, `LEAN_VM_PORT` 8396. Port values must be 1..65535 and
-  distinct; `ROUNDS`, `CONNS`, `REQS`, `PAYLOAD` must be positive integers.
+  `CEILING_PORT` 8394, `LEAN_CPS_PORT` 8395, `LEAN_VM_PORT` 8396, and the suite knobs `SUITE`,
+  `LEAN_WORKERS`, `TOKIO_FLAVOR`, `TOKIO_WORKERS`, `PEER_CARRIERS`, `ITERATIONS`. Port values must be
+  1..65535 and distinct; `ROUNDS`, `CONNS`, `REQS`, `PAYLOAD`, `ITERATIONS`, `LEAN_WORKERS`,
+  `TOKIO_WORKERS` and every `PEER_CARRIERS` value must be positive and within their ranges.
+
+### Echo peer CLIs and `defuncEcho` bind-host/workers policy
+
+- **`bench/echo-lean <port> <mode> [--bind-host HOST] [--workers N]`** defaults to `127.0.0.1` and
+  `1`, accepts modes `async|cps|vm`, validates the bind host and workers `1..64` (exit 2 otherwise),
+  passes both flags to `defuncEcho`, and prints
+  `lean-serve|port=<p>|mode=<m>|bindHost=<h>|workers=<N>|carriers=<N>|commit=<sha>` to stderr. It uses
+  `.lake/build/bin/defuncEcho` when present and builds it only when `BUILD=1`; otherwise a missing
+  binary is exit 2.
+- **`echo-tokio`** (`bench/echo-tokio/target/release/echo-tokio`) takes
+  `[--flavor current_thread|multi_thread] [--workers N] <port> [bind-host]` with defaults
+  `multi_thread`, `1`, `127.0.0.1`; `current_thread` rejects `workers != 1`, workers are `1..64`, and
+  `--version` is unchanged.
+- **`node bench/echo-node.js <port> [bind-host]`** serves echo (`workers=1`, `carriers=1`),
+  with bind-host default `127.0.0.1`; its benchmark mode is
+  `node bench/echo-node.js --bench --shape <spawn-join|channel|timer> --iterations N`.
+- **`defuncEcho [port] [mode] [--bind-host HOST] [--workers N]`** keeps the existing positional
+  `[port] [mode]` form (defaults `8080`, `cps`) and modes byte-compatible; `--help` prints usage and
+  exits 0; an unknown option or invalid value exits 2 with a stderr diagnostic; `--workers` is
+  `1..64`. Bind policy (`--bind-host` default `127.0.0.1`):
+
+| `--bind-host` | `Runtime.Listener.bind` address | dualStack |
+| --- | --- | --- |
+| `127.0.0.1` (default) | `Runtime.loopback port` (IPv4 loopback) | false |
+| `::1` | IPv6 `::1`, port | false |
+| `::ffff:127.0.0.1` | IPv6 v4-mapped loopback, port | false |
+| `::` or `[::]` | IPv6 wildcard `::`, port | true |
+| `0.0.0.0` | maps to IPv6 wildcard `::`, port | true |
+
+Any other host exits 2 with a diagnostic naming the accepted set and the `0.0.0.0` → `::` mapping.
+`Runtime.Listener.bind` admits only loopback addresses by default and `::` only with `dualStack=true`;
+IPv4 wildcard is refused by `Listener.bind`, so `0.0.0.0` is mapped explicitly. Workers policy:
+`--workers 1` keeps the existing single-loop path — bind the listener on the calling thread,
+`Sched.Executor.new Task.Item 256 1`, and run the existing accept loop through `Runtime.run` with no
+extra carrier. `--workers N` (`N >= 2`) creates the executor with `N` workers, then runs
+`Runtime.runCarriers e N` with a program that binds the listener inside the carrier run and serves
+through `Runtime.serveForeverShared hooks e l body`, where `body` is the per-connection mode dispatch;
+accepted connection bodies are spawned on the shared inject so any of the `N` carriers may take them,
+and the program runs until process termination. `defuncEcho` does not print to stdout except the
+existing `sc23|` records in the `parentT` mode.
 
 ### Line grammar
 
-Every line goes to stdout, except `setup-error|...`, `forced-kill|...` and `contract-failure|...`
-diagnostics which go to stderr. Fields are `|`-separated; values are sanitized of `|` if printed in
-diagnostics (`detail`, logs).
+Every line goes to stdout, except `setup-error|...`, `forced-kill|...`, `skipped|...`,
+`exec-failure|...` and `contract-failure|...` diagnostics which go to stderr. Fields are
+`|`-separated; values are sanitized of `|` if printed in diagnostics (`detail`, logs).
 
 - **`order|`** — one line announcing the cycle order. Local full mode prints
   `order|A/B/C/D/A/B/C/D/...|<a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,...>` with one
   `A/B/C/D` group and four `key=arm` names per cycle. Node-missing local mode prints
   `order|leanin-only|<m1=lean-<mode>,...>`.
 - **`session|`** — one line per arm session:
-  `session|i=<cycle>|arm=<A|B|C|D>|mode=<async|cps|vm|node|tokio|ceiling>|peer=<leanin|node|tokio|ceiling>|client=<compiled|python>|rounds=<CONNS*REQS>|rps=<float>|loadBefore=<1 5 15>|loadAfter=<1 5 15>`.
-  The load triplet is space-separated (from `/proc/loadavg` first three fields). An incomplete
-  session prints `session|i=...|arm=...|mode=...|peer=...|client=...|status=incomplete|rounds=<n>|rps=0|loadBefore=...|loadAfter=...|detail=<...>`
+  `session|i=<cycle>|arm=<A|B|C|D>|mode=<async|cps|vm|node|tokio|ceiling>|peer=<leanin|node|tokio|ceiling>|client=<compiled|python>|workers=<N>|carriers=<N>|bindHost=<host>|topology=<local|two-worker>|rounds=<CONNS*REQS>|rps=<float>|loadBefore=<1 5 15>|loadAfter=<1 5 15>`.
+  The load triplet is space-separated (from `/proc/loadavg` first three fields). `workers`/`carriers`
+  are the arm's configured worker/carrier count (LeanIn `--lean-workers`, Tokio `--tokio-workers`,
+  Node/ceiling `1`); `topology=local` when server and client are same-host loopback, and
+  `topology=two-worker` when `--serve`/`--server-host` place server peer and load client on separate
+  workers/hosts (it labels the topology, including a same-host loopback `--serve`/`--server-host`
+  run). An incomplete session prints
+  `session|i=...|arm=...|mode=...|peer=...|client=...|workers=<N>|carriers=<N>|bindHost=<host>|topology=<local|two-worker>|status=incomplete|rounds=<n>|rps=0|loadBefore=...|loadAfter=...|detail=<...>`
   where `detail` carries `ready=`, `clientStatus=`, `expectedRounds=`, `observedClientRounds=`,
   `clientLine=`, and optional sanitized `clientErr=`/`serverLog=`; an incomplete session is also a
   `contract-failure|...` on stderr and exit 1 at the end.
 - **`pair|`** — one line per pair whose two arms both completed and whose mode matches. Node:
-  `pair|i=<cycle>|mode=<mode>|leaninRps=<rps>|nodeRps=<rps>|ratio=<3dp>`. Tokio:
-  `pair|i=<cycle>|mode=<mode>|leaninRps=<rps>|tokioRps=<rps>|ratio=<3dp>`. Ceiling:
-  `pair|i=<cycle>|mode=<mode>|control=client-ceiling|leaninRps=<rps>|ceilingRps=<rps>|ratio=<3dp>`.
+  `pair|i=<cycle>|mode=<mode>|leaninRps=<rps>|nodeRps=<rps>|ratio=<3dp>|leanWorkers=<N>|leanCarriers=<N>|peerWorkers=<N>|peerCarriers=<N>|bindHost=<host>|topology=<local|two-worker>`.
+  Tokio replaces `nodeRps` with `tokioRps` and reports the Tokio peer's workers/carriers. Ceiling:
+  `pair|i=<cycle>|mode=<mode>|control=client-ceiling|leaninRps=<rps>|ceilingRps=<rps>|ratio=<3dp>|leanWorkers=<N>|leanCarriers=<N>|peerWorkers=1|peerCarriers=1|bindHost=<host>|topology=<local|two-worker>`.
   `ratio` is peer/LeanIn computed from that cycle's own `rps` values (`%.3f`), never across
   invocations. An unpaired cycle adds `contract-failure|...` on stderr and failure exit 1.
-- **`summary|`** — after the cycles: `summary|commit=<short-sha>|node=<version|absent|unobserved>|kernel=<release>|tokio=<version>|client=<compiled|python>|serverHost=<host|127.0.0.1>`,
+- **`summary|`** — after the cycles:
+  `summary|commit=<short-sha>|node=<version|absent|unobserved>|kernel=<release>|tokio=<version>|client=<compiled|python>|serverHost=<host|127.0.0.1>|leanWorkers=<N>|leanCarriers=<N>|tokioFlavor=<current_thread|multi_thread>|tokioWorkers=<N>|nodeWorkers=1|bindHost=<host>|topology=<local|two-worker>|cores=<N>|pinning=<list>|cpuPlatform=<model>`,
   then `summary|order=<same order literal>`, then for each mode in `async`, `cps`, `vm`:
   `summary|mode=<m>|pairs=<n>|leaninMinRps=<min>|nodeMinRps=<min>`; the tokio peer
   `summary|mode=<m>|peer=tokio|pairs=<n>|leaninMinRps=<min>|tokioMinRps=<min>`; and the ceiling peer
   `summary|mode=<m>|peer=ceiling|pairs=<n>|leaninMinRps=<min>|ceilingMinRps=<min>`. With zero pairs a
-  row prints `pairs=0|...MinRps=na`.
+  row prints `pairs=0|...MinRps=na`. Per-mode minima rows are selections, not ratios.
 - **`serve|`** — from `--serve` mode once all six peers listen:
-  `serve|host=<bind>|ports=<LEAN_PORT>,<LEAN_CPS_PORT>,<LEAN_VM_PORT>,<NODE_PORT>,<TOKIO_PORT>,<CEILING_PORT>|commit=<short-sha>`
+  `serve|host=<bind>|ports=<LEAN_PORT>,<LEAN_CPS_PORT>,<LEAN_VM_PORT>,<NODE_PORT>,<TOKIO_PORT>,<CEILING_PORT>|commit=<short-sha>|leanWorkers=<N>|leanCarriers=<N>|tokioFlavor=<current_thread|multi_thread>|tokioWorkers=<N>|nodeWorkers=1|bindHost=<bind>|topology=two-worker`
   (the ports are the actual port numbers in that peer order: async, cps, vm, node, tokio, ceiling).
 - **`blocked|`** — when local Node is missing or older than 18, stdout carries
   `blocked|node-missing|need=node>=18|observed=<node|absent>`; only LeanIn sessions run, the summary
@@ -443,34 +725,109 @@ diagnostics (`detail`, logs).
   A nonzero exit is reserved for setup/contract failure; records are printed, never asserted. On
   `SIGINT`/`SIGTERM`/`HUP` the cleanup trap kills active/serve peers and exits 130.
 
+### Matched-worker peer executor suite (`--suite executor`)
+
+`bench/run.sh --suite executor` interleaves LeanIn, Tokio and Node executor rows for the six shapes
+in order `spawn-join`, `cross-worker-wake`, `channel`, `mutex`, `semaphore`, `timer` at each selected
+carrier count `P` from `--peer-carriers`, with iterations per shape/peer from `--iterations`. It emits
+no echo `order|`/`summary|` lines; stdout carries `exec|`, `execpair|` and `execsummary|` rows, and
+skip/failure diagnostics go to stderr. The Tokio and Node peer binaries print one `peer|` line:
+
+```
+peer|shape=<...>|flavor=<...>|workers=<N>|carriers=<N>|iterations=<N>|wallNs=<N>|nsPerOp=<N>
+```
+
+- LeanIn runs `perfBench --scenario <shape> --mode cps --iterations N --carriers P --latency` and is
+  reported as `flavor=cps`, `workers=P`, `carriers=P`, with `p50Ns`/`p99Ns`/`p999Ns` from the record.
+- Tokio runs `tokio-exec --shape <shape> --flavor <f> --workers P --iterations N` as
+  `flavor=current_thread` or `flavor=multi_thread`, `workers=P`, `carriers=P`. `current_thread` is a
+  single-thread runtime, so it runs only at `P=1` (`workers=1`, `carriers=1`); at `P>1` it is skipped
+  with `skipped|peer=tokio|flavor=current_thread|shape=<shape>|carriers=<P>|reason=carrier-count-unsupported`.
+- Node runs `node bench/echo-node.js --bench --shape <shape> --iterations N` as
+  `flavor=single_thread`, `workers=1`, `carriers=1`, on meaningful shapes `spawn-join`, `channel` and
+  `timer` only; it runs only at `P=1`. At `P>1` it is skipped with
+  `reason=carrier-count-unsupported`; on unsupported shapes at `P=1` it is skipped with
+  `reason=shape-unsupported`; when Node is absent it is skipped with `reason=node-missing`.
+- `cross-worker-wake` requires `P>=2`: at `P=1`, LeanIn, Tokio (`current_thread` and `multi_thread`)
+  and Node are all skipped with `reason=carrier-count-unsupported` and no row is emitted for that
+  shape at that carrier count.
+- Matched carrier-count rule: a peer runs only at a carrier count its runtime actually has, and
+  every row reports its real `workers`/`carriers`. Each peer line is checked for exact shape, flavor,
+  workers, carriers, iterations and numeric `nsPerOp` before a row is emitted; a failure produces
+  `exec-failure|...` on stderr and exit 1.
+- Row grammars (fields in order):
+
+```
+exec|i=<cycle>|shape=<...>|peer=<leanin|tokio|node>|flavor=<cps|current_thread|multi_thread|single_thread>|workers=<N>|carriers=<N>|iterations=<N>|nsPerOp=<N>|p50Ns=<N|na>|p99Ns=<N|na>|p999Ns=<N|na>|loadBefore=<1 5 15>|loadAfter=<1 5 15>
+execpair|i=<cycle>|shape=<...>|peer=<tokio|node>|flavor=<...>|leaninWorkers=<N>|leaninCarriers=<N>|peerWorkers=<N>|peerCarriers=<N>|leaninNsPerOp=<N>|peerNsPerOp=<N>|ratio=<3dp>|topology=local
+execsummary|commit=<short-sha>|kernel=<release>|cpuPlatform=<model>|cores=<N>|pinning=<list>|node=<version|absent>|tokio=<version>|clientTopology=local|peer=<tokio|node>|flavor=<...>|workers=<N>|carriers=<N>|minLeaninNsPerOp=<N|na>|minPeerNsPerOp=<N|na>
+```
+
+  `exec|` rows carry `p50Ns`/`p99Ns`/`p999Ns` for LeanIn and `na` for peers without samples; load is
+  space-separated like the echo rows. `execpair|i=` uses the same cycle index as the LeanIn `exec|`
+  row it pairs and its `ratio` is same-cycle peer/LeanIn (never cross-invocation); rows are emitted
+  only when both sides succeeded and the shape is pairable. `execsummary|` minima are selections
+  across pairs, not ratios; one row is emitted per `(peer, flavor, workers, carriers)` summary key.
+- Timer clock mismatch: LeanIn `perfBench --scenario timer` uses the virtual `HarnessClock` with no
+  live wait, while Tokio and Node use live ~1 ms timers. `exec|` rows for `timer` are emitted for all
+  peers, but no `timer` `execpair|` row is emitted and the emitter prints one stderr note per
+  peer/flavor: `skipped|shape=timer|peer=<peer>|flavor=<flavor>|reason=timer-clock-mismatch`; timer is
+  excluded from `execsummary|` minima. LeanIn single-driver shapes (`spawn-join`, `channel`, `mutex`,
+  `semaphore`, `timer`) construct the executor with `P` carriers and drive the measured loop through
+  one `Runtime.run` call, so their `carriers=P` records the configured executor width while the
+  Tokio `workers=carriers=P` records the multi-thread runtime worker count.
+
 Limits: one shape (loopback echo, depth-1 ping-pong, configured connections/rounds/payload), one
 machine per invocation, one client workload shared by every arm. The client-ceiling arm is a control
 for the load client's own ceiling, not a server target. The compiled client bounds what server-side
 differences can resolve; the summary minima are selections across pairs, while only the `pair|`
 ratios are same-invocation ratios. `--server-host` does not observe the Node version or run local
-builds; `BENCH-RECORD`'s slash-separated load format does not apply to echo `session|` lines, which
-use the space-separated `/proc/loadavg` triplet.
+builds; `BENCH-RECORD`'s slash-separated load format does not apply to echo `session|` lines or
+executor `exec|` lines, which use the space-separated `/proc/loadavg` triplet. Executor `execpair|`
+ratios are same-cycle comparisons, not cross-invocation ratios, and `timer` produces no ratio rows.
 
 ## Baseline campaign artifacts
 
 A recorded baseline campaign ships its raw streams and metadata sidecar under `bench/results/`:
 
 - `runtime-<short-sha>.txt` — `bench/runtime.sh` `BENCH-RECORD` lines (calibration first, then
-  selected scenarios × modes × repeats).
+  selected scenarios × modes × repeats; when a `--perf-stat` wrapped invocation runs, its repeat=1
+  stdout records are included in the stream and documented by the sidecar).
+- `dispatch-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for `dispatch` and the
+  `lifecycle-*` scenarios with the documented optional fields (including repeat=1 stdout records
+  from any `--perf-stat` wrapped invocation).
 - `workloads-<short-sha>.txt` — `bench/workloads.sh` `BENCH-RECORD` lines with the documented optional
   fields.
-- `echo-<short-sha>.txt` — `bench/run.sh` `order|`/`session|`/`pair|`/`summary|` lines (and `serve|`/
-  `blocked|`/`record|` where applicable).
+- `echo-<short-sha>.txt` — `bench/run.sh` echo `order|`/`session|`/`pair|`/`summary|` lines (and
+  `serve|`/`blocked|`/`record|` where applicable), plus matched-worker executor suite `exec|`/
+  `execpair|`/`execsummary|` lines when that suite ran.
+- `perfstat-<short-sha>.txt` — `perfstat|` sidecar lines from `--perf-stat` invocations (one line per
+  wrapped child, either `status=ok` counters or `status=unavailable|reason=...` with every counter
+  field `na`; a host without supported PMU `cycles`/`instructions` events reports `perf-failed`).
 - `profile-<target>.txt` — perf/profile summary files: target header, exact command, sample count and
   top self-time symbols; these are not `BENCH-RECORD` lines and their shares are not paired ratios.
 - `campaign-<short-sha>.md` — the metadata sidecar for the campaign: measured full commit and date,
   worker name, zone, machine shape (vCPU/memory), CPU platform, kernel, OS, online CPUs, exact
-  commands, load ranges, observed setup issues/flakes, worker binary setup and the file index.
-  `BENCH-RECORD` carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and
-  `commit`, but has no worker-name, zone or machine-shape field, so the sidecar is the provenance
-  source for those. Raw `perf.data` files are not part of `bench/results/` unless the campaign
-  sidecar says they are shipped; the shipped profile files are summaries.
+  commands, load ranges, observed setup issues/flakes, worker binary setup, setup limits (including
+  unavailable perf counters or a same-host two-step echo topology) and the file index. `BENCH-RECORD`
+  carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and `commit`, but has
+  no worker-name, zone or machine-shape field, so the sidecar is the provenance source for those.
+  Raw `perf.data` files are not part of `bench/results/` unless the campaign sidecar says they are
+  shipped; the shipped profile files are summaries.
+
+Local shared-host instrument smoke records use distinct `smoke-` names so they are not read as
+fixed-worker campaign records: `smoke-runtime-<short-sha>.txt` (`bench/runtime.sh` records),
+`smoke-dispatch-<short-sha>.txt` (`bench/dispatch.sh` records), `smoke-echo-<short-sha>.txt`
+(`bench/run.sh` echo and/or executor lines), `smoke-perfstat-<short-sha>.txt` (`perfstat|` sidecar
+lines), and the sidecar `campaign-smoke-<short-sha>.md` with host/device provenance, exact commands,
+load ranges, setup notes and limits. Smoke records are instrument checks on a shared host, not a
+fixed-worker campaign.
 
 The v0.20.0 example is `bench/results/campaign-88d4b13.md` together with `runtime-88d4b13.txt`,
 `workloads-88d4b13.txt`, `echo-88d4b13.txt` and the thirteen `profile-*.txt` files, measured on
-`88d4b1332c64fe48ab61c18a8dd114c243a4d61e`.
+`88d4b1332c64fe48ab61c18a8dd114c243a4d61e`. The 0.21.0 fixed-worker example is
+`bench/results/campaign-b4c4a0a.md` with `runtime-b4c4a0a.txt`, `dispatch-b4c4a0a.txt`,
+`echo-b4c4a0a.txt` and `perfstat-b4c4a0a.txt`, measured on
+`b4c4a0a4b369ee7bf27545e5ef30a5092698b1f4`. The 0.21.0 local smoke example is
+`bench/results/campaign-smoke-2780314.md` with the four `smoke-*-2780314.txt` files, measured on
+`2780314539dd96202297f55e747a74e0b4edd310`.

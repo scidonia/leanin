@@ -181,3 +181,7 @@ lean_exe perfBench where
 lean_exe perfWorkloads where
   root := `LeanIn.Exe.PerfWorkloads
   moreLinkArgs := netuvLinkArgs
+
+lean_exe perfDispatch where
+  root := `LeanIn.Exe.PerfDispatch
+  moreLinkArgs := netuvLinkArgs

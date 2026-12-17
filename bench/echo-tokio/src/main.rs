@@ -4,7 +4,7 @@
 //! chunk is written back identically; on the client's half-close (read returning 0 bytes) the
 //! server shuts down its write side; each connection is served by its own task.
 //!
-//! Usage: echo-tokio <port> [bind-host]    (bind-host default 127.0.0.1)
+//! Usage: echo-tokio [--flavor current_thread|multi_thread] [--workers N] <port> [bind-host]
 //!        echo-tokio --version
 
 use std::process::ExitCode;
@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 const VERSION_LINE: &str = "echo-tokio 0.1.0 (tokio 1.54.2)";
 
 fn usage() {
-    eprintln!("usage: echo-tokio <port> [bind-host]");
+    eprintln!("usage: echo-tokio [--flavor current_thread|multi_thread] [--workers N] <port> [bind-host]");
 }
 
 async fn echo_connection(mut stream: TcpStream) -> std::io::Result<()> {
@@ -55,40 +55,119 @@ async fn serve(bind_host: &str, port: u16) -> ExitCode {
     }
 }
 
+struct Options {
+    flavor: String,
+    workers: usize,
+    port: u16,
+    bind_host: String,
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut flavor = String::from("multi_thread");
+    let mut workers: usize = 1;
+    let mut positional: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--flavor" {
+            index += 1;
+            if index >= args.len() {
+                return Err("--flavor needs a value".to_string());
+            }
+            flavor = args[index].clone();
+        } else if let Some(value) = arg.strip_prefix("--flavor=") {
+            flavor = value.to_string();
+        } else if arg == "--workers" {
+            index += 1;
+            if index >= args.len() {
+                return Err("--workers needs a value".to_string());
+            }
+            workers = args[index]
+                .parse::<usize>()
+                .map_err(|_| format!("--workers must be an integer in 1..64, got {}", args[index]))?;
+        } else if let Some(value) = arg.strip_prefix("--workers=") {
+            workers = value
+                .parse::<usize>()
+                .map_err(|_| format!("--workers must be an integer in 1..64, got {}", value))?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{}'", arg));
+        } else {
+            positional.push(arg.to_string());
+        }
+        index += 1;
+    }
+    if positional.is_empty() || positional.len() > 2 {
+        return Err("expected <port> [bind-host]".to_string());
+    }
+    let port = match positional[0].parse::<u16>() {
+        Ok(value) if value >= 1 => value,
+        _ => return Err(format!("invalid port '{}'", positional[0])),
+    };
+    let bind_host = positional
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| String::from("127.0.0.1"));
+    if bind_host.is_empty() {
+        return Err("bind-host must be nonempty".to_string());
+    }
+    if flavor != "current_thread" && flavor != "multi_thread" {
+        return Err(format!(
+            "unknown flavor '{}' (expected current_thread or multi_thread)",
+            flavor
+        ));
+    }
+    if workers < 1 || workers > 64 {
+        return Err(format!("--workers must be in 1..64, got {}", workers));
+    }
+    if flavor == "current_thread" && workers != 1 {
+        return Err(format!(
+            "current_thread requires --workers 1, got {}",
+            workers
+        ));
+    }
+    Ok(Options {
+        flavor,
+        workers,
+        port,
+        bind_host,
+    })
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|arg| arg.as_str()) == Some("--version") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|arg| arg.as_str()) == Some("--version") {
         println!("{}", VERSION_LINE);
         return ExitCode::SUCCESS;
     }
-    if args.len() < 2 || args.len() > 3 {
+    if args.first().map(|arg| arg.as_str()) == Some("--help")
+        || args.first().map(|arg| arg.as_str()) == Some("-h")
+    {
         usage();
-        return ExitCode::from(2);
+        return ExitCode::SUCCESS;
     }
-    let port = match args[1].parse::<u16>() {
-        Ok(value) if value >= 1 => value,
-        _ => {
+    let options = match parse_args(&args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("echo-tokio: {}", err);
             usage();
             return ExitCode::from(2);
         }
     };
-    let bind_host = args
-        .get(2)
-        .map(|arg| arg.as_str())
-        .unwrap_or("127.0.0.1");
-    if bind_host.is_empty() {
-        usage();
-        return ExitCode::from(2);
-    }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match if options.flavor == "current_thread" {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(options.workers)
+            .enable_all()
+            .build()
+    } {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("echo-tokio: runtime start failed: {}", err);
             return ExitCode::from(1);
         }
     };
-    runtime.block_on(serve(bind_host, port))
+    runtime.block_on(serve(&options.bind_host, options.port))
 }

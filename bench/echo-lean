@@ -1,25 +1,90 @@
 #!/bin/sh
 #
-# Launch the LeanIn defuncEcho server on the given loopback port.
+# Launch the LeanIn defuncEcho server on the given port.
 #
-# Usage: bench/echo-lean <port> <mode>    (mode: async | cps | vm)
+# Usage: bench/echo-lean <port> <mode> [--bind-host HOST] [--workers N]
+#        (mode: async | cps | vm; bind-host default 127.0.0.1; workers default 1)
 #
 # The repository's `defuncEcho` executable is reused when present. A missing binary is built on demand
 # when BUILD=1 is set in the environment.
 
 set -eu
 
-if [ "$#" -ne 2 ]; then
-  printf 'usage: echo-lean <port> <mode> (mode: async, cps, vm)\n' >&2
+usage() {
+  cat <<'EOF'
+Usage: bench/echo-lean <port> <mode> [--bind-host HOST] [--workers N]
+  mode: async | cps | vm
+  --bind-host HOST   bind address: 127.0.0.1 (default), ::1, ::ffff:127.0.0.1, :: or [::], 0.0.0.0
+  --workers N        executor carrier count 1..64 (default 1)
+EOF
+}
+
+bind_host="127.0.0.1"
+workers="1"
+port=""
+mode=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  --help | -h)
+    usage
+    exit 0
+    ;;
+  --bind-host)
+    [ "$#" -ge 2 ] || { printf 'echo-lean: --bind-host needs a value\n' >&2; exit 2; }
+    bind_host="$2"
+    shift 2
+    ;;
+  --bind-host=*)
+    bind_host="${1#*=}"
+    shift
+    ;;
+  --workers)
+    [ "$#" -ge 2 ] || { printf 'echo-lean: --workers needs a value\n' >&2; exit 2; }
+    workers="$2"
+    shift 2
+    ;;
+  --workers=*)
+    workers="${1#*=}"
+    shift
+    ;;
+  -*)
+    printf 'echo-lean: unknown option %s\n' "$1" >&2
+    exit 2
+    ;;
+  *)
+    if [ -z "$port" ]; then
+      port="$1"
+    elif [ -z "$mode" ]; then
+      mode="$1"
+    else
+      printf 'echo-lean: unexpected argument %s\n' "$1" >&2
+      exit 2
+    fi
+    shift
+    ;;
+  esac
+done
+
+if [ -z "$port" ] || [ -z "$mode" ]; then
+  usage >&2
   exit 2
 fi
-
-port="$1"
-mode="$2"
 case "$mode" in
   async | cps | vm) ;;
   *)
     printf 'echo-lean: unknown mode %s (expected async, cps or vm)\n' "$mode" >&2
+    exit 2
+    ;;
+esac
+if ! [[ $workers =~ ^[0-9]+$ ]] || [ "$workers" -lt 1 ] || [ "$workers" -gt 64 ]; then
+  printf 'echo-lean: --workers must be in 1..64, got %s\n' "$workers" >&2
+  exit 2
+fi
+case "$bind_host" in
+  127.0.0.1 | ::1 | ::ffff:127.0.0.1 | :: | "[::]" | 0.0.0.0) ;;
+  *)
+    printf 'echo-lean: unsupported --bind-host %s; accepted hosts: 127.0.0.1, ::1, ::ffff:127.0.0.1, :: (or [::]), 0.0.0.0 (0.0.0.0 maps to IPv6 wildcard :: with dualStack=true)\n' "$bind_host" >&2
     exit 2
     ;;
 esac
@@ -38,5 +103,6 @@ if [ ! -x "$bin" ]; then
 fi
 
 commit="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
-printf 'lean-serve|port=%s|mode=%s|commit=%s\n' "$port" "$mode" "$commit" >&2
-exec "$bin" "$port" "$mode"
+printf 'lean-serve|port=%s|mode=%s|bindHost=%s|workers=%s|carriers=%s|commit=%s\n' \
+  "$port" "$mode" "$bind_host" "$workers" "$workers" "$commit" >&2
+exec "$bin" "$port" "$mode" --bind-host "$bind_host" --workers "$workers"
