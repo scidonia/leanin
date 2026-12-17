@@ -419,6 +419,176 @@ and no automated benchmark cadence is introduced.
         "capacity-one channel two-receiver/owner-stop/close slice and two-token cancel/close slice recorded; trusted-base/obligation split and trace-refinement criterion recorded; native refinement obligations remain undischarged"
       ],
       "commit": "contract: repair runtime model and lower-layer obligations"
+    },
+    {
+      "id": "R229",
+      "title": "Hunt and fix intermittent 0.22 head handoff-matrix SPSC hang (#229)",
+      "outcome": "The intermittent hang observed during the B222 fixed-worker campaign on head 4dd7281 in handoff-matrix shared-to-pinned / handoff spsc is reproduced or bounded, root-caused, and either fixed at source or isolated with a deterministic explanation and a focused regression contract; no timing/reliability claim is made for the affected selection until triage completes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/LaneHandoff",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Sync.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Exe/PerfDispatch.lean",
+        "bench/dispatch.sh",
+        "tests/handoff-hang-contract.md",
+        "tests/handoff-hang-contract.sh"
+      ],
+      "overlap": "advisory",
+      "order": 7,
+      "overlapNote": "Runtime/perfDispatch/reproducer paths; shares bench/dispatch.sh with future benchmark work under advisory merge and does not edit B222 benchmark result files.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "bounded stress of the exact shared-to-pinned / handoff spsc selection and hang evidence review",
+        "root cause or bounded isolation with process/thread/stack evidence and reproducible command",
+        "focused regression contract or documented deterministic explanation; no timing/reliability claim until triage"
+      ],
+      "commit": "runtime: isolate and fix intermittent shared-to-pinned SPSC hang"
+    },
+    {
+      "id": "C223",
+      "title": "Compiled item guard covering raw IO step throws in spawned Task.Async children (#223)",
+      "outcome": "A compiled item guard covers raw IO step throws from spawned Task.Async children so the child handle settles before the enclosing race/select returns, with no leaked child handle; normal/typed-failure/abort/cancellation paths stay green, and awaitability/trusted-base limits are documented.",
+      "dependsOn": ["M227", "R228"],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Net/Process.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/machine-await-contract.md",
+        "tests/machine-bracket-contract.md",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md"
+      ],
+      "overlap": "serialize",
+      "order": 8,
+      "overlapNote": "Compiler/control/docs surfaces shared with M227/R228; follows M227 and R228.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "behavior scenario: raw throw from caller-supplied child item settles the child handle before the race/select returns with no leaked handle",
+        "normal, typed failure, abort and cancellation paths remain green",
+        "awaitability and trusted-base limits documented"
+      ],
+      "commit": "machine: guard raw IO step throws in spawned Task.Async children"
+    },
+    {
+      "id": "C224",
+      "title": "Machine-awaitable plain PinnedConn receive without Clock (#224)",
+      "outcome": "A machine-awaitable plain PinnedConn receive (no Clock/deadline control) supports typed data/EOF/error and owner-lane delivery from compiled machine awaits; recvWith?/recv?/recvTimeout signatures and semantics stay unchanged; awaitability row and focused contracts are updated.",
+      "dependsOn": ["M227", "R228"],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/pinned-recv-contract.md",
+        "tests/pinned-recv-contract.sh",
+        "tests/machine-await-contract.md",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md"
+      ],
+      "overlap": "serialize",
+      "order": 9,
+      "overlapNote": "Pinned receive and machine-await/docs surfaces shared with M227/R228; follows them.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "machine-awaitable row documented and EN1/EN2 green",
+        "focused contract for data/EOF/error/cancellation/owner-lane delivery on compiled machine await",
+        "existing pinned-receive contracts remain green"
+      ],
+      "commit": "runtime: add machine-awaitable plain PinnedConn receive"
+    },
+    {
+      "id": "C225",
+      "title": "Machine-awaitable bracket settlement (#225)",
+      "outcome": "A spawned withSpawn/bracket task's settlement is machine-awaitable from compiled async def source, preserving cancellation/failure precedence and owner-lane delivery; machine-awaitable row/contracts and existing bracket/withSpawn contracts stay green.",
+      "dependsOn": ["M227", "R228"],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Net/Process.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/machine-await-contract.md",
+        "tests/machine-await-contract.sh",
+        "tests/machine-bracket-contract.md",
+        "tests/machine-bracket-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md"
+      ],
+      "overlap": "serialize",
+      "order": 10,
+      "overlapNote": "Compiler/bracket/docs surfaces shared with M227/R228; follows them.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "machine-awaitable row documented and EN1/EN2 checked",
+        "focused contract for successful settlement, body/finalizer failure, cancellation and cleanup ordering from machine await",
+        "existing bracket/withSpawn contracts remain green"
+      ],
+      "commit": "machine: add machine-awaitable bracket settlement"
+    },
+    {
+      "id": "C226",
+      "title": "Machine-typed callback interface shape and guidance (#226)",
+      "outcome": "A design/decision note in the machine spec or async guide states the endorsed machine-typed callback interface shape (or explicitly states that compiled callbacks inside async def are the local form and no cross-module interface exists), with limits and migration path; a focused contract is added if implemented.",
+      "dependsOn": ["M227"],
+      "ownedPaths": [
+        "docs/design/12-machine-spec.md",
+        "docs/async-guide.md",
+        "docs/interface.md"
+      ],
+      "overlap": "serialize",
+      "order": 11,
+      "overlapNote": "Dependent on M227's machine-spec/async-guide wording; docs-only.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "endorsed machine-typed callback interface shape, limits and migration path documented",
+        "links/anchors verified; if implemented, focused registration/invocation contract with failure/cancellation/owner-lane semantics"
+      ],
+      "commit": "docs: state the machine-typed callback interface shape"
+    },
+    {
+      "id": "B213F",
+      "title": "Benchmark coverage limits follow-up: separate-host echo and PMU/software perfstat (#213)",
+      "outcome": "The two recorded #213 limits are addressed as a follow-up benchmark pass: a true separate-host two-worker echo topology and a PMU-capable or software-only perfstat mode are measured and recorded with device/commit/load/limits; existing B213/B219 records remain historical and local rows stay marked indicative.",
+      "dependsOn": ["B222"],
+      "ownedPaths": [
+        "bench/results",
+        "docs/PERFORMANCE.md",
+        "bench/dispatch.sh",
+        "bench/runtime.sh",
+        "bench/PROTOCOL.md",
+        "LeanIn/Exe/PerfDispatch.lean"
+      ],
+      "overlap": "serialize",
+      "order": 12,
+      "overlapNote": "Benchmark records/docs/dispatch surfaces shared with B222/R229; follows B222 on records and R229 on dispatch.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "separate-host two-worker echo run recorded with topology, commit, device, load and limits",
+        "PMU-capable or software-only perfstat method/preflight recorded without claiming unavailable hardware counters",
+        "existing B213/B219 historical records remain unchanged"
+      ],
+      "commit": "bench: close the separate-host and perfstat measurement limits"
     }
   ]
 }
