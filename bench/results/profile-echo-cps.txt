@@ -1,0 +1,54 @@
+# target: echo-cps
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-echo-cps.data -- .lake/build/bin/defuncEcho 18391 cps ; ./bench/echo-client 127.0.0.1 18391 8 20000 1024
+# ready: 1 client-rc: 0 perf-record-rc: 143
+# loadBefore: 0.24 0.45 0.28 loadAfter: 0.30 0.46 0.29
+[ perf record: Captured and wrote 0.089 MB /tmp/b4-echo-cps.data (2261 samples) ]
+client|rounds=160000|elapsedUs=3038094|rps=52664.6
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'cpu-clock:u'
+# Event count (approx.): 2263263261
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    23.71%  defuncEcho          [.] lean_dec_ref_cold                                                                       -      -            
+    13.40%  libc.so.6           [.] syscall                                                                                 -      -            
+     5.75%  libc.so.6           [.] __syscall_cancel_arch_end                                                               -      -            
+     4.51%  defuncEcho          [.] lean_st_ref_get                                                                         -      -            
+     4.38%  defuncEcho          [.] lean_mark_mt                                                                            -      -            
+     2.92%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     2.57%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     2.30%  defuncEcho          [.] lean_alloc_small_object_core                                                            -      -            
+     1.95%  defuncEcho          [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     1.95%  defuncEcho          [.] mi_free                                                                                 -      -            
+     1.77%  defuncEcho          [.] l_List_reverseAux___redArg                                                              -      -            
+     1.55%  defuncEcho          [.] lean_apply_2                                                                            -      -            
+     1.42%  defuncEcho          [.] lean_apply_1                                                                            -      -            
+     1.33%  defuncEcho          [.] lp_leanin_LeanIn_Task_Ctx_rebind                                                        -      -            
+     0.88%  defuncEcho          [.] lean_apply_3                                                                            -      -            
+     0.80%  defuncEcho          [.] lp_leanin_LeanIn_Runtime_Io_send___lam__1                                               -      -            
+     0.80%  defuncEcho          [.] lp_leanin_LeanIn_Task_Item_fireWith                                                     -      -            
+     0.80%  defuncEcho          [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore_  -      -            
+     0.80%  defuncEcho          [.] mi_malloc                                                                               -      -            
+     0.71%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Table_takeWhere_go              -      -            
+     0.71%  defuncEcho          [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore_  -      -            
+     0.66%  defuncEcho          [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_onSettled_spec__0___redArg   -      -            
+     0.66%  defuncEcho          [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockO  -      -            
+     0.62%  defuncEcho          [.] _mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)              -      -            
+     0.62%  defuncEcho          [.] lean_free_object                                                                        -      -            
+     0.62%  defuncEcho          [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_  -      -            
+     0.57%  defuncEcho          [.] lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_cancelSpecImpl___lam__0___boxed    -      -            
+     0.53%  defuncEcho          [.] lean_io_get_tid                                                                         -      -            
+     0.53%  defuncEcho          [.] lean_st_ref_swap                                                                        -      -            
+     0.53%  defuncEcho          [.] lp_leanin_List_filterTR_loop___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_  -      -            
+     0.53%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone                     -      -            
+     0.53%  defuncEcho          [.] uv__epoll_ctl_flush                                                                     -      -            
+
+
+#
+# (Tip: For latency profiling, try: perf record/report --latency)
+#

@@ -252,3 +252,225 @@ records use the same `bench|` prefix, required fields and required key order, ma
 scenario-specific `key=value` fields after `loadAfter`, and use the same host metadata, load, wall/CPU
 and repeat conventions. A workload executable and its driver may extend the scenario set; they do not
 change the meaning or order of the required fields defined here.
+
+The dependent-shape producer is `perfWorkloads` (`lake exe perfWorkloads`), with driver
+`bench/workloads.sh`. Only mode `cps` is supported. One invocation runs one shape once and prints one
+`bench|...` line; `wallNs` covers the exchange/cycle span (for `pinned-serve`, through client close
+and the route task's drain return) and `nsPerOp` is `wallNs / iterations`.
+
+### Workload scenario table
+
+Canonical order (the order of `--list-scenarios` and of `bench/workloads.sh --scenario all`):
+
+| scenario | modes | shape | iterations N means |
+| --- | --- | --- | --- |
+| `pinned-serve` | `cps` | Pinned-group serve loop through public `Runtime.serveGroupCarriersWithReport` (finite accept count, handoff fallback, loopback ephemeral port, `Policy.settle` drain) with a fixed 8-byte request/reply echo handler over `Runtime.PinnedConn.recv`/`send`, `C` concurrent public TCP clients, and `R` refused connect probes after the route has returned and closed its listeners. | N request-reply exchanges |
+| `mailbox-loop` | `cps` | Public `Runtime.ParkedLane.Home.new`/`offer`/`close`, `ParkedLane.attach`, `ParkedLane.Ticket.await`, `ParkedLane.Step.continue` and `ParkedLane.Lane.awaitExit` in a runtime step context; offers are `N` cycles in batches of at most `mailboxCapacity`, awaiting each batch's tickets before the next batch. | N Home offer/ticket cycles |
+| `tcp-framed` | `cps` | Public `LeanIn.Net.Tcp.listener` (bind, sockName, accept, close) over `Runtime.Listener`/`Conn` and public `LeanIn.Net.Tcp` client `connect`/`send`/`recv`/`close`, exchanging 4-byte big-endian length-prefixed frames carrying `frameBytes` payload bytes over `C` connections. | N framed exchanges |
+
+### Optional record fields
+
+Optional fields follow `loadAfter` in the exact documented order below and never replace or reorder
+the required fields. Keys are unique; values contain no `|` or newline; every optional value is decimal
+except `drainKind=closed`.
+
+| scenario | optional fields, in order | meanings |
+| --- | --- | --- |
+| `pinned-serve` | `serveWorkers`, `serveConnections`, `serveRefused`, `accepted`, `served`, `refused`, `settled`, `cancelRequested`, `cancelFailures`, `drainKind` | `serveWorkers` / `serveConnections` / `serveRefused` are the selected scaling inputs; `accepted` is the group drain report's accepted count; `served` is the completed handler body count; `refused` is the failed post-close connect probe count; `settled`, `cancelRequested`, `cancelFailures` and `drainKind` are the `Policy.settle` drain report (`drainKind=closed`). |
+| `mailbox-loop` | `mailboxCapacity` | Selected `ParkedLane.Home` capacity/batch depth; offers are batched up to this many in flight, awaiting each batch's tickets before the next. |
+| `tcp-framed` | `connections`, `frameBytes` | Selected connection count and frame payload byte count. |
+
+### `perfWorkloads` CLI
+
+```
+perfWorkloads --scenario <pinned-serve|mailbox-loop|tcp-framed> --mode cps [options]
+perfWorkloads --list-scenarios
+perfWorkloads --help
+```
+
+`--scenario` and `--mode` are required unless `--list-scenarios` or `--help` is used. `--iterations`
+defaults to 1000 (positive); `--repeat` defaults to 1 (positive; a record label, not a loop count);
+`--commit` overrides git commit detection (nonempty). Shape knobs: `--serve-workers <P>` in `1..256`
+(default 2), `--serve-connections <C>` positive (default 2) and `N >= C` for `pinned-serve`;
+`--serve-refused <R>` nonnegative (default 1); `--mailbox-capacity <K>` positive (default 1);
+`--tcp-connections <C>` positive (default 1) and `N >= C` for `tcp-framed`; `--tcp-frame-bytes <B>` in
+`1..4294967295` (default 64). `--list-scenarios` prints one
+`scenario|<name>|modes=cps|description=<text>` line per shape in canonical order; `--help` prints
+usage. Exit codes: `0` record printed; `1` scenario runtime or verification failure; `2` bad argument,
+invalid knob, unsupported mode, unreadable host metadata or setup failure (including the observed
+intermittent `pinned-serve` setup failure `Io.Listener.abortAccept: the listener's accept side was not
+stopped (native status 0)`, which is a recorded campaign flake, not a contract). On exit 1 or 2 no
+record is printed and the diagnostic goes to stderr.
+
+### Driver `bench/workloads.sh`
+
+From the repository root:
+
+```bash
+nix develop -c bash bench/workloads.sh [options]
+```
+
+Options and environment equivalents (CLI overrides the environment):
+
+| option | env | default | meaning |
+| --- | --- | --- | --- |
+| `--scenario <pinned-serve\|mailbox-loop\|tcp-framed\|all>` | `BENCH_WORKLOAD_SCENARIO` | `all` | scenario selection, run in canonical order |
+| `--mode <cps>` | `BENCH_WORKLOAD_MODE` | `cps` | mode passed to the executable (only `cps`) |
+| `--iterations <N>` | `BENCH_WORKLOAD_ITERATIONS` | `1000` | iterations per invocation (positive) |
+| `--repeats <N>` | `BENCH_WORKLOAD_REPEATS` | `1` | repeated invocations per scenario, labelled `repeat=1..N` |
+| `--pin-cpus <csv\|first\|none>` | `BENCH_WORKLOAD_PIN_CPUS` | `first` | CPU affinity for each invocation |
+| `--binary <path>` | `BENCH_WORKLOAD_BINARY` | `.lake/build/bin/perfWorkloads` | executable path (relative resolves from repo root) |
+| `--build` | `BENCH_WORKLOAD_BUILD=1` | off | force `nix develop -c lake build perfWorkloads` (env accepts `0` or `1`; empty means `0`) |
+| `--serve-workers <P>` | `BENCH_SERVE_WORKERS` | `2` | pinned-serve carrier/executor workers, `1..256` |
+| `--serve-connections <C>` | `BENCH_SERVE_CONNECTIONS` | `2` | pinned-serve client connections, positive, `iterations >= C` |
+| `--serve-refused <R>` | `BENCH_SERVE_REFUSED` | `1` | pinned-serve post-close refused connect probes, `>= 0` |
+| `--mailbox-capacity <K>` | `BENCH_MAILBOX_CAPACITY` | `1` | mailbox-loop `ParkedLane.Home` capacity/batch depth, `>= 1` |
+| `--tcp-connections <C>` | `BENCH_TCP_CONNECTIONS` | `1` | tcp-framed connections, positive, `iterations >= C` |
+| `--tcp-frame-bytes <B>` | `BENCH_TCP_FRAME_BYTES` | `64` | tcp-framed frame payload bytes, `1..4294967295` |
+| `--list` | — | — | print the scenario list (same lines as `perfWorkloads --list-scenarios`) and exit 0 |
+| `--help` | — | — | print driver usage and exit 0 |
+
+`--pin-cpus` accepts `none`, `first` (first CPU from `Cpus_allowed_list` in `/proc/self/status`) or an
+explicit CPU list/ranges for `taskset -c`; with a non-`none` pin, missing `taskset` or a refused pin
+preflight is a setup error (exit 2). The driver prepends `<repo-root>/.lake/build/lib` to
+`LD_LIBRARY_PATH` for every child (preserving any existing value and leaving the caller's environment
+unchanged). If the binary is missing or not executable, or `--build`/`BENCH_WORKLOAD_BUILD=1` is set,
+it runs `nix develop -c lake build perfWorkloads` with build output on stderr; the binary must exist
+and be executable afterwards. Only record lines and `--list`/`--help` text go to stdout; progress,
+build output and diagnostics go to stderr.
+
+Selection order: each selected scenario in canonical order (`pinned-serve`, `mailbox-loop`,
+`tcp-framed`), for each repeat `1..N`. Before running, the driver validates every argument and knob:
+iterations/repeats/connection/capacity/frame values positive or bounded as above, `pinned-serve`
+`iterations >= serve_connections`, `tcp-framed` `iterations >= tcp_connections`, known scenario and
+`cps` mode; any bad value is exit 2.
+
+Record validation: each invocation must exit 0, print exactly one line, and satisfy the required
+`bench|...` grammar, required key order, uniqueness and value consistency (`protocol=1`, matching
+scenario, mode, repeat and iterations, numeric required fields), and the exact scenario optional keys
+in their documented order with values matching the selected knobs:
+`pinned-serve` expects `serveWorkers`, `serveConnections`, `serveRefused` equal to the knobs,
+`accepted == served == settled == serveConnections`, `refused == serveRefused`,
+`cancelRequested == cancelFailures == 0`, `drainKind == closed`; `mailbox-loop` expects
+`mailboxCapacity`; `tcp-framed` expects `connections`, `frameBytes`. Any mismatch or nonzero child
+status is exit 1.
+
+Exit codes: `0` every expected record was produced and validated; `1` an executable invocation
+failed, or a record was missing, extra or malformed; `2` bad argument, invalid knob, invalid
+`BENCH_WORKLOAD_BUILD`, build failure or pinning setup failure.
+
+## Echo calibration records (`bench/run.sh`)
+
+`bench/run.sh` is the standing external echo-calibration instrument. It is **not** a `BENCH-RECORD`
+producer: it emits its own line grammar below. Usage:
+
+```bash
+nix develop -c bash bench/run.sh [--client compiled|python]
+nix develop -c bash bench/run.sh --server-host HOST [--client compiled|python]
+nix develop -c bash bench/run.sh --serve [--bind-host HOST]
+```
+
+- **Local mode** (default, no `--serve`/`--server-host`): launches and kills one peer per arm per
+  cycle on loopback `127.0.0.1`. LeanIn arms are `bench/echo-lean <port> <mode>` (the `defuncEcho`
+  executable) for modes `async`, `cps` and `vm`; the Node arm is `node bench/echo-node.js <port>
+  127.0.0.1`; the Tokio arm is `bench/echo-tokio/target/release/echo-tokio <port> 127.0.0.1` (Tokio
+  version detected and reported, default string `1.54.2`); the client-ceiling arm is
+  `bench/echo-client --serve 127.0.0.1 <port>` (the compiled client against itself as a control, not a
+  target). Each cycle `c = 1..ROUNDS` selects LeanIn mode `MODES[(c-1) % 3]` cycling `async`, `cps`,
+  `vm`, runs arm A (LeanIn), then B (Node), then C (Tokio), then D (client-ceiling), each with the
+  selected load client (`bench/echo-client` or `bench/echo-client.py`).
+- **`--client compiled|python`** (default `compiled`; env `CLIENT`, flag overrides) selects the load
+  client. In compiled mode the helper builds `bench/echo-client` from `echo-client.rs` with `rustc -O`
+  when missing or `BUILD=1`; in python mode it needs `python3`.
+- **`--server-host HOST`** (env `SERVER_HOST`): external load-generator mode. It launches no servers,
+  performs no local peer build and no local Node check/observation (`node=` is reported as
+  `unobserved`); it only needs the selected load client and detects the Tokio version if the binary
+  exists.
+- **`--serve`** (with optional `--bind-host HOST`, default `0.0.0.0`; env `BIND_HOST`): server-only
+  mode. It validates Node is present (major >= 18), ports are free, and `defuncEcho` / compiled
+  client / Tokio peer exist (building on demand or `BUILD=1`), starts all six peers — LeanIn
+  `async`, `cps`, `vm`, Node, Tokio and client-ceiling — and waits until `SIGTERM`/`SIGINT`,
+  printing one `serve|` line when ready. LeanIn's `defuncEcho` binds loopback only, so a remote
+  LeanIn peer needs forwarding on the server host; Node, Tokio and the ceiling peer listen on
+  `--bind-host`. `--serve` and `--server-host` together are a bad argument (exit 2).
+- Environment knobs: `ROUNDS` (cycles, default 3), `CONNS` (8), `REQS` (10 000),
+  `PAYLOAD` (1024 bytes), `BUILD` (0), `CLIENT_TIMEOUT` (120 s), `NODE_KILL` (0; `1` is a
+  contract self-check that kills the first Node server once it listens, forcing the unpaired-run
+  failure path in local mode), ports `LEAN_PORT` 8391, `NODE_PORT` 8392, `TOKIO_PORT` 8393,
+  `CEILING_PORT` 8394, `LEAN_CPS_PORT` 8395, `LEAN_VM_PORT` 8396. Port values must be 1..65535 and
+  distinct; `ROUNDS`, `CONNS`, `REQS`, `PAYLOAD` must be positive integers.
+
+### Line grammar
+
+Every line goes to stdout, except `setup-error|...`, `forced-kill|...` and `contract-failure|...`
+diagnostics which go to stderr. Fields are `|`-separated; values are sanitized of `|` if printed in
+diagnostics (`detail`, logs).
+
+- **`order|`** — one line announcing the cycle order. Local full mode prints
+  `order|A/B/C/D/A/B/C/D/...|<a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,...>` with one
+  `A/B/C/D` group and four `key=arm` names per cycle. Node-missing local mode prints
+  `order|leanin-only|<m1=lean-<mode>,...>`.
+- **`session|`** — one line per arm session:
+  `session|i=<cycle>|arm=<A|B|C|D>|mode=<async|cps|vm|node|tokio|ceiling>|peer=<leanin|node|tokio|ceiling>|client=<compiled|python>|rounds=<CONNS*REQS>|rps=<float>|loadBefore=<1 5 15>|loadAfter=<1 5 15>`.
+  The load triplet is space-separated (from `/proc/loadavg` first three fields). An incomplete
+  session prints `session|i=...|arm=...|mode=...|peer=...|client=...|status=incomplete|rounds=<n>|rps=0|loadBefore=...|loadAfter=...|detail=<...>`
+  where `detail` carries `ready=`, `clientStatus=`, `expectedRounds=`, `observedClientRounds=`,
+  `clientLine=`, and optional sanitized `clientErr=`/`serverLog=`; an incomplete session is also a
+  `contract-failure|...` on stderr and exit 1 at the end.
+- **`pair|`** — one line per pair whose two arms both completed and whose mode matches. Node:
+  `pair|i=<cycle>|mode=<mode>|leaninRps=<rps>|nodeRps=<rps>|ratio=<3dp>`. Tokio:
+  `pair|i=<cycle>|mode=<mode>|leaninRps=<rps>|tokioRps=<rps>|ratio=<3dp>`. Ceiling:
+  `pair|i=<cycle>|mode=<mode>|control=client-ceiling|leaninRps=<rps>|ceilingRps=<rps>|ratio=<3dp>`.
+  `ratio` is peer/LeanIn computed from that cycle's own `rps` values (`%.3f`), never across
+  invocations. An unpaired cycle adds `contract-failure|...` on stderr and failure exit 1.
+- **`summary|`** — after the cycles: `summary|commit=<short-sha>|node=<version|absent|unobserved>|kernel=<release>|tokio=<version>|client=<compiled|python>|serverHost=<host|127.0.0.1>`,
+  then `summary|order=<same order literal>`, then for each mode in `async`, `cps`, `vm`:
+  `summary|mode=<m>|pairs=<n>|leaninMinRps=<min>|nodeMinRps=<min>`; the tokio peer
+  `summary|mode=<m>|peer=tokio|pairs=<n>|leaninMinRps=<min>|tokioMinRps=<min>`; and the ceiling peer
+  `summary|mode=<m>|peer=ceiling|pairs=<n>|leaninMinRps=<min>|ceilingMinRps=<min>`. With zero pairs a
+  row prints `pairs=0|...MinRps=na`.
+- **`serve|`** — from `--serve` mode once all six peers listen:
+  `serve|host=<bind>|ports=<LEAN_PORT>,<LEAN_CPS_PORT>,<LEAN_VM_PORT>,<NODE_PORT>,<TOKIO_PORT>,<CEILING_PORT>|commit=<short-sha>`
+  (the ports are the actual port numbers in that peer order: async, cps, vm, node, tokio, ceiling).
+- **`blocked|`** — when local Node is missing or older than 18, stdout carries
+  `blocked|node-missing|need=node>=18|observed=<node|absent>`; only LeanIn sessions run, the summary
+  reports `node=absent` and zero-pair rows, and in that no-failure case the script prints
+  `record|status=single-sided|reason=node-missing` and exits 0.
+- **`record|`** — the single-sided no-Node fallback terminator above; the normal paired path prints no
+  `record|` line.
+- Setup failures print `setup-error|<kind>|...` to stderr and exit 2 (bad argument, bad parameters,
+  duplicate or invalid ports, missing tool/binary, build failure, port in use, serve start failure).
+  A nonzero exit is reserved for setup/contract failure; records are printed, never asserted. On
+  `SIGINT`/`SIGTERM`/`HUP` the cleanup trap kills active/serve peers and exits 130.
+
+Limits: one shape (loopback echo, depth-1 ping-pong, configured connections/rounds/payload), one
+machine per invocation, one client workload shared by every arm. The client-ceiling arm is a control
+for the load client's own ceiling, not a server target. The compiled client bounds what server-side
+differences can resolve; the summary minima are selections across pairs, while only the `pair|`
+ratios are same-invocation ratios. `--server-host` does not observe the Node version or run local
+builds; `BENCH-RECORD`'s slash-separated load format does not apply to echo `session|` lines, which
+use the space-separated `/proc/loadavg` triplet.
+
+## Baseline campaign artifacts
+
+A recorded baseline campaign ships its raw streams and metadata sidecar under `bench/results/`:
+
+- `runtime-<short-sha>.txt` — `bench/runtime.sh` `BENCH-RECORD` lines (calibration first, then
+  selected scenarios × modes × repeats).
+- `workloads-<short-sha>.txt` — `bench/workloads.sh` `BENCH-RECORD` lines with the documented optional
+  fields.
+- `echo-<short-sha>.txt` — `bench/run.sh` `order|`/`session|`/`pair|`/`summary|` lines (and `serve|`/
+  `blocked|`/`record|` where applicable).
+- `profile-<target>.txt` — perf/profile summary files: target header, exact command, sample count and
+  top self-time symbols; these are not `BENCH-RECORD` lines and their shares are not paired ratios.
+- `campaign-<short-sha>.md` — the metadata sidecar for the campaign: measured full commit and date,
+  worker name, zone, machine shape (vCPU/memory), CPU platform, kernel, OS, online CPUs, exact
+  commands, load ranges, observed setup issues/flakes, worker binary setup and the file index.
+  `BENCH-RECORD` carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and
+  `commit`, but has no worker-name, zone or machine-shape field, so the sidecar is the provenance
+  source for those. Raw `perf.data` files are not part of `bench/results/` unless the campaign
+  sidecar says they are shipped; the shipped profile files are summaries.
+
+The v0.20.0 example is `bench/results/campaign-88d4b13.md` together with `runtime-88d4b13.txt`,
+`workloads-88d4b13.txt`, `echo-88d4b13.txt` and the thirteen `profile-*.txt` files, measured on
+`88d4b1332c64fe48ab61c18a8dd114c243a4d61e`.

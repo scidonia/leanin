@@ -1,0 +1,50 @@
+# target: channel-cps
+# command: perf record -e cpu-clock -F 4000 -o /tmp/b4-channel-cps.data -- .lake/build/bin/perfBench --scenario channel --mode cps --iterations 1000000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.122 MB /tmp/b4-channel-cps.data (3143 samples) ]
+bench|protocol=1|repeat=1|scenario=channel|mode=cps|iterations=1000000|wallNs=631866164|nsPerOp=631|processWallMs=899|processCpuUserMs=760|processCpuSysMs=130|processCpuMs=890|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.81/0.58/0.31|loadAfter=0.81/0.58/0.31
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 3K of event 'cpu-clock:u'
+# Event count (approx.): 785750000
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    18.87%  perfBench           [.] lean_apply_3                                                                            -      -            
+    14.06%  perfBench           [.] lean_free_object                                                                        -      -            
+     7.51%  perfBench           [.] mi_free                                                                                 -      -            
+     6.71%  perfBench           [.] lean_alloc_small_object_core                                                            -      -            
+     4.77%  perfBench           [.] lean_dec_ref_cold                                                                       -      -            
+     4.74%  perfBench           [.] mi_malloc                                                                               -      -            
+     4.20%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_prune___at___00__priv  -      -            
+     3.40%  perfBench           [.] lean_alloc_object                                                                       -      -            
+     3.02%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_recvStep___redArg___l  -      -            
+     2.74%  perfBench           [.] lean_apply_4                                                                            -      -            
+     2.48%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_sweep___at___00__private_Lean  -      -            
+     2.39%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     2.00%  perfBench           [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     1.75%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     1.56%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_sendStep___redArg      -      -            
+     1.56%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_sendStep___redArg___l  -      -            
+     1.46%  perfBench           [.] lean_apply_2                                                                            -      -            
+     1.27%  perfBench           [.] lp_leanin___private_Init_Data_Range_Basic_0__Std_Legacy_Range_forIn_x27_loop___at___00  -      -            
+     1.08%  perfBench           [.] _mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)              -      -            
+     1.08%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_recvStep___redArg      -      -            
+     1.02%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_enqueue___redArg       -      -            
+     0.76%  perfBench           [.] lp_leanin_LeanIn_Task_Ctx_ownerWake_x3f                                                 -      -            
+     0.67%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_retireDropped          -      -            
+     0.60%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_dequeue___redArg       -      -            
+     0.54%  perfBench           [.] lp_leanin_List_forIn_x27_loop___at___00__private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_  -      -            
+     0.54%  perfBench           [.] lp_leanin_List_forIn_x27_loop___at___00__private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_  -      -            
+     0.51%  perfBench           [.] l_List_reverseAux___redArg                                                              -      -            
+     0.51%  perfBench           [.] lean_copy_expand_array                                                                  -      -            
+     0.51%  perfBench           [.] lp_leanin___private_Init_Data_Range_Basic_0__Std_Legacy_Range_forIn_x27_loop___at___00  -      -            
+
+
+#
+# (Tip: To separate samples by time use perf report --sort time,overhead,sym)
+#

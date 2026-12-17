@@ -1,0 +1,49 @@
+# target: mailbox-cps
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-mailbox-cps.data -- .lake/build/bin/perfBench --scenario mailbox --mode cps --iterations 100000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.077 MB /tmp/b4-mailbox-cps.data (1963 samples) ]
+bench|protocol=1|repeat=1|scenario=mailbox|mode=cps|iterations=100000|wallNs=2003548058|nsPerOp=20035|processWallMs=2004|processCpuUserMs=1940|processCpuSysMs=50|processCpuMs=1990|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.93/0.56/0.29|loadAfter=0.93/0.56/0.29
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cpu-clock:u'
+# Event count (approx.): 1964964963
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    25.93%  perfBench           [.] lean_dec_ref_cold                                                                       -      -            
+    19.51%  libc.so.6           [.] syscall                                                                                 -      -            
+     5.71%  perfBench           [.] lean_st_ref_get                                                                         -      -            
+     3.41%  perfBench           [.] lean_mark_mt                                                                            -      -            
+     2.95%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     2.75%  perfBench           [.] lean_alloc_small_object_core                                                            -      -            
+     2.75%  perfBench           [.] mi_free                                                                                 -      -            
+     2.34%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     2.29%  perfBench           [.] lp_leanin_LeanIn_Task_Ctx_rebind                                                        -      -            
+     2.19%  perfBench           [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     1.99%  perfBench           [.] lean_apply_2                                                                            -      -            
+     1.32%  perfBench           [.] lp_leanin___private_LeanIn_Runtime_Net_0__LeanIn_Runtime_ParkedLane_runLoop___redArg    -      -            
+     1.02%  perfBench           [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore_  -      -            
+     0.97%  perfBench           [.] lean_st_ref_swap                                                                        -      -            
+     0.92%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_onSettled_spec__0___redArg   -      -            
+     0.82%  perfBench           [.] lean_io_get_tid                                                                         -      -            
+     0.76%  perfBench           [.] lean_free_object                                                                        -      -            
+     0.76%  perfBench           [.] lp_leanin_LeanIn_Task_Item_fireWith                                                     -      -            
+     0.76%  perfBench           [.] lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_cancelSpecImpl___lam__0___boxed    -      -            
+     0.71%  perfBench           [.] lean_apply_3                                                                            -      -            
+     0.66%  perfBench           [.] lean_apply_1                                                                            -      -            
+     0.66%  perfBench           [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockO  -      -            
+     0.66%  perfBench           [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_recvStep___redArg      -      -            
+     0.61%  perfBench           [.] lp_leanin_LeanIn_Sched_LaneProvenance_currentLane_x3f___lam__0                          -      -            
+     0.56%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_set_spec__0___redArg         -      -            
+     0.51%  perfBench           [.] lp_leanin_List_filterTR_loop___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_  -      -            
+     0.51%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Sched_Executor_pushItems_spec__1___redA  -      -            
+     0.51%  perfBench           [.] lp_leanin___private_LeanIn_Runtime_Net_0__LeanIn_Runtime_ParkedLane_commitToLane___red  -      -            
+
+
+#
+# (Tip: See assembly instructions with percentage: perf annotate <symbol>)
+#

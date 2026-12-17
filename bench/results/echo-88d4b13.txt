@@ -1,0 +1,75 @@
+order|A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,b2=node,c2=tokio,d2=ceiling,a3=lean-vm,b3=node,c3=tokio,d3=ceiling,a4=lean-async,b4=node,c4=tokio,d4=ceiling,a5=lean-cps,b5=node,c5=tokio,d5=ceiling,a6=lean-vm,b6=node,c6=tokio,d6=ceiling,a7=lean-async,b7=node,c7=tokio,d7=ceiling,a8=lean-cps,b8=node,c8=tokio,d8=ceiling,a9=lean-vm,b9=node,c9=tokio,d9=ceiling
+session|i=1|arm=A|mode=async|peer=leanin|client=compiled|rounds=80000|rps=139530.5|loadBefore=0.67 0.46 0.23|loadAfter=0.67 0.46 0.23
+session|i=1|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=160604.2|loadBefore=0.67 0.46 0.23|loadAfter=0.67 0.46 0.23
+session|i=1|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=333727.3|loadBefore=0.67 0.46 0.23|loadAfter=0.67 0.46 0.23
+session|i=1|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=795579.9|loadBefore=0.67 0.46 0.23|loadAfter=0.67 0.46 0.23
+pair|i=1|mode=async|leaninRps=139530.5|nodeRps=160604.2|ratio=1.151
+pair|i=1|mode=async|leaninRps=139530.5|tokioRps=333727.3|ratio=2.392
+pair|i=1|mode=async|control=client-ceiling|leaninRps=139530.5|ceilingRps=795579.9|ratio=5.702
+session|i=2|arm=A|mode=cps|peer=leanin|client=compiled|rounds=80000|rps=56233.0|loadBefore=0.67 0.46 0.23|loadAfter=0.78 0.49 0.24
+session|i=2|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=167093.9|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=2|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=324350.2|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=2|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=809182.4|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+pair|i=2|mode=cps|leaninRps=56233.0|nodeRps=167093.9|ratio=2.971
+pair|i=2|mode=cps|leaninRps=56233.0|tokioRps=324350.2|ratio=5.768
+pair|i=2|mode=cps|control=client-ceiling|leaninRps=56233.0|ceilingRps=809182.4|ratio=14.390
+session|i=3|arm=A|mode=vm|peer=leanin|client=compiled|rounds=80000|rps=132821.1|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=3|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=164945.1|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=3|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=327753.2|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=3|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=800724.5|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+pair|i=3|mode=vm|leaninRps=132821.1|nodeRps=164945.1|ratio=1.242
+pair|i=3|mode=vm|leaninRps=132821.1|tokioRps=327753.2|ratio=2.468
+pair|i=3|mode=vm|control=client-ceiling|leaninRps=132821.1|ceilingRps=800724.5|ratio=6.029
+session|i=4|arm=A|mode=async|peer=leanin|client=compiled|rounds=80000|rps=160323.2|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=4|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=170722.0|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=4|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=335683.6|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+session|i=4|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=800056.5|loadBefore=0.78 0.49 0.24|loadAfter=0.78 0.49 0.24
+pair|i=4|mode=async|leaninRps=160323.2|nodeRps=170722.0|ratio=1.065
+pair|i=4|mode=async|leaninRps=160323.2|tokioRps=335683.6|ratio=2.094
+pair|i=4|mode=async|control=client-ceiling|leaninRps=160323.2|ceilingRps=800056.5|ratio=4.990
+session|i=5|arm=A|mode=cps|peer=leanin|client=compiled|rounds=80000|rps=52662.7|loadBefore=0.78 0.49 0.24|loadAfter=0.79 0.49 0.25
+session|i=5|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=161049.8|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=5|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=334703.7|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=5|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=801757.1|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+pair|i=5|mode=cps|leaninRps=52662.7|nodeRps=161049.8|ratio=3.058
+pair|i=5|mode=cps|leaninRps=52662.7|tokioRps=334703.7|ratio=6.356
+pair|i=5|mode=cps|control=client-ceiling|leaninRps=52662.7|ceilingRps=801757.1|ratio=15.224
+session|i=6|arm=A|mode=vm|peer=leanin|client=compiled|rounds=80000|rps=134477.8|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=6|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=172945.1|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=6|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=331277.1|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=6|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=801577.8|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+pair|i=6|mode=vm|leaninRps=134477.8|nodeRps=172945.1|ratio=1.286
+pair|i=6|mode=vm|leaninRps=134477.8|tokioRps=331277.1|ratio=2.463
+pair|i=6|mode=vm|control=client-ceiling|leaninRps=134477.8|ceilingRps=801577.8|ratio=5.961
+session|i=7|arm=A|mode=async|peer=leanin|client=compiled|rounds=80000|rps=165025.8|loadBefore=0.79 0.49 0.25|loadAfter=0.79 0.49 0.25
+session|i=7|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=171020.2|loadBefore=0.79 0.49 0.25|loadAfter=0.89 0.52 0.26
+session|i=7|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=333686.7|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=7|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=787976.8|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+pair|i=7|mode=async|leaninRps=165025.8|nodeRps=171020.2|ratio=1.036
+pair|i=7|mode=async|leaninRps=165025.8|tokioRps=333686.7|ratio=2.022
+pair|i=7|mode=async|control=client-ceiling|leaninRps=165025.8|ceilingRps=787976.8|ratio=4.775
+session|i=8|arm=A|mode=cps|peer=leanin|client=compiled|rounds=80000|rps=58755.2|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=8|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=159231.6|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=8|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=343675.1|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=8|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=794819.7|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+pair|i=8|mode=cps|leaninRps=58755.2|nodeRps=159231.6|ratio=2.710
+pair|i=8|mode=cps|leaninRps=58755.2|tokioRps=343675.1|ratio=5.849
+pair|i=8|mode=cps|control=client-ceiling|leaninRps=58755.2|ceilingRps=794819.7|ratio=13.528
+session|i=9|arm=A|mode=vm|peer=leanin|client=compiled|rounds=80000|rps=135988.9|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=9|arm=B|mode=node|peer=node|client=compiled|rounds=80000|rps=168914.7|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=9|arm=C|mode=tokio|peer=tokio|client=compiled|rounds=80000|rps=333305.7|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+session|i=9|arm=D|mode=ceiling|peer=ceiling|client=compiled|rounds=80000|rps=786930.2|loadBefore=0.89 0.52 0.26|loadAfter=0.89 0.52 0.26
+pair|i=9|mode=vm|leaninRps=135988.9|nodeRps=168914.7|ratio=1.242
+pair|i=9|mode=vm|leaninRps=135988.9|tokioRps=333305.7|ratio=2.451
+pair|i=9|mode=vm|control=client-ceiling|leaninRps=135988.9|ceilingRps=786930.2|ratio=5.787
+summary|commit=88d4b13|node=v24.22.3|kernel=6.18.64|tokio=1.54.2|client=compiled|serverHost=127.0.0.1
+summary|order=A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D/A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,b2=node,c2=tokio,d2=ceiling,a3=lean-vm,b3=node,c3=tokio,d3=ceiling,a4=lean-async,b4=node,c4=tokio,d4=ceiling,a5=lean-cps,b5=node,c5=tokio,d5=ceiling,a6=lean-vm,b6=node,c6=tokio,d6=ceiling,a7=lean-async,b7=node,c7=tokio,d7=ceiling,a8=lean-cps,b8=node,c8=tokio,d8=ceiling,a9=lean-vm,b9=node,c9=tokio,d9=ceiling
+summary|mode=async|pairs=3|leaninMinRps=139530.5|nodeMinRps=160604.2
+summary|mode=async|peer=tokio|pairs=3|leaninMinRps=139530.5|tokioMinRps=333686.7
+summary|mode=async|peer=ceiling|pairs=3|leaninMinRps=139530.5|ceilingMinRps=787976.8
+summary|mode=cps|pairs=3|leaninMinRps=52662.7|nodeMinRps=159231.6
+summary|mode=cps|peer=tokio|pairs=3|leaninMinRps=52662.7|tokioMinRps=324350.2
+summary|mode=cps|peer=ceiling|pairs=3|leaninMinRps=52662.7|ceilingMinRps=794819.7
+summary|mode=vm|pairs=3|leaninMinRps=132821.1|nodeMinRps=164945.1
+summary|mode=vm|peer=tokio|pairs=3|leaninMinRps=132821.1|tokioMinRps=327753.2
+summary|mode=vm|peer=ceiling|pairs=3|leaninMinRps=132821.1|ceilingMinRps=786930.2
