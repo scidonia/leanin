@@ -447,6 +447,71 @@ and no automated benchmark cadence is introduced.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "M227 changes compiled lowering; authorize localized stale-lowering claim corrections in cancellation docs, AwaitControl probe, awaitable contract page and examples/handler-package",
+      "changes": [
+        {
+          "item": "M227",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "tests/lane-integration-contract.md",
+            "tests/lane-integration-contract.sh",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Test/AwaitControl.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "tests/lane-integration-contract.md",
+            "tests/lane-integration-contract.sh",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "tests/awaitable-contract.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "examples/handler-package/HandlerPackage.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -632,6 +697,7 @@ and no automated benchmark cadence is introduced.
         "LeanIn/Async/Machine.lean",
         "LeanIn/Exe/Controls.lean",
         "LeanIn/Test/Control.lean",
+        "LeanIn/Test/AwaitControl.lean",
         "tests/direct-machine-fast-path-contract.md",
         "tests/direct-machine-fast-path-contract.sh",
         "tests/machine-await-contract.md",
@@ -642,14 +708,17 @@ and no automated benchmark cadence is introduced.
         "tests/lane-integration-contract.sh",
         "tests/lower-layer-contract.md",
         "tests/lower-layer-contract.sh",
+        "tests/awaitable-contract.md",
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
         "docs/design/14-direct-machine-fast-path.md",
         "docs/design/12-machine-spec.md",
         "docs/design/07-compiled-machines.md",
+        "docs/design/05-cancellation.md",
         "docs/async-guide.md",
         "docs/interface.md",
-        "docs/decisions.md"
+        "docs/decisions.md",
+        "examples/handler-package/HandlerPackage.lean"
       ],
       "overlap": "advisory",
       "order": 5,
