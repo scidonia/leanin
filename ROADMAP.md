@@ -52,6 +52,64 @@ and no automated benchmark cadence is introduced.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "W219 wiki found reader docs and source comments stale after cancellation/wake/waiter changes and a missing public-wake/README/benchmark provenance update; add them to W219 scope for the same reviewed change.",
+      "changes": [
+        {
+          "item": "W219",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "bench/runtime.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "tests/public-wake-contract.md",
+            "tests/public-wake-contract.sh",
+            "tests/public-wake"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "bench/runtime.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "tests/public-wake-contract.md",
+            "tests/public-wake-contract.sh",
+            "tests/public-wake",
+            "README.md",
+            "docs/interface.md",
+            "docs/channels.md",
+            "docs/primitive-theory.md",
+            "docs/decisions.md",
+            "docs/design/03-synchronization.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/design/05-cancellation.md",
+            "docs/proof-strategy.md",
+            "docs/design/13-runtime-contract.md",
+            "tests/channel-opacity-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -110,11 +168,22 @@ and no automated benchmark cadence is introduced.
         "LeanIn/Exe/PerfDispatch.lean",
         "bench/dispatch.sh",
         "bench/runtime.sh",
-        "bench/results/",
+        "bench/results",
         "docs/PERFORMANCE.md",
         "tests/public-wake-contract.md",
         "tests/public-wake-contract.sh",
-        "tests/public-wake/"
+        "tests/public-wake",
+        "README.md",
+        "docs/interface.md",
+        "docs/channels.md",
+        "docs/primitive-theory.md",
+        "docs/decisions.md",
+        "docs/design/03-synchronization.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/design/05-cancellation.md",
+        "docs/proof-strategy.md",
+        "docs/design/13-runtime-contract.md",
+        "tests/channel-opacity-contract.md"
       ],
       "overlap": "serialize",
       "order": 1,
