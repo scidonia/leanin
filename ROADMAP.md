@@ -2,7 +2,7 @@
 
 The 0.21.0 branch carries the v0.20.0 benchmark baseline already; this roadmap carries the follow-up work that landed in the next-release draft PR #206. The base is `21fcda4` (benchmark baseline); accepted items merge here and are pushed to `release/0.21.0` for the draft pull request.
 
-The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
+The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. The bounded MPSC connection-dispatch item (#215) follows #214 for the nats-lean outbound topology: N unpinned producers to one pinned owner consumer, blocking producers, per-producer FIFO, drain-before-exit, and a separate bounded MPSC control priority queue; it reuses the handoff engine where possible and keeps h2/nats shared-to-pinned return wakes explicit. Issue #209 (machine-form cancelable receive over PinnedConn) is deliberately not in this roadmap yet: its controls and result shape wait on the downstream W2 migration report, after which it can be added with a decided contract.
 
 Benchmark and diagnostic records remain printed and compared, not asserted; every recorded row names its commit, shape, load and device. The gate is `nix develop -c lake build`.
 
@@ -241,6 +241,39 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "ParkedLane.Home MPMC behavior and existing tests unchanged"
       ],
       "commit": "runtime: add the single-producer/single-consumer lane handoff"
+    },
+    {
+      "id": "M215",
+      "title": "Bounded MPSC connection dispatch with control priority lane (#215)",
+      "outcome": "A bounded MPSC lane handoff/connection dispatch primitive serves N unpinned producers to one pinned owner consumer with blocking producers (cancel-safe park on full), per-producer FIFO, no per-item ticket, shared-to-pinned owner wake through the owner's shared wake route, typed close/drain-before-exit (control empty, data empty, no in-flight batch) and a separate bounded MPSC control priority queue drained before data; it reuses the #214 handoff engine where safe and leaves ParkedLane.Home/Channel MPMC semantics unchanged.",
+      "dependsOn": [
+        "H214"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/LaneHandoff.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/AtomicUInt64.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/decisions.md"
+      ],
+      "overlap": "serialize",
+      "order": 8,
+      "overlapNote": "Shares handoff/runtime/docs/tests surfaces with H214; follows H214.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contracts for multi-producer per-producer FIFO, blocking producer park/cancel on full, shared-to-pinned owner wake and no lost wakeup",
+        "separate MPSC control queue drained before data, keepalive owner-internal, and drain-settled predicate pinned",
+        "typed close/drain-before-exit and accepted-item settlement pinned; ParkedLane.Home unchanged",
+        "benchmark comparing MPSC dispatch with Channel/Home on a connection-dispatch shape; hot path vs slow path separated"
+      ],
+      "commit": "runtime: add bounded MPSC connection dispatch and control priority lane"
     }
   ]
 }
