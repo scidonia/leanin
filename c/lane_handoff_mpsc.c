@@ -44,6 +44,8 @@ typedef struct lane_mpsc {
   uint64_t data_sealed;
   uint64_t control_sealed;
   uint64_t destroyed;
+  /* Set once `finish` settles the queue under both admission cuts with nothing outstanding. */
+  uint64_t closed;
   uint64_t armed;
   uint64_t in_flight;
   /* A sole owner reservation per ring: `head` stays fixed until the reserved range has been moved out. */
@@ -142,6 +144,7 @@ LEAN_EXPORT lean_object *np_lane_mpsc_new(uint64_t data_capacity, uint64_t contr
   m->data_sealed = 0;
   m->control_sealed = 0;
   m->destroyed = 0;
+  m->closed = 0;
   m->armed = 0;
   m->in_flight = 0;
   m->data_take_active = 0;
@@ -190,6 +193,36 @@ LEAN_EXPORT uint64_t np_lane_mpsc_offer_data(b_lean_obj_arg q_arg, b_lean_obj_ar
     } else {
       /* Occupied/out-of-range can only mean broken ring discipline; map conservatively to closed without
          advancing tail and without touching the caller's reference. */
+      result = 2;
+    }
+  }
+  pthread_mutex_unlock(&m->lock);
+  return result;
+}
+
+/* Borrowed control offer against the independent control ring. Same encoding and ownership as the data offer. */
+LEAN_EXPORT uint64_t np_lane_mpsc_offer_control(b_lean_obj_arg q_arg, b_lean_obj_arg item_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  lean_object *item = (lean_object *)item_arg;
+  lane_mpsc_mark_mt(item);
+  pthread_mutex_lock(&m->lock);
+  uint64_t result;
+  if (m->destroyed || m->control_sealed) {
+    result = 2;
+  } else if (m->control_tail - m->control_head >= m->control_capacity) {
+    result = 1;
+  } else {
+    uint64_t index = m->control_tail % m->control_capacity;
+    uint8_t pub = np_lane_slot_publish(m->control_slots, index, item);
+    if (pub == 0) {
+      m->control_tail++;
+      uint64_t wake = 0;
+      if (m->armed) {
+        m->armed = 0;
+        wake = 1;
+      }
+      result = wake << 2;
+    } else {
       result = 2;
     }
   }
@@ -277,6 +310,59 @@ LEAN_EXPORT lean_object *np_lane_mpsc_take_data_batch(b_lean_obj_arg q_arg, uint
   if (moved == 0) return lean_box(closedNow ? 2 : 1);
   lean_object *result = lean_alloc_ctor(0, 1, 0);
   lean_ctor_set(result, 0, list);
+  return result;
+}
+
+/* Owner control take: move one ready control slot out through the same two-phase reservation as the data
+   batch. Under the mutex it checks destroyed/sealed/empty and reserves `head` by setting `control_take_active`
+   without advancing `head`; after unlocking it moves the payload out and builds the boxed `TakeOutcome`
+   (tag 0 item with the owned payload, tag 1 scalar empty, tag 2 scalar closed); it then reacquires once to
+   advance `head`, add the moved item to `in_flight`, clear the active flag, and claim a deferred destroy drain.
+   All Lean allocation and decrement happens outside the mutex. */
+LEAN_EXPORT lean_object *np_lane_mpsc_take_control(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  if (m->destroyed) {
+    pthread_mutex_unlock(&m->lock);
+    return lean_box(2);
+  }
+  if (m->control_take_active) {
+    uint8_t sealed = m->control_sealed != 0;
+    pthread_mutex_unlock(&m->lock);
+    return lean_box(sealed ? 2 : 1);
+  }
+  if (m->control_tail == m->control_head) {
+    uint8_t sealed = m->control_sealed != 0;
+    pthread_mutex_unlock(&m->lock);
+    return lean_box(sealed ? 2 : 1);
+  }
+  uint64_t start = m->control_head;
+  m->control_take_active = 1;
+  pthread_mutex_unlock(&m->lock);
+
+  lean_object *item = lane_mpsc_take_slot(m->control_slots, start % m->control_capacity);
+
+  pthread_mutex_lock(&m->lock);
+  if (m->destroyed) m->control_head = m->control_tail;
+  else m->control_head = start + 1;
+  if (item != NULL) m->in_flight += 1;
+  m->control_take_active = 0;
+  bool closedNow = m->destroyed || m->control_sealed;
+  bool drain = false;
+  if (m->destroyed && !m->drain_claimed && !m->data_take_active && !m->control_take_active) {
+    m->drain_claimed = 1;
+    m->data_head = m->data_tail;
+    m->control_head = m->control_tail;
+    drain = true;
+  }
+  pthread_mutex_unlock(&m->lock);
+  if (drain) {
+    np_lane_slot_destroy(m->data_slots);
+    np_lane_slot_destroy(m->control_slots);
+  }
+  if (item == NULL) return lean_box(closedNow ? 2 : 1);
+  lean_object *result = lean_alloc_ctor(0, 1, 0);
+  lean_ctor_set(result, 0, item);
   return result;
 }
 
@@ -410,4 +496,100 @@ LEAN_EXPORT uint64_t np_lane_mpsc_armed(b_lean_obj_arg q_arg) {
   uint64_t armed = m->armed ? 1 : 0;
   pthread_mutex_unlock(&m->lock);
   return armed;
+}
+
+/* Read-only control admission/capacity probe: 0 closed/destroyed, 1 full, 2 open with room. */
+LEAN_EXPORT uint64_t np_lane_mpsc_control_offer_probe(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint64_t result;
+  if (m->destroyed || m->control_sealed) {
+    result = 0;
+  } else if (m->control_tail - m->control_head >= m->control_capacity) {
+    result = 1;
+  } else {
+    result = 2;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return result;
+}
+
+/* Seal data admission: idempotent under the mutex; returns 1 when an armed owner wake bit was consumed (an
+   owner wake is owed), 0 otherwise. Accepted data remains takeable. */
+LEAN_EXPORT uint64_t np_lane_mpsc_seal_data(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  m->data_sealed = 1;
+  uint64_t wake = 0;
+  if (m->armed) {
+    m->armed = 0;
+    wake = 1;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return wake;
+}
+
+/* Seal control admission: same idempotent cut and wake-owed bit as the data seal. */
+LEAN_EXPORT uint64_t np_lane_mpsc_seal_control(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  m->control_sealed = 1;
+  uint64_t wake = 0;
+  if (m->armed) {
+    m->armed = 0;
+    wake = 1;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return wake;
+}
+
+/* Finish: already finished closed -> settled (0); notSealed (1) when a cut is still open; settled (0) and set
+   closed when both cuts are sealed with data count, control count, and in_flight all zero; blocked (2)
+   otherwise. Destroy sets both cuts and drains ready slots, but an outstanding in-flight count still blocks
+   until settled. */
+LEAN_EXPORT uint8_t np_lane_mpsc_finish(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint8_t result;
+  if (m->closed) {
+    result = 0;
+  } else if (!m->data_sealed || !m->control_sealed) {
+    result = 1;
+  } else if (m->data_tail == m->data_head && m->control_tail == m->control_head &&
+             m->in_flight == 0) {
+    m->closed = 1;
+    result = 0;
+  } else {
+    result = 2;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return result;
+}
+
+/* 1 iff both admission cuts are sealed and data, control, and in_flight are all zero; 0 otherwise. */
+LEAN_EXPORT uint64_t np_lane_mpsc_drain_settled(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint64_t settled = m->data_sealed && m->control_sealed &&
+                     m->data_tail == m->data_head &&
+                     m->control_tail == m->control_head &&
+                     m->in_flight == 0;
+  pthread_mutex_unlock(&m->lock);
+  return settled;
+}
+
+/* Close phase: 0 open, 1 closing (either cut sealed and not finished), 2 closed (settled finish or destroy). */
+LEAN_EXPORT uint64_t np_lane_mpsc_phase(b_lean_obj_arg q_arg) {
+  lane_mpsc_t *m = (lane_mpsc_t *)lean_get_external_data(q_arg);
+  pthread_mutex_lock(&m->lock);
+  uint64_t phase;
+  if (m->closed || m->destroyed) {
+    phase = 2;
+  } else if (m->data_sealed || m->control_sealed) {
+    phase = 1;
+  } else {
+    phase = 0;
+  }
+  pthread_mutex_unlock(&m->lock);
+  return phase;
 }

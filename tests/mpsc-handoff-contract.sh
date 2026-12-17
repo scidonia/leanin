@@ -9,6 +9,9 @@
 # MH3 drives the shared-to-pinned owner wake capability through HCORE WakeTarget: publication before arm,
 # arm before publication with coalescing, destroy wake, refused owner route with no shared fallback, and
 # attach refusals.
+# MH4 drives typed close, drain-before-exit, and accepted-item settlement on the I3 data and control surface:
+# independent seals, parked producer release, bounded draining with in-flight accounting, finish/phase/
+# drain-settled observations, and destroy release of parked control producers.
 # MH5 drives public Mpsc data ownership with a temporary native probe payload class: MT marking, retained
 # reference, refusal hand-back, take move, destroy tombstone, in-flight survival, and shell finalizer.
 #
@@ -23,9 +26,11 @@
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH1
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH2
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH3
+#   nix develop -c bash tests/mpsc-handoff-contract.sh MH4
 #   nix develop -c bash tests/mpsc-handoff-contract.sh MH5
 #   nix develop -c bash tests/mpsc-handoff-contract.sh base
 #   nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
+#   nix develop -c bash tests/mpsc-handoff-contract.sh base-i3
 
 set -uo pipefail
 
@@ -55,9 +60,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-MH1 | MH2 | MH3 | MH5 | base | base-i2) ;;
+MH1 | MH2 | MH3 | MH4 | MH5 | base | base-i2 | base-i3) ;;
 *)
-  printf 'mh: setup error: usage: %s MH1|MH2|MH3|MH5|base|base-i2\n' "$0" >&2
+  printf 'mh: setup error: usage: %s MH1|MH2|MH3|MH4|MH5|base|base-i2|base-i3\n' "$0" >&2
   exit 2
   ;;
 esac
@@ -562,6 +567,201 @@ LEAN
     "$owner_refused_matches" "$mpsc_armed_matches"
 }
 
+run_post_i2_base_observation() {
+  build_library
+
+  # --- role 1: absence evidence for the I3 additions on the post-I2 surface ---
+  cat >"$tmp/absence-i3.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn.Runtime.LaneHandoff
+
+def probeI3 (q : @& Mpsc) : IO Unit := do
+  let _ : IO Unit := Mpsc.sealData q
+  let _ : IO Unit := Mpsc.sealControl q
+  let _ : BaseIO FinishOutcome := Mpsc.finish q
+  let _ : BaseIO Bool := Mpsc.drainSettled q
+  let _ : BaseIO ClosePhase := Mpsc.phase q
+  let _ : BaseIO OfferOutcome := Mpsc.tryOfferControl q (1 : Nat)
+  let _ : LeanIn.Task.Async OfferOutcome := Mpsc.offerControl q (1 : Nat)
+  let _ : IO (TakeOutcome Nat) := Mpsc.takeControl (γ := Nat) q
+  let _ : BaseIO UInt64 := Mpsc.controlWaiterCount q
+  pure ()
+LEAN
+  local i3_absence_rc=0
+  if compile_detector "$tmp/absence-i3.lean" "$tmp/absence-i3.c" "$tmp/absence-i3.log"; then
+    i3_absence_rc=0
+  else
+    i3_absence_rc=$?
+  fi
+  [ "$i3_absence_rc" -ne 124 ] ||
+    setup_error "the I3 post-I2 absence compile detector did not finish before the build watchdog"
+  [ "$i3_absence_rc" -ne 0 ] ||
+    setup_error "the compile detector accepted the I3 Mpsc symbols at the post-I2 base"
+  [ -s "$tmp/absence-i3.log" ] ||
+    setup_error "the I3 post-I2 absence compile detector refused the symbols but produced no diagnostic"
+
+  local mpsc_present=0 mpsc_control_present=0 mpsc_native_present=0
+  [ -f LeanIn/Runtime/LaneHandoff/Mpsc.lean ] && mpsc_present=1
+  [ -f LeanIn/Runtime/LaneHandoff/MpscControl.lean ] && mpsc_control_present=1
+  [ -f c/lane_handoff_mpsc.c ] && mpsc_native_present=1
+
+  local seal_data_matches seal_control_matches finish_matches drain_settled_matches
+  local phase_matches try_offer_control_matches offer_control_matches take_control_matches
+  local control_waiter_matches mpsc_control_matches
+  seal_data_matches="$(count_matches 'Mpsc.sealData')"
+  seal_control_matches="$(count_matches 'Mpsc.sealControl')"
+  finish_matches="$(count_matches 'Mpsc.finish')"
+  drain_settled_matches="$(count_matches 'Mpsc.drainSettled')"
+  phase_matches="$(count_matches 'Mpsc.phase')"
+  try_offer_control_matches="$(count_matches 'Mpsc.tryOfferControl')"
+  offer_control_matches="$(count_matches 'Mpsc.offerControl')"
+  take_control_matches="$(count_matches 'Mpsc.takeControl')"
+  control_waiter_matches="$(count_matches 'controlWaiterCount')"
+  mpsc_control_matches="$(count_matches 'MpscControl')"
+
+  [ "$mpsc_present" -eq 1 ] ||
+    setup_error "LeanIn/Runtime/LaneHandoff/Mpsc.lean is absent, so base-i3 is not the post-I2 observation"
+  [ "$mpsc_control_present" -eq 0 ] ||
+    setup_error "LeanIn/Runtime/LaneHandoff/MpscControl.lean is present, so base-i3 is not the post-I2/pre-I4 observation"
+  [ "$mpsc_native_present" -eq 1 ] ||
+    setup_error "c/lane_handoff_mpsc.c is absent, so base-i3 is not the post-I2 observation"
+  [ "$seal_data_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.sealData occurrences ($seal_data_matches)"
+  [ "$seal_control_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.sealControl occurrences ($seal_control_matches)"
+  [ "$finish_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.finish occurrences ($finish_matches)"
+  [ "$drain_settled_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.drainSettled occurrences ($drain_settled_matches)"
+  [ "$phase_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.phase occurrences ($phase_matches)"
+  [ "$try_offer_control_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.tryOfferControl occurrences ($try_offer_control_matches)"
+  [ "$offer_control_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.offerControl occurrences ($offer_control_matches)"
+  [ "$take_control_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found Mpsc.takeControl occurrences ($take_control_matches)"
+  [ "$control_waiter_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found controlWaiterCount occurrences ($control_waiter_matches)"
+  [ "$mpsc_control_matches" -eq 0 ] ||
+    setup_error "the post-I2 absence file detector found MpscControl occurrences ($mpsc_control_matches)"
+
+  # --- role 2: same compile and file/grep detectors accept the post-I2 surface ---
+  cat >"$tmp/i2-surface.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn.Runtime.LaneHandoff
+
+def probePostI2 : IO Unit := do
+  let q ← Mpsc.new 2 2
+  let _ : BaseIO OfferOutcome := Mpsc.tryOffer q (1 : Nat)
+  let _ : LeanIn.Task.Async OfferOutcome := Mpsc.offer q (1 : Nat)
+  Mpsc.attachOwner q (WakeTarget.shared (fun _ => pure ()))
+  let _ : LeanIn.Task.Async OwnerReady := Mpsc.awaitOwner q
+  let _ : BaseIO Bool := Mpsc.ownerArmed q
+  let _ : BaseIO UInt64 := Mpsc.ownerWakeRefusedCount q
+  let _ : BaseIO UInt64 := Mpsc.dataWaiterCount q
+  let _ : IO (BatchOutcome Nat) := Mpsc.takeDataBatch (α := Nat) q 1
+  let _ : BaseIO UInt64 := Mpsc.settleInFlight q 1
+  let _ : BaseIO UInt64 := Mpsc.dataCount q
+  let _ : BaseIO UInt64 := Mpsc.controlCount q
+  let _ : BaseIO UInt64 := Mpsc.inFlight q
+  let _ : IO Unit := Mpsc.destroy q
+  pure ()
+LEAN
+  local i2_control_rc=0
+  if compile_detector "$tmp/i2-surface.lean" "$tmp/i2-surface.c" "$tmp/i2-surface.log"; then
+    i2_control_rc=0
+  else
+    i2_control_rc=$?
+  fi
+  [ "$i2_control_rc" -ne 124 ] ||
+    setup_error "the post-I2 detector-validity compile control did not finish before the build watchdog"
+  [ "$i2_control_rc" -eq 0 ] ||
+    setup_error "the compile detector did not accept the post-I2 Mpsc surface" \
+      "$(tail -n 30 "$tmp/i2-surface.log")"
+  [ -s "$tmp/i2-surface.c" ] ||
+    setup_error "the post-I2 detector-validity compile control produced no C output"
+
+  local i2_new_matches i2_try_offer_matches i2_offer_matches i2_attach_matches i2_await_matches
+  local i2_take_batch_matches i2_settle_matches i2_destroy_matches i2_data_count_matches
+  local i2_control_count_matches i2_in_flight_matches i2_owner_armed_matches
+  local i2_owner_refused_matches i2_data_waiter_matches np_lane_mpsc_matches mpsc_lake_target_matches
+  i2_new_matches="$(count_in_file 'def new ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_try_offer_matches="$(count_in_file 'def tryOffer ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_offer_matches="$(count_in_file 'def offer ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_attach_matches="$(count_in_file 'def attachOwner ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_await_matches="$(count_in_file 'def awaitOwner ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_take_batch_matches="$(count_in_file 'def takeDataBatch ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_settle_matches="$(count_in_file 'def settleInFlight ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_destroy_matches="$(count_in_file 'def destroy ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_data_count_matches="$(count_in_file 'def dataCount ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_control_count_matches="$(count_in_file 'def controlCount ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_in_flight_matches="$(count_in_file 'def inFlight ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_owner_armed_matches="$(count_in_file 'def ownerArmed ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_owner_refused_matches="$(count_in_file 'def ownerWakeRefusedCount ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  i2_data_waiter_matches="$(count_in_file 'def dataWaiterCount ' LeanIn/Runtime/LaneHandoff/Mpsc.lean)"
+  np_lane_mpsc_matches="$(count_matches 'np_lane_mpsc_')"
+  mpsc_lake_target_matches="$(count_in_file 'lane_handoff_mpsc' lakefile.lean)"
+
+  [ "$i2_new_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.new definition"
+  [ "$i2_try_offer_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.tryOffer definition"
+  [ "$i2_offer_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.offer definition"
+  [ "$i2_attach_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.attachOwner definition"
+  [ "$i2_await_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.awaitOwner definition"
+  [ "$i2_take_batch_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.takeDataBatch definition"
+  [ "$i2_settle_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.settleInFlight definition"
+  [ "$i2_destroy_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.destroy definition"
+  [ "$i2_data_count_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.dataCount definition"
+  [ "$i2_control_count_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.controlCount definition"
+  [ "$i2_in_flight_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.inFlight definition"
+  [ "$i2_owner_armed_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.ownerArmed definition"
+  [ "$i2_owner_refused_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.ownerWakeRefusedCount definition"
+  [ "$i2_data_waiter_matches" -gt 0 ] || setup_error "the file detector found no post-I2 Mpsc.dataWaiterCount definition"
+  [ "$np_lane_mpsc_matches" -gt 0 ] || setup_error "the file detector found no np_lane_mpsc_ native symbol"
+  [ "$mpsc_lake_target_matches" -gt 0 ] || setup_error "lakefile.lean has no lane_handoff_mpsc target"
+
+  # --- equivalent exposure check under another name ---
+  local channel_matches parked_home_matches ticket_matches pinned_cell_matches wake_target_matches owner_wake_matches
+  channel_matches="$(count_matches 'Task.Sync.Channel')"
+  parked_home_matches="$(count_matches 'ParkedLane.Home')"
+  ticket_matches="$(count_matches 'Ticket')"
+  pinned_cell_matches="$(count_matches 'PinnedCell')"
+  wake_target_matches="$(count_matches 'WakeTarget')"
+  owner_wake_matches="$(count_matches 'ownerWake?')"
+
+  [ "$channel_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no Task.Sync.Channel surface"
+  [ "$parked_home_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no ParkedLane.Home surface"
+  [ "$ticket_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no Ticket surface"
+  [ "$pinned_cell_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no PinnedCell surface"
+  [ "$wake_target_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no WakeTarget surface"
+  [ "$owner_wake_matches" -gt 0 ] || setup_error "the equivalent-exposure check found no ownerWake? surface"
+
+  printf 'mh|role=absence-evidence-post-i2|stage=post-i2|baseCommit=%s|i3CompileRefused=1|mpscSourcePresent=%s|mpscControlSourcePresent=%s|mpscNativeSourcePresent=%s|mpscSealDataMatches=%s|mpscSealControlMatches=%s|mpscFinishMatches=%s|mpscDrainSettledMatches=%s|mpscPhaseMatches=%s|mpscTryOfferControlMatches=%s|mpscOfferControlMatches=%s|mpscTakeControlMatches=%s|controlWaiterCountMatches=%s|mpscControlMatches=%s|done=1\n' \
+    "$base_commit" "$mpsc_present" "$mpsc_control_present" "$mpsc_native_present" \
+    "$seal_data_matches" "$seal_control_matches" "$finish_matches" "$drain_settled_matches" \
+    "$phase_matches" "$try_offer_control_matches" "$offer_control_matches" "$take_control_matches" \
+    "$control_waiter_matches" "$mpsc_control_matches"
+  printf 'mh|role=detector-validity-control-post-i2|stage=post-i2|baseCommit=%s|i2CompileAccepted=1|mpscSourcePresent=%s|mpscNativeSourcePresent=%s|laneHandoffMpscTargetMatches=%s|newDefMatches=%s|tryOfferDefMatches=%s|offerDefMatches=%s|attachOwnerDefMatches=%s|awaitOwnerDefMatches=%s|takeDataBatchDefMatches=%s|settleInFlightDefMatches=%s|destroyDefMatches=%s|dataCountDefMatches=%s|controlCountDefMatches=%s|inFlightDefMatches=%s|ownerArmedDefMatches=%s|ownerWakeRefusedCountDefMatches=%s|dataWaiterCountDefMatches=%s|npLaneMpscMatches=%s|done=1\n' \
+    "$base_commit" "$mpsc_present" "$mpsc_native_present" "$mpsc_lake_target_matches" \
+    "$i2_new_matches" "$i2_try_offer_matches" "$i2_offer_matches" "$i2_attach_matches" \
+    "$i2_await_matches" "$i2_take_batch_matches" "$i2_settle_matches" "$i2_destroy_matches" \
+    "$i2_data_count_matches" "$i2_control_count_matches" "$i2_in_flight_matches" \
+    "$i2_owner_armed_matches" "$i2_owner_refused_matches" "$i2_data_waiter_matches" \
+    "$np_lane_mpsc_matches"
+  printf 'mh|role=equivalent-exposure-check-post-i2|stage=post-i2|baseCommit=%s|taskSyncChannelMatches=%s|parkedLaneHomeMatches=%s|ticketMatches=%s|pinnedCellMatches=%s|wakeTargetMatches=%s|ownerWakeMatches=%s|mpscSealDataMatches=%s|mpscSealControlMatches=%s|mpscFinishMatches=%s|mpscDrainSettledMatches=%s|mpscPhaseMatches=%s|mpscTryOfferControlMatches=%s|mpscOfferControlMatches=%s|mpscTakeControlMatches=%s|controlWaiterCountMatches=%s|mpscControlMatches=%s|done=1\n' \
+    "$base_commit" "$channel_matches" "$parked_home_matches" "$ticket_matches" \
+    "$pinned_cell_matches" "$wake_target_matches" "$owner_wake_matches" \
+    "$seal_data_matches" "$seal_control_matches" "$finish_matches" "$drain_settled_matches" \
+    "$phase_matches" "$try_offer_control_matches" "$offer_control_matches" "$take_control_matches" \
+    "$control_waiter_matches" "$mpsc_control_matches"
+}
+
 if [ "$scenario" = base-i2 ]; then
   if [ -z "$candidate_present" ]; then
     setup_error "base-i2 requires the post-I1 Mpsc sources to be present; use base for a tree with no Mpsc candidate sources"
@@ -570,11 +770,19 @@ if [ "$scenario" = base-i2 ]; then
   exit 3
 fi
 
+if [ "$scenario" = base-i3 ]; then
+  if [ -z "$candidate_present" ]; then
+    setup_error "base-i3 requires the post-I2 Mpsc sources to be present; use base for a tree with no Mpsc candidate sources"
+  fi
+  run_post_i2_base_observation
+  exit 3
+fi
+
 if [ -z "$candidate_present" ]; then
   case "$scenario" in
   MH1 | MH5 | base) ;;
   *)
-    setup_error "the full-absence base observation is for MH1/MH5/base; MH2/MH3 observe the post-I1 base with base-i2"
+    setup_error "the full-absence base observation is for MH1/MH5/base; MH2/MH3/MH4 observe later bases with base-i2/base-i3"
     ;;
   esac
   run_base_observation
@@ -1827,6 +2035,404 @@ check_mh3() {
 }
 
 # =====================================================================================================
+# MH4 — Typed close, drain-before-exit, and accepted-item settlement
+# =====================================================================================================
+
+mh4_source() {
+  cat >"$tmp/MpscHandoffMH4.lean" <<'LEAN'
+module
+
+import Std
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.LaneHandoff.Mpsc
+
+open LeanIn
+open LeanIn.Runtime
+open LeanIn.Runtime.LaneHandoff
+
+namespace MpscHandoffMH4
+
+private def u (x : UInt64) : String := toString x.toNat
+
+private def offerText : OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+private def phaseText : ClosePhase → String
+  | .open => "open"
+  | .closing => "closing"
+  | .closed => "closed"
+
+private def finishText : FinishOutcome → String
+  | .settled => "settled"
+  | .notSealed => "notSealed"
+  | .blocked => "blocked"
+
+private def ownerReadyText : OwnerReady → String
+  | .work => "work"
+  | .sealed => "sealed"
+  | .closed => "closed"
+
+private def boolText (b : Bool) : String :=
+  if b then "true" else "false"
+
+private inductive ProducerResult where
+  | offer (o : OfferOutcome)
+  | cancelled
+
+private def producerText : ProducerResult → String
+  | .offer o => offerText o
+  | .cancelled => "cancelled"
+
+private partial def waitTaskResult {α : Type} (t : LeanIn.Task.Task α) (fuel : Nat) : IO α := do
+  match ← LeanIn.Task.Join.value? t.cell with
+  | some v => pure v
+  | none =>
+    if fuel == 0 then
+      throw (IO.userError "mh4: a producer task did not settle within the bound")
+    else
+      IO.sleep 1
+      waitTaskResult t (fuel - 1)
+
+private partial def waitDataWaiterAtLeast (q : @& Mpsc) (want : UInt64) (fuel : Nat) : IO UInt64 := do
+  let n ← Mpsc.dataWaiterCount q
+  if n >= want then pure n
+  else if fuel == 0 then
+    throw (IO.userError s!"mh4: dataWaiterCount did not reach {want} within the bound (last {n})")
+  else
+    IO.sleep 1
+    waitDataWaiterAtLeast q want (fuel - 1)
+
+private partial def waitControlWaiterAtLeast (q : @& Mpsc) (want : UInt64) (fuel : Nat) : IO UInt64 := do
+  let n ← Mpsc.controlWaiterCount q
+  if n >= want then pure n
+  else if fuel == 0 then
+    throw (IO.userError s!"mh4: controlWaiterCount did not reach {want} within the bound (last {n})")
+  else
+    IO.sleep 1
+    waitControlWaiterAtLeast q want (fuel - 1)
+
+private def offerDataProducer (q : @& Mpsc) (v : Nat) : LeanIn.Task.Async ProducerResult := do
+  let o ← Mpsc.offer q v
+  return .offer o
+
+private def offerControlProducer (q : @& Mpsc) (v : Nat) : LeanIn.Task.Async ProducerResult := do
+  let o ← Mpsc.offerControl q v
+  return .offer o
+
+private def ioA {α : Type} (act : IO α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+      let v ← act
+      k v ctx⟩
+
+private def dummyOwnerPush (_ : LeanIn.Task.Item) : BaseIO LeanIn.Sched.Executor.PinnedAdmission :=
+  pure .accepted
+
+private def dummyFallback (_ : LeanIn.Task.Item) : BaseIO Unit :=
+  pure ()
+
+private def phaseIO (q : @& Mpsc) : IO String := do
+  let p ← Mpsc.phase q
+  pure (phaseText p)
+
+private def finishIO (q : @& Mpsc) : IO String := do
+  let f ← Mpsc.finish q
+  pure (finishText f)
+
+private def drainSettledIO (q : @& Mpsc) : IO Bool := do
+  let b ← Mpsc.drainSettled q
+  pure b
+
+private def dataCountIO (q : @& Mpsc) : IO UInt64 := do
+  pure (← Mpsc.dataCount q)
+
+private def controlCountIO (q : @& Mpsc) : IO UInt64 := do
+  pure (← Mpsc.controlCount q)
+
+private def dataWaiterCountIO (q : @& Mpsc) : IO UInt64 := do
+  pure (← Mpsc.dataWaiterCount q)
+
+private def controlWaiterCountIO (q : @& Mpsc) : IO UInt64 := do
+  pure (← Mpsc.controlWaiterCount q)
+
+private def offerIO (q : @& Mpsc) (v : Nat) : IO String := do
+  let o ← Mpsc.tryOffer q v
+  pure (offerText o)
+
+private def offerControlIO (q : @& Mpsc) (v : Nat) : IO String := do
+  let o ← Mpsc.tryOfferControl q v
+  pure (offerText o)
+
+private def sealDataIO (q : @& Mpsc) : IO Unit := Mpsc.sealData q
+
+private def sealControlIO (q : @& Mpsc) : IO Unit := Mpsc.sealControl q
+
+private def destroyIO (q : @& Mpsc) : IO Unit := Mpsc.destroy q
+
+private def destroySecondIO (q : @& Mpsc) : IO String := do
+  try
+    Mpsc.destroy q
+    pure "ok"
+  catch _ =>
+    pure "bad"
+
+private def takeDataOne (q : @& Mpsc) (max : Nat) : IO String := do
+  match ← Mpsc.takeDataBatch (α := Nat) q max with
+  | .batch items =>
+      if items.isEmpty then pure "none"
+      else pure (String.intercalate "," (items.map toString))
+  | .empty => pure "empty"
+  | .closed => pure "closed"
+
+private def takeControlOne (q : @& Mpsc) : IO String := do
+  match ← Mpsc.takeControl (γ := Nat) q with
+  | .item v => pure (toString v)
+  | .empty => pure "empty"
+  | .closed => pure "closed"
+
+private def settleIO (q : @& Mpsc) (n : Nat) : IO Unit := do
+  let _ ← Mpsc.settleInFlight q n
+  pure ()
+
+private def inFlightIO (q : @& Mpsc) : IO UInt64 := do
+  pure (← Mpsc.inFlight q)
+
+private def settleInFlightIO (q : @& Mpsc) (n : Nat) : IO UInt64 := do
+  let remaining ← Mpsc.settleInFlight q n
+  pure remaining
+
+private def premiseEq (what got want : String) : IO Unit := do
+  if got != want then
+    throw (IO.userError s!"mh4: staged premise {what}={got}, expected {want}")
+  pure ()
+
+private def ownerProgram (e : Runtime.Executor 256) : LeanIn.Task.Async String := do
+  let q ← ioA (Mpsc.new 2 2)
+  ioA (Mpsc.attachOwner q (WakeTarget.owner dummyOwnerPush dummyFallback))
+
+  let initPhase ← ioA (phaseIO q)
+  let _ ← ioA (offerIO q 10)
+  let _ ← ioA (offerIO q 20)
+  let _ ← ioA (offerControlIO q 100)
+  let _ ← ioA (offerControlIO q 200)
+  let dataCountInitial ← ioA (dataCountIO q)
+  let controlCountInitial ← ioA (controlCountIO q)
+  let dataFullOutcome ← ioA (offerIO q 30)
+  let controlFullOutcome ← ioA (offerControlIO q 300)
+
+  let hData ← ioA (Runtime.spawnShared e (offerDataProducer q 30))
+  let hControl ← ioA (Runtime.spawnShared e (offerControlProducer q 300))
+  let dataParkedCount ← ioA (waitDataWaiterAtLeast q 1 60000)
+  let controlParkedCount ← ioA (waitControlWaiterAtLeast q 1 60000)
+
+  ioA (sealDataIO q)
+  let sealDataPhase ← ioA (phaseIO q)
+  let dataRes ← ioA (waitTaskResult hData 60000)
+  let dataWaiterAfterSeal ← ioA (dataWaiterCountIO q)
+  let controlWaiterAfterDataSeal ← ioA (controlWaiterCountIO q)
+  let dataAfterSealOutcome ← ioA (offerIO q 30)
+  let finishAfterDataSeal ← ioA (finishIO q)
+  let awaitAfterDataSealR ← Mpsc.awaitOwner q
+  let awaitAfterDataSeal := ownerReadyText awaitAfterDataSealR
+
+  ioA (sealControlIO q)
+  let sealControlPhase ← ioA (phaseIO q)
+  let controlRes ← ioA (waitTaskResult hControl 60000)
+  let controlWaiterAfterSeal ← ioA (controlWaiterCountIO q)
+  let controlAfterSealOutcome ← ioA (offerControlIO q 400)
+  let drainSettledAfterBothSealB ← ioA (drainSettledIO q)
+  let drainSettledAfterBothSeal := boolText drainSettledAfterBothSealB
+  let finishAfterBothSeal ← ioA (finishIO q)
+
+  let firstDataBatch ← ioA (takeDataOne q 1)
+  ioA (settleIO q 1)
+  let secondDataBatch ← ioA (takeDataOne q 1)
+  ioA (settleIO q 1)
+  let firstControlItem ← ioA (takeControlOne q)
+  ioA (settleIO q 1)
+  let secondControlItem ← ioA (takeControlOne q)
+  let drainSettledWithInFlightB ← ioA (drainSettledIO q)
+  let drainSettledWithInFlight := boolText drainSettledWithInFlightB
+  let finishWithInFlight ← ioA (finishIO q)
+  ioA (settleIO q 1)
+  let drainSettledFinalB ← ioA (drainSettledIO q)
+  let drainSettledFinal := boolText drainSettledFinalB
+
+  let awaitBeforeFinishR ← Mpsc.awaitOwner q
+  let awaitBeforeFinish := ownerReadyText awaitBeforeFinishR
+  let finishFinal ← ioA (finishIO q)
+  let phaseFinal ← ioA (phaseIO q)
+  let finishRepeat ← ioA (finishIO q)
+  let awaitAfterFinishR ← Mpsc.awaitOwner q
+  let awaitAfterFinish := ownerReadyText awaitAfterFinishR
+  let lateDataOutcome ← ioA (offerIO q 50)
+  let lateControlOutcome ← ioA (offerControlIO q 500)
+
+  let qD ← ioA (Mpsc.new 1 1)
+  let _ ← ioA (offerControlIO qD 700)
+  let hDestroyControl ← ioA (Runtime.spawnShared e (offerControlProducer qD 800))
+  let destroyControlParkedCount ← ioA (waitControlWaiterAtLeast qD 1 60000)
+  ioA (destroyIO qD)
+  let destroyControlRes ← ioA (waitTaskResult hDestroyControl 60000)
+  let controlWaiterAfterDestroy ← ioA (controlWaiterCountIO qD)
+  let destroyPhase ← ioA (phaseIO qD)
+  let destroyLateOutcome ← ioA (offerControlIO qD 900)
+  let destroySecond ← ioA (destroySecondIO qD)
+
+  let qI ← ioA (Mpsc.new 2 2)
+  let _ ← ioA (offerIO qI 10)
+  let _ ← ioA (offerIO qI 20)
+  let destroyInflightBatch ← ioA (takeDataOne qI 2)
+  let inflightAfterTake ← ioA (inFlightIO qI)
+  let dataCountAfterTake ← ioA (dataCountIO qI)
+  ioA (premiseEq "destroyInflightBatch" destroyInflightBatch "10,20")
+  ioA (premiseEq "inflightAfterTake" (u inflightAfterTake) "2")
+  ioA (premiseEq "dataCountAfterTake" (u dataCountAfterTake) "0")
+  ioA (destroyIO qI)
+  let destroyInflightPhase ← ioA (phaseIO qI)
+  let drainSettledAfterDestroyInFlightB ← ioA (drainSettledIO qI)
+  let drainSettledAfterDestroyInFlight := boolText drainSettledAfterDestroyInFlightB
+  let finishAfterDestroyInFlight ← ioA (finishIO qI)
+  let inflightAfterDestroySettle ← ioA (settleInFlightIO qI 2)
+  ioA (premiseEq "inflightAfterDestroySettle" (u inflightAfterDestroySettle) "0")
+  let drainSettledAfterDestroySettledB ← ioA (drainSettledIO qI)
+  let drainSettledAfterDestroySettled := boolText drainSettledAfterDestroySettledB
+  let finishAfterDestroySettled ← ioA (finishIO qI)
+  let finishAfterDestroyRepeat ← ioA (finishIO qI)
+  let phaseAfterDestroySettled ← ioA (phaseIO qI)
+  ioA (premiseEq "phaseAfterDestroySettled" phaseAfterDestroySettled "closed")
+
+  return s!"mh|scenario=MH4" ++
+    s!"|initPhase={initPhase}" ++
+    s!"|dataCountInitial={u dataCountInitial}|controlCountInitial={u controlCountInitial}" ++
+    s!"|dataFullOutcome={dataFullOutcome}|controlFullOutcome={controlFullOutcome}" ++
+    s!"|dataParkedCount={u dataParkedCount}|controlParkedCount={u controlParkedCount}" ++
+    s!"|sealDataPhase={sealDataPhase}|dataSealParkedOutcome={producerText dataRes}" ++
+    s!"|dataWaiterAfterSeal={u dataWaiterAfterSeal}" ++
+    s!"|controlWaiterAfterDataSeal={u controlWaiterAfterDataSeal}" ++
+    s!"|dataAfterSealOutcome={dataAfterSealOutcome}" ++
+    s!"|finishAfterDataSeal={finishAfterDataSeal}|awaitAfterDataSeal={awaitAfterDataSeal}" ++
+    s!"|sealControlPhase={sealControlPhase}|controlSealParkedOutcome={producerText controlRes}" ++
+    s!"|controlWaiterAfterSeal={u controlWaiterAfterSeal}" ++
+    s!"|controlAfterSealOutcome={controlAfterSealOutcome}" ++
+    s!"|drainSettledAfterBothSeal={drainSettledAfterBothSeal}" ++
+    s!"|finishAfterBothSeal={finishAfterBothSeal}" ++
+    s!"|firstDataBatch={firstDataBatch}|secondDataBatch={secondDataBatch}" ++
+    s!"|firstControlItem={firstControlItem}|secondControlItem={secondControlItem}" ++
+    s!"|drainSettledWithInFlight={drainSettledWithInFlight}" ++
+    s!"|finishWithInFlight={finishWithInFlight}|drainSettledFinal={drainSettledFinal}" ++
+    s!"|awaitBeforeFinish={awaitBeforeFinish}|finishFinal={finishFinal}" ++
+    s!"|phaseFinal={phaseFinal}|finishRepeat={finishRepeat}" ++
+    s!"|awaitAfterFinish={awaitAfterFinish}" ++
+    s!"|lateDataOutcome={lateDataOutcome}|lateControlOutcome={lateControlOutcome}" ++
+    s!"|destroyControlParkedCount={u destroyControlParkedCount}" ++
+    s!"|destroyControlOutcome={producerText destroyControlRes}" ++
+    s!"|controlWaiterAfterDestroy={u controlWaiterAfterDestroy}" ++
+    s!"|destroyPhase={destroyPhase}|destroyLateOutcome={destroyLateOutcome}" ++
+    s!"|destroySecond={destroySecond}" ++
+    s!"|destroyInflightPhase={destroyInflightPhase}" ++
+    s!"|drainSettledAfterDestroyInFlight={drainSettledAfterDestroyInFlight}" ++
+    s!"|finishAfterDestroyInFlight={finishAfterDestroyInFlight}" ++
+    s!"|drainSettledAfterDestroySettled={drainSettledAfterDestroySettled}" ++
+    s!"|finishAfterDestroySettled={finishAfterDestroySettled}" ++
+    s!"|finishAfterDestroyRepeat={finishAfterDestroyRepeat}" ++
+    s!"|done=1"
+
+end MpscHandoffMH4
+
+public def main (_args : List String) : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let record ← Runtime.runFresh e (MpscHandoffMH4.ownerProgram e)
+  IO.println record
+  (← IO.getStdout).flush
+  carriers.stop
+  carriers.join
+  return 0
+LEAN
+}
+
+check_mh4() {
+  local rec="$1" key n
+  require_mh_fields "$rec" \
+    "scenario initPhase dataCountInitial controlCountInitial dataFullOutcome controlFullOutcome dataParkedCount controlParkedCount sealDataPhase dataSealParkedOutcome dataWaiterAfterSeal controlWaiterAfterDataSeal dataAfterSealOutcome finishAfterDataSeal awaitAfterDataSeal sealControlPhase controlSealParkedOutcome controlWaiterAfterSeal controlAfterSealOutcome drainSettledAfterBothSeal finishAfterBothSeal firstDataBatch secondDataBatch firstControlItem secondControlItem drainSettledWithInFlight finishWithInFlight drainSettledFinal awaitBeforeFinish finishFinal phaseFinal finishRepeat awaitAfterFinish lateDataOutcome lateControlOutcome destroyControlParkedCount destroyControlOutcome controlWaiterAfterDestroy destroyPhase destroyLateOutcome destroySecond destroyInflightPhase drainSettledAfterDestroyInFlight finishAfterDestroyInFlight drainSettledAfterDestroySettled finishAfterDestroySettled finishAfterDestroyRepeat done"
+  require_numeric_fields_except "$rec" \
+    scenario done \
+    initPhase sealDataPhase sealControlPhase phaseFinal destroyPhase \
+    dataFullOutcome controlFullOutcome \
+    dataSealParkedOutcome controlSealParkedOutcome destroyControlOutcome \
+    dataAfterSealOutcome controlAfterSealOutcome lateDataOutcome lateControlOutcome destroyLateOutcome \
+    finishAfterDataSeal finishAfterBothSeal finishWithInFlight finishFinal finishRepeat \
+    awaitAfterDataSeal awaitBeforeFinish awaitAfterFinish \
+    drainSettledAfterBothSeal drainSettledWithInFlight drainSettledFinal \
+    firstDataBatch secondDataBatch firstControlItem secondControlItem destroySecond \
+    destroyInflightPhase drainSettledAfterDestroyInFlight finishAfterDestroyInFlight \
+    drainSettledAfterDestroySettled finishAfterDestroySettled finishAfterDestroyRepeat
+
+  require_one_of "$rec" initPhase "open closing closed"
+  require_one_of "$rec" sealDataPhase "open closing closed"
+  require_one_of "$rec" sealControlPhase "open closing closed"
+  require_one_of "$rec" phaseFinal "open closing closed"
+  require_one_of "$rec" destroyPhase "open closing closed"
+  require_one_of "$rec" dataFullOutcome "accepted full closed"
+  require_one_of "$rec" controlFullOutcome "accepted full closed"
+  require_one_of "$rec" dataAfterSealOutcome "accepted full closed"
+  require_one_of "$rec" controlAfterSealOutcome "accepted full closed"
+  require_one_of "$rec" lateDataOutcome "accepted full closed"
+  require_one_of "$rec" lateControlOutcome "accepted full closed"
+  require_one_of "$rec" destroyLateOutcome "accepted full closed"
+  require_one_of "$rec" dataSealParkedOutcome "accepted full closed cancelled"
+  require_one_of "$rec" controlSealParkedOutcome "accepted full closed cancelled"
+  require_one_of "$rec" destroyControlOutcome "accepted full closed cancelled"
+  require_one_of "$rec" finishAfterDataSeal "settled notSealed blocked"
+  require_one_of "$rec" finishAfterBothSeal "settled notSealed blocked"
+  require_one_of "$rec" finishWithInFlight "settled notSealed blocked"
+  require_one_of "$rec" finishFinal "settled notSealed blocked"
+  require_one_of "$rec" finishRepeat "settled notSealed blocked"
+  require_one_of "$rec" awaitAfterDataSeal "work sealed closed"
+  require_one_of "$rec" awaitBeforeFinish "work sealed closed"
+  require_one_of "$rec" awaitAfterFinish "work sealed closed"
+  require_one_of "$rec" drainSettledAfterBothSeal "true false"
+  require_one_of "$rec" drainSettledWithInFlight "true false"
+  require_one_of "$rec" drainSettledFinal "true false"
+  require_one_of "$rec" destroySecond "ok bad"
+  require_one_of "$rec" destroyInflightPhase "open closing closed"
+  require_one_of "$rec" drainSettledAfterDestroyInFlight "true false"
+  require_one_of "$rec" finishAfterDestroyInFlight "settled notSealed blocked"
+  require_one_of "$rec" drainSettledAfterDestroySettled "true false"
+  require_one_of "$rec" finishAfterDestroySettled "settled notSealed blocked"
+  require_one_of "$rec" finishAfterDestroyRepeat "settled notSealed blocked"
+
+  for key in dataParkedCount controlParkedCount destroyControlParkedCount; do
+    n="$(field "$rec" "$key")" || setup_error "$scenario record has no single nonempty $key field" "record: [$rec]"
+    is_nat "$n" || setup_error "$scenario record field '$key' is not decimal" "record: [$rec]"
+    [ $((10#$n)) -ge 1 ] || setup_error "$scenario staged premise $key=$n, expected at least 1" "record: [$rec]"
+  done
+
+  check_fields "$rec" assert \
+    scenario=MH4 \
+    initPhase=open dataCountInitial=2 controlCountInitial=2 \
+    dataFullOutcome=full controlFullOutcome=full \
+    sealDataPhase=closing dataSealParkedOutcome=closed dataWaiterAfterSeal=0 \
+    controlWaiterAfterDataSeal=1 dataAfterSealOutcome=closed \
+    finishAfterDataSeal=notSealed awaitAfterDataSeal=work \
+    sealControlPhase=closing controlSealParkedOutcome=closed controlWaiterAfterSeal=0 \
+    controlAfterSealOutcome=closed drainSettledAfterBothSeal=false finishAfterBothSeal=blocked \
+    firstDataBatch=10 secondDataBatch=20 firstControlItem=100 secondControlItem=200 \
+    drainSettledWithInFlight=false finishWithInFlight=blocked drainSettledFinal=true \
+    awaitBeforeFinish=sealed finishFinal=settled phaseFinal=closed finishRepeat=settled \
+    awaitAfterFinish=closed lateDataOutcome=closed lateControlOutcome=closed \
+    destroyControlOutcome=closed controlWaiterAfterDestroy=0 destroyPhase=closed \
+    destroyLateOutcome=closed destroySecond=ok \
+    destroyInflightPhase=closed drainSettledAfterDestroyInFlight=false \
+    finishAfterDestroyInFlight=blocked drainSettledAfterDestroySettled=true \
+    finishAfterDestroySettled=settled finishAfterDestroyRepeat=settled done=1
+
+  printf 'mpsc-handoff-contract|MH4|close=drained|settled=1|destroy=closed|done=1\n'
+}
+
+# =====================================================================================================
 # Dispatch
 # =====================================================================================================
 
@@ -1848,6 +2454,12 @@ MH3)
   build_caller MpscHandoffMH3 "$tmp/mpscHandoffMH3" no
   rec="$(run_caller "$tmp/mpscHandoffMH3" MH3)"
   check_mh3 "$rec"
+  ;;
+MH4)
+  mh4_source
+  build_caller MpscHandoffMH4 "$tmp/mpscHandoffMH4" no
+  rec="$(run_caller "$tmp/mpscHandoffMH4" MH4)"
+  check_mh4 "$rec"
   ;;
 MH5)
   mh5_source

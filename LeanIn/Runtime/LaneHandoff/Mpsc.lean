@@ -113,6 +113,32 @@ private opaque MpscNative : Type
 @[extern "np_lane_mpsc_data_offer_probe"] private opaque dataOfferProbeRaw
   (q : @& MpscNative) : BaseIO UInt64
 
+@[extern "np_lane_mpsc_offer_control"] private opaque offerControlRaw {γ : Type}
+  (q : @& MpscNative) (item : @& γ) : BaseIO UInt64
+
+private instance {γ : Type} : Inhabited (TakeOutcome γ) := ⟨.empty⟩
+
+@[extern "np_lane_mpsc_take_control"] private opaque takeControlRaw {γ : Type}
+  (q : @& MpscNative) : BaseIO (TakeOutcome γ)
+
+@[extern "np_lane_mpsc_seal_data"] private opaque sealDataRaw
+  (q : @& MpscNative) : BaseIO UInt64
+
+@[extern "np_lane_mpsc_seal_control"] private opaque sealControlRaw
+  (q : @& MpscNative) : BaseIO UInt64
+
+@[extern "np_lane_mpsc_finish"] private opaque finishRaw
+  (q : @& MpscNative) : BaseIO FinishOutcome
+
+@[extern "np_lane_mpsc_drain_settled"] private opaque drainSettledRaw
+  (q : @& MpscNative) : BaseIO UInt64
+
+@[extern "np_lane_mpsc_phase"] private opaque phaseRaw
+  (q : @& MpscNative) : BaseIO UInt64
+
+@[extern "np_lane_mpsc_control_offer_probe"] private opaque controlOfferProbeRaw
+  (q : @& MpscNative) : BaseIO UInt64
+
 namespace Mpsc
 
 /-- A parked data producer: its fresh `Join` cell, the registering context whose captured route delivers the
@@ -126,6 +152,18 @@ private structure DataWaiter where
 
 private structure DataWaiterState where
   waiters : List DataWaiter
+
+/-- A parked control producer: the same fresh `Join`, registering context, and cancellation/owner-stop
+registrations as a parked data producer, beside the independent control waiter list. -/
+private structure ControlWaiter where
+  wake : LeanIn.Task.Join Unit
+  ctx : LeanIn.Task.Ctx
+  stopCap : Option (LeanIn.Sched.Executor.OwnerStop LeanIn.Task.Item) := none
+  stopId : Option Nat := none
+  watchId : Option Nat := none
+
+private structure ControlWaiterState where
+  waiters : List ControlWaiter
 
 /-- A parked owner await: its fresh `Join` cell, the registering owner context, and its owner-stop settlement. -/
 private structure OwnerWaiter where
@@ -149,6 +187,7 @@ private structure MpscImpl where
   native : MpscNative
   owner : Std.Mutex OwnerState
   dataWaiters : Std.Mutex DataWaiterState
+  controlWaiters : Std.Mutex ControlWaiterState
 
 /-- The private spec: the public type's representation and its conversions to/from the implementation. -/
 private structure Spec where
@@ -184,6 +223,16 @@ private def natToUInt64 (n : Nat) : UInt64 :=
 private def offerDataOnce {α : Type} (q : @& MpscNative) (item : @& α) :
     BaseIO (OfferOutcome × Bool) := do
   let r ← offerDataRaw q item
+  let tag : UInt64 := r &&& 3
+  let outcome :=
+    if tag == 0 then OfferOutcome.accepted
+    else if tag == 1 then OfferOutcome.full
+    else OfferOutcome.closed
+  return (outcome, (r &&& 4) != 0)
+
+private def offerControlOnce {γ : Type} (q : @& MpscNative) (item : @& γ) :
+    BaseIO (OfferOutcome × Bool) := do
+  let r ← offerControlRaw q item
   let tag : UInt64 := r &&& 3
   let outcome :=
     if tag == 0 then OfferOutcome.accepted
@@ -280,6 +329,83 @@ private def removeDataWaiterByStopId (impl : MpscImpl) (stopId : Nat) : IO Unit 
 /-- The data waiter-list lock barrier a stop settlement takes before running its public continuation. -/
 private def dataBarrier (impl : MpscImpl) : IO Unit :=
   impl.dataWaiters.atomically (pure ())
+
+/-- Deliver one taken control waiter's retry through its owner-keyed close hook when it registered one, and
+otherwise through its captured owner route, or its captured shared route when no owner was recorded. -/
+private def wakeControlWaiter (w : ControlWaiter) : IO Unit := do
+  match w.watchId with
+  | some id => LeanIn.Task.Cancel.unwatch w.ctx.cancel id
+  | none => pure ()
+  let push : LeanIn.Task.Item → BaseIO Unit :=
+    match w.stopCap, w.stopId with
+    | some cap, some id =>
+        fun it => do
+          let _ ← LeanIn.Sched.Executor.OwnerStop.commit cap id it
+          pure ()
+    | _, _ =>
+        match w.ctx.ownerWake? with
+        | some route =>
+            fun it => do
+              match ← route it with
+              | .accepted => pure ()
+              | .refused => pure ()
+        | none => w.ctx.resumeShared
+  LeanIn.Task.Join.resolveFirst w.wake push ()
+
+/-- Take and clear the control waiter list under its own mutex, then wake every taken waiter outside the lock. -/
+private def wakeControlWaitersAll (impl : MpscImpl) : IO Unit := do
+  let ws ← impl.controlWaiters.atomically do
+    let st ← get
+    set ({ waiters := [] } : ControlWaiterState)
+    return st.waiters
+  for w in ws do
+    wakeControlWaiter w
+
+/-- Retire the owner-stop registrations of removed parked control waiters, outside every waiter/state lock. -/
+private def retireControlWaiters (removed : List ControlWaiter) : IO Unit := do
+  for w in removed do
+    match w.stopCap, w.stopId with
+    | some cap, some stopId => LeanIn.Sched.Executor.OwnerStop.cancel cap stopId
+    | _, _ => pure ()
+
+/-- Remove one control waiter registration by its cancellation watch id and token identity, returning the
+removed waiters and retiring their owner-stop registrations outside the state lock. -/
+private def removeControlWaiterByWatch (impl : MpscImpl) (token : LeanIn.Task.Cancel)
+    (watchId : Nat) : IO Unit := do
+  let removed ← impl.controlWaiters.atomically do
+    let st ← get
+    let isMine (w : ControlWaiter) : Bool :=
+      w.watchId == some watchId &&
+        LeanIn.Task.Cancel.id w.ctx.cancel == LeanIn.Task.Cancel.id token
+    let removed := st.waiters.filter isMine
+    if !removed.isEmpty then
+      set { st with waiters := st.waiters.filter fun w => !isMine w }
+    return removed
+  retireControlWaiters removed
+
+/-- Unwatch the cancellation registrations of removed parked control waiters outside every waiter/state lock. -/
+private def unwatchControlWaiters (removed : List ControlWaiter) : IO Unit := do
+  for w in removed do
+    match w.watchId with
+    | some id => LeanIn.Task.Cancel.unwatch w.ctx.cancel id
+    | none => pure ()
+
+/-- Remove one control waiter registration by its owner-stop registration number, returning the removed
+waiter and unwatching its cancellation registration outside the state lock (the stop already owns
+settlement). -/
+private def removeControlWaiterByStopId (impl : MpscImpl) (stopId : Nat) : IO Unit := do
+  let removed ← impl.controlWaiters.atomically do
+    let st ← get
+    let isMine (w : ControlWaiter) : Bool := w.stopId == some stopId
+    let removed := st.waiters.filter isMine
+    if !removed.isEmpty then
+      set { st with waiters := st.waiters.filter fun w => !isMine w }
+    return removed
+  unwatchControlWaiters removed
+
+/-- The control waiter-list lock barrier a stop settlement takes before running its public continuation. -/
+private def controlBarrier (impl : MpscImpl) : IO Unit :=
+  impl.controlWaiters.atomically (pure ())
 
 /-- Retire the owner-stop registrations of removed parked owner waiters, outside every owner/state lock. -/
 private def retireOwnerWaiters (removed : List OwnerWaiter) : IO Unit := do
@@ -479,6 +605,110 @@ private partial def offerStep {α : Type} (impl : MpscImpl) (item : α)
                         pure ()
                       LeanIn.Task.Join.resolveFirst j push ()
 
+/-- A blocking control-producer offer step: mirrors the data producer park path against the independent control
+ring, its own waiter list, and its own admission probe. -/
+private partial def offerControlStep {γ : Type} (impl : MpscImpl) (item : γ)
+    (k : OfferOutcome → LeanIn.Task.Ctx → IO Unit) (ctx : LeanIn.Task.Ctx) : IO Unit := do
+  let r ← offerControlOnce impl.native item
+  match r.1 with
+  | .accepted =>
+      if r.2 then pushOwnerWake impl
+      k .accepted ctx
+  | .closed => k .closed ctx
+  | .full =>
+      let j ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+      match ctx.ownerStop with
+      | none =>
+          let regRef ← IO.mkRef (none : Option Nat)
+          let remove : IO Unit := do
+            match ← regRef.get with
+            | some id => removeControlWaiterByWatch impl ctx.cancel id
+            | none => pure ()
+          match ← LeanIn.Task.Cancel.watch ctx.cancel remove with
+          | none => pure ()
+          | some watchId =>
+              regRef.set (some watchId)
+              let decision ← impl.controlWaiters.atomically do
+                let st ← get
+                if ← liftM (LeanIn.Task.Cancel.isSet ctx.cancel : BaseIO Bool) then
+                  return OfferDecision.cancelled
+                else
+                  let (outcome, wakeOwed) ← liftM (offerControlOnce impl.native item)
+                  match outcome with
+                  | .accepted => return OfferDecision.resolved .accepted wakeOwed
+                  | .closed => return OfferDecision.resolved .closed false
+                  | .full =>
+                      if ctx.executorToken.isSome then
+                        return OfferDecision.resolved .closed false
+                      else
+                        set { st with
+                          waiters := { wake := j, ctx := ctx, watchId := some watchId } :: st.waiters }
+                        return OfferDecision.parked
+              match decision with
+              | .parked =>
+                  LeanIn.Task.Join.onReady j ctx (fun () ctx' => offerControlStep impl item k ctx')
+              | .cancelled =>
+                  LeanIn.Task.Cancel.unwatch ctx.cancel watchId
+                  pure ()
+              | .retry => pure ()
+              | .resolved outcome wakeOwed =>
+                  LeanIn.Task.Cancel.unwatch ctx.cancel watchId
+                  if wakeOwed then pushOwnerWake impl
+                  k outcome ctx
+      | some cap =>
+          let idCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Nat))
+          let closedItem : LeanIn.Task.Item :=
+            LeanIn.Task.Item.ofDeferred ctx fun ctx' => do
+              match ← idCell.value? with
+              | some id => removeControlWaiterByStopId impl id
+              | none => controlBarrier impl
+              k .closed ctx'
+          match ← LeanIn.Sched.Executor.OwnerStop.register cap closedItem with
+          | none => k .closed ctx
+          | some stopId =>
+              let _ ← LeanIn.Task.Join.resolveFirst? idCell (fun _ => pure ()) stopId
+              LeanIn.Task.Join.onReady j ctx (fun () ctx' => offerControlStep impl item k ctx')
+              let regRef ← IO.mkRef (none : Option Nat)
+              let remove : IO Unit := do
+                match ← regRef.get with
+                | some id => removeControlWaiterByWatch impl ctx.cancel id
+                | none => pure ()
+              match ← LeanIn.Task.Cancel.watch ctx.cancel remove with
+              | none =>
+                  LeanIn.Sched.Executor.OwnerStop.cancel cap stopId
+                  pure ()
+              | some watchId =>
+                  regRef.set (some watchId)
+                  let decision ← impl.controlWaiters.atomically do
+                    let st ← get
+                    if ← liftM (LeanIn.Task.Cancel.isSet ctx.cancel : BaseIO Bool) then
+                      return OfferDecision.cancelled
+                    else
+                      let probe ← liftM (controlOfferProbeRaw impl.native)
+                      if probe == 0 || probe == 2 then
+                        return OfferDecision.retry
+                      else
+                        set { st with
+                          waiters := { wake := j, ctx := ctx, stopCap := some cap,
+                                       stopId := some stopId, watchId := some watchId } :: st.waiters }
+                        return OfferDecision.parked
+                  match decision with
+                  | .parked => pure ()
+                  | .cancelled =>
+                      LeanIn.Task.Cancel.unwatch ctx.cancel watchId
+                      LeanIn.Sched.Executor.OwnerStop.cancel cap stopId
+                      pure ()
+                  | .resolved outcome wakeOwed =>
+                      LeanIn.Task.Cancel.unwatch ctx.cancel watchId
+                      if wakeOwed then pushOwnerWake impl
+                      k outcome ctx
+                  | .retry =>
+                      LeanIn.Task.Cancel.unwatch ctx.cancel watchId
+                      let push : LeanIn.Task.Item → BaseIO Unit := fun it => do
+                        let _ ← commitSettlement (some ctx) cap stopId it
+                        pure ()
+                      LeanIn.Task.Join.resolveFirst j push ()
+
 /-- A parked owner-await decision under the owner state lock. -/
 private inductive AwaitDecision where
   | parked
@@ -510,8 +740,8 @@ private partial def awaitOwnerStep (impl : MpscImpl)
     disarmRaw impl.native
   let armStatus ← armRaw impl.native
   if armStatus == 1 then
-    let destroyed ← destroyedRaw impl.native
-    if destroyed != 0 then
+    let ph ← phaseRaw impl.native
+    if ph == 2 then
       k .closed ctx
     else
       let dc ← dataCountRaw impl.native
@@ -637,7 +867,8 @@ def new (dataCapacity controlCapacity : Nat) : IO Mpsc := do
   let owner ← Std.Mutex.new
     ({ push := none, pending := false, refused := 0, waiters := [] } : OwnerState)
   let dataWaiters ← Std.Mutex.new ({ waiters := [] } : DataWaiterState)
-  return ofImpl ⟨native, owner, dataWaiters⟩
+  let controlWaiters ← Std.Mutex.new ({ waiters := [] } : ControlWaiterState)
+  return ofImpl ⟨native, owner, dataWaiters, controlWaiters⟩
 
 /-- **Attach the strict owner wake route.** Accepts only a `WakeTarget` with `ownerPush = some push`; a target
 with no owner route or a second attach is refused with a typed `IO.Error.userError` naming the missing owner
@@ -673,6 +904,16 @@ def tryOffer {α : Type} (q : @& Mpsc) (item : @& α) : BaseIO OfferOutcome := d
   if wakeOwed then pushOwnerWake impl
   return outcome
 
+/-- **Borrowed control offer.** Publishes `item` into the independent control ring without consuming the
+caller's reference, with the same ownership, multi-threaded pre-mark, refusal, and owner-wake rules as
+`tryOffer`; control capacity and its admission cut are independent of the data ring. There is no per-item
+ticket. **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def tryOfferControl {γ : Type} (q : @& Mpsc) (item : @& γ) : BaseIO OfferOutcome := do
+  let impl := toImpl q
+  let (outcome, wakeOwed) ← offerControlOnce impl.native item
+  if wakeOwed then pushOwnerWake impl
+  return outcome
+
 /-- **Blocking data offer.** On a full queue the producer computation parks, never a carrier, beside the
 queue's data waiter list; the owned `item` stays with the computation across retries. Cancellation before
 admission enqueues nothing and settles the producer cancelled; a wake after space is freed retries the
@@ -682,6 +923,14 @@ capability-less context that carries an executor token refuses `.closed` before 
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def offer {α : Type} (q : @& Mpsc) (item : α) : Task.Async OfferOutcome :=
   ⟨fun k ctx => offerStep (toImpl q) item k ctx⟩
+
+/-- **Blocking control offer.** On a full control ring the producer computation parks beside the independent
+control waiter list, never a carrier; the owned `item` stays with the computation across retries. Cancellation
+before admission enqueues nothing; sealing or destroying the queue wakes every parked control producer with
+`.closed` and enqueues nothing; a freed control slot wakes parked producers to retry. The data ring is
+unaffected. **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def offerControl {γ : Type} (q : @& Mpsc) (item : γ) : Task.Async OfferOutcome :=
+  ⟨fun k ctx => offerControlStep (toImpl q) item k ctx⟩
 
 /-- **Wait for owner work, a seal, or close.** On the attached owner lane, checks the durable pending bit,
 arms the native wake bit only when the queue is visibly empty and open, and parks the owner computation until
@@ -707,6 +956,20 @@ def takeDataBatch {α : Type} (q : @& Mpsc) (max : Nat) : IO (BatchOutcome α) :
   | .empty => pure ()
   return result
 
+/-- **Owner control take.** Moves one queued control item out in FIFO order into `.item`, reporting an
+open-and-empty control ring as `.empty` or a sealed/destroyed-and-empty control ring as `.closed`. A taken item
+is charged to `inFlight` until settled with `settleInFlight`. A take that frees space (or observes the closed
+control ring) wakes every parked control producer outside the waiter-list and coordinator locks.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def takeControl {γ : Type} (q : @& Mpsc) : IO (TakeOutcome γ) := do
+  let impl := toImpl q
+  let result ← takeControlRaw impl.native
+  match result with
+  | .item _ => wakeControlWaitersAll impl
+  | .closed => wakeControlWaitersAll impl
+  | .empty => pure ()
+  return result
+
 /-- Account settled owner processing: subtract `min count inFlight` and return the remaining in-flight count.
 Never drops a payload. **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def settleInFlight (q : @& Mpsc) (count : Nat) : BaseIO UInt64 :=
@@ -720,7 +983,49 @@ def destroy (q : @& Mpsc) : IO Unit := do
   let impl := toImpl q
   let wakeOwed ← destroyRaw impl.native
   wakeDataWaitersAll impl
+  wakeControlWaitersAll impl
   if wakeOwed != 0 then pushOwnerWake impl
+
+/-- **Seal data admission.** Makes later data offers return `.closed` while accepted data remains drainable, and
+wakes every parked data producer so it settles `.closed`. Consumes an armed owner wake bit and pushes one wake
+item through the attached strict owner route when owed, so a parked owner observes the seal. Idempotent; the
+control ring remains open. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def sealData (q : @& Mpsc) : IO Unit := do
+  let impl := toImpl q
+  let wakeOwed ← sealDataRaw impl.native
+  wakeDataWaitersAll impl
+  if wakeOwed != 0 then pushOwnerWake impl
+
+/-- **Seal control admission.** Makes later control offers return `.closed` while accepted control items remain
+drainable, and wakes every parked control producer so it settles `.closed`. Consumes an armed owner wake bit
+and pushes one wake item through the attached strict owner route when owed. Idempotent; the data ring's cut is
+independent. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def sealControl (q : @& Mpsc) : IO Unit := do
+  let impl := toImpl q
+  let wakeOwed ← sealControlRaw impl.native
+  wakeControlWaitersAll impl
+  if wakeOwed != 0 then pushOwnerWake impl
+
+/-- **Finish the queue.** Returns `.settled` and moves the phase to `.closed` only when both admission cuts are
+sealed and the data count, control count, and in-flight count are all zero; returns `.notSealed` while any cut
+is open and `.blocked` while accepted items or in-flight owner work remain. Repeated finish after closed is
+`.settled`. **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def finish (q : @& Mpsc) : BaseIO FinishOutcome :=
+  finishRaw (toImpl q).native
+
+/-- Whether both admission cuts are sealed with the data count, control count, and in-flight count all zero:
+the same predicate as a settled `finish`, without closing the queue.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def drainSettled (q : @& Mpsc) : BaseIO Bool := do
+  let r ← drainSettledRaw (toImpl q).native
+  return r != 0
+
+/-- The current close phase: `.open` before either cut is sealed, `.closing` once either cut is sealed and the
+queue is not finished, and `.closed` after a settled `finish` or `destroy`.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def phase (q : @& Mpsc) : BaseIO ClosePhase := do
+  let r ← phaseRaw (toImpl q).native
+  return if r == 0 then .open else if r == 1 then .closing else .closed
 
 /-- The number of items currently queued in the data ring: an observational snapshot, never a payload read.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
@@ -755,6 +1060,14 @@ def ownerWakeRefusedCount (q : @& Mpsc) : BaseIO UInt64 := do
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def dataWaiterCount (q : @& Mpsc) : BaseIO UInt64 := do
   let n ← (toImpl q).dataWaiters.atomically do
+    let st ← get
+    return st.waiters.length
+  return n.toUInt64
+
+/-- The number of control producers currently parked on a full control ring.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def controlWaiterCount (q : @& Mpsc) : BaseIO UInt64 := do
+  let n ← (toImpl q).controlWaiters.atomically do
     let st ← get
     return st.waiters.length
   return n.toUInt64

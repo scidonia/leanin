@@ -1,21 +1,26 @@
 # The bounded MPSC handoff data queue — multi-producer FIFO, batch accounting, and native ownership
 
-This contract pins the public promises of the post-I1 and post-I2 data surface of
+This contract pins the public promises of the post-I1, post-I2, and post-I3 surface of
 `LeanIn.Runtime.LaneHandoff.Mpsc` and its native coordinator support in `c/lane_handoff_mpsc.c`. The public
-queue is an opaque wrapper behind a private implementation and exposes only `Mpsc.new`, `Mpsc.tryOffer`,
-`Mpsc.takeDataBatch`, `Mpsc.settleInFlight`, `Mpsc.destroy`, the read-only scalar observations `dataCount`,
-`controlCount`, and `inFlight` (with the public `OfferOutcome`, `BatchOutcome`, `OwnerReady`, and
-`FinishOutcome` types), and the I2 additions `Mpsc.offer`, `Mpsc.attachOwner`, `Mpsc.awaitOwner`,
-`Mpsc.ownerArmed`, `Mpsc.ownerWakeRefusedCount`, and `Mpsc.dataWaiterCount`. `takeDataBatch` and `destroy` are
-`IO` actions at I2.
+queue is an opaque wrapper behind a private implementation and exposes `Mpsc.new`, `Mpsc.tryOffer`,
+`Mpsc.offer`, `Mpsc.tryOfferControl`, `Mpsc.offerControl`, `Mpsc.takeDataBatch`, `Mpsc.takeControl`,
+`Mpsc.settleInFlight`, `Mpsc.attachOwner`, `Mpsc.awaitOwner`, `Mpsc.sealData`, `Mpsc.sealControl`, `Mpsc.finish`,
+`Mpsc.drainSettled`, `Mpsc.phase`, `Mpsc.destroy`, the read-only scalar observations `dataCount`, `controlCount`,
+`inFlight`, `ownerArmed`, `ownerWakeRefusedCount`, `dataWaiterCount`, and `controlWaiterCount`, and the public
+`OfferOutcome`, `BatchOutcome`, `OwnerReady`, `FinishOutcome`, `TakeOutcome`, and `ClosePhase` types.
+`takeDataBatch`, `takeControl`, `destroy`, `sealData`, and `sealControl` are `IO` actions; `tryOffer` and
+`tryOfferControl` are `BaseIO`; `offer`, `offerControl`, and `awaitOwner` are `Task.Async`.
 
 Every scenario acts at a public boundary. MH1 compiles and runs a temporary Lean caller importing
 `LeanIn.Runtime.LaneHandoff.Mpsc` and exercises multi-producer per-producer FIFO, bounded batches, in-flight
 accounting, full refusal, and empty observation. MH2 exercises blocking producer park and cancellation on a
-full data queue. MH3 exercises the shared-to-pinned owner wake capability through HCORE `WakeTarget`. MH5
-compiles the same public module together with a temporary native probe payload class generated under the
-fixture's temporary directory; the probe observes only a payload's own tag, MT flag, reference count, and
-finalizer count, never a `SlotTable` internal. No scenario reads source text, a private field, or a native
+full data queue. MH3 exercises the shared-to-pinned owner wake capability through HCORE `WakeTarget`. MH4
+exercises typed close, independent data/control seals, parked producer release, accepted-item draining with
+in-flight accounting, finish/phase/drain-settled observations, destroy release of a parked control producer, and
+finish-after-destroy blocked until an outstanding in-flight batch is settled. MH5 compiles the same public
+module together with a temporary native probe payload class generated
+under the fixture's temporary directory; the probe observes only a payload's own tag, MT flag, reference count,
+and finalizer count, never a `SlotTable` internal. No scenario reads source text, a private field, or a native
 pointer, and no scenario reaches a network service, a language model, or a live clock.
 
 ## Command
@@ -26,9 +31,11 @@ Run one scenario from the repository root through the development shell:
 nix develop -c bash tests/mpsc-handoff-contract.sh MH1
 nix develop -c bash tests/mpsc-handoff-contract.sh MH2
 nix develop -c bash tests/mpsc-handoff-contract.sh MH3
+nix develop -c bash tests/mpsc-handoff-contract.sh MH4
 nix develop -c bash tests/mpsc-handoff-contract.sh MH5
 nix develop -c bash tests/mpsc-handoff-contract.sh base
 nix develop -c bash tests/mpsc-handoff-contract.sh base-i2
+nix develop -c bash tests/mpsc-handoff-contract.sh base-i3
 ```
 
 The setup step builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, and `lane_handoff_mpsc`
@@ -64,8 +71,18 @@ absence evidence on the I1 surface and exits `3`; it is not the `76c0340` full-a
 requires `LeanIn/Runtime/LaneHandoff/Mpsc.lean` and `c/lane_handoff_mpsc.c` present and
 `LeanIn/Runtime/LaneHandoff/MpscControl.lean` absent, builds `LeanIn:static`, `netuv`, `pinned_cell`,
 `lane_handoff_common`, and `lane_handoff_mpsc`, runs the post-I1 compile and file/grep detectors in separate
-named roles, prints the three `stage=post-i1` role records, and exits `3`. Run it from the repository root of the
-isolated archive with `MH_BASE_COMMIT` naming the observed post-I1 revision.
+named roles, prints the three
+`stage=post-i1` role records, and exits `3`. Run it from the repository root of the isolated archive with
+`MH_BASE_COMMIT` naming the observed post-I1 revision.
+
+When the post-I2 candidate sources are present but the I3 additions are absent, for example on the post-I2
+commit `e18424d` in an isolated throwaway copy, run the separate selector `base-i3`. It records the MH4 absence
+evidence on the I2 surface and exits `3`; it is not the `76c0340` full-absence mode or the `c005f8d` `base-i2`
+mode. The fixture requires `LeanIn/Runtime/LaneHandoff/Mpsc.lean` and `c/lane_handoff_mpsc.c` present and
+`LeanIn/Runtime/LaneHandoff/MpscControl.lean` absent, builds `LeanIn:static`, `netuv`, `pinned_cell`,
+`lane_handoff_common`, and `lane_handoff_mpsc`, runs the post-I2 compile and file/grep detectors in separate
+named roles, prints the three `stage=post-i2` role records, and exits `3`. Run it from the repository root of
+the isolated archive with `MH_BASE_COMMIT` naming the observed post-I2 revision.
 
 The fixture never stages a cut or manufactures a failure. An absent boundary is reported by the base absence
 observation and its contract is accepted only when the same contract runs green on the final bytes.
@@ -77,11 +94,11 @@ observation and its contract is accepted only when the same contract runs green 
 | `0` | every relation of the selected scenario holds |
 | `1` | the selected scenario's own `Then` relation does not hold |
 | `2` | a setup failure before the scenario's `Then`: the library, archive, caller, or probe did not build, compile, or link; the caller exited nonzero; a record is absent, repeated, or malformed; a staged premise or same-run positive control did not hold; or the watchdog expired |
-| `3` | a base absence observation ran: for `base`/`MH1`/`MH5` on a tree whose candidate sources are absent, the `76c0340` absence-evidence, detector-validity-control, and equivalent-exposure-check records are printed; for `base-i2` on the post-I1 surface, the three `stage=post-i1` role records are printed. No scenario assertion is reported |
+| `3` | a base absence observation ran: for `base`/`MH1`/`MH5` on a tree whose candidate sources are absent, the `76c0340` absence-evidence, detector-validity-control, and equivalent-exposure-check records are printed; for `base-i2` on the post-I1 surface, the three `stage=post-i1` role records are printed; for `base-i3` on the post-I2 surface, the three `stage=post-i2` role records are printed. No scenario assertion is reported |
 
 Exit `2` is never a check result: the run did not reach the scenario's own `Then`. A compile, link, run,
 watchdog, or positive-control failure is named as a setup failure and never reported as an assertion failure.
-Exit `3` is a base absence observation (full-absence or post-I1), not a scenario red and not a setup failure.
+Exit `3` is a base absence observation (full-absence, post-I1, or post-I2), not a scenario red and not a setup failure.
 
 ## Records and parsing
 
@@ -144,6 +161,31 @@ The base observation runs the same detectors in two separately named roles, plus
   boundary under another name. The `mh|role=equivalent-exposure-check-post-i1|stage=post-i1|...` record carries
   the positive surface counts and the zero I2-symbol counts. No reconstructed cut or waiver applies; the
   approved contract must be pinned and green on the final bytes.
+
+### Post-I2 base-observation roles (`base-i3`, for MH4 at `e18424d`)
+
+- **Absence evidence (role 1).** The same compile detector refuses a temporary caller referencing
+  `Mpsc.sealData`, `Mpsc.sealControl`, `Mpsc.finish`, `Mpsc.drainSettled`, `Mpsc.phase`,
+  `Mpsc.tryOfferControl`, `Mpsc.offerControl`, `Mpsc.takeControl`, and `Mpsc.controlWaiterCount`; the file
+  detector finds `LeanIn/Runtime/LaneHandoff/Mpsc.lean` and `c/lane_handoff_mpsc.c` present and
+  `LeanIn/Runtime/LaneHandoff/MpscControl.lean` absent; and `grep` over `LeanIn/` and `c/` finds zero matches
+  for those I3 symbols and zero `MpscControl`. The separate
+  `mh|role=absence-evidence-post-i2|stage=post-i2|...` record carries the refusal and zero-count fields.
+- **Detector-validity control (role 2).** The same compile detector accepts a caller using the post-I2 surface
+  `Mpsc.new`/`Mpsc.tryOffer`/`Mpsc.offer`/`Mpsc.attachOwner`/`Mpsc.awaitOwner`/`Mpsc.takeDataBatch`/
+  `Mpsc.settleInFlight`/`Mpsc.destroy`/`dataCount`/`controlCount`/`inFlight`/`ownerArmed`/
+  `ownerWakeRefusedCount`/`dataWaiterCount`; the same file/grep detector finds those definitions,
+  `np_lane_mpsc_`, and the `lane_handoff_mpsc` lakefile target. The
+  `mh|role=detector-validity-control-post-i2|stage=post-i2|...` record proves the detector distinguishes
+  absent from present on the post-I2 tree.
+- **Equivalent exposure under another name.** At `e18424d`, positive grep matches over `LeanIn/` and `c/`
+  confirm the existing `Task.Sync.Channel` close/drain surface, `ParkedLane.Home`/`Ticket`, `PinnedCell`,
+  `Core.WakeTarget`, and `Task.Ctx.ownerWake?` surfaces; none provides an equivalent independent bounded MPSC
+  control queue with separate data/control admission cuts, `ClosePhase`, `FinishOutcome`, and drain-settled
+  close boundary. The same zero counts for the I3 symbols and `MpscControl` establish no base surface exposes
+  the intended boundary under another name. The `mh|role=equivalent-exposure-check-post-i2|stage=post-i2|...`
+  record carries the positive surface counts and the zero I3-symbol counts. No reconstructed cut or waiver
+  applies; the approved contract must be pinned and green on the final bytes.
 
 ### MH1 — Multi-producer per-producer FIFO and ticketless hot path
 
@@ -347,6 +389,108 @@ file/grep finding those I1 operations; equivalent exposure over `Task.Ctx.ownerW
 `ParkedLane.Home` lane wake, and `PinnedCell` finds no strict ticketless MPSC owner-wake capability. Green on
 the post-I2 worktree. Mock shape: fake owner push/fallback closures wrapping or replacing the real lane route;
 the real runtime is used only through public APIs.
+
+### MH4 — Typed close, drain-before-exit, and accepted-item settlement
+
+**Actor.** Data and control producers plus one owner consumer/awaiter on a metered two-worker executor (owner
+on worker 0 through `Runtime.runFresh`; shared producer tasks on carrier 1 through `Runtime.spawnShared` and
+`Runtime.startCarriersFrom`).
+
+**Boundary.** The exact post-I3 public surface: `Mpsc.new`, `Mpsc.tryOffer`, `Mpsc.tryOfferControl`,
+`Mpsc.offer`, `Mpsc.offerControl`, `Mpsc.takeDataBatch`, `Mpsc.takeControl`, `Mpsc.settleInFlight`,
+`Mpsc.sealData`, `Mpsc.sealControl`, `Mpsc.finish`, `Mpsc.drainSettled`, `Mpsc.phase`,
+`Mpsc.attachOwner`/`Mpsc.awaitOwner` (for the phase-transition check), `Mpsc.destroy`, `Mpsc.dataCount`,
+`Mpsc.controlCount`, `Mpsc.inFlight`, `Mpsc.dataWaiterCount`, `Mpsc.controlWaiterCount`, and
+`ClosePhase`/`FinishOutcome`/`TakeOutcome`/`BatchOutcome`/`OfferOutcome`/`OwnerReady`. No `MpscControl`
+(priority turn/keepalive is I4) and no owner-wake/refusal assertions appear. No timing is asserted; waits are
+watchdog-bounded public-observation/task-handle polling.
+
+**Given.** `q <- Mpsc.new 2 2` with a dummy strict owner route attached (its push is never expected to be
+invoked in this scenario's await checks), data capacity 2 and control capacity 2 independent; a separate
+destroy queue `qD <- Mpsc.new 1 1`; and a separate in-flight destroy queue `qI <- Mpsc.new 2 2`.
+
+**When.** In one caller run:
+
+1. `phase q` returns `.open`; fill data with `10,20` via `tryOffer` and control with `100,200` via
+   `tryOfferControl` (`dataCount=controlCount=2`); a third data `tryOffer 30` returns `.full` and a third
+   control `tryOfferControl 300` returns `.full` with counts unchanged.
+2. Start a parked data producer `offer q 30` and a parked control producer `offerControl q 300`; wait
+   `dataWaiterCount q >= 1` (`dataParkedCount`) and `controlWaiterCount q >= 1` (`controlParkedCount`).
+3. `sealData q`: `phase q = .closing`; the parked data producer wakes and settles `.closed`
+   (`dataSealParkedOutcome=closed`), `dataCount` remains 2, `dataWaiterCount q = 0`, and the parked control
+   producer remains parked (`controlWaiterAfterDataSeal=1`); a new `tryOffer q 30` returns `.closed`;
+   `finish q` returns `.notSealed`; `awaitOwner q` returns `.work`.
+4. `sealControl q`: `phase q = .closing`; the parked control producer wakes and settles `.closed`
+   (`controlSealParkedOutcome=closed`), `controlWaiterCount q = 0`, and accepted control items remain queued;
+   a new `tryOfferControl q 400` returns `.closed`; `drainSettled q = false`; `finish q` returns `.blocked`.
+5. Drain with typed observations: `takeDataBatch q 1` returns `10` (`firstDataBatch=10`), settle 1;
+   `takeDataBatch q 1` returns `20` (`secondDataBatch=20`), settle 1; `takeControl q` returns `.item 100`
+   (`firstControlItem=100`), settle 1; `takeControl q` returns `.item 200` (`secondControlItem=200`), leaving
+   `inFlight=1`; assert `drainSettled q = false` while in-flight (`drainSettledWithInFlight=false`) and
+   `finish q = .blocked` (`finishWithInFlight=blocked`); settle 1 (`inFlight=0`), then `drainSettled q = true`
+   (`drainSettledFinal=true`).
+6. Before finish, with both cuts sealed, queues empty, in-flight 0, and not yet closed: `awaitOwner q` returns
+   `.sealed` (`awaitBeforeFinish=sealed`). Then `finish q` returns `.settled` (`finishFinal=settled`),
+   `phase q = .closed` (`phaseFinal=closed`), repeated `finish q` returns `.settled` (`finishRepeat=settled`),
+   `awaitOwner q` returns `.closed` (`awaitAfterFinish=closed`), and late `tryOffer q 50`/`tryOfferControl q 500`
+   return `.closed` (`lateDataOutcome=closed`, `lateControlOutcome=closed`).
+7. Destroy release for control: in `qD`, offer control `700`, park `offerControl qD 800`, wait
+   `controlWaiterCount qD >= 1` (`destroyControlParkedCount`); call `Mpsc.destroy qD`; the parked control
+   producer settles `.closed` (`destroyControlOutcome=closed`), `controlWaiterCount qD = 0`,
+   `phase qD = .closed` (`destroyPhase=closed`), late `tryOfferControl qD 900` returns `.closed`
+   (`destroyLateOutcome=closed`), and a repeated `Mpsc.destroy qD` succeeds (`destroySecond=ok`).
+8. Finish with an outstanding in-flight batch after destroy: in `qI`, offer data `10,20`; `takeDataBatch qI 2`
+   returns `.batch [10,20]` with `inFlight=2` and `dataCount=0`; call `Mpsc.destroy qI`; assert
+   `phase qI = .closed` (`destroyInflightPhase=closed`), `drainSettled qI = false`
+   (`drainSettledAfterDestroyInFlight=false`), and `finish qI` returns `.blocked`
+   (`finishAfterDestroyInFlight=blocked`) while the batch is still in flight; settle 2 (`inFlight=0`), then
+   `drainSettled qI = true` (`drainSettledAfterDestroySettled=true`), `finish qI` returns `.settled`
+   (`finishAfterDestroySettled=settled`), repeated `finish qI` returns `.settled`
+   (`finishAfterDestroyRepeat=settled`), and phase remains `.closed`.
+
+**Then.** Parse the one record and assert: staged premise counts `dataParkedCount >= 1`,
+`controlParkedCount >= 1`, `destroyControlParkedCount >= 1`; `initPhase = open`, `dataCountInitial = 2`,
+`controlCountInitial = 2`, `dataFullOutcome = full`, `controlFullOutcome = full`; `sealDataPhase = closing`,
+`dataSealParkedOutcome = closed`, `dataWaiterAfterSeal = 0`, `controlWaiterAfterDataSeal = 1`,
+`dataAfterSealOutcome = closed`, `finishAfterDataSeal = notSealed`, `awaitAfterDataSeal = work`;
+`sealControlPhase = closing`, `controlSealParkedOutcome = closed`, `controlWaiterAfterSeal = 0`,
+`controlAfterSealOutcome = closed`, `drainSettledAfterBothSeal = false`, `finishAfterBothSeal = blocked`;
+`firstDataBatch = 10`, `secondDataBatch = 20`, `firstControlItem = 100`, `secondControlItem = 200`,
+`drainSettledWithInFlight = false`, `finishWithInFlight = blocked`, `drainSettledFinal = true`;
+`awaitBeforeFinish = sealed`, `finishFinal = settled`, `phaseFinal = closed`, `finishRepeat = settled`,
+`awaitAfterFinish = closed`, `lateDataOutcome = closed`, `lateControlOutcome = closed`; and
+`destroyControlOutcome = closed`, `controlWaiterAfterDestroy = 0`, `destroyPhase = closed`,
+`destroyLateOutcome = closed`, `destroySecond = ok`; and `destroyInflightPhase = closed`,
+`drainSettledAfterDestroyInFlight = false`, `finishAfterDestroyInFlight = blocked`,
+`drainSettledAfterDestroySettled = true`, `finishAfterDestroySettled = settled`,
+`finishAfterDestroyRepeat = settled`. Every accepted data/control item drains exactly once before final
+settlement; refused offers never appear; `drainSettled = true` and `finish = .settled` hold only after both
+seals, control empty, data empty, and `inFlight = 0` — including on the destroyed path — each with earlier
+positive nonzero/in-flight controls.
+
+**Why.** Accepted items must remain drainable after their admission cut is sealed; both independent seals must
+release their own parked producers with `.closed`; `drainSettled`/`finish` must refuse while any accepted item
+or in-flight owner batch remains; repeated finish and await must be typed and idempotent; and destroying a queue
+must release its parked control producers, report closed phase, refuse late control offers, and still block
+finish until an outstanding in-flight batch is settled.
+
+**Expected record.**
+
+```text
+mh|scenario=MH4|initPhase=open|dataCountInitial=...|controlCountInitial=...|dataFullOutcome=full|controlFullOutcome=full|dataParkedCount=...|controlParkedCount=...|sealDataPhase=closing|dataSealParkedOutcome=closed|dataWaiterAfterSeal=0|controlWaiterAfterDataSeal=1|dataAfterSealOutcome=closed|finishAfterDataSeal=notSealed|awaitAfterDataSeal=work|sealControlPhase=closing|controlSealParkedOutcome=closed|controlWaiterAfterSeal=0|controlAfterSealOutcome=closed|drainSettledAfterBothSeal=false|finishAfterBothSeal=blocked|firstDataBatch=...|secondDataBatch=...|firstControlItem=...|secondControlItem=...|drainSettledWithInFlight=false|finishWithInFlight=blocked|drainSettledFinal=true|awaitBeforeFinish=sealed|finishFinal=settled|phaseFinal=closed|finishRepeat=settled|awaitAfterFinish=closed|lateDataOutcome=closed|lateControlOutcome=closed|destroyControlParkedCount=...|destroyControlOutcome=closed|controlWaiterAfterDestroy=0|destroyPhase=closed|destroyLateOutcome=closed|destroySecond=ok|destroyInflightPhase=closed|drainSettledAfterDestroyInFlight=false|finishAfterDestroyInFlight=blocked|drainSettledAfterDestroySettled=true|finishAfterDestroySettled=settled|finishAfterDestroyRepeat=settled|done=1
+```
+
+**Base-observation roles.** On the post-I2 base `e18424d` via `base-i3`: role-1 absence evidence is the
+compile detector refusing a caller referencing `Mpsc.sealData`/`Mpsc.sealControl`/`Mpsc.finish`/
+`Mpsc.drainSettled`/`Mpsc.phase`/`Mpsc.tryOfferControl`/`Mpsc.offerControl`/`Mpsc.takeControl`/
+`Mpsc.controlWaiterCount`, file/grep zero matches for those symbols and `MpscControl`, and `MpscControl.lean`
+absent; role-2 detector-validity control is the same compile detector accepting the post-I2 surface
+(`Mpsc.new`/`tryOffer`/`offer`/`attachOwner`/`awaitOwner`/`takeDataBatch`/`settleInFlight`/`destroy`/counts and
+observations) and file/grep finding those definitions, `np_lane_mpsc_`, and the `lane_handoff_mpsc` lakefile
+target; equivalent exposure over `Task.Sync.Channel` close/drain, `ParkedLane.Home`/`Ticket`, `PinnedCell`,
+`Core.WakeTarget`, and `Task.Ctx.ownerWake?` finds no equivalent independent bounded MPSC control
+queue/seal/phase/drain-settled boundary. Green on the post-I3 worktree. Mock shape: none external; a dummy
+strict owner route for `attachOwner`/`awaitOwner`, with no fallback/wake assertion here.
 
 ### MH5 — Native ownership, MT marking, refusal, take, tombstone, and finalizer
 
