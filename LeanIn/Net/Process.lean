@@ -1,6 +1,7 @@
 module
 
 public import LeanIn.Runtime.Io
+import LeanIn.Async
 
 public section
 /-!
@@ -64,11 +65,13 @@ any live child cleanup-owned and the caller sees cancellation; callers kill retu
 
 `withSpawn` and `withSpawnPinned` are the scoped forms: the launch runs on an internal task with its own
 token, and on every exit path of the body — a normal return, an `EAsync` channel-value error, and task
-cancellation — the bracket kills the delivered child with signal 9 and awaits its reap before it returns. A
-failed launch is delivered as the typed `SpawnError` value on the success channel, and a kill refusal carrying
-the documented already-terminated ESRCH render is tolerated while the reap still completes through the retained
-termination result. `Runtime.Scope.cancelNow` and a VM abort on their own dispatch no teardown; a raw
-IO-lift step-`throw` in the body is outside the guarantee. -/
+cancellation — the bracket kills the delivered child with signal 9 and awaits its reap before it returns. The
+teardown finalizer is a compiled `async def` machine (`reapMachine`) dispatched from the bracket's counted
+cleanup through `LeanIn.Task.Async.finallyWith`; user-visible behavior is unchanged. A failed launch is
+delivered as the typed `SpawnError` value on the success channel, and a kill refusal carrying the documented
+already-terminated ESRCH render is tolerated while the reap still completes through the retained termination
+result. `Runtime.Scope.cancelNow` and a VM abort on their own dispatch no teardown; a raw IO-lift step-`throw`
+in the body is outside the guarantee. -/
 
 namespace LeanIn.Net.Process
 
@@ -255,14 +258,6 @@ private def awaitJoinCell {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.As
     | some v => k v ctx
     | none => LeanIn.Task.Join.onReady j ctx k⟩
 
-/-- Re-expose an `EAsync IO.Error` action as an `Async` that throws its channel error, so a finalizer step that
-fails is reported through the cleanup token's step-failure handler rather than a channel value. -/
-private def asThrowing {α : Type} (a : LeanIn.Task.EAsync IO.Error α) : LeanIn.Task.Async α :=
-  ⟨fun k ctx => a.step (fun r ctx' =>
-    match r with
-    | .ok v => k v ctx'
-    | .error e => throw e) ctx⟩
-
 /-- The documented prefix of the kill refusal for a child that has already exited or been reaped. The numeric
 libuv status that follows it is platform-rendered. -/
 private def alreadyTerminated (e : IO.Error) : Bool :=
@@ -318,22 +313,35 @@ private def bracketBody {α : Type} (slot : IO.Ref (Option Process))
       pure (.ok r)
   | .error sp => pure (.error sp)
 
-/-- The finalizer: await the published internal task, cancel its token, await its settlement, and tear down only
-the handle the launch delivered into the slot. -/
-private def reap (slot : IO.Ref (Option Process))
-    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task LaunchValue))) :
-    LeanIn.Task.Async Unit := do
-  match ← awaitJoinCell pubCell with
-  | none => pure ()
-  | some t =>
-      let push ← LeanIn.Task.Async.resumeShared
-      let _ ← LeanIn.Task.Async.ofIO
-        (LeanIn.Task.Task.cancel t push cancelledLaunch)
-      let _ ← LeanIn.Task.Async.await t
-      let delivered ← LeanIn.Task.Async.ofIO slot.get
+/-- The compiled finalizer machine: await the published internal task, cancel its token on the captured shared
+route, await its settlement, and tear down only the handle the launch delivered into the slot. -/
+private async def reapMachine (c : Unit) (slot : IO.Ref (Option Process))
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task LaunchValue)))
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  let _unit : Unit := c
+  let published : Option (LeanIn.Task.Task LaunchValue) :=
+    await (LeanIn.Async.awaitOp push (awaitJoinCell pubCell))
+  match published with
+  | none => return ()
+  | some publishedTask =>
+      let activeTask : LeanIn.Task.Task LaunchValue := publishedTask
+      let _cancelled : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO
+            (LeanIn.Task.Task.cancel activeTask push cancelledLaunch)))
+      let _settled : LaunchValue :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await activeTask))
+      let delivered : Option Process :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO slot.get))
       match delivered with
-      | none => pure ()
-      | some p => asThrowing (teardownProcess p)
+      | none => return ()
+      | some p =>
+          let deliveredProcess : Process := p
+          let outcome : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp push (teardownProcess deliveredProcess))
+          match outcome with
+          | .ok () => return ()
+          | .error e => throw e
 
 /-- **Run `body` over a child process, killing and reaping the child on every exit path.** The launch runs on an
 internal task with its own token, so a cancelled caller cannot lose its cancellation claim to the launch's
@@ -346,8 +354,8 @@ succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly onc
 protocol and the cell settles with the cancellation value only after the teardown is accounted. A failed
 launch is delivered as the typed `SpawnError` value on the success channel: `withSpawn` returns `EAsync IO.Error (Except SpawnError α)`. The
 covered failure shapes are `EAsync` channel-value errors and task cancellation; a raw IO-lift step-`throw` in
-the body is outside the guarantee because `Async.finally` calls `body.step` with no exception handler, so the
-finalizer would not run.
+the body is outside the guarantee because `LeanIn.Task.Async.finallyWith` runs `body.step` with no exception
+handler, so the finalizer would not run.
 
 The teardown kills with signal 9 and awaits the reap; a kill refusal carrying the documented already-terminated
 render (`signalling a child process failed: ESRCH`) is tolerated and the reap still completes through the
@@ -364,9 +372,12 @@ public def withSpawn (file : String) (args : Array String := #[]) (cwd : String 
     let pubCell ← LeanIn.Task.Join.new
       (α := Option (LeanIn.Task.Task LaunchValue))
     let launch := captureSpawn (spawn file args cwd env stdinFd stdoutFd stderrFd)
-    let wrapped := LeanIn.Task.Async.«finally»
+    let wrapped := LeanIn.Task.Async.finallyWith
       (bracketBody slot pubCell launch body)
-      (reap slot pubCell)
+      (fun handoff cleanupCtx _fresh =>
+        reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
+          { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
+          (fun e => handoff (.error e)))
     wrapped.step k ctx⟩
 
 /-- **Run `body` over a child process launched pinned to the calling step's owner route.** The composition and
@@ -390,9 +401,12 @@ public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : S
     let pubCell ← LeanIn.Task.Join.new
       (α := Option (LeanIn.Task.Task LaunchValue))
     let launch := captureSpawn (spawnPinned file args cwd env)
-    let wrapped := LeanIn.Task.Async.«finally»
+    let wrapped := LeanIn.Task.Async.finallyWith
       (bracketBody slot pubCell launch body)
-      (reap slot pubCell)
+      (fun handoff cleanupCtx _fresh =>
+        reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
+          { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
+          (fun e => handoff (.error e)))
     wrapped.step k ctx⟩
 
 /-- The child's decimal pid. -/

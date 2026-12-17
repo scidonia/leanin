@@ -718,7 +718,7 @@ equivalent-exposure observation, not an assertion-level red of the final SS2 (wh
 exist at base); the final SS2 bytes are accepted by their pinned green run.
 
 **Limits:** the asserted and covered error shape is the EAsync channel-value error. A raw IO-lift step-`throw`
-in the body is outside the guarantee (`Async.finally` calls `body.step` unguarded) and SS2 does not observe it;
+in the body is outside the guarantee (`Async.finallyWith` calls `body.step` unguarded) and SS2 does not observe it;
 the docs state that boundary.
 
 ## SS3 — cancelling the enclosing task mid-body still reaps, exactly once

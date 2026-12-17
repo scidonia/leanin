@@ -60,6 +60,22 @@ Grammar:
   `CompletionOf` cell; the invocation calls `<parent>.<name>.run` directly with the connection, the
   current values of its captures, the done and fail continuations, and the enclosing `__asyncAbort`.
   Kept callbacks are emitted in dependency order.
+- `finally do B` — a finalizer declaration, a top-level item of an `async def` body (at most one; never
+  inside control flow, a callback or another finalizer), declaring the finalizer for the whole enclosing
+  body. It captures only the carried connection and used authored parameters in authored order, shares
+  the enclosing declaration's raise type, and cannot invoke enclosing callbacks. It compiles to a kept
+  family `<parent>.finally.St`/`.step`/`.run` with direct continuations `Unit → IO Unit`, `ε → IO Unit`
+  and `AbortDestination`, emitted before the enclosing declarations. When present, `runWithAbort` wraps
+  the body's done/fail/abort through `finallyDirect`, so `run`, `spawnWithAbort`, `spawnAwaitWithAbort`
+  and machine-call awaits all run the finalizer before delivering or aborting, and the entry `name`
+  registers counted cleanup through `finallyEntry` (shared route) or `finallyEntryPinned` (`PinnedConn`
+  owner lane). A finalizer typed failure wins over the body value and a body typed failure; a finalizer
+  abort goes to the abort destination; declarations without `finally` emit the unchanged family shape.
+
+Finalizer cancellation is per entry: cancelling an enclosing task runs the enclosing machine entry's counted
+cleanup and does not, by itself, cancel a nested machine-call callee, whose own finalizer runs on its
+completion, fail or abort through its `runWithAbort` wrapper; a caller that needs a nested callee cancelled
+uses scopes or explicit cancellation.
 
 Every generated state threads the internal completion field `__asyncDone : CompletionOf ε R` and the
 internal abort destination `__asyncAbort : LeanIn.Async.AbortDestination` beside the authored parameters.
@@ -249,6 +265,195 @@ instance {α : Type} :
     Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
   await := fun push op resume _ => LeanIn.Async.awaitOp push op resume
 
+/-- A compiled machine body's terminal outcome as observed by `finallyDirect`/`finallyEntry`: a value, a typed
+failure in the family's raise type, or a transport abort. -/
+private inductive BracketBodyOutcome (ε α : Type) where
+  | ok (v : α)
+  | fail (e : ε)
+  | abort (reason : IO.Error)
+
+/-- The finalizer's terminal outcome in a counted-cleanup entry: still open, handed off successfully, failed in
+the typed channel, aborted through the transport abort destination, or failed through a raw step failure. -/
+private inductive BracketFinState (ε : Type) where
+  | open
+  | done
+  | typedFail (e : ε)
+  | aborted (reason : IO.Error)
+  | ioFail
+
+/-- The refusal a pinned finalizer dispatch reports through its counted slot when the connection owner's lane
+no longer admits work. -/
+private def finalizerOwnerRefusedMessage : String :=
+  "async finalizer: the connection's owner lane refused the finalizer dispatch because its executor stopped accepting pinned work; the finalizer was not run"
+
+/-- **Run a compiled machine body with its finalizer on every terminal channel, without a task token.**
+
+The body receives completion callbacks whose `done`, `fail` and abort paths all route through one arbitration:
+the first terminal outcome starts `fin` exactly once, and the finalizer's own outcome decides what the caller's
+`done`/`abort` observes. A finalizer successful handoff preserves the body outcome (value, typed failure, or
+abort); a finalizer typed failure calls `done.fail` and wins over both the body value and a body typed failure;
+a finalizer abort calls `abort` and wins over the body outcome. A body abort runs the finalizer before calling
+`abort` unless the finalizer failed or aborted. This is the completion wrapper a generated `runWithAbort` uses
+so that spawn, spawn-await and direct machine calls all run the finalizer before delivering or aborting.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def finallyDirect {ε α : Type}
+    (body : CompletionOf ε α → AbortDestination → IO Unit)
+    (fin : (Unit → IO Unit) → (ε → IO Unit) → AbortDestination → IO Unit)
+    (done : CompletionOf ε α) (abort : AbortDestination) : IO Unit := do
+  let bodyCell ← Std.Mutex.new (none : Option (BracketBodyOutcome ε α))
+  let finCell ← Std.Mutex.new (none : Option (BracketFinState ε))
+  let startFin (out : BracketBodyOutcome ε α) : IO Unit := do
+    let first ← bodyCell.atomically do
+      match ← get with
+      | none => set (some out); return true
+      | some _ => return false
+    if !first then return
+    let claimFin (state : BracketFinState ε) : IO Bool :=
+      finCell.atomically do
+        match ← get with
+        | none => set (some state); return true
+        | some _ => return false
+    let finish (state : BracketFinState ε) (deliver : IO Unit) : IO Unit := do
+      if ← claimFin state then deliver
+    fin
+      (fun () => finish .done (match out with
+        | .ok v => done.done v
+        | .fail e => done.fail e
+        | .abort reason => abort reason))
+      (fun e => finish (.typedFail e) (done.fail e))
+      (fun reason => finish (.aborted reason) (abort reason))
+  body
+    ({ done := fun v => startFin (.ok v), fail := fun e => startFin (.fail e) } : CompletionOf ε α)
+    (fun reason => startFin (.abort reason))
+
+/-- The shared counted-cleanup core behind `finallyEntry` and `finallyEntryPinned`. `push` is the route the
+ordinary-completion cleanup waiter resumes on; `place` schedules the finalizer's first item with a fresh cleanup
+token, invoking `complete` with an error if the placement route refuses the dispatch. -/
+private def finallyEntryCore {ε α : Type}
+    [LeanIn.Runtime.IntoRaise ε] [LeanIn.Runtime.OutOfRaise ε]
+    (body : CompletionOf ε α → AbortDestination → IO Unit)
+    (fin : (Unit → IO Unit) → (ε → IO Unit) → AbortDestination → IO Unit)
+    (k : Except ε α → LeanIn.Task.Ctx → IO Unit)
+    (abortDest : AbortDestination)
+    (ctx : LeanIn.Task.Ctx)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (place : (LeanIn.Task.Ctx → IO Unit) → LeanIn.Task.Cancel →
+      (Except IO.Error Unit → IO Unit) → IO Unit) : IO Unit := do
+  let finState ← Std.Mutex.new BracketFinState.open
+  let claim (state : BracketFinState ε) : IO Bool :=
+    finState.atomically do
+      match ← get with
+      | .open => set state; return true
+      | _ => return false
+  let current : IO (BracketFinState ε) := finState.atomically do return (← get)
+  let deliver (out : BracketBodyOutcome ε α) (cleanup : Except IO.Error Unit)
+      (state : BracketFinState ε) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+    match state with
+    | .typedFail e => k (.error e) ctx'
+    | .aborted reason => abortDest reason
+    | .done =>
+        match out with
+        | .ok v => k (.ok v) ctx'
+        | .fail e => k (.error e) ctx'
+        | .abort reason => abortDest reason
+    | _ =>
+        match cleanup with
+        | .error e => k (.error (LeanIn.Runtime.IntoRaise.ofIOError e)) ctx'
+        | .ok () =>
+            match out with
+            | .ok v => k (.ok v) ctx'
+            | .fail e => k (.error e) ctx'
+            | .abort reason => abortDest reason
+  let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+    let fresh ← LeanIn.Task.Cancel.freshCleanup (fun e => do
+      let won ← claim .ioFail
+      if won then complete (.error e)
+      else match ← current with
+        | .ioFail => pure ()
+        | _ => throw e)
+    let act : LeanIn.Task.Ctx → IO Unit := fun _ =>
+      fin
+        (fun () => do
+          if ← claim .done then complete (.ok ()))
+        (fun e => do
+          if ← claim (.typedFail e) then
+            complete (.error (LeanIn.Runtime.OutOfRaise.toIOError e)))
+        (fun reason => do
+          if ← claim (.aborted reason) then complete (.error reason))
+    place act fresh complete
+  match ← LeanIn.Task.Cancel.registerCleanup ctx.cancel start with
+  | none =>
+      start (fun _ => pure ())
+      body
+        ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } : CompletionOf ε α)
+        abortDest
+  | some id =>
+      let finishBody (out : BracketBodyOutcome ε α) : IO Unit := do
+        match ← LeanIn.Task.Cancel.beginOrdinaryCleanup ctx.cancel id push with
+        | some h =>
+            (LeanIn.Task.Async.await h).step
+              (fun cleanup ctx' => do deliver out cleanup (← current) ctx')
+              ctx
+        | none => do deliver out (.ok ()) (← current) ctx
+      body
+        ({ done := fun v => finishBody (.ok v), fail := fun e => finishBody (.fail e) } :
+            CompletionOf ε α)
+        (fun reason => finishBody (.abort reason))
+
+/-- **Run a compiled machine's entry under a counted-cleanup finalizer on the captured shared route.**
+
+Registers the finalizer before the body's first step, so cancellation before registration runs no finalizer and
+cancellation after registration runs it exactly once through the task token's counted-cleanup protocol. The
+finalizer's first item is dispatched on the captured shared route (`ctx.resumeShared`) under a fresh cleanup
+token carrying the step-failure handler, and its resumed steps follow the firing worker. Ordinary completion
+claims the slot, awaits the cleanup cell and delivers the body's outcome only after the slot is accounted:
+a finalizer typed failure is delivered as the machine's typed failure and wins over the body value or typed
+failure; a finalizer abort goes to `abortDest`; a raw cleanup failure is mapped once through `IntoRaise` and
+delivered as the machine's typed failure; a successful finalizer preserves the body's value, failure or abort.
+On cancellation the task layer preserves the cancellation outcome and publishes the finalizer's failure on the
+cleanup-result channel. A refused registration starts the finalizer without a settlement to report to and runs
+the body directly.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def finallyEntry {ε α : Type}
+    [LeanIn.Runtime.IntoRaise ε] [LeanIn.Runtime.OutOfRaise ε]
+    (body : CompletionOf ε α → AbortDestination → IO Unit)
+    (fin : (Unit → IO Unit) → (ε → IO Unit) → AbortDestination → IO Unit)
+    (k : Except ε α → LeanIn.Task.Ctx → IO Unit)
+    (abortDest : AbortDestination)
+    (ctx : LeanIn.Task.Ctx) : IO Unit :=
+  finallyEntryCore body fin k abortDest ctx ctx.resumeShared fun act fresh _ => do
+    let item := LeanIn.Task.Item.ofDeferred { ctx with cancel := fresh } act
+    ctx.resumeShared item
+
+/-- **Run a compiled machine's entry under a counted-cleanup finalizer placed on the connection owner lane.**
+
+The owner-lane counterpart of `finallyEntry` for a pinned-body machine (`c : PinnedConn`): the finalizer's first
+item is dispatched through `(PinnedConn.route c).admissionPush` under a context built by `route.opCtx` with a
+fresh cleanup token, so its awaits and user effects run on the connection's owner lane through the pinned-body
+lowering; the ordinary-completion waiter resumes on that same owner lane. Internal delivery and child callbacks
+may still run on the completing carrier, while caller-visible effects of the pinned body and its finalizer run on
+the owner lane. A refused owner-lane admission accounts the counted slot with a failure rather than leaving the
+cancellation publication waiting.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def finallyEntryPinned {ε α : Type}
+    [LeanIn.Runtime.IntoRaise ε] [LeanIn.Runtime.OutOfRaise ε]
+    (c : LeanIn.Runtime.PinnedConn)
+    (body : CompletionOf ε α → AbortDestination → IO Unit)
+    (fin : (Unit → IO Unit) → (ε → IO Unit) → AbortDestination → IO Unit)
+    (k : Except ε α → LeanIn.Task.Ctx → IO Unit)
+    (abortDest : AbortDestination)
+    (ctx : LeanIn.Task.Ctx) : IO Unit :=
+  let route := LeanIn.Runtime.PinnedConn.route c
+  let ownPush : LeanIn.Task.Item → BaseIO Unit := fun item => do
+    let _ ← route.admissionPush item
+    pure ()
+  finallyEntryCore body fin k abortDest ctx ownPush fun act fresh complete => do
+    let cleanupCtx := route.opCtx fresh ownPush
+    let item := LeanIn.Task.Item.ofDeferred cleanupCtx act
+    match ← route.admissionPush item with
+    | .accepted => pure ()
+    | .refused  => complete (.error (.userError finalizerOwnerRefusedMessage))
+
 open Lean Lean.Macro Lean.Parser.Term
 
 /-- Drop leading `forall` binders from a declaration type, leaving its result type. -/
@@ -343,6 +548,10 @@ meta def elabSpawnAwaitResultType : Lean.Elab.Term.TermElab := fun stx _ => do
 /-- A callback declaration inside an `async def` body: `callback <name> : <R> := do <body>`. -/
 syntax (name := asyncCallbackDecl) (priority := high) "callback " ident " : " term " := " doSeq : doElem
 
+/-- A finalizer declaration inside an `async def` body: `finally do <body>`. It is a top-level item of the
+enclosing `async def`, at most one per declaration, and declares the finalizer for the whole body. -/
+syntax (name := asyncFinallyDecl) (priority := high) "finally" doSeq : doElem
+
 /-- The await-position invocation of a callback declared in the same `async def`: `callback <name>`.
 The `async def` elaborator consumes this form; no term elaborator gives it a meaning outside that body. -/
 syntax (name := asyncCallbackInvoke) "callback " ident+ : term
@@ -379,6 +588,7 @@ private inductive Item where
   | throw_ (error : Syntax)                      -- `throw e`, delivered as `.error` in a result-bearing declaration
   | doTry (body : List Item) (errPat : Syntax) (handler : List Item)  -- `try body catch pat => handler`
   | callback (name : Name) (resTy : Term) (body : List Item)  -- `callback <name> : R := do body`
+  | finally (body : List Item)                   -- `finally do body`
   | goto (idx : Nat) (args : List Name)          -- internal: jump to a specific state
   | contStmt (term : Term)                       -- internal: a hoisted continuation
   deriving Inhabited
@@ -439,6 +649,8 @@ private meta partial def parseItem (d : Syntax) : MacroM Item := do
   | `(doElem| throw $e:term) => return .throw_ e
   | `(doElem| callback $x:ident : $ty:term := $body:doSeq) =>
     return .callback x.getId.eraseMacroScopes ⟨ty⟩ (← parseItems body)
+  | `(doElem| finally $body:doSeq) =>
+    return .finally (← parseItems body)
   | `(doElem| try $b:doSeq catch _ => $h:doSeq) =>
     return .doTry (← parseItems b) (mkIdent `_) (← parseItems h)
   | `(doElem| try $b:doSeq catch $x:ident => $h:doSeq) =>
@@ -530,6 +742,7 @@ private meta partial def renameItem (src dst : Name) (it : Item) : Item :=
   | .doTry b p h =>
     .doTry (b.map (renameItem src dst)) (renameSyntax src dst p) (h.map (renameItem src dst))
   | .callback n ty b => .callback n (renameTerm src dst ty) (b.map (renameItem src dst))
+  | .finally b => .finally (b.map (renameItem src dst))
   | it => it
 
 /-- All names used in a list of items (for liveness). -/
@@ -556,6 +769,7 @@ where
   | .return_ e => usedNames callbacks e
   | .throw_ e => usedNames callbacks e
   | .callback _ _ b => usedInItems callbacks b
+  | .finally b => usedInItems callbacks b
   | .goto _ args => args
   -- A hoisted continuation is a jump term: the fields it passes are used exactly here.
   | .contStmt t => usedNames callbacks t
@@ -569,6 +783,7 @@ private meta partial def hasAwait (items : List Item) : Bool :=
     | .while_ _ b => hasAwait b
     | .for_ _ _ b => hasAwait b
     | .doTry b _ h => hasAwait b || hasAwait h
+    | .finally b => hasAwait b
     | _ => false
 
 /-- A variable's binding, for field-type inference. -/
@@ -1100,6 +1315,7 @@ private meta partial def machineCallCheckItem (ctx : Ctx) (it : Item) :
   | .while_ _ b => machineCallChecks ctx b
   | .for_ _ _ b => machineCallChecks ctx b
   | .doTry b _ h => do pure ((← machineCallChecks ctx b) ++ (← machineCallChecks ctx h))
+  | .finally b => machineCallChecks ctx b
   | _ => pure []
 end
 
@@ -1121,6 +1337,22 @@ private meta partial def splitCallbacks (items : List Item) : List CallbackDecl 
     let (cbs, restItems) := splitCallbacks rest
     (cbs, it :: restItems)
 
+/-- A parsed top-level finalizer declaration inside an `async def` body. -/
+private structure FinallyDecl where
+  body : List Item
+
+/-- Split the top-level finalizer declarations out of the body's item sequence; they emit no runtime
+statement in the enclosing machine. -/
+private meta partial def splitFinally (items : List Item) : List FinallyDecl × List Item :=
+  match items with
+  | [] => ([], [])
+  | (.finally b) :: rest =>
+    let (fs, restItems) := splitFinally rest
+    ({ body := b } :: fs, restItems)
+  | it :: rest =>
+    let (fs, restItems) := splitFinally rest
+    (fs, it :: restItems)
+
 /-- The first callback declaration anywhere in an item tree (used to refuse nested declarations). -/
 private meta partial def firstCallbackInItems (items : List Item) : Option Name :=
   match items with
@@ -1135,8 +1367,29 @@ private meta partial def firstCallbackInItems (items : List Item) : Option Name 
       | .while_ _ b => firstCallbackInItems b
       | .for_ _ _ b => firstCallbackInItems b
       | .doTry b _ h => (firstCallbackInItems b).orElse (fun _ => firstCallbackInItems h)
+      | .finally b => firstCallbackInItems b
       | _ => none
     here.orElse (fun _ => firstCallbackInItems rest)
+
+/-- The first nested `finally` declaration anywhere in an item tree (used to refuse non-top-level
+finalizers). A top-level `.finally` node is itself found here so callers can reject it where it is not
+allowed; the enclosing `async def` splits its top-level items before this check. -/
+private meta partial def firstFinallyInItems (items : List Item) : Option Name :=
+  match items with
+  | [] => none
+  | (.finally _) :: _ => some `finally
+  | it :: rest =>
+    let here := match it with
+      | .if_ _ t e => (firstFinallyInItems t).orElse (fun _ => firstFinallyInItems e)
+      | .match_ _ arms =>
+        arms.foldl (fun (acc : Option Name) (ab : Syntax × List Item) =>
+          acc.orElse (fun _ => firstFinallyInItems ab.2)) (none : Option Name)
+      | .while_ _ b => firstFinallyInItems b
+      | .for_ _ _ b => firstFinallyInItems b
+      | .doTry b _ h => (firstFinallyInItems b).orElse (fun _ => firstFinallyInItems h)
+      | .callback _ _ b => firstFinallyInItems b
+      | _ => none
+    here.orElse (fun _ => firstFinallyInItems rest)
 
 /-- The names bound anywhere in an item tree (the enclosing declaration's local bindings, for refusing a
 callback that captures a local and not an authored parameter). -/
@@ -1156,6 +1409,7 @@ where
     (match errPatName? pat with | some n => [n] | none => []) ++
       boundNamesInItems b ++ boundNamesInItems h
   | .callback _ _ _ => []
+  | .finally _ => []
   | _ => []
 
 /-- The free names of a term and the callback invocations it contains: every identifier not shadowed by a
@@ -1230,6 +1484,7 @@ where
   | .throw_ e => freeInfoTerm bound e
   | .contStmt t => freeInfoTerm bound t.raw
   | .callback _ _ b => freeInfoItems bound b
+  | .finally b => freeInfoItems bound b
   | _ => emptyFree
 
 /-- Emit callbacks only after every callback they invoke, so each generated `step` sees the invoked
@@ -1285,6 +1540,7 @@ where
   | .while_ _ b => callbackUsesInItems b
   | .for_ _ _ b => callbackUsesInItems b
   | .doTry b _ h => callbackUsesInItems b ++ callbackUsesInItems h
+  | .finally b => callbackUsesInItems b
   | _ => []
 
 /-- Whether an item tree contains a `recurse` jump that can reach state 0. -/
@@ -1296,6 +1552,7 @@ private meta partial def hasRecurse (items : List Item) : Bool :=
     | .while_ _ b => hasRecurse b
     | .for_ _ _ b => hasRecurse b
     | .doTry b _ h => hasRecurse b || hasRecurse h
+    | .finally b => hasRecurse b
     | _ => false
 
 /-- Whether an item tree contains `recurse` or `halt`, which keep a callback out of inlining. -/
@@ -1308,6 +1565,7 @@ private meta partial def hasUnsafeTerminator (items : List Item) : Bool :=
     | .while_ _ b => hasUnsafeTerminator b
     | .for_ _ _ b => hasUnsafeTerminator b
     | .doTry b _ h => hasUnsafeTerminator b || hasUnsafeTerminator h
+    | .finally b => hasUnsafeTerminator b
     | _ => false
 
 /-- Every identifier appearing in a syntax tree (used to pick fresh compiler-owned aliases). -/
@@ -1339,6 +1597,7 @@ private meta partial def itemIdents : Item → List Name
   | .doTry b pat h => b.flatMap itemIdents ++ syntaxIdents pat ++ h.flatMap itemIdents
   | .callback n ty b =>
     n.eraseMacroScopes :: syntaxIdents ty.raw ++ b.flatMap itemIdents
+  | .finally b => b.flatMap itemIdents
   | .goto _ args => args
   | .contStmt t => syntaxIdents t.raw
 
@@ -1438,6 +1697,12 @@ private meta partial def chooseParamAliasesAux (taken : List Name) (n : Nat)
 private meta def chooseParamAliases (taken : List Name) (params : List (Name × Term)) :
     List (Name × Name) × List (Name × Term) :=
   chooseParamAliasesAux taken 0 params [] []
+
+/-- A fresh compiler-owned wrapper name derived from `base`, avoiding every identifier already in `taken`. -/
+private meta def freshSyntheticName (taken : List Name) (base : String) : Name :=
+  let cands := (List.range (taken.length + 1)).map fun i =>
+    Name.mkSimple (if i == 0 then base else s!"{base}{i}")
+  (cands.find? (fun n => !taken.contains n)).getD (Name.mkSimple base)
 
 /-- The policy-inlined callbacks that can expand while compiling these items: direct inline invocations
 plus their transitive inline callees. -/
@@ -1579,6 +1844,9 @@ private meta partial def alphaRenameItem (mapping : List (Name × Name)) (it : I
     pure (.doTry b' pat' h', [])
   | .callback n ty b =>
     pure (.callback n (renameTermWith mapping ty) b, [])
+  | .finally b => do
+    let b' ← alphaRenameItems mapping b
+    pure (.finally b', [])
   | .goto i args => pure (.goto i args, [])
   | .contStmt t => pure (.contStmt (renameTermWith mapping t), [])
 end
@@ -2303,6 +2571,8 @@ private meta partial def compileBody (ctx : Ctx) (items : List Item) (scope : Li
         | none => `(throw $(⟨e⟩))
   | .callback nm _ _ :: _ =>
     Macro.throwError s!"async: callback declarations are top-level items of the enclosing `async def` — nested `callback {nm}` is not allowed"
+  | .finally _ :: _ =>
+    Macro.throwError "async: nested `finally` declaration — a finalizer is a top-level item of the enclosing `async def` body"
   | .doTry body errPat handler :: rest => do
     -- The post-try continuation: hoisted into its own state whenever `rest` is present, so
     -- variables bound inside the body or handler cannot capture a name the continuation means.
@@ -2628,7 +2898,22 @@ elab_rules : command
   let mergeBound : Nat := Lean.Option.get options LeanIn.Async.mergeBound
   let pruneDeadCaptures : Bool := Lean.Option.get options LeanIn.Async.pruneDeadCaptures
   let items ← Lean.Elab.liftMacroM (parseItems body)
-  let (cbDecls, parentItems) := splitCallbacks items
+  let (cbDecls, itemsNoCb) := splitCallbacks items
+  let (finDecls, parentItems) := splitFinally itemsNoCb
+  let finBody? : Option (List Item) := finDecls.head?.map (·.body)
+  if finDecls.length > 1 then
+    throwError s!"async: duplicate finalizer in `async def` `{n.getId}` — an `async def` may declare at most one top-level `finally` item"
+  if let some _ := firstFinallyInItems parentItems then
+    throwError s!"async: nested `finally` in `async def` `{n.getId}` — a `finally` declaration is a top-level item of the enclosing `async def` body; it cannot appear inside control flow, a callback or another finalizer"
+  for cb in cbDecls do
+    if let some _ := firstFinallyInItems cb.body then
+      throwError s!"async: nested `finally` in `async def` `{n.getId}` — a `finally` declaration is a top-level item of the enclosing `async def` body; it cannot appear inside control flow, a callback or another finalizer"
+  for fd in finDecls do
+    if let some _ := firstFinallyInItems fd.body then
+      throwError s!"async: nested `finally` in `async def` `{n.getId}` — a `finally` declaration is a top-level item of the enclosing `async def` body; it cannot appear inside control flow, a callback or another finalizer"
+  for fd in finDecls do
+    if let some nm := firstCallbackInItems fd.body then
+      throwError s!"async: callback `{nm}` cannot be declared inside the `finally` of `async def` `{n.getId}` — a finalizer cannot declare callbacks; declare `callback {nm}` at the enclosing body's top level"
   if let some nm := firstCallbackInItems parentItems then
     throwError s!"async: callback declarations are top-level items of the enclosing `async def` — nested `callback {nm}` is not allowed"
   for cb in cbDecls do
@@ -2663,11 +2948,38 @@ elab_rules : command
     match authoredInfo.find? (fun (p, _) => p == nm) with
     | some (_, ty) => authoredNames.filter (fun q => (freeInfoTerm [] ty.raw).names.contains q)
     | none => []
+  let finFi? : Option FreeInfo := finBody?.map fun b => freeInfoItems [] b
+  if let some fi := finFi? then
+    for ids in fi.refs do
+      match ids with
+      | [nm] =>
+        if cbNames.contains nm then
+          throwError s!"async: finalizer in `async def` `{n.getId}` cannot invoke callback `{nm}` — a finalizer compiles to its own machine family and does not invoke enclosing callbacks"
+        else
+          throwError s!"async: unknown callback `{nm}` — no `callback {nm}` declaration in this `async def`"
+      | ids =>
+        let given := String.intercalate " " (ids.map fun n => n.toString)
+        throwError s!"async: callback invocation `callback {given}` in the finalizer of `async def` `{n.getId}` takes no arguments — await `(callback <name>)` only"
+    for nm in fi.names do
+      if !authoredNames.contains nm && nm != connName && parentLocals.contains nm then
+        throwError s!"async: finalizer in `async def` `{n.getId}` captures enclosing local `{nm}` — a finalizer captures only the carried connection and the enclosing declaration's authored parameters"
   let directCaps : List (Name × List Name) := rawFree.map fun (cb, fi) =>
     (cb.name, authoredNames.filter (fun p => fi.names.contains p && p != connName))
   let cbRefs : List (Name × List Name) := rawFree.map fun (cb, fi) =>
     (cb.name, fi.refs.filterMap fun ids => match ids with | [nm] => some nm | _ => none)
   let capsClosed := closeCallbackCaps paramTypeDeps cbRefs directCaps
+  let finDirectCaps : List (Name × List Name) :=
+    match finFi? with
+    | some fi => [(`finally, authoredNames.filter fun p => fi.names.contains p && p != connName)]
+    | none => []
+  let finCapsClosed := closeCallbackCaps paramTypeDeps [] finDirectCaps
+  let finCapNames : List Name :=
+    match finBody?, finFi? with
+    | some _, some _ =>
+        ((finCapsClosed.find? (fun (n, _) => n == `finally)).map (fun x => x.2)).getD []
+    | _, _ => []
+  let finCaptures : List (Name × Term) :=
+    authoredInfo.filter (fun (p, _) => finCapNames.contains p && p != connName)
   let cbSigs : List CallbackSig := cbDecls.map fun cb =>
     let capNames := ((capsClosed.find? (fun (n, _) => n == cb.name)).map (fun x => x.2)).getD []
     let captures := authoredInfo.filter (fun (p, _) => capNames.contains p && p != connName)
@@ -2680,7 +2992,8 @@ elab_rules : command
   let taken : List Name :=
     authoredNames ++ [connName] ++ threaded ++
       (parentItems.flatMap itemIdents) ++
-      (cbDecls.flatMap fun cb => syntaxIdents cb.resTy.raw ++ cb.body.flatMap itemIdents)
+      (cbDecls.flatMap fun cb => syntaxIdents cb.resTy.raw ++ cb.body.flatMap itemIdents) ++
+      (finDecls.flatMap fun fd => fd.body.flatMap itemIdents)
   let (paramAliases, _) := chooseParamAliases taken authoredInfo
   let pinnedBody ← isPinnedConnType cty
   let ctx : Ctx := { name := n.getId, conn := c.getId, pinnedBody := pinnedBody, done := some doneName,
@@ -2718,6 +3031,19 @@ elab_rules : command
             let callerS ← Lean.Meta.ppExpr callerE
             let calleeS ← Lean.Meta.ppExpr calleeE
             throwError s!"async: callback `{cb.name}` in `async def `{n.getId}`` awaits machine `{callee}` with a different raise type: the enclosing declaration raises `{callerS}` while the callee raises `{calleeS}` — a callback shares the enclosing machine family's raise type and a differing raise type is refused"
+  let finCallChecks ← match finBody? with
+    | some fb => Lean.Elab.liftMacroM (machineCallChecks ctx fb)
+    | none => pure []
+  if !finCallChecks.isEmpty then
+    Lean.Elab.Command.liftTermElabM do
+      let callerE ← match raiseArg with
+        | some t => Lean.Elab.Term.elabType t
+        | none => pure (mkConst ``IO.Error)
+      for (callee, calleeE) in finCallChecks do
+        unless ← Lean.Meta.isDefEq callerE calleeE do
+          let callerS ← Lean.Meta.ppExpr callerE
+          let calleeS ← Lean.Meta.ppExpr calleeE
+          throwError s!"async: finalizer in `async def` `{n.getId}` awaits machine `{callee}` with a different raise type: the enclosing declaration raises `{callerS}` while the callee raises `{calleeS}` — a finalizer shares the enclosing machine family's raise type and a differing raise type is refused"
   let initScope : List (Name × Bind) := threadedInfo.map (fun (x, ty) => (x, .threaded ty))
   let s0fields := threadedInfo.map (fun (x, ty) => (x, ty))
   let order ← match callbackOrder? cbNames cbRefs with
@@ -2803,6 +3129,33 @@ elab_rules : command
       let boundStr := if mergeBound == 0 then "unbounded" else toString mergeBound
       let policyLine := s!"async-inlining|kind=policy|decl={declDisplay}|node={nodeStr}|decision={decision}|reason={reason}|bound={boundStr}|merge={statesCount}"
       Lean.logInfo m!"{policyLine}"
+  -- Compile the finalizer family, when present, as its own direct-continuation machine family. It is
+  -- always kept (never inlined by callback policy) and is emitted before the enclosing declarations.
+  let finStates? : Option (List GenState) ← match finBody? with
+    | none => pure none
+    | some fb =>
+      let doneDirectTy ← `(Unit → IO Unit)
+      let failDirectTy ← `($raiseTy → IO Unit)
+      let finThreadedInfo :=
+        finCaptures ++ [(doneName, doneDirectTy), (failName, failDirectTy), (abortName, abortTy)]
+      let finCtx : Ctx :=
+        { name := declId ++ `finally, conn := c.getId, pinnedBody := ctx.pinnedBody,
+          done := some doneName, fail := some failName, direct := true,
+          threaded := finThreadedInfo.map (·.1),
+          paramTys := finThreadedInfo,
+          env := ctx.env, ns := curNs, raiseTy := raiseTy, parent := declId,
+          callbacks := cbSigs, callbackBodies := cbBodies, inlineCallbacks := [],
+          wrapParams := false, paramFields := finCaptures, paramAliases := paramAliases,
+          pruneDead := pruneDeadCaptures, mayRecurse := hasRecurse fb,
+          alwaysThreaded := [doneName, failName, abortName] }
+      let finInitScope := finThreadedInfo.map (fun (x, ty) => (x, .threaded ty))
+      let finS0 := finThreadedInfo.map (fun (x, ty) => (x, ty))
+      let act : CompileM Unit := do
+        let bodyT ← compileBody finCtx fb finInitScope
+        let bodyT' ← wrapStateBody finCtx finS0 bodyT
+        addState { idx := 0, fields := finS0, body := bodyT' }
+      let ((), (_finN, finStatesRev, _finK)) ← Lean.Elab.liftMacroM (act.run (1, [], 0))
+      pure (some finStatesRev.reverse)
   let parentReach := inlineReachable inlineDecided cbBodies parentItems
   let parentCtx : Ctx := { ctx with
     paramTys := threadedInfo ++ aliasParamEntries paramAliases authoredInfo
@@ -2860,6 +3213,39 @@ elab_rules : command
         ($(mkIdent failName) : $failDirectTy) ($(mkIdent abortName) : $abortTy) : IO Unit :=
       $cbStepn $(mkIdent c.getId) $cbS0App)
     Lean.Elab.Command.elabCommand cbRunCmd
+  -- Emit the finalizer family before the enclosing declarations, in the style of a kept callback family:
+  -- captures in authored order, then the direct done/fail/abort continuations.
+  if let some finStates := finStates? then
+    let finFull := declId ++ `finally
+    let finSn := mkIdent ((finFull ++ `St).eraseMacroScopes)
+    let finStepn := mkIdent ((finFull ++ `step).eraseMacroScopes)
+    let finRunn := mkIdent ((finFull ++ `run).eraseMacroScopes)
+    let finCtors ← finStates.toArray.mapM (fun st => do
+      let binders ← st.fields.toArray.mapM (fun (f, ty) => `(bracketedBinder| ($(mkIdent f) : $ty)))
+      `(Lean.Parser.Command.ctor| | $(stLocalName st.idx):ident $binders*))
+    let finIndCmd ← `($[$vis?:visibility]? inductive $finSn:ident where
+      $[$finCtors]*)
+    Lean.Elab.Command.elabCommand finIndCmd
+    let finAlts ← finStates.toArray.mapM (fun st => do
+      let pats := st.fields.toArray.map (fun (f, _) => (mkIdent f : Term))
+      let cn := stLocalName st.idx
+      let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
+      `(matchAltExpr| | $patTerm => $(st.body)))
+    let finStepCmd ← `($[$vis?:visibility]? partial def $finStepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) : $finSn → IO Unit :=
+      fun st => match st with
+        $finAlts:matchAlt*)
+    Lean.Elab.Command.elabCommand finStepCmd
+    let finCapBinders ← finCaptures.toArray.mapM (fun (x, t) => `(bracketedBinder| ($(mkIdent x) : $t)))
+    let finDoneTy ← `(Unit → IO Unit)
+    let finFailTy ← `($raiseTy → IO Unit)
+    let finCapArgs := finCaptures.toArray.map (fun (x, _) => (mkIdent x : Term))
+    let finS0App ← `($(stIdent finFull 0) $finCapArgs* $(mkIdent doneName) $(mkIdent failName) $(mkIdent abortName))
+    let finRunCmd ← `($[$vis?:visibility]? def $finRunn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $finCapBinders* ($(mkIdent doneName) : $finDoneTy)
+        ($(mkIdent failName) : $finFailTy) ($(mkIdent abortName) : $abortTy) : IO Unit :=
+      $finStepn $(mkIdent c.getId) $finS0App)
+    Lean.Elab.Command.elabCommand finRunCmd
   let ctors ← allStates.toArray.mapM (fun st => do
     let binders ← st.fields.toArray.mapM (fun (f, ty) => `(bracketedBinder| ($(mkIdent f) : $ty)))
     `(Lean.Parser.Command.ctor| | $(stLocalName st.idx):ident $binders*))
@@ -2883,21 +3269,58 @@ elab_rules : command
   let abortId := mkIdent abortName
   let s0BaseArgs : List Term := authored.map (fun x => (mkIdent x : Term)) ++ [(doneId : Term)]
   let unscoped : Term ← `(LeanIn.Async.AbortDestination.unscoped)
-  let publicS0Args : Array Term := (s0BaseArgs ++ [unscoped]).toArray
-  let publicS0 ← `($(stIdent n.getId 0) $publicS0Args*)
-  let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-      ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
-    $stepn $(mkIdent c.getId) $publicS0)
-  Lean.Elab.Command.elabCommand runCmd
-  -- The generated internal runner carrying the caller's abort destination; the public `run` above seeds
-  -- the default unscoped destination.
+  let authoredArgs := authored.toArray.map (fun x => (mkIdent x : Term))
   let runWithAbortn := mkIdent ((n.getId ++ `runWithAbort).eraseMacroScopes)
-  let withAbortS0Args : Array Term := (s0BaseArgs ++ [(abortId : Term)]).toArray
-  let withAbortS0 ← `($(stIdent n.getId 0) $withAbortS0Args*)
-  let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-      ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
-    $stepn $(mkIdent c.getId) $withAbortS0)
-  Lean.Elab.Command.elabCommand runWithAbortCmd
+  -- Wrapper terms used only when a finalizer exists; names avoid every authored/body identifier.
+  let wrapperTaken : List Name := taken ++ [doneName, abortName, failName]
+  let wBodyDone := freshSyntheticName wrapperTaken "__asyncBodyDone"
+  let wBodyAbort := freshSyntheticName wrapperTaken "__asyncBodyAbort"
+  let wFinDone := freshSyntheticName wrapperTaken "__asyncFinDone"
+  let wFinFail := freshSyntheticName wrapperTaken "__asyncFinFail"
+  let wFinAbort := freshSyntheticName wrapperTaken "__asyncFinAbort"
+  let bodyDoneId := mkIdent wBodyDone
+  let bodyAbortId := mkIdent wBodyAbort
+  let finDoneId := mkIdent wFinDone
+  let finFailId := mkIdent wFinFail
+  let finAbortId := mkIdent wFinAbort
+  let bodyStartArgs : Array Term :=
+    authoredArgs ++ [(bodyDoneId : Term), (bodyAbortId : Term)]
+  let bodyStartCall ← `($stepn $(mkIdent c.getId) ($(stIdent n.getId 0) $bodyStartArgs*))
+  let bodyLambda ← `(fun ($bodyDoneId : LeanIn.Async.CompletionOf $raiseTy $res)
+      ($bodyAbortId : $abortTy) => $bodyStartCall)
+  let finTarget := mkIdent ((declId ++ `finally ++ `run).eraseMacroScopes)
+  let finCapArgsFor := finCaptures.toArray.map (fun (x, _) => (mkIdent x : Term))
+  let finLambda ← `(fun ($finDoneId : Unit → IO Unit) ($finFailId : $raiseTy → IO Unit)
+      ($finAbortId : $abortTy) =>
+    $finTarget $(mkIdent c.getId) $finCapArgsFor* $finDoneId $finFailId $finAbortId)
+  if let some _ := finStates? then
+    -- With a finalizer, `runWithAbort` wraps body/fail/abort through `finallyDirect`; public `run` seeds
+    -- the unscoped destination by calling it.
+    let directBody ← `(LeanIn.Async.finallyDirect $bodyLambda $finLambda $doneId $abortId)
+    let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
+      $directBody)
+    Lean.Elab.Command.elabCommand runWithAbortCmd
+    let publicCall ← `($runWithAbortn $(mkIdent c.getId) $authoredArgs* $doneId $unscoped)
+    let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
+      $publicCall)
+    Lean.Elab.Command.elabCommand runCmd
+  else
+    let publicS0Args : Array Term := (s0BaseArgs ++ [unscoped]).toArray
+    let publicS0 ← `($(stIdent n.getId 0) $publicS0Args*)
+    let runCmd ← `($[$vis?:visibility]? def $runn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) : IO Unit :=
+      $stepn $(mkIdent c.getId) $publicS0)
+    Lean.Elab.Command.elabCommand runCmd
+    -- The generated internal runner carrying the caller's abort destination; the public `run` above seeds
+    -- the default unscoped destination.
+    let withAbortS0Args : Array Term := (s0BaseArgs ++ [(abortId : Term)]).toArray
+    let withAbortS0 ← `($(stIdent n.getId 0) $withAbortS0Args*)
+    let runWithAbortCmd ← `($[$vis?:visibility]? def $runWithAbortn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit :=
+      $stepn $(mkIdent c.getId) $withAbortS0)
+    Lean.Elab.Command.elabCommand runWithAbortCmd
   -- The generated internal spawn runners carrying the caller's abort destination: a compiled
   -- `spawn`/`spawnAwait` call targets these and passes the caller state's `__asyncAbort` as the final
   -- argument, so a child transport abort reaches the inherited destination directly. The public
@@ -2931,13 +3354,28 @@ elab_rules : command
     ($(mkIdent c.getId) : $cty) $binders* ($doneId : $doneTy) ($abortId : $abortTy) : IO Unit := $spawnAwaitWithAbortBody)
   Lean.Elab.Command.elabCommand spawnAwaitWithAbortCmd
   -- The authored entry declaration: ordinary parameters, a result, and compiler-owned completion.
-  let authoredArgs := authored.toArray.map (fun x => (mkIdent x : Term))
-  let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
-      ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
-    ⟨fun k ctx => $runn $(mkIdent c.getId) $authoredArgs*
-      ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
-        LeanIn.Async.CompletionOf $raiseTy $res)⟩)
-  Lean.Elab.Command.elabCommand publicCmd
+  if let some _ := finStates? then
+    let entryTaken : List Name :=
+      wrapperTaken ++ [wBodyDone, wBodyAbort, wFinDone, wFinFail, wFinAbort]
+    let wEntryK := freshSyntheticName entryTaken "k"
+    let wEntryCtx := freshSyntheticName (entryTaken ++ [wEntryK]) "ctx"
+    let kId := mkIdent wEntryK
+    let ctxId := mkIdent wEntryCtx
+    let entryCall ← if pinnedBody then
+      `(LeanIn.Async.finallyEntryPinned $(mkIdent c.getId) $bodyLambda $finLambda $kId $unscoped $ctxId)
+    else
+      `(LeanIn.Async.finallyEntry $bodyLambda $finLambda $kId $unscoped $ctxId)
+    let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
+      ⟨fun $kId $ctxId => $entryCall⟩)
+    Lean.Elab.Command.elabCommand publicCmd
+  else
+    let publicCmd ← `($[$vis?:visibility]? def $n:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+        ($(mkIdent c.getId) : $cty) $params* : LeanIn.Task.EAsync $raiseTy $res :=
+      ⟨fun k ctx => $runn $(mkIdent c.getId) $authoredArgs*
+        ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
+          LeanIn.Async.CompletionOf $raiseTy $res)⟩)
+    Lean.Elab.Command.elabCommand publicCmd
   if let some d := doc? then
     let declared := declaredName (← Lean.getEnv) (ctx.ns ++ n.getId)
     Lean.Elab.Command.liftTermElabM <| Lean.addDocString declared Syntax.missing d

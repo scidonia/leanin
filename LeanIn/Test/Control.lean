@@ -13969,6 +13969,513 @@ def machineInlining (args : List String) : IO UInt32 := do
   | [caseName, "--side", side] => miRunCase caseName side
   | _ => miRunUsage
 
+/-! ## Machine-bracket contracts (`--machine-bracket <case> --side <compiled|reference>`) -/
+
+/-- The raise vocabulary of the machine-bracket contract driver. -/
+inductive MbSessionError where
+  | bodyRefused
+  | teardownRefused
+  | sessionRefused
+
+instance : LeanIn.Runtime.IntoRaise MbSessionError where
+  ofIOError _ := .sessionRefused
+
+instance : LeanIn.Runtime.OutOfRaise MbSessionError where
+  toIOError
+    | .bodyRefused => .userError "MbSessionError.bodyRefused"
+    | .teardownRefused => .userError "MbSessionError.teardownRefused"
+    | .sessionRefused => .userError "MbSessionError.sessionRefused"
+
+/-- Render a typed machine-bracket failure for a driver diagnostic. -/
+def mbErrorName : MbSessionError → String
+  | .bodyRefused => "bodyRefused"
+  | .teardownRefused => "teardownRefused"
+  | .sessionRefused => "sessionRefused"
+
+/-- Render an IO error payload losslessly for the fixed `.userError` values the driver supplies. -/
+def mbIOErrorText : IO.Error → String
+  | .userError m => m
+  | e => toString e
+
+/-- Render a body outcome for a driver arm. -/
+def mbOutcomeText : Except MbSessionError Unit → String
+  | .ok () => "ok"
+  | .error e => "error:" ++ mbErrorName e
+
+/-- Render a cleanup-channel outcome for a driver arm. -/
+def mbCleanupText : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error e => "error:" ++ mbIOErrorText e
+
+/-- Which side of a machine-bracket pairing case to run. -/
+inductive MbPairSide where
+  | compiled
+  | reference
+  deriving BEq
+
+/-- Parse a `--side` value. -/
+def MbPairSide.parse? : String → Option MbPairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The in-process trace recorder shared by both sides: one `mcbracket-step` line per recorded
+label/value and one arm per line, then one `mcbracket-summary` line carrying the count. The side
+is never printed. -/
+structure MbRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace MbRecorder
+
+def new (caseName : String) : IO MbRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : MbRecorder) (label value : String) : IO Unit := do
+  IO.println s!"mcbracket-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : MbRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mcbracket-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end MbRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. -/
+def mbArm (rec : MbRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Scripted operation interface with a clean send and close; the abort arm substitutes a send refusal. -/
+private def mbOpsInterface : LeanIn.Async.Op.Interface :=
+  { readFn := fun _ _ resume => resume (some (.ok none))
+    sendFn := fun _ resume => resume (.ok ())
+    sendAllFn := fun _ resume => resume (.ok ())
+    closeFn := fun resume => resume true }
+
+/-- Scripted operation interface whose single send reports the transport abort reason. -/
+private def mbAbortOps : LeanIn.Async.Op.Interface :=
+  { readFn := fun _ _ resume => resume (some (.ok none))
+    sendFn := fun _ resume => resume (.error (.userError "body-abort"))
+    sendAllFn := fun _ resume => resume (.error (.userError "body-abort"))
+    closeFn := fun resume => resume true }
+
+/-- A gate operation that signals readiness once and then parks until its gate cell resolves. -/
+private def mbGateOp (ready cell : LeanIn.Task.Join Unit) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    let _ ← LeanIn.Task.Join.resolve ready ctx.resume ()
+    match ← LeanIn.Task.Join.value? cell with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady cell ctx k⟩
+
+/-- A gate that completes immediately, for bodies/finalizers that do not park. -/
+private def mbImmediateGate : LeanIn.Task.Async Unit := ⟨fun k ctx => k () ctx⟩
+
+/-- Driver-local public-API join await: a `Join` is not machine-awaitable, so a `Task.Async` parks on it. -/
+private def mbJoinAwait {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? j with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- Compiled bracket host: body records its arms, runs one of the scripted fail/abort/close-tail/cancel
+shapes, and declares one top-level finalizer recording its own arms and reproducing the configured typed
+failure. -/
+async def mbHost (c : LeanIn.Async.Op.Interface) (mode : String) (rec : MbRecorder)
+    (push : LeanIn.Task.Item → BaseIO Unit) (gate : LeanIn.Task.Async Unit) : Unit raises MbSessionError := do
+  finally
+    let _fs : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")))
+    if mode == "cancel-during-cleanup" then
+      let _g : Unit := await (LeanIn.Async.awaitOp push gate)
+      let _fe : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+      return ()
+    else
+      if mode == "finalizer-failure" || mode == "body-raise-finalizer-failure" ||
+          mode == "cancellation-finalizer-failure" || mode == "close-tail" then
+        let _fe : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "teardown")))
+        throw MbSessionError.teardownRefused
+      else
+        let _fe : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+        return ()
+  let _bs : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")))
+  if mode == "body-raise" || mode == "body-raise-finalizer-failure" then
+    let _be : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+    throw MbSessionError.bodyRefused
+  else
+    if mode == "body-abort" then
+      let _be : String := await (LeanIn.Async.awaitOp push
+        (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "abort")))
+      await (LeanIn.Async.Op.send c (ByteArray.mk #[1]))
+      return ()
+    else
+      if mode == "close-tail" then
+        let _be : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+        try
+          await (LeanIn.Async.Op.close c)
+          throw MbSessionError.bodyRefused
+        catch e =>
+          let _ce : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (mbArm rec "catch-fired" "yes")))
+          throw e
+      else
+        if mode == "cancellation" || mode == "cancellation-finalizer-failure" then
+          let _g : Unit := await (LeanIn.Async.awaitOp push gate)
+          return ()
+        else
+          let _be : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+          return ()
+
+/-- Hand-written reference CPS body over the same scripted arms. -/
+private def mbRefBody (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let _bs ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin"))
+  if mode == "body-raise" || mode == "body-raise-finalizer-failure" then
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work"))
+    throw MbSessionError.bodyRefused
+  else if mode == "body-abort" then
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "abort"))
+    pure ()
+  else
+    let _be ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work"))
+    pure ()
+
+/-- Hand-written reference CPS finalizer over the same scripted arms. -/
+private def mbRefFinalizer (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let _fs ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run"))
+  if mode == "finalizer-failure" || mode == "body-raise-finalizer-failure" then
+    let _fe ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "teardown"))
+    throw MbSessionError.teardownRefused
+  else
+    let _fe ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean"))
+    pure ()
+
+/-- Observe an EAsync result as a value so the reference bracket can run the finalizer after a body error. -/
+private def mbObserve {α : Type} (a : LeanIn.Task.EAsync MbSessionError α) :
+    LeanIn.Task.EAsync MbSessionError (Except MbSessionError α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+/-- Reference bracket CPS: run body observing its outcome, then finalizer, with the finalizer's typed
+failure winning over the body value or typed failure. -/
+private def mbRefBracket (mode : String) (rec : MbRecorder) : LeanIn.Task.EAsync MbSessionError Unit := do
+  let bodyOut ← mbObserve (mbRefBody mode rec)
+  let finOut ← mbObserve (mbRefFinalizer mode rec)
+  match finOut with
+  | .error e => throw e
+  | .ok () =>
+      match bodyOut with
+      | .ok v => pure v
+      | .error e => throw e
+
+/-- Reference cancellation CPS: the body parks on the gate and the hand-written finalizer runs through
+`Task.Async.«finally»`'s counted cleanup, recording its arms and (in the failure arm) throwing the same
+IO.Error the compiled typed failure maps to. -/
+private def mbRefCancelComp (mode : String) (rec : MbRecorder)
+    (gate : LeanIn.Task.Async Unit) :
+    LeanIn.Task.EAsync MbSessionError Unit :=
+  let body : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")).step
+      (fun _ ctx' => gate.step k ctx') ctx⟩
+  let finalizerFails := mode == "cancellation-finalizer-failure"
+  let fin : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")).step
+      (fun _ ctx' => do
+        if finalizerFails then
+          (LeanIn.Task.Async.ofIO (do
+            let _ ← mbArm rec "finalizer-effect" "teardown"
+            throw (.userError "MbSessionError.teardownRefused"))).step k ctx'
+        else
+          (LeanIn.Task.Async.ofIO (do
+            let _ ← mbArm rec "finalizer-effect" "clean"
+            pure ())).step k ctx') ctx⟩
+  let wrapped : LeanIn.Task.Async Unit := LeanIn.Task.Async.«finally» body fin
+  ⟨fun k ctx => wrapped.step (fun v ctx' => k (.ok v) ctx') ctx⟩
+
+/-- Run one ordinary paired case (success/body-raise/finalizer-failure/body-raise-finalizer-failure) or
+the compiled-only close-tail case on a fresh executor. -/
+private def mbRunNormal (caseName : String) (side : MbPairSide) (mode : String) : IO UInt32 := do
+  let rec ← MbRecorder.new caseName
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome : Except MbSessionError Unit ←
+    match side with
+    | .compiled => LeanIn.Runtime.run e (mbHost mbOpsInterface mode rec push mbImmediateGate)
+    | .reference => LeanIn.Runtime.run e (mbRefBracket mode rec)
+  rec.record "outcome" (mbOutcomeText outcome)
+  rec.finish
+  return 0
+
+/-- Run the paired body-abort case: the compiled side runs `runWithAbort` with a recording abort
+destination; the reference side runs the hand-written CPS body, finalizer and abort callback in the same
+order. -/
+private def mbRunAbort (side : MbPairSide) : IO UInt32 := do
+  let rec ← MbRecorder.new "body-abort"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    match side with
+    | .compiled =>
+        ⟨fun k ctx =>
+          (mbHost.runWithAbort mbAbortOps "body-abort" rec push mbImmediateGate)
+            ({ done := fun v => k (.ok v) ctx, fail := fun e => k (.error e) ctx } :
+                LeanIn.Async.CompletionOf MbSessionError Unit)
+            (fun reason => do
+              rec.record "abort-observed" (mbIOErrorText reason)
+              k (.ok ()) ctx)⟩
+    | .reference =>
+        ⟨fun k ctx =>
+          (mbRefBody "body-abort" rec).step (fun bodyOut ctx1 =>
+            (mbRefFinalizer "body-abort" rec).step (fun finOut ctx2 =>
+              match finOut with
+              | .error e => k (.error e) ctx2
+              | .ok () =>
+                  match bodyOut with
+                  | .ok () => do
+                      rec.record "abort-observed" "body-abort"
+                      k (.ok ()) ctx2
+                  | .error e => k (.error e) ctx2) ctx1) ctx⟩
+  let outcome ← LeanIn.Runtime.run e act
+  rec.record "outcome" (mbOutcomeText outcome)
+  rec.finish
+  return 0
+
+/-- Run the paired cancellation cases: spawn the child computation, wait until its body parks on the gate
+(registration has happened before the body's first step), cancel its token, then await and record the
+child cell outcome and the cleanup-result channel. -/
+private def mbRunCancelPaired (caseName mode : String) (side : MbPairSide) : IO UInt32 := do
+  let rec ← MbRecorder.new caseName
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let readyCell ← LeanIn.Task.Join.new (α := Unit)
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate := mbGateOp readyCell gateCell
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    match side with
+    | .compiled => mbHost mbOpsInterface mode rec push gate
+    | .reference => mbRefCancelComp mode rec gate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← mbJoinAwait readyCell
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only cancel-before-registration: cancel the child before its first step fires, so no finalizer
+is installed or run. -/
+private def mbRunCancelBeforeRegistration : IO UInt32 := do
+  let rec ← MbRecorder.new "cancel-before-registration"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    mbHost mbOpsInterface "cancel-before-registration" rec push mbImmediateGate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only cancel-during-cleanup: the ordinary completion claims the cleanup slot and the finalizer
+parks on its gate; cancellation arrives while it is parked, and releasing the gate lets the finalizer run
+its last arm exactly once before the cancelled cell settles. -/
+private def mbRunCancelDuringCleanup : IO UInt32 := do
+  let rec ← MbRecorder.new "cancel-during-cleanup"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let readyCell ← LeanIn.Task.Join.new (α := Unit)
+  let gateCell ← LeanIn.Task.Join.new (α := Unit)
+  let gate := mbGateOp readyCell gateCell
+  let childAct : LeanIn.Task.Async (Except MbSessionError Unit) :=
+    mbHost mbOpsInterface "cancel-during-cleanup" rec push gate
+  let driver : LeanIn.Task.Async Unit := do
+    let child ← LeanIn.Task.Async.spawn childAct
+    let _ ← mbJoinAwait readyCell
+    let _ ← LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Task.cancel child push (.error MbSessionError.sessionRefused))
+    let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve gateCell push ())
+    let cellVal ← mbJoinAwait child.cell
+    rec.record "child-outcome" (mbOutcomeText cellVal)
+    let cleanup ← LeanIn.Task.Task.awaitCleanup child
+    rec.record "cleanup-outcome" (mbCleanupText cleanup)
+    pure ()
+  let _ ← LeanIn.Runtime.run e driver
+  rec.finish
+  return 0
+
+/-- Compiled-only shared-route case: drive the generated entry directly on a synthetic context whose
+`resume` and `resumeShared` record distinct tags and fire the item. The finalizer dispatch must take the
+captured shared route. -/
+private def mbRunSharedRoute : IO UInt32 := do
+  let rec ← MbRecorder.new "shared-route"
+  let events ← IO.mkRef ([] : List String)
+  let mkPush (tag : String) : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← EIO.toBaseIO (show IO Unit from events.modify (fun xs => xs ++ [tag]))
+    let _ ← EIO.toBaseIO (show IO Unit from it.fire)
+    pure ()
+  let shared := mkPush "shared"
+  let localPush := mkPush "local"
+  let token ← LeanIn.Task.Cancel.new
+  let ctx : LeanIn.Task.Ctx :=
+    { (LeanIn.Task.Ctx.unbound token shared) with
+      resume := localPush, routeAt := fun _ => localPush, resumeShared := shared }
+  let act := mbHost mbOpsInterface "shared-route" rec shared mbImmediateGate
+  act.step (fun r _ => rec.record "outcome"
+    (match r with
+     | .ok () => "ok"
+     | .error e => "error:" ++ mbErrorName e)) ctx
+  let evs ← events.get
+  rec.record "route" (if evs == ["shared"] then "shared" else String.intercalate "," evs)
+  rec.finish
+  return 0
+
+/-- Compiled pinned-body host: body and finalizer record whether their post-await user effect runs on the
+connection owner lane passed as `ownerTid`. -/
+async def mbPinnedHost (c : LeanIn.Runtime.PinnedConn) (rec : MbRecorder)
+    (ownerTid : Nat) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  finally
+    let _fs : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-start" "run")))
+    let _ft : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (do
+        let tid ← IO.getTID
+        rec.record "finalizer-on-owner" (if tid.toNat == ownerTid then "yes" else "no")
+        pure "checked")))
+    let _fe : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mbArm rec "finalizer-effect" "clean")))
+    return ()
+  let _bs : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-start" "begin")))
+  let _bt : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (do
+      let tid ← IO.getTID
+      rec.record "body-on-owner" (if tid.toNat == ownerTid then "yes" else "no")
+      pure "checked")))
+  let _be : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mbArm rec "body-effect" "work")))
+  return ()
+
+/-- Compiled-only pinned-owner case: one group route accepts one loopback connection; the handler places
+the pinned-body machine on worker 0 through `Pinned.placeOn`, and the body and finalizer report whether
+their user effects ran on the handler's owner thread. -/
+private def mbRunPinnedOwner : IO UInt32 := do
+  let rec ← MbRecorder.new "pinned-owner"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let push := LeanIn.Runtime.sharedPush e
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let handler : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    ownerIO pc (rec.record "owner-lane" "handler")
+    let res ← LeanIn.Runtime.Pinned.handle
+      (LeanIn.Runtime.Pinned.placeOn 0 .strict (mbPinnedHost pc rec ownerTid push))
+      (fun err => pure (.error err))
+    ownerIO pc (rec.record "outcome" (match res with
+      | .ok () => "ok"
+      | .error _ => "error"))
+    pure ()
+  let server ← IO.asTask (do
+    let (_, outcome) ← LeanIn.Runtime.serveGroupCarriers e hooks 1
+      (LeanIn.Runtime.loopback 0) (some 1) true
+      (fun addr _ => IO.Promise.resolve
+        (.ok addr : Except IO.Error Std.Net.SocketAddress) announced)
+      handler
+    match outcome with
+    | .ok () => pure ()
+    | .error err => throw err) _root_.Task.Priority.dedicated
+  let addr ← match ← IO.wait announced.result? with
+    | some (.ok a) => pure a
+    | some (.error err) => throw err
+    | none => throw (IO.userError "machine-bracket: pinned-owner route announced no address")
+  let client ← IO.asTask (do
+    Std.Async.Async.block do
+      let c ← Std.Async.TCP.Socket.Client.mk
+      c.connect addr
+      c.shutdown) _root_.Task.Priority.dedicated
+  let _ ← IO.wait server
+  let _ ← IO.wait client
+  rec.finish
+  return 0
+
+private def mbRunUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-bracket <case> --side <compiled|reference>"
+  (← IO.getStderr).flush
+  return 2
+
+/-- Controls mode `--machine-bracket <case> --side <compiled|reference>`: one compiled/reference paired
+lifecycle or cancellation case, or one compiled-only close-tail/shared-route/pinned-owner/cancellation
+capability case. Unknown, missing or unsupported arguments exit 2 with stderr and no trace stdout. -/
+def machineBracket (args : List String) : IO UInt32 := do
+  match args with
+  | [caseName, "--side", side] =>
+      let compiledOnly :=
+        ["close-tail", "shared-route", "pinned-owner",
+         "cancel-before-registration", "cancel-during-cleanup"].contains caseName
+      let paired :=
+        ["success", "body-raise", "body-abort", "finalizer-failure",
+         "body-raise-finalizer-failure", "cancellation",
+         "cancellation-finalizer-failure"].contains caseName
+      if !compiledOnly && !paired then mbRunUsage
+      else
+        match MbPairSide.parse? side with
+        | none => mbRunUsage
+        | some pairSide =>
+            if compiledOnly && pairSide == .reference then
+              mbRunUsage
+            else
+              try
+                match caseName with
+                | "success" => mbRunNormal "success" pairSide "success"
+                | "body-raise" => mbRunNormal "body-raise" pairSide "body-raise"
+                | "finalizer-failure" =>
+                    mbRunNormal "finalizer-failure" pairSide "finalizer-failure"
+                | "body-raise-finalizer-failure" =>
+                    mbRunNormal "body-raise-finalizer-failure" pairSide
+                      "body-raise-finalizer-failure"
+                | "body-abort" => mbRunAbort pairSide
+                | "cancellation" => mbRunCancelPaired "cancellation" "cancellation" pairSide
+                | "cancellation-finalizer-failure" =>
+                    mbRunCancelPaired "cancellation-finalizer-failure"
+                      "cancellation-finalizer-failure" pairSide
+                | "close-tail" => mbRunNormal "close-tail" .compiled "close-tail"
+                | "shared-route" => mbRunSharedRoute
+                | "pinned-owner" => mbRunPinnedOwner
+                | "cancel-before-registration" => mbRunCancelBeforeRegistration
+                | "cancel-during-cleanup" => mbRunCancelDuringCleanup
+                | _ => mbRunUsage
+              catch e =>
+                IO.eprintln s!"machine-bracket setup failure: {e}"
+                (← IO.getStderr).flush
+                return 2
+  | _ => mbRunUsage
+
 /-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
 
 private def parkedLaneStage (caseId name : String) : IO Unit := do

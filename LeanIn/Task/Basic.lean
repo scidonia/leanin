@@ -1971,6 +1971,73 @@ def Task.onCancel {α : Type} (t : Task α) (cleanup : Async Unit) : Async Bool 
     | none   => k false ctx
     | some _ => k true ctx⟩
 
+private def finallyCore {α : Type} (body : Async α)
+    (start : (Except IO.Error Unit → IO Unit) → IO Unit) : Async α :=
+  ⟨fun k ctx => do
+    -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
+    -- that owns no queue, so its first item must not take this step's owner-only route.
+    let push := ctx.resumeShared
+    match ← Cancel.registerCleanup ctx.cancel start with
+    | none =>
+        start (fun _ => pure ())
+        body.step k ctx
+    | some id =>
+        body.step (fun r ctx' => do
+          match ← Cancel.beginOrdinaryCleanup ctx'.cancel id push with
+          | some h =>
+              (Async.await h).step
+                (fun cleanup ctx'' =>
+                  match cleanup with
+                  | .ok ()   => k r ctx''
+                  | .error e => throw e) ctx'
+          | none => k r ctx') ctx⟩
+
+/-- **Run a body under a counted-cleanup finalizer described as an explicit dispatch thunk.**
+
+`fin` receives the terminal `handoff` for the finalizer's outcome, the deferred context of the finalizer's own
+steps (carrying a fresh cleanup token with the step-failure handler) and that fresh token. It is called in the
+finalizer's first item, dispatched on the captured shared route, exactly as `Async.«finally»` dispatches its
+finalizer. `handoff` is called at most once effectively: the first call records the finalizer's outcome and
+publishes it; a later call is ignored, while a throw after the handoff is the terminal publication's failure and
+rethrows. A throw before the handoff is recorded by the cleanup token's step-failure handler as the finalizer's
+failure.
+
+Registration happens before the body's first step, so cancellation before registration runs no finalizer; from
+then on the token's counted-cleanup protocol owns it and runs it exactly once. Ordinary completion claims the
+slot with `Cancel.beginOrdinaryCleanup` and awaits its cell; a finalizer failure is rethrown after the await
+rather than hidden by the body's value. A refused registration starts the finalizer with no settlement to report
+to and runs the body directly, matching the `none` branch of `Async.«finally»`.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def Async.finallyWith {α : Type} (body : Async α)
+    (fin : (handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit) : Async α :=
+  ⟨fun k ctx => do
+    let push := ctx.resumeShared
+    let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+      -- The finalizer's steps share one terminal state: `none` is open, `some false` records a pre-handoff
+      -- failure, and `some true` records that the finalizer handed its outcome over. One critical section makes
+      -- the first state transition win, so a losing failure cannot account the slot twice; a throw after handoff
+      -- — the publication's, not the finalizer's — is rethrown unchanged. These closures are built first because
+      -- the token's step-failure handler captures them.
+      let terminal ← Std.Mutex.new (none : Option Bool)
+      let decided : IO (Option Bool) := terminal.atomically do return (← get)
+      -- `true` when this call moved the state, `false` when the handoff or an earlier failure already had.
+      let decide : Bool → IO Bool := fun outcome =>
+        terminal.atomically do
+          match ← get with
+          | none => set (some outcome); return true
+          | some _ => return false
+      -- A failure that loses to an earlier failure leaves the slot to that first one; a throw that loses to the
+      -- handoff is past it and rethrows.
+      let fresh ← Cancel.freshCleanup (fun e => do
+        if ← decide false then complete (.error e)
+        else if (← decided) == some true then throw e)
+      let handoff : Except IO.Error Unit → IO Unit := fun r => do
+        if ← decide true then complete r
+      let ctx' := { ctx with cancel := fresh }
+      let item := Item.ofDeferred ctx' (fun c' => fin handoff c' fresh)
+      push item
+    (finallyCore body start).step k ctx⟩
+
 /-- **Run a finalizer when the body finishes, on either settlement route, and hand the body's outcome on.**
 
 The registration is made in the wrapper's first step, on the wrapper's own token (`ctx.cancel`), before the
@@ -2006,50 +2073,8 @@ A registration refused because the token already settled starts the finalizer wi
 and then runs the body — the `none` case of `Pinned.finally` as well.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.«finally» {α : Type} (body : Async α) (fin : Async Unit) : Async α :=
-  ⟨fun k ctx => do
-    -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
-    -- that owns no queue, so its first item must not take this step's owner-only route.
-    let push := ctx.resumeShared
-    let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
-      -- The finalizer's steps share one terminal state: `none` is open, `some false` records a pre-handoff
-      -- failure, and `some true` records that the finalizer handed its outcome over. One critical section makes
-      -- the first state transition win, so a losing failure cannot account the slot twice; a throw after handoff
-      -- — the publication's, not the finalizer's — is rethrown unchanged. These closures are built first because
-      -- the token's step-failure handler captures them.
-      let terminal ← Std.Mutex.new (none : Option Bool)
-      let decided : IO (Option Bool) := terminal.atomically do return (← get)
-      -- `true` when this call moved the state, `false` when the handoff or an earlier failure already had.
-      let decide : Bool → IO Bool := fun outcome =>
-        terminal.atomically do
-          match ← get with
-          | none => set (some outcome); return true
-          | some _ => return false
-      -- A failure that loses to an earlier failure leaves the slot to that first one; a throw that loses to the
-      -- handoff is past it and rethrows.
-      let fresh ← Cancel.freshCleanup (fun e => do
-        if ← decide false then complete (.error e)
-        else if (← decided) == some true then throw e)
-      -- The finalizer's fresh token reaches the steps it enqueues and normal `Task.Async.await`/sync-channel
-      -- resumptions that preserve the waiting context. `Task.awaitCleanup` instead resumes through
-      -- `Cancel.pollCleanup` with no item token, so this handler does not catch a failure on that route.
-      let item := Item.ofDeferred { ctx with cancel := fresh } (fun c' =>
-        fin.step (fun r _ => do
-          if ← decide true then complete (.ok r)) c')
-      push item
-    match ← Cancel.registerCleanup ctx.cancel start with
-    | none =>
-        start (fun _ => pure ())
-        body.step k ctx
-    | some id =>
-        body.step (fun r ctx' => do
-          match ← Cancel.beginOrdinaryCleanup ctx'.cancel id push with
-          | some h =>
-              (Async.await h).step
-                (fun cleanup ctx'' =>
-                  match cleanup with
-                  | .ok ()   => k r ctx''
-                  | .error e => throw e) ctx'
-          | none => k r ctx') ctx⟩
+  Async.finallyWith body fun handoff ctx _ =>
+    fin.step (fun r _ => handoff (.ok r)) ctx
 
 /-- **The first of several handles to become ready.**
 
