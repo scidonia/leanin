@@ -502,13 +502,13 @@ ppllock|case=owner-push|mutexHeld=1|attempts=0|completedWhileHeld=1|done=1
 ppllock|case=empty-take|mutexHeld=1|attempts=0|completedWhileHeld=1|done=1
 ```
 
-The first row is the owner push. Before the second row, the item that push placed is taken and the cell depth is
-confirmed zero — the owner FIFO, the inbound foreign queue and the owner-only foreign backlog are empty — and
-only then does the test-owned producer reacquire the submission mutex, so the `empty-take` row really is the
-owner take with no foreign submission pending. `mutexHeld = 1` is the staged premise — the holder was observed
-to hold the submission mutex while the operation ran — so a row with `mutexHeld = 0` staged nothing and is a
-setup failure (exit `2`). Then `attempts = 0` says the owner operation never attempted that mutex, and
-`completedWhileHeld = 1` says it completed
+The first row is the owner push. Before the second row, the item that push placed is taken and the cell is
+confirmed empty — depth 0 across the private lane, the inbound foreign submission queue and the owner-only
+foreign backlog — and only then does the test-owned producer reacquire the submission mutex, so the
+`empty-take` row really is the owner take with no foreign submission pending. `mutexHeld = 1` is the staged
+premise — the holder was observed to hold the submission mutex while the operation ran — so a row with
+`mutexHeld = 0` staged nothing and is a setup failure (exit `2`). Then `attempts = 0` says the owner operation
+never attempted that mutex, and `completedWhileHeld = 1` says it completed
 anyway: owner work neither waits for nor excludes the foreign submission path. The probe releases the holder if an
 operation does attempt the mutex, so the run cannot hang; that outcome is an attempt count above zero with
 `completedWhileHeld = 0`, and it is the scenario's own failure (exit `1`). Nothing here is timed: the attempt
