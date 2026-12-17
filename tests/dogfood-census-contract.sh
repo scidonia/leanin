@@ -5,6 +5,8 @@
 #       recorded in the TCP client contract page. See tests/dogfood-census-contract.md.
 # DC3 — the migrated TcpClient programs carry authored machine-form declarations, their plain-def forms are
 #       absent, and the retained per-file marker arm equals its pinned values. See tests/dogfood-census-contract.md.
+# DC4 — the migrated StreamContract programs carry authored machine-form declarations, their plain-def forms
+#       are absent, and the retained per-file marker arm equals its pinned values. See tests/dogfood-census-contract.md.
 #
 # A pure text scan over LeanIn/Exe/*.lean, LeanIn/Test/*.lean, tests/*.lean and tests/*.sh under LC_ALL=C.
 # Four per-marker line counts (grep -c, summed):
@@ -17,6 +19,7 @@
 #   nix develop -c bash tests/dogfood-census-contract.sh DC1
 #   nix develop -c bash tests/dogfood-census-contract.sh DC2
 #   nix develop -c bash tests/dogfood-census-contract.sh DC3
+#   nix develop -c bash tests/dogfood-census-contract.sh DC4
 #
 # Exit 0 when every pinned value, declaration-form assertion, absence assertion, retirement-content check and
 # affirmative control holds; exit 1 when the selected scenario's own Then fails (a divergence is reported with
@@ -50,9 +53,9 @@ assertion_failed() {
 
 scenario="${1:-}"
 case "$scenario" in
-  DC1|DC2|DC3) ;;
+  DC1|DC2|DC3|DC4) ;;
   *)
-    setup_error "usage: $0 DC1|DC2|DC3"
+    setup_error "usage: $0 DC1|DC2|DC3|DC4"
     ;;
 esac
 
@@ -459,6 +462,216 @@ if [ "$scenario" = DC3 ]; then
   exit 0
 fi
 
+if [ "$scenario" = DC4 ]; then
+  # DC4 — migrated StreamContract machine-form declarations, plain-def absence, and per-file marker arm.
+  # Marker patterns, declaration patterns and synthetic strings are assembled from split fragments so this
+  # fixture's own bytes carry none of the scanned patterns contiguously.
+  m1_pat="$(printf '\342\237\250')fun"
+  m2_pat="$(printf '\\.')step "
+  m3a_pat=': (LeanIn\.)?Task\.EAsync'
+  m3b_pat=': (LeanIn\.)?Task\.Async'
+
+  dc4_target="LeanIn/Exe/StreamContract.lean"
+  dc4_control="LeanIn/Test/Control.lean"
+  dc4_echo="LeanIn/Exe/DefuncEcho.lean"
+  for file in "$dc4_target" "$dc4_control" "$dc4_echo"; do
+    [ -r "$file" ] || setup_error "DC4 scan file is missing or unreadable: $file"
+  done
+
+  dc4_names=(fakeCloseRefusedProgram fakeProgram runTcpProgram)
+
+  dc4_scan() { # <extended:0|1> <pattern> <file>; sets dc4_out and dc4_status
+    local ext="$1" pat="$2" file="$3"
+    if [ "$ext" = 1 ]; then
+      dc4_out="$(grep -nHE -e "$pat" -- "$file")"
+    else
+      dc4_out="$(grep -nH -e "$pat" -- "$file")"
+    fi
+    dc4_status=$?
+  }
+
+  dc4_count_lines() { # <string>
+    if [ -z "$1" ]; then
+      printf '0'
+    else
+      printf '%s\n' "$1" | wc -l | tr -d ' '
+    fi
+  }
+
+  dc4_hit_lines() { # <string>
+    if [ -n "$1" ]; then
+      printf '%s\n' "$1" | cut -d: -f1,2
+    fi
+  }
+
+  dc4_marker_count() { # <extended:0|1> <pattern> <file>; sets dc4_marker_out/dc4_marker_status
+    local ext="$1" pat="$2" file="$3"
+    if [ "$ext" = 1 ]; then
+      dc4_marker_out="$(grep -cE -e "$pat" -- "$file")"
+    else
+      dc4_marker_out="$(grep -c -e "$pat" -- "$file")"
+    fi
+    dc4_marker_status=$?
+  }
+
+  dc4_require_marker_read() { # <label> <value> <status>
+    if [ "$3" -gt 1 ]; then
+      setup_error "DC4 detector failed to read $1 (grep status $3)"
+    fi
+    case "$2" in
+      '' | *[!0-9]*)
+        setup_error "DC4 detector returned a non-numeric count for $1: '$2'"
+        ;;
+    esac
+  }
+
+  dc4_synth_matches() { # <extended:0|1> <pattern> <text>
+    local ext="$1" pat="$2" text="$3"
+    if [ "$ext" = 1 ]; then
+      grep -qE -e "$pat" <<< "$text"
+    else
+      grep -q -e "$pat" <<< "$text"
+    fi
+  }
+
+  dc4_require_hit() { # <label> <extended:0|1> <pattern> <text>
+    if ! dc4_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC4 detector-validity control failed: $1 was not flagged"
+    fi
+  }
+
+  dc4_require_nohit() { # <label> <extended:0|1> <pattern> <text>
+    if dc4_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC4 detector-validity control failed: $1 was flagged"
+    fi
+  }
+
+  # --- Same-run affirmative and synthetic detector-validity controls, before assertions -----------------
+  pat_async_control="^private[[:space:]]+async[[:space:]]+def[[:space:]]+miTwoWrapperHost([^A-Za-z0-9_]|\$)"
+  dc4_scan 1 "$pat_async_control" "$dc4_control"
+  if [ "$dc4_status" -gt 1 ]; then
+    setup_error "DC4 affirmative control detector failed to read $dc4_control (grep status $dc4_status)"
+  fi
+  ctrl_async_count="$(dc4_count_lines "$dc4_out")"
+  if [ "$ctrl_async_count" -lt 1 ]; then
+    setup_error "DC4 affirmative control failed: async-def detector found no miTwoWrapperHost hit in $dc4_control"
+  fi
+
+  pat_plain_control="^private[[:space:]]+def[[:space:]]+runTcpRecv([^A-Za-z0-9_]|\$)"
+  dc4_scan 1 "$pat_plain_control" "$dc4_target"
+  if [ "$dc4_status" -gt 1 ]; then
+    setup_error "DC4 affirmative control detector failed to read $dc4_target (grep status $dc4_status)"
+  fi
+  ctrl_plain_count="$(dc4_count_lines "$dc4_out")"
+  if [ "$ctrl_plain_count" -lt 1 ]; then
+    setup_error "DC4 affirmative control failed: plain-def detector found no runTcpRecv hit in $dc4_target"
+  fi
+
+  dc4_marker_count 0 "$m1_pat" "$dc4_control"
+  dc4_require_marker_read "$dc4_control M1" "$dc4_marker_out" "$dc4_marker_status"
+  if [ "$dc4_marker_out" != 48 ]; then
+    setup_error "DC4 marker affirmative control failed: $dc4_control M1 found=$dc4_marker_out expected=48"
+  fi
+
+  echo_line="$(sed -n '113p' "$dc4_echo")"
+  if ! grep -qE -e "$m3a_pat" <<< "$echo_line" || ! grep -qF -e 'cpsEcho' <<< "$echo_line"; then
+    setup_error "DC4 marker affirmative control failed: $dc4_echo:113 does not match M3a and name cpsEcho"
+  fi
+
+  syn_m1_hit="let f := ""$(printf '\342\237\250')fun"" x => x"
+  syn_m1_benign="fun ""k ctx =>"
+  syn_m2_hit="a.st""ep k ctx"
+  syn_m2_benign="a.st""epX k ctx"
+  syn_m3a_hit="let x : ""LeanIn.Ta""sk.EAs""ync IO.Error Unit"
+  syn_m3a_benign="let x : Ex""cept LeanIn.Net.Error Unit"
+  syn_m3b_hit="let x : ""LeanIn.Ta""sk.As""ync Unit"
+  syn_m3b_benign="async de""f x"
+  syn_async_run="private ""async def ""runTcpProgram (u : Unit)"
+  syn_plain_run="private ""def runTcpProgram (port : UInt16)"
+  syn_async_run_bare="private ""async def ""runTcpProgram"
+  syn_m3a_prog="let prog : ""LeanIn.Ta""sk.EAs""ync IO.Error Unit"
+  syn_m3a_prog_benign="let prog : Ex""cept LeanIn.Net.Error Unit"
+
+  syn_async_run_pat="^private[[:space:]]+async[[:space:]]+def[[:space:]]+runTcpProgram([^A-Za-z0-9_]|\$)"
+  syn_plain_run_pat="^private[[:space:]]+def[[:space:]]+runTcpProgram([^A-Za-z0-9_]|\$)"
+
+  dc4_require_hit "synthetic M1 near-miss" 0 "$m1_pat" "$syn_m1_hit"
+  dc4_require_nohit "synthetic M1 benign" 0 "$m1_pat" "$syn_m1_benign"
+  dc4_require_hit "synthetic M2 near-miss" 1 "$m2_pat" "$syn_m2_hit"
+  dc4_require_nohit "synthetic M2 benign" 1 "$m2_pat" "$syn_m2_benign"
+  dc4_require_hit "synthetic M3a near-miss" 1 "$m3a_pat" "$syn_m3a_hit"
+  dc4_require_nohit "synthetic M3a benign" 1 "$m3a_pat" "$syn_m3a_benign"
+  dc4_require_hit "synthetic M3b near-miss" 1 "$m3b_pat" "$syn_m3b_hit"
+  dc4_require_nohit "synthetic M3b benign" 1 "$m3b_pat" "$syn_m3b_benign"
+  dc4_require_hit "synthetic async declaration" 1 "$syn_async_run_pat" "$syn_async_run"
+  dc4_require_nohit "synthetic async detector on plain declaration" 1 "$syn_async_run_pat" "$syn_plain_run"
+  dc4_require_hit "synthetic plain declaration" 1 "$syn_plain_run_pat" "$syn_plain_run"
+  dc4_require_nohit "synthetic plain detector on async declaration" 1 "$syn_plain_run_pat" "$syn_async_run_bare"
+  dc4_require_hit "synthetic M3a program declaration" 1 "$m3a_pat" "$syn_m3a_prog"
+  dc4_require_nohit "synthetic benign program declaration" 1 "$m3a_pat" "$syn_m3a_prog_benign"
+
+  # --- DC4 Then assertions: machine declarations, plain-def absence, retained marker arm ----------------
+  failures=()
+
+  for name in "${dc4_names[@]}"; do
+    pat_async="^private[[:space:]]+async[[:space:]]+def[[:space:]]+${name}([^A-Za-z0-9_]|\$)"
+    dc4_scan 1 "$pat_async" "$dc4_target"
+    if [ "$dc4_status" -gt 1 ]; then
+      setup_error "DC4 detector failed to read $dc4_target (grep status $dc4_status)"
+    fi
+    found="$(dc4_count_lines "$dc4_out")"
+    if [ "$found" != 1 ]; then
+      failures+=("assertion 1: name=$name found=$found expected=1")
+      while IFS= read -r hit; do
+        [ -n "$hit" ] && failures+=("  hit: $hit")
+      done <<< "$(dc4_hit_lines "$dc4_out")"
+    fi
+  done
+
+  for name in "${dc4_names[@]}"; do
+    pat_plain="^private[[:space:]]+def[[:space:]]+${name}([^A-Za-z0-9_]|\$)"
+    dc4_scan 1 "$pat_plain" "$dc4_target"
+    if [ "$dc4_status" -gt 1 ]; then
+      setup_error "DC4 detector failed to read $dc4_target (grep status $dc4_status)"
+    fi
+    found="$(dc4_count_lines "$dc4_out")"
+    if [ "$found" != 0 ]; then
+      failures+=("assertion 2: name=$name found=$found expected=0")
+      while IFS= read -r hit; do
+        [ -n "$hit" ] && failures+=("  hit: $hit")
+      done <<< "$(dc4_hit_lines "$dc4_out")"
+    fi
+  done
+
+  dc4_marker_count 0 "$m1_pat" "$dc4_target"
+  dc4_require_marker_read "$dc4_target M1" "$dc4_marker_out" "$dc4_marker_status"
+  if [ "$dc4_marker_out" != 3 ]; then
+    failures+=("assertion 3: $dc4_target marker M1: found=$dc4_marker_out expected=3")
+  fi
+  dc4_marker_count 1 "$m2_pat" "$dc4_target"
+  dc4_require_marker_read "$dc4_target M2" "$dc4_marker_out" "$dc4_marker_status"
+  if [ "$dc4_marker_out" != 3 ]; then
+    failures+=("assertion 3: $dc4_target marker M2: found=$dc4_marker_out expected=3")
+  fi
+  dc4_marker_count 1 "$m3a_pat" "$dc4_target"
+  dc4_require_marker_read "$dc4_target M3a" "$dc4_marker_out" "$dc4_marker_status"
+  if [ "$dc4_marker_out" != 13 ]; then
+    failures+=("assertion 3: $dc4_target marker M3a: found=$dc4_marker_out expected=13")
+  fi
+  dc4_marker_count 1 "$m3b_pat" "$dc4_target"
+  dc4_require_marker_read "$dc4_target M3b" "$dc4_marker_out" "$dc4_marker_status"
+  if [ "$dc4_marker_out" != 1 ]; then
+    failures+=("assertion 3: $dc4_target marker M3b: found=$dc4_marker_out expected=1")
+  fi
+
+  if [ "${#failures[@]}" -ne 0 ]; then
+    assertion_failed "${failures[@]}"
+  fi
+
+  printf 'dc4 ok: StreamContract machine declarations 3/3, plain-def absence 3/3, marker arm 3/3/13/1; controls hold\n'
+  exit 0
+fi
+
 # Constructed so this fixture's own bytes under tests/*.sh carry none of the four marker patterns.
 m1_pat="$(printf '\342\237\250')fun"
 m2_pat="$(printf '\\.')step "
@@ -592,7 +805,7 @@ fi
 # --- Pinned totals -----------------------------------------------------------------------------------------
 check_equal "total M1" "$total_m1" 142
 check_equal "total M2" "$total_m2" 134
-check_equal "total M3a" "$total_m3a" 521
+check_equal "total M3a" "$total_m3a" 518
 check_equal "total M3b" "$total_m3b" 261
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
