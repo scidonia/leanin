@@ -652,6 +652,11 @@ private structure Parked where
   /-- The route a deferred resolution item hands the cell's waiters to, read at the index the owner's carrier
   fires it with: that worker's own queue. Unused by an ordinary (non-deferred) entry. -/
   route : Nat → Task.Item → BaseIO Unit
+  /-- Whether this parked operation arrived through a route that pins its completion to the owning carrier
+  loop's own thread. Set for a parked accept from a group listener (`.reuseport`/`.handoff`), whose abort
+  would push through the owner-only pinned verb; `Runtime.Io.stop` refuses that abort while the owning
+  executor has not begun stopping. -/
+  pinnedRoute : Bool := false
 
 /-- One waiter for a child process's termination: the registering computation's context, the route its
 completion delivers through, and the continuation to run with the terminal result. On an unpinned child the
@@ -825,6 +830,10 @@ private structure Table where
   operation on the loop: a group closes its acceptors while the connections they already accepted keep
   using the same table. -/
   acceptStopped : Bool := false
+  /-- A non-exclusive group listener (`.reuseport` or `.handoff`) is bound on this table. The listener
+  pins its accepted connections' completions to the owning carrier loop's thread, so `Runtime.Io.stop`
+  refuses to stop this table while the owning executor has not begun stopping. -/
+  pinnedListener : Bool := false
   /-- An operational accept failure that arrived with no accept parked to fail. It is held here until the
   next accept claims it, so a failure is never dropped just because the acceptor was between calls. A
   deliberate stop is not retained: `acceptStopped` is a shutdown, not a failure. -/
@@ -2156,6 +2165,12 @@ structure CarrierLoop where
   native wake only ends the loop's own poll; an owner parked in the executor's condition variable needs this
   second wake. -/
   private ownerWake : Std.Mutex (Option (BaseIO Unit))
+  /-- The owning executor's stop read, or `none` before the runtime installs one. `Runtime.Io.stop`
+  consults it before retiring a carrier loop's table: a loop whose owner reports it is not stopping and
+  whose table still carries an active pinned-group listener or a parked pinned-group accept is refused,
+  because aborting that accept would push through the owner-only pinned route from a foreign thread. Loops
+  created outside the carrier-start path (`runFresh`/`runOn`/`withCarrierLoop`) install no read. -/
+  private ownerStopping : Std.Mutex (Option (IO Bool))
   /-- Foreign accept registrations posted to this loop. The owner drains it before its drive's idle test, so
   the claim and the owner's obligation to poll the listener are one ordered step on the owner's thread.
   Newest first: a registration is a prepend, and both the drive's drain and teardown's cleanup reverse once,
@@ -2192,14 +2207,15 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
   let wheelDomain ← Std.Mutex.new ({} : WheelDomain)
   let readGate ← Std.Mutex.new true
   let ownerWake ← Std.Mutex.new (none : Option (BaseIO Unit))
+  let ownerStopping ← Std.Mutex.new (none : Option (IO Bool))
   let acceptQueue ← Std.Mutex.new (some [] : Option (List AcceptReg))
   let nativeFreeGate ← Std.Mutex.new (none : Option (Except IO.Error Unit))
   let nativeFreeCv ← Std.Condvar.new
   let rehomeDeliveryGate ← Std.Mutex.new ({} : RehomeDeliveryGateState)
   let rehomeDeliveryCv ← Std.Condvar.new
   return ⟨handle, ownerRef, tableRef, stallRef, timerPending, wheel, timerNextId, signalWaiter,
-    signalWaiterOutcome, connectNext, polls, wheelDomain, readGate, ownerWake, acceptQueue,
-    nativeFreeGate, nativeFreeCv, rehomeDeliveryGate, rehomeDeliveryCv⟩
+    signalWaiterOutcome, connectNext, polls, wheelDomain, readGate, ownerWake, ownerStopping,
+    acceptQueue, nativeFreeGate, nativeFreeCv, rehomeDeliveryGate, rehomeDeliveryCv⟩
 
 /-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
 carrier thread runs; that thread runs its start hook, records its own id, and only then records itself with
@@ -2300,6 +2316,18 @@ supported consumer-facing API; its shape carries no downstream stability guarant
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def CarrierLoop.installOwnerWake (l : CarrierLoop) (wake : BaseIO Unit) : IO Unit :=
   l.ownerWake.atomically do set (some wake)
+
+/-- **Install the owning executor's stop read for this loop.** The carrier-start path installs it where it
+creates the loop for a known executor; re-installing replaces it. `Runtime.Io.stop` evaluates it before
+retiring a carrier loop's table, so a loop whose owning executor has not begun stopping refuses the stop when
+its table still carries an active pinned-group listener or parked pinned accept — the supported order stops
+the executor first. A loop with no installed read is not treated as executor-owned by that preflight.
+
+This is an internal runtime implementation helper — the owner-stopping bridge `Runtime.Basic` installs into —
+not supported consumer-facing API; its shape carries no downstream stability guarantee.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
+def CarrierLoop.installOwnerStopping (l : CarrierLoop) (stopping : IO Bool) : IO Unit :=
+  l.ownerStopping.atomically do set (some stopping)
 
 /-- **End both polls an idle owner of this loop can be sitting in**: the loop's own native poll and, when the
 runtime installed it, the executor park that the native wake does not reach. This is deliberately separate from
@@ -2464,6 +2492,16 @@ def stoppedLoopMessage : String :=
 
 /-- The `IO.Error` form of `stoppedLoopMessage`, so every stopped-loop refusal site reports the same failure. -/
 def stoppedLoopError : IO.Error := .userError stoppedLoopMessage
+
+/-- **The refusal `Runtime.Io.stop` reports for a wrong pinned-group teardown order.** An executor-owned
+carrier loop that still has an active pinned-group listener or parked pinned-group accept reports the
+attempted operation, the observed state, and the supported order: stop the owning executor first, then the
+I/O loop. -/
+def stopPinnedGroupOrderMessage : String := "Runtime.Io.stop: an executor-owned carrier loop still has an active pinned-group listener or parked pinned-group accept and its owning executor has not stopped; stop the owning executor first with Sched.Executor.stop (or Carriers.stop), then call Runtime.Io.stop; pinned-group teardown order: executor.stop then Io.stop"
+
+/-- The `IO.Error` form of `stopPinnedGroupOrderMessage`, so every wrong-order refusal reports the same
+catchable failure. -/
+def stopPinnedGroupOrderError : IO.Error := .userError stopPinnedGroupOrderMessage
 
 /-- Whether `e` is the dead-loop refusal. The runtime has no closed constructor on `IO.Error`, so the fixed
 message above is the identity a transport classifies on. -/
@@ -3677,7 +3715,7 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
       | [] =>
         let entry : Parked :=
           { conn := 0, op := .accept, ticket := ticket, cell := cell, push := push,
-            route := fun _ it => push it }
+            route := fun _ it => push it, pinnedRoute := li.route.pinsOwner }
         set { t with parked := t.parked ++ [entry] }
         return .ok none
 
@@ -5621,6 +5659,32 @@ private def abortAllAfterGuard (table? : Option (Std.Mutex Table)) : IO Unit := 
         else
           p.settle (.error (.userError "Io: the loop aborted an operation that was parked"))
 
+/-- **Refuse a pinned-group teardown taken in the wrong order.** Snapshots the registered carrier loops under
+the registry lock, then for each loop whose installed owning-executor read is `false` checks its table under
+the table lock for an active pinned-group listener or a parked pinned accept (`!stopped && !acceptStopped`);
+the executor predicate is evaluated outside the table lock. Any match throws `stopPinnedGroupOrderError`
+before `Runtime.Io.stop` mutates anything. A loop with no installed read is not treated as executor-owned. -/
+private def guardStopTeardownOrder : IO Unit := do
+  let loops ← carrierLoops.atomically do
+    return (← get).byHandle.map (fun p => p.2)
+  for l in loops do
+    let stopping? ← l.ownerStopping.atomically do pure (← get)
+    match stopping? with
+    | none => pure ()
+    | some stopping =>
+        if ← stopping then
+          pure ()
+        else
+          match ← l.tableRef.get with
+          | none => pure ()
+          | some table =>
+              let active ← table.atomically do
+                let t ← get
+                pure (!t.stopped && !t.acceptStopped &&
+                  (t.pinnedListener || t.parked.any (fun x => x.op == .accept && x.pinnedRoute)))
+              if active then
+                throw stopPinnedGroupOrderError
+
 /-- **Abort everything waiting, without stopping the loop**: guard the default loop's table against pending
 spawns or live children under the same lock a spawn submission checks before insertion, publish it stopped,
 fail parked operations, and retire queued and wheeled timers (running each cancellation continuation). A
@@ -5633,17 +5697,27 @@ def abortAll : IO Unit := do
   if let some table := table? then guardAndStopTable table
   abortAllAfterGuard table?
 
-/-- **Stop the running loop**: guard the default loop's table against pending spawns or live children under
-the same lock a spawn submission checks before insertion, publish it stopped, abort parked work and timers
-(`abortAll`), abort what is waiting on every registered carrier loop (`CarrierLoop.abortAll`), ask the shim to
-stop, and drain the loop. Each table's guard refuses on its own table alone: a refused table is left unstopped
-so the caller can kill or await the child and retry, while a stage that already ran — the default context's
-guard and abort before a carrier loop's guard refuses — has already taken effect. The abort is separate so a
-deadline can settle waiters while the loop is still usable by the cleanup
-that follows: a connection body's close is an ordinary submission. Each carrier loop is aborted, not stopped:
-its timers live on its own wheel, and the loop stays registered and usable for cleanup after the abort.
+/-- **Stop the running loop**: preflight the pinned-group teardown order, then guard the default loop's table
+against pending spawns or live children under the same lock a spawn submission checks before insertion, publish
+it stopped, abort parked work and timers (`abortAll`), abort what is waiting on every registered carrier loop
+(`CarrierLoop.abortAll`), ask the shim to stop, and drain the loop. Each table's guard refuses on its own table
+alone: a refused table is left unstopped so the caller can kill or await the child and retry, while a stage
+that already ran — the default context's guard and abort before a carrier loop's guard refuses — has already
+taken effect. The abort is separate so a deadline can settle waiters while the loop is still usable by the
+cleanup that follows: a connection body's close is an ordinary submission. Each carrier loop is aborted, not
+stopped: its timers live on its own wheel, and the loop stays registered and usable for cleanup after the
+abort.
+
+Before any mutation, the preflight refuses with `stopPinnedGroupOrderError` when an executor-owned carrier
+loop whose installed owner-stopping read is `false` still has an active pinned-group listener or a parked
+pinned-group accept: aborting that accept from a foreign thread would push through the owner-only pinned
+route, so the supported order is `Sched.Executor.stop` (or `Carriers.stop`) first, then `Runtime.Io.stop`.
+A refusal mutates nothing — no table guard or abort, no timer or parked settlement, no carrier abort, no
+native stop — so the caller can stop the executor and retry. A live carrier loop with no pinned-group
+listener or parked pinned accept is unaffected.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def stop : IO Unit := do
+  guardStopTeardownOrder
   -- The default context keeps the same live-child rule as a carrier loop: refuse before `abortAll` or the
   -- native stop, with the child's pid visible in the error, and leave kill and wait usable for the retry; a
   -- childless table is published stopped under the same lock that admits a spawn.
@@ -6868,6 +6942,9 @@ def startGroupListener (addr : Std.Net.SocketAddress) (forceHandoff : Bool := fa
       match owner with
       | none => throw (IO.userError "Io.startGroupListener: the carrier loop has no owner to drive the listener")
       | some tid =>
+          table.atomically do
+            let t ← get
+            set { t with pinnedListener := true }
           listenerLoopRef.atomically do set (some (l.nativeHandle, tid) : Option (UInt64 × Nat))
           return Listener.ofImpl
             ⟨listenerAddress bound.toUInt16, table, l.nativeHandle, route, some tid, worker⟩
@@ -6912,6 +6989,9 @@ def Listener.joinGroup (source : Listener) (worker : Nat := 0) : IO Listener := 
       match owner with
       | none => throw (IO.userError "Io.Listener.joinGroup: the carrier loop has no owner to drive the listener")
       | some tid =>
+          table.atomically do
+            let t ← get
+            set { t with pinnedListener := true }
           return Listener.ofImpl
             ⟨listenerAddress port, table, l.nativeHandle, route, some tid, worker⟩
 
