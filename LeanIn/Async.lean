@@ -133,14 +133,21 @@ wheel entry exactly once, whether before or after the fire, and setting the `can
 already-taken fire inert). A deadline race `await (LeanIn.Runtime.timeoutRaw push clock d body)` bounds a
 Tier-1 body — a machine call, a spawn-await, an `awaitOp`/channel operation, a `sleepRaw`, or a
 `RawCell.await` — against the deadline through one first-wins cell: a body win reads `some v` and retires the
-timer's wheel entry eagerly (both arrival orders converge on one fire-or-retire outcome), a deadline win reads
-`none` while the loser settles via its own path with nothing withdrawn; a bound result is typed `Option α`
+timer's wheel entry eagerly (both arrival orders converge on one fire-or-retire outcome), a deadline win reads `none` while the loser settles via its own path with nothing withdrawn; a bound result is typed `Option α`
 with `α` from the body's mapping (`Option (Except ε R)` for a machine call or spawn-await, `Option Unit` for a
 sleep, the op's result type for a channel operation, the cell's element for a join) and an ascription still
 wins. Bodies whose suspend policy is value-shaping (`recvRaw`, `sendRaw`/`sendAllRaw`, the `Op.*` forms) are
 refused with the effect named — stage the suspension's result in a `RawCell` and race it against a `timerRaw`
 arm instead, or spawn a runner machine that performs the suspension under its full policy and resolves a
-staged cell. An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
+staged cell. A compiled machine whose carried connection parameter's declared type resolves to the public opaque
+`LeanIn.Runtime.PinnedConn` is a **pinned-body machine**: its op-route awaits, spawn joins and spawn-awaits
+lower through the connection route `(LeanIn.Runtime.PinnedConn.route c)` (`awaitOp`, `commitStart`,
+`commitStart2`) instead of the plain `Machine.awaitOp`, `RawCell.await` and `spawnAwaitWithAbort` forms. Each
+helper registers a closed settlement item under the connection owner's stop capability before starting,
+commits the caller's continuation through that registration onto the connection owner lane, and drops a
+refused commit so no caller code runs on the completing carrier; internal delivery work, child steps and child
+completion callbacks may run on the completing carrier. Non-pinned machines emit the base lowering unchanged.
+An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
 machine entry name `Foo c args` remains unclassified. Field types are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
@@ -210,7 +217,11 @@ computation that ignores its stop handle.
 The computation runs with an **empty ambient `Local`**. A machine body has no firing context of its own, so a
 request id, deadline or trace a caller installed on the computation that started the machine is not visible
 inside the operation. An operation that needs one takes it as a parameter, which is also how the transport
-operations take their stop handle.
+operations take their stop handle. A compiled pinned-body machine — its carried connection parameter's declared
+type resolving to `LeanIn.Runtime.PinnedConn` — does not lower to this function: its op-route awaits lower
+through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
+owner-lane context and commits the caller's continuation onto the connection owner lane. Non-pinned compiled
+machines and direct callers keep this function's context: ownerless, empty `Local`, and the source push.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
@@ -282,6 +293,16 @@ private meta def spawnAwaitResultTypeOf? (env : Environment) (decl : Name) : Opt
     else mkPrivateName env (machineName ++ `spawn)
   let some exTy := spawnResultTypeOf? env spawnDecl | none
   exTy.getAppArgs[1]?
+
+/-- Whether `cty` — the declared type of a declaration's carried connection parameter — elaborates to
+`LeanIn.Runtime.PinnedConn` up to definitional equality, so an abbreviation or an opened name resolves to it.
+A type that fails to elaborate or is not definitionally `PinnedConn` falls back to non-pinned. -/
+private meta def isPinnedConnType (cty : Term) : Lean.Elab.Command.CommandElabM Bool := do
+  try
+    Lean.Elab.Command.liftTermElabM do
+      let ty ← Lean.Elab.Term.elabType cty
+      Lean.Meta.isDefEq ty (Lean.mkConst ``LeanIn.Runtime.PinnedConn)
+  catch _ => pure false
 
 /-- Internal term syntax the machine compiler emits for a spawn's cell element type: the elaborator reads
 `Except ε R` from the spawn declaration's own `IO (RawCell (Except ε R))` type in the environment, so the
@@ -602,6 +623,7 @@ private structure InlineRet where
 private structure Ctx where
   name : Name
   conn : Name
+  pinnedBody : Bool := false       -- the carried connection parameter's declared type is `LeanIn.Runtime.PinnedConn`
   done : Option Name := none       -- the generated completion parameter, when the declaration has a result
   fail : Option Name := none       -- direct fail continuation of a callback machine (`__asyncFail`)
   direct : Bool := false           -- callback family: direct continuations, no `CompletionOf` cell
@@ -1824,17 +1846,40 @@ private meta def timeoutStartTerm (ctx : Ctx) (body : Eff) : MacroM Term := do
     let argTs := args.toArray
     let elem ← `(Except $(ctx.raiseTy) $res)
     let abortId := mkIdent asyncAbortField
-    `(fun (k : $elem → IO Unit) => $(mkIdent withAbort) $push $argTs*
+    if ctx.pinnedBody then
+      let cId := mkIdent ctx.conn
+      `(fun (k : $elem → IO Unit) =>
+        (LeanIn.Runtime.PinnedConn.route $cId).commitStart2 $abortId
+          (fun __asyncDoneK __asyncFailK =>
+            $(mkIdent withAbort) $push $argTs*
+              ({ done := __asyncDoneK, fail := __asyncFailK } :
+                LeanIn.Async.CompletionOf $(ctx.raiseTy) $res)
+              $abortId)
+          (fun v => k (.ok v)) (fun e => k (.error e)))
+    else
+      `(fun (k : $elem → IO Unit) => $(mkIdent withAbort) $push $argTs*
       ({ done := fun v => k (.ok v), fail := fun e => k (.error e) } :
         LeanIn.Async.CompletionOf $(ctx.raiseTy) $res)
       $abortId)
   | .awaitOp push op | .chanRecvOp push op _ | .chanSendOp push op =>
     let fail ← ioFailTerm ctx
-    `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
+    if ctx.pinnedBody then
+      let abortId := mkIdent asyncAbortField
+      let cId := mkIdent ctx.conn
+      `(fun k => (LeanIn.Runtime.PinnedConn.route $cId).awaitOp $push $op k $fail $abortId)
+    else
+      `(fun k => LeanIn.Async.Machine.awaitOp $push $op k $fail)
   | .sleep sched d =>
     `(fun (k : Unit → IO Unit) => LeanIn.Runtime.Io.sleepRaw $sched $d (k ()))
   | .join h =>
-    `(fun k => LeanIn.Runtime.RawCell.await $h k)
+    if ctx.pinnedBody then
+      let abortId := mkIdent asyncAbortField
+      let cId := mkIdent ctx.conn
+      `(fun k =>
+        (LeanIn.Runtime.PinnedConn.route $cId).commitStart $abortId
+          (LeanIn.Runtime.RawCell.await $h) k)
+    else
+      `(fun k => LeanIn.Runtime.RawCell.await $h k)
   | _ => Macro.throwError "async: internal: the `timeout` body is not Tier-1"
 
 /-- The suspension for one effect, with continuation `cont`. A source ascription (`let x : T := await …`)
@@ -1894,11 +1939,18 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
   | .awaitOp push op | .chanRecvOp push op _ | .chanSendOp push op =>
     -- No cell and no carrier hop of the generator's own: the backend's `Awaitable` instance starts the
     -- computation as one step and resumes this machine's continuation with its result, or the machine's
-    -- failure channel for a step that throws.
+    -- failure channel for a step that throws. A pinned-body machine uses the pinned route helper instead,
+    -- which builds the operation context from its bound owner-lane context and commits the continuation onto
+    -- the connection owner lane.
     let bv := bnd.getD `v
     let k ← annot bv
     let fail ← ioFailTerm ctx
-    `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
+    if ctx.pinnedBody then
+      let abortId := mkIdent asyncAbortField
+      let cId := mkIdent ctx.conn
+      `((LeanIn.Runtime.PinnedConn.route $cId).awaitOp $push $op $k $fail $abortId)
+    else
+      `(LeanIn.Async.Machine.awaitOp $push $op $k $fail)
   | .runMachine fn args =>
     -- Callback-style path left unchanged: a tagged generated `run` ends in `CompletionOf` (classified
     -- as `runMachineResult`), so a callback-shaped `run` keeps its plain continuation argument.
@@ -1920,14 +1972,26 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     -- the child's terminal step calls it inline on its completing thread — the parent suspends here and
     -- nothing returns a handle. The fail slot is the caller's fail routing, one raise type per family.
     -- The child starts through the generated with-abort runner with the caller's destination appended.
+    -- A pinned-body machine wraps the child completion so both its done and typed-fail continuations commit
+    -- onto the connection owner lane, while the child's inherited abort destination stays unchanged.
     let bv := bnd.getD `v
     let argTs := args.toArray
     let k ← annot bv
     let fail ← typedFailTerm ctx
     let abortId := mkIdent asyncAbortField
-    `($(mkIdent withAbort) $push $argTs*
-      ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _)
-      $abortId)
+    if ctx.pinnedBody then
+      let cId := mkIdent ctx.conn
+      `((LeanIn.Runtime.PinnedConn.route $cId).commitStart2 $abortId
+        (fun __asyncDoneK __asyncFailK =>
+          $(mkIdent withAbort) $push $argTs*
+            ({ done := __asyncDoneK, fail := __asyncFailK } :
+              LeanIn.Async.CompletionOf $(ctx.raiseTy) _)
+            $abortId)
+        $k $fail)
+    else
+      `($(mkIdent withAbort) $push $argTs*
+        ({ done := $k, fail := $fail } : LeanIn.Async.CompletionOf $(ctx.raiseTy) _)
+        $abortId)
   | .callback cb _ captures =>
     -- A declared callback invoked machine-to-machine: the callback's direct-continuation entry receives
     -- the caller's continuation, its fail channel, and the current values of the captured parameters —
@@ -1954,9 +2018,18 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
     | none =>
       `($(mkIdent withAbort) $push $argTs* $abortId >>= fun _ => $cont)
   | .join h =>
+    -- A pinned-body machine commits the join's continuation onto the connection owner lane; the raw cell
+    -- await is the start form, so an already-ready cell queues its continuation there too and a refused
+    -- commit runs no caller code.
     let bv := bnd.getD `v
     let k ← annot bv
-    `(LeanIn.Runtime.RawCell.await $h $k)
+    if ctx.pinnedBody then
+      let abortId := mkIdent asyncAbortField
+      let cId := mkIdent ctx.conn
+      `((LeanIn.Runtime.PinnedConn.route $cId).commitStart $abortId
+        (LeanIn.Runtime.RawCell.await $h) $k)
+    else
+      `(LeanIn.Runtime.RawCell.await $h $k)
   | .newCell =>
     match bnd with
     | some bv =>
@@ -2609,7 +2682,9 @@ elab_rules : command
       (parentItems.flatMap itemIdents) ++
       (cbDecls.flatMap fun cb => syntaxIdents cb.resTy.raw ++ cb.body.flatMap itemIdents)
   let (paramAliases, _) := chooseParamAliases taken authoredInfo
-  let ctx : Ctx := { name := n.getId, conn := c.getId, done := some doneName, threaded := threaded,
+  let pinnedBody ← isPinnedConnType cty
+  let ctx : Ctx := { name := n.getId, conn := c.getId, pinnedBody := pinnedBody, done := some doneName,
+                     threaded := threaded,
                      paramTys := threadedInfo, env := ← Lean.getEnv, ns := curNs,
                      raiseTy := raiseTy, parent := declId, callbacks := cbSigs,
                      callbackBodies := cbBodies, paramAliases := paramAliases,
@@ -2674,7 +2749,8 @@ elab_rules : command
     let cbThreadedInfo :=
       sig.captures ++ [(doneName, doneDirectTy), (failName, failDirectTy), (abortName, abortTy)]
     let reach := inlineReachable inlineDecided cbBodies cb.body
-    let cbCtx : Ctx := { name := cbFull, conn := c.getId, done := some doneName, fail := some failName,
+    let cbCtx : Ctx := { name := cbFull, conn := c.getId, pinnedBody := ctx.pinnedBody,
+                         done := some doneName, fail := some failName,
                          direct := true, threaded := cbThreadedInfo.map (·.1),
                          paramTys := cbThreadedInfo ++ aliasParamEntries paramAliases sig.captures,
                          env := ctx.env, ns := curNs, raiseTy := raiseTy, parent := declId,
