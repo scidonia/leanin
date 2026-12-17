@@ -675,6 +675,37 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "existing PinnedConn/executor and ParkedLane tests remain green"
       ],
       "commit": "runtime: integrate the lane handoff wake adapters and docs"
+    },
+    {
+      "id": "N216",
+      "title": "Native channel/mutex/semaphore cores (#216)",
+      "outcome": "A native C core implements the hot state and waiter storage for Task.Sync.Channel, Mutex and Semaphore with explicit Lean object ownership/mark_mt/destroy, release/acquire publication and wake/close/drain operations, while Lean wrappers preserve public signatures, typed outcomes, cancellation, close/drain and fairness/loss semantics; the fixed-worker benchmark shows measurable improvement on the channel/mutex/semaphore rows without regressing lifecycle or cancellation behavior, and trusted-base/primitive records document the native primitive and its limits.",
+      "dependsOn": [
+        "HCORE"
+      ],
+      "ownedPaths": [
+        "c/sync_core.c",
+        "LeanIn/Task/Sync.lean",
+        "lakefile.lean",
+        "tests/native-sync-contract.md",
+        "tests/native-sync-contract.sh",
+        "tests/native-sync/",
+        "docs/decisions.md",
+        "docs/primitive-theory.md",
+        "docs/proof-strategy.md"
+      ],
+      "overlap": "serialize",
+      "order": 7,
+      "overlapNote": "Follows HCORE for native ownership/slot conventions and lakefile registration; shares docs/decisions.md with I217 and serializes before it.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "fixed-worker channel/mutex/semaphore rows improve versus the b4c4a0a baseline without lifecycle or cancellation regressions",
+        "native hot-path lock, atomic waiter, close/drain and ownership/destroy behavior pinned by focused contracts and stress checks",
+        "existing Task.Sync, select and cancellation tests stay green with public signatures and typed semantics unchanged",
+        "docs/decisions.md, docs/primitive-theory.md and docs/proof-strategy.md record the native primitive, controls and limits"
+      ],
+      "commit": "runtime: add native channel, mutex and semaphore cores"
     }
   ]
 }
