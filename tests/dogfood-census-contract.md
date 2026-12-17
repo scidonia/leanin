@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 170 |
+| M1 | 172 |
 | M2 | 166 |
-| M3a | 579 |
-| M3b | 329 |
+| M3a | 616 |
+| M3b | 333 |
 
-Sum of the four marker-line counts: 1244.
+Sum of the four marker-line counts: 1287.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -51,7 +51,10 @@ lines (PerfDispatch/PerfBench/DefuncEcho and the merged benchmark fixture change
 merged collector totals M1 = 157, M2 = 166, M3a = 579, M3b = 291 (sum 1193). The M215 MPSC
 handoff/control fixture merge adds M1 +12 and M3b +38 across the new tests/mpsc-* fixtures, and the
 P217 pinned-await fixture adds one M1 marker line at tests/pinned-await-owner-contract.sh:309,
-giving the current merged totals M1 = 170, M2 = 166, M3a = 579, M3b = 329 (sum 1244, 179 scope files).
+giving the merged totals M1 = 170, M2 = 166, M3a = 579, M3b = 329 (sum 1244, 179 scope files).
+The B218 handoff/native-sync benchmark merge adds M1 +2, M3a +37 and M3b +4 across the new
+tests/lane-benchmark-contract.sh fixture, giving the current merged totals M1 = 172, M2 = 166,
+M3a = 616, M3b = 333 (sum 1287, 181 scope files).
 
 ### Re-pin (2026-12-17) — Item B migration final census
 
