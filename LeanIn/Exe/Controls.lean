@@ -13,7 +13,9 @@ public section
 
 /-- Entry point for the `controls` executable: `--pinned-lane-bench` runs the pinned lane's measurement
 driver (`nix develop -c lake exe controls --pinned-lane-bench`), `--self-stdio <id>` runs the self-stdio
-driver modes (`SS5`–`SS8`), `--vm-errors-raise-pair <case> --side <compiled|reference>` runs one
+driver modes (`SS5`–`SS8`), `--lane-handoff <case>` runs one public lane-handoff control case (or lists the
+cases when no case is given; records `record:lanehandoff|case=<case>|...`, exit 0 on success, 1 on a scenario
+assertion, 2 on setup error), `--vm-errors-raise-pair <case> --side <compiled|reference>` runs one
 raise-pair case, `--machine-composition <case> --side <compiled|reference>` runs one machine-composition
 case, `--machine-inlining <case> --side <compiled|reference>` runs one machine-inlining case,
 `--machine-bracket <case> --side <compiled|reference>` runs one machine-bracket compiled/reference
