@@ -182,6 +182,45 @@ and no automated benchmark cadence is introduced.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "R229 wiki identified AGENTS.md/README.md contract-test index gaps for the new handoff-hang-contract fixture",
+      "changes": [
+        {
+          "item": "R229",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/LaneHandoff",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "tests/handoff-hang-contract.md",
+            "tests/handoff-hang-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/LaneHandoff",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "tests/handoff-hang-contract.md",
+            "tests/handoff-hang-contract.sh",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -435,7 +474,9 @@ and no automated benchmark cadence is introduced.
         "LeanIn/Exe/PerfDispatch.lean",
         "bench/dispatch.sh",
         "tests/handoff-hang-contract.md",
-        "tests/handoff-hang-contract.sh"
+        "tests/handoff-hang-contract.sh",
+        "AGENTS.md",
+        "README.md"
       ],
       "overlap": "advisory",
       "order": 7,
@@ -453,7 +494,10 @@ and no automated benchmark cadence is introduced.
       "id": "C223",
       "title": "Compiled item guard covering raw IO step throws in spawned Task.Async children (#223)",
       "outcome": "A compiled item guard covers raw IO step throws from spawned Task.Async children so the child handle settles before the enclosing race/select returns, with no leaked child handle; normal/typed-failure/abort/cancellation paths stay green, and awaitability/trusted-base limits are documented.",
-      "dependsOn": ["M227", "R228"],
+      "dependsOn": [
+        "M227",
+        "R228"
+      ],
       "ownedPaths": [
         "LeanIn/Async.lean",
         "LeanIn/Async/Machine.lean",
@@ -486,7 +530,10 @@ and no automated benchmark cadence is introduced.
       "id": "C224",
       "title": "Machine-awaitable plain PinnedConn receive without Clock (#224)",
       "outcome": "A machine-awaitable plain PinnedConn receive (no Clock/deadline control) supports typed data/EOF/error and owner-lane delivery from compiled machine awaits; recvWith?/recv?/recvTimeout signatures and semantics stay unchanged; awaitability row and focused contracts are updated.",
-      "dependsOn": ["M227", "R228"],
+      "dependsOn": [
+        "M227",
+        "R228"
+      ],
       "ownedPaths": [
         "LeanIn/Runtime/Net.lean",
         "LeanIn/Runtime/Io.lean",
@@ -515,7 +562,10 @@ and no automated benchmark cadence is introduced.
       "id": "C225",
       "title": "Machine-awaitable bracket settlement (#225)",
       "outcome": "A spawned withSpawn/bracket task's settlement is machine-awaitable from compiled async def source, preserving cancellation/failure precedence and owner-lane delivery; machine-awaitable row/contracts and existing bracket/withSpawn contracts stay green.",
-      "dependsOn": ["M227", "R228"],
+      "dependsOn": [
+        "M227",
+        "R228"
+      ],
       "ownedPaths": [
         "LeanIn/Async.lean",
         "LeanIn/Async/Machine.lean",
@@ -548,7 +598,9 @@ and no automated benchmark cadence is introduced.
       "id": "C226",
       "title": "Machine-typed callback interface shape and guidance (#226)",
       "outcome": "A design/decision note in the machine spec or async guide states the endorsed machine-typed callback interface shape (or explicitly states that compiled callbacks inside async def are the local form and no cross-module interface exists), with limits and migration path; a focused contract is added if implemented.",
-      "dependsOn": ["M227"],
+      "dependsOn": [
+        "M227"
+      ],
       "ownedPaths": [
         "docs/design/12-machine-spec.md",
         "docs/async-guide.md",
@@ -569,7 +621,9 @@ and no automated benchmark cadence is introduced.
       "id": "B213F",
       "title": "Benchmark coverage limits follow-up: separate-host echo and PMU/software perfstat (#213)",
       "outcome": "The two recorded #213 limits are addressed as a follow-up benchmark pass: a true separate-host two-worker echo topology and a PMU-capable or software-only perfstat mode are measured and recorded with device/commit/load/limits; existing B213/B219 records remain historical and local rows stay marked indicative.",
-      "dependsOn": ["B222"],
+      "dependsOn": [
+        "B222"
+      ],
       "ownedPaths": [
         "bench/results",
         "docs/PERFORMANCE.md",
