@@ -177,3 +177,7 @@ lean_exe tracePair where
 lean_exe perfBench where
   root := `LeanIn.Exe.PerfBench
   moreLinkArgs := netuvLinkArgs
+
+lean_exe perfWorkloads where
+  root := `LeanIn.Exe.PerfWorkloads
+  moreLinkArgs := netuvLinkArgs
