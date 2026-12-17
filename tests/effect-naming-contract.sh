@@ -84,9 +84,10 @@ prepare_build() {
   local lane_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
   local spsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
   local sync_core_lib="$repo_root/.lake/build/lib/libsync_core.a"
+  local mpsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
   a4_loader_so="$tmp/lp.so"
-  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc sync_core >"$build_log" 2>&1; then
-    setup_error "LeanIn:static, netuv, pinned_cell, lane_handoff_common, lane_handoff_spsc or sync_core did not build" "$(tail -n 20 "$build_log")"
+  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc sync_core lane_handoff_mpsc >"$build_log" 2>&1; then
+    setup_error "LeanIn:static, netuv, pinned_cell, lane_handoff_common, lane_handoff_spsc, sync_core or lane_handoff_mpsc did not build" "$(tail -n 20 "$build_log")"
   fi
   [ -f "$leanin_lib" ] ||
     setup_error "missing library archive: $leanin_lib" "run: lake build LeanIn:static"
@@ -100,8 +101,10 @@ prepare_build() {
     setup_error "missing SPSC handoff shim archive: $spsc_handoff_lib" "run: lake build lane_handoff_spsc"
   [ -f "$sync_core_lib" ] ||
     setup_error "missing native sync core archive: $sync_core_lib" "run: lake build sync_core"
+  [ -f "$mpsc_handoff_lib" ] ||
+    setup_error "missing MPSC handoff shim archive: $mpsc_handoff_lib" "run: lake build lane_handoff_mpsc"
   if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" \
-      -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" "$spsc_handoff_lib" "$sync_core_lib" -luv -pthread \
+      -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" "$spsc_handoff_lib" "$sync_core_lib" "$mpsc_handoff_lib" -luv -pthread \
       >"$tmp/loader.log" 2>&1; then
     setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
   fi

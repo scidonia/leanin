@@ -263,6 +263,9 @@ fi
 build_library() {
   [ -n "$library_built" ] && return 0
   local targets=(LeanIn:static netuv pinned_cell lane_handoff_common)
+  if [ -f "$repo_root/c/sync_core.c" ]; then
+    targets+=(sync_core)
+  fi
   if [ -n "$candidate_present" ]; then
     targets+=(lane_handoff_mpsc)
   fi
@@ -907,15 +910,19 @@ build_caller() {
   if [ -n "$candidate_present" ]; then
     mpsc_link=(-llane_handoff_mpsc)
   fi
+  local -a sync_link=()
+  if [ -f "$repo_root/c/sync_core.c" ]; then
+    sync_link=(-lsync_core)
+  fi
   if [ "$use_probe" = yes ]; then
     build_probe
     bounded_build lake env leanc -o "$exe" "$c" "$tmp/mpscHandoffProbe.o" \
-      -L .lake/build/lib -lleanin_LeanIn "${mpsc_link[@]}" -llane_handoff_common -lpinned_cell -lnetuv -luv \
+      -L .lake/build/lib -lleanin_LeanIn "${mpsc_link[@]}" "${sync_link[@]}" -llane_handoff_common -lpinned_cell -lnetuv -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   else
     bounded_build lake env leanc -o "$exe" "$c" \
-      -L .lake/build/lib -lleanin_LeanIn "${mpsc_link[@]}" -llane_handoff_common -lpinned_cell -lnetuv -luv \
+      -L .lake/build/lib -lleanin_LeanIn "${mpsc_link[@]}" "${sync_link[@]}" -llane_handoff_common -lpinned_cell -lnetuv -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   fi

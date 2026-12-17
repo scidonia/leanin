@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 157 |
+| M1 | 169 |
 | M2 | 166 |
 | M3a | 579 |
-| M3b | 291 |
+| M3b | 329 |
 
-Sum of the four marker-line counts: 1193.
+Sum of the four marker-line counts: 1243.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -48,7 +48,9 @@ detector; DC1 remains the pin. The C212 carrier-snapshot contract shell adds one
 `tests/carrier-snapshot-contract.sh:420`, making the merged totals M1 = 154, M2 = 166, M3a = 560,
 M3b = 286 (sum 1166). The B213 benchmark-expansion merge adds further benchmark-only marker
 lines (PerfDispatch/PerfBench/DefuncEcho and the merged benchmark fixture changes), giving the
-merged collector totals M1 = 157, M2 = 166, M3a = 579, M3b = 291 (sum 1193).
+merged collector totals M1 = 157, M2 = 166, M3a = 579, M3b = 291 (sum 1193). The M215 MPSC
+handoff/control fixture merge adds M1 +12 and M3b +38 across the new tests/mpsc-* fixtures, giving
+the current merged totals M1 = 169, M2 = 166, M3a = 579, M3b = 329 (sum 1243, 178 scope files).
 
 ### Re-pin (2026-12-17) — Item B migration final census
 
@@ -722,7 +724,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 157`, `M2 = 166`, `M3a = 579`, `M3b = 291`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 169`, `M2 = 166`, `M3a = 579`, `M3b = 329`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
