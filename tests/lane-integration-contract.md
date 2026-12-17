@@ -60,7 +60,9 @@ nix develop -c bash tests/lane-integration-contract.sh LI2
 nix develop -c bash tests/lane-integration-contract.sh LI3
 nix develop -c bash tests/lane-integration-contract.sh LI4
 nix develop -c bash tests/lane-integration-contract.sh LI5
+nix develop -c bash tests/lane-integration-contract.sh LI8
 nix develop -c bash tests/lane-integration-contract.sh base
+
 ```
 
 The fixture builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`,
@@ -543,3 +545,159 @@ records before exiting 3:
   positive references to the handoff modules and `--parked-lane`, while the tracked base tree has zero matches for
   the new controls names, the 13 case names or the `record:lanehandoff|...` grammar. None of those existing
   surfaces is a `controls --lane-handoff` mode; no equivalent public CLI control exposure exists under another name.
+## LI8 — documentation pages expose lane handoffs, wake adapters, semantics and limits
+
+**Actor.** A documentation consumer reading the seven tracked Markdown files at the repository root — `docs/interface.md`,
+`docs/async-guide.md`, `docs/design/12-machine-spec.md`, `docs/design/00-glossary.md`, `docs/decisions.md`,
+`docs/primitive-theory.md` and `docs/proof-strategy.md` — through their headings, pipe tables, bold-led
+paragraphs/bullets and Markdown links. No source-code import, compilation, private field or external service is
+involved.
+
+**Boundary.** The public prose surface of exactly those seven documents: the awaitability table rows and
+`### Lane handoffs and wake adapters` section of `docs/interface.md`; the `### Lane handoffs and wake adapters` section of
+`docs/async-guide.md`; the `**Lane handoffs and wake adapters add no compiler form.**` paragraph of
+`docs/design/12-machine-spec.md`; the eight added rows of `docs/design/00-glossary.md`; decision `D37` and the
+modified `## Open` paragraph of `docs/decisions.md`; the atomics bullet and `## Lane-handoff native cores and wake
+adapters` section of `docs/primitive-theory.md`; the added trusted-base row, `(D37)` paragraph and not-proved bullet of
+`docs/proof-strategy.md`. Other docs are outside this scenario; a relative link from an added passage to another existing
+document resolves as a file-existence check only.
+
+**Given.** The seven documents are read as they stand. Markdown is parsed structurally: headings by exact trimmed
+heading text (a section ends at the next heading of the same or higher level), pipe tables by cell with rows keyed by
+the first cell, and paragraphs/bullets by their exact bold lead-in or opening label within the named section. Base
+`docs/interface.md` is read from `aacef84ce29578fe7bccf4a8ce2aa40e96882f10` into a temporary file; a missing or
+malformed subject document, a malformed table row/cell shape, a duplicate row key, an absent required table header, a
+temporary-copy mutation failure or a git base read failure is a setup error (exit 2). Negative near-miss controls
+mutate temporary copies under a `mktemp -d` workspace removed on exit; no production or documentation file is written.
+
+**When / Then.** All relations are bound inside their named row, section, paragraph or bullet:
+
+1. **`docs/interface.md` awaitability rows.** The 41 required fully qualified names appear exactly once in the
+   awaitability table with their declared class subsection, class cell and exact route cell: 3 `machine-op` rows
+   (`LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner`, `.offer`, `.offerControl`); 13 `io` rows (`ExternalWorker.attachWake`,
+   seven `LaneHandoff.Mpsc` rows, `MpscControl.turn`, three `SharedWake` rows, `WakeRegistration.close`); 1 `pinned`
+   row (`PinnedConn.attachWake`); 2 `task-op` rows (`ExternalWorker.spawn`, `LaneHandoff.WakeTarget.deliver`); 2
+   `driver` rows (`ExternalWorker.new`, `.shutdownAndWait`); and 20 `plumbing` rows (the `Mpsc` observations/operations,
+   `SpscConsumer.deliverWake`/`drain`, `SharedWake.ownerWorker?`, and `WakeRegistration.isClosed`/`matchesOwner`/
+   `ownerWorker?`/`routeKind`). Every base awaitability row name still appears exactly once with its base class
+   unchanged. The `#### machine-direct` row-name list in order equals the base list and contains none of the 41 new
+   names. Deleted/duplicated/misclassified rows, wrong route cells or preservation changes exit 1.
+2. **`docs/interface.md` `### Lane handoffs and wake adapters` section.** The exact level-3 heading exists once under
+   `## 4. Task layer`. Paragraph-bound relations cover the public re-export from `LeanIn/Runtime/Net.lean`, the absence
+   of any new monad or `machine-direct` compiler form, the unchanged `ParkedLane.Home`/`Task.Sync.Channel`, the common
+   `WakeTarget`/`SlotTable` core and fallback rules, the SPSC ring and MPSC queue/control turn semantics, the strict
+   owner wake route and registration vocabulary, the pinned/shared/external adapter bullets, the target-local queue and
+   nonblocking SPSC limits, and the typed refusal voices excluding new D35 table rows. Markdown links resolve from
+   `docs/`; `#awaitability-table` resolves to an existing heading; line anchors stay within target file bounds; and a
+   declaration-labelled anchor finds its named declaration token within ±20 lines.
+3. **`docs/async-guide.md` `### Lane handoffs and wake adapters` section.** The exact heading exists once. The
+   introduction, op-route code block (`LeanIn.Async.awaitOp push`), layout, owner-wake/adapter-crossing and
+   `**Limits, stated.**` paragraphs bind the handoff shapes, existing await route, `IO`/`BaseIO` operations, wake
+   adapter crossings and exact limits, including no external blocking SPSC consumer, target-local
+   `Std.Mutex`/`Std.Condvar` with unbounded shutdown on unquiesced work, sticky one-way `wakeFailed`, and the final
+   `These adapters make no claimed sub-microsecond dispatch or latency guarantee; no timing claim is made here.`
+   The `interface.md#awaitability-table` link resolves.
+4. **`docs/design/12-machine-spec.md` paragraph.** `**Lane handoffs and wake adapters add no compiler form.**` exists
+   in the await-delivery section once and binds the adapter names, `no classifier-recognized name, no new Awaitable
+   instance and no new awaitability class`, existing `awaitOp`/`Machine.awaitOp` route, `Pinned`-body operation,
+   strict owner push with no shared fallback and unchanged classifier groups. Its `../interface.md` heading anchors and
+   `../../LeanIn/...` declaration links resolve from `docs/design/`.
+5. **`docs/design/00-glossary.md` rows.** The eight required rows appear once each with their exact second-cell
+   symbol and summary relations: `Lane handoff`, `Wake target`, `Wake registration`, `Slot table`, `SPSC ring`,
+   `MPSC queue and control priority`, `Shared wake` and `External worker`. Every link in these rows resolves from
+   `docs/design/`, with declaration anchors within ±20 lines.
+6. **`docs/decisions.md` `D37` and `Open`.** The exact level-3 `D37 — Lane-handoff cores are native trusted state
+   machines behind private externs, with public adapters and controls exposing SPSC/MPSC without changing ParkedLane
+   or Channel.` heading exists once after `D36` and before `## Open`, and is the last `Dxx` heading before `## Open`.
+   Its `**What it decides.**`, `**HCORE common core (C1–C5).**`, `**SPSC lock-free hot path and explicit slow paths
+   (H1–H11).**`, `**MPSC bounded queue, independent control, strict owner target and control turn (MH1–MH6/MHB1,
+   MH7/MC1–MC5).**`, `**Public adapters and controls (LI1–LI5).**`, `**Trusted native rows (C11 atomics, eventfd,
+   pthread mutex, external class/refcount/mark_mt).**` and `**Limits.**` paragraphs bind their stated semantics,
+   evidence and limits. The `## Open` paragraph contains `D37 is this register's last entry`, records D37's limits,
+   and retains the D30 follow-up and D36 limits text.
+7. **`docs/primitive-theory.md` atomics bullet and section.** In section 6 the `- **Atomics.**` bullet carries
+   `**Current exceptions (D36, D37):**` and binds both exceptions behind private bindings with no Lean atomics
+   primitive or axiom. The `## Lane-handoff native cores and wake adapters` heading exists once; its introduction,
+   six `**Trusted external primitives and assumptions.**` bullets, `**Controls, and what they do not show.**`
+   paragraph and closing paragraph bind the C file roles, trusted native facts, evidence limits and unchanged
+   proof/TCB statement. The `proof-strategy.md` link resolves.
+8. **`docs/proof-strategy.md` trusted row, paragraph and not-proved bullet.** The trusted-base row beginning
+   `| **The lane-handoff native cores and wake adapters**` exists once with component, assumption and evidence cells
+   naming the native state machines, Lean `ExternalWorker` thread/queue, `C1–C5`, `H1–H11`, `MH1–MH6/MHB1`,
+   `MH7/MC1–MC5` and `LI1–LI5`, and no weak-memory or refinement proof. The `**The lane-handoff native cores and wake
+   adapters add one bounded trusted row (D37).**` paragraph and `- **Not** the native lane-handoff C state machines or
+   wake adapters:` bullet bind the same limits and `not proved or refined (D37)`; the existing D36 paragraph and D36
+   not-proved bullet remain byte-identical to base. The `primitive-theory.md` link resolves.
+9. **Cross-document checks.** The asserted-document set is exactly the seven paths above. The measured-number detector
+   matches the temporary positive control `p99=250ns` and finds zero matches over the added passages; malformed table
+   shape, missing docs, base snapshot failure or a mutation failure exit 2. Negative near-miss controls on temporary
+   copies verify rejection (exit 1) for deleted/duplicated/misclassified rows, wrong route cells, moved
+   `machine-direct` rows, base-row removal/reclassification, missing headings/paragraph leads, changed limit literals,
+   broken links/anchors, wrong glossary symbols/relations, D37 heading/lead/wording changes, and inserted
+   `p99=...ns` numbers.
+10. **Owner-lane awaited connection completion relation.** Within the affected interface blocks (`pushShared x` row,
+    chain-rule paragraph, recorded-owner paragraph, pinned connection route paragraph), each of the glossary `Route`,
+    `Shared route` and `Pinned connection` rows individually (each row binding the relation for its own concept rather
+    than relying on the separate note) plus the `**Route, Shared route and Pinned connection exception for gated pinned
+    awaited completions.**` note, design/12 await-story delivery and M4 paragraphs, and the D22 route paragraph, the
+    documentation binds the pinned awaited connection operations (`recv`, `recvOnRegistered`, `send`,
+    `sendAllWithRefusal`, `shutdown`, `closeWaitWithRefusal`) to the connection route's owner-pinned `ownerPush`
+    instead of `ctx.routeAt` when the connection is gated born-pinned with a published route cell carrying a stop
+    capability and a step settlement target absent or naming the same lane, keeping the continuation on the
+    connection's owner lane; the non-pinned, default-context, stop-capability-less and other-lane path keeps
+    `ctx.routeAt`; `PinnedConn.recv?` and `Pinned.sleep` still use `ctx.routeAt`. The `Shared route` row names the five
+    recorded-owner exceptions, the other four beside the gated born-pinned connection's awaited connection completion.
+    The design/12 M4 paragraph states the stop-capability/absent-or-same-lane condition inline with the six-operation
+    owner-lane relation. Existing recorded-owner examples and the D22 fire-time route rule remain present. Where the
+    documentation cites `tests/pinned-await-owner-contract.md` PA1–PA4, that citation is present. Negative near-miss
+    controls on temporary copies reject (exit 1) routing the owner-lane completion through the shared route, dropping
+    one of the six operations (including from a glossary row), changing the five exceptions to four or dropping an
+    exception in the `Shared route` row, dropping the stop-capability/same-lane condition from a glossary row or the
+    design/12 M4 paragraph, claiming `PinnedConn.recv?`/`Pinned.sleep` use `ownerPush`, dropping the non-pinned
+    unchanged relation, removing the glossary exception note, and changing the contract citation.
+
+**Why.** The documentation must expose the lane-handoff public names, awaitability classes, limits, refusal voices,
+evidence boundaries and the pinned awaited connection owner-lane delivery relation consistently, without introducing a
+new compiler form, a measured performance claim, or a change to existing base rows and D36 statements.
+
+## Base observation for the documentation surface — `Reachability: new surface`
+
+At the nominated base `aacef84ce29578fe7bccf4a8ce2aa40e96882f10`, the documented lane-handoff/wake-adapter surface is
+genuinely absent in `docs/` under any name; no pre-fix assertion red is claimed and no staged cut is used. The `base`
+selector extracts the committed base tree into a temporary directory and reads the seven base documents directly,
+printing three separate `surface=docs` role records and a separate `surface=docs` owner-lane-awaited-completion
+component record alongside the existing `surface=lane-handoff` records before exiting 3.
+
+- **Role 1 — absence evidence.** Base `docs/decisions.md` has zero `### D37` headings, D36 is the last settled `Dxx`
+  heading before `## Open`, and `docs/` has zero occurrences of `D37`, `LaneHandoff`, `WakeRegistration`,
+  `attachWake`, `SharedWake`, `ExternalWorker`, `deliverWake`, `MpscControl`, `WakeTarget`, `LaneHandoff.Spsc` and
+  `LaneHandoff.Mpsc`. Base `docs/interface.md` has zero lane-handoff section headings, zero of the 41 new
+  awaitability row names and zero new adapter names in `machine-direct` rows; base `docs/async-guide.md` and
+  `docs/design/12-machine-spec.md` have no new headings, paragraphs or limit phrases; base
+  `docs/design/00-glossary.md` has zero of the eight new rows; base `docs/primitive-theory.md` has no lane-handoff
+  heading and its atomics bullet carries `**Current exception (D36):**` without D37; base `docs/proof-strategy.md`
+  has zero lane-handoff trusted rows, D37 paragraphs or D37 not-proved bullets.
+- **Role 2 — detector-validity control.** On the same base tree the same structural detectors find existing positive
+  surfaces: `### D36 — ...` and `## Open`; `### Awaitability table`, `### Naming and awaitability`, all ten class
+  headings, existing `LeanIn.Runtime.Io.recv` (`machine-op`) and a non-empty `#### machine-direct` set; existing
+  glossary rows `Shared computation`, `Channel`, `Cancellation token` and `Settle`; existing trusted-base rows and the
+  D36 paragraph and D36 not-proved bullet; the atomics bullet with `Current exception (D36)` and `## Native sync
+  core`; existing async-guide headings/`**Limits.**` paragraph and design/12 bold paragraphs; the
+  `#awaitability-table` heading slug and existing relative links resolving from base `docs/interface.md`; and the
+  measured-number detector matching `p99=250ns` while the added passages are absent.
+- **Role 3 — equivalent exposure under another name.** Positive base counts confirm existing adjacent surfaces:
+  `ParkedLane`/`Task.Sync` rows and `machine-op` rows in `docs/interface.md`, existing `docs/channels.md` and
+  `docs/pinned-conn.md` (`Task.Sync.Channel` and `PinnedConn`), D36 documentation in `docs/primitive-theory.md` and
+  `docs/proof-strategy.md`, pre-existing `Std.Condvar`, `eventfd`, `machine-direct`, `ParkedLane`, `Channel` and
+  `PinnedConn` mentions across `docs/`, and the four base `LeanIn/Runtime/LaneHandoff/*.lean` sources. None is a
+  documented lane-handoff/wake-adapter surface: `LaneHandoff` has zero `docs/` mentions, zero new names appear in
+  `docs/`, and no document exposes the handoff modules, adapter vocabulary or new limits under another name.
+- **Separate component — owner-lane awaited connection completion relation.** On the same base tree the affected
+  blocks exist under their own names (`pushShared x` row, chain-rule/route-rule/recorded-owner/pinned paragraphs,
+  glossary `Route`/`Shared route`/`Pinned connection` rows, design/12 delivery and M4 paragraphs, D22 route
+  paragraph), while the six-operation owner-pinned `ownerPush` relation, the stop-capability/same-lane condition,
+  the `PinnedConn.recv?`/`Pinned.sleep` `ctx.routeAt` association and the glossary exception note are absent (the base
+  `Shared route` row names four exceptions); a same-detector positive control confirms the relation detectors match
+  the expected literals. This is a changed existing-documentation outcome recorded as the separate
+  `role=owner-lane-awaited-completion|surface=docs` component record, alongside the `new surface` documentation role
+  records above.
