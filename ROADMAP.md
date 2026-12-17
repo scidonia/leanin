@@ -9,6 +9,32 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "B1 wiki stage found reader-facing benchmark discovery surfaces outside B1 owned paths; route AGENTS.md and docs/TODO.md to B4 beside README.md and docs/PERFORMANCE.md",
+      "changes": [
+        {
+          "item": "B4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "bench/results"
+          ],
+          "to": [
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "bench/results",
+            "AGENTS.md",
+            "docs/TODO.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/bench",
   "base": "b9ec88b8493b9e88fd1b176dc33f65e44a869aac",
   "merge": "merge",
@@ -20,7 +46,9 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
       "id": "BENCH-RECORD",
       "name": "benchmark record protocol and machine-readable record fields",
       "owner": "B1",
-      "surface": ["bench/PROTOCOL.md"]
+      "surface": [
+        "bench/PROTOCOL.md"
+      ]
     }
   ],
   "settlements": [],
@@ -53,8 +81,12 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
       "id": "B2",
       "title": "Dependent-shaped workload benchmarks",
       "outcome": "Representative service workloads are measurable on the same record protocol: a pinned-group serve loop draining under an explicit policy, a mailbox/loop request-reply exchange, and framed TCP request-response traffic. Each shape runs through public API entry points, reports its per-item cost and scaling inputs, and leaves protocol correctness to the existing contract fixtures rather than duplicating them.",
-      "dependsOn": ["B1"],
-      "consumes": ["BENCH-RECORD"],
+      "dependsOn": [
+        "B1"
+      ],
+      "consumes": [
+        "BENCH-RECORD"
+      ],
       "ownedPaths": [
         "LeanIn/Exe/PerfWorkloads.lean",
         "bench/workloads.sh",
@@ -106,12 +138,20 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
       "id": "B4",
       "title": "Cloud-isolated profiling campaign and v0.20.0 baseline report",
       "outcome": "The runtime, dependent-shape and echo suites are run on fixed cloud workers with recorded machine shape, zone, CPU platform, kernel, load and commit; CPU profiles identify the dominant costs in the slow CPS echo, spawn/join, waiter/sync and network paths; and docs/PERFORMANCE.md records the resulting performance map, profile summaries, and ranked optimization candidates with their evidence and limits.",
-      "dependsOn": ["B1", "B2", "B3"],
-      "consumes": ["BENCH-RECORD"],
+      "dependsOn": [
+        "B1",
+        "B2",
+        "B3"
+      ],
+      "consumes": [
+        "BENCH-RECORD"
+      ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
         "README.md",
-        "bench/results/"
+        "bench/results",
+        "AGENTS.md",
+        "docs/TODO.md"
       ],
       "profile": "Focused",
       "workflow": "build-first",
