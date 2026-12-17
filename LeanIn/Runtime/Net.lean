@@ -2,8 +2,13 @@ module
 
 public import Std
 public import LeanIn.Net.Error
+public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
+public import LeanIn.Runtime.LaneHandoff.Core
+public import LeanIn.Runtime.LaneHandoff.Spsc
+public import LeanIn.Runtime.LaneHandoff.Mpsc
+public import LeanIn.Runtime.LaneHandoff.MpscControl
 public import LeanIn.Runtime.Time
 public import LeanIn.Runtime.Scope
 public import LeanIn.Task.Error
@@ -59,6 +64,18 @@ process down for an event a server meets every day.
 operation on this path registers no leaf — it parks on a cell the libuv loop resolves — so `Runtime.pending`
 does not count a parked read or write any more. The `hooks` parameter below is carried because the accept loops
 pass it and their signatures are theirs; no socket operation here reads it.
+
+**Lane-handoff wake adapters.** This module also exposes the public wake adapters over the merged lane-handoff
+modules: `PinnedConn.attachWake` for a pinned connection's owner lane, `SharedWake` for a fixed worker of a shared
+executor (scheduler-parked and native-poll modes), and `ExternalWorker` for one dedicated OS thread. Each adapter
+returns a retained `WakeRegistration` whose `target` is the strict `ownerPush` composition value for
+`Mpsc.attachOwner` and `SpscConsumer.deliverWake`; the target's fallback is a no-op refusal sink and is never a
+shared execution route. `ExternalWorker` is the direct consumer target for `Mpsc.attachOwner` (durable arm/wake,
+no lost wakeup) and a target for an explicit `SpscConsumer.deliverWake` pump driven from an owner lane or caller;
+it is **not** a blocking SPSC consumer, because SPSC exposes no Lean-visible eventfd fd or blocking wait — its
+`arm`/`tryDrainWake`/`deliverWake`/`drain` operations are nonblocking. The external worker's producer takes the
+worker's short `Std.Mutex` under its queue/admission section, so a producer may briefly block on that lock, and an
+accepted task that never quiesces makes `shutdownAndWait` wait unbounded until the task is cancelled or settled.
 -/
 
 namespace LeanIn.Runtime
@@ -613,6 +630,555 @@ instance : Monad Shared where
 
 end Shared
 
+/-! ### Lane-handoff wake adapters -/
+
+/-- **The kind of lane a wake registration routes to.** A pure tag, observable from any registration:
+`.pinned` for a pinned connection's owner lane, `.shared` for one fixed worker of a shared executor, and
+`.external` for a dedicated external OS-thread worker. Asserting the tag distinguishes the three adapters without
+inspecting a target closure. -/
+inductive WakeRouteKind where
+  | pinned
+  | shared
+  | external
+deriving Inhabited, BEq, Repr
+
+/-- **Why a wake adapter refused an attach operation.** A pure typed refusal, so callers branch on the
+constructor rather than matching error strings: `.wrongOwner` when the calling pinned step is not the
+connection's owner, `.alreadyAttached` when the adapter already holds a live registration, `.stopped` when the
+executor or external worker has stopped admitting attachments, `.invalidWorker` for an out-of-range shared-worker
+index, and `.closed` for an already-closed registration boundary. -/
+inductive WakeRefusal where
+  | wrongOwner
+  | alreadyAttached
+  | stopped
+  | invalidWorker
+  | closed
+deriving Inhabited, BEq, Repr
+
+/-- The private representation of one retained wake registration: its id within its owning attachment slot, its
+observable route identity, its strict foreign-safe owner push, the closed bit under the registration's own mutex,
+and the owner-slot detach hook invoked by `close`. Private: no public eliminator reaches the closure or any owner
+state. -/
+private structure WakeRegImpl where
+  /-- The registration's id within its owning attachment slot; a stale close never clears a newer live slot. -/
+  id : Nat
+  /-- The observable route kind. -/
+  kind : WakeRouteKind
+  /-- The normalized owner worker for pinned/shared registrations, or `none` for an external worker. -/
+  worker? : Option Nat
+  /-- The executor identity token for pinned/shared registrations, or `none` for an external worker. -/
+  token? : Option Sched.Executor.OwnerToken
+  /-- The strict owner push: the adapter's foreign-safe admission verb, refusing without a shared fallback. -/
+  pushCore : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- The closed bit, under a mutex shared with the concurrent reader `isClosed`. -/
+  closed : Std.Mutex Bool
+  /-- The owner-slot detach hook: clears the matching live registration id and leaves any newer one alone. -/
+  onClose : Nat → IO Unit
+
+/-- The operations behind a wake registration, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the push closure, owner token, mutex or detach hook behind one. -/
+private structure WakeRegSpec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap a private implementation. -/
+  ofImpl : WakeRegImpl → ty
+  /-- Unwrap a value inside this file. -/
+  toImpl : ty → WakeRegImpl
+
+private def wakeRegSpecImpl : WakeRegSpec where
+  ty := WakeRegImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque wakeRegSpec : WakeRegSpec := wakeRegSpecImpl
+
+/-- **A retained wake registration.** An opaque token handed out by a wake adapter's attach operation and held for
+the lifetime of one attachment: it carries its route kind, optional owner worker, owner executor token, one
+attachment slot and its closed bit, with no public constructor, field or eliminator. `target` yields the strict
+composition value for `Mpsc.attachOwner` and `SpscConsumer.deliverWake`; `close` detaches it idempotently, after
+which its prompts are refused and its owning adapter may hand out a fresh registration. -/
+def WakeRegistration : Type := wakeRegSpec.ty
+
+private def WakeRegistration.mkImpl (impl : WakeRegImpl) : WakeRegistration :=
+  wakeRegSpec.ofImpl impl
+
+private def WakeRegistration.toImpl (r : WakeRegistration) : WakeRegImpl :=
+  wakeRegSpec.toImpl r
+
+namespace WakeRegistration
+
+/-- **The route kind of a registration.** A pure observation of the immutable tag `WakeRegistration` was created
+with; no state is read or changed. **Awaitability:** plumbing — runtime plumbing/registry substrate; not
+machine-awaitable. -/
+def routeKind (r : @& WakeRegistration) : BaseIO WakeRouteKind :=
+  pure (WakeRegistration.toImpl r).kind
+
+/-- **The normalized owner worker of a registration**, when it has one: `some w` for a pinned or shared
+registration and `none` for an external-worker registration. A pure identity observation.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def ownerWorker? (r : @& WakeRegistration) : BaseIO (Option Nat) :=
+  pure (WakeRegistration.toImpl r).worker?
+
+/-- **Whether a registration belongs to the given executor token and worker.** Both halves are compared:
+`OwnerToken.same` against the registration's captured token (so the same worker index of another executor is not a
+match) and equality with its stored normalized worker index. An external registration records no token or worker
+and always answers `false`. The writable `Ctx.worker` field is never consulted.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def matchesOwner (r : @& WakeRegistration) (token : Sched.Executor.OwnerToken) (worker : Nat) :
+    BaseIO Bool :=
+  let impl := WakeRegistration.toImpl r
+  match impl.token?, impl.worker? with
+  | some t, some w => pure (Sched.Executor.OwnerToken.same t token && w == worker)
+  | _, _ => pure false
+
+/-- **The strict composition target of this registration.** The target's `ownerPush` is the registration's strict
+owner push, gated by its closed bit: a closed registration reports `.refused` and enqueues nothing, an open one
+reports the adapter's own admission decision. A refusal is observable on the handoff result or refusal count (for
+example `SpscWakeDispatch.ownerRefused` or `Mpsc.ownerWakeRefusedCount`), never as a queued item. The target's
+`fallback` is a no-op refusal sink — it runs no pinned work and is never a shared execution route; the handoff
+modules' strict delivery paths (`Mpsc` and `SpscConsumer.deliverWake`) call only `ownerPush` and never the
+fallback. No `needsWake` flag or public kick is exposed. **Awaitability:** pure — pure accessor returning a value;
+no monadic effect. -/
+def target (r : WakeRegistration) : LaneHandoff.WakeTarget :=
+  let impl := WakeRegistration.toImpl r
+  { ownerPush := some (fun it => do
+      let closed ← impl.closed.atomically do return (← get)
+      if closed then pure .refused else impl.pushCore it)
+    fallback := fun _ => pure () }
+
+/-- **Whether a registration has been closed or detached.** Reads the registration's own closed bit under its
+mutex; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its admission
+path, which is a separate fact from this bit.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def isClosed (r : @& WakeRegistration) : BaseIO Bool :=
+  (WakeRegistration.toImpl r).closed.atomically do return (← get)
+
+/-- **Close and detach this registration, idempotently.** Sets the closed bit so future prompts through
+`target.ownerPush` report `.refused` and enqueue nothing, then clears the owning adapter's live slot only when the
+slot still holds this registration's id, so a stale registration's close can never disturb a newer attachment.
+Repeated calls are harmless; handoff queue state is not changed by the call itself.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close (r : @& WakeRegistration) : IO Unit := do
+  let impl := WakeRegistration.toImpl r
+  impl.closed.atomically do
+    set true
+  impl.onClose impl.id
+
+end WakeRegistration
+
+/-- **The result of an adapter's attach operation.** `.attached` carries the one live retained registration;
+`.refused` carries the typed reason the adapter declined to attach. -/
+inductive WakeAttachResult where
+  | attached (registration : WakeRegistration)
+  | refused (reason : WakeRefusal)
+
+/-- The private state of one attachment slot: the next registration id and the single live registration, or
+`none` after a close. The lock makes install and matching-id clear one transition. -/
+private structure WakeSlotState where
+  nextId : Nat := 0
+  live : Option (Nat × WakeRegistration) := none
+
+/-- One adapter's private one-live-registration attachment cell. -/
+private structure WakeSlot where
+  state : Std.Mutex WakeSlotState
+
+private def WakeSlot.new : IO WakeSlot := do
+  let state ← Std.Mutex.new ({} : WakeSlotState)
+  pure { state := state }
+
+/-- Install one registration when the slot is free: allocates the next id and builds the registration under the
+same lock, so two attaches cannot both win. The `make` callback is pure (all IO cells it needs are allocated by the
+caller before this call). -/
+private def WakeSlot.attach (slot : WakeSlot) (make : Nat → WakeRegistration) :
+    IO (Option WakeRegistration) :=
+  slot.state.atomically do
+    let st ← get
+    match st.live with
+    | some _ => pure none
+    | none =>
+        let id := st.nextId
+        let reg := make id
+        set { st with nextId := id + 1, live := some (id, reg) }
+        pure (some reg)
+
+/-- Clear the live registration only when its id still matches `id`: a stale registration's close leaves a newer
+attachment in place. -/
+private def WakeSlot.detach (slot : WakeSlot) (id : Nat) : IO Unit :=
+  slot.state.atomically do
+    let st ← get
+    match st.live with
+    | some (lid, _) => if lid == id then set { st with live := none } else pure ()
+    | none => pure ()
+
+/-- Close the currently live registration, if any, and leave the slot free for a fresh attach. -/
+private def WakeSlot.closeLive (slot : WakeSlot) : IO Unit := do
+  let live? ← slot.state.atomically do
+    return (← get).live
+  match live? with
+  | some (_, reg) => WakeRegistration.close reg
+  | none => pure ()
+
+/-- The private representation of a shared-executor wake setup handle: the fixed normalized worker, the
+executor's minted token, the strict foreign-safe pinned push for that worker, the executor's stopping read, and
+the one-live-registration attachment cell. -/
+private structure SharedWakeImpl where
+  worker : Nat
+  token : Sched.Executor.OwnerToken
+  pushCore : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  stopped : IO Bool
+  slot : WakeSlot
+
+/-- The operations behind a `SharedWake`, kept in a private spec so the public type has no eliminator and no
+caller can reach its executor closure or slot state. -/
+private structure SharedWakeSpec where
+  ty : Type
+  ofImpl : SharedWakeImpl → ty
+  toImpl : ty → SharedWakeImpl
+
+private def sharedWakeSpecImpl : SharedWakeSpec where
+  ty := SharedWakeImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque sharedWakeSpec : SharedWakeSpec := sharedWakeSpecImpl
+
+/-- **A setup handle for one fixed worker of a shared executor.** It captures the executor's minted token and the
+normalized worker index, and owns one attachment slot; it performs no owner-lane validation at setup, so setup may
+run on any thread. Calling `attach` returns the single live `WakeRegistration` whose strict push is
+`Sched.Executor.tryPushPinnedRaw e worker` — the foreign-safe pinned-lane push that sets readiness, broadcasts to
+a scheduler-parked owner and runs the installed carrier wake for a native-poll-parked owner — or a typed refusal.
+`close` closes the live registration and allows a fresh attach; a stale old registration stays closed. -/
+def SharedWake : Type := sharedWakeSpec.ty
+
+private def SharedWake.ofImpl (impl : SharedWakeImpl) : SharedWake := sharedWakeSpec.ofImpl impl
+private def SharedWake.toImpl (w : SharedWake) : SharedWakeImpl := sharedWakeSpec.toImpl w
+
+namespace SharedWake
+
+/-- **Create the setup handle for one fixed, normalized worker of a shared executor.** `worker` must be in
+`[0, e.workerCount)`; an out-of-range index is refused loudly with a typed `IO.Error.userError` naming the worker
+and the executor's worker count rather than normalized silently. On success the normalized worker index (equal to
+`worker` when accepted) is observable through `ownerWorker?`; no attach has happened yet.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new {cap : Nat} (e : Executor cap) (worker : Nat) : IO SharedWake := do
+  let count := Sched.Executor.workerCount e
+  if worker >= count then
+    throw (IO.userError s!"SharedWake.new: worker {worker} is outside the executor's {count} workers; pass a normalized worker index below {count}")
+  let normalized := worker % count
+  let slot ← WakeSlot.new
+  pure (SharedWake.ofImpl {
+    worker := normalized
+    token := Sched.Executor.ownerToken e
+    pushCore := fun it =>
+      Sched.Executor.tryPushPinnedRaw e normalized (Task.Item.sendable it).val
+    stopped := e.isStopping
+    slot := slot })
+
+/-- **Attach the one live wake registration for this worker.** Refuses `.stopped` when the executor has stopped
+admitting work, `.alreadyAttached` when a live registration is already held, and otherwise returns `.attached` with
+a fresh registration whose route kind is `.shared`, owner worker is the normalized worker, and strict push is
+`Sched.Executor.tryPushPinnedRaw e worker`. The registration's `matchesOwner` compares the captured executor token
+and normalized worker together. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def attach (w : @& SharedWake) : IO WakeAttachResult := do
+  let impl := SharedWake.toImpl w
+  if ← impl.stopped then
+    pure (.refused .stopped)
+  else
+    let closed ← Std.Mutex.new false
+    let make (id : Nat) : WakeRegistration :=
+      WakeRegistration.mkImpl {
+        id := id
+        kind := .shared
+        worker? := some impl.worker
+        token? := some impl.token
+        pushCore := impl.pushCore
+        closed := closed
+        onClose := fun rid => WakeSlot.detach impl.slot rid }
+    match ← WakeSlot.attach impl.slot make with
+    | some reg => pure (.attached reg)
+    | none => pure (.refused .alreadyAttached)
+
+/-- **The fixed normalized worker index this handle targets.** A pure identity observation.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+def ownerWorker? (w : @& SharedWake) : BaseIO Nat :=
+  pure (SharedWake.toImpl w).worker
+
+/-- **Close the live wake registration, if any, and free the slot for a fresh attach.** The closed registration
+stays closed (its prompts are refused and its `close` is idempotent); a later `attach` returns a new registration
+with a fresh id, and closing the old registration afterwards cannot clear that newer attachment.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close (w : @& SharedWake) : IO Unit :=
+  WakeSlot.closeLive (SharedWake.toImpl w).slot
+
+end SharedWake
+
+/-- The admittance phase of an external worker: `open` admits spawns, attachments and wake prompts; `closing`
+refuses new spawns, attachments and wake prompts while the thread drains queued items and internal continuations
+of already-accepted tasks; `stopped` is terminal once the thread has exited. -/
+private inductive ExternalPhase where
+  | open
+  | closing
+  | stopped
+deriving BEq
+
+/-- The external worker's own state under its target-local lock: the FIFO item queue, admittance phase, the
+single live wake registration, the next registration id and the first recorded item failure. -/
+private structure ExternalWorkerState where
+  phase : ExternalPhase := .open
+  queue : LeanIn.Deque Task.Item := {}
+  nextId : Nat := 0
+  live : Option (Nat × WakeRegistration) := none
+  failure : Option IO.Error := none
+
+/-- The private state of one external worker: one short mutex over the queue/admission bookkeeping and one
+condvar the dedicated OS thread parks on. -/
+private structure ExternalWorkerImpl where
+  state : Std.Mutex ExternalWorkerState
+  cv : Std.Condvar
+
+/-- The operations behind an `ExternalWorker`, kept in a private spec so the public type has no eliminator and no
+caller can reach its queue, lock or condvar. -/
+private structure ExternalWorkerSpec where
+  ty : Type
+  ofImpl : ExternalWorkerImpl → ty
+  toImpl : ty → ExternalWorkerImpl
+
+private def externalWorkerSpecImpl : ExternalWorkerSpec where
+  ty := ExternalWorkerImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque externalWorkerSpec : ExternalWorkerSpec := externalWorkerSpecImpl
+
+/-- **An external OS-thread worker for lane handoffs.** One dedicated OS thread (`IO.asTask` with
+`Task.Priority.dedicated`), a target-local `Std.Mutex`/`Std.Condvar`, a FIFO `Task.Item` queue and admittance
+state (`open`/`closing`/`stopped`). It runs every queued item on that thread with `Task.Item.fireWith 0`; a task
+started with `spawn` gets a private `Task.Ctx` whose routes all enqueue back onto this worker, with no executor
+token, owner stop or owner wake, so a parked MPSC continuation is delivered back to the same external thread.
+
+`ExternalWorker` is the direct consumer target for `Mpsc.attachOwner` (durable arm/wake) and a target for an
+explicit `SpscConsumer.deliverWake` pump driven from an owner lane or caller: the pump item is enqueued on the
+dedicated thread and runs there. It is **not** a blocking SPSC consumer — SPSC exposes no Lean-visible eventfd fd
+or blocking wait, so `arm`/`tryDrainWake`/`deliverWake`/`drain` are nonblocking polling/drain operations and an
+autonomous blocking SPSC wait on the external thread is unsupported without a new C/eventfd API. Producers take the
+worker's short lock (`Std.Mutex`) to enqueue or admit, so a producer may briefly block on that lock. -/
+def ExternalWorker : Type := externalWorkerSpec.ty
+
+private def ExternalWorker.ofImpl (impl : ExternalWorkerImpl) : ExternalWorker :=
+  externalWorkerSpec.ofImpl impl
+
+private def ExternalWorker.toImpl (w : ExternalWorker) : ExternalWorkerImpl :=
+  externalWorkerSpec.toImpl w
+
+/-- Enqueue an internal continuation of an already-accepted task while the thread lives (`open` or `closing`).
+Under the worker's lock the push appends to the FIFO queue and notifies the thread; a `stopped` worker has no
+thread left to serve it and accepts nothing. -/
+private def ExternalWorker.enqueueInternal (impl : ExternalWorkerImpl) (it : Task.Item) :
+    BaseIO Unit := do
+  impl.state.atomically do
+    let st ← get
+    if st.phase == .stopped then
+      pure ()
+    else
+      set { st with queue := st.queue.push it }
+      impl.cv.notifyOne
+
+/-- The wake-prompt push of an external registration. The registration's live id and the worker's `open`
+admission predicate are checked under the same target-local lock that appends and notifies, so a prompt is either
+accepted and queued before the close/stop transition or refused — never silently lost. A closed registration,
+closing/stopped worker, or a prompt whose registration is not the live one answers `.refused` and enqueues
+nothing. -/
+private def ExternalWorker.pushWake (impl : ExternalWorkerImpl) (id : Nat) (it : Task.Item) :
+    BaseIO Sched.Executor.PinnedAdmission := do
+  let admitted ← impl.state.atomically do
+    let st ← get
+    let live := match st.live with
+      | some (lid, _) => lid == id
+      | none => false
+    if st.phase == .open && live then
+      set { st with queue := st.queue.push it }
+      impl.cv.notifyOne
+      return true
+    else
+      return false
+  pure (if admitted then .accepted else .refused)
+
+/-- Clear the live registration only when its id still matches: a stale registration's close leaves a newer
+attachment in place. -/
+private def ExternalWorker.detachLive (impl : ExternalWorkerImpl) (id : Nat) : IO Unit := do
+  impl.state.atomically do
+    let st ← get
+    match st.live with
+    | some (lid, _) => if lid == id then set { st with live := none } else pure ()
+    | none => pure ()
+
+/-- **The dedicated OS thread's loop.** Park on the worker's condvar until the queue is nonempty or the worker is
+closing/stopped, pop the oldest item, and fire it at index 0. A closing worker drains every queued item and every
+internal continuation accepted while it lives, then marks itself `stopped` and wakes waiters once the queue is
+empty. An uncaught step exception records the first failure, closes admission, drops the remaining queue, marks
+`stopped` and wakes `shutdownAndWait` waiters; the failure is rethrown by `shutdownAndWait` on the caller thread. -/
+private partial def ExternalWorker.workerLoop (impl : ExternalWorkerImpl) : IO Unit := do
+  let mut go := true
+  while go do
+    let item? ← impl.state.atomicallyOnce impl.cv
+      (pred := do
+        let st ← get
+        return st.queue.size > 0 || st.phase != .open)
+      (k := do
+        let st ← get
+        match st.phase with
+        | .stopped => return none
+        | .closing =>
+            if st.queue.size == 0 then
+              set { st with phase := .stopped }
+              impl.cv.notifyAll
+              return none
+            else
+              let (popped?, queue') := st.queue.pop
+              match popped? with
+              | some it =>
+                  set { st with queue := queue' }
+                  return some it
+              | none =>
+                  set { st with phase := .stopped }
+                  impl.cv.notifyAll
+                  return none
+        | .open =>
+            let (popped?, queue') := st.queue.pop
+            match popped? with
+            | some it =>
+                set { st with queue := queue' }
+                return some it
+            | none => return none)
+    match item? with
+    | some it =>
+        try
+          it.fireWith 0
+        catch err =>
+          impl.state.atomically do
+            let st ← get
+            let st' := if st.failure.isNone then { st with failure := some err } else st
+            set { st' with phase := .stopped, queue := {} }
+            impl.cv.notifyAll
+          go := false
+    | none => go := false
+
+namespace ExternalWorker
+
+/-- **Start one external worker and its dedicated OS thread.** Allocates the target-local mutex/condvar state and
+starts one `IO.asTask` at `Task.Priority.dedicated` running the queue loop. The thread handle is dropped: the loop's
+own closing/empty predicate ends its shift, and `shutdownAndWait` observes the `stopped` state. No executor is
+involved and no token, owner stop or owner wake exists for the thread.
+**Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
+def new : IO ExternalWorker := do
+  let state ← Std.Mutex.new ({} : ExternalWorkerState)
+  let cv ← Std.Condvar.new
+  let impl : ExternalWorkerImpl := { state := state, cv := cv }
+  let w := ExternalWorker.ofImpl impl
+  let _ ← IO.asTask (do
+    try
+      ExternalWorker.workerLoop impl
+    catch err =>
+      impl.state.atomically do
+        let st ← get
+        let st' := if st.failure.isNone then { st with failure := some err } else st
+        set { st' with phase := .stopped, queue := {} }
+        impl.cv.notifyAll) _root_.Task.Priority.dedicated
+  pure w
+
+/-- **Start one computation on the external worker's dedicated OS thread.** Admits under the worker lock only
+while the phase is `open`: creates the task's `Task.Join` cell and `Task.Cancel`, enqueues the root
+`Item.ofIndexed (some cancel)` and notifies the thread. A closing or stopped worker throws a typed
+`IO.Error.userError` and enqueues nothing. The task's private `Task.Ctx` is built like `Task.Ctx.unbound` with
+`resume`, `routeAt` and `resumeShared` all enqueueing back onto the same worker queue, `ownerWake := none`,
+`ownerStop := none`, `executorToken := none`, `workerKnown := false` and `«local» := {}`; `Item.ofDeferred`
+re-binding at index 0 keeps those routes because `routeAt` is the constant worker enqueue. Completion calls
+`Task.settleCompleted` through the worker's enqueue route, so `Task.Async.await` works from any thread; typed
+failures stay in `Task.EAsync`/computed values, and a cancellation skips queued/unrun steps through
+`Item.fireWith` without interrupting a running step. An uncaught step exception is recorded, closes admission,
+wakes `shutdownAndWait` waiters and is rethrown by `shutdownAndWait`.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def spawn {α : Type} (w : @& ExternalWorker) (a : Task.Async α) :
+    IO (Task.Task α) := do
+  let impl := ExternalWorker.toImpl w
+  let cell ← (Task.Join.new : IO (Task.Join α))
+  let cancel ← Task.Cancel.new
+  let h : Task.Task α := ⟨cell, cancel⟩
+  let enqueue : Task.Item → BaseIO Unit := fun it => ExternalWorker.enqueueInternal impl it
+  let ctx : Task.Ctx := Task.Ctx.unbound cancel enqueue
+  let root : Task.Item :=
+    Task.Item.ofIndexed (some cancel) (fun _ =>
+      a.step (fun v ctx' => Task.settleCompleted h ctx'.resume v) ctx)
+  let admitted ← impl.state.atomically do
+    let st ← get
+    if st.phase == .open then
+      set { st with queue := st.queue.push root }
+      impl.cv.notifyOne
+      return true
+    else
+      return false
+  unless admitted do
+    throw (IO.userError "ExternalWorker.spawn: the worker is closing or stopped, so the task was not enqueued")
+  pure h
+
+/-- **Attach the one live wake registration for this external worker.** `.alreadyAttached` while a registration is
+live in an `open` worker, `.refused .stopped` when the worker is closing or stopped; otherwise returns `.attached`
+with a registration whose route kind is `.external`, `ownerWorker?` is `none`, and `matchesOwner` is always
+`false`. The registration's `target.ownerPush` enqueues one wake item under the same target-local lock that checks
+the `open` predicate and the registration's live id, and notifies the thread, returning `.accepted`; once the
+registration is closed or the worker is closing/stopped it returns `.refused` and never enqueues a stale prompt.
+There is no shared fallback. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def attachWake (w : @& ExternalWorker) : IO WakeAttachResult := do
+  let impl := ExternalWorker.toImpl w
+  let closed ← Std.Mutex.new false
+  impl.state.atomically do
+    let st ← get
+    match st.phase with
+    | .open =>
+        match st.live with
+        | some _ => return WakeAttachResult.refused .alreadyAttached
+        | none =>
+            let id := st.nextId
+            let reg := WakeRegistration.mkImpl {
+              id := id
+              kind := .external
+              worker? := none
+              token? := none
+              pushCore := fun it => ExternalWorker.pushWake impl id it
+              closed := closed
+              onClose := fun rid => ExternalWorker.detachLive impl rid }
+            set { st with nextId := id + 1, live := some (id, reg) }
+            return WakeAttachResult.attached reg
+    | _ => return WakeAttachResult.refused .stopped
+
+/-- **Idempotently stop the worker and wait for its thread to exit.** Takes the worker lock, moves an `open`
+worker to `closing` (refusing new spawns, attachments and wake prompts) and wakes the thread. The thread drains
+every queued item and every internal continuation enqueued by already-accepted tasks while it lives, then marks
+`stopped` and exits once the queue is empty; this call waits until `stopped`. If an uncaught step exception was
+recorded, it is rethrown here after the wait. No forced interrupt exists: accepted work that never quiesces makes
+this wait unbounded until it is cancelled or settled, and blocked task handles are not guaranteed to settle after
+stop. **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
+def shutdownAndWait (w : @& ExternalWorker) : IO Unit := do
+  let impl := ExternalWorker.toImpl w
+  impl.state.atomically do
+    let st ← get
+    if st.phase == .open then
+      set { st with phase := .closing }
+    else
+      pure ()
+    impl.cv.notifyAll
+  impl.state.atomicallyOnce impl.cv
+    (pred := do return (← get).phase == .stopped)
+    (k := pure ())
+  let failure? ← impl.state.atomically do
+    let st ← get
+    return st.failure
+  match failure? with
+  | some err => throw err
+  | none => pure ()
+
+end ExternalWorker
+
 /-- The representation of a pinned connection: the socket its handler drives and the environment the handler
 runs with. -/
 private structure PinnedConnImpl where
@@ -623,6 +1189,9 @@ private structure PinnedConnImpl where
   /-- The fired owner-lane context bound by one pinned-body route run for the `PinnedConn` handed to its
   body, or `none` for a connection no route run has bound. -/
   boundCtx : Option Task.Ctx := none
+  /-- The connection's private wake attachment cell: at most one live `WakeRegistration` at a time, cleared by
+  that registration's `close` only while its id still matches. -/
+  wakeSlot : WakeSlot
 
 namespace PinnedConn
 
@@ -728,8 +1297,9 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (onStopItem : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
-    (cancelStop : Nat → IO Unit) : PinnedConn :=
-  (PinnedConn.spec).ofImpl ⟨c, {
+    (cancelStop : Nat → IO Unit) : IO PinnedConn := do
+  let wakeSlot ← WakeSlot.new
+  pure ((PinnedConn.spec).ofImpl ⟨c, {
     owner := owner
     executorToken := executorToken
     cleanupPush := cleanupPush
@@ -740,7 +1310,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItem := onStopItem
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }, none⟩
+    cancelStop := cancelStop }, none, wakeSlot⟩)
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -1230,6 +1800,42 @@ private def requireOwner (pc : PinnedConn) (what : String) : Task.EAsync IO.Erro
   let env := PinnedConn.envOf pc
   if laneOwns lane? env.executorToken env.owner then pure ()
   else throw (laneRefusal what lane? env.owner)
+
+/-- **Attach one retained wake registration to this pinned connection's owner lane.** Validates that the calling
+pinned step's opaque firing-lane identity owns this connection (`laneOwns` against the connection's `PinnedEnv`
+token and worker) and reports `.refused .wrongOwner` rather than throwing when it does not. When the owner's
+executor has stopped (`PinnedEnv.routeLive`), refuses `.stopped`; when a live registration is already attached,
+refuses `.alreadyAttached`. Otherwise returns `.attached` with a fresh opaque `WakeRegistration` of route kind
+`.pinned`, owner worker `some env.owner`, and matching executor token; its strict owner push is the connection's
+foreign-safe `env.admissionPush`, so a prompt is accepted onto the owner lane and a stopped executor reports
+`.refused` with no shared fallback. `WakeRegistration.close` clears this connection's live slot only while it
+still holds the registration's id, so a fresh attach after detach succeeds and a stale registration's prompt is
+refused. **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def attachWake (pc : PinnedConn) : Pinned WakeAttachResult :=
+  Pinned.ofRun fun _ => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    let env := PinnedConn.envOf pc
+    if !laneOwns lane? env.executorToken env.owner then
+      pure (.refused .wrongOwner)
+    else
+      let live ← monadLift env.routeLive
+      if !live then
+        pure (.refused .stopped)
+      else
+        let impl := PinnedConn.toImpl pc
+        let closed ← monadLift (Std.Mutex.new false : IO (Std.Mutex Bool))
+        let make (id : Nat) : WakeRegistration :=
+          WakeRegistration.mkImpl {
+            id := id
+            kind := .pinned
+            worker? := some env.owner
+            token? := some env.executorToken
+            pushCore := env.admissionPush
+            closed := closed
+            onClose := fun rid => WakeSlot.detach impl.wakeSlot rid }
+        match ← monadLift (WakeSlot.attach impl.wakeSlot make) with
+        | some reg => pure (.attached reg)
+        | none => pure (.refused .alreadyAttached)
 
 /-- Receive up to `size` bytes on the connection, pinned. `none` is end of stream, which is not a failure.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
@@ -2953,13 +3559,13 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   | .error err =>
       throw (.userError (servePinnedAlreadyServedMessage (toString err)))
   | .ok () => pure ()
-  let pc := PinnedConn.ofConn c worker token
+  let pc ← monadLift (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
     (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
-    (fun id => Sched.Executor.OwnerStop.cancel cap id)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id))
   let env : PinnedEnv :=
     { owner := worker
       executorToken := token
@@ -3107,6 +3713,15 @@ private def liftConnectBaseIO {α : Type} (act : BaseIO α) : Task.EAsync Io.Con
       catch err => pure (.error (connectPipePinnedRefusal (toString err)))
     k r ctx⟩
 
+/-- Run one `IO` action inside a producer's `ConnectFailure` channel, reporting a raised error as the local cause
+its refusal constructor names. -/
+private def liftConnectIO {α : Type} (refusal : String → Io.ConnectFailure) (act : IO α) :
+    Task.EAsync Io.ConnectFailure α :=
+  ⟨fun k ctx => do
+    let r ← try pure (.ok (← act))
+      catch err => pure (.error (refusal (toString err)))
+    k r ctx⟩
+
 /-- **Connect to a filesystem-path socket, born pinned on the calling step's own carrier.** The path-endpoint
 counterpart of the TCP pinned connect's producer surface: the connect registers on the calling thread's carrier
 loop, the connection's delivery route is published before this returns, and the handle's owner is the route
@@ -3148,13 +3763,14 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
     throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
-  pure (PinnedConn.ofConn c worker token
+  let pc ← liftConnectIO connectPipePinnedRefusal (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
+  pure pc
 
 /-- **The outcome of one outbound pinned connection episode.** Two arms, not a boolean: a consumer's retry
 loop distinguishes a body that ended with the connection finished from a connection that was lost and must be
@@ -3254,13 +3870,13 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
     throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
-  let pc := PinnedConn.ofConn c worker token
+  let pc ← liftConnectIO connectPinnedRefusal (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
-    (fun id => Sched.Executor.OwnerStop.cancel cap id)
+    (fun id => Sched.Executor.OwnerStop.cancel cap id))
   let env : PinnedEnv :=
     { owner := worker
       executorToken := token
@@ -3930,16 +4546,16 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
       let onRaw : IO.Error → IO (Except IO.Error Unit) := fun err => do
         let settled ← groupRawFailure e group drain (some worker) c err
         pure (.error settled)
+      let pc ← monadLift (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
+        (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+        (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+        (Sched.Executor.OwnerStop.register cap)
+        (Sched.Executor.OwnerStop.commit cap)
+        (Sched.Executor.OwnerStop.commitOwner cap)
+        (fun id => Sched.Executor.OwnerStop.cancel cap id))
       Task.EAsync.ofAsync (spawnGroupPinned e worker
         (Pinned.run
-          (PinnedConn.serve (groupReportPinned e group drain worker body)
-            (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-              (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
-              (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
-              (Sched.Executor.OwnerStop.register cap)
-              (Sched.Executor.OwnerStop.commit cap)
-              (Sched.Executor.OwnerStop.commitOwner cap)
-              (fun id => Sched.Executor.OwnerStop.cancel cap id)))
+          (PinnedConn.serve (groupReportPinned e group drain worker body) pc)
           { owner := worker
             executorToken := Sched.Executor.ownerToken e
             cleanupPush := pinnedForeignPush e worker
