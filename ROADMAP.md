@@ -425,6 +425,52 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           ]
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "Include D208 non-owned teardown-order reader pages in the I217 integration docs scope.",
+      "changes": [
+        {
+          "item": "I217",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -628,8 +674,8 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "tests/spsc-handoff-contract.sh",
         "tests/spsc-handoff/"
       ],
-        "overlap": "advisory",
-        "order": 8,
+      "overlap": "advisory",
+      "order": 8,
       "overlapNote": "Depends on HCORE; owns only SPSC module/native/test files and is disjoint from M215 so both run in parallel.",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -660,8 +706,8 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "tests/mpsc-control-contract.md",
         "tests/mpsc-control-contract.sh"
       ],
-        "overlap": "advisory",
-        "order": 9,
+      "overlap": "advisory",
+      "order": 9,
       "overlapNote": "Depends on HCORE; owns only MPSC module/native/test files and is disjoint from H214 so both run in parallel.",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -747,6 +793,8 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
         "docs/design/00-glossary.md",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
         "docs/decisions.md",
         "docs/primitive-theory.md",
         "docs/proof-strategy.md",
@@ -783,9 +831,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/primitive-theory.md",
         "docs/proof-strategy.md"
       ],
-        "overlap": "advisory",
-        "order": 7,
-        "overlapNote": "Follows HCORE; shares lakefile.lean registration and docs/decisions.md with I217 under conductor merge; source modules are disjoint from H214/M215.",
+      "overlap": "advisory",
+      "order": 7,
+      "overlapNote": "Follows HCORE; shares lakefile.lean registration and docs/decisions.md with I217 under conductor merge; source modules are disjoint from H214/M215.",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
