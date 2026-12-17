@@ -29,12 +29,44 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 131 |
+| M1 | 142 |
 | M2 | 134 |
-| M3a | 517 |
-| M3b | 255 |
+| M3a | 522 |
+| M3b | 261 |
 
-Sum of the four marker-line counts: 1037.
+Sum of the four marker-line counts: 1059.
+
+### Re-pin (2026-12-17) — machine-await contract additions
+
+The pinned-body machine-await contract addition re-pinned the M1, M3a and M3b totals on 2026-12-17, measured
+on commit `6c47abe5418013f0e4995725cd459c3c09444bba` (the added `tests/machine-await-contract.md` and
+`tests/machine-await-contract.sh`; only the shell fixture is in the census scope) plus this documentation
+and census edit on the working tree (docs, `AGENTS.md` and this contract page add no scope marker lines).
+Old → new values: M1 131 → 142, M2 134 → 134, M3a 517 → 522, M3b 255 → 261, sum 1037 → 1059; the old M1,
+M3a, M3b and sum values remain recorded here as withdrawn rather than erased. M2 was re-measured unchanged,
+affirmative needle (b) (`LeanIn/Test/Control.lean` M1) remains 48, needles (a), (c) and (d) and the
+ported-file arms are unchanged, and the known non-source M2 lines remain twenty-five of the 134 M2 lines
+(the sixteen listed below plus the nine shell text lines in `tests/native-abort-contract.sh`).
+
+Only `tests/machine-await-contract.sh` adds marker lines; `tests/machine-await-contract.md`,
+`LeanIn/Test/Control.lean`, `LeanIn/Exe/*.lean`, `LeanIn/Test/*.lean` and every other test fixture add
+none, and `tests/dogfood-census-contract.sh` carries 0/0/0/0 before and after this edit. The added marker
+lines in `tests/machine-await-contract.sh` are:
+
+- M1 +11: the continuation lambdas at `:363`, `:509`, `:515`, `:523`, `:672`, `:1086`, `:1185`, `:1287`,
+  `:1407`, `:1525` and `:1654` (the temporary caller's scripted operation, gate helpers, typed aborts and
+  hand-written runner bodies);
+- M2 +0: the fixture uses no direct `.step ` invocation;
+- M3a +5: the typed `LeanIn.Task.EAsync IO.Error` declarations at `:1086`, `:1292`, `:1412`, `:1530` and
+  `:1659` (the abort wrapper and the hand-written `runWithAbort` runners);
+- M3b +6: the typed `LeanIn.Task.Async (Except IO.Error Unit)` declarations at `:671`, `:724`, `:773`,
+  `:1184`, `:1226` and `:1344` (the scripted operation step, the parent-machine operation parameters
+  and the scripted operation value).
+
+The added lines are the public-API observation caller's genuine typed `Task.EAsync`/`Task.Async` programs
+and continuation lambdas, not aliases or spellings distorted to avoid the census. The detector, affirmative
+needles, ported-file arms and known non-source M2 rules are unchanged and all still hold. Measured on
+2026-12-17.
 
 ### Re-pin (2026-12-16) — A197 group drain observation additions
 
@@ -326,7 +358,7 @@ The count above pins the end state; this section records the reason each named p
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 131`, `M2 = 134`, `M3a = 517`, `M3b = 255`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 142`, `M2 = 134`, `M3a = 522`, `M3b = 261`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected — it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
