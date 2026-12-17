@@ -2915,18 +2915,18 @@ and close the connection when the body exits.** One call is one connection episo
 happen together, the body closure is the caller's reusable value, and this route retains or serializes no
 episode state, so an outer unpinned retry loop calls it again per episode with the same body closure.
 
-Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's opaque identity must name
-`e`'s executor, the runtime's registration for the calling thread must agree that it runs that executor's lane,
-and the `(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent
-identity, another executor's lane at the same worker index, a thread not registered as the executor's lane, and
-a mismatched returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is
-constructed. The dial goes through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery
-route is published before the dial returns and before the body's first step; dial failures — validation, loop,
-deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
+Placement is keyed to the lane executing the call: the route takes no worker parameter; the worker index comes from
+the calling step's opaque firing identity (`Ctx.currentOwnerLane?`), and the supplied executor's token must match that identity's,
+never read from the writable worker metadata. Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's identity must name `e`'s
+executor, the runtime's registration for the calling thread must agree that it runs that executor's lane, and the
+`(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent identity, another
+executor's lane at the same worker index, a thread not registered as the executor's lane, and a mismatched
+returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is constructed. The dial goes
+through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery route is published before the dial returns and before the body's first step; dial failures — validation, loop, deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
 
-The body runs on the owner lane through the same `PinnedEnv` the serving routes build, and the `PinnedConn`
-handle stays live across as many dispatches as the episode has: the body may `placeOn` handler work to other
-lanes and resume on the owner repeatedly, and nothing in this route serializes or retains that state.
+The body runs on that firing lane through the same `PinnedEnv` the serving routes build, and the route is composable with `Pinned.placeOn`: the episode's `PinnedEnv` carries the handler's own executor token and pinned-lane pushes,
+so the body may call `Pinned.placeOn worker policy` to place a sub-body on another worker's pinned lane (strict refusal, or `PlacementPolicy.rerouteShared` through the calling step's shared route) and resume on the connection owner lane repeatedly;
+the `PinnedConn` handle stays live across as many dispatches as the episode has, and nothing in this route serializes or retains that state.
 
 The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports `.done v`; a body that returns
 `.error e` on the pinned `MonadExcept IO.Error` channel, or whose computation fails or throws an `IO.Error`
