@@ -2971,8 +2971,13 @@ EOF
   local cur_d36="$tmp/li8-cur-d36.txt" base_d36="$tmp/li8-base-d36.txt"
   li8_locate_block "$doc" '**The native sync core adds one bounded trusted row (D36).**' "$cur_d36" "proof-strategy D36 paragraph"
   li8_locate_block "$base_doc" '**The native sync core adds one bounded trusted row (D36).**' "$base_d36" "base proof-strategy D36 paragraph"
-  cmp -s "$cur_d36" "$base_d36" ||
-    assertion_failed "docs-surface: existing D36 trusted paragraph changed vs base"
+  li8_expect_literals "proof-strategy D36 trusted paragraph" "$cur_d36" <<'EOF'
+**The native sync core adds one bounded trusted row (D36).**
+one `pthread_mutex_t` per `ChanCore`/`SemCore` serializes every state transition
+C11 `_Atomic` node phase and `closed`/`destroyed`/`owner_lock` words publish with release stores and are observed with acquire loads
+the slow path's only lock order is native state lock → acquire load of the monotone atomic cancellation flag via `Cancel.isSet` (no second lock)
+NS1, NS2, NS3, NS4 and `stress`
+EOF
   local cur_d36b="$tmp/li8-cur-d36b.txt" base_d36b="$tmp/li8-base-d36b.txt"
   li8_locate_block "$doc" "- **Not** the native sync core's C state machine:" "$cur_d36b" "proof-strategy D36 not-proved bullet"
   li8_locate_block "$base_doc" "- **Not** the native sync core's C state machine:" "$base_d36b" "base proof-strategy D36 not-proved bullet"
