@@ -458,7 +458,11 @@ appended to `--perf-stat-out <path>` when given, otherwise written to stderr; st
 records-only. `status=unavailable` (perf missing, preflight refused for permission/paranoid, probe or
 counter parse failed) never changes the driver exit code and never suppresses a `BENCH-RECORD`; a
 parsed `status=unavailable` with reason `perf-failed` is also emitted when a wrapped run's counters are
-missing or unparseable.
+missing or unparseable. A host whose `perf` exposes no supported `cycles`/`instructions` PMU events
+(for example a VM where the probe reports `Error: No supported events found. The cycles:u event is
+not supported.` and software events `task-clock,context-switches,page-faults` work individually) emits
+one `status=unavailable|reason=perf-failed` line per wrapped child with every counter field `na`;
+no counter value is fabricated. When `/usr/bin/time` is absent, `rssKb=na`.
 
 ## Dependent-shaped workload records
 
@@ -787,20 +791,29 @@ ratios are same-cycle comparisons, not cross-invocation ratios, and `timer` prod
 A recorded baseline campaign ships its raw streams and metadata sidecar under `bench/results/`:
 
 - `runtime-<short-sha>.txt` — `bench/runtime.sh` `BENCH-RECORD` lines (calibration first, then
-  selected scenarios × modes × repeats).
+  selected scenarios × modes × repeats; when a `--perf-stat` wrapped invocation runs, its repeat=1
+  stdout records are included in the stream and documented by the sidecar).
+- `dispatch-<short-sha>.txt` — `bench/dispatch.sh` `BENCH-RECORD` lines for `dispatch` and the
+  `lifecycle-*` scenarios with the documented optional fields (including repeat=1 stdout records
+  from any `--perf-stat` wrapped invocation).
 - `workloads-<short-sha>.txt` — `bench/workloads.sh` `BENCH-RECORD` lines with the documented optional
   fields.
-- `echo-<short-sha>.txt` — `bench/run.sh` `order|`/`session|`/`pair|`/`summary|` lines (and `serve|`/
-  `blocked|`/`record|` where applicable).
+- `echo-<short-sha>.txt` — `bench/run.sh` echo `order|`/`session|`/`pair|`/`summary|` lines (and
+  `serve|`/`blocked|`/`record|` where applicable), plus matched-worker executor suite `exec|`/
+  `execpair|`/`execsummary|` lines when that suite ran.
+- `perfstat-<short-sha>.txt` — `perfstat|` sidecar lines from `--perf-stat` invocations (one line per
+  wrapped child, either `status=ok` counters or `status=unavailable|reason=...` with every counter
+  field `na`; a host without supported PMU `cycles`/`instructions` events reports `perf-failed`).
 - `profile-<target>.txt` — perf/profile summary files: target header, exact command, sample count and
   top self-time symbols; these are not `BENCH-RECORD` lines and their shares are not paired ratios.
 - `campaign-<short-sha>.md` — the metadata sidecar for the campaign: measured full commit and date,
   worker name, zone, machine shape (vCPU/memory), CPU platform, kernel, OS, online CPUs, exact
-  commands, load ranges, observed setup issues/flakes, worker binary setup and the file index.
-  `BENCH-RECORD` carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and
-  `commit`, but has no worker-name, zone or machine-shape field, so the sidecar is the provenance
-  source for those. Raw `perf.data` files are not part of `bench/results/` unless the campaign
-  sidecar says they are shipped; the shipped profile files are summaries.
+  commands, load ranges, observed setup issues/flakes, worker binary setup, setup limits (including
+  unavailable perf counters or a same-host two-step echo topology) and the file index. `BENCH-RECORD`
+  carries `cores`, `pinning`, `kernel`, `cpuPlatform`, `loadBefore`/`loadAfter` and `commit`, but has
+  no worker-name, zone or machine-shape field, so the sidecar is the provenance source for those.
+  Raw `perf.data` files are not part of `bench/results/` unless the campaign sidecar says they are
+  shipped; the shipped profile files are summaries.
 
 Local shared-host instrument smoke records use distinct `smoke-` names so they are not read as
 fixed-worker campaign records: `smoke-runtime-<short-sha>.txt` (`bench/runtime.sh` records),
@@ -812,6 +825,9 @@ fixed-worker campaign.
 
 The v0.20.0 example is `bench/results/campaign-88d4b13.md` together with `runtime-88d4b13.txt`,
 `workloads-88d4b13.txt`, `echo-88d4b13.txt` and the thirteen `profile-*.txt` files, measured on
-`88d4b1332c64fe48ab61c18a8dd114c243a4d61e`. The 0.21.0 local smoke example is
+`88d4b1332c64fe48ab61c18a8dd114c243a4d61e`. The 0.21.0 fixed-worker example is
+`bench/results/campaign-b4c4a0a.md` with `runtime-b4c4a0a.txt`, `dispatch-b4c4a0a.txt`,
+`echo-b4c4a0a.txt` and `perfstat-b4c4a0a.txt`, measured on
+`b4c4a0a4b369ee7bf27545e5ef30a5092698b1f4`. The 0.21.0 local smoke example is
 `bench/results/campaign-smoke-2780314.md` with the four `smoke-*-2780314.txt` files, measured on
 `2780314539dd96202297f55e747a74e0b4edd310`.

@@ -1,11 +1,14 @@
 # Local smoke campaign — measured on `2780314539dd96202297f55e747a74e0b4edd310`
 
-Campaign metadata sidecar for the local smoke records in this directory. This is a local shared-host
-instrument smoke run, not a cloud or fixed-worker campaign: every record is a single-invocation
-reading under high concurrent load on one workstation, intended to check the new instruments and
-record grammars. The `BENCH-RECORD` lines carry `cores`, `pinning`, `kernel`, `cpuPlatform`,
-`loadBefore`/`loadAfter` and `commit`; this sidecar records the host, OS, commands and setup notes
-that belong with them.
+Campaign metadata sidecar for the local smoke records in this directory. This remains the local
+shared-host instrument smoke record, not a cloud or fixed-worker campaign: every record is a
+single-invocation reading under high concurrent load on one workstation, intended to check the new
+instruments and record grammars. The fixed-worker campaign is recorded separately in
+[`campaign-b4c4a0a.md`](campaign-b4c4a0a.md) on `b4c4a0a`, with the open limits that true
+separate-host echo was not run and fixed-worker perf counters were unavailable (no PMU
+`cycles`/`instructions` events). The `BENCH-RECORD` lines carry `cores`, `pinning`, `kernel`,
+`cpuPlatform`, `loadBefore`/`loadAfter` and `commit`; this sidecar records the host, OS, commands
+and setup notes that belong with them.
 
 ## Provenance
 
@@ -109,9 +112,11 @@ nix shell nixpkgs#perf -c bash -c 'LD_LIBRARY_PATH=.lake/build/lib bash bench/di
 
 - **Shared-host load.** `guanyin` was heavily loaded by concurrent work (1-minute load 15.67–44.52).
   These are local instrument smoke records at `iterations=50` (runtime/dispatch), `iterations=20`
-  (executor) and one cycle per echo topology; no fixed-worker acceptance rows exist and a
-  fixed-cloud-worker campaign is required for every added shape. No ratios are claimed from these
-  rows.
+  (executor) and one cycle per echo topology. The fixed-worker campaign for the added shapes is
+  recorded in [`campaign-b4c4a0a.md`](campaign-b4c4a0a.md) on `b4c4a0a`; its limits remain that true
+  separate-host echo was not run and fixed-worker perf counters were unavailable because the worker
+  VM exposes no supported `cycles`/`instructions` PMU events. No ratios are claimed from these local
+  smoke rows.
 - **Perf availability and RSS.** `perf` is not on the bare PATH; the two `--perf-stat` invocations ran
   under `nix shell nixpkgs#perf`. `perf_event_paranoid=2`; `/usr/bin/time` is absent on this host, so
   every `rssKb` is `na`. Counters are full child-invocation `perf stat` totals, not profiles of the
