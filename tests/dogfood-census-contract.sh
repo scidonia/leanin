@@ -7,6 +7,8 @@
 #       absent, and the retained per-file marker arm equals its pinned values. See tests/dogfood-census-contract.md.
 # DC4 — the migrated StreamContract programs carry authored machine-form declarations, their plain-def forms
 #       are absent, and the retained per-file marker arm equals its pinned values. See tests/dogfood-census-contract.md.
+# DC5 — the combined migrated-surface subset marker arms, the recorded arms table and the residue reasons
+#       for the migrated-surface files hold. See tests/dogfood-census-contract.md.
 #
 # A pure text scan over LeanIn/Exe/*.lean, LeanIn/Test/*.lean, tests/*.lean and tests/*.sh under LC_ALL=C.
 # Four per-marker line counts (grep -c, summed):
@@ -20,11 +22,13 @@
 #   nix develop -c bash tests/dogfood-census-contract.sh DC2
 #   nix develop -c bash tests/dogfood-census-contract.sh DC3
 #   nix develop -c bash tests/dogfood-census-contract.sh DC4
+#   nix develop -c bash tests/dogfood-census-contract.sh DC5
 #
-# Exit 0 when every pinned value, declaration-form assertion, absence assertion, retirement-content check and
-# affirmative control holds; exit 1 when the selected scenario's own Then fails (a divergence is reported with
-# the marker class, needle, name, pattern or missing content, found vs expected); exit 2 on a setup failure
-# (unknown usage, a missing or empty scope glob family, a missing scan file, or a detector read error).
+# Exit 0 when every pinned value, declaration-form or record-content assertion, absence assertion,
+# retirement-content check and affirmative control holds; exit 1 when the selected scenario's own Then fails
+# (a divergence is reported with the marker class, needle, name, pattern or missing content, found vs expected);
+# exit 2 on a setup failure (unknown usage, a missing or empty scope glob family, a missing scan file, or a
+# detector read error).
 
 set -uo pipefail
 export LC_ALL=C
@@ -53,9 +57,9 @@ assertion_failed() {
 
 scenario="${1:-}"
 case "$scenario" in
-  DC1|DC2|DC3|DC4) ;;
+  DC1|DC2|DC3|DC4|DC5) ;;
   *)
-    setup_error "usage: $0 DC1|DC2|DC3|DC4"
+    setup_error "usage: $0 DC1|DC2|DC3|DC4|DC5"
     ;;
 esac
 
@@ -669,6 +673,276 @@ if [ "$scenario" = DC4 ]; then
   fi
 
   printf 'dc4 ok: StreamContract machine declarations 3/3, plain-def absence 3/3, marker arm 3/3/13/1; controls hold\n'
+  exit 0
+fi
+
+if [ "$scenario" = DC5 ]; then
+  # DC5 — migrated-surface subset marker arms, recorded arms table, and migrated-surface residue reasons.
+  # Marker patterns, content patterns and synthetic strings are assembled from split fragments so this
+  # fixture's own bytes carry none of the scanned literals contiguously.
+  m1_pat="$(printf '\342\237\250')fun"
+  m2_pat="$(printf '\\.')step "
+  m3a_pat=': (LeanIn\.)?Task\.EAsync'
+  m3b_pat=': (LeanIn\.)?Task\.Async'
+
+  dc5_tc="LeanIn/Exe/TcpClient.lean"
+  dc5_sc="LeanIn/Exe/StreamContract.lean"
+  dc5_handler="LeanIn/Exe/HandlerService.lean"
+  dc5_control="LeanIn/Test/Control.lean"
+  dc5_echo="LeanIn/Exe/DefuncEcho.lean"
+  dc5_record="tests/dogfood-census-contract.md"
+  for file in "$dc5_tc" "$dc5_sc" "$dc5_handler" "$dc5_control" "$dc5_echo" "$dc5_record"; do
+    [ -r "$file" ] || setup_error "DC5 scan file is missing or unreadable: $file"
+  done
+
+  dc5_pin="N-""PIN"
+  dc5_ctx="N-""CTX"
+  dc5_cancel="N-""CANCEL"
+  dc5_het="N-""HET"
+  dc5_api="N-""API"
+  dc5_class_tokens=("$dc5_pin" "$dc5_ctx" "$dc5_cancel" "$dc5_het" "$dc5_api")
+
+  dc5_arms_heading='^### Migrated''-surface arms'
+  dc5_residue_heading='^\*\*Migrated''-surface subset residue\.\*\*'
+  dc5_row_tc="$(printf '| \140%s\140 | %s | %s | %s | %s |' "$dc5_tc" 7 5 8 4)"
+  dc5_row_sc="$(printf '| \140%s\140 | %s | %s | %s | %s |' "$dc5_sc" 3 3 13 1)"
+  dc5_row_handler="$(printf '| \140%s\140 | %s | %s | %s | %s |' "$dc5_handler" 0 0 7 1)"
+
+  dc5_marker_count() { # <extended:0|1> <pattern> <file>; sets dc5_marker_out/dc5_marker_status
+    local ext="$1" pat="$2" file="$3"
+    if [ "$ext" = 1 ]; then
+      dc5_marker_out="$(grep -cE -e "$pat" -- "$file")"
+    else
+      dc5_marker_out="$(grep -c -e "$pat" -- "$file")"
+    fi
+    dc5_marker_status=$?
+  }
+
+  dc5_require_marker_read() { # <label> <value> <status>
+    if [ "$3" -gt 1 ]; then
+      setup_error "DC5 detector failed to read $1 (grep status $3)"
+    fi
+    case "$2" in
+      '' | *[!0-9]*)
+        setup_error "DC5 detector returned a non-numeric count for $1: '$2'"
+        ;;
+    esac
+  }
+
+  dc5_require_grep_read() { # <label> <status>
+    if [ "$2" -gt 1 ]; then
+      setup_error "DC5 content detector failed to read $1 (grep status $2)"
+    fi
+  }
+
+  dc5_grep_ere() { # <pattern> <file>; sets dc5_grep_out/dc5_grep_status (count)
+    local pat="$1" file="$2"
+    dc5_grep_out="$(grep -cE -e "$pat" -- "$file")"
+    dc5_grep_status=$?
+  }
+
+  dc5_grep_exact_line() { # <literal> <file>; sets dc5_grep_out/dc5_grep_status (count)
+    local lit="$1" file="$2"
+    dc5_grep_out="$(grep -cxF -e "$lit" -- "$file")"
+    dc5_grep_status=$?
+  }
+
+  dc5_extract_subsection() { # <start-pattern> <file>; sets dc5_subsection_out/dc5_subsection_status
+    local start_pat="$1" file="$2"
+    dc5_subsection_out="$(START_PAT="$start_pat" awk '
+      BEGIN { start = ENVIRON["START_PAT"]; in_sub = 0 }
+      $0 ~ start { in_sub = 1; print; next }
+      in_sub && /^## / { exit }
+      in_sub { print }
+    ' "$file")"
+    dc5_subsection_status=$?
+  }
+
+  dc5_check_residue_text() { # <text>; sets dc5_residue_missing; returns 0 when complete
+    local text="$1" missing=() item
+    for item in "$dc5_tc" "$dc5_sc"; do
+      if ! grep -qF -e "$item" <<< "$text"; then
+        missing+=("file name $item")
+      fi
+    done
+    for item in "${dc5_class_tokens[@]}"; do
+      if ! grep -qF -e "$item" <<< "$text"; then
+        missing+=("class $item")
+      fi
+    done
+    dc5_residue_missing=()
+    if [ "${#missing[@]}" -ne 0 ]; then
+      dc5_residue_missing=("${missing[@]}")
+      return 1
+    fi
+    return 0
+  }
+
+  dc5_synth_matches() { # <extended:0|1> <pattern> <text>
+    local ext="$1" pat="$2" text="$3"
+    if [ "$ext" = 1 ]; then
+      grep -qE -e "$pat" <<< "$text"
+    else
+      grep -q -e "$pat" <<< "$text"
+    fi
+  }
+
+  dc5_require_hit() { # <label> <extended:0|1> <pattern> <text>
+    if ! dc5_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC5 detector-validity control failed: $1 was not flagged"
+    fi
+  }
+
+  dc5_require_nohit() { # <label> <extended:0|1> <pattern> <text>
+    if dc5_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC5 detector-validity control failed: $1 was flagged"
+    fi
+  }
+
+  dc5_expect() { # <label> <found> <expected>
+    if [ "$2" != "$3" ]; then
+      failures+=("$1: found=$2 expected=$3")
+    fi
+  }
+
+  # --- Same-run affirmative and synthetic detector-validity controls, before assertions -----------------
+  dc5_marker_count 0 "$m1_pat" "$dc5_control"
+  dc5_require_marker_read "$dc5_control M1" "$dc5_marker_out" "$dc5_marker_status"
+  if [ "$dc5_marker_out" != 48 ]; then
+    setup_error "DC5 marker affirmative control failed: $dc5_control M1 found=$dc5_marker_out expected=48"
+  fi
+
+  echo_line="$(sed -n '113p' "$dc5_echo")"
+  if ! grep -qE -e "$m3a_pat" <<< "$echo_line" || ! grep -qF -e 'cpsEcho' <<< "$echo_line"; then
+    setup_error "DC5 marker affirmative control failed: $dc5_echo:113 does not match M3a and name cpsEcho"
+  fi
+
+  syn_m1_hit="let f := ""$(printf '\342\237\250')fun"" x => x"
+  syn_m1_benign="fun ""k ctx =>"
+  syn_m2_hit="a.st""ep k ctx"
+  syn_m2_benign="a.st""epX k ctx"
+  syn_m3a_hit="let x : ""LeanIn.Ta""sk.EAs""ync IO.Error Unit"
+  syn_m3a_benign="let x : Ex""cept LeanIn.Net.Error Unit"
+  syn_m3b_hit="let x : ""LeanIn.Ta""sk.As""ync Unit"
+  syn_m3b_benign="async de""f x"
+
+  dc5_require_hit "synthetic M1 near-miss" 0 "$m1_pat" "$syn_m1_hit"
+  dc5_require_nohit "synthetic M1 benign" 0 "$m1_pat" "$syn_m1_benign"
+  dc5_require_hit "synthetic M2 near-miss" 1 "$m2_pat" "$syn_m2_hit"
+  dc5_require_nohit "synthetic M2 benign" 1 "$m2_pat" "$syn_m2_benign"
+  dc5_require_hit "synthetic M3a near-miss" 1 "$m3a_pat" "$syn_m3a_hit"
+  dc5_require_nohit "synthetic M3a benign" 1 "$m3a_pat" "$syn_m3a_benign"
+  dc5_require_hit "synthetic M3b near-miss" 1 "$m3b_pat" "$syn_m3b_hit"
+  dc5_require_nohit "synthetic M3b benign" 1 "$m3b_pat" "$syn_m3b_benign"
+
+  dc5_grep_exact_line "$dc5_row_handler" "$dc5_record"
+  dc5_require_grep_read "$dc5_record" "$dc5_grep_status"
+  if [ "$dc5_grep_out" -lt 1 ]; then
+    setup_error "DC5 record-content affirmative control failed: missing retained row [$dc5_row_handler]"
+  fi
+  dc5_extract_subsection '^## Why each residue program stays' "$dc5_record"
+  if [ "$dc5_subsection_status" -ne 0 ]; then
+    setup_error "DC5 record-content detector failed to read $dc5_record (awk status $dc5_subsection_status)"
+  fi
+  if ! grep -qF -e "$dc5_handler" <<< "$dc5_subsection_out"; then
+    setup_error "DC5 record-content affirmative control failed: missing retained entry [$dc5_handler]"
+  fi
+
+  syn_residue_ok="**Migrated""-surface subset residue.**"
+  syn_residue_ok+=" Residue for $dc5_tc and $dc5_sc: $dc5_pin $dc5_ctx $dc5_cancel $dc5_het $dc5_api."
+  syn_residue_bad="**Migrated""-surface subset residue.**"
+  syn_residue_bad+=" Residue for $dc5_tc and $dc5_sc: $dc5_pin $dc5_ctx $dc5_cancel $dc5_api."
+
+  if ! dc5_check_residue_text "$syn_residue_ok"; then
+    setup_error "DC5 record-content synthetic control failed: complete synthetic subsection was rejected (missing: ${dc5_residue_missing[*]})"
+  fi
+  if dc5_check_residue_text "$syn_residue_bad"; then
+    setup_error "DC5 record-content synthetic control failed: near-miss subsection missing [$dc5_het] was accepted"
+  fi
+  named_missing=0
+  for item in "${dc5_residue_missing[@]}"; do
+    [ "$item" = "class $dc5_het" ] && named_missing=1
+  done
+  if [ "$named_missing" -ne 1 ]; then
+    setup_error "DC5 record-content synthetic control failed: near-miss rejection did not name missing class [$dc5_het]"
+  fi
+
+  # --- DC5 Then assertions: migrated-surface arms, record table, residue reasons -------------------------
+  failures=()
+
+  dc5_marker_count 0 "$m1_pat" "$dc5_tc"
+  dc5_require_marker_read "$dc5_tc M1" "$dc5_marker_out" "$dc5_marker_status"
+  tc_m1="$dc5_marker_out"
+  dc5_marker_count 1 "$m2_pat" "$dc5_tc"
+  dc5_require_marker_read "$dc5_tc M2" "$dc5_marker_out" "$dc5_marker_status"
+  tc_m2="$dc5_marker_out"
+  dc5_marker_count 1 "$m3a_pat" "$dc5_tc"
+  dc5_require_marker_read "$dc5_tc M3a" "$dc5_marker_out" "$dc5_marker_status"
+  tc_m3a="$dc5_marker_out"
+  dc5_marker_count 1 "$m3b_pat" "$dc5_tc"
+  dc5_require_marker_read "$dc5_tc M3b" "$dc5_marker_out" "$dc5_marker_status"
+  tc_m3b="$dc5_marker_out"
+
+  dc5_marker_count 0 "$m1_pat" "$dc5_sc"
+  dc5_require_marker_read "$dc5_sc M1" "$dc5_marker_out" "$dc5_marker_status"
+  sc_m1="$dc5_marker_out"
+  dc5_marker_count 1 "$m2_pat" "$dc5_sc"
+  dc5_require_marker_read "$dc5_sc M2" "$dc5_marker_out" "$dc5_marker_status"
+  sc_m2="$dc5_marker_out"
+  dc5_marker_count 1 "$m3a_pat" "$dc5_sc"
+  dc5_require_marker_read "$dc5_sc M3a" "$dc5_marker_out" "$dc5_marker_status"
+  sc_m3a="$dc5_marker_out"
+  dc5_marker_count 1 "$m3b_pat" "$dc5_sc"
+  dc5_require_marker_read "$dc5_sc M3b" "$dc5_marker_out" "$dc5_marker_status"
+  sc_m3b="$dc5_marker_out"
+
+  dc5_expect "assertion 1: $dc5_tc marker M1" "$tc_m1" 7
+  dc5_expect "assertion 1: $dc5_tc marker M2" "$tc_m2" 5
+  dc5_expect "assertion 1: $dc5_tc marker M3a" "$tc_m3a" 8
+  dc5_expect "assertion 1: $dc5_tc marker M3b" "$tc_m3b" 4
+  dc5_expect "assertion 1: $dc5_sc marker M1" "$sc_m1" 3
+  dc5_expect "assertion 1: $dc5_sc marker M2" "$sc_m2" 3
+  dc5_expect "assertion 1: $dc5_sc marker M3a" "$sc_m3a" 13
+  dc5_expect "assertion 1: $dc5_sc marker M3b" "$sc_m3b" 1
+  dc5_expect "assertion 1: migrated-surface subset marker M1" "$((tc_m1 + sc_m1))" 10
+  dc5_expect "assertion 1: migrated-surface subset marker M2" "$((tc_m2 + sc_m2))" 8
+  dc5_expect "assertion 1: migrated-surface subset marker M3a" "$((tc_m3a + sc_m3a))" 21
+  dc5_expect "assertion 1: migrated-surface subset marker M3b" "$((tc_m3b + sc_m3b))" 5
+
+  dc5_grep_ere "$dc5_arms_heading" "$dc5_record"
+  dc5_require_grep_read "$dc5_record" "$dc5_grep_status"
+  if [ "$dc5_grep_out" -lt 1 ]; then
+    failures+=("assertion 2: $dc5_record missing line matching [$dc5_arms_heading]")
+  fi
+  dc5_grep_exact_line "$dc5_row_tc" "$dc5_record"
+  dc5_require_grep_read "$dc5_record" "$dc5_grep_status"
+  if [ "$dc5_grep_out" -lt 1 ]; then
+    failures+=("assertion 2: $dc5_record missing exact row [$dc5_row_tc]")
+  fi
+  dc5_grep_exact_line "$dc5_row_sc" "$dc5_record"
+  dc5_require_grep_read "$dc5_record" "$dc5_grep_status"
+  if [ "$dc5_grep_out" -lt 1 ]; then
+    failures+=("assertion 2: $dc5_record missing exact row [$dc5_row_sc]")
+  fi
+
+  dc5_extract_subsection "$dc5_residue_heading" "$dc5_record"
+  if [ "$dc5_subsection_status" -ne 0 ]; then
+    setup_error "DC5 content detector failed to read $dc5_record (awk status $dc5_subsection_status)"
+  fi
+  if [ -z "$dc5_subsection_out" ]; then
+    failures+=("assertion 3: $dc5_record missing subsection heading [$dc5_residue_heading]")
+  fi
+  if ! dc5_check_residue_text "$dc5_subsection_out"; then
+    for item in "${dc5_residue_missing[@]}"; do
+      failures+=("assertion 3: residue subsection missing $item")
+    done
+  fi
+
+  if [ "${#failures[@]}" -ne 0 ]; then
+    assertion_failed "${failures[@]}"
+  fi
+
+  printf 'dc5 ok: migrated-surface arms 7/5/8/4 and 3/3/13/1, subset 10/8/21/5; record rows and residue reasons hold; controls hold\n'
   exit 0
 fi
 
