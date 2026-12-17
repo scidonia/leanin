@@ -228,6 +228,7 @@ fi
 build_library() {
   [ -n "$library_built" ] && return 0
   local targets=(LeanIn:static netuv)
+  targets+=(pinned_cell)
   if [ -n "$candidate_present" ]; then
     targets+=(lane_handoff_common)
   fi
@@ -593,12 +594,12 @@ build_caller() {
   if [ "$use_probe" = yes ]; then
     build_probe
     bounded_build lake env leanc -o "$exe" "$c" "$tmp/laneHandoffProbe.o" \
-      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lnetuv -luv \
+      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lpinned_cell -lnetuv -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   else
     bounded_build lake env leanc -o "$exe" "$c" \
-      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lnetuv -luv \
+      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lpinned_cell -lnetuv -luv \
       >"$tmp/$module.link.log" 2>&1 ||
       setup_error "the $module caller did not link" "$(tail -n 30 "$tmp/$module.link.log")"
   fi
