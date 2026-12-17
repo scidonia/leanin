@@ -524,6 +524,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.spawnShared` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Async.await` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.finally` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Async.finallyWith` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.local` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.ofIO` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.push` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -646,6 +647,9 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Hooks.add` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Hooks.compact` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Hooks.new` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
+| `LeanIn.Async.finallyDirect` | plumbing | compiled finalizer completion wrapper; not machine-awaitable. |
+| `LeanIn.Async.finallyEntry` | plumbing | compiled finalizer entry dispatch on the shared route; not machine-awaitable. |
+| `LeanIn.Async.finallyEntryPinned` | plumbing | compiled finalizer entry dispatch on the pinned owner lane; not machine-awaitable. |
 | `LeanIn.Runtime.Hooks.retire` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Hooks.size` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Runtime.Io.CarrierLoop.nextToken` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
