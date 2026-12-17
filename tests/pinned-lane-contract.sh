@@ -47,8 +47,9 @@ readonly build_watchdog="${LEANIN_PINNED_LANE_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
   PL1 | PL2 | PL1-PL2) ;;
+  PL3 | PL4 | PL5) ;;
   *)
-    printf 'setup error: usage: %s PL1|PL2|PL1-PL2\n' "$0" >&2
+    printf 'setup error: usage: %s PL1|PL2|PL1-PL2|PL3|PL4|PL5\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -932,7 +933,340 @@ run_pl1() {
     "$(field "$line" receivedHex)"
 }
 
-build_driver
+build_batch_driver() {
+  local rsp="$repo_root/.lake/build/bin/controls.rsp"
+  local link="$tmp/batch-link.rsp"
+  [ -f tests/pinned-lane/BatchScenarios.lean ] ||
+    setup_error "tests/pinned-lane/BatchScenarios.lean is absent"
+  bounded_build lake build controls >"$tmp/batch-build.log" 2>&1 ||
+    setup_error "the controls executable did not build" "$(tail -n 20 "$tmp/batch-build.log")"
+  [ -f "$rsp" ] ||
+    setup_error "missing link response file: $rsp" "run: nix develop -c lake build controls"
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$rsp" >"$link" ||
+    setup_error "could not read the link response file: $rsp"
+  bounded_build lake env lean --stdin -c "$tmp/BatchScenarios.c" \
+    <tests/pinned-lane/BatchScenarios.lean >"$tmp/batch-lean.log" 2>&1 ||
+    setup_error "BatchScenarios.lean did not compile" "$(tail -n 40 "$tmp/batch-lean.log")"
+  [ -s "$tmp/BatchScenarios.c" ] ||
+    setup_error "BatchScenarios.lean produced no C output"
+  bounded_build lake env leanc -o "$tmp/pinnedLaneBatch" "$tmp/BatchScenarios.c" "@$link" \
+    >"$tmp/batch-link.log" 2>&1 ||
+    setup_error "the batch scenario driver did not link" "$(tail -n 40 "$tmp/batch-link.log")"
+  [ -x "$tmp/pinnedLaneBatch" ] || setup_error "the batch scenario driver was not produced"
+  batch_driver="$tmp/pinnedLaneBatch"
+}
+
+is_tag_list() {
+  [ -z "$1" ] && return 0
+  [[ "$1" =~ ^[0-9]+(,[0-9]+)*$ ]]
+}
+
+batch_field_count() {
+  printf '%s\n' "$1" | tr '|' '\n' | grep -c "^$2=" || true
+}
+
+list_count() {
+  if [ -z "$1" ]; then
+    printf '0'
+  else
+    printf '%s\n' "$1" | tr ',' '\n' | wc -l | tr -d ' '
+  fi
+}
+
+require_batch_record() {
+  local line="$1" name="$2" spec key kind val count field_count token_count expected done_count done_val
+  shift 2
+  field_count=0
+  for spec in "$@"; do
+    key="${spec%%:*}"
+    kind="${spec##*:}"
+    count="$(batch_field_count "$line" "$key")"
+    [ "$count" -eq 1 ] ||
+      setup_error "$name record field '$key' is absent or repeated ($count occurrences)" "record: $line"
+    val="$(batch_field "$line" "$key")"
+    case "$kind" in
+      num)
+        is_nat "$val" ||
+          setup_error "$name record field '$key' is not decimal: '$val'" "record: $line"
+        ;;
+      list)
+        is_tag_list "$val" ||
+          setup_error "$name record field '$key' is not a comma-separated decimal tag list: '$val'" \
+            "record: $line"
+        ;;
+      *)
+        setup_error "internal: unknown record field kind '$kind'"
+        ;;
+    esac
+    field_count=$((field_count + 1))
+  done
+  done_count="$(batch_field_count "$line" done)"
+  [ "$done_count" -eq 1 ] ||
+    setup_error "$name record field 'done' is absent or repeated ($done_count occurrences)" "record: $line"
+  done_val="$(batch_field "$line" done)"
+  [ "$done_val" = "1" ] ||
+    setup_error "$name record field 'done' is not 1: '$done_val'" "record: $line"
+  token_count="$(printf '%s\n' "$line" | tr '|' '\n' | wc -l | tr -d ' ')"
+  expected=$((field_count + 3))
+  [ "$token_count" -eq "$expected" ] ||
+    setup_error "$name record has $token_count fields, expected $expected" "record: $line"
+}
+
+batch_field() {
+  field "$1" "$2"
+}
+
+batch_assert_eq() {
+  local actual="$1" expected="$2" relation="$3" line="$4"
+  [ "$actual" = "$expected" ] ||
+    assertion_failed "$relation (observed $actual, expected $expected)" "record: $line"
+}
+
+run_batch() {
+  local name="$1" log="$tmp/$1.log" rc
+  : >"$log"
+  timeout "$watchdog" "$batch_driver" "$name" >"$log" 2>&1
+  rc=$?
+  [ "$rc" -ne 124 ] ||
+    setup_error "the $name caller did not finish within ${watchdog}s" "$(tail -n 20 "$log")"
+  [ "$rc" -eq 0 ] ||
+    setup_error "the $name caller exited $rc" "$(tail -n 20 "$log")"
+  scenario_record "$log" "$name"
+}
+
+run_pl3() {
+  label=PL3
+  local line owner_tag owner_push_mt foreign_pushed admitted foreign_mt pre_depth pre_taken pre_ready
+  local prefer_first take_order drain_none take_locks post_depth post_taken post_ready finalizers
+  local expected_order foreign_count
+  line="$(run_batch PL3)"
+  require_batch_record "$line" PL3 \
+    ownerTag:num ownerPushMt:num foreignPushed:list admittedCount:num foreignPushMt:num \
+    preDepth:num preTaken:num preReady:num preferAfterFirstTake:num takeOrder:list \
+    drainReturnedNone:num takeLockAttempts:num postDepth:num postTaken:num postReady:num \
+    payloadFinalizers:num
+  owner_tag="$(batch_field "$line" ownerTag)"
+  owner_push_mt="$(batch_field "$line" ownerPushMt)"
+  foreign_pushed="$(batch_field "$line" foreignPushed)"
+  admitted="$(batch_field "$line" admittedCount)"
+  foreign_mt="$(batch_field "$line" foreignPushMt)"
+  pre_depth="$(batch_field "$line" preDepth)"
+  pre_taken="$(batch_field "$line" preTaken)"
+  pre_ready="$(batch_field "$line" preReady)"
+  prefer_first="$(batch_field "$line" preferAfterFirstTake)"
+  take_order="$(batch_field "$line" takeOrder)"
+  drain_none="$(batch_field "$line" drainReturnedNone)"
+  take_locks="$(batch_field "$line" takeLockAttempts)"
+  post_depth="$(batch_field "$line" postDepth)"
+  post_taken="$(batch_field "$line" postTaken)"
+  post_ready="$(batch_field "$line" postReady)"
+  finalizers="$(batch_field "$line" payloadFinalizers)"
+  # PL3-1: owner priority first, then exact foreign push FIFO.
+  expected_order="$owner_tag,$foreign_pushed"
+  batch_assert_eq "$take_order" "$expected_order" \
+    'takeOrder == ownerTag ++ "," ++ foreignPushed' "$line"
+  # PL3-2: admission count and marking samples.
+  foreign_count="$(list_count "$foreign_pushed")"
+  batch_assert_eq "$admitted" "$foreign_count" 'admittedCount == comma-count of foreignPushed' "$line"
+  batch_assert_eq "$foreign_mt" "1" 'foreignPushMt == 1' "$line"
+  batch_assert_eq "$owner_push_mt" "1" 'ownerPushMt == 1' "$line"
+  # PL3-3: depth, taken, readiness and prefer readings.
+  batch_assert_eq "$pre_depth" "$(( 1 + admitted ))" 'preDepth == 1 + admittedCount' "$line"
+  batch_assert_eq "$post_depth" "0" 'postDepth == 0' "$line"
+  batch_assert_eq "$post_taken" "$(( admitted + 1 ))" 'postTaken == admittedCount + 1' "$line"
+  batch_assert_eq "$pre_ready" "1" 'preReady == 1' "$line"
+  batch_assert_eq "$post_ready" "0" 'postReady == 0' "$line"
+  batch_assert_eq "$drain_none" "1" 'drainReturnedNone == 1' "$line"
+  batch_assert_eq "$prefer_first" "0" 'preferAfterFirstTake == 0' "$line"
+  # PL3-4: one detach lock for the whole foreign batch, none for owner FIFO or backlog pops.
+  batch_assert_eq "$take_locks" "1" 'takeLockAttempts == 1' "$line"
+  # PL3-5: every accepted payload released exactly once after being taken.
+  batch_assert_eq "$finalizers" "$(( admitted + 1 ))" \
+    'payloadFinalizers == admittedCount + 1' "$line"
+  printf 'pinned-lane-contract|PL3|takeLockAttempts=%s|admittedCount=%s|takeOrder=%s|payloadFinalizers=%s\n' \
+    "$take_locks" "$admitted" "$take_order" "$finalizers"
+}
+
+run_pl4() {
+  label=PL4
+  local line pushed pre_depth pre_ready first_take_tag first_take_locks ready_first depth_first
+  local taken_first refill_tag refill_admitted ready_refill depth_refill take_order drain_none
+  local drain_locks post_depth post_taken post_ready control_ready control_depth control_taken
+  local control_empty finalizers pushed_count expected_order
+  line="$(run_batch PL4)"
+  require_batch_record "$line" PL4 \
+    pushed:list preDepth:num preReady:num firstTakeTag:num firstTakeLockAttempts:num \
+    readyAfterFirstTake:num depthAfterFirstTake:num takenAfterFirstTake:num refillTag:num \
+    refillAdmitted:num readyAfterRefill:num depthAfterRefill:num takeOrder:list \
+    drainReturnedNone:num drainLockAttempts:num postDepth:num postTaken:num postReady:num \
+    controlReady:num controlDepth:num controlTaken:num controlEmptyTake:num payloadFinalizers:num
+  pushed="$(batch_field "$line" pushed)"
+  pre_depth="$(batch_field "$line" preDepth)"
+  pre_ready="$(batch_field "$line" preReady)"
+  first_take_tag="$(batch_field "$line" firstTakeTag)"
+  first_take_locks="$(batch_field "$line" firstTakeLockAttempts)"
+  ready_first="$(batch_field "$line" readyAfterFirstTake)"
+  depth_first="$(batch_field "$line" depthAfterFirstTake)"
+  taken_first="$(batch_field "$line" takenAfterFirstTake)"
+  refill_tag="$(batch_field "$line" refillTag)"
+  refill_admitted="$(batch_field "$line" refillAdmitted)"
+  ready_refill="$(batch_field "$line" readyAfterRefill)"
+  depth_refill="$(batch_field "$line" depthAfterRefill)"
+  take_order="$(batch_field "$line" takeOrder)"
+  drain_none="$(batch_field "$line" drainReturnedNone)"
+  drain_locks="$(batch_field "$line" drainLockAttempts)"
+  post_depth="$(batch_field "$line" postDepth)"
+  post_taken="$(batch_field "$line" postTaken)"
+  post_ready="$(batch_field "$line" postReady)"
+  control_ready="$(batch_field "$line" controlReady)"
+  control_depth="$(batch_field "$line" controlDepth)"
+  control_taken="$(batch_field "$line" controlTaken)"
+  control_empty="$(batch_field "$line" controlEmptyTake)"
+  finalizers="$(batch_field "$line" payloadFinalizers)"
+  pushed_count="$(list_count "$pushed")"
+  # PL4-1: detaching the inbound list clears readiness while the backlog holds the rest.
+  batch_assert_eq "$ready_first" "0" 'readyAfterFirstTake == 0' "$line"
+  batch_assert_eq "$depth_first" "$(( pushed_count - 1 ))" \
+    'depthAfterFirstTake == pushedCount - 1' "$line"
+  batch_assert_eq "$taken_first" "1" 'takenAfterFirstTake == 1' "$line"
+  # PL4-2: the refill publishes readiness without losing backlog items.
+  batch_assert_eq "$refill_admitted" "1" 'refillAdmitted == 1' "$line"
+  batch_assert_eq "$ready_refill" "1" 'readyAfterRefill == 1' "$line"
+  batch_assert_eq "$depth_refill" "$pushed_count" 'depthAfterRefill == pushedCount' "$line"
+  # PL4-3: exact FIFO across detach and refill.
+  expected_order="$pushed,$refill_tag"
+  batch_assert_eq "$take_order" "$expected_order" \
+    'takeOrder == pushed ++ "," ++ refillTag' "$line"
+  # PL4-4: one detach lock for the refill batch, none for backlog pops.
+  batch_assert_eq "$drain_locks" "1" 'drainLockAttempts == 1' "$line"
+  # PL4-5: post-drain state.
+  batch_assert_eq "$post_depth" "0" 'postDepth == 0' "$line"
+  batch_assert_eq "$post_taken" "$(( pushed_count + 1 ))" 'postTaken == pushedCount + 1' "$line"
+  batch_assert_eq "$post_ready" "0" 'postReady == 0' "$line"
+  batch_assert_eq "$drain_none" "1" 'drainReturnedNone == 1' "$line"
+  # PL4-6: control cell sees ready clear and an empty take after its drain.
+  batch_assert_eq "$control_ready" "0" 'controlReady == 0' "$line"
+  batch_assert_eq "$control_depth" "0" 'controlDepth == 0' "$line"
+  batch_assert_eq "$control_taken" "1" 'controlTaken == 1' "$line"
+  batch_assert_eq "$control_empty" "1" 'controlEmptyTake == 1' "$line"
+  # PL4-7: four initial, one refill, one control payload released.
+  batch_assert_eq "$finalizers" "$(( pushed_count + 1 + 1 ))" \
+    'payloadFinalizers == pushedCount + 1 + 1' "$line"
+  printf 'pinned-lane-contract|PL4|takeOrder=%s|readyAfterFirstTake=%s|drainLockAttempts=%s|payloadFinalizers=%s\n' \
+    "$take_order" "$ready_first" "$drain_locks" "$finalizers"
+}
+
+run_pl5() {
+  label=PL5
+  local line foreign_pushed after_close_pushed first_take_tag refused_admission refused_pre_mt
+  local refused_post_mt refused_rc_before refused_rc_after refused_readable take_order
+  local pre_drain_depth pre_drain_taken pre_drain_ready drain_none drain_locks post_drain_depth
+  local post_drain_taken post_drain_ready finalizers_before destroy_tail_tag pre_destroy_depth
+  local pre_destroy_taken destroyed post_destroy_depth post_destroy_taken post_destroy_ready
+  local finalizers_destroy late_admission finalizers_late post_late_depth post_late_taken
+  local post_late_ready destroyed_late finalizers_second expected_order first_foreign
+  line="$(run_batch PL5)"
+  require_batch_record "$line" PL5 \
+    foreignPushed:list afterClosePushed:list firstTakeTag:num \
+    refusedAdmission:num refusedPreMt:num refusedPostMt:num refusedRcBefore:num refusedRcAfter:num \
+    refusedReadable:num takeOrder:list preDrainDepth:num preDrainTaken:num preDrainReady:num \
+    drainReturnedNone:num drainLockAttempts:num postDrainDepth:num postDrainTaken:num postDrainReady:num \
+    finalizersBeforeDestroy:num destroyTailTag:num preDestroyDepth:num preDestroyTaken:num \
+    destroyed:num finalizersAfterDestroy:num postDestroyDepth:num postDestroyTaken:num \
+    postDestroyReady:num lateForeignAdmission:num finalizersAfterLate:num postLateDepth:num \
+    postLateTaken:num postLateReady:num destroyedAfterLate:num finalizersAfterSecondDestroy:num
+  foreign_pushed="$(batch_field "$line" foreignPushed)"
+  after_close_pushed="$(batch_field "$line" afterClosePushed)"
+  first_take_tag="$(batch_field "$line" firstTakeTag)"
+  refused_admission="$(batch_field "$line" refusedAdmission)"
+  refused_pre_mt="$(batch_field "$line" refusedPreMt)"
+  refused_post_mt="$(batch_field "$line" refusedPostMt)"
+  refused_rc_before="$(batch_field "$line" refusedRcBefore)"
+  refused_rc_after="$(batch_field "$line" refusedRcAfter)"
+  refused_readable="$(batch_field "$line" refusedReadable)"
+  take_order="$(batch_field "$line" takeOrder)"
+  pre_drain_depth="$(batch_field "$line" preDrainDepth)"
+  pre_drain_taken="$(batch_field "$line" preDrainTaken)"
+  pre_drain_ready="$(batch_field "$line" preDrainReady)"
+  drain_none="$(batch_field "$line" drainReturnedNone)"
+  drain_locks="$(batch_field "$line" drainLockAttempts)"
+  post_drain_depth="$(batch_field "$line" postDrainDepth)"
+  post_drain_taken="$(batch_field "$line" postDrainTaken)"
+  post_drain_ready="$(batch_field "$line" postDrainReady)"
+  finalizers_before="$(batch_field "$line" finalizersBeforeDestroy)"
+  destroy_tail_tag="$(batch_field "$line" destroyTailTag)"
+  pre_destroy_depth="$(batch_field "$line" preDestroyDepth)"
+  pre_destroy_taken="$(batch_field "$line" preDestroyTaken)"
+  destroyed="$(batch_field "$line" destroyed)"
+  finalizers_destroy="$(batch_field "$line" finalizersAfterDestroy)"
+  post_destroy_depth="$(batch_field "$line" postDestroyDepth)"
+  post_destroy_taken="$(batch_field "$line" postDestroyTaken)"
+  post_destroy_ready="$(batch_field "$line" postDestroyReady)"
+  late_admission="$(batch_field "$line" lateForeignAdmission)"
+  finalizers_late="$(batch_field "$line" finalizersAfterLate)"
+  post_late_depth="$(batch_field "$line" postLateDepth)"
+  post_late_taken="$(batch_field "$line" postLateTaken)"
+  post_late_ready="$(batch_field "$line" postLateReady)"
+  destroyed_late="$(batch_field "$line" destroyedAfterLate)"
+  finalizers_second="$(batch_field "$line" finalizersAfterSecondDestroy)"
+  # PL5-1: refusal leaves the payload unmarked, consumes one reference, and the alias stays readable.
+  batch_assert_eq "$refused_admission" "0" 'refusedAdmission == 0' "$line"
+  batch_assert_eq "$refused_pre_mt" "0" 'refusedPreMt == 0' "$line"
+  batch_assert_eq "$refused_post_mt" "0" 'refusedPostMt == 0' "$line"
+  [ "$refused_rc_before" = "$refused_rc_after" ] ||
+    assertion_failed "refusedRcBefore == refusedRcAfter (observed $refused_rc_before vs $refused_rc_after)" \
+      "record: $line"
+  [ "$refused_rc_before" -gt 0 ] ||
+    assertion_failed "refusedRcBefore > 0 (observed $refused_rc_before)" "record: $line"
+  batch_assert_eq "$refused_readable" "1" 'refusedReadable == 1' "$line"
+  # PL5-2: earlier items first, close-path items appended in FIFO after them.
+  expected_order="$foreign_pushed,$after_close_pushed"
+  batch_assert_eq "$take_order" "$expected_order" \
+    'takeOrder == foreignPushed ++ "," ++ afterClosePushed' "$line"
+  first_foreign="${foreign_pushed%%,*}"
+  batch_assert_eq "$first_take_tag" "$first_foreign" \
+    'firstTakeTag == first element of foreignPushed' "$line"
+  # PL5-3: pre-drain and post-drain state.
+  batch_assert_eq "$pre_drain_depth" "4" 'preDrainDepth == 4' "$line"
+  batch_assert_eq "$pre_drain_taken" "1" 'preDrainTaken == 1' "$line"
+  batch_assert_eq "$pre_drain_ready" "1" 'preDrainReady == 1' "$line"
+  batch_assert_eq "$post_drain_depth" "0" 'postDrainDepth == 0' "$line"
+  batch_assert_eq "$post_drain_taken" "5" 'postDrainTaken == 5' "$line"
+  batch_assert_eq "$post_drain_ready" "0" 'postDrainReady == 0' "$line"
+  batch_assert_eq "$drain_none" "1" 'drainReturnedNone == 1' "$line"
+  # PL5-4: one detach lock for the post-close refill batch, none for backlog pops.
+  batch_assert_eq "$drain_locks" "1" 'drainLockAttempts == 1' "$line"
+  # PL5-5: all drained and refused payloads released once; destroy-tail still queued.
+  batch_assert_eq "$finalizers_before" "6" 'finalizersBeforeDestroy == 6' "$line"
+  # PL5-6: destroy releases the unserved destroy-tail item exactly once.
+  batch_assert_eq "$pre_destroy_depth" "1" 'preDestroyDepth == 1' "$line"
+  batch_assert_eq "$pre_destroy_taken" "5" 'preDestroyTaken == 5' "$line"
+  batch_assert_eq "$destroyed" "1" 'destroyed == 1' "$line"
+  batch_assert_eq "$post_destroy_depth" "0" 'postDestroyDepth == 0' "$line"
+  batch_assert_eq "$post_destroy_taken" "5" 'postDestroyTaken == 5' "$line"
+  batch_assert_eq "$post_destroy_ready" "0" 'postDestroyReady == 0' "$line"
+  batch_assert_eq "$finalizers_destroy" "7" 'finalizersAfterDestroy == 7' "$line"
+  # PL5-7: late pushes onto the tombstone drop each payload once.
+  batch_assert_eq "$late_admission" "0" 'lateForeignAdmission == 0' "$line"
+  batch_assert_eq "$finalizers_late" "10" 'finalizersAfterLate == 10' "$line"
+  batch_assert_eq "$post_late_depth" "0" 'postLateDepth == 0' "$line"
+  batch_assert_eq "$post_late_taken" "5" 'postLateTaken == 5' "$line"
+  batch_assert_eq "$post_late_ready" "0" 'postLateReady == 0' "$line"
+  batch_assert_eq "$destroyed_late" "1" 'destroyedAfterLate == 1' "$line"
+  # PL5-8: second destroy is idempotent.
+  batch_assert_eq "$finalizers_second" "10" 'finalizersAfterSecondDestroy == 10' "$line"
+  printf 'pinned-lane-contract|PL5|takeOrder=%s|drainLockAttempts=%s|finalizersAfterSecondDestroy=%s\n' \
+    "$take_order" "$drain_locks" "$finalizers_second"
+}
+
+case "$scenario" in
+  PL3 | PL4 | PL5)
+    build_batch_driver
+    ;;
+  *)
+    build_driver
+    ;;
+esac
 
 case "$scenario" in
   PL1) run_pl1 ;;
@@ -941,4 +1275,7 @@ case "$scenario" in
     run_pl2
     run_pl1
     ;;
+  PL3) run_pl3 ;;
+  PL4) run_pl4 ;;
+  PL5) run_pl5 ;;
 esac

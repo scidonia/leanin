@@ -21,6 +21,14 @@ client|mode=<send|hold>|sentHex=<hex>|sentLen=<n>|replyHex=<hex>|replyLen=<n>|eo
 
 `beforeOwner`/`afterOwner` and `beforeFire`/`afterFire` are readings of `Sched.Executor.Snapshot.pinnedBroadcasts`; `taken0Before`/`taken0After` are readings of that snapshot's worker-0 pinned take count. The client prints its own bytes, so PL1's `receivedHex`/`receivedLen` is bound to the exact bytes the client sent rather than to a value the caller chose.
 
+The batch scenarios PL3–PL5 use the native bench-copy cell boundary and print one record each. Numeric fields are decimal; list fields are comma-separated decimal tags (empty when none). Duplicate, absent or malformed fields are setup errors (exit 2); a parsed field holding a value that violates its named relation is the scenario's own assertion (exit 1).
+
+```
+pl|scenario=PL3|ownerTag=<n>|ownerPushMt=<0|1>|foreignPushed=<tags>|admittedCount=<n>|foreignPushMt=<0|1>|preDepth=<n>|preTaken=<n>|preReady=<0|1>|preferAfterFirstTake=<n>|takeOrder=<tags>|drainReturnedNone=<0|1>|takeLockAttempts=<n>|postDepth=<n>|postTaken=<n>|postReady=<0|1>|payloadFinalizers=<n>|done=1
+pl|scenario=PL4|pushed=<tags>|preDepth=<n>|preReady=<0|1>|firstTakeTag=<n>|firstTakeLockAttempts=<n>|readyAfterFirstTake=<0|1>|depthAfterFirstTake=<n>|takenAfterFirstTake=<n>|refillTag=<n>|refillAdmitted=<0|1>|readyAfterRefill=<0|1>|depthAfterRefill=<n>|takeOrder=<tags>|drainReturnedNone=<0|1>|drainLockAttempts=<n>|postDepth=<n>|postTaken=<n>|postReady=<0|1>|controlReady=<0|1>|controlDepth=<n>|controlTaken=<n>|controlEmptyTake=<0|1>|payloadFinalizers=<n>|done=1
+pl|scenario=PL5|foreignPushed=<tags>|afterClosePushed=<tags>|firstTakeTag=<n>|refusedAdmission=<0|1>|refusedPreMt=<0|1>|refusedPostMt=<0|1>|refusedRcBefore=<n>|refusedRcAfter=<n>|refusedReadable=<0|1>|takeOrder=<tags>|preDrainDepth=<n>|preDrainTaken=<n>|preDrainReady=<0|1>|drainReturnedNone=<0|1>|drainLockAttempts=<n>|postDrainDepth=<n>|postDrainTaken=<n>|postDrainReady=<0|1>|finalizersBeforeDestroy=<n>|destroyTailTag=<n>|preDestroyDepth=<n>|preDestroyTaken=<n>|destroyed=<0|1>|finalizersAfterDestroy=<n>|postDestroyDepth=<n>|postDestroyTaken=<n>|postDestroyReady=<0|1>|lateForeignAdmission=<0|1>|finalizersAfterLate=<n>|postLateDepth=<n>|postLateTaken=<n>|postLateReady=<0|1>|destroyedAfterLate=<0|1>|finalizersAfterSecondDestroy=<n>|done=1
+```
+
 ## The pinned lane's two verbs
 
 `Sched.Executor.takeFor` alternates worker `i`'s own pool with its pinned lane. The lane is owner-only: no placement rule, flush, steal or shared pull can move an entry. `Sched.Executor.park` reads the parker's readiness word from its pinned cell while in the shared-cell critical section; a foreign pinned enqueue sets that cell-local word and broadcasts while waiters are parked, and an owner-made enqueue sets neither.
@@ -51,6 +59,65 @@ The gate is opened by the fixture's caller and the stored fire is invoked on wor
 
 The check asserts `sourceWorker = 1`, `connectionOwnerWorker = 0`, `sourceWorker != connectionOwnerWorker`, `resumeWorker = 0`, `fireTid = metric1Tid`, `resumeTid = metric0Tid`, a broadcast delta of one and a worker-0 pinned-take delta of one. It passes on both the owner-route tree and the tree whose owner push is still the always-foreign push: a timer fire was already delivered through the foreign verb, so it is the affirmative control for the counter and the lane, not a second expected red.
 
+## PL3 — batch foreign admission/take lock budget, owner priority, FIFO order and marking
+
+**Boundary and fixture.** The bench copy of `PinnedCell` (`np_pinned_bench_cell_*`) and the existing bench probes (`np_pinned_probe_*`), compiled from the same `c/pinned_cell.c` under `-DPINNED_CELL_BENCH_ONLY` into `.lake/build/lib/libpinned_cell_bench.a`. The test-only fixture `tests/pinned-lane/BatchScenarios.lean` compiles into the shell's temporary directory and drives the cell through those C entry points as a deterministic single-threaded caller; no loopback, socket, network, live clock or external system participates.
+
+**Given.** A fresh bench cell with the counted probe reset; owner item `100` pushed through `push_owner` (recording `ownerPushMt` from the push MT sample); eight foreign items `101…108` pushed through `try_push_foreign` (recording `foreignPushed`, `admittedCount`, and the last `foreignPushMt`); `preDepth`, `preTaken`, `preReady`. `prefer` is set to `1`, the lock-attempt counter is reset, and the cell is drained with `take` until `none` (recording `takeOrder`, `preferAfterFirstTake`, `drainReturnedNone`), then `takeLockAttempts`, the post-state readings and `payloadFinalizers` are read.
+
+**Then.**
+
+1. `takeOrder` equals `ownerTag ++ "," ++ foreignPushed` (owner priority first, then exact foreign push FIFO);
+2. `admittedCount` equals the comma-count of `foreignPushed`, `foreignPushMt = 1` and `ownerPushMt = 1`;
+3. `preDepth = 1 + admittedCount`, `postDepth = 0`, `postTaken = admittedCount + 1`, `preReady = 1`, `postReady = 0`, `drainReturnedNone = 1`, `preferAfterFirstTake = 0`;
+4. `takeLockAttempts = 1` (one detach lock for the whole foreign batch, none for owner FIFO or backlog pops) while `admittedCount = 8`, so the budget is a batch relation, not a per-item one;
+5. `payloadFinalizers = admittedCount + 1` (every accepted payload released exactly once after being taken).
+
+**Reachability and base observation.** `red` at base `a9b7fa7ee15494e95291e62558536cf54511d94f`: the boundary and all symbols exist there, so this is not `new surface`. At base `take` locks once per foreign item popped, so the scenario's own `Then` fails at relation 4 with `takeLockAttempts = 8` observed against expected `1`; relations 1–3 and 5 hold at base as affirmative controls. A build, missing-symbol or setup failure is not a red.
+
+**Focused command.** `nix develop -c bash tests/pinned-lane-contract.sh PL3`.
+
+## PL4 — readiness and no lost wake across backlog detach and refill
+
+**Boundary and fixture.** The same bench-copy cell and bench probes as PL3, driven by `tests/pinned-lane/BatchScenarios.lean` as a deterministic single-threaded caller; no loopback, socket, network or live clock participates.
+
+**Given.** A fresh bench cell with the probe reset; four foreign items `201,202,203,204` pushed through `try_push_foreign` (recording `pushed`, `preDepth`, `preReady`); lock attempts reset; the first item taken (`firstTakeTag`, then `firstTakeLockAttempts`, `readyAfterFirstTake`, `depthAfterFirstTake`, `takenAfterFirstTake`); one refill foreign item `205` pushed (`refillTag`, `refillAdmitted`, `readyAfterRefill`, `depthAfterRefill`); lock attempts reset again; the remaining work drained with `take` until `none` (`takeOrder` includes the first item; `drainReturnedNone`), then `drainLockAttempts`, `postDepth`, `postTaken`, `postReady`. A second fresh bench cell is the control: one foreign item `206` pushed, one item drained, then `controlReady`, `controlDepth`, `controlTaken` and `controlEmptyTake` (a subsequent `take` returned `none`, encoded 1/0) are read, followed by the final `payloadFinalizers`.
+
+**Then.**
+
+1. `readyAfterFirstTake = 0`, `depthAfterFirstTake = pushedCount - 1` and `takenAfterFirstTake = 1` (detaching the inbound list clears readiness under the submission lock while the owner-only backlog holds the rest; depth includes the backlog);
+2. `refillAdmitted = 1`, `readyAfterRefill = 1`, `depthAfterRefill = pushedCount` (the refill publishes readiness without losing backlog items);
+3. `takeOrder` equals `pushed ++ "," ++ refillTag` (exact FIFO across detach and refill);
+4. `drainLockAttempts = 1` (one detach for the refill batch, none for backlog pops; the initial take's lock was reset before this count) while the drain serves `pushedCount` remaining items (three backlog + one refill);
+5. `postDepth = 0`, `postTaken = pushedCount + 1`, `postReady = 0`, `drainReturnedNone = 1`;
+6. control: `controlReady = 0`, `controlDepth = 0`, `controlTaken = 1`, `controlEmptyTake = 1` (no push after drain sees ready clear and an empty take);
+7. `payloadFinalizers = pushedCount + 1 + 1` (four initial, one refill, one control).
+
+**Reachability and base observation.** `red` at base `a9b7fa7ee15494e95291e62558536cf54511d94f`: the boundary and all symbols exist there, so this is not `new surface`. At base the remaining inbound items keep `ready = 1` after the first foreign pop (readiness clears only when `foreign_head` becomes empty after the last pop), and each remaining foreign pop locks, so the scenario's own `Then` fails at relation 1 (`readyAfterFirstTake` observed `1` against expected `0`) and at relation 4 (`drainLockAttempts` observed `4` against expected `1`). Relations 2, 3, 5, 6 and 7 hold at base as controls.
+
+**Focused command.** `nix develop -c bash tests/pinned-lane-contract.sh PL4`.
+
+## PL5 — close, refusal, after-close FIFO, destroy with detached backlog and tombstone drops
+
+**Boundary and fixture.** The same bench-copy cell and bench probes as PL3, driven by `tests/pinned-lane/BatchScenarios.lean` as a deterministic single-threaded caller; the refused-payload reading uses the retained-alias pattern (`np_pinned_probe_is_mt`, `np_pinned_probe_rc`, `np_pinned_probe_payload_tag`) and no loopback, socket, network or live clock participates.
+
+**Given.** A fresh bench cell with the probe reset; foreign items `10,11,12` pushed through `try_push_foreign` (each accepted); one item taken (`firstTakeTag`); `close`; a counted payload tag `20` read with `refusedPreMt` and `refusedRcBefore`, pushed through `try_push_foreign` (`refusedAdmission`), then read with `refusedPostMt`, `refusedRcAfter` and `refusedReadable`; two close-path items `30,31` pushed through `push_after_close` (recording `foreignPushed`, `afterClosePushed`, `preDrainDepth`, `preDrainTaken`, `preDrainReady`); lock attempts reset; the cell drained with `take` until `none` (`takeOrder`, `drainReturnedNone`, `postDrainDepth`, `postDrainTaken`, `postDrainReady`, `drainLockAttempts`, `finalizersBeforeDestroy`); one more `push_after_close` item `40` (`destroyTailTag`, `preDestroyDepth`, `preDestroyTaken`); `destroy` (`destroyed`, `finalizersAfterDestroy`, `postDestroyDepth`, `postDestroyTaken`, `postDestroyReady`); three late pushes onto the tombstone (`push_owner` tag `50`, `try_push_foreign` tag `51` recording `lateForeignAdmission`, `push_after_close` tag `52`), then `finalizersAfterLate`, `postLateDepth`, `postLateTaken`, `postLateReady`, `destroyedAfterLate`; a second `destroy` and `finalizersAfterSecondDestroy`.
+
+**Then.**
+
+1. refusal: `refusedAdmission = 0`, `refusedPreMt = 0`, `refusedPostMt = 0`, `refusedRcBefore = refusedRcAfter` and `refusedRcBefore > 0`, `refusedReadable = 1` (refused payload not marked, consumed once, alias still live and readable);
+2. `takeOrder` equals `foreignPushed ++ "," ++ afterClosePushed` (earlier items first, close-path items appended in FIFO after them), and `firstTakeTag` equals the first element of `foreignPushed`;
+3. `preDrainDepth = 4`, `preDrainTaken = 1`, `preDrainReady = 1`; `postDrainDepth = 0`, `postDrainTaken = 5`, `postDrainReady = 0`, `drainReturnedNone = 1`;
+4. `drainLockAttempts = 1` (one detach for the post-close refill batch; the remaining earlier backlog and close-path items are served without per-item locks);
+5. `finalizersBeforeDestroy = 6` (initial three, two after-close drained, and the refused payload released once; no unserved release yet);
+6. `preDestroyDepth = 1`, `preDestroyTaken = 5`; after destroy `destroyed = 1`, `postDestroyDepth = 0`, `postDestroyTaken = 5`, `postDestroyReady = 0`, `finalizersAfterDestroy = 7` (the unserved destroy-tail item released exactly once);
+7. late pushes: `lateForeignAdmission = 0`, `finalizersAfterLate = 10` (three late payloads dropped exactly once, no queued release), `postLateDepth = 0`, `postLateTaken = 5`, `postLateReady = 0`, `destroyedAfterLate = 1`;
+8. second destroy is idempotent: `finalizersAfterSecondDestroy = 10` (no double release).
+
+**Reachability and base observation.** `red` at base `a9b7fa7ee15494e95291e62558536cf54511d94f`: the boundary and all symbols exist there, so this is not `new surface`. All close, refusal, order, depth, taken, finalizer, destroy and late-drop relations hold identically at base, except that base `take` locks per remaining foreign item, so the scenario's own `Then` fails at relation 4 with `drainLockAttempts = 4` observed against expected `1`. The intermediate readiness difference after the first take is deliberately not recorded or asserted in PL5 (PL4 owns readiness).
+
+**Focused command.** `nix develop -c bash tests/pinned-lane-contract.sh PL5`.
+
 ## Command
 
 In a clean checkout, run the setup step once; it resolves `.lake/packages` and builds the executable the fixture links against, without `lake update` and without editing `lake-manifest.json`:
@@ -66,3 +133,11 @@ nix develop -c bash tests/pinned-lane-contract.sh PL1-PL2
 ```
 
 `PL2` runs first, so its records exist whether or not PL1's assertion fails; `PL1` and `PL2` select one scenario each. The fixture builds `controls`, copies its link response, appends the runtime, task and executor objects a caller may need, compiles the caller, and links it with the socket shim. A missing `.lake/packages`, a tree without `lakefile.lean` or `lake-manifest.json`, a failed build, compile or link, a caller or client that does not run, a watchdog expiry, an absent, repeated or malformed record, or a staging barrier that never records is a setup error and exits 2. A record whose named relation does not hold is the scenario's own assertion and exits 1. The selected scenarios run against the tree they sit in.
+
+Each batch scenario builds its own native driver (`BatchScenarios.lean`) against the same `controls` link response minus the `Controls` export object, without the PL1/PL2 socket shim caller and without starting a loopback server or client:
+
+```bash
+nix develop -c bash tests/pinned-lane-contract.sh PL3
+nix develop -c bash tests/pinned-lane-contract.sh PL4
+nix develop -c bash tests/pinned-lane-contract.sh PL5
+```
