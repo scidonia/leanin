@@ -2,7 +2,7 @@
 
 The 0.21.0 branch carries the v0.20.0 benchmark baseline already; this roadmap carries the follow-up work that landed in the next-release draft PR #206. The base is `21fcda4` (benchmark baseline); accepted items merge here and are pushed to `release/0.21.0` for the draft pull request.
 
-The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes; the single-producer/single-consumer lane handoff fast path (#214) follows it and consumes its per-stream dispatch shape and baseline. The bounded MPSC connection-dispatch item (#215) follows #214 for the nats-lean outbound topology: N unpinned producers to one pinned owner consumer, blocking producers, per-producer FIFO, drain-before-exit, and a separate bounded MPSC control priority queue; it reuses the handoff engine where possible and keeps h2/nats shared-to-pinned return wakes explicit. Issue #209 (machine-form cancelable receive over PinnedConn) is included as a roadmap item without waiting on the downstream W2 migration report: its first shape can be decided from the current `PinnedConn.recv?`, `recvTimeout`/`recvTimeoutAfterSubmit` and `Runtime.select`/`awaitOp` primitives, with W2's call-site report able to confirm or amend the control/result shape by comment.
+The compiled bracket/finalizer item (#205) is already under development on `wi/205-bracket` from main; it is the first roadmap item and should not be dispatched a second time. The pinned-serve fixture flake (#207), the teardown-ordering/remedy issue (#208), the heterogeneous-select documentation (#211) and the plain-executor carrier snapshot (#212) follow with their stated ownership and overlap order. Benchmark coverage expansion (#213) adds the matched-worker peer suite, carrier scaling, contention, per-stream dispatch, wake decomposition, latency/counters, separate-host echo and stream-lifecycle shapes. The single-producer/single-consumer lane handoff (#214) and bounded MPSC connection-dispatch (#215) work are split so they can run in parallel: a small common core (#HCORE) supplies shared wake/result/close conventions and native atomic slot support; SPSC owns its own module/tests, MPSC owns its own data/control modules/tests, and shared PinnedConn/shared/external wake adapters, controls and docs land in the integration item I217 after both. Issue #209 (machine-form cancelable receive over PinnedConn) is included as a roadmap item without waiting on the downstream W2 migration report: its first shape can be decided from the current `PinnedConn.recv?`, `recvTimeout`/`recvTimeoutAfterSubmit` and `Runtime.select`/`awaitOp` primitives, with W2's call-site report able to confirm or amend the control/result shape by comment.
 
 Benchmark and diagnostic records remain printed and compared, not asserted; every recorded row names its commit, shape, load and device. The gate is `nix develop -c lake build`.
 
@@ -284,6 +284,39 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "Split SPSC/MPSC work so each owns separate modules/tests under the shared HCORE layer and integration is deferred to I217.",
+      "changes": [
+        {
+          "item": "H214",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and owner-lane delivery",
+            "hot-path tryOffer/tryTake contain no mutex/lock in steady state and the slow path boundaries (full, close, cancel, drain, ticket) are stated and pinned",
+            "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
+            "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes, separating lock-free hot-path throughput from full handoff",
+            "ParkedLane.Home MPMC behavior and existing tests unchanged"
+          ],
+          "to": [
+            "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and wake-target delivery",
+            "hot-path tryOffer/tryTake contain no mutex/lock in steady state and the slow path boundaries (full, close, cancel, drain, ticket) are stated and pinned",
+            "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
+            "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes, separating lock-free hot-path throughput from full handoff",
+            "ParkedLane.Home MPMC behavior and existing shared files unchanged"
+          ]
+        },
+        {
+          "item": "H214",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A distinct single-producer/single-consumer lane handoff primitive provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, and a separately stated slow path for full-queue parking, close/cancel/drain and ticket/outcome settlement; ParkedLane.Home MPMC semantics stay unchanged and benchmarks compare the hot path and full handoff with Home/Channel on the same shapes.",
+          "to": "A distinct single-producer/single-consumer lane handoff module provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, a separately stated slow path for full-queue parking/close/cancel/drain/ticket settlement, and integration through the common wake target without editing shared PinnedConn/executor/docs files; benchmarks compare hot path and full handoff with Home/Channel."
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -370,7 +403,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "LeanIn/Sched/Executor.lean",
         "docs/interface.md",
         "docs/design/08-service.md",
-        "tests/"
+        "tests/teardown-order-contract.md",
+        "tests/teardown-order-contract.sh",
+        "tests/teardown-order/"
       ],
       "overlap": "serialize",
       "order": 4,
@@ -473,64 +508,55 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
     {
       "id": "H214",
       "title": "Single-producer/single-consumer lane handoff fast path (#214)",
-      "outcome": "A distinct single-producer/single-consumer lane handoff primitive provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, and a separately stated slow path for full-queue parking, close/cancel/drain and ticket/outcome settlement; ParkedLane.Home MPMC semantics stay unchanged and benchmarks compare the hot path and full handoff with Home/Channel on the same shapes.",
+      "outcome": "A distinct single-producer/single-consumer lane handoff module provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, a separately stated slow path for full-queue parking/close/cancel/drain/ticket settlement, and integration through the common wake target without editing shared PinnedConn/executor/docs files; benchmarks compare hot path and full handoff with Home/Channel.",
       "dependsOn": [
-        "B213"
+        "HCORE"
       ],
       "ownedPaths": [
-        "LeanIn/Runtime/LaneHandoff.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Runtime/AtomicUInt64.lean",
-        "LeanIn/Runtime/Basic.lean",
-        "LeanIn/Exe/Controls.lean",
-        "LeanIn/Test/Control.lean",
-        "tests/",
-        "docs/interface.md",
-        "docs/async-guide.md",
-        "docs/design/12-machine-spec.md",
-        "docs/decisions.md"
+        "LeanIn/Runtime/LaneHandoff/Spsc.lean",
+        "c/lane_handoff_spsc.c",
+        "tests/spsc-handoff-contract.md",
+        "tests/spsc-handoff-contract.sh",
+        "tests/spsc-handoff/"
       ],
       "overlap": "serialize",
-      "order": 7,
-      "overlapNote": "Shares docs/interface.md, tests/ and runtime lifecycle surfaces with the earlier items; consumes B213's per-stream dispatch shape and baseline.",
+      "order": 8,
+      "overlapNote": "Depends on HCORE; owns only SPSC module/native/test files and is disjoint from M215 so both run in parallel.",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and owner-lane delivery",
+        "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and wake-target delivery",
         "hot-path tryOffer/tryTake contain no mutex/lock in steady state and the slow path boundaries (full, close, cancel, drain, ticket) are stated and pinned",
         "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
         "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes, separating lock-free hot-path throughput from full handoff",
-        "ParkedLane.Home MPMC behavior and existing tests unchanged"
+        "ParkedLane.Home MPMC behavior and existing shared files unchanged"
       ],
       "commit": "runtime: add the single-producer/single-consumer lane handoff"
     },
     {
       "id": "M215",
       "title": "Bounded MPSC connection dispatch with control priority lane (#215)",
-      "outcome": "A bounded MPSC lane handoff/connection dispatch primitive serves N unpinned producers to one pinned owner consumer with blocking producers (cancel-safe park on full), per-producer FIFO, no per-item ticket, shared-to-pinned owner wake through the owner's shared wake route, typed close/drain-before-exit (control empty, data empty, no in-flight batch) and a separate bounded MPSC control priority queue drained before data; it reuses the #214 handoff engine where safe and leaves ParkedLane.Home/Channel MPMC semantics unchanged.",
+      "outcome": "A distinct bounded MPSC module/trait serves N unpinned producers to one owner consumer with blocking producers (cancel-safe task park on full), per-producer FIFO, no per-item ticket, shared-to-pinned owner wake through a wake target, typed close/drain-before-exit (control empty, data empty, no in-flight batch), and a separate bounded MPSC control priority queue drained before data; it uses the HCORE common layer, not the SPSC module, and leaves ParkedLane.Home/Channel MPMC semantics unchanged.",
       "dependsOn": [
-        "H214"
+        "HCORE"
       ],
       "ownedPaths": [
-        "LeanIn/Runtime/LaneHandoff.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Runtime/Basic.lean",
-        "LeanIn/Runtime/AtomicUInt64.lean",
-        "LeanIn/Exe/Controls.lean",
-        "LeanIn/Test/Control.lean",
-        "tests/",
-        "docs/interface.md",
-        "docs/async-guide.md",
-        "docs/design/12-machine-spec.md",
-        "docs/decisions.md"
+        "LeanIn/Runtime/LaneHandoff/Mpsc.lean",
+        "LeanIn/Runtime/LaneHandoff/MpscControl.lean",
+        "c/lane_handoff_mpsc.c",
+        "tests/mpsc-handoff-contract.md",
+        "tests/mpsc-handoff-contract.sh",
+        "tests/mpsc-handoff/",
+        "tests/mpsc-control-contract.md",
+        "tests/mpsc-control-contract.sh"
       ],
       "overlap": "serialize",
-      "order": 8,
-      "overlapNote": "Shares handoff/runtime/docs/tests surfaces with H214; follows H214.",
+      "order": 9,
+      "overlapNote": "Depends on HCORE; owns only MPSC module/native/test files and is disjoint from H214 so both run in parallel.",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "focused contracts for multi-producer per-producer FIFO, blocking producer park/cancel on full, shared-to-pinned owner wake and no lost wakeup",
+        "focused contracts for multi-producer per-producer FIFO, blocking producer park/cancel on full, shared-to-pinned owner wake through wake target and no lost wakeup",
         "separate MPSC control queue drained before data, keepalive owner-internal, and drain-settled predicate pinned",
         "typed close/drain-before-exit and accepted-item settlement pinned; ParkedLane.Home unchanged",
         "benchmark comparing MPSC dispatch with Channel/Home on a connection-dispatch shape; hot path vs slow path separated"
@@ -556,7 +582,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/design/12-machine-spec.md"
       ],
       "overlap": "serialize",
-      "order": 9,
+      "order": 10,
       "overlapNote": "Shares PinnedConn/runtime and docs/tests surfaces with F205 and H214; follows F205 and serializes with the handoff items.",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -568,6 +594,61 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/interface and async-guide record the awaitability row and retained pinned operations"
       ],
       "commit": "runtime: add machine-form cancelable receive over PinnedConn"
+    },
+    {
+      "id": "HCORE",
+      "title": "Lane-handoff common core and native slot support",
+      "outcome": "A small shared lane-handoff core defines the common wake-target/route abstraction, close/result/backpressure conventions, ownership/publication helpers and native slot support needed by both SPSC and MPSC; it contains no SPSC or MPSC queue policy and leaves existing ParkedLane.Home/Channel behavior unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/LaneHandoff/Core.lean",
+        "c/lane_handoff_common.c",
+        "lakefile.lean",
+        "tests/lane-handoff-core-contract.md",
+        "tests/lane-handoff-core-contract.sh"
+      ],
+      "overlap": "advisory",
+      "order": 0,
+      "overlapNote": "Shares lakefile.lean with the benchmark item's target registration; conductor merges build-registration additions. New module/native files are disjoint from all other items.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "common wake-target, result, backpressure and close conventions pinned by focused checks",
+        "native slot/atomic publication helper builds and pins ownership/refcount marking without SPSC/MPSC policy",
+        "new module/native paths are importable without changing existing ParkedLane.Home/Channel behavior"
+      ],
+      "commit": "runtime: add the lane-handoff common core"
+    },
+    {
+      "id": "I217",
+      "title": "Lane-handoff integration: pinned/shared/external wake adapters, controls and docs",
+      "outcome": "Public PinnedConn, shared-executor and external-worker wake adapters, CLI/test controls, public docs and benchmark wiring expose the SPSC and MPSC handoff modules without changing ParkedLane.Home/Channel; the two handoffs are integrated only after their separate modules and common core are accepted.",
+      "dependsOn": [
+        "H214",
+        "M215"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/AtomicUInt64.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/decisions.md"
+      ],
+      "overlap": "serialize",
+      "order": 11,
+      "overlapNote": "Integration item owns shared runtime/control/docs surfaces after H214 and M215.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "pinned/shared/external wake adapters pinned with crossing tests and no lost wakeup",
+        "public controls and docs expose both handoffs with their ownership/backpressure/close semantics",
+        "existing PinnedConn/executor and ParkedLane tests remain green"
+      ],
+      "commit": "runtime: integrate the lane handoff wake adapters and docs"
     }
   ]
 }
