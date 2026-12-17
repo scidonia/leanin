@@ -1,8 +1,9 @@
-# Native sync channel and waiter-node contracts
+# Native sync channel, semaphore, mutex and waiter-node contracts
 
 `c/sync_core.c` holds the native channel ring, its closed bit, its parked waiter lists and the native waiter
-nodes, behind private extern bindings in `LeanIn/Task/Sync.lean`. This page fixes the behavior of that exported
-C ABI and of the public `Task.Sync.Channel` routes that use it.
+nodes, along with the native semaphore and mutex cores and their shared waiter-node machinery, behind private
+extern bindings in `LeanIn/Task/Sync.lean`. This page fixes the behavior of that exported C ABI and of the
+public `Task.Sync.Channel`, `Task.Sync.Semaphore` and `Task.Sync.Mutex` routes that use it.
 
 The checks drive two kinds of fixtures:
 
@@ -32,12 +33,18 @@ From the repository root:
 ```sh
 nix develop -c bash tests/native-sync-contract.sh NS1
 nix develop -c bash tests/native-sync-contract.sh NS2
+nix develop -c bash tests/native-sync-contract.sh NS3
+nix develop -c bash tests/native-sync-contract.sh NS4
+nix develop -c bash tests/native-sync-contract.sh stress
 nix develop -c bash tests/native-sync-contract.sh NS1 --base-root /absolute/path/to/base/archive
 nix develop -c bash tests/native-sync-contract.sh NS2 --base-root /absolute/path/to/base/archive
+nix develop -c bash tests/native-sync-contract.sh NS3 --base-root /absolute/path/to/base/archive
+nix develop -c bash tests/native-sync-contract.sh NS4 --base-root /absolute/path/to/base/archive
 ```
 
 The `--base-root` form reads an isolated source archive of the nominated base outside the repository and
-reports the absent native sync boundary with its same-detector control.
+reports the absent native sync boundary with its same-detector control. For NS4 it compiles a base-Sync build
+in a temporary output directory isolated from the current build and runs the surface probes against it.
 
 ## Base absence and detector roles
 
@@ -174,6 +181,162 @@ calling `Executor.stop`.
   with `.closed` on the owner lane; each completion thread id equals its registration thread id and each
   owner-lane index is 1.
 
+## NS3 — native semaphore/mutex ABI, arbitrary-precision permits and public Semaphore/Mutex/Cancel
+
+**Actor.** The native fixture driver in `tests/native-sync/ns3.lean` re-declaring the exported
+`np_sync_sem_*` and `np_sync_node_*` C externs and the read-only `np_sync_test_sem_*` probes, importing the
+shared sentinel declarations from `tests/native-sync/fixture.lean`, plus a public `Task.Sync.Semaphore`,
+`Task.Sync.Mutex` and `Cancel` caller on synchronized gates.
+
+**Boundary.** The exported SemCore C ABI (`np_sync_sem_new`, `np_sync_sem_destroy`,
+`np_sync_sem_try_acquire`, `np_sync_sem_release`, `np_sync_sem_lock`, `np_sync_sem_unlock`,
+`np_sync_sem_try_acquire_locked`, `np_sync_sem_park_locked`, `np_sync_sem_attach_node`,
+`np_sync_sem_cancel_node`), the node shell calls, the read-only `np_sync_test_sem_*` probes, and public
+`Semaphore.new/acquire/tryAcquire/release`, `Mutex.new/lock/unlock/tryLock` and `Cancel` watcher behavior.
+
+**Given.** Fresh semaphore cores over arbitrary-width permit counts (`0`, small values, `UINT64_MAX`,
+`2^64`, `2^64+5`, `2^128`, `2^128-1`), boxed sentinel waiter descriptors with finalizer counters, fresh
+nodes, and a fresh executor, carrier gate and recording push routes for the public checks.
+
+**When.** The native phases create, acquire, release, attach, park, cancel, destroy and finalize semaphore
+cores and nodes across every phase; the public phases park an acquirer and cancel it, release while a held
+worker blocks retry execution and then cancel, and exercise a mutex through public `tryLock`/`lock`/`unlock`.
+
+**Then.**
+
+- `np_sync_sem_new` preserves the full width of the Lean `Nat`: zero has `permits_low=0`, `permits_limbs=0`,
+  `permits_zero=1` and refuses `try_acquire` and locked acquire; small counts hold their low word; a zero
+  semaphore's release returns an empty batch and makes one permit available; `UINT64_MAX` acquires to
+  `UINT64_MAX-1`, releases back to `UINT64_MAX`, releases again carrying to low `0` with limb 0 equal to 1,
+  and acquires back borrowing to low `UINT64_MAX` with no limbs; `2^64` and `2^64+5` exhibit both carry and
+  borrow across the fast word and limb 0; and `2^128-1` carries through two cold limbs on release
+  (`limbs=3`, limb 0 and 1 zero, limb 2 one) and borrows back to low `UINT64_MAX` with two limbs
+  (`0xFFFFFFFF`, `0xFFFFFFFF`) on acquire.
+- `np_sync_sem_release` returns its own detached `List Waiter` batch: with two parked waiters it carries both
+  marked descriptors (`9001:1`, `9002:1`), clears their lists, sets both nodes `TAKEN=2` with no waiter, link
+  or list kind, makes one permit available, and returns nothing on a second release; a second semaphore's
+  parked waiter stays parked and untouched until its own release returns that one descriptor. Descriptors
+  finalize only when the batch is released, once each.
+- `np_sync_sem_attach_node` stores a marked waiter on a live `PREPARING` node and returns 1; on a cancelled
+  node it returns 0, drops the owned descriptor once and leaves the node cancelled; on a destroyed semaphore
+  it returns 0 and drops the descriptor once; a later park on that cancelled or destroyed node returns 1 with
+  the node unlinked.
+- `np_sync_sem_park_locked` links a node on a zero semaphore (`0`, `PARKED=1`, list kind 3, waiter count 1)
+  and refuses a second park; a parked cancel unlinks once, returns `Some waiter` with the marked descriptor,
+  sets `CANCELLED=3`, and a second cancel returns none; on an available permit it returns 2 without linking
+  and decrements the count to zero; a destroyed semaphore returns 1 with the node still `PREPARING`; a
+  cancelled node returns 1; cancel on a `TAKEN` or `DONE` node is a no-op and leaves its state unchanged.
+- `np_sync_sem_destroy` is idempotent: it detaches two parked waiters once (descriptor finalizer count 2),
+  sets `destroyed=1`, clears waiters and permit storage (`low=0`, `limbs=0`, `zero=1`), marks both nodes
+  `DONE=4` with no waiter, link or list kind, and a repeated destroy adds no finalizer. The semaphore shell
+  finalizer increments its probe count once and releases its residual parked waiter once (descriptor count 1,
+  node shell count 1); the semaphore class registers and every shell is multi-threaded.
+- On the public boundary, cancelling a parked acquirer consumes no permit: the later release makes one
+  permit available, the first fresh `tryAcquire` takes it and the second sees none; a release executed while
+  a held worker blocks the woken retry and a subsequent token cancellation leaves no settlement and one
+  available permit; a mutex accepts one `tryLock`, refuses a second, parks a lock waiter that acquires on
+  the supplied unlock push route with no item on the waiter route, and while that holder holds the mutex a
+  further `tryLock` is false and after unlock it is true.
+- The production `libsync_core.a` carries `sync_core.o`, all channel/node/semaphore production entry points
+  (25 required symbols) and no `np_sync_test_*` symbol.
+
+### NS3 base observation
+
+At the base revision `76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, read from an isolated source archive outside
+the repository, `nix develop -c bash tests/native-sync-contract.sh NS3 --base-root <archive>` exits 0 and
+records three named roles:
+
+- **Absence evidence.** No `c/sync_core.c`, no `np_sync_sem_new`, `np_sync_sem_release`,
+  `np_sync_sem_park_locked`, `np_sync_sem_cancel_node`, `np_sync_sem_attach_node`,
+  `np_sync_sem_try_acquire` or `np_sync_test_sem_*` source match, no defined `np_sync_sem_*` archive symbol,
+  no `SemCore` name, and the semaphore/node extern link probe resolves no `np_sync_*` symbol in the base
+  archive.
+- **Equivalent exposure check.** The base `LeanIn/Task/Sync.lean` keeps its semaphore over Lean
+  `Std.Mutex SemState` (`Std.Mutex SemState` and `SemState` occurrences are present), so no native permit
+  core is exposed under another name.
+- **Detector-validity control.** The same source/archive symbol detector and link probe resolve
+  `np_pinned_cell_new` (`c/pinned_cell.c`) and `np_lane_slot_new` (`c/lane_handoff_common.c`) in the base
+  archive and the control probe links against it.
+
+The public cancellation and mutex assertions are preservation controls exercised with the public API on
+this tree; their public boundary exists at the base and they are not claimed as base failures.
+
+## NS4 — public surface preservation and representation narrowing
+
+**Actor.** A downstream Lean consumer at the public module surface of `LeanIn.Task.Sync`: the positive
+consumer in `tests/native-sync/ns4.lean` imports only `LeanIn.Task.Sync`, and the negative probes are
+generated into a scratch directory by `tests/native-sync-contract.sh`.
+
+**Boundary.** The public declarations and operation signatures of `LeanIn.Task.Sync` and the compile-time
+visibility of representation internals.
+
+**Given.** The built `LeanIn.Task.Sync` module from the repository (or, with `--base-root`, a base-Sync
+build compiled into a temporary output directory from the isolated base archive).
+
+**When.** The script compiles the positive consumer and then compiles one small probe for each narrowed name:
+`Semaphore.state`, `SemState`, `Semaphore.mk`, `Mutex.sem`, `Mutex.mk`, `Semaphore.core`, `Mutex.core`,
+`Channel.mk`, `Channel.state`, `Channel.cap`, `ChanState`.
+
+**Then.**
+
+- The positive consumer compiles all preserved public declarations and operations with their exact
+  signatures: `Channel` and `Channel.new`, `send`, `trySend`, `recv`, `tryRecv`, `drain`, `close`;
+  `SendResult` (constructors, `BEq`, `DecidableEq`, `Repr`); `RecvResult` (constructors, `BEq`, `Repr`);
+  `Semaphore.new`, `acquire`, `tryAcquire`, `release`; `Mutex.new`, `lock`, `unlock`, `tryLock`;
+  `WaitGroup.new`, `add` with and without its default count, `done`, `wait`, `pending`; and `Channel` stays
+  opaque as a type.
+- Every negative probe is refused with an unknown identifier, unknown constant or invalid field error naming
+  that probe; any probe that compiles is reported as resolved and the run ends at status 1 naming the
+  resolved probes. A probe failure for any other reason is a setup error (status 2), never a refusal.
+
+### NS4 base observation
+
+At the base revision `76c03401d3a23fbdd7e5362e92b99404c48e8bb9`, read from an isolated source archive outside
+the repository, `nix develop -c bash tests/native-sync-contract.sh NS4 --base-root <archive>` compiles the
+base `LeanIn/Task/Sync.lean` in a temporary output directory without reusing the current build's Sync module,
+compiles the positive consumer successfully, and compiles the five base representation probes
+`Semaphore.state`, `SemState`, `Semaphore.mk`, `Mutex.sem` and `Mutex.mk`; the run ends at status 1 with the
+unavailable-name assertion naming those five resolved probes. The six remaining probes (`Semaphore.core`,
+`Mutex.core`, `Channel.mk`, `Channel.state`, `Channel.cap`, `ChanState`) are refused at the base as well.
+
+## Stress — public Task.Sync contention, cancellation, close and owner stop
+
+**Actor.** The public-boundary driver in `tests/native-sync/stress.lean` using only the public `Task.Sync`
+API and public executor/carrier, context, cancellation and item entry points.
+
+**Boundary.** Public `Channel`, `Semaphore`, `Mutex`, `Cancel`, executor and carrier operations under
+concurrent carriers and off-carrier synchronized gates.
+
+**Given.** Fresh executors with four carriers, bounded channels of capacity 4 and 1, semaphores with zero,
+two or one permits, mutexes, boxed public route logs, counters and one-shot gates; no external service,
+clock or network.
+
+**When.** Four carriers run two producers and two receivers over a bounded channel; four carriers contend on
+a two-permit semaphore and on a mutex; off-carrier steps park and release or cancel acquirers before parking,
+while parked, and after a release wake; channels close twice with buffered values and parked senders and
+receivers; and a held worker parks five channel waiters before an accepted retry and an owner stop.
+
+**Then.**
+
+- Channel pressure delivers all 120 values exactly once with no failure, no extra value and no missing value
+  across concurrent producers and receivers; semaphore contention keeps at most two holders active, accounts
+  for all 160 acquisitions, ends with zero in-flight holders and leaves exactly two permits available
+  (true, true, false); mutex contention keeps at most one holder active, accounts for all 160 acquisitions,
+  and leaves the mutex free (first `tryLock` true, second false).
+- Over eight rounds each of before-park, parked and release-then-cancel wake-race, a cancelled acquirer
+  settles zero times, the released permit is available to a fresh acquire (8 of 8), no second acquire succeeds
+  and no cancelled retry runs; the wake-race rounds each record one detached woken item.
+- Closing a channel twice is idempotent, later sends report `closed`, and buffered values drain in order
+  before `closed`; parked senders and receivers wake once on their captured route, settle `closed` after
+  their retry item fires, and receive nothing before it fires; a buffered value stays readable after close
+  before `closed`.
+- One injected accepted send and two parked receivers and two parked senders on a held worker settle
+  exactly once each: the accepted receiver completes with `value:accepted`, the four remaining waiters
+  complete with `closed`, and no waiter has a duplicate settlement.
+
+The stress selector is a public-boundary regression check on this tree; its command is
+`nix develop -c bash tests/native-sync-contract.sh stress` and its expected result is status 0.
+
 ## Exit status
 
 | status | meaning |
@@ -182,7 +345,8 @@ calling `Executor.stop`.
 | 1 | the selected scenario's own assertion failed: a record field differs from the required value or relation, a production archive symbol is missing or a `np_sync_test_*` symbol is present, or a base-absence assertion found the boundary present |
 | 2 | setup failure before the assertion: a build, compile, link, archive or detector-validity control failed, the fixture exited nonzero or produced no single record for a case, the base archive is missing or malformed, or the invocation is malformed |
 
-Exit 2 is never a scenario result: the run did not reach the assertion.
+Exit 2 is never a scenario result: the run did not reach the assertion. The NS4 base observation is an
+expected status 1 result naming the representation probes that still resolve at the base, not a setup error.
 
 ## Limits
 
@@ -195,5 +359,12 @@ Exit 2 is never a scenario result: the run did not reach the assertion.
 - Batch descriptor lists are compared as sets where their order is not a public guarantee.
 - The base archive detector covers the native sync implementation surface (`c/`, `LeanIn/`, `lakefile.lean`)
   and its compiled native archive; documentation mentions are not implementation exposure.
-- These checks cover the native channel core, waiter nodes and public Channel route/owner-stop preservation.
-  They do not cover native Semaphore/Mutex bindings, the stress driver or the benchmark record.
+- These checks cover the native channel, semaphore and mutex cores and their shared waiter nodes, the
+  arbitrary-width permit counts, and public route/owner-stop/cancellation preservation for `Channel`,
+  `Semaphore` and `Mutex`.
+- The NS3 and stress sections extend this page to native Semaphore/Mutex bindings, permit-count width,
+  cancellation across parked and woken acquirers, public contention, close/drain and owner-stop settlement.
+  The benchmark record remains outside this page.
+- NS4 is compile-only: it observes the module surface and representation visibility, not runtime behavior.
+  Its base observation compiles only the base Sync module into the temporary build root and resolves all
+  other imports from the same shared module build, so the Sync module measured is the base archive's.

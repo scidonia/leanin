@@ -1,9 +1,15 @@
-/* The native Task.Sync channel core.
+/* The native Task.Sync channel and semaphore cores.
 
    The channel's queue, closed bit, tombstone and parked-waiter lists live in native memory, behind
-   Lean external objects. A Lean `Channel` holds one `ChanCore` shell; Lean waiter steps hold
-   `WaitNode` shells. All state transitions of a core happen under its one `pthread_mutex_t`; a node's
-   phase is an atomic word serialized by its owner core's lock.
+   Lean external objects. A Lean `Channel` holds one `ChanCore` shell; a Lean `Semaphore` (and a
+   one-permit `Mutex`) holds one `SemCore` shell; Lean waiter steps hold `WaitNode` shells. All state
+   transitions of a core happen under its one `pthread_mutex_t`; a node's phase is an atomic word
+   serialized by its owner core's lock.
+
+   A semaphore's permit count is a `uint64_t` fast word plus cold base-2^32 limbs holding everything
+   above 2^64, so a permit count keeps the full width of the Lean `Nat` it came from: no narrowing on
+   `new`, and increment/decrement carry across the fast word and the limbs. Allocation failure in `new`
+   is a typed `IO.Error`; a later limb-growth failure is loud (`lean_internal_panic`).
 
    Ownership and publication:
 
@@ -23,8 +29,9 @@
      creation. The classes are registered with `pthread_once`, so this file needs no libuv.
    * `new` reports allocation failure as a typed `IO.Error`. A later ring-growth allocation failure is
      loud (`lean_internal_panic`) and never drops a payload silently.
-   * `destroy` is idempotent: the first caller drains the ring, links and waiters once and leaves a
-     tombstone; the shell finalizer runs the same drain at quiescence and then frees the core.
+   * `destroy` is idempotent: the first caller drains the ring, links and waiters once (for a semaphore,
+     its waiter list and permit storage) and leaves a tombstone; the shell finalizer runs the same drain
+     at quiescence and then frees the core.
 
    Test-only read-only probes are compiled only with `-DNATIVE_SYNC_TEST`; the production archive has
    no probe symbols. */
@@ -46,6 +53,7 @@
 
 #define SYNC_LIST_SENDERS   1u
 #define SYNC_LIST_RECEIVERS 2u
+#define SYNC_LIST_WAITERS   3u
 
 typedef struct sync_node sync_node_t;
 
@@ -72,6 +80,18 @@ struct sync_node {
   lean_object *shell;
 };
 
+/* A base-2^32 little-endian magnitude above the fast word: the full permit count is
+   `fast + 2^64 * sum(limbs[i] * 2^(32*i))`, normalized so the top limb is non-zero when `len > 0`. */
+typedef struct sync_sem {
+  pthread_mutex_t lock;
+  _Atomic(uint32_t) destroyed;
+  uint64_t fast;
+  uint32_t *limbs;
+  size_t len;
+  size_t cap;
+  sync_waiter_list_t waiters;
+} sync_sem_t;
+
 typedef struct sync_chan {
   pthread_mutex_t lock;
   _Atomic(uint32_t) closed;
@@ -88,28 +108,39 @@ typedef struct sync_chan {
 } sync_chan_t;
 
 static lean_external_class *g_sync_chan_class = NULL;
+static lean_external_class *g_sync_sem_class = NULL;
 static lean_external_class *g_sync_node_class = NULL;
 static pthread_once_t g_sync_classes_once = PTHREAD_ONCE_INIT;
 static _Atomic(uint64_t) g_sync_node_seq = 0;
 
 #ifdef NATIVE_SYNC_TEST
 static _Atomic(uint64_t) g_test_chan_finalizers = 0;
+static _Atomic(uint64_t) g_test_sem_finalizers = 0;
 static _Atomic(uint64_t) g_test_node_finalizers = 0;
 #endif
 
 static void sync_chan_finalize(void *data);
 static void sync_chan_foreach(void *data, b_lean_obj_arg fn);
+static void sync_sem_finalize(void *data);
+static void sync_sem_foreach(void *data, b_lean_obj_arg fn);
+static void sync_sem_teardown(sync_sem_t *sem);
 static void sync_node_finalize(void *data);
 static void sync_node_foreach(void *data, b_lean_obj_arg fn);
 
 static void init_sync_classes(void) {
   g_sync_chan_class = lean_register_external_class(sync_chan_finalize, sync_chan_foreach);
+  g_sync_sem_class = lean_register_external_class(sync_sem_finalize, sync_sem_foreach);
   g_sync_node_class = lean_register_external_class(sync_node_finalize, sync_node_foreach);
 }
 
 /* The shells keep no Lean child reachable through their class: the ring and node waiters are reached
    only through the operations below, which mark each payload and descriptor before taking ownership. */
 static void sync_chan_foreach(void *data, b_lean_obj_arg fn) {
+  (void)data;
+  (void)fn;
+}
+
+static void sync_sem_foreach(void *data, b_lean_obj_arg fn) {
   (void)data;
   (void)fn;
 }
@@ -317,6 +348,36 @@ static void sync_chan_finalize(void *data) {
   free(chan);
 #ifdef NATIVE_SYNC_TEST
   atomic_fetch_add_explicit(&g_test_chan_finalizers, 1, memory_order_relaxed);
+#endif
+}
+
+/* The idempotent teardown shared by `destroy` and the shell finalizer. The lock-protected part detaches
+   the waiter list and takes the permit storage; all decrements and the free happen after the unlock. */
+static void sync_sem_teardown(sync_sem_t *sem) {
+  pthread_mutex_lock(&sem->lock);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) != 0) {
+    pthread_mutex_unlock(&sem->lock);
+    return;
+  }
+  atomic_store_explicit(&sem->destroyed, 1, memory_order_release);
+  sync_node_t *waiters = sync_list_detach_locked(&sem->waiters, SYNC_NODE_DONE);
+  uint32_t *limbs = sem->limbs;
+  sem->limbs = NULL;
+  sem->len = 0;
+  sem->cap = 0;
+  sem->fast = 0;
+  pthread_mutex_unlock(&sem->lock);
+  if (limbs != NULL) free(limbs);
+  sync_nodes_drop_waiters(waiters);
+}
+
+static void sync_sem_finalize(void *data) {
+  sync_sem_t *sem = (sync_sem_t *)data;
+  sync_sem_teardown(sem);
+  pthread_mutex_destroy(&sem->lock);
+  free(sem);
+#ifdef NATIVE_SYNC_TEST
+  atomic_fetch_add_explicit(&g_test_sem_finalizers, 1, memory_order_relaxed);
 #endif
 }
 
@@ -628,6 +689,306 @@ LEAN_EXPORT lean_object *np_sync_chan_cancel_node(b_lean_obj_arg chan_arg, b_lea
 }
 
 /* ---------------------------------------------------------------------------------------------------
+   Native semaphore core (also the core of a one-permit `Mutex`)
+   --------------------------------------------------------------------------------------------------- */
+
+static bool sync_sem_permits_zero_locked(const sync_sem_t *sem) {
+  return sem->fast == 0 && sem->len == 0;
+}
+
+static void sync_sem_limbs_ensure_locked(sync_sem_t *sem) {
+  if (sem->len < sem->cap) return;
+  if (sem->cap > SIZE_MAX / 2)
+    lean_internal_panic("Sync.Semaphore: permit count storage capacity overflow");
+  size_t new_cap = sem->cap == 0 ? 4 : sem->cap * 2;
+  if (new_cap > SIZE_MAX / sizeof(uint32_t))
+    lean_internal_panic("Sync.Semaphore: permit count storage capacity overflow");
+  uint32_t *next = (uint32_t *)realloc(sem->limbs, new_cap * sizeof(uint32_t));
+  if (next == NULL)
+    lean_internal_panic("Sync.Semaphore: cannot grow permit count storage");
+  sem->limbs = next;
+  sem->cap = new_cap;
+}
+
+/* Add one to the cold magnitude: base-2^32 carry propagation, with the carry out appending a limb. */
+static void sync_sem_cold_inc_locked(sync_sem_t *sem) {
+  size_t i = 0;
+  uint64_t carry = 1;
+  while (carry != 0 && i < sem->len) {
+    uint64_t v = (uint64_t)sem->limbs[i] + carry;
+    sem->limbs[i] = (uint32_t)v;
+    carry = v >> 32;
+    i++;
+  }
+  if (carry != 0) {
+    sync_sem_limbs_ensure_locked(sem);
+    sem->limbs[sem->len++] = (uint32_t)carry;
+  }
+}
+
+/* Subtract one from a non-zero cold magnitude: base-2^32 borrow propagation, then normalize. */
+static void sync_sem_cold_dec_locked(sync_sem_t *sem) {
+  uint64_t borrow = 1;
+  size_t i = 0;
+  while (borrow != 0 && i < sem->len) {
+    uint64_t v = (uint64_t)sem->limbs[i];
+    if (v >= borrow) {
+      sem->limbs[i] = (uint32_t)(v - borrow);
+      borrow = 0;
+    } else {
+      sem->limbs[i] = (uint32_t)(((uint64_t)1 << 32) + v - borrow);
+      borrow = 1;
+    }
+    i++;
+  }
+  while (sem->len > 0 && sem->limbs[sem->len - 1] == 0) sem->len--;
+}
+
+/* Permit count + 1, carrying out of the fast word into the cold limbs when the fast word wraps. */
+static void sync_sem_permits_inc_locked(sync_sem_t *sem) {
+  if (sem->fast != UINT64_MAX) {
+    sem->fast++;
+    return;
+  }
+  sem->fast = 0;
+  sync_sem_cold_inc_locked(sem);
+}
+
+/* Permit count - 1, borrowing from the cold limbs when the fast word is zero. Precondition: non-zero. */
+static void sync_sem_permits_dec_locked(sync_sem_t *sem) {
+  if (sem->fast != 0) {
+    sem->fast--;
+    return;
+  }
+  sync_sem_cold_dec_locked(sem);
+  sem->fast = UINT64_MAX;
+}
+
+/* Convert the Lean `Nat` permit count to the fast word plus cold base-2^32 limbs, without narrowing.
+   Consumes `n` on every branch. Returns false when the limb storage cannot be allocated. */
+static bool sync_sem_permits_from_nat(lean_obj_arg n, uint64_t *fast_out, uint32_t **limbs_out,
+                                      size_t *len_out, size_t *cap_out) {
+  lean_object *mask32 = lean_uint64_to_nat(UINT32_MAX);
+  lean_object *cur = n;
+  uint64_t fast = 0;
+  uint32_t *limbs = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  size_t index = 0;
+  bool ok = true;
+  while (ok && !lean_nat_eq(cur, lean_box(0))) {
+    lean_object *limb_nat = lean_nat_land(cur, mask32);
+    uint64_t limb64 = lean_uint64_of_nat(limb_nat);
+    lean_dec(limb_nat);
+    uint32_t limb = (uint32_t)limb64;
+    if (index == 0) {
+      fast |= (uint64_t)limb;
+    } else if (index == 1) {
+      fast |= (uint64_t)limb << 32;
+    } else {
+      if (len == cap) {
+        if (cap > SIZE_MAX / 2) {
+          ok = false;
+          break;
+        }
+        size_t new_cap = cap == 0 ? 4 : cap * 2;
+        if (new_cap > SIZE_MAX / sizeof(uint32_t)) {
+          ok = false;
+          break;
+        }
+        uint32_t *next = (uint32_t *)realloc(limbs, new_cap * sizeof(uint32_t));
+        if (next == NULL) {
+          ok = false;
+          break;
+        }
+        limbs = next;
+        cap = new_cap;
+      }
+      limbs[len++] = limb;
+    }
+    index++;
+    lean_object *shifted = lean_nat_shiftr(cur, lean_uint64_to_nat(32));
+    lean_dec(cur);
+    cur = shifted;
+  }
+  lean_dec(cur);
+  lean_dec(mask32);
+  if (!ok) {
+    free(limbs);
+    return false;
+  }
+  while (len > 0 && limbs[len - 1] == 0) len--;
+  *fast_out = fast;
+  *limbs_out = limbs;
+  *len_out = len;
+  *cap_out = cap;
+  return true;
+}
+
+LEAN_EXPORT lean_object *np_sync_sem_new(lean_obj_arg permits_nat) {
+  uint64_t fast = 0;
+  uint32_t *limbs = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  if (!sync_sem_permits_from_nat(permits_nat, &fast, &limbs, &len, &cap))
+    return sync_io_error("Sync.Semaphore: the permit count storage could not be allocated");
+  sync_sem_t *sem = (sync_sem_t *)calloc(1, sizeof(sync_sem_t));
+  if (sem == NULL) {
+    free(limbs);
+    return sync_io_error("Sync.Semaphore: the semaphore core could not be allocated");
+  }
+  if (pthread_mutex_init(&sem->lock, NULL) != 0) {
+    free(limbs);
+    free(sem);
+    return sync_io_error("Sync.Semaphore: the semaphore mutex could not be initialized");
+  }
+  sem->fast = fast;
+  sem->limbs = limbs;
+  sem->len = len;
+  sem->cap = cap;
+  sem->waiters.kind = SYNC_LIST_WAITERS;
+  atomic_init(&sem->destroyed, 0);
+  pthread_once(&g_sync_classes_once, init_sync_classes);
+  lean_object *shell = lean_alloc_external(g_sync_sem_class, sem);
+  if (shell == NULL) {
+    free(limbs);
+    pthread_mutex_destroy(&sem->lock);
+    free(sem);
+    return sync_io_error("Sync.Semaphore: the external semaphore object could not be allocated");
+  }
+  lean_mark_mt(shell);
+  return lean_io_result_mk_ok(shell);
+}
+
+LEAN_EXPORT lean_object *np_sync_sem_destroy(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  sync_sem_teardown(sem);
+  return lean_box(0);
+}
+
+/* One native try-acquire under the core lock: 1 acquired, 0 none/destroyed. */
+LEAN_EXPORT uint8_t np_sync_sem_try_acquire(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  pthread_mutex_lock(&sem->lock);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) != 0 ||
+      sync_sem_permits_zero_locked(sem)) {
+    pthread_mutex_unlock(&sem->lock);
+    return 0;
+  }
+  sync_sem_permits_dec_locked(sem);
+  pthread_mutex_unlock(&sem->lock);
+  return 1;
+}
+
+/* Return a permit and detach the whole waiter list into this call's own batch; the list is built only
+   after the unlock, and every detached node shell is released there too. */
+LEAN_EXPORT lean_object *np_sync_sem_release(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  pthread_mutex_lock(&sem->lock);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) != 0) {
+    pthread_mutex_unlock(&sem->lock);
+    return lean_box(0);
+  }
+  sync_sem_permits_inc_locked(sem);
+  sync_node_t *detached = sync_list_detach_locked(&sem->waiters, SYNC_NODE_TAKEN);
+  pthread_mutex_unlock(&sem->lock);
+  return sync_nodes_to_waiter_list(detached);
+}
+
+/* Slow cancellation/park path: the caller holds the core lock across its locked calls. */
+
+LEAN_EXPORT lean_object *np_sync_sem_lock(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  if (pthread_mutex_lock(&sem->lock) != 0)
+    lean_internal_panic("Sync.Semaphore: mutex lock failed");
+  return lean_box(0);
+}
+
+LEAN_EXPORT lean_object *np_sync_sem_unlock(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  if (pthread_mutex_unlock(&sem->lock) != 0)
+    lean_internal_panic("Sync.Semaphore: mutex unlock failed");
+  return lean_box(0);
+}
+
+LEAN_EXPORT uint8_t np_sync_sem_try_acquire_locked(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) != 0 ||
+      sync_sem_permits_zero_locked(sem))
+    return 0;
+  sync_sem_permits_dec_locked(sem);
+  return 1;
+}
+
+/* Under the caller's core lock: refuse a cancelled/destroyed node, serve a permit when one is available
+   (2, count -1), otherwise link the node as PARKED (0). */
+LEAN_EXPORT uint8_t np_sync_sem_park_locked(b_lean_obj_arg sem_arg, b_lean_obj_arg node_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  sync_node_t *node = (sync_node_t *)lean_get_external_data(node_arg);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) != 0) return 1;
+  if (atomic_load_explicit(&node->state, memory_order_acquire) != SYNC_NODE_PREPARING) return 1;
+  if (!sync_sem_permits_zero_locked(sem)) {
+    sync_sem_permits_dec_locked(sem);
+    return 2;
+  }
+  sync_list_push_locked(&sem->waiters, node);
+  atomic_store_explicit(&node->owner_lock, &sem->lock, memory_order_release);
+  lean_inc(node->shell);
+  atomic_store_explicit(&node->state, SYNC_NODE_PARKED, memory_order_release);
+  return 0;
+}
+
+/* Consume the owned `waiter` descriptor on every branch: store it under the lock only while the core is
+   live and the node is still `PREPARING`; otherwise drop it once after the unlock and report `0`. */
+LEAN_EXPORT uint8_t np_sync_sem_attach_node(b_lean_obj_arg sem_arg, b_lean_obj_arg node_arg,
+                                            lean_object *waiter) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  sync_node_t *node = (sync_node_t *)lean_get_external_data(node_arg);
+  pthread_mutex_lock(&sem->lock);
+  uint32_t state = atomic_load_explicit(&node->state, memory_order_acquire);
+  if (atomic_load_explicit(&sem->destroyed, memory_order_acquire) == 0 &&
+      state == SYNC_NODE_PREPARING && node->waiter == NULL) {
+    sync_mark_mt(waiter);
+    node->waiter = waiter;
+    atomic_store_explicit(&node->owner_lock, &sem->lock, memory_order_release);
+    pthread_mutex_unlock(&sem->lock);
+    return 1;
+  }
+  pthread_mutex_unlock(&sem->lock);
+  lean_dec(waiter);
+  return 0;
+}
+
+/* Option Waiter: none is `lean_box(0)`; some is tag 1 with the moved descriptor. PREPARING becomes
+   CANCELLED with no transfer; PARKED unlinks once and transfers its descriptor; TAKEN/DONE no-op. */
+LEAN_EXPORT lean_object *np_sync_sem_cancel_node(b_lean_obj_arg sem_arg, b_lean_obj_arg node_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  sync_node_t *node = (sync_node_t *)lean_get_external_data(node_arg);
+  pthread_mutex_lock(&sem->lock);
+  uint32_t state = atomic_load_explicit(&node->state, memory_order_acquire);
+  lean_object *waiter_out = NULL;
+  lean_object *shell_ref = NULL;
+  if (state == SYNC_NODE_PREPARING) {
+    atomic_store_explicit(&node->state, SYNC_NODE_CANCELLED, memory_order_release);
+  } else if (state == SYNC_NODE_PARKED) {
+    sync_list_unlink_locked(node);
+    atomic_store_explicit(&node->owner_lock, NULL, memory_order_release);
+    atomic_store_explicit(&node->state, SYNC_NODE_CANCELLED, memory_order_release);
+    waiter_out = node->waiter;
+    node->waiter = NULL;
+    shell_ref = node->shell;
+  }
+  pthread_mutex_unlock(&sem->lock);
+  lean_object *result = lean_box(0);
+  if (waiter_out != NULL) {
+    result = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(result, 0, waiter_out);
+  }
+  if (shell_ref != NULL) lean_dec(shell_ref);
+  return result;
+}
+
+/* ---------------------------------------------------------------------------------------------------
    Test-only read-only probes (`-DNATIVE_SYNC_TEST` only; absent from the production archive)
    --------------------------------------------------------------------------------------------------- */
 
@@ -645,6 +1006,46 @@ LEAN_EXPORT uint64_t np_sync_test_chan_class_ready(void) {
 LEAN_EXPORT uint64_t np_sync_test_node_class_ready(void) {
   pthread_once(&g_sync_classes_once, init_sync_classes);
   return g_sync_node_class != NULL ? 1 : 0;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_class_ready(void) {
+  pthread_once(&g_sync_classes_once, init_sync_classes);
+  return g_sync_sem_class != NULL ? 1 : 0;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_finalizers(void) {
+  return atomic_load_explicit(&g_test_sem_finalizers, memory_order_relaxed);
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_destroyed(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  return atomic_load_explicit(&sem->destroyed, memory_order_acquire) ? 1 : 0;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_waiters(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  return sem->waiters.len;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_permits_low(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  return sem->fast;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_permits_zero(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  return sync_sem_permits_zero_locked(sem) ? 1 : 0;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_permits_limbs(b_lean_obj_arg sem_arg) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  return (uint64_t)sem->len;
+}
+
+LEAN_EXPORT uint64_t np_sync_test_sem_permits_limb(b_lean_obj_arg sem_arg, uint64_t index) {
+  sync_sem_t *sem = (sync_sem_t *)lean_get_external_data(sem_arg);
+  if (index >= (uint64_t)sem->len) return 0;
+  return (uint64_t)sem->limbs[index];
 }
 
 LEAN_EXPORT uint64_t np_sync_test_chan_finalizers(void) {

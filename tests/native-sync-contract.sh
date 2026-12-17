@@ -4,15 +4,23 @@
 #
 # The selected scenario compiles the fixture under tests/native-sync against a temporary -DNATIVE_SYNC_TEST
 # build of c/sync_core.c, runs it, and checks its records together with the production archive's exported
-# symbols and absence of test-only probe symbols. The base-archive mode reads an isolated source archive
-# without building in the repository and records the absent native sync boundary with a same-detector
-# positive control.
+# symbols and absence of test-only probe symbols. NS4 compiles the public-surface consumer and probes the
+# narrowed representation names against the selected Sync build. The stress selector runs the public
+# Task.Sync stress fixture against the production archive. The base-archive mode reads an isolated source
+# archive without building in the repository and records the absent native sync boundary with a same-detector
+# positive control, and for NS4 compiles a base-Sync build in a temporary output directory and records the
+# negative probes that still resolve.
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/native-sync-contract.sh NS1
 #   nix develop -c bash tests/native-sync-contract.sh NS2
+#   nix develop -c bash tests/native-sync-contract.sh NS3
+#   nix develop -c bash tests/native-sync-contract.sh NS4
+#   nix develop -c bash tests/native-sync-contract.sh stress
 #   nix develop -c bash tests/native-sync-contract.sh NS1 --base-root /absolute/base/archive
 #   nix develop -c bash tests/native-sync-contract.sh NS2 --base-root /absolute/base/archive
+#   nix develop -c bash tests/native-sync-contract.sh NS3 --base-root /absolute/base/archive
+#   nix develop -c bash tests/native-sync-contract.sh NS4 --base-root /absolute/base/archive
 #
 # Exit 2 is a setup failure: a build, compile, link, symbol probe or control failed, the fixture exited
 # without producing its records, the base archive is missing or the invocation is malformed. Exit 1 is a
@@ -56,8 +64,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scenario" in
-NS1 | NS2) ;;
-*) setup_error "usage: nix develop -c bash tests/native-sync-contract.sh NS1|NS2 [--base-root <absolute path>]" ;;
+NS1 | NS2 | NS3 | NS4 | stress) ;;
+*) setup_error "usage: nix develop -c bash tests/native-sync-contract.sh NS1|NS2|NS3|NS4|stress [--base-root <absolute path>]" ;;
 esac
 
 readonly watchdog="${LEANIN_NATIVE_SYNC_WATCHDOG:-300}"
@@ -171,6 +179,8 @@ run_base_observation() {
 
   local np_chan_new np_node_new np_park_send np_park_recv np_cancel np_attach np_test
   local sync_core_name sync_core_file chan_core
+  local np_sem_new np_sem_release np_sem_park np_sem_cancel np_sem_attach np_sem_try
+  local np_test_sem sem_core
   np_chan_new="$(count_in_base 'np_sync_chan_new')"
   np_node_new="$(count_in_base 'np_sync_node_new')"
   np_park_send="$(count_in_base 'np_sync_chan_park_send_locked')"
@@ -178,15 +188,28 @@ run_base_observation() {
   np_cancel="$(count_in_base 'np_sync_chan_cancel_node')"
   np_attach="$(count_in_base 'np_sync_chan_attach_node')"
   np_test="$(count_in_base 'np_sync_test_')"
+  np_sem_new="$(count_in_base 'np_sync_sem_new')"
+  np_sem_release="$(count_in_base 'np_sync_sem_release')"
+  np_sem_park="$(count_in_base 'np_sync_sem_park_locked')"
+  np_sem_cancel="$(count_in_base 'np_sync_sem_cancel_node')"
+  np_sem_attach="$(count_in_base 'np_sync_sem_attach_node')"
+  np_sem_try="$(count_in_base 'np_sync_sem_try_acquire')"
+  np_test_sem="$(count_in_base 'np_sync_test_sem_')"
+  sem_core="$(count_in_base 'SemCore')"
   sync_core_name="$(count_in_base 'SyncCore')"
   sync_core_file="$(count_in_base 'sync_core.c')"
   chan_core="$(count_in_base 'ChanCore')"
   local base_sync_lean="$base/LeanIn/Task/Sync.lean"
-  local base_std_mutex base_chan_state
+  local base_std_mutex base_chan_state base_sem_state base_sem_std_mutex
   base_std_mutex="$(grep -cF -- 'Std.Mutex' "$base_sync_lean" || true)"
   base_chan_state="$(grep -cF -- 'ChanState' "$base_sync_lean" || true)"
+  base_sem_state="$(grep -cF -- 'SemState' "$base_sync_lean" || true)"
+  base_sem_std_mutex="$(grep -cF -- 'Std.Mutex SemState' "$base_sync_lean" || true)"
 
   local fixture="$repo_root/tests/native-sync/fixture.lean"
+  if [ "$scenario" = NS3 ]; then
+    fixture="$repo_root/tests/native-sync/ns3.lean"
+  fi
   [ -f "$fixture" ] || setup_error "fixture declarations are absent: $fixture"
   local -a sync_exts=()
   local sym
@@ -218,11 +241,13 @@ run_base_observation() {
   ar rcs "$scratch/base_native.a" "${objs[@]}" >"$scratch/ar.log" 2>&1 ||
     setup_error "could not archive the base native objects" "$(tail -n 20 "$scratch/ar.log")"
 
-  local base_symbols synced_defined pinned_defined lane_defined
+  local base_symbols synced_defined sem_defined pinned_defined lane_defined
   base_symbols="$(nm --defined-only "$scratch/base_native.a" 2>/dev/null)" ||
     setup_error "nm could not read the base native archive"
   synced_defined="$(printf '%s\n' "$base_symbols" |
     grep -Ec ' (T|t) (np_sync_chan_new|np_sync_node_new|np_sync_chan_park_send_locked|np_sync_chan_park_recv_locked|np_sync_chan_cancel_node|np_sync_chan_attach_node|np_sync_test_)' || true)"
+  sem_defined="$(printf '%s\n' "$base_symbols" |
+    grep -Ec ' (T|t) (np_sync_sem_|np_sync_test_sem_)' || true)"
   pinned_defined="$(printf '%s\n' "$base_symbols" | grep -cE ' (T|t) np_pinned_cell_new$' || true)"
   lane_defined="$(printf '%s\n' "$base_symbols" | grep -cE ' (T|t) np_lane_slot_new$' || true)"
 
@@ -295,6 +320,17 @@ run_base_observation() {
     "archiveSyncSymbolMatches=$synced_defined"; do
     [ "${pair#*=}" -eq 0 ] || assertion_failed "base absence detector found ${pair}"
   done
+  if [ "$scenario" = NS3 ]; then
+    for pair in "npSyncSemNewMatches=$np_sem_new" "npSyncSemReleaseMatches=$np_sem_release" \
+      "npSyncSemParkMatches=$np_sem_park" "npSyncSemCancelMatches=$np_sem_cancel" \
+      "npSyncSemAttachMatches=$np_sem_attach" \
+      "npSyncSemTryAcquireMatches=$np_sem_try" "npSyncTestSemMatches=$np_test_sem" \
+      "semCoreMatches=$sem_core" "archiveSemSymbolMatches=$sem_defined"; do
+      [ "${pair#*=}" -eq 0 ] || assertion_failed "base absence detector found ${pair}"
+    done
+    [ "$base_sem_state" -gt 0 ] && [ "$base_sem_std_mutex" -gt 0 ] ||
+      setup_error "the base Semaphore representation check found no Std.Mutex SemState in $base_sync_lean"
+  fi
   [ "$probe_refused" -eq 1 ] ||
     assertion_failed "the fixture extern link probe resolved np_sync symbols in the base archive"
   [ "$pinned_defined" -gt 0 ] || setup_error "the same detector did not resolve np_pinned_cell_new in the base archive"
@@ -302,19 +338,146 @@ run_base_observation() {
   [ "$base_std_mutex" -gt 0 ] && [ "$base_chan_state" -gt 0 ] ||
     setup_error "the base Channel representation check found no Std.Mutex/ChanState in $base_sync_lean"
 
-  printf 'ns-base|role=absence-evidence|baseRoot=%s|scenario=%s|syncCoreSourcePresent=%s|npSyncChanNewMatches=%s|npSyncNodeNewMatches=%s|npSyncParkSendMatches=%s|npSyncParkRecvMatches=%s|npSyncCancelMatches=%s|npSyncAttachMatches=%s|npSyncTestMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|fixtureExternSymbols=%s|fixtureExternSourceMatches=%s|archiveSyncSymbolMatches=%s|fixtureExternProbeRefused=%s|done=1\n' \
-    "$base" "$scenario" "$sync_core_present" "$np_chan_new" "$np_node_new" "$np_park_send" "$np_park_recv" \
-    "$np_cancel" "$np_attach" "$np_test" "$sync_core_name" "$sync_core_file" "$chan_core" \
-    "${#sync_exts[@]}" "$fixture_source_matches" "$synced_defined" "$probe_refused_text"
-  printf 'ns-base|role=equivalent-exposure-check|baseRoot=%s|baseChannelStdMutexMatches=%s|baseChannelChanStateMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|done=1\n' \
-    "$base" "$base_std_mutex" "$base_chan_state" "$sync_core_name" "$sync_core_file" "$chan_core"
+  if [ "$scenario" = NS3 ]; then
+    printf 'ns-base|role=absence-evidence|baseRoot=%s|scenario=%s|syncCoreSourcePresent=%s|npSyncChanNewMatches=%s|npSyncNodeNewMatches=%s|npSyncParkSendMatches=%s|npSyncParkRecvMatches=%s|npSyncCancelMatches=%s|npSyncAttachMatches=%s|npSyncTestMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|npSyncSemNewMatches=%s|npSyncSemReleaseMatches=%s|npSyncSemParkMatches=%s|npSyncSemCancelMatches=%s|npSyncSemAttachMatches=%s|npSyncSemTryAcquireMatches=%s|npSyncTestSemMatches=%s|semCoreMatches=%s|fixtureExternSymbols=%s|fixtureExternSourceMatches=%s|archiveSyncSymbolMatches=%s|archiveSemSymbolMatches=%s|fixtureExternProbeRefused=%s|done=1\n' \
+      "$base" "$scenario" "$sync_core_present" "$np_chan_new" "$np_node_new" "$np_park_send" "$np_park_recv" \
+      "$np_cancel" "$np_attach" "$np_test" "$sync_core_name" "$sync_core_file" "$chan_core" \
+      "$np_sem_new" "$np_sem_release" "$np_sem_park" "$np_sem_cancel" "$np_sem_attach" "$np_sem_try" \
+      "$np_test_sem" "$sem_core" "${#sync_exts[@]}" "$fixture_source_matches" "$synced_defined" \
+      "$sem_defined" "$probe_refused_text"
+    printf 'ns-base|role=equivalent-exposure-check|baseRoot=%s|baseChannelStdMutexMatches=%s|baseChannelChanStateMatches=%s|baseSemaphoreStdMutexSemStateMatches=%s|baseSemaphoreSemStateMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|semCoreMatches=%s|done=1\n' \
+      "$base" "$base_std_mutex" "$base_chan_state" "$base_sem_std_mutex" "$base_sem_state" \
+      "$sync_core_name" "$sync_core_file" "$chan_core" "$sem_core"
+  else
+    printf 'ns-base|role=absence-evidence|baseRoot=%s|scenario=%s|syncCoreSourcePresent=%s|npSyncChanNewMatches=%s|npSyncNodeNewMatches=%s|npSyncParkSendMatches=%s|npSyncParkRecvMatches=%s|npSyncCancelMatches=%s|npSyncAttachMatches=%s|npSyncTestMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|fixtureExternSymbols=%s|fixtureExternSourceMatches=%s|archiveSyncSymbolMatches=%s|fixtureExternProbeRefused=%s|done=1\n' \
+      "$base" "$scenario" "$sync_core_present" "$np_chan_new" "$np_node_new" "$np_park_send" "$np_park_recv" \
+      "$np_cancel" "$np_attach" "$np_test" "$sync_core_name" "$sync_core_file" "$chan_core" \
+      "${#sync_exts[@]}" "$fixture_source_matches" "$synced_defined" "$probe_refused_text"
+    printf 'ns-base|role=equivalent-exposure-check|baseRoot=%s|baseChannelStdMutexMatches=%s|baseChannelChanStateMatches=%s|syncCoreNameMatches=%s|syncCoreFileMatches=%s|chanCoreMatches=%s|done=1\n' \
+      "$base" "$base_std_mutex" "$base_chan_state" "$sync_core_name" "$sync_core_file" "$chan_core"
+  fi
   printf 'ns-base|role=detector-validity-control|baseRoot=%s|npPinnedCellNewInArchive=%s|npLaneSlotNewInArchive=%s|controlProbeLinked=1|done=1\n' \
     "$base" "$pinned_defined" "$lane_defined"
 }
 
+# =====================================================================================================
+# NS4: public surface preservation and representation narrowing
+# =====================================================================================================
+
+run_ns4() {
+  local base_arg="$1" mode="green"
+  [[ -f tests/native-sync/ns4.lean ]] || setup_error "tests/native-sync/ns4.lean is absent"
+  timeout "$build_watchdog" lake build LeanIn >"$tmp/ns4-build.log" 2>&1 ||
+    setup_error "the LeanIn target did not build for NS4" "$(tail -n 40 "$tmp/ns4-build.log")"
+  local base_lp selected_lp
+  base_lp="$(lake env printenv LEAN_PATH 2>/dev/null)" ||
+    setup_error "could not read LEAN_PATH from lake env"
+  [ -n "$base_lp" ] || setup_error "lake env reported an empty LEAN_PATH"
+  selected_lp="$base_lp"
+  if [ -n "$base_arg" ]; then
+    mode="base"
+    case "$base_arg" in
+    /*) ;;
+    *) setup_error "--base-root must be an absolute path: $base_arg" ;;
+    esac
+    [ -d "$base_arg" ] || setup_error "base archive directory is missing: $base_arg"
+    [ -f "$base_arg/LeanIn/Task/Sync.lean" ] || setup_error "base archive has no LeanIn/Task/Sync.lean: $base_arg"
+    local base_out="$tmp/ns4-base-sync"
+    mkdir -p "$base_out/root" || setup_error "cannot create the base-Sync build directory"
+    cp -a .lake/build/lib/lean/. "$base_out/root/" ||
+      setup_error "could not stage the upstream module build for NS4"
+    rm -f "$base_out/root/LeanIn/Task/Sync.olean" ||
+      setup_error "could not clear the staged Sync build for NS4"
+    cp "$base_arg/LeanIn/Task/Sync.lean" "$base_out/root/LeanIn/Task/Sync.lean" ||
+      setup_error "could not copy the base Sync source for NS4"
+    LEAN_PATH="$base_out/root:$base_lp" timeout "$build_watchdog" lean \
+      --root="$base_out/root" -o "$base_out/root/LeanIn/Task/Sync.olean" \
+      "$base_out/root/LeanIn/Task/Sync.lean" >"$base_out/sync-compile.log" 2>&1 ||
+      setup_error "the base-Sync build did not compile" "$(tail -n 30 "$base_out/sync-compile.log")"
+    [ -f "$base_out/root/LeanIn/Task/Sync.olean" ] ||
+      setup_error "the base-Sync build produced no Sync.olean"
+    selected_lp="$base_out/root:$base_lp"
+  fi
+
+  cp tests/native-sync/ns4.lean "$tmp/ns4.lean" ||
+    setup_error "could not stage the NS4 positive consumer"
+  local pos_rc=0
+  LEAN_PATH="$selected_lp" timeout "$build_watchdog" lean --root="$tmp" -c "$tmp/ns4.c" \
+    "$tmp/ns4.lean" >"$tmp/ns4-positive.log" 2>&1 || pos_rc=$?
+  if [ "$pos_rc" -ne 0 ]; then
+    [ "$pos_rc" -eq 124 ] && setup_error "the NS4 positive consumer did not compile before its bound"
+    printf 'ns4|role=positive-consumer|mode=%s|compiled=0|done=1\n' "$mode"
+    assertion_failed "positive public-surface consumer failed to compile" \
+      "$(tail -n 30 "$tmp/ns4-positive.log")"
+  fi
+  printf 'ns4|role=positive-consumer|mode=%s|compiled=1|done=1\n' "$mode"
+
+  local -a probe_names=(
+    Semaphore.state SemState Semaphore.mk Mutex.sem Mutex.mk
+    Semaphore.core Mutex.core Channel.mk Channel.state Channel.cap ChanState
+  )
+  local -a probe_bodies=(
+    'def probe (s : LeanIn.Task.Sync.Semaphore) := s.state'
+    'def probe : Type := LeanIn.Task.Sync.SemState'
+    'def probe := LeanIn.Task.Sync.Semaphore.mk'
+    'def probe (m : LeanIn.Task.Sync.Mutex) := m.sem'
+    'def probe := LeanIn.Task.Sync.Mutex.mk'
+    'def probe (s : LeanIn.Task.Sync.Semaphore) := s.core'
+    'def probe (m : LeanIn.Task.Sync.Mutex) := m.core'
+    'def probe := LeanIn.Task.Sync.Channel.mk'
+    'def probe (c : LeanIn.Task.Sync.Channel Nat) := c.state'
+    'def probe (c : LeanIn.Task.Sync.Channel Nat) := c.cap'
+    'def probe : Type := LeanIn.Task.Sync.ChanState'
+  )
+  local i name body safe rc resolved="" resolved_count=0 refused_count=0 total="${#probe_names[@]}"
+  for ((i = 0; i < total; i++)); do
+    name="${probe_names[$i]}"
+    body="${probe_bodies[$i]}"
+    safe="${name//./_}"
+    printf 'module\n\npublic import LeanIn.Task.Sync\n\n%s\n' "$body" >"$tmp/probe-$safe.lean"
+    rc=0
+    LEAN_PATH="$selected_lp" timeout "$build_watchdog" lean --root="$tmp" "$tmp/probe-$safe.lean" \
+      >"$tmp/probe-$safe.log" 2>&1 || rc=$?
+    [ "$rc" -eq 124 ] && setup_error "the NS4 probe $name did not finish before its bound"
+    if [ "$rc" -eq 0 ]; then
+      resolved="$resolved $name"
+      resolved_count=$((resolved_count + 1))
+      printf 'ns4|role=representation-narrowing|mode=%s|probe=%s|outcome=resolved|done=1\n' \
+        "$mode" "$name"
+    else
+      if grep -Eq 'error\(lean\.(unknownIdentifier|unknownConstant|invalidField)\)|is marked as private' \
+        "$tmp/probe-$safe.log" && grep -qF -- "$name" "$tmp/probe-$safe.log"; then
+        refused_count=$((refused_count + 1))
+        printf 'ns4|role=representation-narrowing|mode=%s|probe=%s|outcome=refused|done=1\n' \
+          "$mode" "$name"
+      else
+        setup_error "the NS4 probe $name failed for an unexpected reason" \
+          "$(tail -n 20 "$tmp/probe-$safe.log")"
+      fi
+    fi
+  done
+  printf 'ns4|role=unavailable-name-assertion|mode=%s|probes=%d|resolved=%d|refused=%d|done=1\n' \
+    "$mode" "$total" "$resolved_count" "$refused_count"
+  if [ "$resolved_count" -ne 0 ]; then
+    assertion_failed "representation internals remain available:${resolved}" "resolved probes:${resolved}"
+  fi
+  printf 'native-sync-contract: NS4 assertions hold\n'
+}
+
 if [ -n "$base_root" ]; then
+  if [ "$scenario" = stress ]; then
+    setup_error "the stress selector does not take --base-root"
+  fi
+  if [ "$scenario" = NS4 ]; then
+    run_ns4 "$base_root"
+    exit $?
+  fi
   run_base_observation "$base_root"
   exit 0
+fi
+if [ "$scenario" = NS4 ]; then
+  run_ns4 ""
+  exit $?
 fi
 
 # =====================================================================================================
@@ -333,7 +496,7 @@ case "$scenario" in
 NS1)
   build_targets=(sync_core)
   ;;
-NS2)
+NS2 | NS3 | stress)
   build_targets=(LeanIn:static lane_handoff_common pinned_cell netuv sync_core LeanIn.Runtime.AtomicUInt64:c.o.export)
   ;;
 esac
@@ -356,6 +519,13 @@ check_production_archive() {
     np_sync_chan_recv_ready_locked np_sync_chan_park_send_locked np_sync_chan_park_recv_locked
     np_sync_chan_attach_node np_sync_chan_cancel_node np_sync_node_new np_sync_node_destroy
   )
+  if [ "$scenario" = NS3 ]; then
+    required+=(
+      np_sync_sem_new np_sync_sem_destroy np_sync_sem_try_acquire np_sync_sem_release
+      np_sync_sem_lock np_sync_sem_unlock np_sync_sem_try_acquire_locked
+      np_sync_sem_park_locked np_sync_sem_attach_node np_sync_sem_cancel_node
+    )
+  fi
   local -a missing=()
   local s
   for s in "${required[@]}"; do
@@ -444,42 +614,61 @@ timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -I"$inc" -o "$tmp/sentinel.o" "$tm
   setup_error "the fixture sentinel shim did not compile" "$(tail -n 30 "$tmp/sentinel-compile.log")"
 [ -s "$tmp/sentinel.o" ] || setup_error "the fixture sentinel shim produced no object"
 
-cp tests/native-sync/fixture.lean "tests/native-sync/$(printf '%s' "$scenario" | tr 'NS12' 'ns12').lean" "$tmp/" ||
-  setup_error "could not copy the fixture sources into the scratch directory"
-
-LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --root="$tmp" \
-  -o "$tmp/fixture.olean" "$tmp/fixture.lean" >"$tmp/fixture-olean.log" 2>&1 ||
-  setup_error "the shared fixture module did not compile" "$(tail -n 30 "$tmp/fixture-olean.log")"
-LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --root="$tmp" \
-  -c "$tmp/fixture.c" "$tmp/fixture.lean" >"$tmp/fixture-c.log" 2>&1 ||
-  setup_error "the shared fixture module did not emit C" "$(tail -n 30 "$tmp/fixture-c.log")"
-
-if [ "$scenario" = NS2 ]; then
-  a4_loader_so="$tmp/lp-atomic.so"
-  a4_atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
-  a4_netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
-  [ -f "$a4_atomic_obj" ] ||
-    setup_error "missing interpreter object: $a4_atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64:c.o.export"
-  [ -f "$a4_netuv_lib" ] || setup_error "missing socket shim archive: $a4_netuv_lib" "run: lake build netuv"
-  timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$a4_atomic_obj" "$a4_netuv_lib" -luv \
+a4_loader_so="$tmp/lp-atomic.so"
+build_interpreter_loader() {
+  local atomic_obj="$repo_root/.lake/build/ir/LeanIn/Runtime/AtomicUInt64.c.o.export"
+  local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
+  [ -f "$atomic_obj" ] ||
+    setup_error "missing interpreter object: $atomic_obj" "run: lake build LeanIn.Runtime.AtomicUInt64:c.o.export"
+  [ -f "$netuv_lib" ] || setup_error "missing socket shim archive: $netuv_lib" "run: lake build netuv"
+  timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" "$atomic_obj" "$netuv_lib" -luv \
     >"$tmp/loader.log" 2>&1 ||
     setup_error "the fixture interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
+}
+
+if [ "$scenario" = stress ]; then
+  cp tests/native-sync/stress.lean "$tmp/stress.lean" ||
+    setup_error "could not copy the stress fixture into the scratch directory"
+  build_interpreter_loader
   LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --load-dynlib="$a4_loader_so" --root="$tmp" \
-    -c "$tmp/ns2.c" "$tmp/ns2.lean" >"$tmp/ns2-lean.log" 2>&1 ||
-    setup_error "the NS2 fixture did not compile" "$(tail -n 40 "$tmp/ns2-lean.log")"
-  timeout 600 lake env leanc -o "$tmp/ns2" "$tmp/ns2.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" \
-    -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lpinned_cell -lnetuv -luv -pthread \
-    >"$tmp/ns2-link.log" 2>&1 ||
-    setup_error "the NS2 fixture did not link" "$(tail -n 30 "$tmp/ns2-link.log")"
-  fixture_exe="$tmp/ns2"
+    -c "$tmp/stress.c" "$tmp/stress.lean" >"$tmp/stress-lean.log" 2>&1 ||
+    setup_error "the stress fixture did not compile" "$(tail -n 40 "$tmp/stress-lean.log")"
+  timeout 600 lake env leanc -o "$tmp/stress" "$tmp/stress.c" \
+    -L .lake/build/lib -lleanin_LeanIn -lsync_core -llane_handoff_common -lpinned_cell -lnetuv -luv -pthread \
+    >"$tmp/stress-link.log" 2>&1 ||
+    setup_error "the stress fixture did not link" "$(tail -n 30 "$tmp/stress-link.log")"
+  fixture_exe="$tmp/stress"
 else
+  cp tests/native-sync/fixture.lean "tests/native-sync/$(printf '%s' "$scenario" | tr 'NS12' 'ns12').lean" "$tmp/" ||
+    setup_error "could not copy the fixture sources into the scratch directory"
+
   LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --root="$tmp" \
-    -c "$tmp/ns1.c" "$tmp/ns1.lean" >"$tmp/ns1-lean.log" 2>&1 ||
-    setup_error "the NS1 fixture did not compile" "$(tail -n 40 "$tmp/ns1-lean.log")"
-  timeout 600 lake env leanc -o "$tmp/ns1" "$tmp/ns1.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" -pthread \
-    >"$tmp/ns1-link.log" 2>&1 ||
-    setup_error "the NS1 fixture did not link" "$(tail -n 30 "$tmp/ns1-link.log")"
-  fixture_exe="$tmp/ns1"
+    -o "$tmp/fixture.olean" "$tmp/fixture.lean" >"$tmp/fixture-olean.log" 2>&1 ||
+    setup_error "the shared fixture module did not compile" "$(tail -n 30 "$tmp/fixture-olean.log")"
+  LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --root="$tmp" \
+    -c "$tmp/fixture.c" "$tmp/fixture.lean" >"$tmp/fixture-c.log" 2>&1 ||
+    setup_error "the shared fixture module did not emit C" "$(tail -n 30 "$tmp/fixture-c.log")"
+
+  if [ "$scenario" = NS2 ] || [ "$scenario" = NS3 ]; then
+    build_interpreter_loader
+    LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --load-dynlib="$a4_loader_so" --root="$tmp" \
+      -c "$tmp/$scenario.c" "$tmp/$(printf '%s' "$scenario" | tr 'NS12' 'ns12').lean" \
+      >"$tmp/$scenario-lean.log" 2>&1 ||
+      setup_error "the $scenario fixture did not compile" "$(tail -n 40 "$tmp/$scenario-lean.log")"
+    timeout 600 lake env leanc -o "$tmp/$scenario" "$tmp/$scenario.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" \
+      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lpinned_cell -lnetuv -luv -pthread \
+      >"$tmp/$scenario-link.log" 2>&1 ||
+      setup_error "the $scenario fixture did not link" "$(tail -n 30 "$tmp/$scenario-link.log")"
+    fixture_exe="$tmp/$scenario"
+  else
+    LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --root="$tmp" \
+      -c "$tmp/ns1.c" "$tmp/ns1.lean" >"$tmp/ns1-lean.log" 2>&1 ||
+      setup_error "the NS1 fixture did not compile" "$(tail -n 40 "$tmp/ns1-lean.log")"
+    timeout 600 lake env leanc -o "$tmp/ns1" "$tmp/ns1.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" -pthread \
+      >"$tmp/ns1-link.log" 2>&1 ||
+      setup_error "the NS1 fixture did not link" "$(tail -n 30 "$tmp/ns1-link.log")"
+    fixture_exe="$tmp/ns1"
+  fi
 fi
 [ -x "$fixture_exe" ] || setup_error "the selected fixture executable was not produced"
 
@@ -953,9 +1142,348 @@ check_ns2() {
   assert_field "$rec" closedSendDoneCount 1
 }
 
+check_ns3() {
+  local rec
+
+  rec="$(case_row ns3 class)"
+  assert_field "$rec" semClassReady 1
+  assert_field "$rec" semClassReadyAgain 1
+  assert_field "$rec" semShellMt 1
+  assert_field "$rec" nodeShellMt 1
+
+  rec="$(case_row ns3 permits)"
+  assert_field "$rec" zeroLow 0
+  assert_field "$rec" zeroLimbs 0
+  assert_field "$rec" zeroZero 1
+  assert_field "$rec" zeroAcquire 0
+  assert_field "$rec" zeroLockedAcquire 0
+  assert_field "$rec" zeroReleaseLen 0
+  assert_field "$rec" zeroReleaseLow 1
+  assert_field "$rec" zeroReleaseZero 0
+  assert_field "$rec" zeroAfterAcquire 1
+  assert_field "$rec" zeroAfterLow 0
+  assert_field "$rec" zeroAfterZero 1
+  assert_field "$rec" smallLow0 3
+  assert_field "$rec" smallLimbs0 0
+  assert_field "$rec" smallZero0 0
+  assert_field "$rec" smallAcquire 1
+  assert_field "$rec" smallLow1 2
+  assert_field "$rec" smallReleaseLen 0
+  assert_field "$rec" smallLow2 3
+  assert_field "$rec" maxLow0 18446744073709551615
+  assert_field "$rec" maxLimbs0 0
+  assert_field "$rec" maxZero0 0
+  assert_field "$rec" maxAcquire 1
+  assert_field "$rec" maxLow1 18446744073709551614
+  assert_field "$rec" maxRelease1Len 0
+  assert_field "$rec" maxLow2 18446744073709551615
+  assert_field "$rec" maxLimbs2 0
+  assert_field "$rec" maxRelease2Len 0
+  assert_field "$rec" maxCarryLow 0
+  assert_field "$rec" maxCarryLimbs 1
+  assert_field "$rec" maxCarryLimb0 1
+  assert_field "$rec" maxCarryZero 0
+  assert_field "$rec" maxBorrowAcquire 1
+  assert_field "$rec" maxBorrowLow 18446744073709551615
+  assert_field "$rec" maxBorrowLimbs 0
+  assert_field "$rec" maxBorrowLimb0 0
+  assert_field "$rec" maxBorrowZero 0
+  assert_field "$rec" powLow0 0
+  assert_field "$rec" powLimbs0 1
+  assert_field "$rec" powLimb0_0 1
+  assert_field "$rec" powZero0 0
+  assert_field "$rec" powAcquire 1
+  assert_field "$rec" powLow1 18446744073709551615
+  assert_field "$rec" powLimbs1 0
+  assert_field "$rec" powLimb0_1 0
+  assert_field "$rec" powZero1 0
+  assert_field "$rec" powReleaseLen 0
+  assert_field "$rec" powLow2 0
+  assert_field "$rec" powLimbs2 1
+  assert_field "$rec" powLimb0_2 1
+  assert_field "$rec" plusLow0 5
+  assert_field "$rec" plusLimbs0 1
+  assert_field "$rec" plusLimb0_0 1
+  assert_field "$rec" plusZero0 0
+  assert_field "$rec" plusFiveAcquires 5
+  assert_field "$rec" plusLow5 0
+  assert_field "$rec" plusLimbs5 1
+  assert_field "$rec" plusLimb0_5 1
+  assert_field "$rec" plusSixth 1
+  assert_field "$rec" plusLow6 18446744073709551615
+  assert_field "$rec" plusLimbs6 0
+  assert_field "$rec" plusReleaseLen 0
+  assert_field "$rec" plusLow7 0
+  assert_field "$rec" plusLimbs7 1
+  assert_field "$rec" plusLimb0_7 1
+  assert_field "$rec" multiLow0 18446744073709551615
+  assert_field "$rec" multiLimbs0 2
+  assert_field "$rec" multiLimb0_0 4294967295
+  assert_field "$rec" multiLimb1_0 4294967295
+  assert_field "$rec" multiLimb2_0 0
+  assert_field "$rec" multiLimb3_0 0
+  assert_field "$rec" multiZero0 0
+  assert_field "$rec" multiReleaseLen 0
+  assert_field "$rec" multiRelLow 0
+  assert_field "$rec" multiRelLimbs 3
+  assert_field "$rec" multiRelLimb0 0
+  assert_field "$rec" multiRelLimb1 0
+  assert_field "$rec" multiRelLimb2 1
+  assert_field "$rec" multiRelZero 0
+  assert_field "$rec" multiAcquire 1
+  assert_field "$rec" multiAcqLow 18446744073709551615
+  assert_field "$rec" multiAcqLimbs 2
+  assert_field "$rec" multiAcqLimb0 4294967295
+  assert_field "$rec" multiAcqLimb1 4294967295
+  assert_field "$rec" multiAcqLimb2 0
+  assert_field "$rec" multiAcqZero 0
+
+  rec="$(case_row ns3 releaseBatch)"
+  assert_field "$rec" waitersBeforeA 2
+  assert_field "$rec" waitersBeforeB 1
+  assert_field "$rec" batchALen 2
+  assert_csv_set "$rec" batchASummary "9001:1 9002:1"
+  assert_field "$rec" waitersAfterA 0
+  assert_field "$rec" lowAfterA 1
+  assert_field "$rec" zeroAfterA 0
+  assert_field "$rec" n1State 2
+  assert_field "$rec" n2State 2
+  assert_field "$rec" n1Linked 0
+  assert_field "$rec" n2Linked 0
+  assert_field "$rec" n1Kind 0
+  assert_field "$rec" n2Kind 0
+  assert_field "$rec" n1HasWaiter 0
+  assert_field "$rec" n2HasWaiter 0
+  assert_field "$rec" waitersBAfterA 1
+  assert_field "$rec" nBStateAfterA 1
+  assert_field "$rec" batchBLen 1
+  assert_field "$rec" batchBSummary 9003:1
+  assert_field "$rec" waitersBAfterB 0
+  assert_field "$rec" lowAfterB 1
+  assert_field "$rec" secondALen 0
+  assert_field "$rec" lowAfterSecond 2
+  assert_field "$rec" finWhileHeld 0
+  assert_field "$rec" finAfterDrop 3
+
+  rec="$(case_row ns3 attach)"
+  assert_field "$rec" attachRes 1
+  assert_field "$rec" mtBefore 0
+  assert_field "$rec" mtAfter 1
+  assert_field "$rec" stateAfterAttach 0
+  assert_field "$rec" hasWaiterAfterAttach 1
+  assert_field "$rec" linkedAfterAttach 0
+  assert_field "$rec" waitersAfterAttach 0
+  assert_field "$rec" finAfterLiveAttach 0
+  assert_field "$rec" cancelPrepKind none
+  assert_field "$rec" stateAfterCancelPrep 3
+  assert_field "$rec" linkedAfterCancelPrep 0
+  assert_field "$rec" hasWaiterAfterCancelPrep 0
+  assert_field "$rec" attachCancelRes 0
+  assert_field "$rec" mtBeforeCancel 0
+  assert_field "$rec" mtAfterCancel 0
+  assert_field "$rec" finAfterAttachCancel 1
+  assert_field "$rec" stateAfterAttachCancel 3
+  assert_field "$rec" hasWaiterAfterAttachCancel 0
+  assert_field "$rec" parkCancelledNode 1
+  assert_field "$rec" stateAfterParkCancel 3
+  assert_field "$rec" linkedAfterParkCancel 0
+  assert_field "$rec" waitersAfterParkCancel 0
+  assert_field "$rec" attachDestroyedRes 0
+  assert_field "$rec" mtBeforeDestroyed 0
+  assert_field "$rec" mtAfterDestroyed 0
+  assert_field "$rec" finAfterAttachDestroyed 2
+  assert_field "$rec" stateAfterAttachDestroyed 0
+  assert_field "$rec" hasWaiterAfterAttachDestroyed 0
+  assert_field "$rec" destroyedProbe 1
+  assert_field "$rec" waitersAfterDestroy 0
+  assert_field "$rec" parkDestroyedNode 1
+  assert_field "$rec" stateAfterParkDestroyed 0
+  assert_field "$rec" linkedAfterParkDestroyed 0
+  assert_field "$rec" finAfterDestroyedNodeDrop 2
+
+  rec="$(case_row ns3 parkCancel)"
+  assert_field "$rec" attachResZero 1
+  assert_field "$rec" parkZero 0
+  assert_field "$rec" parkSecond 1
+  assert_field "$rec" zState 1
+  assert_field "$rec" zLinked 1
+  assert_field "$rec" zKind 3
+  assert_field "$rec" zHasWaiter 1
+  assert_field "$rec" zWaiters 1
+  assert_field "$rec" removedKind some
+  assert_field "$rec" removedTag 9201
+  assert_field "$rec" removedMt 1
+  assert_field "$rec" finWhileHeld 0
+  assert_field "$rec" zStateAfterCancel 3
+  assert_field "$rec" zLinkedAfterCancel 0
+  assert_field "$rec" zKindAfterCancel 0
+  assert_field "$rec" zHasWaiterAfterCancel 0
+  assert_field "$rec" zWaitersAfterCancel 0
+  assert_field "$rec" secondCancelKind none
+  assert_field "$rec" finAfterSecondCancel 0
+  assert_field "$rec" finAfterDrop 1
+  assert_field "$rec" parkServed 2
+  assert_field "$rec" servedState 0
+  assert_field "$rec" servedLinked 0
+  assert_field "$rec" servedHasWaiter 1
+  assert_field "$rec" servedWaiters 0
+  assert_field "$rec" servedLow 0
+  assert_field "$rec" servedZero 1
+  assert_field "$rec" servedCancelKind none
+  assert_field "$rec" servedFinBeforeDrop 1
+  assert_field "$rec" servedFinAfterDrop 2
+  assert_field "$rec" cancelCKind none
+  assert_field "$rec" parkCancelled 1
+  assert_field "$rec" cancelledState 3
+  assert_field "$rec" cancelledLinked 0
+  assert_field "$rec" cancelledWaiters 0
+  assert_field "$rec" parkDestroyed 1
+  assert_field "$rec" destroyedState 0
+  assert_field "$rec" destroyedLinked 0
+  assert_field "$rec" destroyedWaiters 0
+  assert_field "$rec" destroyedFinBeforeDrop 0
+  assert_field "$rec" destroyedFinAfterDrop 1
+  assert_field "$rec" takenState 2
+  assert_field "$rec" takenCancelKind none
+  assert_field "$rec" takenStateAfter 2
+  assert_field "$rec" takenFinBeforeDrop 0
+  assert_field "$rec" takenFinAfterDrop 1
+  assert_field "$rec" doneState 4
+  assert_field "$rec" doneCancelKind none
+  assert_field "$rec" doneStateAfter 4
+
+  rec="$(case_row ns3 destroy)"
+  assert_field "$rec" waitersBefore 2
+  assert_field "$rec" finBeforeDestroy 0
+  assert_field "$rec" finAfterDestroy 2
+  assert_field "$rec" finAfterSecondDestroy 2
+  assert_field "$rec" finAfterHelper 2
+  assert_field "$rec" destroyed 1
+  assert_field "$rec" waitersAfter 0
+  assert_field "$rec" low 0
+  assert_field "$rec" limbs 0
+  assert_field "$rec" zero 1
+  assert_field "$rec" n1State 4
+  assert_field "$rec" n2State 4
+  assert_field "$rec" n1Linked 0
+  assert_field "$rec" n2Linked 0
+  assert_field "$rec" n1HasWaiter 0
+  assert_field "$rec" n2HasWaiter 0
+  assert_field "$rec" n1Kind 0
+  assert_field "$rec" n2Kind 0
+  assert_delta "$rec" semFinalizersAfter semFinalizersBefore 1 "semaphore shell finalizer count"
+  assert_delta "$rec" nodeFinalizersAfter nodeFinalizersBefore 2 "node shell finalizer count"
+
+  rec="$(case_row ns3 shellFinalizer)"
+  assert_field "$rec" state 1
+  assert_field "$rec" linked 1
+  assert_field "$rec" waiters 1
+  assert_field "$rec" finBefore 0
+  assert_delta "$rec" semFinalizersAfter semFinalizersBefore 1 "semaphore shell finalizer count"
+  assert_delta "$rec" nodeFinalizersAfter nodeFinalizersBefore 1 "node shell finalizer count"
+  assert_field "$rec" sentAfter 1
+
+  rec="$(case_row ns3 publicCancel)"
+  assert_field "$rec" cancelDoneAfterCancel 0
+  assert_field "$rec" cancelDoneAfterRelease 0
+  assert_field "$rec" cancelPermitTaken 1
+  assert_field "$rec" cancelSecondAcquire 0
+  assert_field "$rec" raceDone 0
+  assert_field "$rec" racePermitTaken 1
+  assert_field "$rec" raceSecondAcquire 0
+
+  rec="$(case_row ns3 publicMutex)"
+  assert_field "$rec" tryLockFirst 1
+  assert_field "$rec" tryLockSecond 0
+  assert_field "$rec" waiterRoute 0
+  assert_field "$rec" wakerRoute 1
+  assert_field "$rec" beforeFire none
+  assert_field "$rec" beforeFireAfterUnlock none
+  assert_field "$rec" afterFire acquired
+  assert_field "$rec" doneCount 1
+  assert_field "$rec" heldTryLock 0
+  assert_field "$rec" afterUnlockTryLock 1
+}
+
+check_stress() {
+  local rec
+
+  rec="$(case_row stress channelPressure)"
+  assert_field "$rec" receivedCount 120
+  assert_field "$rec" expectedCount 120
+  assert_field "$rec" badExpected 0
+  assert_field "$rec" extra 0
+  assert_field "$rec" failures none
+  assert_field "$rec" closeCalls 2
+
+  rec="$(case_row stress semaphorePermits)"
+  assert_field "$rec" active 0
+  assert_le "$rec" maxActive 2
+  assert_field "$rec" total 160
+  assert_field "$rec" acquire1 1
+  assert_field "$rec" acquire2 1
+  assert_field "$rec" acquire3 0
+
+  rec="$(case_row stress mutexOwnership)"
+  assert_field "$rec" active 0
+  assert_le "$rec" maxActive 1
+  assert_field "$rec" total 160
+  assert_field "$rec" tryLock1 1
+  assert_field "$rec" tryLock2 0
+
+  rec="$(case_row stress cancellation)"
+  assert_field "$rec" beforeParkRounds 8
+  assert_field "$rec" beforeParkStepDone 0
+  assert_field "$rec" beforeParkDone 0
+  assert_field "$rec" beforeParkTaken 8
+  assert_field "$rec" beforeParkSecond 0
+  assert_field "$rec" beforeParkWaker 0
+  assert_field "$rec" parkedRounds 8
+  assert_field "$rec" parkedStepDone 0
+  assert_field "$rec" parkedDone 0
+  assert_field "$rec" parkedTaken 8
+  assert_field "$rec" parkedSecond 0
+  assert_field "$rec" parkedWaker 0
+  assert_field "$rec" wakeRaceRounds 8
+  assert_field "$rec" wakeRaceStepDone 0
+  assert_field "$rec" wakeRaceDone 0
+  assert_field "$rec" wakeRaceTaken 8
+  assert_field "$rec" wakeRaceSecond 0
+  assert_field "$rec" wakeRaceWaker 8
+
+  rec="$(case_row stress closeDrain)"
+  assert_field "$rec" drain 1,2,3
+  assert_field "$rec" terminal closed
+  assert_field "$rec" lateSend closed
+  assert_field "$rec" extraRecv closed
+  assert_field "$rec" receiverBeforeClose none
+  assert_field "$rec" senderBeforeClose none
+  assert_field "$rec" receiverRoute 1
+  assert_field "$rec" senderRoute 1
+  assert_field "$rec" receiverBeforeFire none
+  assert_field "$rec" senderBeforeFire none
+  assert_field "$rec" receiverAfter closed
+  assert_field "$rec" senderAfter closed
+  assert_field "$rec" senderSeed sent
+  assert_field "$rec" buffered1 value:seed
+  assert_field "$rec" buffered2 closed
+
+  rec="$(case_row stress ownerStop)"
+  assert_field "$rec" acceptedSend sent
+  assert_field "$rec" entriesCount 5
+  assert_csv_set "$rec" entries "acceptedRecv:value:accepted closedRecv1:closed closedRecv2:closed closedSend1:closed closedSend2:closed"
+  assert_field "$rec" acceptedCount 1
+  assert_field "$rec" recv1Count 1
+  assert_field "$rec" recv2Count 1
+  assert_field "$rec" send1Count 1
+  assert_field "$rec" send2Count 1
+}
+
 case "$scenario" in
 NS1) check_ns1 ;;
 NS2) check_ns2 ;;
+NS3) check_ns3 ;;
+stress) check_stress ;;
 esac
 
 printf 'native-sync-contract: %s assertions hold\n' "$scenario"

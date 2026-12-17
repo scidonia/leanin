@@ -15,9 +15,10 @@ outstanding-work wait group — behind the surface the interface fixes: awaiting
 operations that cannot park are `IO`.
 
 **The mechanism is the task layer's own, and the one idea it turns on is that a wake is a hint, never a
-hand-off.** A `Semaphore` is a permit count plus a waiter list, both under one `Std.Mutex`; a `Mutex` is a
-semaphore of one permit; a `Channel` is a bounded FIFO ring with sender and receiver waiter-node lists in the
-native sync core (`c/sync_core.c`), under one pthread mutex and behind private extern bindings.
+hand-off.** A `Semaphore` is an arbitrary-precision permit count plus a waiter-node list, a `Mutex` is a
+semaphore of one permit, and a `Channel` is a bounded FIFO ring with sender and receiver waiter-node lists —
+all in the native sync core (`c/sync_core.c`), each under its own pthread mutex and behind private extern
+bindings.
 An operation that cannot be served registers `{wake := fresh Join, token := ctx.cancel}` and, outside the
 critical section, parks on that cell with `Join.onReady`; its continuation re-enters the same step through
 `ctx.resume`, so the retry is a step stamped with the waiting computation's own token. A `release` — and a
@@ -43,8 +44,9 @@ nothing.** The adapter route is rejected for exactly that reason; the mechanism 
 law, because the wake is revocable.
 
 **Cancellation, per primitive.** A mutex or semaphore waiter's retry is stamped with the waiter's token by
-`ctx.resume`, so `Item.fire` skips it, and its entry is dropped by a later walk over the list; it was never
-granted anything, so a cancelled acquirer consumes no permit and is never a holder. A channel sender's value enters
+`ctx.resume`, so `Item.fire` skips it; a semaphore waiter's native node is unlinked by its cancellation watcher
+(a wait-group waiter's entry is dropped by a later walk over its Lean list). It was never granted anything, so a
+cancelled acquirer consumes no permit and is never a holder. A channel sender's value enters
 the queue only inside the sender's own step, and a receiver's dequeue only inside the receiver's own step, so a
 cancelled sender enqueues nothing and consumes no slot and a cancelled receiver consumes no message. A cancelled waiter's cell is still resolved (the wake was taken and cleared), but its step is skipped, which is a
 no-op precisely because nothing was transferred. A channel waiter may also carry a pre-registered owner-lane
@@ -84,13 +86,13 @@ route.
 * **Capacity zero is refused, loudly.** A channel that can hold no value serves no sender, and a rendezvous
   between one sender and one receiver needs a different shape than a buffer; `Channel.new` throws and names the
   capacity rather than hand back a channel that can never be used.
-* **A critical section is code, not a wait.** The semaphore, mutex and wait group keep a `Std.Mutex` over list
-  and natural-number code; the channel keeps its ring, closed bit and waiter nodes in the native sync core,
-  where every state transition is one short native lock transaction and no Lean effect runs under that lock.
-  The channel's slow park path takes the native lock only to read the private `Cancel.isSet` under the token
-  flag's own lock (the lock `Cancel.set` takes to write it) and to run the read-only readiness check or the park
-  transaction; it unlocks before any continuation, wake, `OwnerStop` call or allocation. Nothing parks under a
-  critical section.
+* **A critical section is code, not a wait.** The channel, semaphore and mutex keep their ring, closed bit,
+  permit count and waiter nodes in the native sync core, where every state transition is one short native lock
+  transaction and no Lean effect runs under that lock; the wait group keeps its count and Lean waiter list
+  under a `Std.Mutex`. A native slow park path takes the native lock only to read the private `Cancel.isSet`
+  under the token flag's own lock (the lock `Cancel.set` takes to write it) and to run the readiness check or
+  the park transaction; it unlocks before any continuation, wake, `OwnerStop` call or allocation. Nothing parks
+  under a critical section.
 
 **The bound is the caller's.** `Channel.new` takes its capacity as an argument, like `BlockingPool.new`'s width,
 because the runtime has no configuration surface and a default bound would be an unstated policy. `send` parks
@@ -148,14 +150,18 @@ structure Waiter where
   The matching normal wake or removal unwatches it. -/
   watchId : Option Nat := none
 
-/- The private native sync-core bindings. The shells, the channel ring and the waiter nodes live in
-`c/sync_core.c`; the names and result shapes here follow the compiler's C ABI, and no binding is exported from
-`LeanIn`. -/
+/- The private native sync-core bindings. The shells, the channel ring, the semaphore permit count and the
+waiter nodes live in `c/sync_core.c`; the names and result shapes here follow the compiler's C ABI, and no
+binding is exported from `LeanIn`. -/
 namespace Native
 
 /-- The native state behind a `Channel`: a pthread mutex, the bounded FIFO ring, the closed bit and the
 intrusive sender and receiver waiter lists. -/
 private opaque ChanCore : Type
+
+/-- The native state behind a `Semaphore` (and a one-permit `Mutex`): a pthread mutex, an arbitrary-width
+permit count and one intrusive waiter list. -/
+private opaque SemCore : Type
 
 /-- The shell behind a parked operation's native waiter node. -/
 private opaque WaitNode : Type
@@ -227,6 +233,43 @@ stored; on any refusal the handed descriptor is dropped once and `0` is returned
 /-- Cancel a node under the core lock, returning the removed waiter descriptor when it was parked. -/
 @[extern "np_sync_chan_cancel_node"] private opaque chanCancelNode
   (c : @& ChanCore) (node : @& WaitNode) : BaseIO (Option Waiter)
+
+/-- Allocate a semaphore core with `permits` available, preserving the full width of the Lean `Nat`.
+Allocation failure is a typed `IO.Error`. -/
+@[extern "np_sync_sem_new"] private opaque semNew (permits : Nat) : IO SemCore
+
+/-- The idempotent teardown tombstone: detach the waiter list and drop the permit storage once. -/
+@[extern "np_sync_sem_destroy"] private opaque semDestroy (s : @& SemCore) : BaseIO Unit
+
+/-- One native try-acquire: `1` acquired (count -1), `0` none. -/
+@[extern "np_sync_sem_try_acquire"] private opaque semTryAcquire (s : @& SemCore) : BaseIO UInt8
+
+/-- Return one permit and detach the whole waiter list into this call's own batch. -/
+@[extern "np_sync_sem_release"] private opaque semRelease (s : @& SemCore) : BaseIO (List Waiter)
+
+/-- Take the native core lock for the slow park path. -/
+@[extern "np_sync_sem_lock"] private opaque semLock (s : @& SemCore) : BaseIO Unit
+
+/-- Release the native core lock taken by `semLock`. -/
+@[extern "np_sync_sem_unlock"] private opaque semUnlock (s : @& SemCore) : BaseIO Unit
+
+/-- Try one permit under the core lock: `1` acquired (count -1), `0` none. -/
+@[extern "np_sync_sem_try_acquire_locked"] private opaque semTryAcquireLocked
+  (s : @& SemCore) : BaseIO UInt8
+
+/-- Park or serve under the core lock: `0` linked as PARKED, `1` cancelled/destroyed, `2` permit served
+(count -1). -/
+@[extern "np_sync_sem_park_locked"] private opaque semParkLocked
+  (s : @& SemCore) (node : @& WaitNode) : BaseIO UInt8
+
+/-- Attach the owned immutable waiter descriptor to a `PREPARING` node under the core lock. Returns `1` when
+stored; on any refusal the handed descriptor is dropped once and `0` is returned. -/
+@[extern "np_sync_sem_attach_node"] private opaque semAttachNode
+  (s : @& SemCore) (node : @& WaitNode) (waiter : Waiter) : BaseIO UInt8
+
+/-- Cancel a node under the core lock, returning the removed waiter descriptor when it was parked. -/
+@[extern "np_sync_sem_cancel_node"] private opaque semCancelNode
+  (s : @& SemCore) (node : @& WaitNode) : BaseIO (Option Waiter)
 
 /-- Allocate an empty `PREPARING` waiter-node shell. -/
 @[extern "np_sync_node_new"] private opaque nodeNew : IO WaitNode
@@ -342,33 +385,160 @@ private def wakeAllShared (ws : List Waiter) : IO Unit :=
     | none    => pure ()
     Join.resolveFirst w.wake (settleRoute none w.resumeShared w) ()
 
-/-- **The semaphore's state**: the permits available, and the computations parked for one.
+/-- Retire a removed waiter descriptor's cancellation watch when it carried one. A native cancel node has
+already unlinked the parked entry; this clears the matching Lean watch-table entry. -/
+private def retireWaiter (w : Waiter) : IO Unit := do
+  match w.watchId with
+  | some id => Cancel.unwatch w.token id
+  | none    => pure ()
 
-`waiters` is a **cons list** (`w : ws`), newest at the head, so registering a parked waiter is O(1) and parking
-`n` of them is linear rather than quadratic. No `++ [w]` append remains, and no order is given up: a `release`
-takes the *whole* list and clears it, `wakeAll` resolves every entry, and each woken waiter re-checks the permit
-count and re-acquires in whatever order the carrier serves its step, so nothing reads the list's order. `live`
-only filters it, preserving whatever order it holds, and `sweep` decides when to filter. `waitersLen` is the
-list's length, tracked explicitly for the same reason as the channel's `size`: `sweep` compares the length
-against its last walked value on every operation, and recomputing `List.length` there would walk the list
-anyway and put the quadratic back. -/
-structure SemState where
-  /-- Permits currently available. A release adds one; a grant takes one. -/
-  permits : Nat
-  /-- Computations parked for a permit, newest first. Order is not a guarantee. -/
-  waiters : List Waiter
-  /-- The length of `waiters`, kept so a `sweep` can decide whether to walk without walking. -/
-  waitersLen : Nat
-  /-- The `waiters` length at the previous `sweep`; the next walk is due when the list exceeds twice it. -/
-  waitersScanned : Nat
+/-- **Give up a retry cell that was installed but never linked.** Resolving it empties its waiter list and
+unwatches the cancellation registrations `Join.onReady` installed, with a push that discards the retry item
+rather than running it. -/
+private def abandonJoin (j : Join Unit) : IO Unit := do
+  let _ ← Join.resolveFirst? j (fun _ => pure ()) ()
 
-/-- **An async semaphore.** The mechanism itself: a permit count and a waiter list under one `Std.Mutex`. -/
+/-- **An async semaphore.** A native permit counter and waiter-node list under one pthread mutex, behind a
+private native core handle; the operation steps and wake routes stay in Lean. -/
 structure Semaphore where
-  state : Std.Mutex SemState
+  private mk ::
+  private core : Native.SemCore
 
 /-- **An async mutex**, as a semaphore of one permit. No guard, no owner check, not reentrant. -/
 structure Mutex where
-  sem : Semaphore
+  private mk ::
+  private core : Native.SemCore
+
+/-- Cancel a semaphore waiter's native node and retire any descriptor it returned. Runs outside the native
+core lock. -/
+private def semCancelNode (core : Native.SemCore) (node : Native.WaitNode) : IO Unit := do
+  let removed ← Native.semCancelNode core node
+  match removed with
+  | some w => retireWaiter w
+  | none   => pure ()
+
+/-- Cancel a semaphore waiter's native node and drop its attached descriptor. The node has not been linked
+(or was refused by a concurrent cancel/destroy); destroying it drops any still-attached waiter once. -/
+private def semCancelAndDropNode (core : Native.SemCore) (node : Native.WaitNode) : IO Unit := do
+  semCancelNode core node
+  Native.nodeDestroy node
+
+/-- **The acquisition step**, and the retry a wake schedules. One native call tries to take a permit on the
+fast path; if none is available the parking branch registers a fresh `Join` and a cancellation wait, attaches
+the waiter descriptor to a native node, then takes the core lock to read `ctx.cancel.isSet` (state → flag
+order) and either serve a permit that became available or link the node as `PARKED`. The cancellation watch
+cancels the native node and grants nothing; a wake is a hint and only re-enters this step. Every continuation,
+wake, node drop and retry runs outside the native lock. -/
+private partial def acquireSemStep (core : Native.SemCore)
+    (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
+  if (← Native.semTryAcquire core) == 1 then
+    k () ctx
+  else
+    -- The `Join` and empty node are made before the lock, so no lock is taken while holding another.
+    let j : Join Unit ← Join.new
+    let node ← Native.nodeNew
+    Join.onReady j ctx (fun () ctx' => acquireSemStep core k ctx')
+    let remove : IO Unit := do
+      semCancelNode core node
+    match ← Cancel.watch ctx.cancel remove with
+    | none =>
+        abandonJoin j
+        semCancelAndDropNode core node
+        pure ()
+    | some watchId =>
+        let waiter : Waiter :=
+          { wake := j, ownerWake := none, resumeShared := ctx.resumeShared,
+            token := ctx.cancel, stopCap := none, stopId := none, watchId := some watchId }
+        let attached ← Native.semAttachNode core node waiter
+        if attached == 0 then
+          Cancel.unwatch ctx.cancel watchId
+          abandonJoin j
+          semCancelAndDropNode core node
+        else
+          Native.semLock core
+          let cancelled ← ctx.cancel.isSet
+          let parked ← if cancelled then pure 1 else Native.semParkLocked core node
+          Native.semUnlock core
+          if cancelled then
+            Cancel.unwatch ctx.cancel watchId
+            abandonJoin j
+            semCancelAndDropNode core node
+          else if parked == 2 then
+            Cancel.unwatch ctx.cancel watchId
+            abandonJoin j
+            semCancelAndDropNode core node
+            k () ctx
+          else if parked == 0 then
+            pure ()
+          else
+            Cancel.unwatch ctx.cancel watchId
+            abandonJoin j
+            semCancelAndDropNode core node
+
+/-- Take a permit if one is available, in one native call. -/
+private def semTryAcquireCore (core : Native.SemCore) : IO Bool := do
+  return (← Native.semTryAcquire core) == 1
+
+/-- **Return a permit, and wake the whole waiter list as a hint.** The native call takes and clears the
+waiter list in one transaction and returns this call's own detached batch; each woken waiter re-checks the
+count and a cancelled waiter consumes nothing. `push` is the releasing step's own route. -/
+private def semReleaseCore (core : Native.SemCore) (push : Item → BaseIO Unit) : IO Unit := do
+  let ws ← Native.semRelease core
+  wakeAll none push ws
+
+namespace Semaphore
+
+/-- A semaphore with `permits` available, accepting zero and arbitrary-width `Nat` permit counts.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new (permits : Nat) : IO Semaphore := do
+  let core ← Native.semNew permits
+  return ⟨core⟩
+
+/-- Request a permit, parking the computation while none is available.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def acquire (s : Semaphore) : Task.Async Unit :=
+  ⟨fun k ctx => acquireSemStep s.core k ctx⟩
+
+/-- Take a permit if one is available, without parking.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def tryAcquire (s : Semaphore) : IO Bool :=
+  semTryAcquireCore s.core
+
+/-- **Return a permit, and wake the whole waiter list as a hint.** The list is taken and cleared inside the
+native transaction and delivered outside it; each woken waiter re-checks the count, and a woken waiter that
+was cancelled consumes nothing. `push` is the *releasing step's* own route — the caller's `Async.push` — so
+the retries this delivers land on the queue that step is running on, which is what makes the push owner-made.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def release (s : Semaphore) (push : Item → BaseIO Unit) : IO Unit :=
+  semReleaseCore s.core push
+
+end Semaphore
+
+namespace Mutex
+
+/-- A mutex is a semaphore of one permit.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new : IO Mutex := do
+  let core ← Native.semNew 1
+  return ⟨core⟩
+
+/-- Acquire the mutex, parking the computation while it is held.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def lock (m : Mutex) : Task.Async Unit :=
+  ⟨fun k ctx => acquireSemStep m.core k ctx⟩
+
+/-- Release the mutex, delivering its waiters on `push` — the releasing step's own route. Explicit, because
+there is no drop hook that could do it.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def unlock (m : Mutex) (push : Item → BaseIO Unit) : IO Unit :=
+  semReleaseCore m.core push
+
+/-- Take the mutex if it is free, without parking.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def tryLock (m : Mutex) : IO Bool :=
+  semTryAcquireCore m.core
+
+end Mutex
 
 /-- The representation behind a `Channel`: one native channel core.
 
@@ -406,9 +576,9 @@ private def Channel.ofImpl {α : Type} (c : ChannelImpl α) : Channel α := chan
 private def Channel.toImpl {α : Type} (c : Channel α) : ChannelImpl α := channelSpec.toImpl α c
 
 /-- The waiters whose tokens are not yet set, and those it dropped. Polymorphic in the monad so it can run
-inside a critical section without a lift at the call site. Only the semaphore's and wait group's Lean waiter
-lists use this sweep; the channel's native nodes are cancelled by `Cancel`'s watcher and detached by the native
-core, which never inspects the cancellation token. -/
+inside a critical section without a lift at the call site. Only the wait group keeps a Lean waiter list and
+uses this sweep; the channel's and semaphore's native nodes are cancelled by `Cancel`'s watcher and detached by
+the native core, which never inspects the cancellation token. -/
 private def live {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] (ws : List Waiter) :
     m (List Waiter × List Waiter) := do
   let marked ← ws.mapM fun w => do
@@ -423,8 +593,8 @@ operation would make parking `n` waiters O(n²). Instead the list is walked only
 `scanned`, the length it had at the previous walk, so a walk of length L is charged against at least L/2
 registrations made since that previous walk and the total walk cost over any run stays linear in the number of
 registrations. Between walks a cancelled waiter is left where it is, and that costs nothing: it is skipped by
-`Item.fire` and consumes no permit, slot or message (the module header), so the walk is garbage collection over
-list length and never a correctness requirement. A list that stops growing is not walked again — no walk can
+`Item.fire` and consumes nothing (the module header), so the walk is garbage collection over list length and
+never a correctness requirement. A list that stops growing is not walked again — no walk can
 find what it cannot see, and the next operation that takes and clears the list resets it.
 
 `len` is the list's own length, carried in the state and kept equal to `ws.length`: the comparison here runs on
@@ -432,7 +602,7 @@ every operation, and reading `List.length` would walk the list to decide whether
 with the walked list, the waiters that walk dropped, and the walked length only when the walk was taken, and
 `none` when it was not — so the common operation allocates nothing and the caller leaves the state alone, and
 only the walk it paid for builds the new list. The dropped list is the caller's to retire outside its state
-section, where a channel waiter's owner-keyed registration can be removed. -/
+section, where a wait group waiter's cancellation registration can be removed. -/
 private def sweep {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] (ws : List Waiter) (len scanned : Nat) :
     m (Option (List Waiter × List Waiter × Nat)) := do
   if len > 2 * scanned then
@@ -440,139 +610,6 @@ private def sweep {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] (ws : List
     return some (kept, dropped, kept.length)
   else
     return none
-
-namespace Semaphore
-
-/-- A semaphore with `permits` available.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def new (permits : Nat) : IO Semaphore :=
-  return ⟨← Std.Mutex.new { permits := permits, waiters := [], waitersLen := 0, waitersScanned := 0 }⟩
-
-/-- Remove the semaphore waiter carrying the cancellation registration `(c, id)`, idempotently. -/
-private def removeSemWaiter (s : Semaphore) (c : Cancel) (id : Nat) : IO Unit :=
-  s.state.atomically do
-    let st ← get
-    let (kept, removed) := removeWatchOne st.waiters c id
-    match removed with
-    | none => pure ()
-    | some _ =>
-        set { st with
-          waiters := kept,
-          waitersLen := kept.length,
-          waitersScanned := (if st.waitersScanned > kept.length then kept.length else st.waitersScanned) }
-
-/-- **The acquisition step**, and the retry a wake schedules. One critical section tries to take a permit; if
-none is available the parking branch registers a fresh `Join` and a cancellation wait, then parks on it. The
-cancellation wait removes exactly this waiter entry outside the state lock and grants nothing. A wake only
-re-enters this step, which re-reads the state: a wake is a hint, so nothing is transferred and a skipped wake
-costs nothing. -/
-private partial def acquireStep (s : Semaphore) (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
-  let ready ← s.state.atomically do
-    let st0 ← get
-    let swept ← sweep st0.waiters st0.waitersLen st0.waitersScanned
-    let st := match swept with
-      | some (ws, _, len) => { st0 with waiters := ws, waitersLen := len, waitersScanned := len }
-      | none              => st0
-    if st.permits > 0 then
-      set { st with permits := st.permits - 1 }
-      return true
-    else
-      set st
-      return false
-  if ready then
-    k () ctx
-  else
-    -- The `Join` is made before the lock, so no lock is taken while holding another.
-    let j : Join Unit ← Join.new
-    let regRef ← IO.mkRef (none : Option Nat)
-    let remove : IO Unit := do
-      match ← regRef.get with
-      | some id => removeSemWaiter s ctx.cancel id
-      | none    => pure ()
-    match ← Cancel.watch ctx.cancel remove with
-    | none => pure ()
-    | some watchId =>
-        regRef.set (some watchId)
-        let outcome : ParkOutcome ← s.state.atomically do
-          let st ← get
-          if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
-            return .cancelled
-          else if st.permits > 0 then
-            set { st with permits := st.permits - 1 }
-            return .served
-          else
-            set { st with waiters := Waiter.mk j none ctx.resumeShared ctx.cancel none none (some watchId) :: st.waiters,
-                           waitersLen := st.waitersLen + 1 }
-            return .parked
-        match outcome with
-        | .served =>
-            Cancel.unwatch ctx.cancel watchId
-            k () ctx
-        | .cancelled =>
-            Cancel.unwatch ctx.cancel watchId
-            pure ()
-        | .parked =>
-            Join.onReady j ctx (fun () ctx' => acquireStep s k ctx')
-
-/-- Request a permit, parking the computation while none is available.
-**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def acquire (s : Semaphore) : Task.Async Unit :=
-  ⟨fun k ctx => acquireStep s k ctx⟩
-
-/-- Take a permit if one is available, without parking.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def tryAcquire (s : Semaphore) : IO Bool :=
-  s.state.atomically do
-    let st0 ← get
-    let swept ← sweep st0.waiters st0.waitersLen st0.waitersScanned
-    let st := match swept with
-      | some (ws, _, len) => { st0 with waiters := ws, waitersLen := len, waitersScanned := len }
-      | none              => st0
-    if st.permits > 0 then
-      set { st with permits := st.permits - 1 }
-      return true
-    else
-      set st
-      return false
-
-/-- **Return a permit, and wake the whole waiter list as a hint.** The list is taken and cleared inside the
-lock and delivered outside it; each woken waiter re-checks the count, and a woken waiter that was cancelled
-consumes nothing. `push` is the *releasing step's* own route — the caller's `Async.push` — so the retries this
-delivers land on the queue that step is running on, which is what makes the push owner-made.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def release (s : Semaphore) (push : Item → BaseIO Unit) : IO Unit := do
-  let ws ← s.state.atomically do
-    let st ← get
-    set { st with permits := st.permits + 1, waiters := [], waitersLen := 0, waitersScanned := 0 }
-    return st.waiters
-  wakeAll none push ws
-
-end Semaphore
-
-namespace Mutex
-
-/-- A mutex is a semaphore of one permit.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def new : IO Mutex :=
-  return ⟨← Semaphore.new 1⟩
-
-/-- Acquire the mutex, parking the computation while it is held.
-**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def lock (m : Mutex) : Task.Async Unit :=
-  m.sem.acquire
-
-/-- Release the mutex, delivering its waiters on `push` — the releasing step's own route. Explicit, because
-there is no drop hook that could do it.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def unlock (m : Mutex) (push : Item → BaseIO Unit) : IO Unit :=
-  m.sem.release push
-
-/-- Take the mutex if it is free, without parking.
-**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
-def tryLock (m : Mutex) : IO Bool :=
-  m.sem.tryAcquire
-
-end Mutex
 
 /-- **What a send did.** `sent` means the value entered the queue; `full` means a non-parking send found no
 room; `closed` means the value was refused and nothing was enqueued — the channel is closed, or the step is one
@@ -619,13 +656,6 @@ def new (α : Type) (cap : Nat) : IO (Channel α) := do
   let core ← Native.chanNew cap
   return Channel.ofImpl (α := α) { core := core }
 
-/-- Retire a removed waiter descriptor's cancellation watch when it carried one. The native cancel node has
-already unlinked the parked entry; this clears the matching Lean watch-table entry. -/
-private def retireWaiter (w : Waiter) : IO Unit := do
-  match w.watchId with
-  | some id => Cancel.unwatch w.token id
-  | none    => pure ()
-
 /-- **Cancel a native node and retire any descriptor it returned.** Runs outside the native core lock. A
 returned descriptor was parked and unlinked once, so its cancellation watch is retired before it is dropped. -/
 private def cancelNode (core : Native.ChanCore) (node : Native.WaitNode) : IO Unit := do
@@ -639,12 +669,6 @@ a concurrent stop/cancel); cancelling marks it and destroying drops any still-at
 private def cancelAndDropNode (core : Native.ChanCore) (node : Native.WaitNode) : IO Unit := do
   cancelNode core node
   Native.nodeDestroy node
-
-/-- **Give up a retry cell that was installed but never linked.** Resolving it empties its waiter list and
-unwatches the cancellation registrations `Join.onReady` installed, with a push that discards the retry item
-rather than running it. -/
-private def abandonJoin (j : Join Unit) : IO Unit := do
-  let _ ← Join.resolveFirst? j (fun _ => pure ()) ()
 
 /-- **The send step**, and the retry a wake schedules. The one native call tries the enqueue under the core
 lock and returns this operation's own detached receiver batch on success; only when the channel is full and open
