@@ -6970,13 +6970,19 @@ def Listener.ownerWorker (l : Listener) : Nat := (l.toImpl).ownerWorker
 through the route the accept registered otherwise. A stopped accept is terminal for the accepting loop; the
 registered route is the owner's, so a caller off the owning carrier must pass the foreign verb — except
 the group-teardown cleanup, which delivers through the owner's route from the leaving carrier's thread
-and relies on the tombstone's refused-by-drop to absorb a push onto an already-destroyed cell. -/
+and relies on the tombstone's refused-by-drop to absorb a push onto an already-destroyed cell. Native status
+`0` is a completed stop only for a released nonzero carrier-loop context; a live or registered context's
+refusal, and the default context's, still throws. -/
 private def Listener.abortAcceptUsing (l : Listener)
     (push? : Option (Task.Item → BaseIO Unit)) : IO Unit := do
   let li := l.toImpl
   -- The native stop reports `1` when the accept side was stopped and `0` when the context refused it. A
-  -- refusal is an operational failure of this abort, not a completed stop: it is reported after the parked
-  -- accept is resolved, so the loop still ends while the caller learns the stop was not issued.
+  -- live or registered context's refusal is an operational failure of this abort, not a completed stop: it
+  -- is reported after the parked accept is resolved, so the loop still ends while the caller learns the
+  -- stop was not issued. A released nonzero carrier-loop context has no accept side left to stop, so
+  -- status `0` there is a completed stop. The status call comes first: `releaseCarrierLoop` holds the
+  -- registry lock across the native free, so the handle-view read after the status linearizes with an
+  -- in-progress release — a completed release leaves no entry, while a refused release keeps it.
   let status ← npUvCtxStopAccepts li.ctx
   let taken? ← li.loop.atomically do
     let t : Table ← get
@@ -6986,6 +6992,9 @@ private def Listener.abortAcceptUsing (l : Listener)
   -- A displaced registry has no owner that will drive the parked accept, so its refusal is the canonical
   -- loop-gone error rather than the deliberate-stop message; the same rule RH15/RH16 pin for the foreign form.
   let registryGone := !(← carrierLoopCurrentForOwner li.ctx)
+  -- The handle view, not the thread view: a displaced-but-live loop still has an entry in `byHandle`, so a
+  -- genuine refusal there still throws, while only a released nonzero carrier-loop context is forgiven.
+  let loopReleased := li.ctx != 0 && (← carrierLoopForCtx? li.ctx).isNone
   match taken? with
   | some p =>
       let push : Task.Item → BaseIO Unit := match push? with
@@ -6997,7 +7006,7 @@ private def Listener.abortAcceptUsing (l : Listener)
         (.error (if registryGone then listenerLoopGoneError
                  else .userError "Io: the listener's accept loop was stopped"))
   | none => pure ()
-  unless status == 1 do
+  unless status == 1 || (status == 0 && loopReleased) do
     throw (.userError
       s!"Io.Listener.abortAccept: the listener's accept side was not stopped (native status {status.toNat})")
 
