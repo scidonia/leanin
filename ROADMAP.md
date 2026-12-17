@@ -356,6 +356,42 @@ and no automated benchmark cadence is introduced.
         "worker deleted after the campaign and no automated cadence added"
       ],
       "commit": "bench: record fixed-worker 0.22 performance rerun"
+    },
+    {
+      "id": "M227",
+      "title": "Direct-machine fast path implementation: ready select/channel/sync lowering and spawnAwait collapse (#227)",
+      "outcome": "Compiled machines gain the narrowed direct fast path recommended by #220: ready-first select lowering, an in-step ready channel/mutex/semaphore path with direct continuation, and single-use spawn+join collapsed to the existing spawnAwait direct continuation; parked/cancellation paths keep the current wrapper fallback, CPS stays reference semantics, typed outcomes and loser settlement/owner-lane/no-lost-wake/abort/cleanup semantics are preserved, and perfDispatch machine-fastpath async/cps/direct measurements are recorded; no new public surface or scheduler/cancellation/route policy moves into native code.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/machine-await-contract.md",
+        "tests/machine-inlining-contract.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/design/14-direct-machine-fast-path.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/async-guide.md",
+        "docs/interface.md",
+        "docs/decisions.md"
+      ],
+      "overlap": "advisory",
+      "order": 5,
+      "overlapNote": "Shares performance docs only with B222 and compiler surfaces with no active item; parallel with B222.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contracts pin ready-first select/channel/sync direct lowering and spawnAwait collapse with wrapped fallback for parked/cancellation paths",
+        "typed outcomes, loser settlement, owner-lane/P217 routing, no-lost-wake, abort/scope cleanup and CPS reference parity remain green",
+        "perfDispatch machine-fastpath async/cps/direct comparison recorded with limits; no fixed-worker claim unless run",
+        "effect-naming, lane-integration, machine-await and census gates remain green"
+      ],
+      "commit": "machine: lower ready select/channel/sync fast paths"
     }
   ]
 }
