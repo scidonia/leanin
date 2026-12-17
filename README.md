@@ -89,6 +89,16 @@ nix develop -c bash tests/bridge-contract.sh BT1      # one native trace scenari
 nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture-backed exchange (TC1–TC9)
 nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)
 
+nix develop -c bash tests/machine-bracket-contract.sh MB1   # finalizer brackets and compiled finalizers (MB1–MB17)
+nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
+nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff common core (C1–C5)
+nix develop -c bash tests/spsc-handoff-contract.sh H1       # single-producer/single-consumer handoff (H1–H11)
+nix develop -c bash tests/mpsc-handoff-contract.sh MH1      # bounded MPSC data queue (MH1–MH6, MHB1)
+nix develop -c bash tests/mpsc-control-contract.sh MH7      # MPSC control-priority layer (MH7, MC1–MC5)
+nix develop -c bash tests/pinned-recv-contract.sh PR-a      # controlled pinned receive (PR-a–PR-g)
+nix develop -c bash tests/teardown-order-contract.sh TO1    # pinned-group teardown order (TO1)
+nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC6)
+
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
 
@@ -97,6 +107,8 @@ nix fmt                                 # treefmt over nix, shell, markdown and 
 The shell runs `lake` and `lean` under `nice -n 19` by default, so elaborating `Std` yields to anything interactive; `LEANIN_LEAN_NICE=0 nix develop` opts out.
 
 Scenarios name an actor, an external boundary and an observable outcome, and live with their executable checks in `tests/*.md` and the adjacent shell fixture. `tests/ModelOracle.lean` computes the pure-model side of the executor scenarios independently.
+
+`Task.Sync.Channel`, `Semaphore` and `Mutex` are backed by the native core [`c/sync_core.c`](c/sync_core.c) behind private externs, with their contract, limits and trusted-base record in [03 — Synchronization](docs/design/03-synchronization.md), [D36](docs/decisions.md#L660-L680) and [`tests/native-sync-contract.md`](tests/native-sync-contract.md); `WaitGroup` stays Lean. The separate lane-handoff modules `LeanIn.Runtime.LaneHandoff.Core`, `Spsc`, `Mpsc` and `MpscControl` live under [`LeanIn/Runtime/LaneHandoff/`](LeanIn/Runtime/LaneHandoff/Core.lean), with contracts in [`tests/lane-handoff-core-contract.md`](tests/lane-handoff-core-contract.md), [`tests/spsc-handoff-contract.md`](tests/spsc-handoff-contract.md), [`tests/mpsc-handoff-contract.md`](tests/mpsc-handoff-contract.md) and [`tests/mpsc-control-contract.md`](tests/mpsc-control-contract.md).
 
 ## Benchmark
 
@@ -109,9 +121,13 @@ nix develop -c bash bench/workloads.sh      # perfWorkloads: pinned-serve, mailb
 nix develop -c bash bench/dispatch.sh       # perfDispatch: dispatch variants and lifecycle microbenchmarks
 nix develop -c bash bench/run.sh --client compiled  # echo calibration: LeanIn async/cps/vm vs Node 24, Tokio 1.54.2 and client-ceiling control
 nix develop -c bash bench/run.sh --suite executor   # matched-worker executor suite: LeanIn vs Tokio (current_thread/multi_thread) and Node
+nix develop -c bash tests/spsc-handoff/run-bench.sh  # paired interleaved Spsc/Channel/Home mailbox bench (records printed, not asserted)
+nix develop -c bash tests/mpsc-handoff/bench.sh      # six paired mpsc/channel/home hot and park arms (records printed, not asserted)
 ```
 
-`bench/runtime.sh` adds `--carriers`, `--waiters`, `--stage`, `--saturator`, `--saturator-spins`, `--latency` and `--perf-stat`/`--perf-stat-out`; `bench/dispatch.sh` selects dispatch `--variant`s, `--outcome-cell`s, `--workers` and `--streams` over `dispatch` and the four `lifecycle-*` scenarios; `bench/run.sh` accepts `--lean-workers`, `--tokio-flavor`, `--tokio-workers`, `--bind-host`/`--server-host` and `--suite executor` with `--peer-carriers` and `--iterations`.
+`bench/runtime.sh` accepts `--scenario <name|all>`, `--mode <async|cps|vm|all>` or `--modes <csv>`, `--iterations`, `--repeats`, `--pin-cpus`, `--binary`, `--build`, `--carriers`, `--waiters`, `--stage`, `--saturator`, `--saturator-spins`, `--latency`, `--perf-stat`/`--perf-stat-out`, `--list` and `--help`; `bench/workloads.sh` accepts `--scenario <pinned-serve|mailbox-loop|tcp-framed|all>`, `--mode cps`, `--iterations`, `--repeats`, `--pin-cpus`, `--binary`, `--build`, `--list`, `--help` and the shape knobs `--serve-workers`, `--serve-connections`, `--serve-refused`, `--mailbox-capacity`, `--tcp-connections` and `--tcp-frame-bytes`; `bench/dispatch.sh` accepts `--scenario`, `--mode cps`, `--iterations`, `--repeats`, `--pin-cpus`, `--binary`, `--build`, `--workers`, `--streams`, `--variant <inline|shared|mailbox|all>`, `--outcome-cell <join|cell|all>`, `--perf-stat`/`--perf-stat-out`, `--list`, `--help` over `dispatch` and `lifecycle-join`/`lifecycle-rawcell`/`lifecycle-outcome`/`lifecycle-spawn-cancel`; `bench/run.sh` accepts `--suite echo|executor`, `--client compiled|python`, `--server-host`, `--serve`, `--bind-host`, `--lean-workers`, `--tokio-flavor`, `--tokio-workers`, `--peer-carriers`, `--iterations` and `--help`.
+
+The handoff and native-sync benchmarks are discovery records, printed and never asserted: `bash tests/spsc-handoff/run-bench.sh` runs the paired interleaved Spsc/Channel/Home mailbox bench, `bash tests/mpsc-handoff/bench.sh` runs the six paired mpsc/channel/home hot and park arms, and the fixed-worker channel/mutex/semaphore paired measurement record is in [`tests/native-sync-contract.md`](tests/native-sync-contract.md) (candidate `2d81fcf7e62416548c4af35c6ac64aea95c660fd` measured against baseline archive `b4c4a0a4b369ee7bf27545e5ef30a5092698b1f4` on host `guanyin`).
 
 Echo calibration, measured on `88d4b13` (`ROUNDS=9 CONNS=8 REQS=10000 PAYLOAD=1024 bash bench/run.sh --client compiled`, compiled client, 8 connections × 10 000 round trips × 1024-byte payload, Node v24.22.3, Tokio 1.54.2, loopback `127.0.0.1`). Each row is the per-arm minimum over that mode's 3 paired cycles; the ratio columns are the ranges of the same-invocation `pair|` ratios (peer/LeanIn; above 1 means LeanIn is slower), not ratios computed across invocations. The client-ceiling arm is the compiled client against itself as a control. Every row names its commit:
 
@@ -154,7 +170,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | Document                                                           | Contents                                                                                                                             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | [`PLAN.md`](docs/PLAN.md#012-roadmap)                              | The plan, the 0.12 roadmap that shipped, and the status                                                                              |
-| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.13.0 release record: the lock slate that shipped                                                                               |
+| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.21.0 follow-up roadmap: the next-release draft items                                                                          |
 | [`docs/releases/0.14.0.md`](docs/releases/0.14.0.md)               | The 0.14.0 release record: the stream abstraction and the pinning work                                                               |
 | [`docs/releases/0.14.1.md`](docs/releases/0.14.1.md)               | The 0.14.1 release record: fixture repairs, rehome robustness, listener close, and the pinned-cell wake fixes                                  |
 | [`docs/releases/0.15.0.md`](docs/releases/0.15.0.md)               | The 0.15.0 release record: async-def awaitability, the stream seam's next half, and runtime robustness                              |
@@ -165,7 +181,12 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.19.0.md`](docs/releases/0.19.0.md)               | The 0.19.0 release record: machine effects, the naming convention, the standing benchmark, the entry-form table |
 | [`docs/releases/0.20.0.md`](docs/releases/0.20.0.md)               | The 0.20.0 release record: the machine target, the migrated-surface cutover, and the runtime line |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
-| [`docs/decisions.md`](docs/decisions.md)                           | D0–D30, all closed, each with its evidence — and the limits each entry leaves open                                                   |
+| [`docs/decisions.md`](docs/decisions.md)                           | D0–D36 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
+| [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
+| [`docs/pinned-conn.md`](docs/pinned-conn.md)                       | The accepted `PinnedConn` handler contract, including the controlled machine-awaitable receive                                     |
+| [`docs/design/03-synchronization.md`](docs/design/03-synchronization.md) | Synchronization primitives, the native sync core and the lane-handoff families                                                |
+| [`docs/design/04-pinning.md`](docs/design/04-pinning.md)           | Pinning: the owner-only lane, pinned connections and clients, and teardown order                                                    |
+| [`docs/design/06-io-and-timers.md`](docs/design/06-io-and-timers.md) | I/O, timers, child processes, deadlines, loop release and delivery invariants                                                     |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
