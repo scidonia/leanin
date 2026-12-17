@@ -303,6 +303,60 @@ and no automated benchmark cadence is introduced.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "M227 adds D39 direct-machine fast-path decision; authorize the lane-integration doc-surface contract owner to accept D39 as last Dxx while keeping D37/D38 historical checks",
+      "changes": [
+        {
+          "item": "M227",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "tests/lane-integration-contract.md",
+            "tests/lane-integration-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -494,6 +548,8 @@ and no automated benchmark cadence is introduced.
         "tests/machine-inlining-contract.md",
         "tests/native-abort-contract.md",
         "tests/native-abort-contract.sh",
+        "tests/lane-integration-contract.md",
+        "tests/lane-integration-contract.sh",
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
         "docs/design/14-direct-machine-fast-path.md",
