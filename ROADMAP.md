@@ -382,6 +382,49 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#proposal",
+      "reason": "Include handoff vocabulary in the integration docs scope.",
+      "changes": [
+        {
+          "item": "I217",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -701,6 +744,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
+        "docs/design/00-glossary.md",
         "docs/decisions.md",
         "docs/primitive-theory.md",
         "docs/proof-strategy.md",
