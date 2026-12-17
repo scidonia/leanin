@@ -338,11 +338,15 @@ private def drainTakeCancels (s : DrainState) : DrainState × List (IO Unit) :=
              cancelRequested := s.cancelRequested + n,
              cancelActionsOutstanding := s.cancelActionsOutstanding + n }, acts)
 
+/-- The refusal `Drain` reports when its terminal report has no delivery route for its waiters. -/
+def drainNoDeliveryRouteMessage : String :=
+  "Drain: the terminal report has no delivery route for its waiters; close the Drain from a runtime step in an executor context so the report can be delivered instead of from a standalone IO action"
+
 private def drainResolveReport (reportCell : Task.Join Drain.Report)
     (push? : Option (Task.Item → BaseIO Unit)) (r : Drain.Report) : IO Unit :=
   match push? with
   | some push => Task.Join.resolveFirst reportCell push r
-  | none => throw (IO.userError "Drain: the terminal report has no delivery route for its waiters")
+  | none => throw (IO.userError drainNoDeliveryRouteMessage)
 
 /-- Run a transition's outside-lock effects in order: stop the deadline timer when completion won, run the
 requested cancel actions one by one with failure accounting, and publish the terminal report when the

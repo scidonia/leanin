@@ -355,7 +355,8 @@ itself, closes the child's stdin, and awaits termination.
 
 * `process|spawn|route=pinned|case=owner|result=ok|pid=<decimal>|lane=<owner worker index>`;
 * `process|stdio|route=pinned|case=off-owner-send|op=write|channel=stdin|result=refused|message=Io.Conn.send:
-  the step is firing on worker 1, not the owner worker <owner> (or it is on another executor)`, where the worker
+  the step is firing on worker 1, not the connection's owner worker <owner> (or it is on another executor); run
+  the operation on the connection's owner lane`, where the worker
   named after `worker` is the off-owner worker the driver pushed the item to and `<owner>` equals that same
   run's spawn record's `lane` value, bound from the record rather than matched as a token;
 * after the refusal, the owner-side control `process|stdio|route=pinned|case=owner-send|op=write|channel=stdin|bytes=<payload
@@ -550,12 +551,14 @@ end and awaits termination; (3) the driver's own loop-less thread spawns the `ch
 * `process|spawn|route=pinned|case=pinned-refusal|result=ok|pid=<decimal>|lane=<n>`;
 * `process|serve|route=pinned|case=pinned-refusal|result=refused|message=Conn.servePinned: the connection was
   constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio
-  end), so this wrapper does not install its owner route`;
+  end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned
+  stdio connections through their existing serving route instead`;
 * `process|stdio|route=pinned|case=pinned-refusal|op=close|channel=stdin|result=ok`;
 * `process|wait|route=pinned|case=pinned-refusal|result=exited|status=0`;
 * `process|spawn|route=default|case=default-unpromoted|result=ok|pid=<decimal>`;
 * `process|serve|route=default|case=default-unpromoted|result=refused|message=Conn.servePinned: the connection
-  was not accepted on a carrier loop, so there is no current owner loop to pin it to`;
+  was not accepted on a carrier loop, so there is no current owner loop to pin it to; serve only a connection
+  accepted on a carrier loop (or use the runtime client route for a connected handle)`;
 * `process|wait|route=default|case=default-unpromoted|result=exited|status=0`.
 
 The promoted body's stdout bytes field equals the stdin write's bytes field, both the payload's hex. Each

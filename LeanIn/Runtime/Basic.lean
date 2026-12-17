@@ -203,6 +203,11 @@ def spawn (e : Executor cap) (prio : Priority) (a : Task.Async α) : IO (Task.Ta
   | .normal => e.submitLocal 0 (Task.Item.sendable it)
   return ⟨cell, cancel⟩
 
+/-- The refusal `Runtime.Spawn.spawnCallerLane` reports when worker 0's pinned lane has closed admission before
+the launch root can be enqueued. -/
+def spawnCallerLaneClosedMessage : String :=
+  "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission, so the launch root was not enqueued; launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries"
+
 /-- **Spawn a computation whose root belongs to the calling driver's lane.** The root is enqueued on worker
 `0`'s pinned lane rather than the shared list, so no carrier takes it, and the root `Ctx`'s shared-route verb
 is `callerRootPush`, so a delivery the chain makes from another thread wakes the driver draining that lane.
@@ -235,8 +240,7 @@ def spawnCallerLaneOn (e : Executor cap) (session : Option Nat) (a : Task.Async 
   | .accepted =>
       wakeOwnerLoops
   | .refused =>
-      throw (IO.userError
-        "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission")
+      throw (.userError spawnCallerLaneClosedMessage)
   return ⟨cell, cancel⟩
 
 /-- **Spawn a computation whose root belongs to the calling driver's lane**, for a chain no serving session owns.

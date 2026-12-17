@@ -17,7 +17,7 @@ driver modes (`SS5`–`SS8`), `--vm-errors-raise-pair <case> --side <compiled|re
 raise-pair case, `--machine-composition <case> --side <compiled|reference>` runs one machine-composition
 case, `--machine-inlining <case> --side <compiled|reference>` runs one machine-inlining case,
 `--machine-inlining bench [--iterations N --pairs P]` runs the paired inlining/capture measurement
-driver, `--machine-inlining capture` runs the capture-lifetime controls, `--refusal-message <RM1|RM2|RM3|RM4|RM5|table>`
+driver, `--machine-inlining capture` runs the capture-lifetime controls, `--refusal-message <RM1|RM2|RM3|RM4|RM5|RM6|table>`
 runs the refusal-message observation mode (with `RM4` taking the `plain`, `carrier`, `nested` or `drive` leg),
 and every other invocation is the bridge-axiom controls, unchanged. -/
 def main (args : List String) : IO UInt32 :=

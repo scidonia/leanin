@@ -1584,7 +1584,7 @@ def executorPinnedTake : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let groupBody : Runtime.PinnedConn → Runtime.Pinned Unit := fun _ =>
     Runtime.Pinned.fail (IO.userError "carrier range control: a refused group call reached its body")
-  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers"
+  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers; pass p at most the executor's worker count or use an executor with 3 workers"
   let before ← ce.observe
   let mut groupStarted : Option (Runtime.Carriers 256) := none
   let mut groupRefusal : Option IO.Error := none
@@ -18273,9 +18273,156 @@ private def refusalRM4Drive : IO UInt32 := do
     s!"|oldVoiceDiffers={refusalYesNo (msg != oldVoice)}")
   return 0
 
-/-- **RM2 — stable-voice message table.** Prints one `record:refusal` row per concrete MT01–MT26
-instantiation, with the production new message, its recorded old voice, the definition site of the public
-constant or builder, and the unchanged marker. -/
+/-- The kind of an `Except IO.Error` or an absent synchronous result. -/
+private def refusalExceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneIOErrorKind e
+
+/-- The message of an `Except IO.Error` or an absent synchronous result. -/
+private def refusalExceptMessage {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => refusalErrorText e
+
+private def refusalOptionKind {α : Type} : Option (Except IO.Error α) → String
+  | some r => refusalExceptKind r
+  | none => "parked"
+
+private def refusalOptionMessage {α : Type} : Option (Except IO.Error α) → String
+  | some r => refusalExceptMessage r
+  | none => "-"
+
+/-- Run an IO probe on worker 0's registered lane of a fresh executor, so owner-origin checks observe the lane
+provenance the runtime installs for that worker. Returns the probe's value or its raised error. -/
+private def refusalRunOnLane {α : Type} (e : Sched.Executor LeanIn.Task.Item 256)
+    (act : IO α) : IO (Except IO.Error α) := do
+  let cell ← Std.Mutex.new (none : Option (Except IO.Error α))
+  let prog : Task.Async Unit := ⟨fun k ctx => do
+    let res : Except IO.Error α ←
+      try
+        pure (.ok (← act))
+      catch err => pure (.error err)
+    cell.atomically do set (some res)
+    k () ctx⟩
+  let _ ← LeanIn.Runtime.run e prog
+  match ← cell.atomically do pure (← get) with
+  | some res => pure res
+  | none => pure (.error (.userError "RM6 setup: the lane program recorded no value"))
+
+/-- **RM6 — bounded-route delivery refusals.** Runs the public worker-0 root push before and after
+`Sched.Executor.stop` (MT44), public `ParkedLane.attach` under public `Task.Ctx.at` contexts for the
+missing-owner-stop, missing-identity/wake and not-owner-lane guards (MT34a/MT34b/MT34c), `ParkedLane.Home.new 0`
+(MT34e), `Runtime.serveShared` from a loopless main thread as the unchanged MT40 control, and
+`Runtime.serveGroupCarriers` with zero and excess carrier counts (MT46/MT47). Prints one named-field refusal
+record. -/
+private def refusalRM6 : IO UInt32 := do
+  let eSpawn ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let spawnBefore : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (101 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+  LeanIn.Sched.Executor.stop eSpawn
+  let spawnAfter : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (102 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let attachStep : Task.Task Unit → Nat → Task.EAsync IO.Error (LeanIn.Runtime.ParkedLane.Step Nat Nat) :=
+    fun _ a => pure (LeanIn.Runtime.ParkedLane.Step.continue a)
+  let eAttachA ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ctxNoStop ← refusalCtx eAttachA none 0 (LeanIn.Runtime.ownerIdentities eAttachA)
+  let hA ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoStopRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.ParkedLane.attach hA attachStep)
+
+  let eAttachB ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapB := Sched.Executor.ownerStop eAttachB (Sched.Executor.workerId eAttachB 0)
+  let ctxB0 ← refusalCtx eAttachB (some attachCapB) 0 (LeanIn.Runtime.ownerIdentities eAttachB)
+  let ctxNoWake : Task.Ctx := { ctxB0 with ownerWake := none }
+  let hB ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoIdentityRun ← refusalRunOnLane eAttachB
+    (refusalStepWithCtx ctxNoWake (LeanIn.Runtime.ParkedLane.attach hB attachStep))
+  let attachNoIdentityRes : Option (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Nat)) :=
+    match attachNoIdentityRun with
+    | .ok res => res
+    | .error err => some (.error err)
+
+  let eAttachC ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapC := Sched.Executor.ownerStop eAttachC (Sched.Executor.workerId eAttachC 0)
+  let ctxNotOwner ← refusalCtx eAttachC (some attachCapC) 0 (LeanIn.Runtime.ownerIdentities eAttachC)
+  let hC ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNotOwnerRes ← refusalStepWithCtx ctxNotOwner
+    (LeanIn.Runtime.ParkedLane.attach hC attachStep)
+
+  let homeCapacityRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 0
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eShared ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let sharedBody : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    fun _ => pure (.ok ())
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+  let serveSharedNoLoopRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveShared lp eShared (← LeanIn.Runtime.Hooks.new)
+        (LeanIn.Runtime.loopback 0) (some 0) (fun _ _ => pure ()) sharedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+  let _ ← try
+      lp.shutdownAndFree
+      pure ()
+    catch _ => pure ()
+
+  let pinnedBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun _ => pure ()
+  let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+    fun _ _ => pure ()
+  let eGroupZero ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupZeroRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupZero (← LeanIn.Runtime.Hooks.new) 0
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eGroupExcess ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupExcessWorkers := eGroupExcess.workerCount
+  let groupExcessRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupExcess (← LeanIn.Runtime.Hooks.new) 2
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  refusalPrintLine (s!"record:refusal|case=RM6" ++
+    s!"|spawnBefore={refusalExceptKind spawnBefore}" ++
+    s!"|spawnAfter={if spawnAfter.isOk then "ok" else "refused"}" ++
+    s!"|spawnNoAdmitKind={refusalExceptKind spawnAfter}" ++
+    s!"|spawnNoAdmitMessage={refusalField (refusalExceptMessage spawnAfter)}" ++
+    s!"|attachNoStopKind={refusalOptionKind attachNoStopRes}" ++
+    s!"|attachNoStopMessage={refusalField (refusalOptionMessage attachNoStopRes)}" ++
+    s!"|attachNoIdentityKind={refusalOptionKind attachNoIdentityRes}" ++
+    s!"|attachNoIdentityMessage={refusalField (refusalOptionMessage attachNoIdentityRes)}" ++
+    s!"|attachNotOwnerKind={refusalOptionKind attachNotOwnerRes}" ++
+    s!"|attachNotOwnerMessage={refusalField (refusalOptionMessage attachNotOwnerRes)}" ++
+    s!"|homeCapacityKind={refusalExceptKind homeCapacityRes}" ++
+    s!"|homeCapacityMessage={refusalField (refusalExceptMessage homeCapacityRes)}" ++
+    s!"|serveSharedNoLoopKind={refusalExceptKind serveSharedNoLoopRes}" ++
+    s!"|serveSharedNoLoopMessage={refusalField (refusalExceptMessage serveSharedNoLoopRes)}" ++
+    s!"|groupZeroKind={refusalExceptKind groupZeroRes}" ++
+    s!"|groupZeroMessage={refusalField (refusalExceptMessage groupZeroRes)}" ++
+    s!"|groupExcessKind={refusalExceptKind groupExcessRes}" ++
+    s!"|groupExcessMessage={refusalField (refusalExceptMessage groupExcessRes)}" ++
+    s!"|groupExcessWorkers={groupExcessWorkers}")
+  return 0
+
+/-- **RM2 — stable-voice message table.** Prints one `record:refusal` row per concrete MT01–MT48
+instantiation (82 rows: 38 over MT01–MT26 and 44 over MT27–MT48), with the production new message, its
+recorded old voice, the definition site of the public constant or builder (the production literal for the
+unchanged MT40 and MT48 controls), and the unchanged marker. -/
 private def refusalTable : IO UInt32 := do
   let rows : List (String × String × String × String × String × String) := [
     ("MT01", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoOwnerMessage "Io.connect",
@@ -18353,7 +18500,95 @@ private def refusalTable : IO UInt32 := do
     ("MT25", "exact", LeanIn.Runtime.pinnedCancelSharedNoRouteMessage,
       "Pinned.cancelShared: the target owner's route is no longer available", "LeanIn/Runtime/Net.lean:310", "no"),
     ("MT26", "exact", LeanIn.Runtime.pinnedClosedMessage,
-      "Pinned: the connection owner's executor closed before the awaited work settled", "LeanIn/Runtime/Net.lean:294", "no")
+      "Pinned: the connection owner's executor closed before the awaited work settled", "LeanIn/Runtime/Net.lean:294", "no"),
+    ("MT27", "what=Pinned.spawn", LeanIn.Runtime.laneOwnerNoIdentityMessage "Pinned.spawn",
+      "Pinned.spawn: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Runtime/Net.lean:333", "no"),
+    ("MT28", "what=Pinned.spawn,worker=1,owner=0", LeanIn.Runtime.laneOwnerWrongWorkerMessage "Pinned.spawn" 1 0,
+      "Pinned.spawn: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Runtime/Net.lean:338", "no"),
+    ("MT29", "what=Io.Conn.send", LeanIn.Runtime.connOwnerNoIdentityMessage "Io.Conn.send",
+      "Io.Conn.send: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Runtime/Io.lean:1130", "no"),
+    ("MT30", "what=Io.Conn.send,worker=1,owner=0", LeanIn.Runtime.connOwnerWrongWorkerMessage "Io.Conn.send" 1 0,
+      "Io.Conn.send: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Runtime/Io.lean:1135", "no"),
+    ("MT31", "open1", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenNoOwnerMessage,
+      "Udp.PinnedClient.open: the owning step carried no owner-stop capability", "LeanIn/Net/Udp.lean:242", "no"),
+    ("MT31", "open2", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenWrongLaneMessage,
+      "Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane", "LeanIn/Net/Udp.lean:247", "no"),
+    ("MT31", "open3", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenNoIdentityMessage,
+      "Udp.PinnedClient.open: the step carries no current firing identity", "LeanIn/Net/Udp.lean:251", "no"),
+    ("MT32", "op=Udp.PinnedClient.sendTo,worker=1,owner=0", LeanIn.Net.Udp.PinnedClient.pinnedClientOwnerWrongWorkerMessage "sendTo" 1 0,
+      "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Net/Udp.lean:256", "no"),
+    ("MT32", "op=Udp.PinnedClient.sendTo,noIdentity", LeanIn.Net.Udp.PinnedClient.pinnedClientOwnerNoIdentityMessage "sendTo",
+      "Udp.PinnedClient.sendTo: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Net/Udp.lean:260", "no"),
+    ("MT33a", "exact", LeanIn.Runtime.servePinnedPinnedRouteMessage,
+      "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route", "LeanIn/Runtime/Net.lean:342", "no"),
+    ("MT33b", "exact", LeanIn.Runtime.servePinnedNoIdentityMessage,
+      "Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked", "LeanIn/Runtime/Net.lean:346", "no"),
+    ("MT33c", "exact", LeanIn.Runtime.servePinnedWrongExecutorMessage,
+      "Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:350", "no"),
+    ("MT33d", "exact", LeanIn.Runtime.servePinnedNotRegisteredMessage,
+      "Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified", "LeanIn/Runtime/Net.lean:354", "no"),
+    ("MT33e", "exact", LeanIn.Runtime.servePinnedNotAcceptedMessage,
+      "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to", "LeanIn/Runtime/Net.lean:358", "no"),
+    ("MT33f", "acceptingThread=1,here=2", LeanIn.Runtime.servePinnedOwnerThreadMessage 1 2,
+      "Conn.servePinned: the connection's current owner is thread 1, not the calling thread 2; only the connection's current owner may pin it", "LeanIn/Runtime/Net.lean:362", "no"),
+    ("MT33g", "err=route-detail", LeanIn.Runtime.servePinnedAlreadyServedMessage "route-detail",
+      "Conn.servePinned: the connection already has a delivery route installed, so it was already served: route-detail", "LeanIn/Runtime/Net.lean:366", "no"),
+    ("MT34a", "exact", LeanIn.Runtime.ParkedLane.attachNoOwnerStopMessage,
+      "ParkedLane.attach: the calling step carries no owner-stop capability, so its lane cannot be captured", "LeanIn/Runtime/Net.lean:4454", "no"),
+    ("MT34b", "exact", LeanIn.Runtime.ParkedLane.attachNoIdentityMessage,
+      "ParkedLane.attach: the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured", "LeanIn/Runtime/Net.lean:4459", "no"),
+    ("MT34c", "exact", LeanIn.Runtime.ParkedLane.attachNotOwnerLaneMessage,
+      "ParkedLane.attach: the calling step is not firing on its recorded owner lane", "LeanIn/Runtime/Net.lean:4463", "no"),
+    ("MT34d", "exact", LeanIn.Runtime.ParkedLane.attachAlreadyAttachedMessage,
+      "ParkedLane.attach: the home already has an attached lane; one loop may attach", "LeanIn/Runtime/Net.lean:4467", "no"),
+    ("MT34e", "capacity=0", LeanIn.Runtime.ParkedLane.homeCapacityMessage 0,
+      "ParkedLane.Home.new: capacity 0 leaves no room for a value, so an offerer could never be served", "LeanIn/Runtime/Net.lean:4471", "no"),
+    ("MT34f", "ticket=laneExited", LeanIn.Runtime.ParkedLane.ticketLaneExitedMessage,
+      "ParkedLane: the lane exited before this item ran", "LeanIn/Runtime/Net.lean:4475", "no"),
+    ("MT34f", "ticket=laneClosed", LeanIn.Runtime.ParkedLane.ticketLaneClosedMessage,
+      "ParkedLane: the lane closed before this item ran", "LeanIn/Runtime/Net.lean:4479", "no"),
+    ("MT34f", "ticket=cancelled,reason=test-reason", LeanIn.Runtime.ParkedLane.ticketLaneCancelledMessage "test-reason",
+      "ParkedLane: the lane was cancelled before this item ran: test-reason", "LeanIn/Runtime/Net.lean:4483", "no"),
+    ("MT34f", "ticket=failed,cause=test-cause", LeanIn.Runtime.ParkedLane.ticketLaneFailedMessage "test-cause",
+      "ParkedLane: the lane failed before this item ran: test-cause", "LeanIn/Runtime/Net.lean:4487", "no"),
+    ("MT34f", "ticket=stepCancelled", LeanIn.Runtime.ParkedLane.stepCancelledMessage,
+      "ParkedLane: the in-flight step was cancelled", "LeanIn/Runtime/Net.lean:4491", "no"),
+    ("MT35", "exact", LeanIn.Runtime.Io.selfStdioNoCarrierMessage,
+      "Io: the calling thread owns no carrier loop", "LeanIn/Runtime/Io.lean:8772", "no"),
+    ("MT36", "fd=2,e=dup-detail", LeanIn.Runtime.Io.selfStdioDuplicateMessage 2 "dup-detail",
+      "Io.selfStdio: could not duplicate standard descriptor 2: dup-detail", "LeanIn/Runtime/Io.lean:8780", "no"),
+    ("MT37", "exact", LeanIn.Runtime.Io.stoppedLoopMessage,
+      "Io: the libuv loop has been stopped", "LeanIn/Runtime/Io.lean:2462", "no"),
+    ("MT38", "exact", LeanIn.Runtime.withCarrierLoopNestedMessage,
+      "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn", "LeanIn/Runtime/Basic.lean:904", "no"),
+    ("MT39", "owner=1,here=2", LeanIn.Runtime.Io.carrierLoopOwnerRefusedMessage 1 2,
+      "Io.CarrierLoop: a loop is driven only by its owning carrier thread (1), not 2", "LeanIn/Runtime/Io.lean:2495", "no"),
+    ("MT40", "exact", "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides",
+      "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides", "LeanIn/Runtime/Net.lean:4274", "yes"),
+    ("MT41", "exact", LeanIn.Runtime.serveSharedUnregisteredMessage,
+      "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered", "LeanIn/Runtime/Net.lean:371", "no"),
+    ("MT42", "exact", LeanIn.Runtime.serveSharedSettledTwiceMessage,
+      "Runtime.serveShared: a served body settled twice", "LeanIn/Runtime/Net.lean:375", "no"),
+    ("MT43", "exact", LeanIn.Runtime.serveGroupConnectionAnotherLoopMessage,
+      "Runtime.serveGroupCarriers: the accepted connection belongs to another loop", "LeanIn/Runtime/Net.lean:379", "no"),
+    ("MT44", "exact", LeanIn.Runtime.Spawn.spawnCallerLaneClosedMessage,
+      "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission", "LeanIn/Runtime/Basic.lean:208", "no"),
+    ("MT45", "exact", LeanIn.Runtime.drainNoDeliveryRouteMessage,
+      "Drain: the terminal report has no delivery route for its waiters", "LeanIn/Runtime/Scope.lean:342", "no"),
+    ("MT46", "exact", LeanIn.Runtime.serveGroupZeroCarriersMessage,
+      "Runtime.serveGroupCarriers: at least one carrier is required", "LeanIn/Runtime/Net.lean:383", "no"),
+    ("MT47", "p=2,workers=1", LeanIn.Runtime.serveGroupCarriersExceedWorkersMessage 2 1,
+      "Runtime.serveGroupCarriers: 2 carriers exceed the executor's 1 workers", "LeanIn/Runtime/Net.lean:387", "no"),
+    ("MT48", "adopt=shuttingDown", "Io.adoptPipe: the selected loop is shutting down and has no table",
+      "Io.adoptPipe: the selected loop is shutting down and has no table", "LeanIn/Runtime/Io.lean:6187", "yes"),
+    ("MT48", "adopt=noToken", "Io.adoptPipe: the adoption-token space is exhausted",
+      "Io.adoptPipe: the adoption-token space is exhausted", "LeanIn/Runtime/Io.lean:6197", "yes"),
+    ("MT48", "adopt=noTicket", "Io.adoptPipe: the registration-ticket space is exhausted",
+      "Io.adoptPipe: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:6202", "yes"),
+    ("MT48", "adopt=submissionRefused", "Io.adoptPipe: the selected loop refused the adoption submission",
+      "Io.adoptPipe: the selected loop refused the adoption submission", "LeanIn/Runtime/Io.lean:6222", "yes"),
+    ("MT48", "adopt=mismatchedCompletion", "Io.adoptPipe: the loop delivered a mismatched completion",
+      "Io.adoptPipe: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6229", "yes")
   ]
   for entry in rows do
     let (row, inst, newText, oldText, controlSite, unchanged) := entry
@@ -18362,7 +18597,7 @@ private def refusalTable : IO UInt32 := do
       s!"|controlSite={controlSite}|unchanged={unchanged}")
   return 0
 
-/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM2|RM3|RM4|RM5|table>` prints the
+/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM2|RM3|RM4|RM5|RM6|table>` prints the
 named-field refusal records for the requested case; `RM4` takes a `plain`, `carrier`, `nested` or `drive` leg,
 and `RM2` is an alias for `table`. -/
 private def refusalMessageMode (args : List String) : IO UInt32 := do
@@ -18379,10 +18614,11 @@ private def refusalMessageMode (args : List String) : IO UInt32 := do
       | _ =>
           IO.eprintln "controls --refusal-message RM4 takes plain, carrier, nested or drive"
           return 2
+  | "RM6" :: _ => refusalRM6
   | "RM2" :: _ => refusalTable
   | "table" :: _ => refusalTable
   | _ =>
-      IO.eprintln "controls --refusal-message takes RM1, RM2, RM3, RM4, RM5 or table"
+      IO.eprintln "controls --refusal-message takes RM1, RM2, RM3, RM4, RM5, RM6 or table"
       return 2
 
 /-- Entry point for `controls --refusal-message <case|table>`, keeping the standard controls baseline

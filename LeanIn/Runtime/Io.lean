@@ -1125,18 +1125,24 @@ private def connLaneOwns (lane? : Option (Sched.Executor.OwnerToken × Nat))
       Sched.Executor.OwnerToken.same token owner.1 && worker == owner.2
   | none => false
 
+/-- The owner-check refusal when the calling step carries no current firing identity: the connection's owner
+lane cannot be checked, and the operation is directed to the connection's owner lane. -/
+def connOwnerNoIdentityMessage (what : String) : String :=
+  s!"{what}: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation on the connection's owner lane"
+
+/-- The owner-check refusal when the calling step fires on a worker other than the connection's owner worker (or
+another executor): the operation is directed to the connection's owner lane. -/
+def connOwnerWrongWorkerMessage (what : String) (firing owner : Nat) : String :=
+  s!"{what}: the step is firing on worker {firing}, not the connection's owner worker {owner} (or it is on another executor); run the operation on the connection's owner lane"
+
 /-- The refusal a born-pinned connection's owner guard reports when the step's firing lane is absent or names
 another lane. The opaque token is not printed; the message distinguishes an absent identity from a different
 worker, and names the operation being attempted. -/
 private def connOwnerRefusal (what : String) (lane? : Option (Sched.Executor.OwnerToken × Nat))
     (owner : Nat) : IO.Error :=
   match lane? with
-  | none =>
-      .userError
-        s!"{what}: the step carries no current firing identity, so the owner lane cannot be checked"
-  | some (_, w) =>
-      .userError
-        s!"{what}: the step is firing on worker {w}, not the owner worker {owner} (or it is on another executor)"
+  | none => .userError (connOwnerNoIdentityMessage what)
+  | some (_, w) => .userError (connOwnerWrongWorkerMessage what w owner)
 
 /-- **Guard an awaited operation on a born-pinned connection.** The step's current firing identity
 (`Ctx.currentOwnerLane?`) must name the connection's recorded owner lane, both executor token and normalized

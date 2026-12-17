@@ -10,9 +10,10 @@
 #   nix develop -c bash tests/refusal-message-contract.sh RM3
 #   nix develop -c bash tests/refusal-message-contract.sh RM4
 #   nix develop -c bash tests/refusal-message-contract.sh RM5
+#   nix develop -c bash tests/refusal-message-contract.sh RM6
 #
-# RM1, RM3, RM4 and RM5 compile and link a Lean observation probe carried by this fixture, using only public
-# APIs, against the tree's built library and the `controls` link response. RM2 reads the public
+# RM1, RM3, RM4, RM5 and RM6 compile and link a Lean observation probe carried by this fixture, using only
+# public APIs, against the tree's built library and the `controls` link response. RM2 reads the public
 # `controls --refusal-message table` record lines. Same-process loopback only; no external service, model or
 # live clock is reached.
 #
@@ -38,9 +39,9 @@ readonly EXE=".lake/build/bin/controls"
 readonly RSP=".lake/build/bin/controls.rsp"
 
 case "$scenario" in
-  RM1 | RM2 | RM3 | RM4 | RM5) ;;
+  RM1 | RM2 | RM3 | RM4 | RM5 | RM6) ;;
   *)
-    printf 'setup error: usage: %s RM1|RM2|RM3|RM4|RM5\n' "$0" >&2
+    printf 'setup error: usage: %s RM1|RM2|RM3|RM4|RM5|RM6\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -195,6 +196,8 @@ detect_row_voice() {
   [[ "$obs_old" == "$exp_old" ]] || return 1
   if [[ "$obs_unchanged" == "no" ]]; then
     [[ "$obs_new" != "$obs_old" ]] || return 1
+  else
+    [[ "$obs_new" == "$obs_old" ]] || return 1
   fi
   return 0
 }
@@ -329,6 +332,14 @@ private def outcomeText {α : Type} : Except IO.Error α → String
   | .ok _ => "-"
   | .error e => ioErrorText e
 
+private def exceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error e => ioErrorKind e
+
+private def exceptMessage {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => ioErrorText e
+
 private def unitOutcome : Except IO.Error Unit → String
   | .ok () => "ok"
   | .error _ => "refused"
@@ -377,6 +388,21 @@ private def attemptPlaceOn {α : Type}
       let r ← call
       pure (.ok r))
     (fun err => pure (.error err))
+
+private def runOnLane {α : Type} (e : LeanIn.Sched.Executor LeanIn.Task.Item 256)
+    (act : IO α) : IO (Except IO.Error α) := do
+  let cell ← Std.Mutex.new (none : Option (Except IO.Error α))
+  let prog : LeanIn.Task.Async Unit := ⟨fun k ctx => do
+    let res : Except IO.Error α ←
+      try
+        pure (.ok (← act))
+      catch err => pure (.error err)
+    cell.atomically do set (some res)
+    k () ctx⟩
+  let _ ← LeanIn.Runtime.run e prog
+  match ← cell.atomically do pure (← get) with
+  | some res => pure res
+  | none => pure (.error (.userError "RM6 setup: the lane program recorded no value"))
 
 private def runRM1 : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -744,12 +770,119 @@ private def runRM4Drive : IO UInt32 := do
     s!"|oldVoiceDiffers={yesNo (msg != oldVoice)}")
   return 0
 
+private def runRM6 : IO UInt32 := do
+  let eSpawn ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let spawnBefore : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (101 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+  LeanIn.Sched.Executor.stop eSpawn
+  let spawnAfter : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (102 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let attachStep : LeanIn.Task.Task Unit → Nat →
+      LeanIn.Task.EAsync IO.Error (LeanIn.Runtime.ParkedLane.Step Nat Nat) :=
+    fun _ a => pure (LeanIn.Runtime.ParkedLane.Step.continue a)
+  let eAttachA ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let ctxNoStop ← makeCtx eAttachA none 0 (LeanIn.Runtime.ownerIdentities eAttachA)
+  let hA ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoStopRes ← stepWithCtx ctxNoStop
+    (LeanIn.Runtime.ParkedLane.attach hA attachStep)
+
+  let eAttachB ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapB := LeanIn.Sched.Executor.ownerStop eAttachB (LeanIn.Sched.Executor.workerId eAttachB 0)
+  let ctxB0 ← makeCtx eAttachB (some attachCapB) 0 (LeanIn.Runtime.ownerIdentities eAttachB)
+  let ctxNoWake : LeanIn.Task.Ctx := { ctxB0 with ownerWake := none }
+  let hB ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoIdentityRun ← runOnLane eAttachB
+    (stepWithCtx ctxNoWake (LeanIn.Runtime.ParkedLane.attach hB attachStep))
+  let attachNoIdentityRes : Option (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Nat)) :=
+    match attachNoIdentityRun with
+    | .ok res => res
+    | .error err => some (.error err)
+
+  let eAttachC ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapC := LeanIn.Sched.Executor.ownerStop eAttachC (LeanIn.Sched.Executor.workerId eAttachC 0)
+  let ctxNotOwner ← makeCtx eAttachC (some attachCapC) 0 (LeanIn.Runtime.ownerIdentities eAttachC)
+  let hC ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNotOwnerRes ← stepWithCtx ctxNotOwner
+    (LeanIn.Runtime.ParkedLane.attach hC attachStep)
+
+  let homeCapacityRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 0
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eShared ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let sharedBody : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    fun _ => pure (.ok ())
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+  let serveSharedNoLoopRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveShared lp eShared (← LeanIn.Runtime.Hooks.new)
+        (LeanIn.Runtime.loopback 0) (some 0) (fun _ _ => pure ()) sharedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+  let _ ← try
+      lp.shutdownAndFree
+      pure ()
+    catch _ => pure ()
+
+  let pinnedBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun _ => pure ()
+  let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+    fun _ _ => pure ()
+  let eGroupZero ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupZeroRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupZero (← LeanIn.Runtime.Hooks.new) 0
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eGroupExcess ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupExcessWorkers := eGroupExcess.workerCount
+  let groupExcessRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupExcess (← LeanIn.Runtime.Hooks.new) 2
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  IO.println (s!"record:refusal|case=RM6" ++
+    s!"|spawnBefore={exceptKind spawnBefore}" ++
+    s!"|spawnAfter={if spawnAfter.isOk then "ok" else "refused"}" ++
+    s!"|spawnNoAdmitKind={exceptKind spawnAfter}" ++
+    s!"|spawnNoAdmitMessage={escapeField (exceptMessage spawnAfter)}" ++
+    s!"|attachNoStopKind={ioOutcomeKind attachNoStopRes}" ++
+    s!"|attachNoStopMessage={escapeField (ioOutcomeMessage attachNoStopRes)}" ++
+    s!"|attachNoIdentityKind={ioOutcomeKind attachNoIdentityRes}" ++
+    s!"|attachNoIdentityMessage={escapeField (ioOutcomeMessage attachNoIdentityRes)}" ++
+    s!"|attachNotOwnerKind={ioOutcomeKind attachNotOwnerRes}" ++
+    s!"|attachNotOwnerMessage={escapeField (ioOutcomeMessage attachNotOwnerRes)}" ++
+    s!"|homeCapacityKind={exceptKind homeCapacityRes}" ++
+    s!"|homeCapacityMessage={escapeField (exceptMessage homeCapacityRes)}" ++
+    s!"|serveSharedNoLoopKind={exceptKind serveSharedNoLoopRes}" ++
+    s!"|serveSharedNoLoopMessage={escapeField (exceptMessage serveSharedNoLoopRes)}" ++
+    s!"|groupZeroKind={exceptKind groupZeroRes}" ++
+    s!"|groupZeroMessage={escapeField (exceptMessage groupZeroRes)}" ++
+    s!"|groupExcessKind={exceptKind groupExcessRes}" ++
+    s!"|groupExcessMessage={escapeField (exceptMessage groupExcessRes)}" ++
+    s!"|groupExcessWorkers={groupExcessWorkers}")
+  return 0
+
 public def dispatch (args : List String) : IO UInt32 :=
   try
     match args with
     | "RM1" :: _ => runRM1
     | "RM5" :: _ => runRM5
     | "RM3" :: _ => runRM3
+    | "RM6" :: _ => runRM6
     | "RM4" :: rest =>
         match rest with
         | "plain" :: _ => runRM4Plain
@@ -760,7 +893,7 @@ public def dispatch (args : List String) : IO UInt32 :=
             IO.eprintln "the observation probe RM4 leg must be plain, carrier, nested or drive"
             return 2
     | _ =>
-        IO.eprintln "the observation probe takes RM1, RM3, RM4 or RM5"
+        IO.eprintln "the observation probe takes RM1, RM3, RM4, RM5 or RM6"
         return 2
   catch err =>
     IO.eprintln s!"the observation probe failed: {err}"
@@ -916,14 +1049,23 @@ rm1() {
 # --- RM2 — stable-voice message table with same-run old-voice contrast --------------------------------
 
 declare -A EXPECTED_KEYS=() EXPECTED_INSTANCE=() EXPECTED_NEW=() EXPECTED_OLD=() \
-  EXPECTED_M1=() EXPECTED_M2=() EXPECTED_M3=()
+  EXPECTED_UNCHANGED=() EXPECTED_M1=() EXPECTED_M2=() EXPECTED_M3=()
+declare -a EXPECTED_ORDER=()
 EXPECTED_COUNT=0
 
 load_expected_table() {
-  local row inst new old m1 m2 m3 extra key count=0
-  while IFS='|' read -r row inst new old m1 m2 m3 extra; do
-    [[ -z "$row$inst$new$old$m1$m2$m3$extra" ]] && continue
-    [[ -n "$row" && -n "$inst" && -n "$new" && -n "$old" && -n "$m1" && -n "$m2" && -n "$m3" && -z "$extra" ]] ||
+  local row inst new old unchanged m1 m2 m3 extra key count=0
+  local f5 f6 f7 f8 f9
+  while IFS='|' read -r row inst new old f5 f6 f7 f8 f9; do
+    [[ -z "$row$inst$new$old$f5$f6$f7$f8$f9" ]] && continue
+    if [[ -z "$f9" && -n "$f6" && -n "$f7" && -n "$f8" && ( "$f5" == "no" || "$f5" == "yes" ) ]]; then
+      unchanged="$f5"; m1="$f6"; m2="$f7"; m3="$f8"; extra=""
+    elif [[ -z "$f8" && -z "$f9" && -n "$f5" && -n "$f6" && -n "$f7" ]]; then
+      unchanged="no"; m1="$f5"; m2="$f6"; m3="$f7"; extra=""
+    else
+      unchanged=""; m1="$f5"; m2="$f6"; m3="$f7"; extra="${f9:-x}"
+    fi
+    [[ -n "$row" && -n "$inst" && -n "$new" && -n "$old" && -n "$unchanged" && -n "$m1" && -n "$m2" && -n "$m3" && -z "$extra" ]] ||
       setup_error "the embedded expected table has a malformed row" "row=$row"
     key="$row|$inst"
     [[ -z "${EXPECTED_KEYS[$key]:-}" ]] || setup_error "the embedded expected table repeats $key"
@@ -931,9 +1073,11 @@ load_expected_table() {
     EXPECTED_INSTANCE["$key"]="$inst"
     EXPECTED_NEW["$key"]="$new"
     EXPECTED_OLD["$key"]="$old"
+    EXPECTED_UNCHANGED["$key"]="$unchanged"
     EXPECTED_M1["$key"]="$m1"
     EXPECTED_M2["$key"]="$m2"
     EXPECTED_M3["$key"]="$m3"
+    EXPECTED_ORDER+=("$key")
     count=$((count + 1))
   done <<'TABLE'
 MT01|Io.connect|Io.connect: pinned connect requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing); call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop|Io.connect: a pinned connect requires an owning carrier|Io.connect: pinned connect|requires the calling step's Ctx.ownerWake? and Ctx.ownerStop capabilities (one or both are missing)|call it from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop
@@ -974,16 +1118,60 @@ MT23|exact|Pinned.finally: the connection owner's executor stopped accepting wor
 MT24|exact|Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request was enqueued; the cancellation was not delivered; request cancellation from the target's live owner lane before the executor stops|Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request|Pinned.cancelShared: |executor stopped accepting pinned work before the request was enqueued; the cancellation was not delivered|request cancellation from the target's live owner lane before the executor stops
 MT25|exact|Pinned.cancelShared: the target owner's route is no longer available, so the cancellation was not enqueued; cancel from the target's owning executor while its route is live|Pinned.cancelShared: the target owner's route is no longer available|Pinned.cancelShared: |route is no longer available, so the cancellation was not enqueued|cancel from the target's owning executor while its route is live
 MT26|exact|Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle|Pinned: the connection owner's executor closed before the awaited work settled|Pinned: |connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane|redial or resume on a live connection, or catch the closed settlement with Pinned.handle
+MT27|what=Pinned.spawn|Pinned.spawn: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation from a pinned body on the connection's owner lane|Pinned.spawn: the step carries no current firing identity, so the owner lane cannot be checked|no|Pinned.spawn: the step|carries no current firing identity, so the connection's owner lane cannot be checked|run the operation from a pinned body on the connection's owner lane
+MT28|what=Pinned.spawn,worker=1,owner=0|Pinned.spawn: the step is firing on worker 1, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)|Pinned.spawn: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)|no|Pinned.spawn: the step|firing on worker 1, not the connection's owner worker 0 (or it is on another executor)|run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)
+MT29|what=Io.Conn.send|Io.Conn.send: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation on the connection's owner lane|Io.Conn.send: the step carries no current firing identity, so the owner lane cannot be checked|no|Io.Conn.send: the step|carries no current firing identity, so the connection's owner lane cannot be checked|run the operation on the connection's owner lane
+MT30|what=Io.Conn.send,worker=1,owner=0|Io.Conn.send: the step is firing on worker 1, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane|Io.Conn.send: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)|no|Io.Conn.send: the step|firing on worker 1, not the connection's owner worker 0 (or it is on another executor)|run the operation on the connection's owner lane
+MT31|open1|Udp.PinnedClient.open: the calling step carried no owner-stop capability (Ctx.ownerStop); open requires a carrier-lane step with an owner capability; call it from a served handler or Runtime.runOn inside Runtime.withCarrierLoop|Udp.PinnedClient.open: the owning step carried no owner-stop capability|no|Udp.PinnedClient.open: |carried no owner-stop capability (Ctx.ownerStop)|call it from a served handler or Runtime.runOn inside Runtime.withCarrierLoop
+MT31|open2|Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane; run open on the lane whose Ctx.ownerStop the step carries|Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane|no|Udp.PinnedClient.open: |not firing on its owner-stop capability's lane|run open on the lane whose Ctx.ownerStop the step carries
+MT31|open3|Udp.PinnedClient.open: the step carries no current firing identity, so its owner lane cannot be checked; open the client from a runtime step on an executor lane|Udp.PinnedClient.open: the step carries no current firing identity|no|Udp.PinnedClient.open: |carries no current firing identity, so its owner lane cannot be checked|open the client from a runtime step on an executor lane
+MT32|op=Udp.PinnedClient.sendTo,worker=1,owner=0|Udp.PinnedClient.sendTo: the step is firing on worker 1, not the client's owner worker 0 (or it is on another executor); run the operation on the client's owner lane|Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)|no|Udp.PinnedClient.sendTo: the step|is firing on worker 1, not the client's owner worker 0 (or it is on another executor)|run the operation on the client's owner lane
+MT32|op=Udp.PinnedClient.sendTo,noIdentity|Udp.PinnedClient.sendTo: the step carries no current firing identity, so the client's owner lane cannot be checked; run the operation on the client's owner lane|Udp.PinnedClient.sendTo: the step carries no current firing identity, so the owner lane cannot be checked|no|Udp.PinnedClient.sendTo: the step|carries no current firing identity, so the client's owner lane cannot be checked|run the operation on the client's owner lane
+MT33a|exact|Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead|Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route|no|Conn.servePinned: the connection was constructed on a pinned owner route|this wrapper does not install its owner route|serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead
+MT33b|exact|Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked; call it from the accepting carrier's lane|Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked|no|Conn.servePinned: the calling step|carries no current firing identity, so the connection's current owner cannot be checked|call it from the accepting carrier's lane
+MT33c|exact|Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership; call it with the executor that owns the calling lane|Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership|no|Conn.servePinned: the calling step|fires on a different executor than the one given; an equal worker index is not ownership|call it with the executor that owns the calling lane
+MT33d|exact|Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified; call it from a thread registered as the supplied executor's carrier lane|Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified|no|Conn.servePinned: the calling thread|is not registered as the supplied executor's lane, so the connection's current owner cannot be verified|call it from a thread registered as the supplied executor's carrier lane
+MT33e|exact|Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to; serve only a connection accepted on a carrier loop (or use the runtime client route for a connected handle)|Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to|no|Conn.servePinned: the connection was not accepted on a carrier loop|there is no current owner loop to pin it to|serve only a connection accepted on a carrier loop (or use the runtime client route for a connected handle)
+MT33f|acceptingThread=1,here=2|Conn.servePinned: the connection's current owner is thread 1, not the calling thread 2; only the connection's current owner may pin it; call Conn.servePinned on the connection's current owner thread|Conn.servePinned: the connection's current owner is thread 1, not the calling thread 2; only the connection's current owner may pin it|no|Conn.servePinned: the connection's current owner is thread 1, not the calling thread 2|only the connection's current owner may pin it|call Conn.servePinned on the connection's current owner thread
+MT33g|err=route-detail|Conn.servePinned: the connection already has a delivery route installed, so it was already served: route-detail; serve each connection once on its current owner route|Conn.servePinned: the connection already has a delivery route installed, so it was already served: route-detail|no|Conn.servePinned: the connection already has a delivery route installed|already served: route-detail|serve each connection once on its current owner route
+MT34a|exact|ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop), so its lane cannot be captured; call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop|ParkedLane.attach: the calling step carries no owner-stop capability, so its lane cannot be captured|no|ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop)|its lane cannot be captured|call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop
+MT34b|exact|ParkedLane.attach: the calling step carries neither a current firing identity nor an owner-wake route, so its lane cannot be captured; call attach from a runtime step on an executor lane|ParkedLane.attach: the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured|no|ParkedLane.attach: the calling step carries neither|current firing identity nor an owner-wake route, so its lane cannot be captured|call attach from a runtime step on an executor lane
+MT34c|exact|ParkedLane.attach: the calling step is not firing on its recorded owner lane, so its lane cannot be captured; call attach from the lane whose owner-stop capability the step carries|ParkedLane.attach: the calling step is not firing on its recorded owner lane|no|ParkedLane.attach: the calling step is not firing on its recorded owner lane|so its lane cannot be captured|call attach from the lane whose owner-stop capability the step carries
+MT34d|exact|ParkedLane.attach: the home already has an attached lane, so this loop was not attached; create a fresh Home or reuse the existing Lane|ParkedLane.attach: the home already has an attached lane; one loop may attach|no|ParkedLane.attach: the home already has an attached lane|this loop was not attached|create a fresh Home or reuse the existing Lane
+MT34e|capacity=0|ParkedLane.Home.new: capacity 0 leaves no room for an offered item; create the home with capacity at least 1, and use Home.tryOffer when the caller must not park on a full mailbox|ParkedLane.Home.new: capacity 0 leaves no room for a value, so an offerer could never be served|no|ParkedLane.Home.new: capacity 0 leaves no room for an offered item|create the home with capacity at least 1|use Home.tryOffer when the caller must not park on a full mailbox
+MT34f|ticket=laneExited|ParkedLane: an offered item's ticket settled as the lane exited before the item ran; observe Lane.awaitExit for the done value and offer only while the home is open|ParkedLane: the lane exited before this item ran|no|ParkedLane: an offered item's ticket settled|lane exited before the item ran|observe Lane.awaitExit for the done value and offer only while the home is open
+MT34f|ticket=laneClosed|ParkedLane: an offered item's ticket settled as the lane closed before the item ran; stop offering before Home.close and settle or drain accepted offers|ParkedLane: the lane closed before this item ran|no|ParkedLane: an offered item's ticket settled|lane closed before the item ran|stop offering before Home.close and settle or drain accepted offers
+MT34f|ticket=cancelled,reason=test-reason|ParkedLane: an offered item's ticket settled as the lane was cancelled before the item ran: test-reason; observe Lane.awaitExit and offer only while the home is open|ParkedLane: the lane was cancelled before this item ran: test-reason|no|ParkedLane: an offered item's ticket settled|lane was cancelled before the item ran: test-reason|observe Lane.awaitExit and offer only while the home is open
+MT34f|ticket=failed,cause=test-cause|ParkedLane: an offered item's ticket settled as the lane failed before the item ran: test-cause; observe Lane.awaitExit and use a fresh home after a failed lane|ParkedLane: the lane failed before this item ran: test-cause|no|ParkedLane: an offered item's ticket settled|lane failed before the item ran: test-cause|observe Lane.awaitExit and use a fresh home after a failed lane
+MT34f|ticket=stepCancelled|ParkedLane: the in-flight step was cancelled by the lane's cancellation and did not complete; observe Lane.awaitExit and retry on a fresh home|ParkedLane: the in-flight step was cancelled|no|ParkedLane: the in-flight step was cancelled|by the lane's cancellation and did not complete|observe Lane.awaitExit and retry on a fresh home
+MT35|exact|Io.selfStdio: adoption requires the calling thread's registered carrier loop; the thread owns none; run inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)|Io: the calling thread owns no carrier loop|no|Io.selfStdio: adoption requires|thread owns none|run inside a carrier or under Runtime.withCarrierLoop with Runtime.runOn (plain Runtime.run provides one only for its own fresh branch's lifetime)
+MT36|fd=2,e=dup-detail|Io.selfStdio: could not duplicate standard descriptor 2 for adoption: dup-detail; the descriptor was left untouched; run adoption where standard descriptors can be duplicated|Io.selfStdio: could not duplicate standard descriptor 2: dup-detail|no|Io.selfStdio: could not duplicate standard descriptor 2|for adoption: dup-detail|run adoption where standard descriptors can be duplicated
+MT37|exact|Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop|Io: the libuv loop has been stopped|no|Io: the handle's carrier loop has been released|for example after plain Runtime.run returned|open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop
+MT38|exact|Runtime.withCarrierLoop: nested call refused because the calling thread already owns a carrier loop; run nested operations on that loop with Runtime.runOn instead of creating a second loop|Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn|no|Runtime.withCarrierLoop: nested call refused|already owns a carrier loop|run nested operations on that loop with Runtime.runOn instead of creating a second loop
+MT39|owner=1,here=2|Io.CarrierLoop: a loop is driven only by its owning carrier thread (1), not 2; drive it on its owner thread inside Runtime.withCarrierLoop with Runtime.runOn|Io.CarrierLoop: a loop is driven only by its owning carrier thread (1), not 2|no|Io.CarrierLoop: a loop is driven only by its owning carrier thread (1), not 2|drive it on its owner thread inside|Runtime.withCarrierLoop with Runtime.runOn
+MT40|exact|Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides|Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides|yes|Runtime.serveShared:|calling thread owns no carrier loop|serve on the loop Runtime.withCarrierLoop provides
+MT41|exact|Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered, so the accepted connection would have no body; start serveShared while the executor admits work, or stop accepting before shutting the executor down|Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered|no|Runtime.serveShared: the serving owner's executor closed admission|the accepted connection would have no body|start serveShared while the executor admits work, or stop accepting before shutting the executor down
+MT42|exact|Runtime.serveShared: a served body settled twice; the private body slot was not overwritten; report the duplicate settlement rather than retrying the same body|Runtime.serveShared: a served body settled twice|no|Runtime.serveShared: a served body settled twice|the private body slot was not overwritten|report the duplicate settlement rather than retrying the same body
+MT43|exact|Runtime.serveGroupCarriers: the accepted connection belongs to another loop, so its pinned body was not launched; do not rehome an accepted connection before serving it on the accepting loop|Runtime.serveGroupCarriers: the accepted connection belongs to another loop|no|Runtime.serveGroupCarriers: the accepted connection belongs to another loop|its pinned body was not launched|do not rehome an accepted connection before serving it on the accepting loop
+MT44|exact|Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission, so the launch root was not enqueued; launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries|Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission|no|Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission|so the launch root was not enqueued|launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries
+MT45|exact|Drain: the terminal report has no delivery route for its waiters; close the Drain from a runtime step in an executor context so the report can be delivered instead of from a standalone IO action|Drain: the terminal report has no delivery route for its waiters|no|Drain: the terminal report has no delivery route for its waiters|close the Drain from a runtime step in an executor context|instead of from a standalone IO action
+MT46|exact|Runtime.serveGroupCarriers: at least one carrier is required, so the group was not started; pass p >= 1|Runtime.serveGroupCarriers: at least one carrier is required|no|Runtime.serveGroupCarriers: at least one carrier is required|so the group was not started|pass p >= 1
+MT47|p=2,workers=1|Runtime.serveGroupCarriers: 2 carriers exceed the executor's 1 workers; pass p at most the executor's worker count or use an executor with 2 workers|Runtime.serveGroupCarriers: 2 carriers exceed the executor's 1 workers|no|Runtime.serveGroupCarriers: 2 carriers exceed|the executor's 1 workers|pass p at most the executor's worker count or use an executor with 2 workers
+MT48|adopt=shuttingDown|Io.adoptPipe: the selected loop is shutting down and has no table|Io.adoptPipe: the selected loop is shutting down and has no table|yes|Io.adoptPipe:|selected loop is shutting down|has no table
+MT48|adopt=noToken|Io.adoptPipe: the adoption-token space is exhausted|Io.adoptPipe: the adoption-token space is exhausted|yes|Io.adoptPipe:|adoption-token space|is exhausted
+MT48|adopt=noTicket|Io.adoptPipe: the registration-ticket space is exhausted|Io.adoptPipe: the registration-ticket space is exhausted|yes|Io.adoptPipe:|registration-ticket space|is exhausted
+MT48|adopt=submissionRefused|Io.adoptPipe: the selected loop refused the adoption submission|Io.adoptPipe: the selected loop refused the adoption submission|yes|Io.adoptPipe:|selected loop refused|adoption submission
+MT48|adopt=mismatchedCompletion|Io.adoptPipe: the loop delivered a mismatched completion|Io.adoptPipe: the loop delivered a mismatched completion|yes|Io.adoptPipe:|loop delivered|mismatched completion
 TABLE
   EXPECTED_COUNT=$count
-  (( EXPECTED_COUNT == 38 )) || setup_error "the embedded expected table has $EXPECTED_COUNT rows, not 38"
+  (( EXPECTED_COUNT == 82 )) || setup_error "the embedded expected table has $EXPECTED_COUNT rows, not 82"
 }
 
 DETECT_REASON=""
 
 detect_row_multiset() {
   local -A seen=()
-  local rec row inst key count=0
+  local rec row inst key count=0 idx=0
   DETECT_REASON=""
   for rec in "${TABLE_RECORDS[@]}"; do
     if ! parse_record_line "$rec" row instance new old controlSite unchanged; then
@@ -1002,6 +1190,11 @@ detect_row_multiset() {
       DETECT_REASON="unexpected row/instance: $row $inst"
       return 1
     fi
+    if [[ "${EXPECTED_ORDER[$idx]:-}" != "$key" ]]; then
+      DETECT_REASON="row/instance out of expected order at index $idx: $row $inst"
+      return 1
+    fi
+    idx=$((idx + 1))
     count=$((count + 1))
   done
   if (( count != EXPECTED_COUNT )); then
@@ -1040,14 +1233,12 @@ rm2() {
     key="$row|$inst"
     [[ -n "${EXPECTED_KEYS[$key]:-}" ]] ||
       then_failed "unexpected table row/instance" "row: $row" "instance: $inst"
-    [[ "$unchanged" == "no" ]] ||
-      then_failed "row $row $inst is marked unchanged=$unchanged, not unchanged=no"
     if ! detect_row_voice "$new" "${EXPECTED_NEW[$key]}" "$old" "${EXPECTED_OLD[$key]}" \
-        "$unchanged" "no"; then
+        "$unchanged" "${EXPECTED_UNCHANGED[$key]}"; then
       then_failed "row $row $inst voice relation failed" \
         "expectedNew: ${EXPECTED_NEW[$key]}" "observedNew: $new" \
         "expectedOld: ${EXPECTED_OLD[$key]}" "observedOld: $old" \
-        "observedUnchanged: $unchanged"
+        "expectedUnchanged: ${EXPECTED_UNCHANGED[$key]}" "observedUnchanged: $unchanged"
     fi
     if ! detect_clauses "$new" "${EXPECTED_M1[$key]}" "${EXPECTED_M2[$key]}" "${EXPECTED_M3[$key]}"; then
       then_failed "row $row $inst stable voice is missing a required clause" \
@@ -1056,7 +1247,7 @@ rm2() {
     fi
     parsed=$((parsed + 1))
   done
-  (( parsed == 38 )) || then_failed "table parsed $parsed rows, not 38"
+  (( parsed == 82 )) || then_failed "table parsed $parsed rows, not 82"
 
   # same-run detector-validity controls
   local synthetic_new="synthetic-new-voice" synthetic_old="synthetic-old-voice"
@@ -1097,10 +1288,10 @@ rm2() {
   fi
   scan_table_file "$saved_out_copy" ||
     setup_error "the table output did not re-scan after the detector controls"
-  ((${#TABLE_RECORDS[@]} == 38)) ||
-    setup_error "the parser self-test read ${#TABLE_RECORDS[@]} rows, not 38"
+  ((${#TABLE_RECORDS[@]} == 82)) ||
+    setup_error "the parser self-test read ${#TABLE_RECORDS[@]} rows, not 82"
   local i
-  for ((i = 0; i < 38; i++)); do
+  for ((i = 0; i < 82; i++)); do
     parse_record_line "${TABLE_RECORDS[$i]}" row instance new old controlSite unchanged ||
       setup_error "the parser self-test rejected table record $((i + 1))"
   done
@@ -1230,6 +1421,126 @@ rm5() {
       "probe: $probe_record" "controls: $controls_record"
   fi
   printf 'refusal-message-contract: RM5 holds\n'
+}
+
+# --- RM6 — bounded-route delivery refusals -----------------------------------------------------------
+
+readonly RM6_MT44="Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission, so the launch root was not enqueued; launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries"
+readonly RM6_OLD_MT44="Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission"
+readonly RM6_MT34A="ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop), so its lane cannot be captured; call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+readonly RM6_OLD_MT34A="ParkedLane.attach: the calling step carries no owner-stop capability, so its lane cannot be captured"
+readonly RM6_MT34B="ParkedLane.attach: the calling step carries neither a current firing identity nor an owner-wake route, so its lane cannot be captured; call attach from a runtime step on an executor lane"
+readonly RM6_OLD_MT34B="ParkedLane.attach: the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured"
+readonly RM6_MT34C="ParkedLane.attach: the calling step is not firing on its recorded owner lane, so its lane cannot be captured; call attach from the lane whose owner-stop capability the step carries"
+readonly RM6_OLD_MT34C="ParkedLane.attach: the calling step is not firing on its recorded owner lane"
+readonly RM6_MT34E="ParkedLane.Home.new: capacity 0 leaves no room for an offered item; create the home with capacity at least 1, and use Home.tryOffer when the caller must not park on a full mailbox"
+readonly RM6_OLD_MT34E="ParkedLane.Home.new: capacity 0 leaves no room for a value, so an offerer could never be served"
+readonly RM6_MT40="Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides"
+readonly RM6_OLD_MT40="Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides"
+readonly RM6_MT46="Runtime.serveGroupCarriers: at least one carrier is required, so the group was not started; pass p >= 1"
+readonly RM6_OLD_MT46="Runtime.serveGroupCarriers: at least one carrier is required"
+
+check_rm6_record() {
+  local record="$1"
+  parse_record_line "$record" case \
+    spawnBefore spawnAfter spawnNoAdmitKind spawnNoAdmitMessage \
+    attachNoStopKind attachNoStopMessage \
+    attachNoIdentityKind attachNoIdentityMessage \
+    attachNotOwnerKind attachNotOwnerMessage \
+    homeCapacityKind homeCapacityMessage \
+    serveSharedNoLoopKind serveSharedNoLoopMessage \
+    groupZeroKind groupZeroMessage \
+    groupExcessKind groupExcessMessage groupExcessWorkers ||
+    setup_error "RM6 record is malformed" "record: $record"
+  require_field_eq case RM6
+  require_field_eq spawnBefore ok
+  require_field_eq serveSharedNoLoopKind userError
+  [[ "$RM6_MT40" == "$RM6_OLD_MT40" ]] ||
+    setup_error "the embedded MT40 expected new and old literals differ"
+  require_field_eq serveSharedNoLoopMessage "$RM6_MT40"
+  if ! detect_clauses "${REC[serveSharedNoLoopMessage]:-}" \
+      "Runtime.serveShared:" \
+      "calling thread owns no carrier loop" \
+      "serve on the loop Runtime.withCarrierLoop provides"; then
+    then_failed "serveSharedNoLoopMessage is missing a required clause" \
+      "observed: ${REC[serveSharedNoLoopMessage]:-}"
+  fi
+  require_field_eq spawnAfter refused
+  require_field_eq spawnNoAdmitKind userError
+  assert_message_field spawnNoAdmitMessage "$RM6_MT44" "$RM6_OLD_MT44" \
+    "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission" \
+    "so the launch root was not enqueued" \
+    "launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries"
+  local field
+  for field in attachNoStopMessage attachNoIdentityMessage attachNotOwnerMessage; do
+    [[ "${REC[$field]:-}" == "ParkedLane.attach:"* ]] ||
+      then_failed "$field does not start with ParkedLane.attach:" "field: $field" "observed: ${REC[$field]:-}"
+  done
+  require_field_eq attachNoStopKind userError
+  assert_message_field attachNoStopMessage "$RM6_MT34A" "$RM6_OLD_MT34A" \
+    "ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop)" \
+    "its lane cannot be captured" \
+    "call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+  require_field_eq attachNoIdentityKind userError
+  assert_message_field attachNoIdentityMessage "$RM6_MT34B" "$RM6_OLD_MT34B" \
+    "ParkedLane.attach: the calling step carries neither" \
+    "current firing identity nor an owner-wake route, so its lane cannot be captured" \
+    "call attach from a runtime step on an executor lane"
+  require_field_eq attachNotOwnerKind userError
+  assert_message_field attachNotOwnerMessage "$RM6_MT34C" "$RM6_OLD_MT34C" \
+    "ParkedLane.attach: the calling step is not firing on its recorded owner lane" \
+    "so its lane cannot be captured" \
+    "call attach from the lane whose owner-stop capability the step carries"
+  require_field_eq homeCapacityKind userError
+  assert_message_field homeCapacityMessage "$RM6_MT34E" "$RM6_OLD_MT34E" \
+    "ParkedLane.Home.new: capacity 0 leaves no room for an offered item" \
+    "create the home with capacity at least 1" \
+    "use Home.tryOffer when the caller must not park on a full mailbox"
+  require_field_eq groupZeroKind userError
+  assert_message_field groupZeroMessage "$RM6_MT46" "$RM6_OLD_MT46" \
+    "Runtime.serveGroupCarriers: at least one carrier is required" \
+    "so the group was not started" \
+    "pass p >= 1"
+  require_field_eq groupExcessKind userError
+  local workers="${REC[groupExcessWorkers]:-}"
+  if [[ ! "$workers" =~ ^[0-9]+$ ]]; then
+    then_failed "groupExcessWorkers is not a nonempty decimal value" \
+      "field: groupExcessWorkers" "observed: $workers"
+  fi
+  require_field_eq groupExcessWorkers 1
+  local expected_new="" expected_old=""
+  printf -v expected_new "Runtime.serveGroupCarriers: 2 carriers exceed the executor's %s workers; pass p at most the executor's worker count or use an executor with 2 workers" \
+    "$workers"
+  printf -v expected_old "Runtime.serveGroupCarriers: 2 carriers exceed the executor's %s workers" \
+    "$workers"
+  assert_message_field groupExcessMessage "$expected_new" "$expected_old" \
+    "Runtime.serveGroupCarriers: 2 carriers exceed" \
+    "the executor's ${workers} workers" \
+    "pass p at most the executor's worker count or use an executor with 2 workers"
+}
+
+rm6() {
+  write_probe_source
+  build_probe
+  local probe_out="$tmp/rm6.probe.out" probe_err="$tmp/rm6.probe.err"
+  run_probe RM6 "$probe_out" "$probe_err"
+  local probe_record=""
+  extract_case_record "$probe_out" RM6 probe_record ||
+    setup_error "the RM6 observation probe did not print exactly one RM6 record" \
+      "$(tail -n 10 "$probe_out")"
+  check_rm6_record "$probe_record"
+  local controls_out="$tmp/rm6.controls.out"
+  run_controls "$controls_out" --refusal-message RM6
+  local controls_record=""
+  extract_case_record "$controls_out" RM6 controls_record ||
+    setup_error "controls --refusal-message RM6 did not print exactly one RM6 record" \
+      "$(tail -n 10 "$controls_out")"
+  check_rm6_record "$controls_record"
+  if [[ "$controls_record" != "$probe_record" ]]; then
+    then_failed "controls --refusal-message RM6 record differs from the observation probe record" \
+      "probe: $probe_record" "controls: $controls_record"
+  fi
+  printf 'refusal-message-contract: RM6 holds\n'
 }
 
 # --- RM3 — self-stdio adoption entry refusal (no carrier loop) with affinity control -----------------
@@ -1617,4 +1928,5 @@ case "$scenario" in
   RM3) rm3 ;;
   RM4) rm4 ;;
   RM5) rm5 ;;
+  RM6) rm6 ;;
 esac

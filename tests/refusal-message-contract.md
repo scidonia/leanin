@@ -3,7 +3,7 @@
 The public refusal voices on the pinned connect/spawn/placeOn family, self-stdio adoption and entry forms
 state three things: the attempted operation or action, the missing capability or shape, and the supported
 alternative. The fixture is `tests/refusal-message-contract.sh`; it drives the public `controls` executable
-and, for `RM1`, `RM3`, `RM4` and `RM5`, a Lean observation probe carried by the fixture and compiled against
+and, for `RM1`, `RM3`, `RM4`, `RM5` and `RM6`, a Lean observation probe carried by the fixture and compiled against
 the tree's built library with only public APIs. Every observation is a named-field record on stdout, parsed
 field by field with a strict field-order parser that rejects an absent, repeated, reordered, empty, extra or
 malformed field and any `|` or newline leakage.
@@ -26,6 +26,7 @@ nix develop -c bash tests/refusal-message-contract.sh RM2
 nix develop -c bash tests/refusal-message-contract.sh RM3
 nix develop -c bash tests/refusal-message-contract.sh RM4
 nix develop -c bash tests/refusal-message-contract.sh RM5
+nix develop -c bash tests/refusal-message-contract.sh RM6
 ```
 
 ## Records
@@ -59,7 +60,7 @@ process-stable field; the native-handle fields `loopContext`, `adoptionFirstCont
 its own file. The fixture removes that single record line (and the optional controls header for a `controls`
 invocation) from the captured bytes and keeps every other stdout byte exact.
 
-`RM2` drives `controls --refusal-message table` (`--refusal-message RM2` is the alias) and parses thirty-eight
+`RM2` drives `controls --refusal-message table` (`--refusal-message RM2` is the alias) and parses eighty-two
 rows in fixed field order:
 
 ```
@@ -69,6 +70,16 @@ record:refusal|row=<MTxx>|instance=<label>|new=<stable-voice>|old=<recorded-old-
 `controlSite` is emitted by the executable as informational source location. The fixture parses it as a
 nonempty field but binds neither its path, its line number, nor a range, so source edits that move a
 definition do not change the contract.
+
+`RM6` prints one `record:refusal|case=RM6|...` line in fixed field order:
+
+```
+record:refusal|case=RM6|spawnBefore=...|spawnAfter=...|spawnNoAdmitKind=...|spawnNoAdmitMessage=...|attachNoStopKind=...|attachNoStopMessage=...|attachNoIdentityKind=...|attachNoIdentityMessage=...|attachNotOwnerKind=...|attachNotOwnerMessage=...|homeCapacityKind=...|homeCapacityMessage=...|serveSharedNoLoopKind=...|serveSharedNoLoopMessage=...|groupZeroKind=...|groupZeroMessage=...|groupExcessKind=...|groupExcessMessage=...|groupExcessWorkers=...
+```
+
+The probe runs in its own process and emits that line on stdout; `controls --refusal-message RM6` emits the
+optional controls header before the same fields. After the probe record satisfies its `Then`, the fixture runs
+the public `controls` mode, checks the same `Then`, and requires the two records to agree field for field.
 
 ## RM1 — missing-ownerStop pinned connect refusal
 
@@ -121,26 +132,29 @@ scenario's own `Then`: `connectMessage` is observed as
 ## RM2 — stable-voice message table with same-run old-voice contrast
 
 **Actor.** The `controls --refusal-message table` executable mode and the fixture shell, over a compiled
-table of the public refusal voices for `MT01`–`MT26`.
+table of the public refusal voices for `MT01`–`MT48`.
 
 **Boundary.** `nix develop -c bash tests/refusal-message-contract.sh RM2`, driving
 `.lake/build/bin/controls --refusal-message table`. Mock shape: none; pure text and constant enumeration plus
 parser and detector self-controls. `docs/interface.md` is not read or asserted by this scenario.
 
-**Given.** The fixture's embedded expected table of thirty-eight concrete rows over `MT01`–`MT26`: two rows
-for each `{P}`/`{Q}` template instantiation, `MT07a`/`MT07b` and their single instances, and the single
-`exact`/operandized rows, each with its expected stable voice, recorded old voice, three clause markers and
-`unchanged=no`.
+**Given.** The fixture's embedded expected table of eighty-two concrete rows over `MT01`–`MT48`: the first
+thirty-eight rows over `MT01`–`MT26` (two rows for each `{P}`/`{Q}` template instantiation,
+`MT07a`/`MT07b` and their single instances, and the single `exact`/operandized rows) plus forty-four rows over
+`MT27`–`MT48` in the table's fixed order, each with its expected stable voice, recorded old voice, three
+clause markers and unchanged marker. `MT40` (one row) and the five `MT48` internal-adoption rows are
+`unchanged=yes` with `new == old`; every other row is `unchanged=no` with `new != old`.
 
 **When.** The fixture runs `controls --refusal-message table` and reads every record line through the strict
 parser.
 
 **Then.**
 
-- exactly thirty-eight rows are present with the expected `(row, instance)` multiset — no duplicate, missing
-  or extra row;
+- exactly eighty-two rows are present in the expected ordered `(row, instance)` multiset — no duplicate,
+  missing, extra or reordered row;
 - for every row, observed `new` equals that row's expected stable voice, observed `old` equals that row's
-  expected old voice, observed `unchanged` equals `no`, and `new != old`;
+  expected old voice, and observed `unchanged` equals that row's expected marker; `new != old` for every
+  `unchanged=no` row and `new == old` for every `unchanged=yes` row;
 - each row's observed `new` contains its three recorded clause markers, checked against that row's own `new`
   field — attempted operation/action, missing capability or shape, and supported alternative — never against
   concatenated output;
@@ -150,7 +164,7 @@ Same-run detector-validity controls use the same voice, clause and row-set detec
 in the new position is rejected, a matching synthetic new voice is accepted, a row with `new == old` is
 rejected for `unchanged=no`, a row marked `unchanged=yes` accepts `new == old`, a missing clause is rejected,
 a duplicate row set is rejected, a missing row set is rejected, and the parser self-test reads all
-thirty-eight rows of the full table.
+eighty-two rows of the full table.
 
 **Why.** A table of stable refusal voices with the old voice carried beside it pins the wording change and
 rejects a token-preserving near miss or a silent reversion to the old voice, without making source line
@@ -160,9 +174,9 @@ numbers part of the contract.
 absent under any name: `LeanIn/Exe/Controls.lean` has no `--refusal-message` dispatch, `LeanIn/Test/Control.lean`
 has no refusal table or observation helpers, and the new public message constants/builders do not resolve
 (a compile `#check` of a new constant fails, while the same compile detector resolves the existing
-`Io.affinityNoCarrierMessage`). The search detector finds no existing contract pinning this thirty-eight-row
-table; its same-run heading control finds the existing `## EN1` and `## DC1` contract headings.
-The fixture holds green against the implemented table at the tested revision.
+`Io.affinityNoCarrierMessage`). The search detector finds no existing contract pinning this eighty-two-row
+table; its same-run heading control finds the existing `## EN1` and `## DC1` contract headings on the same
+revision, establishing the detector-validity control.
 
 ## RM3 — self-stdio adoption entry refusal (no carrier loop) with affinity control
 
@@ -380,3 +394,90 @@ open.
 and emit the old voices. Running the same fixture bytes against an archive copy of that revision exits `1` at
 the scenario's own `Then`: `spawnNoOwnerMessage` is observed as
 `Process.spawnPinned: a pinned spawn requires an owning carrier` instead of the expected new voice.
+
+## RM6 — bounded-route delivery refusals
+
+**Actor.** The fixture's compiled public-API observation probe, run as its own process on the main thread,
+exercising public `Runtime.Spawn.spawnCallerLane` before and after `Sched.Executor.stop` on a fresh one-worker
+executor, public `ParkedLane.attach` under public `Task.Ctx.at` contexts for the missing-owner-stop,
+missing-identity/owner-wake and not-owner-lane guards against fresh `ParkedLane.Home.new 2` homes, public
+`ParkedLane.Home.new 0`, public `Runtime.serveShared` from the loopless main thread, and public
+`Runtime.serveGroupCarriers` with `p = 0` and with `p = 2` on a fresh one-worker executor.
+`controls --refusal-message RM6` is the same-run executable observation.
+
+**Boundary.** `nix develop -c bash tests/refusal-message-contract.sh RM6`, compiling and running the
+fixture-carried probe in its own process with stdout redirected to a temporary file, then cross-checking
+`.lake/build/bin/controls --refusal-message RM6` on the same tree after the probe `Then` holds. Public APIs
+only; mock shape: fresh one-worker executors, in-process loopback `0`, no-op `Hooks.new`, `announce`,
+`pinnedBody` and `sharedBody`, no private queue, route or state reads, no external network, live clock,
+service or model. The watchdog bounds a hang and is reported as a setup condition.
+
+**Given.** Fresh one-worker executors per leg; a public `Task.Ctx.at` context carrying `ownerStop = none`;
+a worker-0 stop capability context whose `ownerWake` is `none`, run through a public `Runtime.run` lane
+program; a worker-0 stop capability in a synthetic public `Task.Ctx.at` context; fresh `ParkedLane.Home`
+homes of capacity 2 and a capacity-0 `Home.new` call; a fresh `Runtime.Io.CarrierLoop.new` handle on the
+loopless main thread; and same-process loopback `Runtime.loopback 0` routes with no-op announce and body
+handlers.
+
+**When.** The fixture compiles and links the embedded public-API probe against the tree's built library,
+runs it for `RM6`, reads its single fixed-order case record through the strict parser, checks the `Then`, and
+after the probe `Then` holds runs `.lake/build/bin/controls --refusal-message RM6` and compares the two
+records field for field.
+
+**Then.** The record binds every field in fixed order:
+
+- `spawnBefore=ok` (same-run affirmative control); `spawnAfter=refused`,
+  `spawnNoAdmitKind=userError`, and `spawnNoAdmitMessage` exactly
+  `Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission, so the launch root was not enqueued; launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries`,
+  not the old voice `Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission`, with MT44's
+  three markers checked against that field's own value;
+- `attachNoStopKind=userError`, `attachNoStopMessage` exactly
+  `ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop), so its lane cannot be captured; call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop`,
+  not the old voice `ParkedLane.attach: the calling step carries no owner-stop capability, so its lane cannot be captured`;
+  `attachNoIdentityKind=userError`, `attachNoIdentityMessage` exactly
+  `ParkedLane.attach: the calling step carries neither a current firing identity nor an owner-wake route, so its lane cannot be captured; call attach from a runtime step on an executor lane`,
+  not the old voice `ParkedLane.attach: the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured`;
+  `attachNotOwnerKind=userError`, `attachNotOwnerMessage` exactly
+  `ParkedLane.attach: the calling step is not firing on its recorded owner lane, so its lane cannot be captured; call attach from the lane whose owner-stop capability the step carries`,
+  not the old voice `ParkedLane.attach: the calling step is not firing on its recorded owner lane`; each
+  message starts `ParkedLane.attach:` and has its MT34 row's three markers checked against that field's own
+  value;
+- `homeCapacityKind=userError`, `homeCapacityMessage` exactly
+  `ParkedLane.Home.new: capacity 0 leaves no room for an offered item; create the home with capacity at least 1, and use Home.tryOffer when the caller must not park on a full mailbox`,
+  not the old voice `ParkedLane.Home.new: capacity 0 leaves no room for a value, so an offerer could never be served`,
+  with MT34e's three markers checked against that field's own value;
+- `serveSharedNoLoopKind=userError` and `serveSharedNoLoopMessage` exactly the unchanged MT40 literal
+  `Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides`,
+  equal to its old literal (unchanged green control, valid at base), with its three markers checked against
+  that field's own value;
+- `groupZeroKind=userError`, `groupZeroMessage` exactly
+  `Runtime.serveGroupCarriers: at least one carrier is required, so the group was not started; pass p >= 1`,
+  not the old voice `Runtime.serveGroupCarriers: at least one carrier is required`, with MT46's three markers
+  checked against that field's own value;
+- `groupExcessKind=userError`, `groupExcessWorkers` is a nonempty decimal value equal to the fixture's
+  configured one-worker executor count `1`, and `groupExcessMessage` equals exactly
+  `Runtime.serveGroupCarriers: 2 carriers exceed the executor's {groupExcessWorkers} workers; pass p at most the executor's worker count or use an executor with 2 workers`
+  built from that record's own parsed `groupExcessWorkers` field (both operands bound, never hardcoded digits
+  in the expected message), not the old voice
+  `Runtime.serveGroupCarriers: 2 carriers exceed the executor's {groupExcessWorkers} workers`, with MT47's
+  three markers checked against that field's own value;
+- on the same tree the `controls --refusal-message RM6` record equals the probe record field for field,
+  including `groupExcessWorkers`.
+
+Rows not observed by RM6 — the other MT27–MT34 and MT41–MT48 rows (notably MT34d double attach, MT34f ticket
+terminals, MT41 `serveShared` unregistered body, MT42 settled twice, MT43 group connection another loop,
+MT45 `Drain` no-route, MT48 internal `adoptPipe` refusals, and the MT27/MT28/MT29/MT30/MT31/MT32/MT33a–g
+owner-guard and serving-install rows) — are covered by the RM2 table constants/literals; RM6 makes no
+observation for them.
+
+**Why.** Bounded-route delivery refusals name the attempted route or launch, the missing admission, owner
+capability or capacity shape, and the supported alternative. The spawn-before control and the unchanged
+`serveShared` no-loop control stay green in the same run while each changed refusal is pinned with a
+same-run old-voice contrast, and the excess-carrier message is bound relationally to the executor's own
+reported worker count.
+
+**Base observation.** At revision `2468aa0c752fa98a5d2bdcdebc567225ecf59791` the refusal boundaries all
+exist and emit the old voices for MT44/MT34a/MT34b/MT34c/MT34e/MT46/MT47, while MT40's no-loop literal is
+identical old and new. Running the same fixture bytes against an archive copy of that revision builds the
+base library, compiles and runs the probe, observes `spawnBefore=ok` and the unchanged MT40 control green,
+and exits `1` at the scenario's own `Then` on the changed-row exact-message assertion.

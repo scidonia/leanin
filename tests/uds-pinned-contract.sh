@@ -256,20 +256,19 @@ hex_len_ok() {
 PARSED_ATTEMPT=""
 PARSED_OWNER=""
 lane_refusal_parse() {
-  local voice="$1" text="$2"
+  local voice="$1" text="$2" re
   PARSED_ATTEMPT=""
   PARSED_OWNER=""
   case "$voice" in
   PinnedConn.send)
-    [[ "$text" =~ ^PinnedConn\.send:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
-      return 1
+    re="^PinnedConn\\.send: the step is firing on worker ([0-9]+), not the connection's owner worker ([0-9]+) \\(or it is on another executor\\); run the operation on the connection's owner lane \\(for cross-carrier cancellation use Pinned\\.cancelShared\\)$"
     ;;
   PinnedConn.recv)
-    [[ "$text" =~ ^PinnedConn\.recv:\ the\ step\ is\ firing\ on\ worker\ ([0-9]+),\ not\ the\ owner\ worker\ ([0-9]+)\ \(or\ it\ is\ on\ another\ executor\)$ ]] ||
-      return 1
+    re="^PinnedConn\\.recv: the step is firing on worker ([0-9]+), not the connection's owner worker ([0-9]+) \\(or it is on another executor\\); run the operation on the connection's owner lane \\(for cross-carrier cancellation use Pinned\\.cancelShared\\)$"
     ;;
   *) return 1 ;;
   esac
+  [[ "$text" =~ $re ]] || return 1
   PARSED_ATTEMPT="${BASH_REMATCH[1]}"
   PARSED_OWNER="${BASH_REMATCH[2]}"
   return 0
@@ -670,7 +669,7 @@ private def parseDigitsPrefix (s : String) : Option Nat :=
   else some (ds.foldl (fun n c => n * 10 + (c.toNat - '0'.toNat)) 0)
 
 private def parseOwnerFromRefusal (text : String) : Option Nat :=
-  match text.splitOn "not the owner worker " with
+  match text.splitOn "not the connection's owner worker " with
   | [_, rest] => parseDigitsPrefix rest
   | _ => none
 
@@ -1575,7 +1574,7 @@ up3() {
   local pinned_connect born_result born_text reply_hex reply_len unpinned_echo serve_unpinned
   local peer_out peer_rc peer_sent peer_sent_len peer_received peer_received_len
   local phrase="constructed on a pinned owner route"
-  local full_voice="Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route"
+  local full_voice="Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead"
 
   bounded python3 -u -c '
 import socket, sys
@@ -1855,11 +1854,11 @@ up5_relations_ok() {
 }
 
 up5_control() {
-  local good='uds|UP5|ownerEcho=ok|ownerWorker=0|offWorkerLane=1|offExecLane=0|case=worker|ownerReplyHex=6162|ownerReplyLen=2|offWorkerRead=refused|offWorkerReadRefusalText=PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)|offWorkerReadRefusalOwner=0|offWorkerReadRefusalAttemptLane=1|offExecWrite=refused|offExecWriteRefusalText=PinnedConn.send: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)|offExecWriteRefusalOwner=0|offExecWriteRefusalAttemptLane=0'
-  local ow_voice='PinnedConn.recv: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)'
-  local ow_none='PinnedConn.recv: the step carries no current firing identity, so the owner lane cannot be checked'
-  local ow_swap='PinnedConn.recv: the step is firing on worker 0, not the owner worker 1 (or it is on another executor)'
-  local ow_wrong='Conn.servePinned: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)'
+  local good='uds|UP5|ownerEcho=ok|ownerWorker=0|offWorkerLane=1|offExecLane=0|case=worker|ownerReplyHex=6162|ownerReplyLen=2|offWorkerRead=refused|offWorkerReadRefusalText=PinnedConn.recv: the step is firing on worker 1, not the connection'"'"'s owner worker 0 (or it is on another executor); run the operation on the connection'"'"'s owner lane (for cross-carrier cancellation use Pinned.cancelShared)|offWorkerReadRefusalOwner=0|offWorkerReadRefusalAttemptLane=1|offExecWrite=refused|offExecWriteRefusalText=PinnedConn.send: the step is firing on worker 0, not the connection'"'"'s owner worker 0 (or it is on another executor); run the operation on the connection'"'"'s owner lane (for cross-carrier cancellation use Pinned.cancelShared)|offExecWriteRefusalOwner=0|offExecWriteRefusalAttemptLane=0'
+  local ow_voice="PinnedConn.recv: the step is firing on worker 1, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
+  local ow_none="PinnedConn.recv: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation from a pinned body on the connection's owner lane"
+  local ow_swap="PinnedConn.recv: the step is firing on worker 0, not the connection's owner worker 1 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
+  local ow_wrong="Conn.servePinned: the step is firing on worker 1, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
   local near_none near_swap near_wrong near rc
   if ! ( parse_record "$good" 'uds|UP5|' 'the UP5 relations control record' >/dev/null 2>&1 ); then
     setup_error "the UP5 relations detector control's well-formed record did not parse"
@@ -2199,7 +2198,7 @@ up5() {
     then_failed "UP5: the off-worker refusal names attempt worker [$parsed_attempt], not [$off_worker_lane]"
   [ "$parsed_owner" = "$owner_worker" ] ||
     then_failed "UP5: the off-worker refusal names owner worker [$parsed_owner], not [$owner_worker]"
-  expected_text="PinnedConn.recv: the step is firing on worker ${off_worker_lane}, not the owner worker ${owner_worker} (or it is on another executor)"
+  expected_text="PinnedConn.recv: the step is firing on worker ${off_worker_lane}, not the connection's owner worker ${owner_worker} (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
   [ "$off_worker_text" = "$expected_text" ] ||
     then_failed "UP5: the off-worker refusal text [$off_worker_text] is not the exact landed sentence [$expected_text]"
   bound_field off_worker_owner offWorkerReadRefusalOwner "the UP5 driver record"
@@ -2220,7 +2219,7 @@ up5() {
     then_failed "UP5: the cross-executor refusal names attempt worker [$parsed_attempt], not [$off_exec_lane]"
   [ "$parsed_owner" = "$owner_worker" ] ||
     then_failed "UP5: the cross-executor refusal names owner worker [$parsed_owner], not [$owner_worker]"
-  expected_text="PinnedConn.send: the step is firing on worker ${off_exec_lane}, not the owner worker ${owner_worker} (or it is on another executor)"
+  expected_text="PinnedConn.send: the step is firing on worker ${off_exec_lane}, not the connection's owner worker ${owner_worker} (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
   [ "$off_exec_text" = "$expected_text" ] ||
     then_failed "UP5: the cross-executor refusal text [$off_exec_text] is not the exact landed sentence [$expected_text]"
   bound_field off_exec_owner offExecWriteRefusalOwner "the UP5 driver record"

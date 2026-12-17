@@ -101,7 +101,7 @@ The close-before-stop order is the source-backed one: `PinnedConn.serve` closes 
 
 - *Setup prerequisites (exit `2`, not this scenario's red):* `separateExecutors = 1`, `targetOwnerWorker = 0` and `requestWorker = 0`, so the two routes are distinct executor instances and both steps are worker `0`; the owner control `ownerAwaitResult = ok` with `ownerAwaitValue = 42`; and both route outcomes are `ok`.
 - `foreignAwaitResult = error`: the same-number foreign caller's direct `Pinned.await` is refused.
-- `foreignAwaitKind = userError` and `foreignAwaitText = "Pinned.await: the step is firing on worker 0, not the owner worker 0 (or it is on another executor)"`: the refusal is the defined pinned user error, and its text names the same worker values a worker-number-only guard would accept.
+- `foreignAwaitKind = userError` and `foreignAwaitText = "Pinned.await: the step is firing on worker 0, not the connection's owner worker 0 (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"`: the refusal is the defined pinned user error, and its text names the same worker values a worker-number-only guard would accept.
 
 **Limitations.** PCX3 does not test pending waiter delivery. PCX2 remains the one shape that measures the deferred continuation of an admitted owner await, and a foreign direct `Pinned.await` is not a supported route.
 
