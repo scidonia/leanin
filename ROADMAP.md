@@ -221,6 +221,56 @@ and no automated benchmark cadence is introduced.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "M227 spawn+join collapse changes the NA1 nbSpawnParent fixture shape; authorize the native-abort contract owner to update the fixture/assertion while preserving the explicit spawnWithAbort coverage",
+      "changes": [
+        {
+          "item": "M227",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-inlining-contract.md",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/async-guide.md",
+            "docs/interface.md",
+            "docs/decisions.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -410,6 +460,8 @@ and no automated benchmark cadence is introduced.
         "tests/direct-machine-fast-path-contract.sh",
         "tests/machine-await-contract.md",
         "tests/machine-inlining-contract.md",
+        "tests/native-abort-contract.md",
+        "tests/native-abort-contract.sh",
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
         "docs/design/14-direct-machine-fast-path.md",
@@ -670,7 +722,7 @@ and no automated benchmark cadence is introduced.
         "docs/PERFORMANCE subsection added; B213/B222 historical records unchanged; worker deleted after campaign"
       ],
       "commit": "bench: measure fixed-worker 0.22 echo and executor comparison"
-}
-]
+    }
+  ]
 }
 ```
