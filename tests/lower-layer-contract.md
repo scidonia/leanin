@@ -234,11 +234,13 @@ documents, and runs same-run controls on temporary copies.
   contract and model, names the 8 obligations and states they are not discharged by the model for
   the later cleanroom layer; its TCB heading/rows, P8 refinement row and `§4` refinement anchor
   remain present.
-- `docs/decisions.md` has headings D0–D38 present in order with D38 after D37; D38 links the contract
-  and model paths, records the non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved
-  out of Lean, no libuv replacement, libuv one adapter, no libuv types in the seam), references
-  issues `#125`, `#188`, `#214`, `#215`, `#216`, contains the corrected per-route/strict-owner
-  fallback wording, and its `## Open` note names D38 as the register's last entry. The fallback-phrase
+- `docs/decisions.md` has headings D0–D39 present once each in order with D38 after D37 and D39 after
+  D38 (D37 and D38 remain historical entries); D38 links the contract and model paths, records the
+  non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean, no libuv
+  replacement, libuv one adapter, no libuv types in the seam), references issues `#125`, `#188`,
+  `#214`, `#215`, `#216`, and contains the corrected per-route/strict-owner fallback wording; D39 is
+  the last `Dxx` heading before `## Open`, and the `## Open` note names D39 as the register's last
+  entry. The fallback-phrase
   helper requires the corrected phrase
   `targeted wake with per-route fallback/refusal (strict owner routes never shared fallback)` and
   rejects the retired phrase `targeted wake with shared fallback/refusal`.
@@ -249,13 +251,18 @@ documents, and runs same-run controls on temporary copies.
   lacking the negative statement is rejected; a copy of `docs/decisions.md` carrying the retired
   fallback phrase is rejected by the fallback-phrase helper, a copy carrying the corrected phrase
   with the retired phrase absent is accepted, and a copy with the corrected phrase removed is
-  rejected. The real `docs/interface.md` paragraph and `docs/decisions.md` are run through the
+  rejected; a decisions copy with the D38 heading removed is rejected by the heading-order helper,
+  a copy with the D39 heading removed is rejected by the heading-order and last-entry helpers, a
+  copy with a later `Dxx` heading before `## Open` is rejected by the heading-order and last-entry
+  helpers, and a copy whose `## Open` last-entry literal names D38 instead of D39 is rejected by the
+  last-entry helper, while a valid decisions copy is accepted by both helpers. The real
+  `docs/interface.md` paragraph and `docs/decisions.md` are run through the
   helpers for the positive-control check, and each control record is printed only after its helper
   result is observed.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
-promises, axioms, TCB rows or D0–D37; link-target resolution and heading/register bindings establish
-agreement rather than token presence.
+promises, axioms, TCB rows, the D0–D39 heading order or the D37/D38 historical checks; link-target
+resolution and heading/register bindings establish agreement rather than token presence.
 
 ## LL4 — Model build, required declarations/behavior and built-in-only axiom audit
 
