@@ -649,8 +649,12 @@ private structure Parked where
   /-- Publish the cell inside the delivery item, on the carrier that fires it, instead of on the thread the
   completion arrives on. Set for an owner-keyed route, whose commit is the settlement's arbitration. -/
   deferred : Bool := false
-  /-- The route a deferred resolution item hands the cell's waiters to, read at the index the owner's carrier
-  fires it with: that worker's own queue. Unused by an ordinary (non-deferred) entry. -/
+  /-- The route a deferred resolution item hands the cell's waiters to. For an ordinary connection, or a
+  pinned connection whose `ConnImpl.awaitedRoute` falls back to the firing worker's route table, it is that
+  worker's own queue at the index the owner's carrier fires it with; on a gated pinned connection (born
+  pinned, non-default context, published route capability, and absent or same-lane owner-stop) it is the
+  connection route's owner-pinned push, which ignores the index. Unused by an ordinary (non-deferred)
+  entry. -/
   route : Nat → Task.Item → BaseIO Unit
   /-- Whether this parked operation arrived through a route that pins its completion to the owning carrier
   loop's own thread. Set for a parked accept from a group listener (`.reuseport`/`.handoff`), whose abort
@@ -1068,6 +1072,26 @@ private structure ConnImpl where
   unchanged. -/
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
 
+/-- The route an awaited connection completion uses to resume its waiter. On a born-pinned connection with a
+published route cell carrying a stop capability, the connection route's owner push is used when the step's
+settlement target is absent or names the same lane as the route's capability; otherwise, and for every
+unpinned or default-context connection, the step's own `routeAt` is used. -/
+private def ConnImpl.awaitedRoute (c : ConnImpl) (ctx : Task.Ctx) :
+    IO (Nat → Task.Item → BaseIO Unit) := do
+  if c.pinned && c.ctx != 0 then
+    match ← routeCellAcquire c.route with
+    | some d =>
+        match d.stopCap with
+        | some routeCap =>
+            let sameLane := match ctx.ownerStop with
+              | none => true
+              | some cap => Sched.Executor.OwnerStop.same cap routeCap
+            if sameLane then return fun _ it => d.ownerPush it
+            else return ctx.routeAt
+        | none => return ctx.routeAt
+    | none => return ctx.routeAt
+  else return ctx.routeAt
+
 namespace Listener
 
 /-- The operations behind a listener, kept in a private spec so the public type has no public eliminator:
@@ -1328,14 +1352,16 @@ def Conn.setDelivery (c : Conn)
     { ownerPush := ownerPush, foreignPush := foreignPush,
       admissionPush := admissionPush, stopPush := stopPush, stopCap := stopCap }
 
-/-- **The item that publishes a parked cell's outcome and hands its waiters to the owner's own queue.**
+/-- **The item that publishes a parked cell's outcome and hands its waiters to the owner's route.**
 
-One step, on the owner's lane: the value is published and each registered waiter is enqueued on worker `i`'s
-own queue through `route i`, so the continuation runs on that carrier exactly as an ordinary delivery does. A
-stop's registered closed item resolves the same cell through the same shape, so the cell's one-shot publication
-— not the foreign thread's timing — decides which settlement reaches the parked caller. `route` is `BaseIO`
-(the runtime's route table), because a wait is scheduling: the waiter still runs as an item, with its own
-cancellation token, not inline here. -/
+One step, on the owner's lane: the value is published and each registered waiter is enqueued through `route i`,
+so the continuation runs on that route's carrier exactly as an ordinary delivery does. `route i` is worker `i`'s
+own queue for an ordinary connection and for a pinned connection whose `ConnImpl.awaitedRoute` falls back to
+it, or the connection route's owner-pinned push on a gated pinned connection (which ignores `i`), so the
+waiter resumes on that route's owner lane. A stop's registered closed item resolves the same cell through the
+same shape, so the cell's one-shot publication — not the foreign thread's timing — decides which settlement
+reaches the parked caller. `route` is `BaseIO` because a wait is scheduling: the waiter still runs as an item,
+with its own cancellation token, not inline here. -/
 private def resolveItem {α : Type} (route : Nat → Task.Item → BaseIO Unit)
     (cell : Task.Join α) (value : α) : Task.Item :=
   Task.Item.ofIndexed none (fun i => do
@@ -7834,13 +7860,14 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
           k (.error (.userError "Io.Conn.recv: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← c.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← c.awaitedRoute ctx
+    match ← c.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
       let admitted : Except IO.Error Unit ←
         if c.ctx == 0 then
           (do
-            match ← register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+            match ← register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := route) with
             | .error e => pure (.error e)
             | .ok () =>
               if (← npUvReadT c.id size ticket) == 0 then
@@ -7853,7 +7880,7 @@ private def recvCore (c : ConnImpl) (size : UInt64) (onRegistered : IO Unit) :
             | none =>
                 pure (.error loopGoneError)
             | some l =>
-                l.admitRead (register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt))
+                l.admitRead (register c.loop c.id .read ticket cell jp.push (deferred := jp.deferred) (route := route))
                   (npUvCtxReadT c.ctx c.id size ticket) (withdraw c.loop c.id .read ticket))
       match admitted with
       | .error e =>
@@ -8114,7 +8141,8 @@ def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
         return
     | none => pure ()
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Option (Option ByteArray)))))
-    match ← (c.toImpl).joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← (c.toImpl).awaitedRoute ctx
+    match ← (c.toImpl).joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
       monadLift (try
@@ -8124,7 +8152,7 @@ def recvStall (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64) :
             | none             => .ok none
             | some (.ok d)     => .ok (some d)
             | some (.error e)  => .error e
-          deliverResult jp.push jp.deferred ctx.routeAt cell out
+          deliverResult jp.push jp.deferred route cell out
       catch e =>
         jp.cancel
         throw e)
@@ -8437,10 +8465,11 @@ def send (c : Conn) (data : ByteArray) : Task.EAsync IO.Error Unit :=
           k (.error (.userError "Io.Conn.send: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← ci.awaitedRoute ctx
+    match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
-      match ← register ci.loop ci.id .write ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      match ← register ci.loop ci.id .write ticket cell jp.push (deferred := jp.deferred) (route := route) with
       | .error e =>
           jp.cancel
           k (.error e) ctx
@@ -8479,10 +8508,11 @@ def sendAllWithRefusal (c : Conn) (chunks : Array ByteArray) (refusal : IO.Error
           k (.error (.userError "Io.Conn.sendAll: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← ci.awaitedRoute ctx
+    match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
-      match ← registerOwned refusal ci .write ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      match ← registerOwned refusal ci .write ticket cell jp.push (deferred := jp.deferred) (route := route) with
       | .error e =>
           jp.cancel
           k (.error e) ctx
@@ -8524,10 +8554,11 @@ def shutdown (c : Conn) : Task.EAsync IO.Error Unit :=
           k (.error (.userError "Io.Conn.shutdown: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← ci.awaitedRoute ctx
+    match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
-      match ← register ci.loop ci.id .shutdown ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      match ← register ci.loop ci.id .shutdown ticket cell jp.push (deferred := jp.deferred) (route := route) with
       | .error e =>
           jp.cancel
           k (.error e) ctx
@@ -8564,10 +8595,11 @@ def closeWaitWithRefusal (c : Conn) (refusal : IO.Error) :
           k (.error (.userError "Io.Conn.closeWait: the registration-ticket space is exhausted")) ctx
           return
     let cell ← (Task.Join.new : IO (Task.Join (Except IO.Error Result)))
-    match ← ci.joinPush ctx (resolveItem ctx.routeAt cell (.error loopGoneError)) with
+    let route ← ci.awaitedRoute ctx
+    match ← ci.joinPush ctx (resolveItem route cell (.error loopGoneError)) with
     | none => k (.error loopGoneError) ctx
     | some jp =>
-      match ← registerOwned refusal ci .close ticket cell jp.push (deferred := jp.deferred) (route := ctx.routeAt) with
+      match ← registerOwned refusal ci .close ticket cell jp.push (deferred := jp.deferred) (route := route) with
       | .error e =>
           jp.cancel
           k (.error e) ctx
