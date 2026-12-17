@@ -1080,7 +1080,7 @@ fi
 check_equal "total M1" "$total_m1" 172
 check_equal "total M2" "$total_m2" 166
 check_equal "total M3a" "$total_m3a" 618
-check_equal "total M3b" "$total_m3b" 345
+check_equal "total M3b" "$total_m3b" 350
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
 arm() { # <file> <marker-class> <expected>
