@@ -52,6 +52,14 @@ extern_lib lane_handoff_common pkg := do
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_common") #[oJob]
 
+/-- The sync core's native state and waiter storage: `c/sync_core.c` compiled and archived the same way,
+into `.lake/build/lib/libsync_core.a`. A Lake-built executable includes the package's extern archives itself. -/
+extern_lib sync_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
+    #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+
 /-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second
 copy of the cell under `np_pinned_bench_cell_*` plus the `np_pinned_probe_*` helpers, including the MT sample
 between the mark and the append. The production archive above contains no probe and no bench symbol. A Lake-built
