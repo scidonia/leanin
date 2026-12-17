@@ -33,6 +33,34 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "B2 wiki stage found bench/PROTOCOL.md and reader-facing benchmark surfaces need the workload record fields and both executables documented together in the baseline report",
+      "changes": [
+        {
+          "item": "B4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "bench/results",
+            "AGENTS.md",
+            "docs/TODO.md"
+          ],
+          "to": [
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "bench/results",
+            "AGENTS.md",
+            "docs/TODO.md",
+            "bench/PROTOCOL.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/bench",
@@ -151,7 +179,8 @@ Benchmarks are instruments: records are printed and compared, not asserted. Ever
         "README.md",
         "bench/results",
         "AGENTS.md",
-        "docs/TODO.md"
+        "docs/TODO.md",
+        "bench/PROTOCOL.md"
       ],
       "profile": "Focused",
       "workflow": "build-first",
