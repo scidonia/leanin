@@ -31,10 +31,10 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 172 |
 | M2 | 166 |
-| M3a | 616 |
-| M3b | 333 |
+| M3a | 618 |
+| M3b | 345 |
 
-Sum of the four marker-line counts: 1287.
+Sum of the four marker-line counts: 1301.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -55,6 +55,9 @@ giving the merged totals M1 = 170, M2 = 166, M3a = 579, M3b = 329 (sum 1244, 179
 The B218 handoff/native-sync benchmark merge adds M1 +2, M3a +37 and M3b +4 across the new
 tests/lane-benchmark-contract.sh fixture, giving the current merged totals M1 = 172, M2 = 166,
 M3a = 616, M3b = 333 (sum 1287, 181 scope files).
+The I217 lane-integration merge adds M3a +2 and M3b +12 across the lane-integration contract
+files, giving the current merged totals M1 = 172, M2 = 166, M3a = 618, M3b = 345
+(sum 1301, 181 scope files).
 
 ### Re-pin (2026-12-17) — Item B migration final census
 

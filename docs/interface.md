@@ -748,47 +748,6 @@ classifier and has no declaration.
 | `LeanIn.Task.Item.fire` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Task.Item.fireWith` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
 | `LeanIn.Task.settleCompleted` | plumbing | runtime plumbing/registry substrate; not machine-awaitable. |
-| `LeanIn.Runtime.ExternalWorker.attachWake` | plumbing | runtime wake adapter; attaches a wake registration; not machine-awaitable. |
-| `LeanIn.Runtime.ExternalWorker.new` | plumbing | runtime wake adapter; creates an external worker; not machine-awaitable. |
-| `LeanIn.Runtime.ExternalWorker.shutdownAndWait` | plumbing | runtime wake adapter; shuts down and awaits the external worker; not machine-awaitable. |
-| `LeanIn.Runtime.ExternalWorker.spawn` | plumbing | runtime wake adapter; spawns an async computation on the external worker; monadic IO action. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner` | plumbing | native MPSC coordination; attaches the owner wake target; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.controlCount` | plumbing | native MPSC coordination; control-queue depth observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.controlWaiterCount` | plumbing | native MPSC coordination; control-waiter observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.dataCount` | plumbing | native MPSC coordination; data-queue depth observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.dataWaiterCount` | plumbing | native MPSC coordination; data-waiter observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.destroy` | plumbing | native MPSC coordination; idempotent destroy; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.drainSettled` | plumbing | native MPSC coordination; drain-settled observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.finish` | plumbing | native MPSC coordination; close-finish step; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.inFlight` | plumbing | native MPSC coordination; in-flight observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.new` | plumbing | native MPSC coordination; constructs the bounded data/control queues; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.offer` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.offerControl` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.ownerArmed` | plumbing | native MPSC coordination; owner-armed observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.ownerWakeRefusedCount` | plumbing | native MPSC coordination; refused owner-wake observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.phase` | plumbing | native MPSC coordination; close-phase observation; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.sealControl` | plumbing | native MPSC coordination; seals control admission; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.sealData` | plumbing | native MPSC coordination; seals data admission; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight` | plumbing | native MPSC coordination; settles owner-charged in-flight items; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.takeControl` | plumbing | native MPSC coordination; takes one control item; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch` | plumbing | native MPSC coordination; takes a bounded data batch; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer` | plumbing | native MPSC coordination; non-blocking data offer; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.Mpsc.tryOfferControl` | plumbing | native MPSC coordination; non-blocking control offer; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.MpscControl.turn` | plumbing | native MPSC coordination; one bounded control-priority owner turn; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.SpscConsumer.deliverWake` | plumbing | native SPSC slow-path wake delivery; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.SpscConsumer.drain` | plumbing | native SPSC consumer drain; not machine-awaitable. |
-| `LeanIn.Runtime.LaneHandoff.WakeTarget.deliver` | plumbing | common handoff wake-target delivery; not machine-awaitable. |
-| `LeanIn.Runtime.PinnedConn.attachWake` | pinned | pinned operation on the connection owner lane; not machine-awaitable. |
-| `LeanIn.Runtime.SharedWake.attach` | plumbing | shared wake adapter; attaches a wake registration; not machine-awaitable. |
-| `LeanIn.Runtime.SharedWake.close` | plumbing | shared wake adapter; closes the registration; not machine-awaitable. |
-| `LeanIn.Runtime.SharedWake.new` | plumbing | shared wake adapter; creates a shared-pump wake; not machine-awaitable. |
-| `LeanIn.Runtime.SharedWake.ownerWorker?` | plumbing | shared wake adapter; reports the owner worker; not machine-awaitable. |
-| `LeanIn.Runtime.WakeRegistration.close` | plumbing | wake registration; closes it; not machine-awaitable. |
-| `LeanIn.Runtime.WakeRegistration.isClosed` | plumbing | wake registration; closed observation; not machine-awaitable. |
-| `LeanIn.Runtime.WakeRegistration.matchesOwner` | plumbing | wake registration; owner-match observation; not machine-awaitable. |
-| `LeanIn.Runtime.WakeRegistration.ownerWorker?` | plumbing | wake registration; owner-worker observation; not machine-awaitable. |
-| `LeanIn.Runtime.WakeRegistration.routeKind` | plumbing | wake registration; route-kind observation; not machine-awaitable. |
 
 Ours (D3), because `Std.Async` cannot be reused — it is `BaseIO (MaybeTask α)` and every operation delegates to `Task` (`Basic.lean:327,389,432,456,463,474`).
 
