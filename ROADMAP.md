@@ -6,7 +6,7 @@ The machine-target chain is serial on the shared compiler surface. M1 closes the
 
 The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; A189 and M3C share the same two census files for their measured totals under that rule; M5 re-pins the migrated-surface census at cutover. A189 carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/05-cancellation.md` for the cancellation contract changes its wiki stage creates, plus `docs/async-workplan.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the retired no-general-cancellation note, generalized scope waits and VM parking-effect wording; M3C carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` alongside its machine-target pages. M3A carries the same census files plus `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. DRAIN and A170 share the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown, native-select and persistent-read contract changes their wiki stages create. DRAIN also carries `docs/design/08-service.md` for the drain-gate, `drainWith`, `Drain.Policy` and `Drain.Report` contract its addition makes stale. A170 carries `docs/decisions.md`, `docs/tokio-workplan.md` and `docs/async-workplan.md` to mark the retired heterogeneous-select and deadline-arm absence claims superseded. A197 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/08-service.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown-contract changes its wiki stage creates. A197 also carries `LeanIn/Runtime/Multi.lean` for the contradicted active-sibling drain claim and `docs/design/04-pinning.md`, `docs/design/06-io-and-timers.md`, `docs/decisions.md` and `docs/design/00-glossary.md` for the line anchors its changes displace. M3I shares the census files and `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. M3I also carries `LeanIn/Async.lean` module comments, `LeanIn/Test/TracePairing.lean`, `tests/trace-harness-contract.md` and `tests/machine-composition-contract.md` for the replaced callback-family, finalizer and M3 cannot-cover wording its computed-inlining change makes stale. M4 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/05-cancellation.md` for the machine-await pinned delivery boundary, refusal and stop-case wording its wiki stage creates. M4 also carries `docs/design/04-pinning.md` and `docs/pinned-conn.md` for the cross-reference to the new `PinnedConn.route`/`PinnedConnRoute` owner-lane delivery route and pinned-body lowering. M5 carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/07-compiled-machines.md`, `docs/design/04-pinning.md`, `docs/design/08-service.md`, `docs/decisions.md`, `docs/async-workplan.md`, `docs/tokio-workplan.md`, `docs/PERFORMANCE.md`, `docs/pinned-conn.md` and `README.md` for the surface migration and transitional `race2` retirement its cutover makes stale. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; A189 and M3C share the same two census files for their measured totals under that rule; M5 re-pins the migrated-surface census at cutover. A189 carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/05-cancellation.md` for the cancellation contract changes its wiki stage creates, plus `docs/async-workplan.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the retired no-general-cancellation note, generalized scope waits and VM parking-effect wording; M3C carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` alongside its machine-target pages. M3A carries the same census files plus `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. DRAIN and A170 share the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown, native-select and persistent-read contract changes their wiki stages create. DRAIN also carries `docs/design/08-service.md` for the drain-gate, `drainWith`, `Drain.Policy` and `Drain.Report` contract its addition makes stale. A170 carries `docs/decisions.md`, `docs/tokio-workplan.md` and `docs/async-workplan.md` to mark the retired heterogeneous-select and deadline-arm absence claims superseded. A197 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/08-service.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown-contract changes its wiki stage creates. A197 also carries `LeanIn/Runtime/Multi.lean` for the contradicted active-sibling drain claim and `docs/design/04-pinning.md`, `docs/design/06-io-and-timers.md`, `docs/decisions.md` and `docs/design/00-glossary.md` for the line anchors its changes displace. M3I shares the census files and `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. M3I also carries `LeanIn/Async.lean` module comments, `LeanIn/Test/TracePairing.lean`, `tests/trace-harness-contract.md` and `tests/machine-composition-contract.md` for the replaced callback-family, finalizer and M3 cannot-cover wording its computed-inlining change makes stale. M4 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/05-cancellation.md` for the machine-await pinned delivery boundary, refusal and stop-case wording its wiki stage creates. M4 also carries `docs/design/04-pinning.md` and `docs/pinned-conn.md` for the cross-reference to the new `PinnedConn.route`/`PinnedConnRoute` owner-lane delivery route and pinned-body lowering. M5 carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/07-compiled-machines.md`, `docs/design/04-pinning.md`, `docs/design/08-service.md`, `docs/decisions.md`, `docs/async-workplan.md`, `docs/tokio-workplan.md`, `docs/PERFORMANCE.md`, `docs/pinned-conn.md`, `docs/design/06-io-and-timers.md` and `README.md` for the surface migration and transitional `race2` retirement its cutover makes stale. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
 
 Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
@@ -1182,6 +1182,78 @@ Evidence that observes behavior states the revision it observed. Native abort (#
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 23,
+      "source": "#proposal",
+      "reason": "M5 deletes Pinned.race2; authorize the I/O chapter update that removes live race2 references",
+      "changes": [
+        {
+          "item": "M5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "docs/design/08-service.md",
+            "docs/decisions.md",
+            "docs/async-workplan.md",
+            "docs/tokio-workplan.md",
+            "docs/PERFORMANCE.md",
+            "docs/pinned-conn.md",
+            "README.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "docs/design/08-service.md",
+            "docs/decisions.md",
+            "docs/async-workplan.md",
+            "docs/tokio-workplan.md",
+            "docs/PERFORMANCE.md",
+            "docs/pinned-conn.md",
+            "README.md",
+            "docs/design/06-io-and-timers.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.20.0",
@@ -1786,7 +1858,8 @@ Evidence that observes behavior states the revision it observed. Native abort (#
         "docs/tokio-workplan.md",
         "docs/PERFORMANCE.md",
         "docs/pinned-conn.md",
-        "README.md"
+        "README.md",
+        "docs/design/06-io-and-timers.md"
       ],
       "overlap": "advisory",
       "overlapNote": "Runtime/Net.lean, Async.lean, Runtime/VM.lean and Control.lean are shared with the machine and runtime chains; the cutover lands after M4 and select.",
