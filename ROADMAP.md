@@ -110,6 +110,39 @@ and no automated benchmark cadence is introduced.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "S220 needs to add a machine-fastpath perfDispatch scenario; authorize the lane-benchmark contract pins and PROTOCOL updates.",
+      "changes": [
+        {
+          "item": "S220",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/PERFORMANCE.md",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "bench/results",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh"
+          ],
+          "to": [
+            "docs/design/14-direct-machine-fast-path.md",
+            "docs/PERFORMANCE.md",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/dispatch.sh",
+            "bench/results",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/lane-benchmark-contract.md",
+            "tests/lane-benchmark-contract.sh",
+            "bench/PROTOCOL.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -240,9 +273,12 @@ and no automated benchmark cadence is introduced.
         "docs/PERFORMANCE.md",
         "LeanIn/Exe/PerfDispatch.lean",
         "bench/dispatch.sh",
-        "bench/results/",
+        "bench/results",
         "tests/direct-machine-fast-path-contract.md",
-        "tests/direct-machine-fast-path-contract.sh"
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/lane-benchmark-contract.md",
+        "tests/lane-benchmark-contract.sh",
+        "bench/PROTOCOL.md"
       ],
       "overlap": "serialize",
       "order": 3,
