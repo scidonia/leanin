@@ -829,6 +829,91 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           ]
         }
       ]
+    },
+    {
+      "revision": 18,
+      "source": "#user",
+      "reason": "Split benchmark instrumentation/campaign (B218) and accumulated docs (D217) out of I217.",
+      "changes": [
+        {
+          "item": "I217",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "bench/PROTOCOL.md",
+            "bench/runtime.sh",
+            "bench/dispatch.sh",
+            "bench/results",
+            "tests/lane-integration-contract.md",
+            "tests/lane-integration-contract.sh",
+            "tests/lane-integration",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/design/03-synchronization.md",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/channels.md",
+            "docs/pinned-conn.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/lane-integration-contract.md",
+            "tests/lane-integration-contract.sh",
+            "tests/lane-integration",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/00-glossary.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "I217",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "pinned/shared/external wake adapters pinned with crossing tests and no lost wakeup",
+            "public controls and docs expose both handoffs with their ownership/backpressure/close semantics",
+            "existing PinnedConn/executor and ParkedLane tests remain green",
+            "indicative multi-thread SPSC/MPSC dispatch benchmarks recorded across scheduler/native-poll/external wake modes, capacities 1/8/64/256 and burst sizes with p50/p99/p999 and comparison against Home/Channel and the single-thread FFI baseline",
+            "downstream-shaped measurement matrix recorded: pinned-owner->shared-worker, shared->pinned-owner and external-worker crossings; inline/shared/mailbox/SPSC/MPSC dispatch; workers 1/2/4 and streams 1/4/16; contention saturator; close/drain/cancel tails; p50/p99/p999",
+            "native Channel/Mutex/Semaphore numbers recorded under contention, waiter counts 1/2/8, parked/cancel/close paths and async/cps, with native-core versus Lean-wrapper attribution (C-direct vs public-API microbench)"
+          ],
+          "to": [
+            "focused contracts LI1-LI5 for pinned/shared/external wake adapters, no lost wakeup, identity/refusal/stop and CLI/test controls ownership/backpressure/close/drain/cancel",
+            "public imports, docs/interface awaitability rows, async-guide/machine-spec/glossary and D37/primitive/trusted-base entries updated",
+            "existing PinnedConn/executor/ParkedLane.Home/Channel behavior and tests preserved"
+          ]
+        },
+        {
+          "item": "I217",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Public PinnedConn, shared-executor and external-worker wake adapters, CLI/test controls, public docs and benchmark wiring expose the SPSC and MPSC handoff modules without changing ParkedLane.Home/Channel; the integrated handoff and native sync cores are measured in indicative multi-thread executor dispatch across real wake modes (scheduler-parked, native-poll and external OS-thread), capacities, burst sizes and downstream-shaped topologies (pinned owner to shared workers, shared producers to pinned owner, external worker consumer, inline/shared/mailbox/SPSC/MPSC variants, workers 1/2/4, streams 1/4/16, contention saturator, close/drain/cancel tails) with p50/p99/p999 and native-core versus Lean-wrapper attribution, not only single-thread FFI microbenchmarks; the two handoffs are integrated only after their separate modules and common core are accepted.",
+          "to": "Public PinnedConn, shared-executor and external-worker wake adapters, CLI/test controls, and the adapter/controls reader-facing docs expose the SPSC and MPSC handoff modules without changing ParkedLane.Home/Channel; interface, async-guide, machine-spec, glossary and D37/primitive/trusted-base entries are updated; benchmark instrumentation/campaign and accumulated docs for earlier merged items are tracked in separate items B218 and D217."
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -1138,7 +1223,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
     {
       "id": "I217",
       "title": "Lane-handoff integration: pinned/shared/external wake adapters, controls and docs",
-      "outcome": "Public PinnedConn, shared-executor and external-worker wake adapters, CLI/test controls, public docs and benchmark wiring expose the SPSC and MPSC handoff modules without changing ParkedLane.Home/Channel; the integrated handoff and native sync cores are measured in indicative multi-thread executor dispatch across real wake modes (scheduler-parked, native-poll and external OS-thread), capacities, burst sizes and downstream-shaped topologies (pinned owner to shared workers, shared producers to pinned owner, external worker consumer, inline/shared/mailbox/SPSC/MPSC variants, workers 1/2/4, streams 1/4/16, contention saturator, close/drain/cancel tails) with p50/p99/p999 and native-core versus Lean-wrapper attribution, not only single-thread FFI microbenchmarks; the two handoffs are integrated only after their separate modules and common core are accepted.",
+      "outcome": "Public PinnedConn, shared-executor and external-worker wake adapters, CLI/test controls, and the adapter/controls reader-facing docs expose the SPSC and MPSC handoff modules without changing ParkedLane.Home/Channel; interface, async-guide, machine-spec, glossary and D37/primitive/trusted-base entries are updated; benchmark instrumentation/campaign and accumulated docs for earlier merged items are tracked in separate items B218 and D217.",
       "dependsOn": [
         "H214",
         "M215"
@@ -1149,11 +1234,6 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "LeanIn/Runtime/AtomicUInt64.lean",
         "LeanIn/Exe/Controls.lean",
         "LeanIn/Test/Control.lean",
-        "LeanIn/Exe/PerfDispatch.lean",
-        "bench/PROTOCOL.md",
-        "bench/runtime.sh",
-        "bench/dispatch.sh",
-        "bench/results",
         "tests/lane-integration-contract.md",
         "tests/lane-integration-contract.sh",
         "tests/lane-integration",
@@ -1161,17 +1241,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
         "docs/design/00-glossary.md",
-        "docs/design/03-synchronization.md",
-        "docs/design/04-pinning.md",
-        "docs/design/06-io-and-timers.md",
-        "docs/channels.md",
-        "docs/pinned-conn.md",
         "docs/decisions.md",
         "docs/primitive-theory.md",
-        "docs/proof-strategy.md",
-        "docs/PERFORMANCE.md",
-        "README.md",
-        "AGENTS.md"
+        "docs/proof-strategy.md"
       ],
       "overlap": "serialize",
       "order": 11,
@@ -1179,12 +1251,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "pinned/shared/external wake adapters pinned with crossing tests and no lost wakeup",
-        "public controls and docs expose both handoffs with their ownership/backpressure/close semantics",
-        "existing PinnedConn/executor and ParkedLane tests remain green",
-        "indicative multi-thread SPSC/MPSC dispatch benchmarks recorded across scheduler/native-poll/external wake modes, capacities 1/8/64/256 and burst sizes with p50/p99/p999 and comparison against Home/Channel and the single-thread FFI baseline",
-        "downstream-shaped measurement matrix recorded: pinned-owner->shared-worker, shared->pinned-owner and external-worker crossings; inline/shared/mailbox/SPSC/MPSC dispatch; workers 1/2/4 and streams 1/4/16; contention saturator; close/drain/cancel tails; p50/p99/p999",
-        "native Channel/Mutex/Semaphore numbers recorded under contention, waiter counts 1/2/8, parked/cancel/close paths and async/cps, with native-core versus Lean-wrapper attribution (C-direct vs public-API microbench)"
+        "focused contracts LI1-LI5 for pinned/shared/external wake adapters, no lost wakeup, identity/refusal/stop and CLI/test controls ownership/backpressure/close/drain/cancel",
+        "public imports, docs/interface awaitability rows, async-guide/machine-spec/glossary and D37/primitive/trusted-base entries updated",
+        "existing PinnedConn/executor/ParkedLane.Home/Channel behavior and tests preserved"
       ],
       "commit": "runtime: integrate the lane handoff wake adapters and docs"
     },
@@ -1218,6 +1287,61 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/decisions.md, docs/primitive-theory.md and docs/proof-strategy.md record the native primitive, controls and limits"
       ],
       "commit": "runtime: add native channel, mutex and semaphore cores"
+    },
+    {
+      "id": "B218",
+      "title": "Indicative handoff and native-sync benchmark instrumentation and campaign",
+      "outcome": "PerfDispatch and bench drivers expose handoff-dispatch, handoff-matrix and native-sync scenarios with capacity/burst/workers/streams/wake-mode/tail axes, single-thread FFI baselines, C-direct versus public-API attribution and p50/p99/p999 records; a clean-commit campaign records raw results and a metadata sidecar with commit/device/load/commands/limits, and docs/PERFORMANCE.md names the measured commit and attribution limits.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Exe/PerfDispatch.lean",
+        "bench/PROTOCOL.md",
+        "bench/dispatch.sh",
+        "bench/runtime.sh",
+        "bench/results/",
+        "docs/PERFORMANCE.md",
+        "tests/lane-benchmark-contract.md",
+        "tests/lane-benchmark-contract.sh",
+        "tests/lane-benchmark/"
+      ],
+      "overlap": "advisory",
+      "order": 12,
+      "overlapNote": "Split from I217; independent benchmark files and performance page. The external wake-mode arm waits on I217's ExternalWorker/attachWake public adapter names when needed; README/AGENTS discovery changes belong to D217.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "benchmark contract grammar and verification branch pinned; existing dispatch/lifecycle scenarios still accepted",
+        "raw campaign records and campaign-lane sidecar name commit, device, load, commands and limits with p50/p99/p999 and attribution rows",
+        "native-sync public versus C-direct rows and handoff-dispatch/matrix rows cover capacities, bursts, workers, streams, wake modes and tails",
+        "timing rows are printed/compared focused-alternative evidence, not asserted thresholds"
+      ],
+      "commit": "bench: add handoff and native-sync campaign instrumentation"
+    },
+    {
+      "id": "D217",
+      "title": "Accumulated reader-facing sync, pinning, teardown and benchmark docs",
+      "outcome": "Reader-facing pages for already-merged sync, lane-handoff, pinning, teardown, PinnedConn and benchmark work are updated with accurate limits and cross-links: docs/design/03-synchronization.md, 04-pinning.md, 06-io-and-timers.md, docs/channels.md, docs/pinned-conn.md, README.md and AGENTS.md, including PinnedConn.recvWith? enumeration, teardown ordering, native sync cores, current census totals and benchmark discovery; source and interface/async-guide/machine-spec/glossary/decisions/primitive/proof/PERFORMANCE docs remain with I217/B218.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/design/03-synchronization.md",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/channels.md",
+        "docs/pinned-conn.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "overlap": "advisory",
+      "order": 13,
+      "overlapNote": "Docs-only accumulation split from I217; no source files. Reports any needed cross-links into I217/B218 docs.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "all owned pages updated with verified links/anchors and no stale live claims for merged sync/pinning/teardown/PinnedConn work",
+        "PinnedConn.recvWith? receive-operation enumeration and limits documented",
+        "README/AGENTS current census totals, machine-bracket suite, finalizer/trace-pairing claim and benchmark discovery corrected"
+      ],
+      "commit": "docs: update accumulated sync, pinning, teardown and benchmark pages"
     }
   ]
 }
