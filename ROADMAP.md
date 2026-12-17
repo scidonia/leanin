@@ -41,6 +41,31 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "to": "A distinct single-producer/single-consumer lane handoff primitive provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, and a separately stated slow path for full-queue parking, close/cancel/drain and ticket/outcome settlement; ParkedLane.Home MPMC semantics stay unchanged and benchmarks compare the hot path and full handoff with Home/Channel on the same shapes."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "Narrow F207 to the pinned-serve workload/runtime setup surfaces so it can run alongside the in-progress F205 compiler item without broad tests/ or Runtime/Net overlap.",
+      "changes": [
+        {
+          "item": "F207",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Exe/PerfWorkloads.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "bench/workloads.sh",
+            "tests"
+          ],
+          "to": [
+            "LeanIn/Exe/PerfWorkloads.lean",
+            "LeanIn/Runtime/Io.lean",
+            "bench/workloads.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -92,9 +117,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "ownedPaths": [
         "LeanIn/Exe/PerfWorkloads.lean",
         "LeanIn/Runtime/Io.lean",
-        "LeanIn/Runtime/Net.lean",
-        "bench/workloads.sh",
-        "tests/"
+        "bench/workloads.sh"
       ],
       "overlap": "serialize",
       "order": 2,
