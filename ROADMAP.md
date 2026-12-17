@@ -1342,6 +1342,30 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "README/AGENTS current census totals, machine-bracket suite, finalizer/trace-pairing claim and benchmark discovery corrected"
       ],
       "commit": "docs: update accumulated sync, pinning, teardown and benchmark pages"
+    },
+    {
+      "id": "P217",
+      "title": "Pinned-connection awaited recv/send waiters stay on owner lane (#217)",
+      "outcome": "Awaited Io.recv/Io.send waiters on a pinned connection route through the connection route's ownerPush instead of spawnLocal/shared inject, so LIFO-flush/sibling-carrier delivery no longer rebinds a pinned continuation off the owner lane or causes requireOwner refusal/hang; machine-composition owner-lane resumption and existing executor/ownership semantics are preserved, with focused multi-carrier/LIFO-flush coverage.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Send.lean",
+        "tests/pinned-await-owner-contract.md",
+        "tests/pinned-await-owner-contract.sh",
+        "tests/pinned-await-owner/"
+      ],
+      "overlap": "advisory",
+      "order": 14,
+      "overlapNote": "Bug fix from issue #217; source paths are disjoint from running I217/B218. If Net.lean is needed, report to conductor rather than editing I217-owned paths.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contract pins pinned recv/send awaited waiter delivery on owner lane across LIFO flush/multi-carrier delivery and no owner-refusal hang",
+        "existing executor/pinned-conn/ownership and machine-composition tests stay green",
+        "non-pinned shared delivery and cancellation/close behavior unchanged"
+      ],
+      "commit": "runtime: keep pinned connection awaited waiters on owner lane"
     }
   ]
 }
