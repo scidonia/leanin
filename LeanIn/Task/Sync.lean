@@ -19,18 +19,18 @@ hand-off.** A `Semaphore` is an arbitrary-precision permit count plus a waiter-n
 semaphore of one permit, and a `Channel` is a bounded FIFO ring with sender and receiver waiter-node lists —
 all in the native sync core (`c/sync_core.c`), each under its own pthread mutex and behind private extern
 bindings.
-An operation that cannot be served registers `{wake := fresh Join, token := ctx.cancel}` and, outside the
-critical section, parks on that cell with `Join.onReady`; its continuation re-enters the same step through
-`ctx.resume`, so the retry is a step stamped with the waiting computation's own token. A `release` — and a
-`recv` that frees room, or a `send` that fills a slot — takes the **whole** waiter list it could satisfy, clears
-it in the critical section, and resolves each taken cell with `Join.resolveFirst` *outside* the lock; the woken
-waiter re-checks the state and, if it is still not satisfied, registers a **fresh** `Join` and parks again. So a
-wake transfers nothing, and a wake that `Item.fire` skips — because the waiter's token was set meanwhile — is a
-no-op: no permit moved, no message left the queue, and the cancelled waiter is never a holder. A channel waiter
-is the exception in one respect: because its operation has a public result to lose to a carrier stop, its
-`.closed` settlement is pre-registered with the owner-keyed close hook and every retry — from a wake or from a
-second-check observation — is committed through the same registration, so the retry's own state commit and the
-stop's closed item cannot both settle it.
+An operation that cannot be served parks a native waiter node carrying a descriptor for the waiting computation:
+a prebuilt deferred retry item for the semaphore and mutex, and a fresh `Join` cell for the channel and wait
+group. The retry re-enters the same step through `Ctx.rebind`, so it is a step stamped with the waiting
+computation's own token. A `release` — and a `recv` that frees room, or a `send` that fills a slot — takes the
+**whole** waiter list it could satisfy, clears it in the critical section, and delivers each taken waiter
+*outside* the lock; the woken waiter re-checks the state and, if it is still not satisfied, registers a **fresh**
+waiter and parks again. So a wake transfers nothing, and a wake that `Item.fire` skips — because the waiter's
+token was set meanwhile — is a no-op: no permit moved, no message left the queue, and the cancelled waiter is
+never a holder. A channel waiter is the exception in one respect: because its operation has a public result to
+lose to a carrier stop, its `.closed` settlement is pre-registered with the owner-keyed close hook and every
+retry — from a wake or from a second-check observation — is committed through the same registration, so the
+retry's own state commit and the stop's closed item cannot both settle it.
 
 **Why not adapt the stock shapes.** Both stock shapes hand what a waiter asked for to that waiter
 *irrevocably*: `Std.Semaphore.release` dequeues a waiter and resolves the promise it parked on
@@ -48,10 +48,12 @@ law, because the wake is revocable.
 (a wait-group waiter's entry is dropped by a later walk over its Lean list). It was never granted anything, so a
 cancelled acquirer consumes no permit and is never a holder. A channel sender's value enters
 the queue only inside the sender's own step, and a receiver's dequeue only inside the receiver's own step, so a
-cancelled sender enqueues nothing and consumes no slot and a cancelled receiver consumes no message. A cancelled waiter's cell is still resolved (the wake was taken and cleared), but its step is skipped, which is a
-no-op precisely because nothing was transferred. A channel waiter may also carry a pre-registered owner-lane
-`.closed` settlement; that item is stamped with the same token, so a cancellation makes it a skip rather than a
-settlement, and the native cancel watcher unlinks the waiter node and retires the registration outside the core
+cancelled sender enqueues nothing and consumes no slot and a cancelled receiver consumes no message. A cancelled
+waiter's wake is still delivered when a release has already taken its node (a taken cell is resolved, or its
+retry item enqueued), but its step is skipped, which is a no-op precisely because nothing was transferred. A
+channel waiter may also carry a pre-registered owner-lane `.closed` settlement; that item is stamped with the
+same token, so a cancellation makes it a skip rather than a settlement, and the native cancel watcher unlinks
+the waiter node and retires the registration outside the core
 lock. A sync waiter is a *computation*, not a leaf registration — its wake is produced by another computation's
 step on the carrier — so `Runtime.pending` does not count a parked lock waiter. A channel waiter's owner-keyed
 close item is the one registration beside it: every retry after registration (from a wake or a second-check
@@ -90,9 +92,9 @@ route.
   permit count and waiter nodes in the native sync core, where every state transition is one short native lock
   transaction and no Lean effect runs under that lock; the wait group keeps its count and Lean waiter list
   under a `Std.Mutex`. A native slow park path takes the native lock only to read the private `Cancel.isSet`
-  under the token flag's own lock (the lock `Cancel.set` takes to write it) and to run the readiness check or
-  the park transaction; it unlocks before any continuation, wake, `OwnerStop` call or allocation. Nothing parks
-  under a critical section.
+  with an acquire load of the atomic cancellation flag (the release store `Cancel.set` writes) and to run the
+  readiness check or the park transaction; it unlocks before any continuation, wake, `OwnerStop` call or
+  allocation. Nothing parks under a critical section.
 
 **The bound is the caller's.** `Channel.new` takes its capacity as an argument, like `BlockingPool.new`'s width,
 because the runtime has no configuration surface and a default bound would be an unstated policy. `send` parks
@@ -109,8 +111,8 @@ step. The token is the waiting computation's, so a step enqueued after a cancell
 `ownerWake` is the **recorded-owner route** the registering runtime step captured (`Ctx.ownerWake?`): the
 foreign-safe push into the recorded owner's pinned lane, which a waker that does not own that carrier may use.
 A channel waiter records it as the fallback for a context that captured no close hook, so a served
-`send`/`recv`, a `trySend`/`tryRecv` or `close` delivers its retry to its owner; the semaphore's and the wait
-group's waiters leave it `none`.
+`send`/`recv`, a `trySend`/`tryRecv` or `close` delivers its retry to its owner; the wait group's waiters leave it
+`none`.
 
 `resumeShared` is the waiting computation's **shared** route, the fallback for a waiter that recorded no owner.
 The operations that wake a waiter from a step (`release`, a served `send` or `recv`) use that step's own route;
@@ -138,8 +140,8 @@ structure Waiter where
   registering step had one. The channel's send and receive steps register a closed item before the native node
   can become visible, so a carrier stop that takes the registration places the operation's public `.closed` on
   its own owner lane; this field is what the normal wake uses to commit its retry item through the same
-  registration. The semaphore's and the wait group's waiters leave it `none`, and so does a channel waiter
-  registered under a context built outside the runtime. -/
+  registration. The wait group's waiters leave it `none`, and so does a channel waiter registered under a
+  context built outside the runtime. -/
   stopCap : Option (Sched.Executor.OwnerStop Item) := none
   /-- The registration number of this waiter's pre-registered closed item, when `stopCap` is present. A normal
   wake and a second-check observation both commit a retry through it, so the retry's own state commit and the
@@ -149,6 +151,18 @@ structure Waiter where
   /-- The `Cancel.watch` registration for this parked entry, when it was registered under a cancellable token.
   The matching normal wake or removal unwatches it. -/
   watchId : Option Nat := none
+
+/-- **A parked semaphore or mutex waiter**: the one-shot retry the wait registers, its cancellation token, and
+its single native-node cancellation watch. The native node's PREPARING/PARKED/TAKEN/CANCELLED state is the
+one-shot authority deciding whether the retry item is delivered by a release or the node is unlinked by
+cancellation; the descriptor itself is an opaque owned object to the native core. -/
+private structure SemWaiter where
+  /-- The deferred retry item built once when the waiter parks; a release delivers it on its own `push`. -/
+  retry : Item
+  /-- The waiting computation's cancellation token, read when a released descriptor is retired. -/
+  token : Cancel
+  /-- The native-node `Cancel.watch` registration; the matching release or cancellation watcher retires it. -/
+  watchId : Nat
 
 /- The private native sync-core bindings. The shells, the channel ring, the semaphore permit count and the
 waiter nodes live in `c/sync_core.c`; the names and result shapes here follow the compiler's C ABI, and no
@@ -245,7 +259,7 @@ Allocation failure is a typed `IO.Error`. -/
 @[extern "np_sync_sem_try_acquire"] private opaque semTryAcquire (s : @& SemCore) : BaseIO UInt8
 
 /-- Return one permit and detach the whole waiter list into this call's own batch. -/
-@[extern "np_sync_sem_release"] private opaque semRelease (s : @& SemCore) : BaseIO (List Waiter)
+@[extern "np_sync_sem_release"] private opaque semRelease (s : @& SemCore) : BaseIO (List SemWaiter)
 
 /-- Take the native core lock for the slow park path. -/
 @[extern "np_sync_sem_lock"] private opaque semLock (s : @& SemCore) : BaseIO Unit
@@ -265,11 +279,11 @@ Allocation failure is a typed `IO.Error`. -/
 /-- Attach the owned immutable waiter descriptor to a `PREPARING` node under the core lock. Returns `1` when
 stored; on any refusal the handed descriptor is dropped once and `0` is returned. -/
 @[extern "np_sync_sem_attach_node"] private opaque semAttachNode
-  (s : @& SemCore) (node : @& WaitNode) (waiter : Waiter) : BaseIO UInt8
+  (s : @& SemCore) (node : @& WaitNode) (waiter : SemWaiter) : BaseIO UInt8
 
 /-- Cancel a node under the core lock, returning the removed waiter descriptor when it was parked. -/
 @[extern "np_sync_sem_cancel_node"] private opaque semCancelNode
-  (s : @& SemCore) (node : @& WaitNode) : BaseIO (Option Waiter)
+  (s : @& SemCore) (node : @& WaitNode) : BaseIO (Option SemWaiter)
 
 /-- Allocate an empty `PREPARING` waiter-node shell. -/
 @[extern "np_sync_node_new"] private opaque nodeNew : IO WaitNode
@@ -409,12 +423,17 @@ structure Mutex where
   private mk ::
   private core : Native.SemCore
 
+/-- Retire a removed semaphore waiter's cancellation watch. A native cancel node has already unlinked the
+parked entry; this clears the matching Lean watch-table entry. -/
+private def retireSemWaiter (w : SemWaiter) : IO Unit :=
+  Cancel.unwatch w.token w.watchId
+
 /-- Cancel a semaphore waiter's native node and retire any descriptor it returned. Runs outside the native
 core lock. -/
 private def semCancelNode (core : Native.SemCore) (node : Native.WaitNode) : IO Unit := do
   let removed ← Native.semCancelNode core node
   match removed with
-  | some w => retireWaiter w
+  | some w => retireSemWaiter w
   | none   => pure ()
 
 /-- Cancel a semaphore waiter's native node and drop its attached descriptor. The node has not been linked
@@ -424,35 +443,34 @@ private def semCancelAndDropNode (core : Native.SemCore) (node : Native.WaitNode
   Native.nodeDestroy node
 
 /-- **The acquisition step**, and the retry a wake schedules. One native call tries to take a permit on the
-fast path; if none is available the parking branch registers a fresh `Join` and a cancellation wait, attaches
-the waiter descriptor to a native node, then takes the core lock to read `ctx.cancel.isSet` (state → flag
-order) and either serve a permit that became available or link the node as `PARKED`. The cancellation watch
-cancels the native node and grants nothing; a wake is a hint and only re-enters this step. Every continuation,
-wake, node drop and retry runs outside the native lock. -/
+fast path; if none is available the parking branch creates a native node and a single cancellation watch that
+cancels it, builds the one deferred retry item the descriptor carries, attaches the descriptor, then takes the
+core lock to read `ctx.cancel.isSet` (state → flag order) and either serve a permit that became available or
+link the node as `PARKED`. The cancellation watch cancels the native node and grants nothing; a release unwatches
+the node's watch and delivers the prebuilt retry on its own `push`, so a wake is a hint and only re-enters this
+step. The node's one-shot state decides whether a release or a cancellation takes the descriptor. Every
+continuation, wake, node drop and retry runs outside the native lock. -/
 private partial def acquireSemStep (core : Native.SemCore)
     (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   if (← Native.semTryAcquire core) == 1 then
     k () ctx
   else
-    -- The `Join` and empty node are made before the lock, so no lock is taken while holding another.
-    let j : Join Unit ← Join.new
+    -- The empty node is made before the lock, so no lock is taken while holding another.
     let node ← Native.nodeNew
-    Join.onReady j ctx (fun () ctx' => acquireSemStep core k ctx')
     let remove : IO Unit := do
       semCancelNode core node
     match ← Cancel.watch ctx.cancel remove with
     | none =>
-        abandonJoin j
-        semCancelAndDropNode core node
+        -- Cancellation won before the node could link: its watcher ran synchronously, marking it cancelled.
+        Native.nodeDestroy node
         pure ()
     | some watchId =>
-        let waiter : Waiter :=
-          { wake := j, ownerWake := none, resumeShared := ctx.resumeShared,
-            token := ctx.cancel, stopCap := none, stopId := none, watchId := some watchId }
+        let retry : Item := Item.ofDeferred ctx (fun ctx' => acquireSemStep core k ctx')
+        let waiter : SemWaiter :=
+          { retry := retry, token := ctx.cancel, watchId := watchId }
         let attached ← Native.semAttachNode core node waiter
         if attached == 0 then
           Cancel.unwatch ctx.cancel watchId
-          abandonJoin j
           semCancelAndDropNode core node
         else
           Native.semLock core
@@ -461,30 +479,31 @@ private partial def acquireSemStep (core : Native.SemCore)
           Native.semUnlock core
           if cancelled then
             Cancel.unwatch ctx.cancel watchId
-            abandonJoin j
             semCancelAndDropNode core node
           else if parked == 2 then
             Cancel.unwatch ctx.cancel watchId
-            abandonJoin j
             semCancelAndDropNode core node
             k () ctx
           else if parked == 0 then
             pure ()
           else
             Cancel.unwatch ctx.cancel watchId
-            abandonJoin j
             semCancelAndDropNode core node
 
 /-- Take a permit if one is available, in one native call. -/
 private def semTryAcquireCore (core : Native.SemCore) : IO Bool := do
   return (← Native.semTryAcquire core) == 1
 
-/-- **Return a permit, and wake the whole waiter list as a hint.** The native call takes and clears the
-waiter list in one transaction and returns this call's own detached batch; each woken waiter re-checks the
-count and a cancelled waiter consumes nothing. `push` is the releasing step's own route. -/
+/-- **Return a permit and deliver the whole waiter list as a hint.** The native call takes and clears the
+waiter list in one transaction and returns this call's own detached batch; each taken waiter's cancellation
+watch is retired and its prebuilt retry item delivered on `push`, outside the native lock. A woken waiter
+re-checks the count, and a cancelled waiter's retry is skipped, so the wake transfers no permit. `push` is the
+releasing step's own route. -/
 private def semReleaseCore (core : Native.SemCore) (push : Item → BaseIO Unit) : IO Unit := do
   let ws ← Native.semRelease core
-  wakeAll none push ws
+  for w in ws do
+    Cancel.unwatch w.token w.watchId
+    push w.retry
 
 namespace Semaphore
 
