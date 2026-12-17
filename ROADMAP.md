@@ -334,6 +334,28 @@ and no automated benchmark cadence is introduced.
         "recommendation names the follow-up in #185/#188 or the drop reason"
       ],
       "commit": "perf: evaluate a direct-machine fast path"
+    },
+    {
+      "id": "B222",
+      "title": "Fixed-worker 0.22 performance rerun and v0.21 baseline comparison (#222)",
+      "outcome": "A quiet fixed worker of the B219 class records paired v0.21 base (0ec0edb) and 0.22 head 0.22 performance measurements in bench/results and docs/PERFORMANCE.md §14.9: handoff-dispatch, handoff-matrix, native-sync public/C-direct, machine-fastpath async/cps/direct and pinnedPrivateBench --measure, with a campaign sidecar naming commit/device/load/pinning/commands and explicit no-cross-machine-ratio limits; local guanyin rows remain marked local/indicative and no PMU/separate-host claim is made unless run.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/results",
+        "docs/PERFORMANCE.md"
+      ],
+      "overlap": "advisory",
+      "order": 4,
+      "overlapNote": "Benchmark records and performance docs only; shares docs/PERFORMANCE.md with earlier benchmark records under advisory overlap.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "same-worker paired base/head rows and a B219 0ec0edb fixed-worker reference comparison with explicit no-cross-machine-ratio limits",
+        "records exist for W219 native-sync/handoff, S220 machine-fastpath, and P125 pinned-lane measurement",
+        "campaign sidecar names worker, zone, shape, commit, load, pinning, commands and limits",
+        "worker deleted after the campaign and no automated cadence added"
+      ],
+      "commit": "bench: record fixed-worker 0.22 performance rerun"
     }
   ]
 }
