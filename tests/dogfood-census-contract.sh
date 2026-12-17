@@ -3,6 +3,8 @@
 # DC1 — the internal CPS census count matches the pinned values. See tests/dogfood-census-contract.md.
 # DC2 — the retired pinned-selection symbols and contract tokens are absent, and the retirement reason is
 #       recorded in the TCP client contract page. See tests/dogfood-census-contract.md.
+# DC3 — the migrated TcpClient programs carry authored machine-form declarations, their plain-def forms are
+#       absent, and the retained per-file marker arm equals its pinned values. See tests/dogfood-census-contract.md.
 #
 # A pure text scan over LeanIn/Exe/*.lean, LeanIn/Test/*.lean, tests/*.lean and tests/*.sh under LC_ALL=C.
 # Four per-marker line counts (grep -c, summed):
@@ -14,11 +16,12 @@
 # Usage, from the repository root:
 #   nix develop -c bash tests/dogfood-census-contract.sh DC1
 #   nix develop -c bash tests/dogfood-census-contract.sh DC2
+#   nix develop -c bash tests/dogfood-census-contract.sh DC3
 #
-# Exit 0 when every pinned value, absence assertion, retirement-content check and affirmative control holds;
-# exit 1 when the selected scenario's own Then fails (a divergence is reported with the marker class, needle,
-# pattern or missing content, found vs expected); exit 2 on a setup failure (unknown usage, a missing or empty
-# scope glob family, a missing scan file, or a detector read error).
+# Exit 0 when every pinned value, declaration-form assertion, absence assertion, retirement-content check and
+# affirmative control holds; exit 1 when the selected scenario's own Then fails (a divergence is reported with
+# the marker class, needle, name, pattern or missing content, found vs expected); exit 2 on a setup failure
+# (unknown usage, a missing or empty scope glob family, a missing scan file, or a detector read error).
 
 set -uo pipefail
 export LC_ALL=C
@@ -47,9 +50,9 @@ assertion_failed() {
 
 scenario="${1:-}"
 case "$scenario" in
-  DC1|DC2) ;;
+  DC1|DC2|DC3) ;;
   *)
-    setup_error "usage: $0 DC1|DC2"
+    setup_error "usage: $0 DC1|DC2|DC3"
     ;;
 esac
 
@@ -244,6 +247,215 @@ if [ "$scenario" = DC2 ]; then
   fi
 
   printf 'dc2 ok: LeanIn/**/*.lean absence 0/0; contract-script absence 0; retirement reason recorded; controls hold\n'
+  exit 0
+fi
+
+if [ "$scenario" = DC3 ]; then
+  # DC3 — migrated TcpClient machine-form declarations, plain-def absence, and per-file marker arm.
+  # Marker patterns, declaration patterns and synthetic strings are assembled from split fragments so this
+  # fixture's own bytes carry none of the scanned patterns contiguously.
+  m1_pat="$(printf '\342\237\250')fun"
+  m2_pat="$(printf '\\.')step "
+  m3a_pat=': (LeanIn\.)?Task\.EAsync'
+  m3b_pat=': (LeanIn\.)?Task\.Async'
+
+  dc3_target="LeanIn/Exe/TcpClient.lean"
+  dc3_control="LeanIn/Test/Control.lean"
+  dc3_echo="LeanIn/Exe/DefuncEcho.lean"
+  for file in "$dc3_target" "$dc3_control" "$dc3_echo"; do
+    [ -r "$file" ] || setup_error "DC3 scan file is missing or unreadable: $file"
+  done
+
+  dc3_names=(exchange v6Program hostProgram reportConnect refusedProgram deadlineProgram closeSerialProgram)
+
+  dc3_scan() { # <extended:0|1> <pattern> <file>; sets dc3_out and dc3_status
+    local ext="$1" pat="$2" file="$3"
+    if [ "$ext" = 1 ]; then
+      dc3_out="$(grep -nHE -e "$pat" -- "$file")"
+    else
+      dc3_out="$(grep -nH -e "$pat" -- "$file")"
+    fi
+    dc3_status=$?
+  }
+
+  dc3_count_lines() { # <string>
+    if [ -z "$1" ]; then
+      printf '0'
+    else
+      printf '%s\n' "$1" | wc -l | tr -d ' '
+    fi
+  }
+
+  dc3_hit_lines() { # <string>
+    if [ -n "$1" ]; then
+      printf '%s\n' "$1" | cut -d: -f1,2
+    fi
+  }
+
+  dc3_marker_count() { # <extended:0|1> <pattern> <file>; sets dc3_marker_out/dc3_marker_status
+    local ext="$1" pat="$2" file="$3"
+    if [ "$ext" = 1 ]; then
+      dc3_marker_out="$(grep -cE -e "$pat" -- "$file")"
+    else
+      dc3_marker_out="$(grep -c -e "$pat" -- "$file")"
+    fi
+    dc3_marker_status=$?
+  }
+
+  dc3_require_marker_read() { # <label> <value> <status>
+    if [ "$3" -gt 1 ]; then
+      setup_error "DC3 detector failed to read $1 (grep status $3)"
+    fi
+    case "$2" in
+      '' | *[!0-9]*)
+        setup_error "DC3 detector returned a non-numeric count for $1: '$2'"
+        ;;
+    esac
+  }
+
+  dc3_synth_matches() { # <extended:0|1> <pattern> <text>
+    local ext="$1" pat="$2" text="$3"
+    if [ "$ext" = 1 ]; then
+      grep -qE -e "$pat" <<< "$text"
+    else
+      grep -q -e "$pat" <<< "$text"
+    fi
+  }
+
+  dc3_require_hit() { # <label> <extended:0|1> <pattern> <text>
+    if ! dc3_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC3 detector-validity control failed: $1 was not flagged"
+    fi
+  }
+
+  dc3_require_nohit() { # <label> <extended:0|1> <pattern> <text>
+    if dc3_synth_matches "$2" "$3" "$4"; then
+      setup_error "DC3 detector-validity control failed: $1 was flagged"
+    fi
+  }
+
+  # --- Same-run affirmative and synthetic detector-validity controls, before assertions -----------------
+  pat_async_control="^private[[:space:]]+async[[:space:]]+def[[:space:]]+miTwoWrapperHost([^A-Za-z0-9_]|\$)"
+  dc3_scan 1 "$pat_async_control" "$dc3_control"
+  if [ "$dc3_status" -gt 1 ]; then
+    setup_error "DC3 affirmative control detector failed to read $dc3_control (grep status $dc3_status)"
+  fi
+  ctrl_async_count="$(dc3_count_lines "$dc3_out")"
+  if [ "$ctrl_async_count" -lt 1 ]; then
+    setup_error "DC3 affirmative control failed: async-def detector found no miTwoWrapperHost hit in $dc3_control"
+  fi
+
+  pat_plain_control="^private[[:space:]]+def[[:space:]]+runTyped([^A-Za-z0-9_]|\$)"
+  dc3_scan 1 "$pat_plain_control" "$dc3_target"
+  if [ "$dc3_status" -gt 1 ]; then
+    setup_error "DC3 affirmative control detector failed to read $dc3_target (grep status $dc3_status)"
+  fi
+  ctrl_plain_count="$(dc3_count_lines "$dc3_out")"
+  if [ "$ctrl_plain_count" -lt 1 ]; then
+    setup_error "DC3 affirmative control failed: plain-def detector found no runTyped hit in $dc3_target"
+  fi
+
+  dc3_marker_count 0 "$m1_pat" "$dc3_control"
+  dc3_require_marker_read "$dc3_control M1" "$dc3_marker_out" "$dc3_marker_status"
+  if [ "$dc3_marker_out" != 48 ]; then
+    setup_error "DC3 marker affirmative control failed: $dc3_control M1 found=$dc3_marker_out expected=48"
+  fi
+
+  echo_line="$(sed -n '113p' "$dc3_echo")"
+  if ! grep -qE -e "$m3a_pat" <<< "$echo_line" || ! grep -qF -e 'cpsEcho' <<< "$echo_line"; then
+    setup_error "DC3 marker affirmative control failed: $dc3_echo:113 does not match M3a and name cpsEcho"
+  fi
+
+  syn_m1_hit="let f := ""$(printf '\342\237\250')fun"" x => x"
+  syn_m1_benign="fun ""k ctx =>"
+  syn_m2_hit="a.st""ep k ctx"
+  syn_m2_benign="a.st""epX k ctx"
+  syn_m3a_hit="let x : ""LeanIn.Ta""sk.EAs""ync IO.Error Unit"
+  syn_m3a_benign="let x : Ex""cept LeanIn.Net.Error Unit"
+  syn_m3b_hit="let x : ""LeanIn.Ta""sk.As""ync Unit"
+  syn_m3b_benign="async de""f x"
+  syn_async_exchange="private ""async def ""exchange (u : Unit)"
+  syn_plain_exchange="private ""def exchange (label : String)"
+  syn_async_exchange_bare="private ""async def ""exchange"
+  syn_m3a_def="private de""f x : ""LeanIn.Ta""sk.EAs""ync"
+
+  syn_async_exchange_pat="^private[[:space:]]+async[[:space:]]+def[[:space:]]+exchange([^A-Za-z0-9_]|\$)"
+  syn_plain_exchange_pat="^private[[:space:]]+def[[:space:]]+exchange([^A-Za-z0-9_]|\$)"
+
+  dc3_require_hit "synthetic M1 near-miss" 0 "$m1_pat" "$syn_m1_hit"
+  dc3_require_nohit "synthetic M1 benign" 0 "$m1_pat" "$syn_m1_benign"
+  dc3_require_hit "synthetic M2 near-miss" 1 "$m2_pat" "$syn_m2_hit"
+  dc3_require_nohit "synthetic M2 benign" 1 "$m2_pat" "$syn_m2_benign"
+  dc3_require_hit "synthetic M3a near-miss" 1 "$m3a_pat" "$syn_m3a_hit"
+  dc3_require_nohit "synthetic M3a benign" 1 "$m3a_pat" "$syn_m3a_benign"
+  dc3_require_hit "synthetic M3b near-miss" 1 "$m3b_pat" "$syn_m3b_hit"
+  dc3_require_nohit "synthetic M3b benign" 1 "$m3b_pat" "$syn_m3b_benign"
+  dc3_require_hit "synthetic async declaration" 1 "$syn_async_exchange_pat" "$syn_async_exchange"
+  dc3_require_nohit "synthetic async detector on plain declaration" 1 "$syn_async_exchange_pat" "$syn_plain_exchange"
+  dc3_require_hit "synthetic plain declaration" 1 "$syn_plain_exchange_pat" "$syn_plain_exchange"
+  dc3_require_nohit "synthetic plain detector on async declaration" 1 "$syn_plain_exchange_pat" "$syn_async_exchange_bare"
+  dc3_require_hit "synthetic M3a declaration" 1 "$m3a_pat" "$syn_m3a_def"
+  dc3_require_nohit "synthetic benign typed declaration" 1 "$m3a_pat" "$syn_m3a_benign"
+
+  # --- DC3 Then assertions: machine declarations, plain-def absence, retained marker arm ----------------
+  failures=()
+
+  for name in "${dc3_names[@]}"; do
+    pat_async="^private[[:space:]]+async[[:space:]]+def[[:space:]]+${name}([^A-Za-z0-9_]|\$)"
+    dc3_scan 1 "$pat_async" "$dc3_target"
+    if [ "$dc3_status" -gt 1 ]; then
+      setup_error "DC3 detector failed to read $dc3_target (grep status $dc3_status)"
+    fi
+    found="$(dc3_count_lines "$dc3_out")"
+    if [ "$found" != 1 ]; then
+      failures+=("assertion 1: name=$name found=$found expected=1")
+      while IFS= read -r hit; do
+        [ -n "$hit" ] && failures+=("  hit: $hit")
+      done <<< "$(dc3_hit_lines "$dc3_out")"
+    fi
+  done
+
+  for name in "${dc3_names[@]}"; do
+    pat_plain="^private[[:space:]]+def[[:space:]]+${name}([^A-Za-z0-9_]|\$)"
+    dc3_scan 1 "$pat_plain" "$dc3_target"
+    if [ "$dc3_status" -gt 1 ]; then
+      setup_error "DC3 detector failed to read $dc3_target (grep status $dc3_status)"
+    fi
+    found="$(dc3_count_lines "$dc3_out")"
+    if [ "$found" != 0 ]; then
+      failures+=("assertion 2: name=$name found=$found expected=0")
+      while IFS= read -r hit; do
+        [ -n "$hit" ] && failures+=("  hit: $hit")
+      done <<< "$(dc3_hit_lines "$dc3_out")"
+    fi
+  done
+
+  dc3_marker_count 0 "$m1_pat" "$dc3_target"
+  dc3_require_marker_read "$dc3_target M1" "$dc3_marker_out" "$dc3_marker_status"
+  if [ "$dc3_marker_out" != 7 ]; then
+    failures+=("assertion 3: $dc3_target marker M1: found=$dc3_marker_out expected=7")
+  fi
+  dc3_marker_count 1 "$m2_pat" "$dc3_target"
+  dc3_require_marker_read "$dc3_target M2" "$dc3_marker_out" "$dc3_marker_status"
+  if [ "$dc3_marker_out" != 5 ]; then
+    failures+=("assertion 3: $dc3_target marker M2: found=$dc3_marker_out expected=5")
+  fi
+  dc3_marker_count 1 "$m3a_pat" "$dc3_target"
+  dc3_require_marker_read "$dc3_target M3a" "$dc3_marker_out" "$dc3_marker_status"
+  if [ "$dc3_marker_out" != 8 ]; then
+    failures+=("assertion 3: $dc3_target marker M3a: found=$dc3_marker_out expected=8")
+  fi
+  dc3_marker_count 1 "$m3b_pat" "$dc3_target"
+  dc3_require_marker_read "$dc3_target M3b" "$dc3_marker_out" "$dc3_marker_status"
+  if [ "$dc3_marker_out" != 4 ]; then
+    failures+=("assertion 3: $dc3_target marker M3b: found=$dc3_marker_out expected=4")
+  fi
+
+  if [ "${#failures[@]}" -ne 0 ]; then
+    assertion_failed "${failures[@]}"
+  fi
+
+  printf 'dc3 ok: TcpClient machine declarations 7/7, plain-def absence 7/7, marker arm 7/5/8/4; controls hold\n'
   exit 0
 fi
 

@@ -42,6 +42,21 @@ The retirement of `Pinned.race2`, the `pinnedrace2` mode and scenario `PRS2` re-
 
 Only `LeanIn/Exe/TcpClient.lean` removes a marker line: M3a −1, the deleted private `pinnedOwnerAsync` declaration (`:471` before deletion), which was race2-only. The deleted `runPinnedRace2` and its helpers carried no other census markers, `tests/tcp-client-contract.sh` loses no marker lines (the PRS2 detector/self-test/fixture carry none, and its PB helpers at `:428`/`:431`/`:433` are retained), and `tests/dogfood-census-contract.sh` carries 0/0/0/0 before and after this edit. Measured on 2026-12-17.
 
+### Re-pin (2026-12-17) — migrated TcpClient mode programs
+
+The migration of the bounded, unpinned `TcpClient` programs (`exchange`, `reportConnect`, and the inner
+programs of the `v6`, `host`, `refused`, `deadline` and `closeserial` modes) to compiled `async def` machines
+re-measured the four totals on 2026-12-17 against `LeanIn/Exe/TcpClient.lean` on the working tree based at
+`3f65d846ef6edd1786c20e7823831bdb1f434d84` (uncommitted at measurement time: `LeanIn/Exe/TcpClient.lean`
+and this census edit). Old → new values: M1 142 → 142, M2 134 → 134, M3a 521 → 521, M3b 261 → 261,
+sum 1058 → 1058. No pinned value or pinned script total changes. The four marker counts in
+`LeanIn/Exe/TcpClient.lean` itself are 7/5/8/4 before and after the edit: the migrated declarations keep
+the existing CPS adapters and resident programs in place, and the new `async def` machine declarations and
+typed state bindings carry none of the four markers. Affirmative needles (a)–(d), the ported-file arms and
+the known non-source M2 lines are unchanged and still hold, and `tests/dogfood-census-contract.sh` carries
+0/0/0/0 before and after this edit. Measured on 2026-12-17; `DC1` exited 0 with
+`M1=142 M2=134 M3a=521 M3b=261`.
+
 ### Re-pin (2026-12-17) — machine-await contract additions
 
 The pinned-body machine-await contract addition re-pinned the M1, M3a and M3b totals on 2026-12-17, measured
@@ -387,17 +402,18 @@ The expected totals, ported-file arms and needle counts are contract values, not
 ```sh
 nix develop -c bash tests/dogfood-census-contract.sh DC1
 nix develop -c bash tests/dogfood-census-contract.sh DC2
+nix develop -c bash tests/dogfood-census-contract.sh DC3
 ```
 
-`DC1` pins the census totals, ported-file arms and affirmative needles. `DC2` asserts that the retired pinned-selection symbols and contract tokens are absent and that the retirement reason is recorded in the TCP client contract page, gated by same-run affirmative and synthetic detector-validity controls.
+`DC1` pins the census totals, ported-file arms and affirmative needles. `DC2` asserts that the retired pinned-selection symbols and contract tokens are absent and that the retirement reason is recorded in the TCP client contract page, gated by same-run affirmative and synthetic detector-validity controls. `DC3` asserts that the migrated `TcpClient` programs carry authored `private async def` machine declarations, that their old plain `private def` declarations are absent, and that the retained per-file marker arm remains pinned, gated by same-run affirmative and synthetic detector-validity controls.
 
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
-| 0 | DC1: every total, ported-file arm and affirmative needle matches its pinned value. DC2: every absence assertion, retirement-content check and control holds |
-| 1 | the selected scenario's own Then failed: for DC1 a marker total, ported-file arm or needle count diverged from its pinned value, reported as a message naming the marker class (or needle) with the found and expected values; for DC2 an absence hit or missing required retirement-reason content, reported with the failed pattern, found count and offending `path:line` or missing content |
-| 2 | setup failure: usage other than `DC1` or `DC2`, a missing or empty scope glob family, a missing or unreadable scan file, the detector itself failing to read a file, or a DC2 affirmative or synthetic detector-validity control failure |
+| 0 | DC1: every total, ported-file arm and affirmative needle matches its pinned value. DC2: every absence assertion, retirement-content check and control holds. DC3: all seven machine declarations exist once, all seven plain-def forms are absent, the per-file marker arm equals 7/5/8/4, and all controls hold |
+| 1 | the selected scenario's own Then failed: for DC1 a marker total, ported-file arm or needle count diverged from its pinned value, reported as a message naming the marker class (or needle) with the found and expected values; for DC2 an absence hit or missing required retirement-reason content, reported with the failed pattern, found count and offending `path:line` or missing content; for DC3 a declaration-form or plain-def absence mismatch or marker-arm divergence, reported with the name, marker class, found and expected values and any matching `path:line` |
+| 2 | setup failure: usage other than `DC1`, `DC2` or `DC3`, a missing or empty scope glob family, a missing or unreadable scan file, the detector itself failing to read a file, or a DC2/DC3 affirmative or synthetic detector-validity control failure |
 
 Exit 1 is the scenario's own assertion failure; exit 2 is never a check result.
 
@@ -452,3 +468,46 @@ The fixture exits 0 only when assertions 1–4 all hold. Assertion failures are 
 - **Case-sensitive line scan.** Each absence assertion is a case-sensitive ERE line count under `LC_ALL=C`; the word-boundary pattern deliberately matches neither the benign `trace2_unowned_failure_adoption_witness` nor the uppercase `runPinnedRace2` (the separate deleted-names pattern covers that name), and a line matching a pattern counts once.
 - **Fixture hygiene.** `tests/dogfood-census-contract.sh` is inside DC1's `tests/*.sh` scan scope; its DC2 patterns, tokens and synthetic near-miss strings are assembled from split quoted fragments so the script's own bytes carry none of them contiguously and contribute 0/0/0/0 to the DC1 markers.
 - **Affirmative control.** The same-run positive symbol controls and synthetic near-miss controls gate the absence readings, so a broken or empty detector exits 2 rather than passing by finding nothing.
+
+---
+
+## DC3 — the migrated TcpClient programs carry machine-form declarations
+
+**Actor.** The fixture script `tests/dogfood-census-contract.sh` invoked as scenario `DC3`, reading the repository source tree.
+
+**Boundary.** One invocation of `nix develop -c bash tests/dogfood-census-contract.sh DC3` from the repository root under `LC_ALL=C`. The scenario is a pure text scan: it reads repository files, runs no executable, opens no socket, reads no clock, and reaches no network or external system. It reads only `LeanIn/Exe/TcpClient.lean`, `LeanIn/Test/Control.lean`, `LeanIn/Exe/DefuncEcho.lean`, and its own fixture files.
+
+**Given.** The repository tree at the working revision, scanned under `LC_ALL=C` over `LeanIn/Exe/TcpClient.lean` for the migrated name set `exchange`, `v6Program`, `hostProgram`, `reportConnect`, `refusedProgram`, `deadlineProgram` and `closeSerialProgram`, with the four DC1 marker patterns and `grep -c` line-count detector.
+
+**When.** The fixture evaluates the same-run affirmative and synthetic detector-validity controls first, then checks each migrated name's machine-form declaration, each migrated name's plain-def absence, and the per-file marker arm once.
+
+**Then.**
+
+1. **Machine declarations present with authored `private async def` form.** For each name in the seven-name set, the line count matching the case-sensitive ERE `^private[[:space:]]+async[[:space:]]+def[[:space:]]+<name>([^A-Za-z0-9_]|$)` in `LeanIn/Exe/TcpClient.lean` is **exactly 1**. All seven names are evaluated; a mismatch reports the name, found count, expected `1`, and any matching `path:line`.
+2. **Old plain-def declarations for migrated names are absent.** For each name in the seven-name set, the line count matching `^private[[:space:]]+def[[:space:]]+<name>([^A-Za-z0-9_]|$)` in `LeanIn/Exe/TcpClient.lean` is **0**; any hit reports the name, found count, expected `0`, and the matching `path:line`.
+3. **Retained CPS per-file marker arm remains pinned.** Using the same four DC1 marker patterns and `grep -c` line-count detector over `LeanIn/Exe/TcpClient.lean` under `LC_ALL=C`, the counts equal **M1 = 7, M2 = 5, M3a = 8, M3b = 4**. Any divergence names the marker class, found and expected count.
+
+The fixture exits **0** only when assertions 1–3 and all same-run controls hold; exits **1** for any assertion 1–3 failure; exits **2** for usage/setup/read errors or any control failure. Same-run controls, evaluated before the assertions:
+
+- **Async-definition detector positive control.** The same declaration detector over `LeanIn/Test/Control.lean` for `miTwoWrapperHost` must report at least one hit (`private async def miTwoWrapperHost` at `LeanIn/Test/Control.lean:13280`).
+- **Plain-definition detector positive control.** The same plain-def detector over `LeanIn/Exe/TcpClient.lean` for retained `runTyped` must report at least one hit (`private def runTyped` at `LeanIn/Exe/TcpClient.lean:183`).
+- **Marker detector controls for assertion 3.** The four marker patterns are the DC1 patterns, gated in the same run by the existing marker affirmative controls (`LeanIn/Test/Control.lean` M1 = 48 and `LeanIn/Exe/DefuncEcho.lean:113` M3a `cpsEcho`) plus synthetic near-miss controls: an octal-assembled `⟨fun` line is flagged by M1 while `fun k ctx =>` is unflagged; `a.step k ctx` is flagged by M2 while `a.stepX k ctx` is unflagged; `let x : LeanIn.Task.EAsync IO.Error Unit` is flagged by M3a while `Except LeanIn.Net.Error Unit` is unflagged; `let x : LeanIn.Task.Async Unit` is flagged by M3b while `async def x` is unflagged.
+- **Declaration synthetic near-miss controls.** Synthetic `private async def exchange (u : Unit)` is flagged by the async-def detector for `exchange`; `private def exchange (label : String)` is unflagged by the async-def detector and flagged by the plain-def detector for `exchange`; `private async def exchange` is unflagged by the plain-def detector; `private def x : LeanIn.Task.EAsync` is flagged by the M3a marker detector while benign `let x : Except LeanIn.Net.Error Unit` is unflagged. All synthetic strings and marker patterns are assembled from split fragments/`printf` escapes so the fixture's own bytes carry none of the scanned literals contiguously.
+
+**Why.** The machine-migration slice moves the bounded, unpinned `TcpClient` programs to compiled `async def` machines while preserving the retained CPS adapters and resident programs. Pinning both the authored machine declaration form and the absent plain-def form makes the migration durable and localizes any later reversion, while the per-file marker arm keeps the retained residue from drifting silently.
+
+**Mock/fake shape.** None. Pure text scan over repository files; synthetic near-miss inputs are in-memory shell strings; no executable under test, no socket, no network, no live clock.
+
+**Reachability — Classification: `red`.**
+
+**Base observation.** At base `236d214f32ff0eb432106a4fd5a706d10918a521`, `LeanIn/Exe/TcpClient.lean` has plain `private def exchange` and `private def reportConnect` declarations (with `LeanIn.Task.EAsync` on the following signature line), and the `v6`, `host`, `refused`, `deadline` and `closeserial` mode programs are unnamed inline `do` bodies inside their `run*` wrappers. None of the seven names is declared `private async def`, and the plain-def detector finds `private def exchange` and `private def reportConnect`. At this base the per-file marker counts are M1 = 7, M2 = 5, M3a = 9, M3b = 4: the ninth M3a line is the race2-only `pinnedOwnerAsync` declaration that Slice 1 removes, so assertion 3 also diverges at base (found M3a = 9, expected 8). At pre-slice `3f65d846ef6edd1786c20e7823831bdb1f434d84` the counts are 7/5/8/4 and assertion 3 holds while assertions 1–2 remain red. The same-run controls hold at base (`private async def miTwoWrapperHost` in `LeanIn/Test/Control.lean`, `private def runTyped` in `LeanIn/Exe/TcpClient.lean`, and the marker controls).
+
+**Expected own-Then failure.** Running DC3 against an isolated copy of base `236d214f32ff0eb432106a4fd5a706d10918a521` with only these contract bytes added exits **1** from DC3's own assertions: assertion 1 reports `found=0 expected=1` for all seven names, assertion 2 reports `found=1 expected=0` for `exchange` and `reportConnect` with the offending `path:line`, and assertion 3 reports marker M3a `found=9 expected=8` (the Slice 1 race2-retirement line removal is not present at base). At the Slice 2 pre-slice revision `3f65d846ef6edd1786c20e7823831bdb1f434d84`, assertion 3 holds at 7/5/8/4 and assertions 1–2 fail the same way. A setup error (exit 2), a skip, a missing file, or a failure before these assertions is not a valid red.
+
+**Limits.**
+
+- **Pure text scan.** No executable under test, no socket, no external system, no live clock and no network is reached.
+- **Authored declaration form.** Assertions 1–2 are line-anchored case-sensitive EREs over `LeanIn/Exe/TcpClient.lean`; a declaration split across lines, indented, or written with a different modifier is not counted as the authored `private async def` form.
+- **Retained residue arm.** Assertion 3 pins only the four marker line classes over `LeanIn/Exe/TcpClient.lean`; it does not re-derive semantic residue classification, which stays in the census reasons section.
+- **Fixture hygiene.** `tests/dogfood-census-contract.sh` is inside DC1's `tests/*.sh` scan scope; its DC3 marker patterns, declarations and synthetic near-miss strings are assembled from split fragments/`printf` escapes so the script's own bytes carry none of the scanned literals contiguously and contribute 0/0/0/0 to the DC1 markers.
+- **Affirmative control.** The same-run declaration, marker and synthetic near-miss controls gate the assertions, so a broken or empty detector exits 2 rather than passing by finding nothing.

@@ -193,46 +193,125 @@ private def runTyped (prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit) : IO UInt
 private def ipv6Loopback (port : UInt16) : Std.Net.SocketAddress :=
   .v6 ⟨Std.Net.IPv6Addr.ofParts 0 0 0 0 0 0 0 1, port⟩
 
+/-- Run a compiled mode machine with the executor's inject as its push, reporting a typed failure as
+`tcpClient|error=`. -/
+private def runMachine
+    (build : (LeanIn.Task.Item → BaseIO Unit) →
+      LeanIn.Task.EAsync IO.Error (Except LeanIn.Net.Error Unit)) : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let outcome : Except IO.Error (Except LeanIn.Net.Error Unit) ←
+    Runtime.run e (build (Runtime.sharedPush e))
+  Runtime.Io.stop
+  match outcome with
+  | .ok (.ok ()) => return 0
+  | .ok (.error err) =>
+      IO.eprintln s!"tcpClient|error={modeErrorName err}"
+      return 1
+  | .error err =>
+      IO.eprintln s!"tcpClient|error={modeErrorName (.io (toString err))}"
+      return 1
+
 /-- Send one message and print the echo. Used by the `v6` and `host` modes after their own connect. -/
-private def exchange (label : String) (c : LeanIn.Net.Tcp.Client) (message : String) :
-    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
-  toNet (LeanIn.Net.Tcp.send c message.toUTF8)
-  match ← toNet (LeanIn.Net.Tcp.recv c 4096 none) with
-  | some bytes =>
-      ioNet (IO.println s!"tcpClient|{label}|sent={message.toUTF8.size}|received={String.fromUTF8! bytes}")
-      toNet (LeanIn.Net.Tcp.close c)
-  | none => throw (.io "tcpClient: EOF instead of an echo")
+private async def exchange (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (label : String) (c : LeanIn.Net.Tcp.Client) (message : String) :
+    Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let sent : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (toNet (LeanIn.Net.Tcp.send c message.toUTF8)))
+  match sent with
+  | .error err => return .error err
+  | .ok () =>
+      let received : Except LeanIn.Net.Error (Option ByteArray) :=
+        await (LeanIn.Async.awaitOp push (toNet (LeanIn.Net.Tcp.recv c 4096 none)))
+      match received with
+      | .error err => return .error err
+      | .ok none => return .error (.io "tcpClient: EOF instead of an echo")
+      | .ok (some bytes) =>
+          let data : ByteArray := bytes
+          await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+            (IO.println s!"tcpClient|{label}|sent={message.toUTF8.size}|received={String.fromUTF8! data}")))
+          let closed : Except LeanIn.Net.Error Unit :=
+            await (LeanIn.Async.awaitOp push (toNet (LeanIn.Net.Tcp.close c)))
+          return closed
+
+/-- The `v6` mode machine: connect over IPv6 loopback, then exchange one message. -/
+private async def v6Program (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (port : UInt16) (message : String) : Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let connected : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.Tcp.connectAddr (ipv6Loopback port)))
+  match connected with
+  | .error err => return .error err
+  | .ok c =>
+      let client : LeanIn.Net.Tcp.Client := c
+      let exchanged : Except LeanIn.Net.Error Unit :=
+        await (exchange.run () push "v6" client message)
+      return exchanged
+
+/-- The `host` mode machine: connect by name, then exchange one message. -/
+private async def hostProgram (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (host : String) (port : UInt16) (message : String) : Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let connected : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.Tcp.connectHost host port))
+  match connected with
+  | .error err => return .error err
+  | .ok c =>
+      let client : LeanIn.Net.Tcp.Client := c
+      let exchanged : Except LeanIn.Net.Error Unit :=
+        await (exchange.run () push s!"host={host}" client message)
+      return exchanged
 
 private def runV6 (port : UInt16) (message : String) : IO UInt32 :=
-  runTyped do
-    let c ← LeanIn.Net.Tcp.connectAddr (ipv6Loopback port)
-    exchange "v6" c message
+  runMachine fun push => v6Program () push port message
 
 private def runHost (host : String) (port : UInt16) (message : String) : IO UInt32 :=
-  runTyped do
-    let c ← LeanIn.Net.Tcp.connectHost host port
-    exchange s!"host={host}" c message
+  runMachine fun push => hostProgram () push host port message
 
 /-- Report which typed failure a connect produced, without deciding here whether it is the expected one. -/
-private def reportConnect (result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client) :
-    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+private async def reportConnect (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client) :
+    Except LeanIn.Net.Error Unit := do
+  let _unused := u
   match result with
   | .ok c =>
-      ioNet (IO.println "tcpClient|connectError=none")
-      toNet (LeanIn.Net.Tcp.close c)
+      let client : LeanIn.Net.Tcp.Client := c
+      await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+        (IO.println "tcpClient|connectError=none")))
+      let closed : Except LeanIn.Net.Error Unit :=
+        await (LeanIn.Async.awaitOp push (toNet (LeanIn.Net.Tcp.close client)))
+      return closed
   | .error err =>
-      ioNet (IO.println s!"tcpClient|connectError={modeErrorName err}")
+      await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+        (IO.println s!"tcpClient|connectError={modeErrorName err}")))
+      return .ok ()
+
+/-- The `refused` mode machine: attempt the loopback connect and report its typed result. -/
+private async def refusedProgram (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (port : UInt16) : Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)))
+  let reported : Except LeanIn.Net.Error Unit :=
+    await (reportConnect.run () push result)
+  return reported
+
+/-- The `deadline` mode machine: attempt the bounded host connect and report its typed result. -/
+private async def deadlineProgram (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (host : String) (port : UInt16) (ms : Nat) : Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.Tcp.connectHost host port
+      (Std.Time.Millisecond.Offset.ofNat ms)))
+  let reported : Except LeanIn.Net.Error Unit :=
+    await (reportConnect.run () push result)
+  return reported
 
 private def runRefused (port : UInt16) : IO UInt32 :=
-  runTyped do
-    let result ← captureNet (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port))
-    reportConnect result
+  runMachine fun push => refusedProgram () push port
 
 private def runDeadline (host : String) (port : UInt16) (ms : Nat) : IO UInt32 :=
-  runTyped do
-    let result ← captureNet (LeanIn.Net.Tcp.connectHost host port
-      (Std.Time.Millisecond.Offset.ofNat ms))
-    reportConnect result
+  runMachine fun push => deadlineProgram () push host port ms
 
 /-- Pinned hostname connect with one owner carrier: worker 0 owns the handle and runs the echo exchange and the
 owner control; an attempt fired for worker 1 refuses with the owner error without damaging the connection. -/
@@ -1407,23 +1486,38 @@ private def runCloseSaturated (port : UInt16) : IO UInt32 :=
     ioNet (IO.println s!"tcpClient|close-failure|closeError={closeName}|closeRetry={retryName}|closeAttempts={attempts}|readerJoined=yes|abortedRead={abortedText}")
 
 /-- Two closes start before either can finish; the second joins the first attempt. -/
+private async def closeSerialProgram (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (port : UInt16) : Except LeanIn.Net.Error Unit := do
+  let _unused := u
+  let connected : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)))
+  match connected with
+  | .error err => return .error err
+  | .ok c =>
+      let client : LeanIn.Net.Tcp.Client := c
+      let h1 : LeanIn.Task.Task (Except IO.Error Unit) :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close client)))
+      let h2 : LeanIn.Task.Task (Except IO.Error Unit) :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close client)))
+      let h3 : LeanIn.Task.Task (Except IO.Error Unit) :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close client)))
+      let r1 : Except IO.Error Unit :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await h1))
+      let r2 : Except IO.Error Unit :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await h2))
+      let r3 : Except IO.Error Unit :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await h3))
+      let name1 : String := match r1 with | .ok () => "ok" | .error _ => "error"
+      let name2 : String := match r2 with | .ok () => "ok" | .error _ => "error"
+      let name3 : String := match r3 with | .ok () => "ok" | .error _ => "error"
+      let joined : Nat :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (LeanIn.Net.Tcp.closeJoins client)))
+      await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+        (IO.println s!"tcpClient|close-serial|closeA={name1}|closeB={name2}|closeC={name3}|joined={joined}")))
+      return .ok ()
+
 private def runCloseSerial (port : UInt16) : IO UInt32 :=
-  runTyped do
-    let c ← LeanIn.Net.Tcp.connectAddr (Runtime.loopback port)
-    let h1 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
-    let h2 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
-    let h3 ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (LeanIn.Net.Tcp.close c))
-    let r1 ← LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h1))
-    let r2 ← LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h2))
-    let r3 ← LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Async.await (show LeanIn.Task.Task (Except IO.Error Unit) from h3))
-    let name1 := match r1 with | .ok () => "ok" | .error _ => "error"
-    let name2 := match r2 with | .ok () => "ok" | .error _ => "error"
-    let name3 := match r3 with | .ok () => "ok" | .error _ => "error"
-    let joined ← ioNet (LeanIn.Net.Tcp.closeJoins c)
-    ioNet (IO.println s!"tcpClient|close-serial|closeA={name1}|closeB={name2}|closeC={name3}|joined={joined}")
+  runMachine fun push => closeSerialProgram () push port
 
 private def runClose (port : UInt16) : IO UInt32 :=
   runTyped do
