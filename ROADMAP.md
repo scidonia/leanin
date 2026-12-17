@@ -216,9 +216,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/decisions.md",
         "docs/releases"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 1,
-      "overlapNote": "Shared compiler/doc surfaces with the later platform items; F205 is already in progress on wi/205-bracket.",
+      "overlapNote": "Compiler-owned files stay exclusive; docs/interface.md may be edited alongside C212 under advisory overlap and merged by the conductor. F205 is already in progress on wi/205-bracket.",
       "profile": "Assurance",
       "workflow": "build-first",
       "branch": "wi/205-bracket",
@@ -266,8 +266,8 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "tests/"
       ],
       "overlap": "serialize",
-      "order": 3,
-      "overlapNote": "Shares docs/interface.md with F205 and LeanIn/Runtime/Basic.lean, Executor.lean with C212.",
+      "order": 4,
+      "overlapNote": "Shares docs/interface.md with F205 and LeanIn/Runtime/Basic.lean, Executor.lean with C212; follows C212 on the shared runtime files and F207 on LeanIn/Runtime/Io.lean.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -286,11 +286,12 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "LeanIn/Sched/Executor.lean",
         "LeanIn/Runtime/Basic.lean",
         "docs/interface.md",
-        "tests/"
+        "tests/carrier-snapshot-contract.md",
+        "tests/carrier-snapshot-contract.sh"
       ],
-      "overlap": "serialize",
-      "order": 4,
-      "overlapNote": "Shares LeanIn/Runtime/Basic.lean and docs/interface.md with D208.",
+      "overlap": "advisory",
+      "order": 3,
+      "overlapNote": "Runs alongside F207 with disjoint source files; shares docs/interface.md with F205 under advisory overlap and serializes before D208 on Runtime/Basic.lean and Sched/Executor.lean.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
