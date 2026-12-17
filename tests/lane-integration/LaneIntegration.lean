@@ -564,6 +564,14 @@ private def ownerTidOf (c : Runtime.Carriers 256) (worker : Nat) : IO Nat := do
   | some t => pure t
   | none   => throw (IO.userError s!"LI2: carrier {worker} has no owner thread id")
 
+private def stageOwnerTask (e : Runtime.Executor 256) (task : Task.Async Unit) : IO Unit := do
+  let cancel ← Task.Cancel.new
+  let item := Task.Item.ofIndexed (some cancel)
+    (fun i => Runtime.fired cancel e task (fun _ _ => pure ()) i)
+  match ← e.tryPushPinnedRaw 0 item with
+  | .accepted => pure ()
+  | .refused  => throw (IO.userError "LI2 setup: pinned owner task on worker 0 was refused")
+
 private def li2Mode (mode : String) (native : Bool) : IO String := do
   let rec ← Rec.new
   let eDecoy ← Runtime.Executor.newMetered 256 1
@@ -715,7 +723,7 @@ private def li2Mode (mode : String) (native : Bool) : IO String := do
     aIO (rec.put "preDataAfter" (toString dc.toNat))
     aIO (rec.put "preWakeRefused" (toString refused.toNat))
     aIO (Event.signal preDone)
-  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal preOwnerAsync
+  stageOwnerTask e preOwnerAsync
   Event.wait preDone
   rec.put "preOffer" (offerText preOffer)
   rec.put "preArmedBefore" (if preArmedBefore then "1" else "0")
@@ -745,7 +753,7 @@ private def li2Mode (mode : String) (native : Bool) : IO String := do
     aIO (rec.put "armWakeRefused" (toString refused.toNat))
     aIO (rec.put "armArmedAfter" (if armedAfter then "1" else "0"))
     aIO (Event.signal armDone)
-  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal armOwnerAsync
+  stageOwnerTask e armOwnerAsync
   waitUntil do
     let armed ← Mpsc.ownerArmed qArm
     if !armed then pure false
@@ -847,7 +855,7 @@ private def li2Mode (mode : String) (native : Bool) : IO String := do
     aIO (rec.put "drainDrained" (seqText drained))
     aIO (rec.put "drainInFlightAfter" (toString inflight.toNat))
     aIO (Event.signal drainDone)
-  let _ ← Runtime.Spawn.spawn e Runtime.Priority.normal drainOwnerAsync
+  stageOwnerTask e drainOwnerAsync
   waitUntil do return (← Mpsc.ownerArmed qDrain)
   let drainOffer ← Mpsc.tryOffer qDrain (501 : Nat)
   Event.wait drainDone
