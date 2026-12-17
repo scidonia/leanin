@@ -271,6 +271,38 @@ and no automated benchmark cadence is introduced.
           ]
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "R228 repairs the C218 trusted-base register and model anchors; authorize the glossary reader-page correction",
+      "changes": [
+        {
+          "item": "R228",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "docs/design/13-runtime-contract.md",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "docs/design/13-runtime-contract.md",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "docs/decisions.md",
+            "docs/design/00-glossary.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -496,7 +528,8 @@ and no automated benchmark cadence is introduced.
         "tests/lower-layer-contract.sh",
         "docs/primitive-theory.md",
         "docs/proof-strategy.md",
-        "docs/decisions.md"
+        "docs/decisions.md",
+        "docs/design/00-glossary.md"
       ],
       "overlap": "advisory",
       "order": 6,
