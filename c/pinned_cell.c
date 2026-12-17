@@ -7,18 +7,30 @@
    released by a thread the producer never ran on (the owner's take, the explicit destroy on owner exit, or the
    external finalizer for a carrier that never reached owner teardown).
 
-   Two queues, one mutex:
+   Three lists, one mutex:
 
    * the **owner queue** has no lock at all. Only the worker that owns the cell appends to it and takes from it,
-     so the owner's pinned re-enqueue and its empty foreign-queue take are lock-free;
-   * the **foreign queue** is the cross-thread submission path. Its admission check, append, depth accounting and
-     readiness release-store are one critical section of `lock`, and so are the take that drains it and the
-     teardown that detaches it. A producer that is refused consumes its owned reference exactly once and leaves
-     the payload unmarked and unqueued.
+     so the owner's pinned re-enqueue and its owner-queue take are lock-free;
+   * the **foreign inbound queue** is the cross-thread submission path. Its admission check, append, depth
+     accounting and readiness release-store are one critical section of `lock`, and so are the take that detaches
+     it and the teardown that empties it. A producer that is refused consumes its owned reference exactly once and
+     leaves the payload unmarked and unqueued;
+   * the **foreign backlog** is an owner-only list. A take that finds the readiness word set acquires `lock`,
+     detaches the whole inbound list into the backlog in O(1), clears readiness in the same section and releases
+     the lock, then pops one backlog node without the mutex. The backlog is plain owner state, touched only by the
+     owning worker's take and by teardown after quiescence; `depth` includes it.
 
    The readiness word is a native atomic beside the queues: a foreign append publishes it under `lock` after the
-   append, and a take clears it under `lock` when the foreign queue is empty. An owner take therefore reads one
-   atomic and acquires `lock` only when a foreign submission is actually pending.
+   append, and a take clears it under `lock` when it detaches the inbound list. An owner take therefore reads one
+   atomic and acquires `lock` only when a foreign submission is actually pending; later takes pop the backlog with
+   no lock at all.
+
+   Memory ordering: a producer's unlock synchronizes with the owner's later lock acquisition, so everything the
+   producer stored before unlocking (including the `lean_mark_mt` marking, the append and the depth increment) is
+   visible to the owner after the detach; the release store of `ready` and the owner's acquire load order the
+   refill with the clear under `lock`, so a push either lands before the detach and is moved into the backlog, or
+   lands after it and sets `ready` for the next take. `depth` and `taken` are relaxed diagnostic atomics; no
+   `lean_dec` or finalizer runs under `lock`.
 
    The shell finalizer is the fallback for a carrier that never reaches owner teardown (a throwing start hook, an
    unstarted or stopped worker, a work item that throws out of the owner loop). It runs the same lock-protected,
@@ -49,17 +61,23 @@ typedef struct pinned_node {
 } pinned_node;
 
 typedef struct {
-  /* The submission mutex: foreign append, foreign drain, admission and destroy. The owner queue never takes it. */
+  /* The submission mutex: foreign append, inbound foreign detach, admission and teardown. The owner queue and
+     the owner-only backlog never take it. */
   uv_mutex_t lock;
   /* Owner-only FIFO. Touched only by the worker that owns the cell. */
   pinned_node *owner_head;
   pinned_node *owner_tail;
-  /* Foreign submission FIFO, guarded by `lock`. */
+  /* Foreign inbound FIFO, guarded by `lock`. */
   pinned_node *foreign_head;
   pinned_node *foreign_tail;
-  /* Release-published after a foreign append, acquire-read by a take that wants to know whether it must lock.
-     These three are real atomic objects rather than plain words: the owner path and a foreign producer touch
-     `depth` concurrently, and a take reads `ready` without the mutex. */
+  /* Owner-only foreign backlog: the inbound list detached by the owner's take and drained one node per take with
+     no mutex. Plain state, touched only by the owning worker's take and by teardown after quiescence. */
+  pinned_node *foreign_backlog_head;
+  pinned_node *foreign_backlog_tail;
+  /* Release-published after a foreign append, acquire-read by a take that wants to know whether it must lock, and
+     cleared under `lock` when the inbound list is detached. These three are real atomic objects rather than plain
+     words: the owner path and a foreign producer touch `depth` concurrently, and a take reads `ready` without the
+     mutex. */
   _Atomic(uint64_t) ready;
   /* Diagnostic counters read without the payload reader: queued depth and takes so far. */
   _Atomic(uint64_t) depth;
@@ -125,15 +143,20 @@ static lean_object *pinned_node_pop(pinned_node **head, pinned_node **tail) {
   return item;
 }
 
-/* Detach both queues under the caller's lock and return their heads. Releasing the items happens after the
-   unlock, so no `lean_dec` runs inside the critical section. */
-static void pinned_cell_detach_locked(pinned_cell_t *cell, pinned_node **owner, pinned_node **foreign) {
+/* Detach the owner queue, the inbound foreign queue and the owner-only backlog under the caller's lock and
+   return their heads. Releasing the items happens after the unlock, so no `lean_dec` runs inside the critical
+   section. */
+static void pinned_cell_detach_locked(pinned_cell_t *cell, pinned_node **owner, pinned_node **foreign,
+                                      pinned_node **backlog) {
   *owner = cell->owner_head;
   *foreign = cell->foreign_head;
+  *backlog = cell->foreign_backlog_head;
   cell->owner_head = NULL;
   cell->owner_tail = NULL;
   cell->foreign_head = NULL;
   cell->foreign_tail = NULL;
+  cell->foreign_backlog_head = NULL;
+  cell->foreign_backlog_tail = NULL;
   atomic_store_explicit(&cell->ready, 0, memory_order_relaxed);
   atomic_store_explicit(&cell->depth, 0, memory_order_relaxed);
 }
@@ -157,10 +180,12 @@ static void pinned_cell_teardown(pinned_cell_t *cell) {
   cell->closed = 1;
   pinned_node *owner = NULL;
   pinned_node *foreign = NULL;
-  pinned_cell_detach_locked(cell, &owner, &foreign);
+  pinned_node *backlog = NULL;
+  pinned_cell_detach_locked(cell, &owner, &foreign, &backlog);
   uv_mutex_unlock(&cell->lock);
   pinned_cell_release_list(owner);
   pinned_cell_release_list(foreign);
+  pinned_cell_release_list(backlog);
 }
 
 static lean_external_class *g_pinned_cell_class;
@@ -303,35 +328,35 @@ LEAN_EXPORT lean_object *NP_CELL(push_after_close)(b_lean_obj_arg cell_arg, lean
   return lean_box(0);
 }
 
-/* The owner take: the private queue first with no lock, then one readiness read; `lock` is taken only when a
-   foreign submission is pending, and the readiness word is cleared under it when the last one leaves. */
+/* The owner take: the owner FIFO first with no lock, then the owner-only foreign backlog with no lock, then one
+   readiness read. `lock` is taken only when an inbound foreign submission is published: the whole inbound list
+   is detached into the backlog in O(1), the readiness word is cleared in the same section, and one backlog node
+   is popped after the unlock. One item per call; detach changes neither `depth` nor `taken`. */
 LEAN_EXPORT lean_object *NP_CELL(take)(b_lean_obj_arg cell_arg) {
   pinned_cell_t *cell = (pinned_cell_t *)lean_get_external_data(cell_arg);
   lean_object *item;
   if (atomic_load_explicit(&cell->destroyed, memory_order_acquire)) return lean_box(0);
   item = pinned_node_pop(&cell->owner_head, &cell->owner_tail);
-  if (item != NULL) {
-    atomic_fetch_sub_explicit(&cell->depth, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&cell->taken, 1, memory_order_relaxed);
-    cell->prefer = 0;
-    lean_object *some = lean_alloc_ctor(1, 1, 0);
-    lean_ctor_set(some, 0, item);
-    return some;
-  }
-  if (atomic_load_explicit(&cell->ready, memory_order_acquire) == 0)
-    return lean_box(0);
-  pinned_cell_lock(cell);
-  item = pinned_node_pop(&cell->foreign_head, &cell->foreign_tail);
+  if (item == NULL)
+    item = pinned_node_pop(&cell->foreign_backlog_head, &cell->foreign_backlog_tail);
   if (item == NULL) {
+    if (atomic_load_explicit(&cell->ready, memory_order_acquire) == 0)
+      return lean_box(0);
+    pinned_cell_lock(cell);
+    /* The backlog is empty here (its pop just returned NULL), so the inbound list becomes the backlog whole:
+       no node is walked or freed under the lock. A stale readiness word with an empty inbound list leaves the
+       backlog empty and returns none below. */
+    cell->foreign_backlog_head = cell->foreign_head;
+    cell->foreign_backlog_tail = cell->foreign_tail;
+    cell->foreign_head = NULL;
+    cell->foreign_tail = NULL;
     atomic_store_explicit(&cell->ready, 0, memory_order_relaxed);
     uv_mutex_unlock(&cell->lock);
-    return lean_box(0);
+    item = pinned_node_pop(&cell->foreign_backlog_head, &cell->foreign_backlog_tail);
+    if (item == NULL) return lean_box(0);
   }
   atomic_fetch_sub_explicit(&cell->depth, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&cell->taken, 1, memory_order_relaxed);
-  if (cell->foreign_head == NULL)
-    atomic_store_explicit(&cell->ready, 0, memory_order_relaxed);
-  uv_mutex_unlock(&cell->lock);
   cell->prefer = 0;
   lean_object *some = lean_alloc_ctor(1, 1, 0);
   lean_ctor_set(some, 0, item);
