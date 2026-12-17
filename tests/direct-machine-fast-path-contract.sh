@@ -14,6 +14,7 @@
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5
+#   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6
 #
 # DM1 drives the built perfDispatch executable and bench/dispatch.sh. DM2 reads the benchmark record,
 # design chapter, PERFORMANCE section and campaign sidecar only; it builds nothing. DM3 elaborates a
@@ -22,7 +23,9 @@
 # scan and wrapped fallback, and drives the temporary caller over public select, cell, timer and
 # loopback-handler operations. DM5 elaborates spawn+join probe machines, inspects the collapsed direct
 # lowering and its non-collapsed controls, checks ascription elaboration, and drives the temporary
-# caller over public child, cell, gate, abort and loopback-handler operations.
+# caller over public child, cell, gate, abort and loopback-handler operations. DM6 reads the design
+# chapters, async guide, interface page, decision register, module docstring, contract notes and census
+# pin as files only; it builds and runs nothing.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable, scratch or watchdog timeout).
@@ -40,9 +43,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  DM1 | DM2 | DM3 | DM4 | DM5) ;;
+  DM1 | DM2 | DM3 | DM4 | DM5 | DM6) ;;
   *)
-    printf 'usage: %s DM1|DM2|DM3|DM4|DM5\n' "$0" >&2
+    printf 'usage: %s DM1|DM2|DM3|DM4|DM5|DM6\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -5838,10 +5841,1134 @@ LEAN
   dm5_check_explicit dm5ExplicitAwait
 }
 
+# --- DM6 — documentation, measurement-record and census pin -----------------------------------
+
+dm6_require_file() {
+  local label="$1" file="$2"
+  [ -f "$file" ] || then_failed "$label Then: required file is missing" "path=[$file]"
+}
+
+dm6_norm() {
+  local in="$1" out="$2"
+  tr '\n\r\t' '   ' <"$in" | sed 's/  */ /g' >"$out"
+}
+
+dm6_has_phrase() {
+  local file="$1" phrase="$2"
+  [ -f "$file" ] || return 1
+  grep -Fq -- "$phrase" "$file"
+}
+
+dm6_need_phrase() {
+  local label="$1" file="$2" phrase="$3" path="${4:-$2}"
+  dm6_has_phrase "$file" "$phrase" ||
+    then_failed "$label Then: required documentation phrase is absent" \
+      "phrase=[$phrase]" "path=[$path]"
+}
+
+dm6_section() { # <file> <exact heading> <stop-regex> <out>
+  local file="$1" heading="$2" stop="$3" out="$4"
+  [ -r "$file" ] || return 2
+  awk -v h="$heading" -v stop="$stop" '
+    BEGIN { on = 0; found = 0 }
+    $0 == h { on = 1; found = 1; print; next }
+    on && $0 ~ stop { exit }
+    on { print }
+    END { if (!found) exit 3 }
+  ' "$file" >"$out"
+}
+
+dm6_section_or_fail() {
+  local label="$1" file="$2" heading="$3" stop="$4" out="$5" rc
+  dm6_section "$file" "$heading" "$stop" "$out"
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    then_failed "$label Then: required section is absent" \
+      "section=[$heading]" "path=[$file]" "rc=$rc"
+  [ -s "$out" ] ||
+    then_failed "$label Then: required section is empty" \
+      "section=[$heading]" "path=[$file]"
+}
+
+dm6_paragraph() { # <file> <start-prefix> <out>
+  local file="$1" start="$2" out="$3"
+  [ -r "$file" ] || return 2
+  awk -v start="$start" '
+    BEGIN { on = 0; found = 0 }
+    !on && index($0, start) == 1 { on = 1; found = 1 }
+    on { print; if ($0 == "") exit }
+    END { if (!found) exit 3 }
+  ' "$file" >"$out"
+}
+
+dm6_paragraph_or_fail() {
+  local label="$1" file="$2" start="$3" out="$4" rc
+  dm6_paragraph "$file" "$start" "$out"
+  rc=$?
+  [ "$rc" -eq 0 ] ||
+    then_failed "$label Then: required paragraph is absent" \
+      "paragraph=[$start]" "path=[$file]" "rc=$rc"
+  [ -s "$out" ] ||
+    then_failed "$label Then: required paragraph is empty" \
+      "paragraph=[$start]" "path=[$file]"
+}
+
+dm6_fence_bash() { # <file> <out>
+  local file="$1" out="$2"
+  awk '
+    BEGIN { on = 0; count = 0; closed = 0 }
+    /^```bash$/ { count++; if (count > 1) exit 4; on = 1; next }
+    on && /^```$/ { on = 0; closed = 1; next }
+    on { print }
+    END { if (count != 1 || closed != 1) exit 3 }
+  ' "$file" >"$out"
+}
+
+DM6_ERR=""
+
+dm6_check_command_block() { # <block file>; sets DM6_ERR
+  local block="$1" out_line out_val for_count done_count
+  [ -s "$block" ] || { DM6_ERR="command block is empty"; return 1; }
+  grep -Fxq 'M=44d778b720a867b1a10cb6bed5bcd92420621fe7' "$block" || {
+    DM6_ERR="missing M=44d778b720a867b1a10cb6bed5bcd92420621fe7 assignment"
+    return 1
+  }
+  out_line="$(grep -E '^out=' "$block" || true)"
+  [ -n "$out_line" ] || { DM6_ERR="missing out= assignment"; return 1; }
+  [ "$(printf '%s\n' "$out_line" | grep -c '^out=' || true)" -eq 1 ] || {
+    DM6_ERR="duplicate out= assignment"
+    return 1
+  }
+  out_val="${out_line#out=}"
+  [ -n "$out_val" ] || { DM6_ERR="empty out= assignment"; return 1; }
+  case "$out_val" in
+    *...* | *…*) DM6_ERR="out= assignment contains an ellipsis placeholder: $out_line"; return 1 ;;
+  esac
+  case "$out_val" in
+    *bench/results/*) DM6_ERR="out= assignment is under bench/results/: $out_line"; return 1 ;;
+  esac
+  grep -Eq '^[[:space:]]*for op in spawn select channel timer; do$' "$block" || {
+    DM6_ERR="missing operator loop over spawn select channel timer"
+    return 1
+  }
+  grep -Eq '^[[:space:]]*for cycle in 1 2 3 4 5; do$' "$block" || {
+    DM6_ERR="missing cycle loop over 1 2 3 4 5"
+    return 1
+  }
+  grep -Fq 'if (( cycle % 2 == 1 )); then modes=(async cps direct); else modes=(direct cps async); fi' "$block" || {
+    DM6_ERR="missing alternating odd/even mode branches"
+    return 1
+  }
+  grep -Fq 'for mode in "${modes[@]}"; do' "$block" || {
+    DM6_ERR="missing mode loop over the alternating mode list"
+    return 1
+  }
+  grep -Fq 'bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" --iterations 1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch --commit "$M" >> "$out"' "$block" || {
+    DM6_ERR="missing the exact dispatch command with measured flags"
+    return 1
+  }
+  for_count="$(grep -Ec '^[[:space:]]*for .*; do$' "$block" || true)"
+  done_count="$(grep -Ec '^[[:space:]]*done$' "$block" || true)"
+  [ "$for_count" -eq 3 ] || { DM6_ERR="expected 3 loop headers, found $for_count"; return 1; }
+  [ "$done_count" -eq 3 ] || { DM6_ERR="expected 3 loop terminators, found $done_count"; return 1; }
+  return 0
+}
+
+dm6_table_parse() { # <table file> <out>
+  local file="$1" out="$2"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    BEGIN { in_table = 0; rows = 0 }
+    !in_table && index($0, "| operator | mode |") == 1 { in_table = 1; next }
+    in_table && index($0, "| ---") == 1 { next }
+    in_table && substr($0, 1, 1) == "|" {
+      line = $0
+      sub(/^[ \t]*\|/, "", line)
+      sub(/[ \t]*\|[ \t]*$/, "", line)
+      n = split(line, f, "|")
+      if (n != 7) { printf "BAD|%d|%s\n", n, $0; next }
+      for (i = 1; i <= 7; i++) { f[i] = trim(f[i]); gsub(/`/, "", f[i]); f[i] = trim(f[i]) }
+      printf "%s|%s|%s|%s|%s|%s|%s\n", f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+      rows++
+      next
+    }
+    in_table && substr($0, 1, 1) != "|" { in_table = 0 }
+    END { if (rows == 0) exit 3 }
+  ' "$file" >"$out"
+}
+
+dm6_table_matches() { # <raw table> <expected> <parsed out> <actual-sorted> <expected-sorted>
+  local actual="$1" expected="$2" parsed="$3" act_sorted="$4" exp_sorted="$5"
+  local diff_out dups
+  dm6_table_parse "$actual" "$parsed" || {
+    DM6_ERR="table header or rows are absent"
+    return 1
+  }
+  if grep -q '^BAD|' "$parsed"; then
+    DM6_ERR="malformed table row: $(grep -m1 '^BAD|' "$parsed")"
+    return 1
+  fi
+  dups="$(cut -d'|' -f1,2 "$parsed" | sort | uniq -d || true)"
+  [ -z "$dups" ] || {
+    DM6_ERR="duplicate operator/mode rows: $(printf '%s' "$dups" | paste -sd, -)"
+    return 1
+  }
+  sort "$parsed" >"$act_sorted"
+  sort "$expected" >"$exp_sorted"
+  if ! diff_out="$(diff -u "$exp_sorted" "$act_sorted")"; then
+    DM6_ERR="parsed rows differ: $(printf '%s' "$diff_out" | tr '\n' ' ')"
+    return 1
+  fi
+  [ "$(wc -l <"$parsed" | tr -d ' ')" -eq "$(wc -l <"$expected" | tr -d ' ')" ] || {
+    DM6_ERR="parsed row count differs"
+    return 1
+  }
+  return 0
+}
+
+dm6_sorted_diff() { # <label> <actual> <expected>
+  local label="$1" actual="$2" expected="$3"
+  local tmpa="$tmp/dm6.sort.actual" tmpe="$tmp/dm6.sort.expected" diff_out
+  sort "$actual" >"$tmpa"
+  sort "$expected" >"$tmpe"
+  if ! diff_out="$(diff -u "$tmpe" "$tmpa")"; then
+    DM6_ERR="$label differs: $(printf '%s' "$diff_out" | tr '\n' ' ')"
+    return 1
+  fi
+  return 0
+}
+
+dm6_machine_direct_rows() { # <file> <out>; emits name|class
+  local file="$1" out="$2"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    BEGIN { on = 0; found = 0 }
+    $0 == "#### machine-direct" { on = 1; found = 1; next }
+    on && /^#### / { exit }
+    on && substr($0, 1, 1) == "|" {
+      line = $0
+      sub(/^[ \t]*\|/, "", line)
+      n = split(line, f, "|")
+      if (n >= 3) {
+        name = trim(f[1]); gsub(/`/, "", name); name = trim(name)
+        cls = trim(f[2])
+        if (name != "" && name != "Name" && name !~ /^-+$/) print name "|" cls
+      }
+    }
+    END { if (!found) exit 3 }
+  ' "$file" >"$out"
+}
+
+dm6_async_guide_forms() { # <file> <out>; emits first table column
+  local file="$1" out="$2"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    /^## The effect set$/ { f = 1; next }
+    f && /^## / { exit }
+    f && substr($0, 1, 1) == "|" {
+      line = $0
+      sub(/^[ \t]*\|/, "", line)
+      sub(/[ \t]*\|.*$/, "", line)
+      line = trim(line)
+      if (line == "" || line == "form") next
+      if (line ~ /^-+$/) next
+      print line
+    }
+  ' "$file" >"$out"
+}
+
+dm6_process_pattern='(^|[^A-Za-z0-9_])(planner|coder|reviewer|contract-runner|conductor|planner-owned|planner-authored|criteria ledger|plan-review|journal|slice|session|workflow|agent://|run-[0-9a-f]{6,})([^A-Za-z0-9_]|$)'
+
+dm6_check_process_free() { # <label> <file>
+  local label="$1" file="$2" hits
+  hits="$(grep -niE -- "$dm6_process_pattern" "$file" || true)"
+  if [ -n "$hits" ]; then
+    then_failed "DM6 process-free prose Then: workflow or process vocabulary is present in $label" \
+      "path=[$file]" "hits=[$(printf '%s' "$hits" | head -n 3)]"
+  fi
+}
+
+run_DM6() {
+  local design14="docs/design/14-direct-machine-fast-path.md"
+  local design12="docs/design/12-machine-spec.md"
+  local design07="docs/design/07-compiled-machines.md"
+  local guide="docs/async-guide.md"
+  local interface="docs/interface.md"
+  local decisions="docs/decisions.md"
+  local asyncfile="LeanIn/Async.lean"
+  local awaitmd="tests/machine-await-contract.md"
+  local inlinemd="tests/machine-inlining-contract.md"
+  local census_sh="tests/dogfood-census-contract.sh"
+  local census_md="tests/dogfood-census-contract.md"
+  local d6="$tmp/dm6"
+  mkdir -p "$d6" || setup_error "cannot create DM6 scratch directory"
+
+  # --- Detector self-controls (synthetic, no repository content) ---------------------------
+  printf 'DM6 valid phrase anchor\n' >"$d6/phrase.valid"
+  printf 'DM6 mutated anchor\n' >"$d6/phrase.mutant"
+  dm6_has_phrase "$d6/phrase.valid" 'valid phrase anchor' ||
+    setup_error "DM6 phrase detector affirmative control failed: a present phrase was not detected"
+  if dm6_has_phrase "$d6/phrase.mutant" 'valid phrase anchor'; then
+    setup_error "DM6 phrase detector near-miss control failed: an absent phrase was accepted"
+  fi
+  printf 'dm6|control=phrase-detector|affirmative=hit|absent=detected|near-miss=rejected\n'
+
+  cat >"$d6/table.valid" <<'EOF'
+| operator | mode | nsPerOp (ns) | p50 (ns) | p99 (ns) | p999 (ns) | measured on |
+| --- | --- | --- | --- | --- | --- | --- |
+| spawn | async | 2317 | 1102 | 1933 | 8516 | `44d778b` |
+EOF
+  printf 'spawn|async|2317|1102|1933|8516|44d778b\n' >"$d6/table.valid.expected"
+  dm6_table_matches "$d6/table.valid" "$d6/table.valid.expected" \
+    "$d6/table.valid.parsed" "$d6/table.valid.sorted" "$d6/table.expected.sorted" ||
+    setup_error "DM6 table-row detector affirmative control failed" "$DM6_ERR"
+  sed 's/| 2317 |/| 2318 |/' "$d6/table.valid" >"$d6/table.mutant.value"
+  if dm6_table_matches "$d6/table.mutant.value" "$d6/table.valid.expected" \
+    "$d6/table.mutant.value.parsed" "$d6/table.mutant.value.sorted" "$d6/table.expected.sorted"; then
+    setup_error "DM6 table-row detector near-miss control accepted a mutated value"
+  fi
+  sed 's/`44d778b`/`d4669d0`/' "$d6/table.valid" >"$d6/table.mutant.commit"
+  if dm6_table_matches "$d6/table.mutant.commit" "$d6/table.valid.expected" \
+    "$d6/table.mutant.commit.parsed" "$d6/table.mutant.commit.sorted" "$d6/table.expected.sorted"; then
+    setup_error "DM6 table-row detector near-miss control accepted a wrong measured-on commit"
+  fi
+  printf 'dm6|control=table-row-detector|affirmative=accepted|value-near-miss=rejected|commit-near-miss=rejected\n'
+
+  cat >"$d6/block.valid" <<'EOF'
+M=44d778b720a867b1a10cb6bed5bcd92420621fe7
+out="/tmp/dm6-synthetic.txt"
+for op in spawn select channel timer; do
+  for cycle in 1 2 3 4 5; do
+    if (( cycle % 2 == 1 )); then modes=(async cps direct); else modes=(direct cps async); fi
+    for mode in "${modes[@]}"; do
+      bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" --iterations 1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch --commit "$M" >> "$out"
+    done
+  done
+done
+EOF
+  dm6_check_command_block "$d6/block.valid" ||
+    setup_error "DM6 command-block detector affirmative control failed" "$DM6_ERR"
+  sed 's#out="/tmp/dm6-synthetic.txt"#out=...#' "$d6/block.valid" >"$d6/block.mutant.ellipsis"
+  if dm6_check_command_block "$d6/block.mutant.ellipsis"; then
+    setup_error "DM6 command-block detector near-miss control accepted out=..."
+  fi
+  sed 's#out="/tmp/dm6-synthetic.txt"#out=bench/results/machine-fastpath-44d778b.txt#' "$d6/block.valid" >"$d6/block.mutant.path"
+  if dm6_check_command_block "$d6/block.mutant.path"; then
+    setup_error "DM6 command-block detector near-miss control accepted an out= path under bench/results/"
+  fi
+  printf 'dm6|control=command-block-detector|affirmative=accepted|ellipsis-near-miss=rejected|bench-results-near-miss=rejected\n'
+
+  cat >"$d6/md.valid" <<'EOF'
+#### machine-direct
+
+| Name | Class | Route |
+| --- | --- | --- |
+| `LeanIn.Async.awaitOp` | machine-direct | recognized by the async classifier. |
+EOF
+  dm6_machine_direct_rows "$d6/md.valid" "$d6/md.valid.rows"
+  printf 'LeanIn.Async.awaitOp|machine-direct\n' >"$d6/md.valid.expected"
+  dm6_sorted_diff "machine-direct synthetic valid rows" "$d6/md.valid.rows" "$d6/md.valid.expected" ||
+    setup_error "DM6 machine-direct detector affirmative control failed" "$DM6_ERR"
+  cp "$d6/md.valid" "$d6/md.mutant"
+  printf '| `LeanIn.Runtime.select` | machine-direct | await via Machine.awaitOp push. |\n' >>"$d6/md.mutant"
+  dm6_machine_direct_rows "$d6/md.mutant" "$d6/md.mutant.rows"
+  if dm6_sorted_diff "machine-direct synthetic mutant rows" "$d6/md.mutant.rows" "$d6/md.valid.expected"; then
+    setup_error "DM6 machine-direct detector near-miss control accepted an added Runtime.select row"
+  fi
+  printf 'dm6|control=machine-direct-row-detector|affirmative=accepted|select-row-near-miss=rejected\n'
+
+  printf '%s\n' 'row-one|class' >"$d6/fp.one"
+  printf '%s\n' 'row-one|class' 'row-two|class' >"$d6/fp.two"
+  [ "$(sha256sum "$d6/fp.one" | awk '{print $1}')" != "$(sha256sum "$d6/fp.two" | awk '{print $1}')" ] ||
+    setup_error "DM6 table-fingerprint detector near-miss control did not distinguish an added row"
+  printf 'dm6|control=table-fingerprint-detector|affirmative=stable|near-miss=changed\n'
+
+  # --- Existing evaluation, anchors and historical controls (present before and after) -------
+  dm6_require_file "DM6 legacy design chapter 14 anchor" "$design14"
+  local needle
+  for needle in \
+    'Direct-machine fast-path' \
+    '## Candidate direct lowering' \
+    '### Cancellation' \
+    '### Loser settlement' \
+    '### Owner lane' \
+    '#185' \
+    '#188' \
+    'GO for a narrowed #185 follow-up' \
+    'NO-GO for standalone timer-only lowering' \
+    'spawnAwait'; do
+    dm6_need_phrase "DM6 legacy design chapter 14 anchor" "$design14" "$needle" "$design14"
+  done
+  dm6_need_phrase "DM6 legacy design chapter 14 link" "$design14" \
+    'bench/results/machine-fastpath-d4669d0.txt' "$design14"
+  dm6_need_phrase "DM6 legacy design chapter 14 link" "$design14" \
+    'bench/results/campaign-d4669d0.md' "$design14"
+
+  dm6_section_or_fail "DM6 legacy benchmark evaluation" "$design14" \
+    '## Benchmark evaluation' '^## ' "$d6/eval.sec"
+  dm6_section_or_fail "DM6 legacy benchmark evaluation" "$d6/eval.sec" \
+    '### Median-of-5 results' '^### |^## ' "$d6/eval.table"
+  cat >"$d6/d4669d0.expected" <<'EOF'
+spawn|async|2769|1393|2134|14418|d4669d0
+spawn|cps|5150|3606|8406|27983|d4669d0
+spawn|direct|2266|1102|1834|6813|d4669d0
+select|async|1798|1092|4248|10109|d4669d0
+select|cps|2033|962|3266|6171|d4669d0
+select|direct|517|40|130|221|d4669d0
+channel|async|1470|511|3947|6773|d4669d0
+channel|cps|1385|231|2254|3807|d4669d0
+channel|direct|557|80|151|531|d4669d0
+timer|async|2591|1823|2876|16582|d4669d0
+timer|cps|2645|1994|3056|7364|d4669d0
+timer|direct|2166|1654|2585|6071|d4669d0
+EOF
+  dm6_table_matches "$d6/eval.table" "$d6/d4669d0.expected" \
+    "$d6/eval.parsed" "$d6/eval.actual.sorted" "$d6/eval.expected.sorted" ||
+    then_failed "DM6 legacy benchmark evaluation Then: historical d4669d0 table rows differ" "$DM6_ERR"
+  printf 'dm6|control=design14-anchors|status=ok\n'
+  printf 'dm6|control=historical-d4669d0-rows|rows=12|status=ok\n'
+
+  dm6_require_file "DM6 historical decision register" "$decisions"
+  local h33 h36 h38
+  h33='### D33 — Effect naming is awaitability-visible: plain verbs, machine-direct `_Raw` leaves, and CPS-only `WithCompletion` forms.'
+  h36='### D36 — The Task.Sync hot state and waiter storage are a native C core behind private externs; public operations stay in Lean.'
+  h38='### D38 — A backend-neutral lower-layer runtime contract and pure Lean protocol model define the seams a later cleanroom native layer must satisfy.'
+  grep -Fxq -- "$h33" "$decisions" ||
+    then_failed "DM6 historical decisions Then: D33 heading is missing or changed"
+  grep -Fxq -- "$h36" "$decisions" ||
+    then_failed "DM6 historical decisions Then: D36 heading is missing or changed"
+  grep -Fxq -- "$h38" "$decisions" ||
+    then_failed "DM6 historical decisions Then: D38 heading is missing or changed"
+  dm6_need_phrase "DM6 historical decisions" "$decisions" \
+    '**Convention.** The public effect surface is named by how a form can be awaited.' "$decisions"
+  dm6_need_phrase "DM6 historical decisions" "$decisions" 'c/sync_core.c' "$decisions"
+  dm6_need_phrase "DM6 historical decisions" "$decisions" \
+    'docs/design/13-runtime-contract.md' "$decisions"
+  printf 'dm6|control=decisions-historical-register|d33=present|d36=present|d38=present\n'
+
+  dm6_require_file "DM6 interface page" "$interface"
+  dm6_need_phrase "DM6 interface page" "$interface" '82 concrete rows over MT01–MT48' "$interface"
+  awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' \
+    "$interface" >"$d6/interface.table"
+  local if_sha if_headings if_rows
+  if_sha="$(sha256sum "$d6/interface.table" | awk '{print $1}')"
+  if_headings="$(grep -c '^#### ' "$d6/interface.table" || true)"
+  if_rows="$(grep -c '^| ' "$d6/interface.table" || true)"
+  [ "$if_sha" = '92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f' ] ||
+    then_failed "DM6 interface awaitability table Then: class/row region changed" \
+      "sha256=$if_sha" "expected_sha256=92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f"
+  [ "$if_headings" -eq 10 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 10 class headings, got $if_headings"
+  [ "$if_rows" -eq 573 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 573 table lines, got $if_rows"
+  for needle in '#### machine-op' '#### machine-direct' '#### cps-only' '#### io'; do
+    grep -Fxq -- "$needle" "$d6/interface.table" ||
+      then_failed "DM6 interface awaitability table Then: required class heading is absent" "heading=[$needle]"
+  done
+  dm6_machine_direct_rows "$interface" "$d6/interface.machine-direct"
+  cat >"$d6/interface.machine-direct.expected" <<'EOF'
+LeanIn.Async.Machine.awaitOp|machine-direct
+LeanIn.Async.Op.close|machine-direct
+LeanIn.Async.Op.read|machine-direct
+LeanIn.Async.Op.send|machine-direct
+LeanIn.Async.Op.sendAll|machine-direct
+LeanIn.Async.awaitOp|machine-direct
+LeanIn.Runtime.Io.acceptRaw|machine-direct
+LeanIn.Runtime.Io.closeRaw|machine-direct
+LeanIn.Runtime.Io.recvRaw|machine-direct
+LeanIn.Runtime.Io.recvStallRaw|machine-direct
+LeanIn.Runtime.Io.recvTimeoutRaw|machine-direct
+LeanIn.Runtime.Io.sendAllRaw|machine-direct
+LeanIn.Runtime.Io.sendRaw|machine-direct
+LeanIn.Runtime.Io.sleepRaw|machine-direct
+LeanIn.Runtime.RawCell.await|machine-direct
+LeanIn.Runtime.RawCell.new|machine-direct
+LeanIn.Runtime.RawCell.resolve|machine-direct
+LeanIn.Runtime.VM.runAsync|machine-direct
+LeanIn.Runtime.selectRaw|machine-direct
+LeanIn.Runtime.timeoutRaw|machine-direct
+LeanIn.Runtime.timerRaw|machine-direct
+EOF
+  dm6_sorted_diff "machine-direct row set" "$d6/interface.machine-direct" \
+    "$d6/interface.machine-direct.expected" ||
+    then_failed "DM6 interface awaitability table Then: machine-direct row set differs from the 21 existing rows" "$DM6_ERR"
+  awk '/^## 9\. Refusal messages/{f=1} f && /^\| MT/{print}' "$interface" >"$d6/interface.mt"
+  local mt_rows mt_sha
+  mt_rows="$(wc -l <"$d6/interface.mt" | tr -d ' ')"
+  mt_sha="$(sha256sum "$d6/interface.mt" | awk '{print $1}')"
+  [ "$mt_rows" -eq 82 ] ||
+    then_failed "DM6 interface refusal table Then: expected 82 MT rows, got $mt_rows"
+  [ "$mt_sha" = '1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719' ] ||
+    then_failed "DM6 interface refusal table Then: MT refusal rows changed" \
+      "sha256=$mt_sha" "expected_sha256=1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719"
+  printf 'dm6|control=interface-awaitability-table|rows=%s|classes=%s|sha256=%s|status=ok\n' \
+    "$if_rows" "$if_headings" "$if_sha"
+  printf 'dm6|control=interface-machine-direct|rows=21|status=ok\n'
+  printf 'dm6|control=interface-refusal-table|rows=%s|sha256=%s|status=ok\n' "$mt_rows" "$mt_sha"
+
+  # --- 1. Design chapter 14 — implemented status and closed scope ----------------------------
+  dm6_section_or_fail "DM6 design chapter 14 implemented status" "$design14" \
+    '## Implemented lowering (M227)' '^## ' "$d6/impl.sec"
+  dm6_section_or_fail "DM6 design chapter 14 measurement section" "$design14" \
+    '## M227 measurement on 44d778b' '^## ' "$d6/m227.sec"
+  dm6_section_or_fail "DM6 design chapter 14 contract scope" "$design14" \
+    '## What is contract and what is not' '^## ' "$d6/contract.sec"
+  dm6_norm "$design14" "$d6/d14.norm"
+  dm6_norm "$d6/impl.sec" "$d6/impl.norm"
+  dm6_norm "$d6/contract.sec" "$d6/contract.norm"
+  for needle in \
+    'no authoring syntax' \
+    'no public API' \
+    'effect verb' \
+    'awaitability table row' \
+    'classifier-recognized top-level name' \
+    'generated declaration name' \
+    'CPS (`EAsync`/`Task`)/reference semantics are unchanged' \
+    'VM interpreter' \
+    'LeanIn/Runtime/VM.lean' \
+    'LeanIn/Task/Sync.lean' \
+    'native sync core' \
+    'parked native waiter' \
+    'standalone timer lowering' \
+    'unimplemented and deferred'; do
+    dm6_need_phrase "DM6 design chapter 14 implemented status" "$d6/d14.norm" "$needle" "$design14"
+  done
+  dm6_need_phrase "DM6 design chapter 14 implementation scope" "$d6/impl.norm" \
+    'adds no public declaration, public type, attribute, effect verb, awaitability table row, classifier-recognized top-level name or generated declaration name' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'implemented by M227' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'parked native waiter descriptor' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'standalone timer lowering remain unimplemented and deferred' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    '`selectRaw` keeps its existing lowering' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'CPS/reference semantics are unchanged' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'not a threshold contract' "$design14"
+  dm6_need_phrase "DM6 design chapter 14 contract scope" "$d6/contract.norm" \
+    'apply to every number in' "$design14"
+  printf 'dm6|design14|implemented=present|measurement=present|scope=closed\n'
+
+  # --- 2. Design chapter 14 — M227 measurement provenance and command ------------------------
+  dm6_section_or_fail "DM6 design chapter 14 measurement provenance" "$d6/m227.sec" \
+    '### Provenance and command' '^### |^## ' "$d6/prov.sec"
+  dm6_norm "$d6/prov.sec" "$d6/prov.norm"
+  for needle in \
+    '44d778b720a867b1a10cb6bed5bcd92420621fe7' \
+    '44d778b' \
+    '2026-12-17' \
+    'guanyin' \
+    '6.18.67' \
+    'Ryzen 9 7950X3D' \
+    '32' \
+    '--pin-cpus none' \
+    '5.04-5.24 / 7.28-7.39 / 6.57-6.59' \
+    '--scenario machine-fastpath' \
+    '--iterations 1000' \
+    '--repeats 1' \
+    '--binary .lake/build/bin/perfDispatch' \
+    '--commit 44d778b720a867b1a10cb6bed5bcd92420621fe7' \
+    '60 raw records' \
+    '5 interleaved cycles' \
+    '`async cps direct` on odd cycles, `direct cps async` on even cycles' \
+    'raw 60-line stream' \
+    'not committed under `bench/results/`'; do
+    dm6_need_phrase "DM6 design chapter 14 measurement provenance" "$d6/prov.norm" "$needle" "$design14"
+  done
+  dm6_fence_bash "$d6/prov.sec" "$d6/loop.block" ||
+    then_failed "DM6 design chapter 14 measurement command Then: spoken 5-cycle loop block is absent or not uniquely fenced" \
+      "path=[$design14]"
+  dm6_check_command_block "$d6/loop.block" ||
+    then_failed "DM6 design chapter 14 measurement command Then: displayed loop command is not reproducible as required" \
+      "$DM6_ERR"
+  if compgen -G "bench/results/*44d778b*" >/dev/null 2>&1; then
+    then_failed "DM6 design chapter 14 measurement command Then: the M227 raw stream was added under bench/results/" \
+      "matches=[$(compgen -G 'bench/results/*44d778b*' | tr '\n' ' ')]"
+  fi
+  local out_assignment
+  out_assignment="$(grep -E '^out=' "$d6/loop.block" | head -n 1)"
+  printf 'dm6|measurement-command|commit=44d778b720a867b1a10cb6bed5bcd92420621fe7|cycles=5|out=%s|placeholder=absent|status=ok\n' \
+    "$out_assignment"
+
+  # --- 3. Design chapter 14 — all 12 measured rows bound to the commit -----------------------
+  dm6_section_or_fail "DM6 design chapter 14 measured rows" "$d6/m227.sec" \
+    '### Median-of-5 results' '^### |^## ' "$d6/m227.table"
+  cat >"$d6/m227.expected" <<'EOF'
+spawn|async|2317|1102|1933|8516|44d778b
+spawn|cps|4880|3517|5460|21031|44d778b
+spawn|direct|2265|1142|1934|14808|44d778b
+select|async|473|90|160|310|44d778b
+select|cps|2079|942|3457|10580|44d778b
+select|direct|498|50|121|160|44d778b
+channel|async|558|101|330|511|44d778b
+channel|cps|1278|221|2495|4539|44d778b
+channel|direct|473|70|140|521|44d778b
+timer|async|2437|1833|3176|7304|44d778b
+timer|cps|2775|1944|3357|13867|44d778b
+timer|direct|2271|1654|3326|7704|44d778b
+EOF
+  dm6_table_matches "$d6/m227.table" "$d6/m227.expected" \
+    "$d6/m227.parsed" "$d6/m227.actual.sorted" "$d6/m227.expected.sorted" ||
+    then_failed "DM6 design chapter 14 measured rows Then: the 12 operator x mode rows do not match the recorded values and commit" \
+      "$DM6_ERR"
+  [ "$(wc -l <"$d6/m227.parsed" | tr -d ' ')" -eq 12 ] ||
+    then_failed "DM6 design chapter 14 measured rows Then: expected exactly 12 rows"
+  local row op mode ns p50 p99 p999 measured
+  while IFS='|' read -r op mode ns p50 p99 p999 measured; do
+    printf 'dm6|row=operator:%s|mode=%s|nsPerOp=%s|p50=%s|p99=%s|p999=%s|measured_on=%s\n' \
+      "$op" "$mode" "$ns" "$p50" "$p99" "$p999" "$measured"
+  done <"$d6/m227.actual.sorted"
+
+  # --- 4. Design chapter 14 — observations and measurement limits ----------------------------
+  dm6_section_or_fail "DM6 design chapter 14 observations and limits" "$d6/m227.sec" \
+    '### Observations and limits' '^### |^## ' "$d6/obs.sec"
+  dm6_norm "$d6/obs.sec" "$d6/obs.norm"
+  for needle in \
+    'async spawn p50 `1102` vs direct `1142`' \
+    'async channel p50 `101` vs direct `70`' \
+    'async select p50 `90` vs direct `50`' \
+    'async timer p50 `1833` vs direct `1654`' \
+    'not thresholds' \
+    'no ratio, percentage, speedup target or fixed-worker claim is asserted' \
+    'one local host, one carrier and one commit' \
+    '2.92-3.00 / 3.93-3.98 / 4.62-4.64' \
+    'illustrative rather than paired over time' \
+    'does not measure parked, cancellation or closed paths' \
+    'select/cell registration overhead' \
+    'HarnessClock' \
+    'runVirtual' \
+    'perfstat' \
+    'callgrind' \
+    'raw stream is not committed in this repository' \
+    'spawn is collapsed to the existing' \
+    'spawnAwait' \
+    'direct continuation' \
+    'channel uses the ready' \
+    'trySend' \
+    'tryRecv' \
+    'select uses the ready-first' \
+    'Task.Join.value?' \
+    'Timer is unchanged because no standalone timer lowering is implemented'; do
+    dm6_need_phrase "DM6 design chapter 14 observations and limits" "$d6/obs.norm" "$needle" "$design14"
+  done
+  printf 'dm6|observations|spawn=1102/1142|channel=101/70|select=90/50|timer=1833/1654|limits=ok|compiled-arm=ok\n'
+
+  # --- 5. Design chapter 14 — implementation limits ------------------------------------------
+  for needle in \
+    'existing generic op-operand resolution' \
+    'bound to fresh locals once' \
+    'Channel.trySend' \
+    'Channel.tryRecv' \
+    'Mutex.tryLock' \
+    'Semaphore.tryAcquire' \
+    'SendResult' \
+    'RecvResult α' \
+    'Unit' \
+    '.full' \
+    '.empty' \
+    '`false`' \
+    'Machine.awaitOp' \
+    'PinnedConn.route' \
+    'awaitOp' \
+    'timeoutRaw' \
+    'body-element type infers `Unit` for mutex/semaphore' \
+    'Push, `arm` and `arms` are bound once' \
+    'arm :: arms' \
+    'Task.Join.value?' \
+    '.cell' \
+    '.timer' \
+    'skipped' \
+    'executor-delivered fire' \
+    'Runtime.select' \
+    'registers, withdraws and claims nothing' \
+    'selectRaw' \
+    'Standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'simple non-anonymous cell binder' \
+    'same item list and `try` extent' \
+    'single-use and non-escaping' \
+    'spawnAwaitWithAbort' \
+    'No completion cell is created' \
+    'RawCell.new' \
+    'RawCell.await' \
+    'RawCell.resolve' \
+    'spawnWithAbort' \
+    '.ok v' \
+    '.error e' \
+    'Except ε R' \
+    'stays an `.error` **value**' \
+    '__asyncAbort' \
+    'commitStart2' \
+    'rfl' \
+    'RawCell (Except ε R)' \
+    'Explicit `Foo.spawnAwait` lowering is unchanged' \
+    'Escaping or stored handles' \
+    'two joins' \
+    'multi-use' \
+    'unbound or anonymous' \
+    'non-adjacent' \
+    'MA5/MA10' \
+    'join ascription mentioning the cell' \
+    'current owner-lane step' \
+    'no public declaration' \
+    'generated declaration name'; do
+    dm6_need_phrase "DM6 design chapter 14 implementation limits" "$d6/impl.norm" "$needle" "$design14"
+  done
+  printf 'dm6|implemented-limits|ready-channel-sync=ok|select-limits=ok|collapse-shapes=ok|pinned=ok|no-new-surface=ok\n'
+
+  # --- 6. Design chapter 12 — select classifier and spawn+join collapse ----------------------
+  dm6_require_file "DM6 design chapter 12" "$design12"
+  dm6_norm "$design12" "$d6/d12.norm"
+  for needle in \
+    'is not a top-level compiler form and is not added to the classifier-recognized top-level name set' \
+    '15 `Runtime` names and 6 `Async` names' \
+    'recognized internally by the existing generic op-operand resolution' \
+    'scans `arm :: arms` in list order in-step with the public `Task.Join.value?` over the `.cell` arms' \
+    'skips `.timer` arms because a timer becomes ready only through its executor-delivered fire, so an earlier timer does not beat an already-resolved later cell' \
+    'falls back to the existing `Runtime.select` wrapper on the same bound operands through `Machine.awaitOp` (non-pinned) or `(LeanIn.Runtime.PinnedConn.route c).awaitOp` (pinned body)' \
+    'the ready scan registers, withdraws and claims nothing' \
+    '`selectRaw` is unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'When an awaited `Foo.spawn push c …` bound to a simple non-anonymous cell binder is immediately followed in the same item list and `try` extent by an awaited `RawCell.await` of that same cell' \
+    'single-use and non-escaping' \
+    '`spawnAwaitWithAbort`' \
+    'no completion cell' \
+    '`RawCell.new`/`await`/`resolve`' \
+    '`spawnWithAbort` call or cell state field' \
+    'maps `v` to `.ok v`' \
+    'maps `e` to `.error e`' \
+    'typed `Except ε R`' \
+    'child typed failure remains an `.error` value' \
+    '`try`/`catch` is not entered unless the parent rethrows or delivers it' \
+    'inherits the caller' \
+    '__asyncAbort' \
+    'child transport abort reaches that destination directly and is never mapped into `.error`' \
+    '`rfl` equality against `RawCell (Except ε R)`' \
+    'through `(LeanIn.Runtime.PinnedConn.route c).commitStart2`' \
+    'refused commit, stop or late child runs no caller code' \
+    'Explicit `Foo.spawnAwait` lowering is unchanged' \
+    'escaping or stored handles' \
+    'two joins' \
+    'multi-use' \
+    'unbound or anonymous spawns' \
+    'non-adjacent spawn+join with an intervening action (for example MA5/MA10)' \
+    'non-spawn `RawCell.await`' \
+    'join ascription mentioning the cell keep the existing `spawnWithAbort` + `RawCell` cell path' \
+    '`timerRaw` and `deadlineCell` remain unchanged' \
+    'runs inline on its current owner-lane step' \
+    'its fallback suspends through the pinned `awaitOp` route' \
+    'a collapsed spawn+join uses `commitStart2`'; do
+    dm6_need_phrase "DM6 design chapter 12" "$d6/d12.norm" "$needle" "$design12"
+  done
+  printf 'dm6|design12|select-classifier=ok|ready-scan=ok|fallback=ok|collapse=ok|pinned=ok|limits=ok\n'
+
+  # --- 7. Design chapter 7 and async guide — ready paths, fallback and closed form set -------
+  dm6_require_file "DM6 design chapter 7" "$design07"
+  dm6_norm "$design07" "$d6/d07.norm"
+  for needle in \
+    '**Ready paths inside `awaitOp` operands add no new form or row.**' \
+    '15 `Runtime` and 6 `Async` names' \
+    'no awaitability row, effect verb, public helper or generated declaration is added' \
+    'Channel.trySend`/`tryRecv`' \
+    'Mutex.tryLock' \
+    'Semaphore.tryAcquire' \
+    '.full`/`.empty`/`false`' \
+    'Machine.awaitOp' \
+    'PinnedConn.route c).awaitOp`' \
+    'Tier-1 `timeoutRaw`' \
+    'Unit` body element' \
+    'Runtime.select` binds `push`, `arm` and `arms` once' \
+    'arm :: arms` in list order in-step with public `Task.Join.value?`' \
+    '.timer` arms' \
+    'executor-delivered fire' \
+    'Runtime.select` wrapper' \
+    'ready scan registers, withdraws and claims nothing' \
+    'selectRaw` is unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'pinned body' \
+    'runs inline on its current owner-lane step' \
+    'Immediate single-use spawn+join collapse' \
+    'simple non-anonymous cell binder' \
+    'same item list and `try` extent' \
+    'no other occurrence anywhere in the body' \
+    '`spawnAwaitWithAbort`' \
+    'no `RawCell` allocation' \
+    '`.ok v`' \
+    '`.error e`' \
+    '`Except ε R`' \
+    '`__asyncAbort`' \
+    'commitStart2' \
+    '`rfl` against `RawCell (Except ε R)`' \
+    'Explicit `spawnAwait` is unchanged' \
+    'escaping or stored handles' \
+    'two joins' \
+    'multi-use' \
+    'unbound or anonymous spawns' \
+    'non-adjacent spawn+join with an intervening action (MA5/MA10)' \
+    'non-spawn `RawCell.await`' \
+    'join ascription mentioning the cell keep the existing `spawnWithAbort` + `RawCell` cell path'; do
+    dm6_need_phrase "DM6 design chapter 7" "$d6/d07.norm" "$needle" "$design07"
+  done
+
+  dm6_require_file "DM6 async guide" "$guide"
+  dm6_norm "$guide" "$d6/guide.norm"
+  for needle in \
+    '**Ready direct paths inside `awaitOp` operands add no new form or row.**' \
+    'effect-set table is unchanged' \
+    'no new classifier top-level name, awaitability row, effect verb or public helper' \
+    '15 `Runtime` names / 6 `Async` names' \
+    'trySend`/`tryRecv`/`tryLock`/`tryAcquire`' \
+    'SendResult`/`RecvResult α`/`Unit`' \
+    '.full`/`.empty`/`false`' \
+    'Machine.awaitOp` or the pinned `PinnedConn.route.awaitOp`' \
+    'scans its `.cell` arms in list order in-step with public `Task.Join.value?`' \
+    'skips `.timer` arms' \
+    'executor-delivered fire' \
+    'earlier timer does not beat an already-resolved later cell' \
+    'existing `Runtime.select` wrapper' \
+    'ready scan registers, withdraws and claims nothing' \
+    'selectRaw` is unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'pinned body' \
+    'ready continuation runs inline on the current owner-lane step' \
+    'immediately adjacent single-use bound `Foo.spawn push …` + `RawCell.await` pair' \
+    'simple non-anonymous non-escaping cell' \
+    '`spawnAwaitWithAbort` direct continuation with no completion cell' \
+    '`.ok v` and `.error e`' \
+    '`Except ε R`' \
+    'inherits the caller' \
+    '`__asyncAbort`' \
+    'commitStart2' \
+    '`rfl` against `RawCell (Except ε R)`' \
+    'Explicit `spawnAwait` is unchanged' \
+    'escaping, multi-use, unbound, anonymous, non-adjacent or control-flow-separated pairs keep the existing `spawnWithAbort` + `RawCell` cell path'; do
+    dm6_need_phrase "DM6 async guide" "$d6/guide.norm" "$needle" "$guide"
+  done
+  dm6_async_guide_forms "$guide" "$d6/guide.forms"
+  cat >"$d6/guide.forms.expected" <<'EOF'
+`Io.recvRaw c size` / `Io.recvRaw c`
+`Io.recvTimeoutRaw c clock.schedule d size`
+`Io.sendAllRaw c chunks` / `Io.sendRaw c bs`
+`Io.closeRaw c`
+`Io.sleepRaw sched d`
+`Io.acceptRaw l push`
+`Foo.run c …`
+`Foo.spawn push c …`
+`Foo.spawnAwait push c …`
+`callback <name>` (declared in the same body)
+`RawCell.await h`
+`RawCell.new` / `RawCell.resolve cell v`
+`VM.selectRaw h0 h1`
+`LeanIn.Runtime.timerRaw push clock d cancel cell v`
+`LeanIn.Runtime.timeoutRaw push clock d body`
+`VM.runAsync m`
+`LeanIn.Async.Machine.awaitOp` / `LeanIn.Async.awaitOp`
+EOF
+  dm6_sorted_diff "async guide form table rows" "$d6/guide.forms" "$d6/guide.forms.expected" ||
+    then_failed "DM6 async guide Then: the compiled-form table rows changed or gained a row" "$DM6_ERR"
+  if grep -Eq 'Runtime\.select|Channel\.|Mutex\.|Semaphore\.|collapse' "$d6/guide.forms"; then
+    then_failed "DM6 async guide Then: the compiled-form table contains a ready-path or collapse row" \
+      "rows=[$(grep -E 'Runtime\.select|Channel\.|Mutex\.|Semaphore\.|collapse' "$d6/guide.forms" | tr '\n' ' ')]"
+  fi
+
+  dm6_require_file "DM6 machine-await contract note" "$awaitmd"
+  dm6_norm "$awaitmd" "$d6/ma.norm"
+  for needle in \
+    'The spawn+join lowering used by MA5 and MA10 is non-adjacent' \
+    'immediate-only single-use spawn+join collapse rule' \
+    'stays on the existing cell+`RawCell.await` path'; do
+    dm6_need_phrase "DM6 machine-await note" "$d6/ma.norm" "$needle" "$awaitmd"
+  done
+  dm6_require_file "DM6 machine-inlining contract" "$inlinemd"
+  for needle in '## Scenarios' '### MI1' '### MI2' '### MI3' '### MI4' '### MI5' '### MI6'; do
+    dm6_need_phrase "DM6 machine-inlining contract" "$inlinemd" "$needle" "$inlinemd"
+  done
+  printf 'dm6|design07-async-guide|ready-paths=ok|fallback=ok|collapse=ok|form-table=unchanged|machine-await-note=ok|machine-inlining=ok\n'
+
+  # --- 8. Interface page — unchanged table and updated compiled-lowering paragraphs ----------
+  dm6_paragraph_or_fail "DM6 interface select paragraph" "$interface" \
+    '**`Runtime.select` is the native heterogeneous select over cells and timer arms.**' "$d6/if.select.txt"
+  dm6_paragraph_or_fail "DM6 interface channel paragraph" "$interface" \
+    '**A channel receive or send awaited through `awaitOp` binds its result type and attempts the ready path in-step.**' "$d6/if.channel.txt"
+  dm6_paragraph_or_fail "DM6 interface collapse paragraph" "$interface" \
+    '**Immediate single-use spawn+join collapse.**' "$d6/if.collapse.txt"
+  for pair in "select:$d6/if.select.txt" "channel:$d6/if.channel.txt" "collapse:$d6/if.collapse.txt"; do
+    dm6_norm "${pair#*:}" "$d6/if.${pair%%:*}.norm"
+  done
+  for needle in \
+    'Runtime.select` is the native heterogeneous select over cells and timer arms.' \
+    'task-op' \
+    'not a top-level classifier-recognized name' \
+    '15 `Runtime` and 6 `Async` names' \
+    'recognized in the existing generic op-operand resolution' \
+    'push, arm and arms are bound once' \
+    'Task.Join.value?' \
+    '.cell` arms' \
+    '.timer` arms are skipped' \
+    'executor-delivered fire' \
+    'earlier timer does not beat an already-resolved later cell' \
+    'Runtime.select` wrapper' \
+    'Machine.awaitOp' \
+    '(PinnedConn.route c).awaitOp' \
+    'ready scan registers, withdraws and claims nothing' \
+    'selectRaw`, `timerRaw` and `deadlineCell` remain unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned'; do
+    dm6_need_phrase "DM6 interface select paragraph" "$d6/if.select.norm" "$needle" "$interface"
+  done
+  for needle in \
+    'Channel.trySend`/`Channel.tryRecv`' \
+    '.sent`' \
+    '.value x`' \
+    '.closed`' \
+    'SendResult`/`RecvResult α`' \
+    '.full`/`.empty`' \
+    'Machine.awaitOp' \
+    'PinnedConn.route.awaitOp' \
+    'Mutex.lock`/`Semaphore.acquire`' \
+    'Mutex.tryLock`/`Semaphore.tryAcquire`' \
+    '`Unit` result' \
+    'Tier-1 `timeoutRaw` body' \
+    'mutex/semaphore infer a `Unit` body element' \
+    'ready channel/sync/select continuation runs inline on the current owner-lane step' \
+    'no registration' \
+    'fallback lowers through `PinnedConnRoute.awaitOp`'; do
+    dm6_need_phrase "DM6 interface channel paragraph" "$d6/if.channel.norm" "$needle" "$interface"
+  done
+  for needle in \
+    'Immediate single-use spawn+join collapse.' \
+    'simple non-anonymous cell binder' \
+    'same item list and `try` extent' \
+    'single-use and non-escaping' \
+    'spawnAwaitWithAbort` direct continuation with no completion cell' \
+    'RawCell.new`/`await`/`resolve`' \
+    'spawnWithAbort` call and cell state field' \
+    '.ok v`' \
+    '.error e`' \
+    '`Except ε R`' \
+    'child typed failure remains an `.error` value' \
+    'parent typed `try`/`catch` is not entered unless the parent rethrows or delivers it' \
+    'inherits the caller' \
+    '`__asyncAbort`' \
+    'commitStart2' \
+    '`rfl` against `RawCell (Except ε R)`' \
+    'Explicit `spawnAwait` is unchanged' \
+    'escaping or stored handles' \
+    'two joins' \
+    'multi-use' \
+    'unbound or anonymous spawns' \
+    'non-adjacent spawn+join with an intervening action' \
+    'non-spawn `RawCell.await`' \
+    'join ascriptions mentioning the cell keep the existing `spawnWithAbort` + `RawCell` cell path' \
+    'adds no public declaration, type, attribute, effect verb, awaitability table row, classifier top-level name or generated declaration name' \
+    'moves no scheduler, cancellation or route policy into native code' \
+    'CPS/reference semantics, the VM interpreter, the native sync core and the awaitability table remain unchanged'; do
+    dm6_need_phrase "DM6 interface collapse paragraph" "$d6/if.collapse.norm" "$needle" "$interface"
+  done
+  printf 'dm6|interface|machine-direct=21|classes=%s|rows=%s|table-sha=%s|mt-rows=%s|mt-sha=%s|compiled-paragraphs=ok\n' \
+    "$if_headings" "$if_rows" "$if_sha" "$mt_rows" "$mt_sha"
+
+  # --- 9. Decisions register — D39 and historical preservation -------------------------------
+  dm6_require_file "DM6 decisions register" "$decisions"
+  dm6_section_or_fail "DM6 decisions register" "$decisions" \
+    '### D39 — Compiled machines gain a narrowed direct fast path: ready channel/mutex/semaphore, ready-first select cell scan, and immediate single-use spawn+join collapse.' \
+    '^### |^## ' "$d6/d39.sec"
+  dm6_norm "$d6/d39.sec" "$d6/d39.norm"
+  for needle in \
+    '### D39' \
+    'Ready channel/mutex/semaphore.' \
+    'Channel.send`/`Channel.recv`' \
+    'Mutex.lock`' \
+    'Semaphore.acquire`' \
+    'trySend`/`tryRecv`/`tryLock`/`tryAcquire`' \
+    'SendResult`/`RecvResult α`/`Unit`' \
+    '.full`/`.empty`/`false`' \
+    'Machine.awaitOp' \
+    'PinnedConn.route.awaitOp' \
+    'Ready-first select.' \
+    'Runtime.select arm arms' \
+    'Task.Join.value?' \
+    '.cell` arms' \
+    'skips `.timer` arms' \
+    'executor-delivered fire' \
+    'earlier timer does not beat an already-resolved later cell' \
+    'Runtime.select` wrapper' \
+    'ready scan registers, withdraws and claims nothing' \
+    'Immediate single-use spawn+join collapse.' \
+    'simple non-anonymous cell binder' \
+    'same item list and `try` extent' \
+    'single-use and non-escaping' \
+    'spawnAwaitWithAbort' \
+    'no completion cell' \
+    'RawCell.new`/`await`/`resolve`' \
+    'spawnWithAbort` call and cell state field' \
+    '.ok v`' \
+    '.error e`' \
+    'Except ε R`' \
+    'child failure remains an `.error` value' \
+    'parent typed `try`/`catch` is not entered unless the parent rethrows or delivers it' \
+    '__asyncAbort`' \
+    'commitStart2' \
+    'rfl` against `RawCell (Except ε R)`' \
+    'Explicit `spawnAwait`' \
+    'escaping, stored, two-join, multi-use, unbound, anonymous, non-adjacent (for example MA5/MA10), non-spawn `RawCell.await` and join-ascription-mentioning-cell sites keep the existing `spawnWithAbort` + `RawCell` cell path' \
+    'Unchanged surfaces and limits.' \
+    'No new public declaration, type, attribute, effect verb, awaitability table row, classifier-recognized top-level name, generated declaration name or public helper is added' \
+    'parked operation integration through a native waiter descriptor remains deferred' \
+    'selectRaw` is unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'Evidence.' \
+    'DM1–DM5' \
+    'EN1/EN2' \
+    'MA1–MA11' \
+    'LI1–LI8' \
+    'MI1–MI6' \
+    'DC1–DC5' \
+    'NA1' \
+    'SL1–SL5' \
+    '44d778b720a867b1a10cb6bed5bcd92420621fe7' \
+    '44d778b' \
+    'guanyin' \
+    '32 logical CPUs' \
+    '--pin-cpus none' \
+    '5.04-5.24 / 7.28-7.39 / 6.57-6.59' \
+    '60 records' \
+    '5 interleaved cycles' \
+    '--iterations 1000' \
+    '--repeats 1' \
+    'without asserting thresholds, ratios or a fixed-worker claim' \
+    'raw stream is not committed under `bench/results/`' \
+    'D33, D36 and D38 remain unchanged'; do
+    dm6_need_phrase "DM6 decisions register D39" "$d6/d39.norm" "$needle" "$decisions"
+  done
+  for needle in "$h33" "$h36" "$h38"; do
+    grep -Fxq -- "$needle" "$decisions" ||
+      then_failed "DM6 decisions historical preservation Then: historical heading is missing or changed" \
+        "heading=[$needle]"
+  done
+  grep -Fq "and D39 is this register's last entry" "$decisions" ||
+    then_failed "DM6 decisions register Then: the last-entry sentence does not name D39"
+  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D39|status=ok\n'
+
+  # --- 10. Census pin consistency, module docstring and process-free prose --------------------
+  dm6_require_file "DM6 census fixture" "$census_sh"
+  dm6_require_file "DM6 census page" "$census_md"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 180' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=180"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 172' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=172"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 632' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=632"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 358' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=358"
+  for needle in \
+    '| M1 | 180 |' \
+    '| M2 | 172 |' \
+    '| M3a | 632 |' \
+    '| M3b | 358 |' \
+    'Sum of the four marker-line counts: 1342.' \
+    'M1 = 180`, `M2 = 172`, `M3a = 632`, `M3b = 358' \
+    'tests/direct-machine-fast-path-contract.sh' \
+    'base `0/0/0/0` → current `1/0/0/0`' \
+    'slice 1 `1/0/0/0` → current `2/0/0/4`' \
+    'slice 2 `2/0/0/4` → current `5/0/2/8`'; do
+    dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
+  done
+  printf 'dm6|census|m1=180|m2=172|m3a=632|m3b=358|sum=1342|script-page=agree|provenance=retained|status=ok\n'
+
+  dm6_require_file "DM6 module docstring" "$asyncfile"
+  awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
+    "$asyncfile" >"$d6/async-doc.txt"
+  [ -s "$d6/async-doc.txt" ] ||
+    then_failed "DM6 module docstring Then: the module docstring is absent" "path=[$asyncfile]"
+  dm6_norm "$d6/async-doc.txt" "$d6/async-doc.norm"
+  for needle in \
+    'Channel.trySend`/`tryRecv`' \
+    'Mutex.tryLock' \
+    'Semaphore.tryAcquire' \
+    'SendResult' \
+    'RecvResult α' \
+    '`Unit`' \
+    '`full`/`empty`/`false`' \
+    'Machine.awaitOp`' \
+    '(LeanIn.Runtime.PinnedConn.route c).awaitOp`' \
+    'LeanIn.Runtime.select' \
+    'Task.Join.value?' \
+    '.cell` arms' \
+    '.timer` arms' \
+    'becomes ready only through its executor-delivered fire' \
+    'earlier timer therefore does not beat an already-resolved later cell' \
+    'Runtime.select` wrapper' \
+    'registers, withdraws and claims nothing' \
+    'selectRaw` is unchanged' \
+    'standalone timer lowering is not implemented' \
+    'timer arms are not synchronously ready-scanned' \
+    'Tier-1 body' \
+    'timeoutRaw' \
+    'mutex lock or a semaphore acquire' \
+    'Tier-1 timeout body over a channel send/receive, mutex lock, semaphore acquire or `Runtime.select` uses the same ready/fallback lowering' \
+    'immediately followed in the same item list and try extent' \
+    'simple non-anonymous cell binder' \
+    'single-use and non-escaping' \
+    'spawnAwaitWithAbort` directly' \
+    'no completion cell is allocated' \
+    'RawCell.new`/`await`/`resolve`' \
+    'spawnWithAbort`' \
+    '.ok v`' \
+    '.error e`' \
+    '`Except ε R`' \
+    'child typed failure stays an `.error` value' \
+    'inherits the caller' \
+    '`__asyncAbort`' \
+    'rfl` against `RawCell (Except ε R)`' \
+    'commitStart2' \
+    'Explicit `Foo.spawnAwait` is unchanged' \
+    'escaping, stored, multi-use, unbound, anonymous, non-adjacent, control-flow-separated or cross-branch spawn+join, non-spawn `RawCell.await`, and a join ascription mentioning the cell keep the existing cell, `spawnWithAbort` and `RawCell.await` lowering' \
+    'no public declaration, awaitability row, effect verb or generated declaration name'; do
+    dm6_need_phrase "DM6 module docstring" "$d6/async-doc.norm" "$needle" "$asyncfile"
+  done
+  printf 'dm6|module-docstring|ready-sync-select=ok|timeout-rule=ok|collapse=ok|limits=ok\n'
+
+  # Synthetic process-free controls: a workflow word is flagged, domain words are not.
+  printf 'the planner asked for this change\n' >"$d6/process.mutant"
+  printf 'the Process.spawn worker and carrier loop are domain terms\n' >"$d6/process.benign"
+  if grep -qiE -- "$dm6_process_pattern" "$d6/process.mutant"; then :; else
+    setup_error "DM6 process-free detector affirmative control missed a workflow term"
+  fi
+  if grep -qiE -- "$dm6_process_pattern" "$d6/process.benign"; then
+    setup_error "DM6 process-free detector near-miss control flagged a domain term"
+  fi
+  printf 'dm6|control=process-free-detector|affirmative=hit|domain-near-miss=clean\n'
+
+  dm6_check_process_free "design chapter 14" "$design14"
+  dm6_paragraph_or_fail "DM6 process-free design chapter 12" "$design12" \
+    'When an awaited `Foo.spawn push c …` bound to a simple non-anonymous cell binder' "$d6/p12a.txt"
+  dm6_paragraph_or_fail "DM6 process-free design chapter 12" "$design12" \
+    '`LeanIn.Runtime.select` is not a top-level compiler form' "$d6/p12b.txt"
+  dm6_paragraph_or_fail "DM6 process-free design chapter 12" "$design12" \
+    'An awaited `Channel.send`/`Channel.recv`, `Mutex.lock`, `Semaphore.acquire` or `Runtime.select` operand' "$d6/p12c.txt"
+  cat "$d6/p12a.txt" "$d6/p12b.txt" "$d6/p12c.txt" >"$d6/p12.combined"
+  dm6_check_process_free "design chapter 12 additions" "$d6/p12.combined"
+  dm6_check_process_free "design chapter 7" "$design07"
+  dm6_check_process_free "async guide" "$guide"
+  cat "$d6/if.select.txt" "$d6/if.channel.txt" "$d6/if.collapse.txt" >"$d6/pif.combined"
+  dm6_check_process_free "interface additions" "$d6/pif.combined"
+  dm6_check_process_free "D39" "$d6/d39.sec"
+  dm6_check_process_free "module docstring" "$d6/async-doc.txt"
+  printf 'dm6|process-free|design14=ok|design12=ok|design07=ok|async-guide=ok|interface=ok|d39=ok|docstring=ok\n'
+}
+
 case "$selector" in
   DM1) run_DM1; exit 0 ;;
   DM2) run_DM2; exit 0 ;;
   DM3) run_DM3; exit 0 ;;
   DM4) run_DM4; exit 0 ;;
   DM5) run_DM5; exit 0 ;;
+  DM6) run_DM6; exit 0 ;;
 esac

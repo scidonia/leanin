@@ -10,6 +10,7 @@ nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6
 ```
 
 The fixture drives only external boundaries: DM1 invokes the built `perfDispatch` executable and
@@ -424,3 +425,175 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
 - **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5`.
 - **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
   `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
+
+## DM6 — documentation, measurement-record and census pin
+
+- **Actor:** documentation reader or benchmark operator invoking
+  `tests/direct-machine-fast-path-contract.sh DM6` from the repository root.
+- **Boundary:** tracked repository files read as external files only:
+  `docs/design/14-direct-machine-fast-path.md`, `docs/design/12-machine-spec.md`,
+  `docs/design/07-compiled-machines.md`, `docs/async-guide.md`, `docs/interface.md`,
+  `docs/decisions.md`, `LeanIn/Async.lean` (module docstring text only),
+  `tests/machine-await-contract.md`, `tests/machine-inlining-contract.md`,
+  `tests/dogfood-census-contract.sh` and `tests/dogfood-census-contract.md`, plus the fixture's own
+  temporary copies for detector controls. Nothing is built, linked or executed from the Lean runtime;
+  no `lake`, `lean`, `leanc`, live clock, network service or language model is invoked.
+- **Given:** the repository tree with the implemented lowering documentation, the M227
+  `perfDispatch --scenario machine-fastpath` measurement recorded on commit
+  `44d778b720a867b1a10cb6bed5bcd92420621fe7` (`44d778b`), the DM1-DM5 contract pages and the census
+  fixture/page totals and provenance.
+- **When:** the operator runs `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6`.
+  The fixture first runs synthetic detector self-controls, then parses the named files against the
+  required documentation, measurement, implementation-limit, interface, decision-register,
+  docstring, contract-note and census-pin assertions.
+- **Then:**
+  - The synthetic detector controls hold in the same run: a present phrase is detected while an
+    absent or mutated phrase is rejected; the median table parser accepts a valid row and rejects a
+    mutated value and a wrong `measured on` commit; the five-cycle command-block checker accepts a
+    concrete scratch `out=` and rejects `out=...` and an `out=` path under `bench/results/`; the
+    machine-direct row parser accepts an existing row and rejects an added `LeanIn.Runtime.select`
+    row; the table fingerprint distinguishes an added row; the prose detector flags a workflow term
+    while leaving domain terms clean.
+  - `docs/design/14-direct-machine-fast-path.md` has `## Implemented lowering (M227)` and
+    `## M227 measurement on 44d778b`, states that the lowering adds no new authoring syntax, public
+    API/declaration, awaitability table row, effect verb, classifier-recognized top-level name or
+    generated declaration name, and records that CPS/reference semantics, the VM interpreter,
+    `LeanIn/Runtime/VM.lean`, `LeanIn/Task/Sync.lean` and the native sync core are unchanged while
+    the parked native waiter descriptor and standalone timer lowering remain unimplemented and
+    deferred. The original candidate evaluation and the historical `d4669d0` record stay present:
+    all 12 `d4669d0` table rows bind `d4669d0`, and both
+    `bench/results/machine-fastpath-d4669d0.txt` and
+    `bench/results/campaign-d4669d0.md` links remain. `## What is contract and what is not`
+    states the implemented scope, the deferred parked/timer parts and the measurement limits.
+  - The M227 measurement section records the full commit
+    `44d778b720a867b1a10cb6bed5bcd92420621fe7` and short `44d778b`, code date `2026-12-17`, local
+    host `guanyin`, kernel `6.18.67`, CPU `Ryzen 9 7950X3D`, 32 logical CPUs, `--pin-cpus none`,
+    ambient load range `5.04-5.24 / 7.28-7.39 / 6.57-6.59`, `--scenario machine-fastpath`,
+    `--iterations 1000`, `--repeats 1`, `--binary .lake/build/bin/perfDispatch` and `--commit`
+    bound to the measured commit. It states the 60 raw records come from 5 interleaved cycles with
+    alternating mode order (`async cps direct` on odd cycles, `direct cps async` on even cycles).
+    The displayed fenced 5-cycle loop command contains
+    `M=44d778b720a867b1a10cb6bed5bcd92420621fe7`, a concrete `out=` assignment with no ellipsis
+    placeholder and not under `bench/results/`, `for op in spawn select channel timer`, `for cycle
+    in 1 2 3 4 5`, both alternating `modes=(async cps direct)` and `modes=(direct cps async)`
+    branches, `for mode in "${modes[@]}"`, the dispatch command
+    `bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" --iterations
+    1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch --commit "$M" >> "$out"`,
+    and three matching loop terminators. The section states the raw 60-line stream was produced by
+    that loop and is not committed under `bench/results/`, and no `bench/results/*44d778b*` file is
+    present.
+  - The M227 median-of-5 table carries exactly one row for each of the 12 operator x mode pairs, each
+    bound to `44d778b` with exact recorded `nsPerOp / p50 / p99 / p999` values: spawn async
+    `2317/1102/1933/8516`, spawn cps `4880/3517/5460/21031`, spawn direct `2265/1142/1934/14808`;
+    select async `473/90/160/310`, select cps `2079/942/3457/10580`, select direct `498/50/121/160`;
+    channel async `558/101/330/511`, channel cps `1278/221/2495/4539`, channel direct
+    `473/70/140/521`; timer async `2437/1833/3176/7304`, timer cps `2775/1944/3357/13867`, timer
+    direct `2271/1654/3326/7704`. The assertion is exact row equality, never a range, threshold,
+    ratio or magnitude bound.
+  - The observations and limits record the same-run async-versus-direct p50 observations (spawn
+    `1102` vs `1142`, channel `101` vs `70`, select `90` vs `50`, timer `1833` vs `1654`), with no
+    threshold, percentage, ratio, speedup target or fixed-worker claim asserted. They state the
+    limits: one local host, one carrier and one commit; ambient load higher than the `d4669d0` run
+    (`2.92-3.00 / 3.93-3.98 / 4.62-4.64`) so cross-run comparison is illustrative rather than paired
+    over time; parked, cancellation and closed paths and select/cell registration overhead are
+    unmeasured; the timer arm uses `HarnessClock`/`runVirtual`; no `perfstat` or callgrind counters
+    were collected; the raw stream is not committed; timing figures are records, not thresholds. The
+    compiled `async` arm description matches the implemented lowering: spawn collapses to the
+    existing `spawnAwait` direct continuation, channel uses the ready `trySend`/`tryRecv` path,
+    select uses the ready-first `Task.Join.value?` cell scan, and timer is unchanged.
+  - The implemented-lowering section states the ready channel/mutex/semaphore path (recognition via
+    existing generic op-operand resolution, operands bound once, public
+    `trySend`/`tryRecv`/`tryLock`/`tryAcquire` in-step with `SendResult`/`RecvResult α`/`Unit`
+    outcomes, `.full`/`.empty`/`false` fallback to the existing wrapper through `Machine.awaitOp` or
+    pinned `PinnedConn.route.awaitOp`, Tier-1 `timeoutRaw` body rule with mutex/semaphore `Unit`),
+    the ready-first select scope and limits (push/arm/arms bound once, `.cell` arms scanned in list
+    order with `Task.Join.value?`, `.timer` arms skipped, existing `Runtime.select` fallback, ready
+    scan registers/withdraws/claims nothing, `selectRaw` unchanged, standalone timer lowering not
+    implemented, timer arms not synchronously ready-scanned), the immediate single-use spawn+join
+    collapse (predicate and retained-cell fallback shapes including escaping/stored, two joins,
+    multi-use, unbound/anonymous, non-adjacent/control-flow-separated and join-ascription-mentioning
+    cell; child done/fail `.ok`/`.error` into an `Except ε R` join continuation so child typed
+    failure is a value; inherited `__asyncAbort`; dropped spawn-cell ascription still checked via
+    `rfl` against `RawCell (Except ε R)`; pinned both-branch `commitStart2`; explicit `spawnAwait`
+    unchanged), pinned ready-inline/fallback-route behavior, and no new public surface or generated
+    declaration.
+  - `docs/design/12-machine-spec.md` states `LeanIn.Runtime.select` is not a top-level
+    compiler-recognized form (top-level groups stay 15 `Runtime` / 6 `Async`), its awaited operand
+    is recognized in the existing generic op-operand resolution, and describes the ordered `.cell`
+    scan with `Task.Join.value?`, timer skip (timer ready only via executor-delivered fire; an
+    earlier timer does not beat a ready later cell), no-ready fallback through `Machine.awaitOp` or
+    pinned `PinnedConn.route.awaitOp`, ready scan registering/withdrawing/claiming nothing,
+    `selectRaw` unchanged and standalone timer lowering not implemented; it states the immediate
+    single-use spawn+join collapse predicate, value shape/ascription (`rfl` against
+    `RawCell (Except ε R)`, child typed failure `.error` value, inherited `__asyncAbort`), pinned
+    `commitStart2`, and retained cell/`spawnWithAbort` shapes (including non-adjacent MA5/MA10); it
+    states `selectRaw`, `timerRaw` and `deadlineCell` remain unchanged and the pinned ready/fallback
+    rules.
+  - `docs/design/07-compiled-machines.md` and `docs/async-guide.md` each state the ready
+    channel/mutex/semaphore path with `.full`/`.empty`/`false` wrapper fallback (non-pinned
+    `Machine.awaitOp`, pinned `PinnedConn.route.awaitOp`), `Runtime.select` ready-first `.cell`
+    scan, timer skip, wrapped fallback, `selectRaw` and standalone timer limits, immediate
+    single-use spawn+join collapse with `.ok`/`.error` `Except` value shape, inherited
+    `__asyncAbort`, dropped-ascription elaboration check, pinned `commitStart2`, retained cell
+    shapes, nothing registered on ready paths, and that these ready paths add no new form,
+    awaitability row, effect verb, public helper or classifier-recognized top-level name (existing
+    15/6 groups and form/effect table unchanged). The async guide's compiled-form table has exactly
+    its existing 17 rows with no `Runtime.select`, channel/sync or collapse row.
+    `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
+    existing cell+`RawCell.await` path under the immediate-only collapse rule, and
+    `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
+  - `docs/interface.md` §4 awaitability table keeps the same classes and row set (the parsed class
+    and row region hashes to
+    `92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f` and the same 10 class
+    headings and 573 table lines), including `machine-op`, `machine-direct`, `cps-only` and `io`;
+    the machine-direct rows are exactly the 21 existing rows
+    (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
+    `LeanIn.Async.awaitOp`,
+    `LeanIn.Runtime.Io.acceptRaw/closeRaw/recvRaw/recvStallRaw/recvTimeoutRaw/sendAllRaw/sendRaw/sleepRaw`,
+    `LeanIn.Runtime.RawCell.await/new/resolve`, `LeanIn.Runtime.VM.runAsync`,
+    `LeanIn.Runtime.selectRaw`, `LeanIn.Runtime.timeoutRaw`, `LeanIn.Runtime.timerRaw`) with no
+    class change and no added row. §9 still lists the existing 82 `MT01`-`MT48` refusal rows whose
+    parsed table hashes to
+    `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719` with no added or modified
+    row. The compiled-machine paragraphs state the ready channel/sync path and fallback, ready-first
+    `Runtime.select` cell scan and limits (`selectRaw`, standalone timer), immediate spawn+join
+    collapse with value/ascription/pinned rules and retained shapes, no new public
+    declaration/classifier name/awaitability row/effect verb, and that the effect-set table and
+    classifier groups remain unchanged.
+  - `docs/decisions.md` contains `### D39` recording the narrowed direct fast-path decision:
+    ready channel/mutex/semaphore in-step/fallback, ready-first select scan/limits, immediate
+    single-use spawn+join collapse value/ascription/pinned/fallback shapes, unchanged surfaces and
+    limits (deferred native waiter descriptor, `selectRaw`/standalone timer unchanged), DM1-DM5
+    contract evidence, and the M227 measurement provenance/limits including commit
+    `44d778b720a867b1a10cb6bed5bcd92420621fe7`, host `guanyin`, 32 logical CPUs, `--pin-cpus none`,
+    load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
+    thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
+    D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
+    unrenumbered, and the register's last-entry sentence names D39.
+  - The census fixture and page agree on the current fixture totals: the script's pinned totals are
+    `M1 = 180`, `M2 = 172`, `M3a = 632`, `M3b = 358`, the page's pinned table and sum carry the
+    same four values and sum `1342`, the live `## DC1` Then states the same four values, and the
+    page retains the old-to-new provenance history for `tests/direct-machine-fast-path-contract.sh`
+    (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`). The `LeanIn/Async.lean` module docstring
+    states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the
+    spawn+join collapse value/ascription/pinned rules. The implemented/measurement prose in design
+    chapter 14, the design chapter 12 additions, the design chapter 07, async-guide and interface
+    additions, D39 and the module docstring contain none of the excluded vocabulary, while unchanged
+    pre-existing domain uses of words outside those regions are untouched.
+- **Why:** pins the implemented direct-fast-path documentation, the M227 measurement record and its
+  limits, the unchanged public interface/refusal tables, the D39 decision register entry and the
+  census totals together so the documented lowering, measurement values and public promises cannot
+  drift apart.
+- **Limits:** pure text and file reads plus temporary synthetic detector controls; no build, Lean
+  execution, live clock, network, language model or private state is used. The 12 timing rows are
+  compared only for exact equality to the recorded table, never bounded or compared across runs;
+  no speedup, ratio or fixed-worker claim is asserted, and the raw M227 stream is not expected under
+  `bench/results/`.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked pages and fixtures
+  `docs/design/14-direct-machine-fast-path.md`, `docs/design/12-machine-spec.md`,
+  `docs/design/07-compiled-machines.md`, `docs/async-guide.md`, `docs/interface.md`,
+  `docs/decisions.md`, `LeanIn/Async.lean` (module docstring), `tests/machine-await-contract.md`,
+  `tests/machine-inlining-contract.md`, `tests/dogfood-census-contract.sh`,
+  `tests/dogfood-census-contract.md`.

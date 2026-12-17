@@ -138,7 +138,21 @@ terms once and attempts the public synchronous ready operation in-step (`Channel
 continues directly with the typed result and no suspension registration, while `full`/`empty`/`false`
 falls back to the existing blocking wrapper (`Channel.send`/`recv`, `Mutex.lock`, `Semaphore.acquire`)
 through `Machine.awaitOp` or, in a pinned body, `(LeanIn.Runtime.PinnedConn.route c).awaitOp`. A pinned
-body's ready branch continues inline on its current owner-lane step. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
+body's ready branch continues inline on its current owner-lane step. An awaited `LeanIn.Runtime.select`
+`arm arms` spelled as the op operand of either `awaitOp` form is recognized through the same existing
+generic operand path (no new top-level classifier pattern or effect-naming group): it binds its push, arm
+and arms terms once, scans `arm :: arms` in list order with the public `Task.Join.value?` over the `.cell`
+arms, continues directly with the first ready cell's mapped value, and skips `.timer` arms because a timer
+becomes ready only through its executor-delivered fire (an earlier timer therefore does not beat an
+already-resolved later cell). When no cell arm is ready it falls back to the existing `Runtime.select`
+wrapper on the same bound locals through `Machine.awaitOp` or, in a pinned body,
+`(LeanIn.Runtime.PinnedConn.route c).awaitOp`; the ready scan registers, withdraws and claims nothing,
+while the fallback preserves first-completion claim, loser withdrawal, producer retention, cancellation,
+timer retirement and owner-lane commit. Limits: `selectRaw` is unchanged (no public `RawCell` readiness
+probe is added), standalone timer lowering is not implemented (#220 NO-GO; a timer arm exists only inside
+the `Runtime.select` fallback), and timer arms are not synchronously ready-scanned. These ready paths add
+no public declaration, awaitability row, effect verb or generated declaration name; the existing wrappers
+stay on every fallback. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
 result type `LeanIn.Runtime.RawCell (Except ε R)`, where `Except ε R` is read from the spawn declaration's own
 `IO (LeanIn.Runtime.RawCell (Except ε R))` type, so the cell crosses suspensions as a typed field
 without an ascription; compiled lowering starts the child through the generated internal `spawnWithAbort`
@@ -155,12 +169,13 @@ arms a one-shot timer that resolves `cell` with `v` at the deadline — first-wi
 the returned retirement action (`IO Unit`; an in-step effect that does not suspend: running it removes the
 wheel entry exactly once, whether before or after the fire, and setting the `cancel` token first makes an
 already-taken fire inert). A deadline race `await (LeanIn.Runtime.timeoutRaw push clock d body)` bounds a
-Tier-1 body — a machine call, a spawn-await, an `awaitOp`/channel operation, a `sleepRaw`, or a
+Tier-1 body — a machine call, a spawn-await, an `awaitOp`/channel/sync/select operation, a `sleepRaw`, or a
 `RawCell.await` — against the deadline through one first-wins cell: a body win reads `some v` and retires the
 timer's wheel entry eagerly (both arrival orders converge on one fire-or-retire outcome), a deadline win reads `none` while the loser settles via its own path with nothing withdrawn; a bound result is typed `Option α`
 with `α` from the body's mapping (`Option (Except ε R)` for a machine call or spawn-await, `Option Unit` for a
-sleep, the op's result type for a channel operation, the cell's element for a join) and an ascription still
-wins. Bodies whose suspend policy is value-shaping (`recvRaw`, `sendRaw`/`sendAllRaw`, the `Op.*` forms) are
+sleep, a mutex lock or a semaphore acquire, the op's result type for a channel/sync/select operation, the
+cell's element for a join) and an ascription still wins. A Tier-1 timeout body over a channel send/receive,
+mutex lock, semaphore acquire or `Runtime.select` uses the same ready/fallback lowering stated above. Bodies whose suspend policy is value-shaping (`recvRaw`, `sendRaw`/`sendAllRaw`, the `Op.*` forms) are
 refused with the effect named — stage the suspension's result in a `RawCell` and race it against a `timerRaw`
 arm instead, or spawn a runner machine that performs the suspension under its full policy and resolves a
 staged cell. A compiled machine whose carried connection parameter's declared type resolves to the public opaque
@@ -175,17 +190,22 @@ refused commit so no caller code runs on the completing carrier; internal delive
 completion callbacks may run on the completing carrier. Non-pinned machines emit the base lowering unchanged.
 An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
-machine entry name `Foo c args` remains unclassified. When an awaited `Foo.spawn` into a simple cell binder
-is immediately followed in the same item list by an awaited `RawCell.await` of that cell, the cell handle
-is single-use and non-escaping (its only occurrence is the join operand and it is not referenced after the
-join), and both items are in the same try extent, the pair collapses to the generated internal
-`spawnAwaitWithAbort` directly: no completion cell is allocated, the child's done and typed fail deliver
-`.ok v` and `.error e` to the same join continuation typed `Except ε R` (a parent typed catch handler is not
-entered by a child failure delivered as an `.error` value), the child inherits the caller's abort
-destination, a spawn-cell ascription is still checked at elaboration, and in a pinned body the settlement
-is registered through `commitStart2` so both branches commit onto the owner lane while the child's fail
-continuation stays unused. Escaping, multi-use, unbound, non-adjacent, control-flow-separated or
-cross-branch spawn+join keeps the existing cell, `spawnWithAbort` and `RawCell.await` lowering. Field types
+machine entry name `Foo c args` remains unclassified. When an awaited `Foo.spawn` into a simple
+non-anonymous cell binder is immediately followed in the same item list and try extent by an awaited
+`RawCell.await` of that cell, and the cell handle is single-use and non-escaping (its only occurrence is
+the join operand and it appears nowhere after the join, including branches, loops, nested binders and type
+ascriptions), the pair collapses to the generated internal `spawnAwaitWithAbort` directly: no completion
+cell is allocated (`RawCell.new`/`await`/`resolve`, `spawnWithAbort` and a cell state field are absent),
+the child's done and typed fail map `.ok v` and `.error e` to the same join continuation typed
+`Except ε R` (a child typed failure stays an `.error` value, so a parent typed `try`/`catch` is not entered
+unless the parent rethrows or delivers it), the child inherits the caller's `__asyncAbort` (a child
+transport abort goes to that destination directly, never `.error`), a spawn-cell ascription is still
+checked at elaboration (`rfl` against `RawCell (Except ε R)`), and in a pinned body the settlement is
+registered through `commitStart2` so both delivered branches commit onto the owner lane while a refused
+commit, stop or late child runs no caller code. Explicit `Foo.spawnAwait` is unchanged; escaping, stored,
+multi-use, unbound, anonymous, non-adjacent, control-flow-separated or cross-branch spawn+join, non-spawn
+`RawCell.await`, and a join ascription mentioning the cell keep the existing cell, `spawnWithAbort` and
+`RawCell.await` lowering. Field types
 are inferred
 without a general elaboration pass: a threaded parameter keeps its signature
 type, an `Io.recvRaw`-bound variable is `ByteArray`, a `recvTimeoutRaw`-bound one is
