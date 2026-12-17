@@ -66,6 +66,86 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "Use exact F205 plan paths and give B213 its own PerfDispatch/dispatch files so benchmark expansion can run alongside F205/F207 without broad tests/ or PerfWorkloads/bench work overlap.",
+      "changes": [
+        {
+          "item": "F205",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-bracket-contract.md",
+            "tests/machine-bracket-contract.sh",
+            "tests/machine-bracket",
+            "tests/trace-harness-contract.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/decisions.md",
+            "docs/releases"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "B213",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench",
+            "LeanIn/Exe/PerfBench.lean",
+            "LeanIn/Exe/PerfWorkloads.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "lakefile.lean",
+            "docs/PERFORMANCE.md",
+            "tests"
+          ],
+          "to": [
+            "bench/PROTOCOL.md",
+            "bench/runtime.sh",
+            "bench/run.sh",
+            "bench/echo-client.py",
+            "bench/echo-client.rs",
+            "bench/echo-lean",
+            "bench/echo-node.js",
+            "bench/echo-tokio",
+            "bench/dispatch.sh",
+            "bench/results",
+            "LeanIn/Exe/PerfBench.lean",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "lakefile.lean",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -84,16 +164,25 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
         "LeanIn/Task/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
         "LeanIn/Net/Process.lean",
         "LeanIn/Test/Control.lean",
+        "LeanIn/Test/TracePairing.lean",
         "LeanIn/Exe/Controls.lean",
-        "tests/",
+        "tests/machine-bracket-contract.md",
+        "tests/machine-bracket-contract.sh",
+        "tests/machine-bracket",
+        "tests/trace-harness-contract.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
         "docs/interface.md",
         "docs/async-guide.md",
-        "docs/design/07-compiled-machines.md",
-        "docs/design/12-machine-spec.md",
-        "docs/decisions.md"
+        "docs/decisions.md",
+        "docs/releases"
       ],
       "overlap": "serialize",
       "order": 1,
@@ -209,13 +298,21 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "outcome": "The benchmark instrument adds matched-worker peer executor suites (Tokio current_thread and multi-thread with matched carrier counts, Node where meaningful), carrier-count scaling (1/2/4/8), the worker0 contention/saturator arm, per-stream dispatch with inline/shared/mailbox and outcome-cell variants, wake-path decomposition, p50/p99/p999 plus perf-stat counters, a two-worker echo topology with a LeanIn bind-host option, and per-stream lifecycle microbenchmarks; raw records, protocol and performance-map documentation name commit, device, load and limits.",
       "dependsOn": [],
       "ownedPaths": [
-        "bench/",
+        "bench/PROTOCOL.md",
+        "bench/runtime.sh",
+        "bench/run.sh",
+        "bench/echo-client.py",
+        "bench/echo-client.rs",
+        "bench/echo-lean",
+        "bench/echo-node.js",
+        "bench/echo-tokio",
+        "bench/dispatch.sh",
+        "bench/results",
         "LeanIn/Exe/PerfBench.lean",
-        "LeanIn/Exe/PerfWorkloads.lean",
+        "LeanIn/Exe/PerfDispatch.lean",
         "LeanIn/Exe/DefuncEcho.lean",
         "lakefile.lean",
-        "docs/PERFORMANCE.md",
-        "tests/"
+        "docs/PERFORMANCE.md"
       ],
       "overlap": "serialize",
       "order": 6,
