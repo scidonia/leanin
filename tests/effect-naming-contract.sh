@@ -82,9 +82,10 @@ prepare_build() {
   local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
   local pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
   local lane_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
+  local spsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
   a4_loader_so="$tmp/lp.so"
-  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common >"$build_log" 2>&1; then
-    setup_error "LeanIn:static, netuv, pinned_cell or lane_handoff_common did not build" "$(tail -n 20 "$build_log")"
+  if ! timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc >"$build_log" 2>&1; then
+    setup_error "LeanIn:static, netuv, pinned_cell, lane_handoff_common or lane_handoff_spsc did not build" "$(tail -n 20 "$build_log")"
   fi
   [ -f "$leanin_lib" ] ||
     setup_error "missing library archive: $leanin_lib" "run: lake build LeanIn:static"
@@ -94,8 +95,10 @@ prepare_build() {
     setup_error "missing pinned-cell shim archive: $pinned_lib" "run: lake build pinned_cell"
   [ -f "$lane_handoff_lib" ] ||
     setup_error "missing lane-handoff shim archive: $lane_handoff_lib" "run: lake build lane_handoff_common"
+  [ -f "$spsc_handoff_lib" ] ||
+    setup_error "missing SPSC handoff shim archive: $spsc_handoff_lib" "run: lake build lane_handoff_spsc"
   if ! timeout 300 "${CC:-cc}" -shared -fPIC -o "$a4_loader_so" \
-      -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" -luv \
+      -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" "$spsc_handoff_lib" -luv \
       >"$tmp/loader.log" 2>&1; then
     setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/loader.log")"
   fi
