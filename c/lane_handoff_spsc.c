@@ -368,11 +368,13 @@ LEAN_EXPORT uint8_t np_spsc_wake_failed(b_lean_obj_arg ring_arg) {
 /* Borrowed offer: `item_arg` is a borrow. Success marks a non-scalar payload multi-threaded, retains it once, writes
    the slot, and release-exchanges the advanced tail into the packed word with the armed bit cleared; the old arm
    bit is the unique wake obligation. Every pre-publication refusal (full, closed, wrongOwner) leaves the borrow
-   untouched. wakeFailed is post-publication: the payload was marked, retained once, stored, and published into the
-   ring (the ring owns that reference) and the ring phase is set to closing; the caller must not retry the offer as
-   refused. Returns the unboxed SpscOffer tag: 0 accepted, 1 full, 2 closed, 3 wrongOwner, 4 wakeFailed. No lock
-   or wait in any branch; fixed steps under exclusive producer ownership, with one publication exchange and at most
-   three doorbell write attempts. */
+   untouched. wakeFailed is post-publication only for the publication that itself fails its claimed doorbell kick:
+   the payload was marked, retained once, stored, and published into the ring (the ring owns that reference) and the
+   ring phase is set to closing; the caller must not retry that offer as refused. A later offer on an already-faulted
+   ring returns wakeFailed before publication with the borrow untouched (no mark, retain, or drop). Returns the
+   unboxed SpscOffer tag: 0 accepted, 1 full, 2 closed, 3 wrongOwner, 4 wakeFailed. No lock or wait in any branch;
+   fixed steps under exclusive producer ownership, with one publication exchange and at most three doorbell write
+   attempts. */
 LEAN_EXPORT uint8_t np_spsc_try_offer(b_lean_obj_arg producer_arg, uint64_t owner,
                                       b_lean_obj_arg item_arg) {
   spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(producer_arg);

@@ -28,10 +28,12 @@ condition variable, or any lock in steady state, and neither allocates or return
 waiter, or result cell.
 
 Every pre-publication refusal of `tryOffer` (`.full`, `.closed`, `.wrongOwner`) leaves the caller's borrowed payload
-untouched: no retain, no multi-threaded mark, and no drop. `.wakeFailed` is a post-publication outcome: the payload
-was marked, retained once, stored, and published, so the ring owns one reference on it and the ring phase is
-`closing`; the caller must not retry that offer as refused. `tryTake` transfers the ring's single owned reference
-into `.item`.
+untouched: no retain, no multi-threaded mark, and no drop. `.wakeFailed` is post-publication only for the
+publication that itself fails its claimed doorbell kick: that payload was marked, retained once, stored, and
+published, so the ring owns one reference on it and the ring phase is `closing`; the caller must not retry that
+offer as refused. A later offer on an already-faulted ring reports `.wakeFailed` as a pre-publication refusal with
+the caller's borrow untouched (no retain, no multi-threaded mark, no drop) and publishes nothing. `tryTake` transfers
+the ring's single owned reference into `.item`.
 
 ## Readiness, doorbell, and wake-target delivery
 
@@ -44,7 +46,8 @@ most three doorbell write attempts, so `.accepted` means either no wake was owed
 doorbell; there is no ignorable public `needsWake` flag. A persistent `EINTR` past that bound or any other genuine
 doorbell write failure is a sticky ring fault: the ring transitions to closing, the publication or first
 cut itself is still applied (a published payload is owned by the ring and the caller must not retry it as refused),
-and the call reports `.wakeFailed` instead of success, and later offers, cuts, and arm calls report `.wakeFailed`.
+and the call reports `.wakeFailed` instead of success; later offers report `.wakeFailed` before publication with the
+caller's borrow untouched, and later cuts and arm calls report `.wakeFailed`.
 The sole consumer still drains accepted items to `.closed`, and `SpscRing.wakeFailed` observes the fault.
 
 `SpscConsumer.deliverWake` drains the doorbell with the native nonblocking read and, on `.woke`, delivers the pump
@@ -122,9 +125,10 @@ inductive SpscOffer where
   | full
   | closed
   | wrongOwner
-  /-- The payload was marked, retained once, and published, and the ring owns that one reference; the claimed
-  doorbell kick failed, the ring is faulted with its phase set to closing, and the caller must not retry the offer
-  as refused. -/
+  /-- For the publication that itself fails its claimed doorbell kick: the payload was marked, retained once, and
+  published, and the ring owns that one reference; the ring is faulted with its phase set to closing, and the caller
+  must not retry that offer as refused. A later offer on an already-faulted ring reports `.wakeFailed` before
+  publication with the caller's borrow untouched (no retain, no multi-threaded mark, no drop). -/
   | wakeFailed
 deriving Inhabited, BEq, Repr
 
@@ -231,8 +235,10 @@ namespace SpscProducer
 
 /-- **Borrowed offer.** On `.accepted`, C marks a non-scalar payload multi-threaded and retains it once before the
 release publication. On `.full`, `.closed`, and `.wrongOwner`, C neither retains, marks, nor drops the borrow. On
-`.wakeFailed`, the payload was already marked, retained once, stored, and published, so the ring owns one reference
-on it and the ring phase is closing; the caller must not retry the offer as refused. The single producer endpoint
+`.wakeFailed` from the publication that itself fails its claimed doorbell kick, the payload was already marked,
+retained once, stored, and published, so the ring owns one reference on it and the ring phase is closing; the caller
+must not retry that offer as refused. A later offer on an already-faulted ring reports `.wakeFailed` before
+publication, with the caller's borrow untouched: C neither retains, marks, nor drops it. The single producer endpoint
 is serialized: a caller does not overlap calls on the same producer endpoint. The offer is fixed-step under
 exclusive producer ownership: one publication exchange and, when an armed bit is claimed, at most three
 nonblocking doorbell write attempts.
