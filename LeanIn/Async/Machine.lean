@@ -15,7 +15,13 @@ naming the LeanIn runtime, so a second backend — `LeanIn.Async.StdAsync` — d
 
 The completion's failure channel is parameterized by the machine family's raise type `ε`: a machine
 declaring `raises E` ends through `CompletionOf E α`, while the `Completion α` abbrev keeps the
-`IO.Error`-raised shape every existing caller uses.
+`IO.Error`-raised shape every existing caller uses. A machine also carries an internal abort destination
+beside its completion: a transport abort's reason is always an `IO.Error` at every raise type `ε`, and it
+is delivered to an `AbortDestination` distinct from `CompletionOf.fail`, so it never maps into `ε` or
+enters the typed fail channel. Under compiled lowering the native abort source is a transport failure
+from `LeanIn.Async.Op.read`/`Op.send`/`Op.sendAll`, which invokes the destination directly and bypasses
+typed catch handlers; compiled `spawn`/`spawnAwait` calls inherit the caller's destination. The observer
+surface is the `CompletionOf` and `AbortDestination` pair passed to the generated `runWithAbort`.
 
 A compiled body can also await a pending computation. `Machine.awaitOp` is that awaiting form stated
 neutrally: the route and the pending computation are the backend's, selected by an `Awaitable` instance, so
@@ -29,8 +35,11 @@ The LeanIn adapter stays where it was: `LeanIn.Async.Op.leanIn` builds the inter
 namespace LeanIn.Async
 
 /-- The two terminal channels of a compiled machine: a successful result and a raise of the machine's
-raise type `ε`. The callback syntax exposes this continuation directly; a result-bearing `async def`
-hides it behind the public entry its backend generates. -/
+raise type `ε`. The callback syntax exposes this continuation directly: a compiled callback machine takes
+the done and fail continuations as direct `R → IO Unit` / `ε → IO Unit` parameters and constructs no
+`CompletionOf` value, while a result-bearing `async def` hides the record behind the entry its backend
+generates. `CompletionOf`'s public two-field shape is unchanged. An abort is not one of these channels: it
+travels through the internal `AbortDestination` below. -/
 structure CompletionOf (ε : Type) (α : Type) where
   /-- Deliver the machine's result. -/
   done : α → IO Unit
@@ -39,6 +48,16 @@ structure CompletionOf (ε : Type) (α : Type) where
 
 /-- The `IO.Error`-raised completion, the compat surface for existing callers. -/
 abbrev Completion (α : Type) := CompletionOf IO.Error α
+
+/-- The internal destination of a transport abort's reason, distinct from `CompletionOf.fail`: always
+`IO.Error` at every machine raise type `ε`, never mapped into `ε` and never entering the typed fail
+channel. A compiled machine's state carries one so the destination survives suspension to cleanup; an
+observer installs its abort callback as this destination alongside the `CompletionOf` callbacks passed
+to the generated `runWithAbort`. -/
+abbrev AbortDestination := IO.Error → IO Unit
+
+/-- The default abort destination: rethrow the abort reason at the resume site, unscoped. -/
+def AbortDestination.unscoped : AbortDestination := fun reason => throw reason
 
 /-- A compiled machine's neutral entry: the connection is the effect interface and the machine ends through
 `CompletionOf ε`. A generated `run` with its own parameters applied has this shape when the declaration's

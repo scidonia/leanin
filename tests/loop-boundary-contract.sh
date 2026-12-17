@@ -241,7 +241,7 @@ lb1() {
     then_failed "LB1 plain: postReturnSend=[$p_post], expected failed after the creating run released its loop" \
       "record: [$prec]"
   fi
-  if [ "$p_post_error" != "Io: the libuv loop has been stopped" ]; then
+  if [ "$p_post_error" != "Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop" ]; then
     then_failed "LB1 plain: postReturnError=[$p_post_error], expected the stopped-loop refusal" \
       "record: [$prec]"
   fi

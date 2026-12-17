@@ -204,9 +204,19 @@ private structure CancelSettlement where
   cleanup : CleanupState := {}
   deriving Inhabited, Nonempty
 
+/-- The per-token cancellation wait table: one-shot actions run when the token is cancelled. `draining` is the
+latched cancellation of this table, so a watch registration observes cancellation either by its recheck running
+the action itself or by the drain taking its entry, never both. -/
+private structure WaitState where
+  nextId : Nat := 0
+  draining : Bool := false
+  waiters : List (Nat × IO Unit) := []
+  deriving Inhabited
+
 /-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
-whether it is a direct root's, the settlement cell, and the step-failure handler a finalizer's own token carries.
-Private: the public `Cancel` below is the only type a caller sees. -/
+whether it is a direct root's, the settlement cell, the step-failure handler a finalizer's own token carries, and
+the per-token cancellation wait registration. Private: the public `Cancel` below is the only type a caller
+sees. -/
 private structure CancelImpl where
   /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
   while a cancellation may set it from another. -/
@@ -224,6 +234,8 @@ private structure CancelImpl where
   carrier ran it. An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps
   travelling to its carrier as before. -/
   stepFailure : Option (IO.Error → IO Unit)
+  /-- One-shot cancellation waits registered on this token, drained once when cancellation is requested. -/
+  waits : Std.Mutex WaitState
 
 /-- The operations behind a cancellation token, kept in a private spec so the public type has no public
 eliminator: no `cases` can reach the flag, id, root marker, settlement cell or step-failure handler behind a
@@ -315,7 +327,7 @@ private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : I
        without repeating the id of a token that may still be alive")
   let n : Nat := prior.toNat
   return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
-    stepFailure⟩
+    stepFailure, ← Std.Mutex.new ({} : WaitState)⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
 direct root, registers no outer-cell observer, and carries no step-failure handler.
@@ -884,6 +896,70 @@ def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modif
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
 
+/-- **Register a cancellation wait on a token.** Returns `some id` when the wait was registered before
+cancellation; `none` when the token was already set or a cancellation drain observed it during registration, in
+which case `act` ran once on this thread. `act` runs at most once: either from the cancellation drain or from an
+overlapping registration's recheck, never both.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
+  if ← c.isSet then
+    act
+    return none
+  let ci := Cancel.toImpl c
+  let registered ← ci.waits.atomically do
+    let st ← get
+    if st.draining then return (none : Option Nat)
+    let id := st.nextId
+    modify fun _ => { st with nextId := id + 1, waiters := st.waiters ++ [(id, act)] }
+    return some id
+  match registered with
+  | none =>
+      act
+      return none
+  | some id =>
+      if !(← c.isSet) then return (some id)
+      -- Recheck after publishing: a cancellation may have set the token and drained, or missed, this entry.
+      let tookMine ← ci.waits.atomically do
+        let st ← get
+        let present := st.waiters.any (fun p => p.1 == id)
+        if present then
+          modify fun _ => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+        return present
+      if tookMine then act
+      return none
+
+/-- **Remove one registered cancellation wait.** Only that id for that token is removed; a token's ids are
+private to its own table, so another token's registration is untouched.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def unwatch (c : Cancel) (id : Nat) : IO Unit :=
+  (Cancel.toImpl c).waits.atomically do
+    modify fun st => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+
+/-- Take and run every registered wait exactly once, returning the first failure without stopping the rest. A
+second call is a no-op because `draining` latches the first drain. -/
+private def drainWaitActions (c : Cancel) : IO (Option IO.Error) := do
+  let ws ← (Cancel.toImpl c).waits.atomically do
+    let st ← get
+    if st.draining then return ([] : List (IO Unit))
+    modify fun _ => { st with draining := true, waiters := [] }
+    return st.waiters.map (fun p => p.2)
+  let mut failure : Option IO.Error := none
+  for act in ws do
+    try
+      act
+    catch e =>
+      if failure.isNone then failure := some e
+  return failure
+
+/-- **Set the token and drain its registered waits exactly once (idempotent).** Used for child or per-effect
+tokens driven by cancellation, where the token's waits are the whole cancellation registration.
+**Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
+def cancel (c : Cancel) : IO Unit := do
+  c.set
+  match ← drainWaitActions c with
+  | some e => throw e
+  | none   => pure ()
+
 /-- **The step-failure handler this token carries**, or `none` for every ordinary token. Fixed at minting, so
 this is a plain read with no lock and no allocation. -/
 private def stepFailure? (c : Cancel) : Option (IO.Error → IO Unit) := (Cancel.toImpl c).stepFailure
@@ -1356,6 +1432,12 @@ structure Waiter (α : Type) where
   /-- The continuation, run under the context of the worker that fires it. -/
   run : α → Ctx → IO Unit
 
+/-- One registered wait on a join cell: the waiter and the cancellation watch that removes it when the waiting
+computation is cancelled. -/
+private structure Entry (α : Type) where
+  waiter : Waiter α
+  watchId : Option Nat := none
+
 end Join
 
 /-- **The published payload of a join cell.** A native one-shot slot: empty until the resolution that fills it,
@@ -1391,7 +1473,7 @@ one-shot value cell. The mutex orders registration against the drain that delive
 value is not in it. Private — a handle exposes neither. -/
 private structure JoinImpl (α : Type) where
   /-- The waiters registered before the value arrived. -/
-  waiters : Std.Mutex (List (Join.Waiter α))
+  waiters : Std.Mutex (List (Join.Entry α))
   /-- The one published value, empty until the resolution that fills it. -/
   value : JoinValueCell α
 
@@ -1429,7 +1511,7 @@ private def Join.ofImpl {α : Type} (j : JoinImpl α) : Join α := (joinSpec α)
 private def Join.toImpl {α : Type} (j : Join α) : JoinImpl α := (joinSpec α).toImpl j
 
 /-- The waiter list and its lock, for this file's own operations only. -/
-private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (List (Join.Waiter α)) :=
+private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (List (Join.Entry α)) :=
   (Join.toImpl j).waiters
 
 /-- The one-shot value cell, for this file's own operations only. -/
@@ -1438,7 +1520,7 @@ private def Join.valueCell {α : Type} (j : Join α) : JoinValueCell α := (Join
 /-- **An empty cell**: a mutex with no waiters, and a value cell with nothing published.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.new : IO (Join α) := do
-  let waiters ← Std.Mutex.new ([] : List (Join.Waiter α))
+  let waiters ← Std.Mutex.new ([] : List (Join.Entry α))
   let value : JoinValueCell α ← joinValueCellNew
   return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
@@ -1450,7 +1532,7 @@ def Join.resolved (v : α) : IO (Join α) := do
   let value : JoinValueCell α ← joinValueCellNew
   unless ← joinValuePublish value v do
     throw (IO.userError "Join.resolved: a fresh value cell already held a value")
-  let waiters ← Std.Mutex.new ([] : List (Join.Waiter α))
+  let waiters ← Std.Mutex.new ([] : List (Join.Entry α))
   return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
 /-- **Deliver one waiter as an item on `push`.**
@@ -1463,11 +1545,19 @@ private def Join.deliver (push : Item → BaseIO Unit) (w : Join.Waiter α) (v :
 
 /-- Take the registered waiters, leaving the cell's list empty. The drain runs once, after the value is
 published, and no later registration can add to it: a waiter that arrives afterwards finds the value. -/
-private def Join.takeWaiters {α : Type} (j : Join α) : IO (List (Join.Waiter α)) :=
+private def Join.takeWaiters {α : Type} (j : Join α) : IO (List (Join.Entry α)) :=
   j.waiters.atomically do
     let ws ← get
-    set ([] : List (Join.Waiter α))
+    set ([] : List (Join.Entry α))
     return ws
+
+/-- Unwatch every taken waiter's cancellation registration before delivering it, so a delivered waiter no
+longer holds a cancellation wait. -/
+private def Join.retireEntries {α : Type} (ws : List (Join.Entry α)) : IO Unit :=
+  for e in ws do
+    match e.watchId with
+    | some id => Cancel.unwatch e.waiter.ctx.cancel id
+    | none    => pure ()
 
 /-- **Resolve**, publishing the value and delivering whoever was waiting as an item on `push`.
 
@@ -1486,7 +1576,8 @@ def Join.resolve (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit 
   unless ← joinValuePublish cell v do
     throw (IO.userError "Join.resolve: a task was resolved twice")
   let ws ← j.takeWaiters
-  for w in ws do Join.deliver push w v
+  Join.retireEntries ws
+  for e in ws do Join.deliver push e.waiter v
 
 /-- **Resolve unless it is already resolved**, reporting whether this call won: the first writer wins and a later
 one is *ignored* rather than a defect.
@@ -1505,7 +1596,8 @@ def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO
   let cell := j.valueCell
   if ← joinValuePublish cell v then
     let ws ← j.takeWaiters
-    for w in ws do Join.deliver push w v
+    Join.retireEntries ws
+    for e in ws do Join.deliver push e.waiter v
     return true
   else
     return false
@@ -1530,16 +1622,46 @@ allocated that cons *and* a fresh one-element list and walked the list already t
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Unit := do
   let cell := j.valueCell
-  let now? ← j.waiters.atomically do
-    match ← liftM (joinValueAcquire cell) with
-    | some v => return some v
-    | none   =>
-        let ws ← get
-        set ({ ctx := ctx, run := k } :: ws)
-        return none
-  match now? with
+  -- Fast path: a value already published needs no watch and no waiter entry.
+  match ← joinValueAcquire cell with
   | some v => k v ctx
-  | none   => pure ()
+  | none   =>
+      -- Register the cancellation wait before inserting the entry, so a cancellation that lands after insertion
+      -- drains this entry; a cancellation observed during registration runs the removal itself and no waiter is
+      -- inserted. Registration stores the watch id in a mutex-guarded cell so the action that ran before the id
+      -- was published still finds nothing to remove, and the post-registration check below sees the flag.
+      let token := ctx.cancel
+      let regRef ← IO.mkRef (none : Option Nat)
+      let remove : IO Unit := do
+        match ← regRef.get with
+        | none   => pure ()
+        | some id =>
+            j.waiters.atomically do
+              let ws ← get
+              set (ws.filter fun e =>
+                !(e.watchId == some id && Cancel.id e.waiter.ctx.cancel == Cancel.id token))
+      match ← Cancel.watch token remove with
+      | none => pure ()
+      | some id =>
+          regRef.set (some id)
+          let outcome : Option (Option α) ← j.waiters.atomically do
+            match ← liftM (joinValueAcquire cell) with
+            | some v => return (some (some v))
+            | none   =>
+                if ← liftM (token.isSet : BaseIO Bool) then
+                  return (some none)
+                else
+                  let ws ← get
+                  set ({ waiter := { ctx := ctx, run := k }, watchId := some id } :: ws)
+                  return none
+          match outcome with
+          | some (some v) =>
+              Cancel.unwatch token id
+              k v ctx
+          | some none =>
+              Cancel.unwatch token id
+              pure ()
+          | none => pure ()
 
 /-- **A scheduleable computation.**
 
@@ -1622,11 +1744,16 @@ def Task.cancelCore (t : Task α) (push : Item → BaseIO Unit) (v : α) (after 
     let _ ← Join.resolveFirst? t.cell push v
     after
   if ← Cancel.claimCancellation t.token settle after then
+    let waitFailure ← Cancel.drainWaitActions t.token
     let phaseFailure ←
       try
         Cancel.preSettlement t.token
       catch e =>
         pure (some e)
+    let phaseFailure :=
+      match waitFailure with
+      | some e => some e
+      | none   => phaseFailure
     Cancel.markPhaseDone t.token
     let cleanupFailure ← Cancel.takeCleanups t.token
     if let some e := phaseFailure then throw e
@@ -1715,6 +1842,12 @@ def Join.value? (j : Join α) : IO (Option α) := do
   let cell := j.valueCell
   joinValueAcquire cell
 
+/-- Read-only count of waiter entries currently registered on a Join cell. It reads the cell's waiter list
+length under its existing mutex and changes no resolution, delivery or cancellation behavior.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def Join.waiterCount {α : Type} (j : Join α) : IO Nat :=
+  j.waiters.atomically do return (← get).length
+
 /-- **Await.** If the value is already there, `k` is called now and the step does not yield: awaiting a
 finished handle is an acquire load of the published value, with no lock and no scheduling round, which is what
 a `JoinHandle` polled as ready does. Otherwise the continuation left behind is **delivered as an item** when
@@ -1797,6 +1930,46 @@ def Task.awaitCleanup (t : Task α) : Async (Except IO.Error Unit) :=
     match ← Cancel.pollCleanup t.token ctx k with
     | some r => k r ctx
     | none   => pure ()⟩
+
+/-- **Register a cancellation cleanup on an already-running task from the current step.** Accepted (`true`)
+while the token is unsettled; refused (`false`, opening no slot) after settlement. The cleanup runs once if
+cancellation wins, under a fresh cleanup token with step-failure reporting, on the registering step's recorded
+owner route when present (else its shared route), before the cancelled handle settles; its failure is reported
+on `Task.awaitCleanup` and never replaces the cancellation result. A registration that arrives after the
+cancellation batch was taken is counted and dispatched immediately on the registering thread. It does not run
+when ordinary completion wins. `Async.finally` remains the pre-body wrapper; `Task.onCancel` is the trailing
+registration seam.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def Task.onCancel {α : Type} (t : Task α) (cleanup : Async Unit) : Async Bool :=
+  ⟨fun k ctx => do
+    -- Captured while the registering step runs: the cleanup's first item runs on the recorded owner route when
+    -- this step has one (foreign-safe, falling back to the shared route on refusal or absence).
+    let push : Item → BaseIO Unit :=
+      match ctx.ownerWake? with
+      | some route =>
+          fun it => do
+            match ← route it with
+            | .accepted => pure ()
+            | .refused  => ctx.resumeShared it
+      | none => ctx.resumeShared
+    let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
+      let terminal ← Std.Mutex.new (none : Option Bool)
+      let decided : IO (Option Bool) := terminal.atomically do return (← get)
+      let decide : Bool → IO Bool := fun outcome =>
+        terminal.atomically do
+          match ← get with
+          | none => set (some outcome); return true
+          | some _ => return false
+      let fresh ← Cancel.freshCleanup (fun e => do
+        if ← decide false then complete (.error e)
+        else if (← decided) == some true then throw e)
+      let item := Item.ofDeferred { ctx with cancel := fresh } (fun c' =>
+        cleanup.step (fun _ _ => do
+          if ← decide true then complete (.ok ())) c')
+      push item
+    match ← Cancel.registerCleanup t.token start with
+    | none   => k false ctx
+    | some _ => k true ctx⟩
 
 /-- **Run a finalizer when the body finishes, on either settlement route, and hand the body's outcome on.**
 

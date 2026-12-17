@@ -48,7 +48,7 @@ For `PC3U` the peer reads the literal marker once, opens its acknowledgement FIF
 
 **When:** one live handle exists; the foreign carrier calls `recv`; after that call's own result the peer's gate is released and the owner calls `recv`.
 
-**Then:** the foreign call's own result is exactly `LeanIn.Net.Error.io` carrying `PinnedClient: operation is not on its owning carrier`, the peer records `sent = recv-control`, and the owner receives that same payload from the same connection.
+**Then:** the foreign call's own result is exactly `LeanIn.Net.Error.io` carrying `PinnedClient.recv: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane`, the peer records `sent = recv-control`, and the owner receives that same payload from the same connection.
 
 **Why:** an operation from a non-owner must refuse before socket work, and the refusal must not damage the connection the owner still uses.
 
@@ -102,7 +102,7 @@ For `PC3U` the peer reads the literal marker once, opens its acknowledgement FIF
 
 **When:** the owner first sends the literal `unbound-marker` once on the connection; the peer reads it, reports `markerCountBefore`, and opens its acknowledgement FIFO only after that read. After the acknowledgement the caller awaits one public `PinnedClient.send` of the same literal through `LeanIn.Async.awaitOp`, and then the owner closes.
 
-**Then:** the awaited send's own result is exactly `LeanIn.Net.Error.io` carrying `PinnedClient: operation is not on its owning carrier`; the owner's send and close results are both `.ok`; the caller record's input literal equals the marker the peer counted; and the peer reports `markerCountBefore = 1` and `markerCountAfter = 1`, so the bytes present before the unbound call are the same bytes after it.
+**Then:** the awaited send's own result is exactly `LeanIn.Net.Error.io` carrying `PinnedClient.send: the step is not firing on the PinnedClient's owning carrier; run the operation on the lane that connected the client, or return the handle to that lane`; the owner's send and close results are both `.ok`; the caller record's input literal equals the marker the peer counted; and the peer reports `markerCountBefore = 1` and `markerCountAfter = 1`, so the bytes present before the unbound call are the same bytes after it.
 
 **Why:** a supported async route reaches a genuinely unbound step through the public lowering, and it must be refused as an owner violation before any socket work rather than falling back to the default route.
 

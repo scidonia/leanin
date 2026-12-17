@@ -76,7 +76,7 @@ def timers (depth : Nat) : IO Nat := do
       let cancel ← (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
       c.schedule 3600000 cancel (pure ())
     let t1 ← (IO.monoNanosNow : IO Nat)
-    sleep c 1
+    Runtime.Time.sleep c 1
     return t1 - t0
 
 /-- The best of `rounds` timings, as ns per operation. -/

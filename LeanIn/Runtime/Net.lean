@@ -217,8 +217,9 @@ def Conn.rehome (c : Conn) (target : Io.CarrierLoop) : Task.EAsync IO.Error Conn
 /-- **The process's own standard output as an async connection.** The first awaiting call adopts descriptor `1`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -229,7 +230,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdout : Task.EAsync IO.Error Conn :=
   Io.selfStdoutEntry
@@ -237,8 +238,9 @@ def selfStdout : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard input as an async connection.** The first awaiting call adopts descriptor `0`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -247,7 +249,7 @@ performs no adoption at all.
 whose `recv?` field is present, so cancelable reads are available on the input channel. A send on the returned
 connection, when used, follows the same whole-send rule as the output channels: one send is one `uv_write`, libuv
 queues concurrent writes in FIFO whole-request order, and grouping across separate sends is caller discipline
-rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the affinity voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the libuv loop has been stopped`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §7.
+rather than a runtime guarantee. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above). Adoption under plain `Runtime.run` supports a single-run exchange, but the loop is released when `run` returns while the adoption singleton keeps returning the stored connection — a later plain `run` fails its first operation with `Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop`; carrying the connection across calls requires `Runtime.withCarrierLoop` plus repeated `Runtime.runOn lp e`. See `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStdin : Task.EAsync IO.Error Conn :=
   Io.selfStdinEntry
@@ -255,8 +257,9 @@ def selfStdin : Task.EAsync IO.Error Conn :=
 /-- **The process's own standard error as an async connection.** The first awaiting call adopts descriptor `2`
 on the calling thread's own registered carrier loop, duplicating the descriptor and handing only the duplicate to
 the loop's pipe-open path; every later call returns the same adopted connection without duplicating or adopting
-again. A thread that owns no carrier loop is refused with the affinity no-carrier refusal, and
-`Io.isAffinityNoCarrier` holds for it; nothing is duplicated or adopted on that refusal. Because the duplicate
+again. A thread that owns no carrier loop is refused with the self-stdio adoption no-carrier refusal (its own
+voice distinct from `Io.affinityNoCarrierMessage`), and `Io.isAffinityNoCarrier` holds for it; nothing is
+duplicated or adopted on that refusal. Because the duplicate
 shares the open file description with the real descriptor, `uv_pipe_open` sets the channel nonblocking for the
 whole process; this applies only to programs that adopt a self end, and a program that never awaits this computation
 performs no adoption at all.
@@ -267,7 +270,7 @@ sensible consumer, so that cancelable-read field is available and not expected t
 record is the one shared dictionary, and no per-end variant exists. Each send is one `uv_write`, and libuv
 queues concurrent writes on the stream in FIFO whole-request order, so concurrent senders interleave whole
 sends and a send's payload is never split by another send. Grouping separate sends into one logical line or
-record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the affinity voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §7.
+record is the caller's discipline; the runtime guarantees whole sends, not grouping across separate sends. **Entry-form classification:** conditionally plain-run-safe — adoption requires the calling thread's registered carrier loop (plain `Runtime.run`'s fresh branch provides one only for the call's lifetime; a listener-bound run and any thread with no loop refuse with the self-stdio adoption no-carrier voice above), and the loop must outlive the adopted connection; see `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def selfStderr : Task.EAsync IO.Error Conn :=
   Io.selfStderrEntry
@@ -289,11 +292,106 @@ redial. The route adds no select set, timer arm or wake primitive: the body park
 `PinnedConn` operations.
 -/
 
+/-- The refusal a pinned waiter reports when the connection owner's executor closed before the awaited work
+settled. -/
+def pinnedClosedMessage : String :=
+  "Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle"
+
+/-- The refusal a pinned finalizer reports when the owner's executor stopped admitting work before it started. -/
+def pinnedFinallyRefusedMessage : String :=
+  "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start; the finalizer was not enqueued; run the finalizer while the owner admits pinned work or account the cleanup on a live owner lane"
+
+/-- The refusal `Pinned.placeOn` reports when the target lane stopped admitting pinned work. -/
+def placeOnRefusedMessage (worker : Nat) : String :=
+  s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement because its executor stopped accepting pinned work; the placement was not enqueued; use PlacementPolicy.rerouteShared to deliver the body through the calling step's shared route, or place work while the executor admits pinned work"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's executor refused the request's enqueue. -/
+def pinnedCancelSharedNoAdmissionMessage : String :=
+  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request was enqueued; the cancellation was not delivered; request cancellation from the target's live owner lane before the executor stops"
+
+/-- The refusal `Pinned.cancelShared` reports when the target owner's route is no longer available. -/
+def pinnedCancelSharedNoRouteMessage : String :=
+  "Pinned.cancelShared: the target owner's route is no longer available, so the cancellation was not enqueued; cancel from the target's owning executor while its route is live"
+
+/-- The owner check refusal when the calling step carries no current firing identity. -/
+def connectPinnedOwnerNoIdentityMessage (q : String) : String :=
+  s!"{q}: the calling step carries no current firing identity, so the connect's owner cannot be checked; call it from a runtime step on an executor lane"
+
+/-- The owner check refusal when the calling step fires on a different executor than the one supplied. -/
+def connectPinnedOwnerWrongExecutorMessage (q : String) : String :=
+  s!"{q}: the calling step fires on a different executor than the one given; an equal worker index is not ownership; pass the executor that owns the calling lane"
+
+/-- The owner check refusal when the calling thread is not registered as the supplied executor's lane. -/
+def connectPinnedOwnerNotRegisteredMessage (q : String) : String :=
+  s!"{q}: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified; call from a running carrier lane or Runtime.withCarrierLoop with Runtime.runOn"
+
+/-- The owner check refusal when the returned connection identity does not name the calling step's lane. -/
+def connectPinnedOwnerIdentityMismatchMessage (q : String) : String :=
+  s!"{q}: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership; call the connect on the lane that owns it"
+
+/-- The pinned owner-guard refusal when the calling step carries no current firing identity. -/
+def laneOwnerNoIdentityMessage (what : String) : String :=
+  s!"{what}: the step carries no current firing identity, so the connection's owner lane cannot be checked; run the operation from a pinned body on the connection's owner lane"
+
+/-- The pinned owner-guard refusal when the calling step fires on a worker other than the connection's owner
+worker (or another executor). -/
+def laneOwnerWrongWorkerMessage (what : String) (firing owner : Nat) : String :=
+  s!"{what}: the step is firing on worker {firing}, not the connection's owner worker {owner} (or it is on another executor); run the operation on the connection's owner lane (for cross-carrier cancellation use Pinned.cancelShared)"
+
+/-- The `Conn.servePinned` refusal when the connection was constructed on a pinned owner route. -/
+def servePinnedPinnedRouteMessage : String :=
+  "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route; serve group-listener, pinned-connect and born-pinned stdio connections through their existing serving route instead"
+
+/-- The `Conn.servePinned` refusal when the calling step carries no current firing identity. -/
+def servePinnedNoIdentityMessage : String :=
+  "Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked; call it from the accepting carrier's lane"
+
+/-- The `Conn.servePinned` refusal when the calling step fires on a different executor than the one given. -/
+def servePinnedWrongExecutorMessage : String :=
+  "Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership; call it with the executor that owns the calling lane"
+
+/-- The `Conn.servePinned` refusal when the calling thread is not registered as the supplied executor's lane. -/
+def servePinnedNotRegisteredMessage : String :=
+  "Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified; call it from a thread registered as the supplied executor's carrier lane"
+
+/-- The `Conn.servePinned` refusal when the connection was not accepted on a carrier loop. -/
+def servePinnedNotAcceptedMessage : String :=
+  "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to; serve only a connection accepted on a carrier loop (or use the runtime client route for a connected handle)"
+
+/-- The `Conn.servePinned` refusal when the calling thread is not the connection's current owner thread. -/
+def servePinnedOwnerThreadMessage (acceptingThread here : Nat) : String :=
+  s!"Conn.servePinned: the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the connection's current owner may pin it; call Conn.servePinned on the connection's current owner thread"
+
+/-- The `Conn.servePinned` refusal when the connection already has a delivery route installed. -/
+def servePinnedAlreadyServedMessage (err : String) : String :=
+  s!"Conn.servePinned: the connection already has a delivery route installed, so it was already served: {err}; serve each connection once on its current owner route"
+
+/-- The `Runtime.serveShared` refusal when the serving owner's executor closed admission before the accepted body
+could be registered. -/
+def serveSharedUnregisteredMessage : String :=
+  "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered, so the accepted connection would have no body; start serveShared while the executor admits work, or stop accepting before shutting the executor down"
+
+/-- The `Runtime.serveShared` refusal when a served body settles twice. -/
+def serveSharedSettledTwiceMessage : String :=
+  "Runtime.serveShared: a served body settled twice; the private body slot was not overwritten; report the duplicate settlement rather than retrying the same body"
+
+/-- The `Runtime.serveGroupCarriers` refusal when the accepted connection belongs to another loop. -/
+def serveGroupConnectionAnotherLoopMessage : String :=
+  "Runtime.serveGroupCarriers: the accepted connection belongs to another loop, so its pinned body was not launched; do not rehome an accepted connection before serving it on the accepting loop"
+
+/-- The `Runtime.serveGroupCarriers` refusal when no carriers are requested. -/
+def serveGroupZeroCarriersMessage : String :=
+  "Runtime.serveGroupCarriers: at least one carrier is required, so the group was not started; pass p >= 1"
+
+/-- The `Runtime.serveGroupCarriers` refusal when the requested carriers exceed the executor's workers. -/
+def serveGroupCarriersExceedWorkersMessage (p workers : Nat) : String :=
+  s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {workers} workers; pass p at most the executor's worker count or use an executor with {p} workers"
+
 /-- The error an owner-side waiter reports when the connection owner's executor closed before the awaited work
 settled. It is the public result of a `Pinned.await` whose child never completed, of a `Pinned.sleep` whose
 timer never fired, and of a `PinnedConn.awaitLeaf` whose effect never completed. -/
 private def closedError : IO.Error :=
-  .userError "Pinned: the connection owner's executor closed before the awaited work settled"
+  .userError pinnedClosedMessage
 
 /-- The environment a pinned computation runs with: the executor identity and the worker that own the connection
 it serves. Private: ownership is a property of the connection's installed delivery route, so it is never a value a
@@ -521,6 +619,9 @@ private structure PinnedConnImpl where
   conn : Conn
   /-- The environment the handler runs with. -/
   env : PinnedEnv
+  /-- The fired owner-lane context bound by one pinned-body route run for the `PinnedConn` handed to its
+  body, or `none` for a connection no route run has bound. -/
+  boundCtx : Option Task.Ctx := none
 
 namespace PinnedConn
 
@@ -612,12 +713,8 @@ token is not printed; the message distinguishes an absent identity from a differ
 private def laneRefusal (what : String) (lane? : Option (Sched.Executor.OwnerToken × Nat))
     (owner : Nat) : IO.Error :=
   match lane? with
-  | none =>
-      .userError
-        s!"{what}: the step carries no current firing identity, so the owner lane cannot be checked"
-  | some (_, w) =>
-      .userError
-        s!"{what}: the step is firing on worker {w}, not the owner worker {owner} (or it is on another executor)"
+  | none => .userError (laneOwnerNoIdentityMessage what)
+  | some (_, w) => .userError (laneOwnerWrongWorkerMessage what w owner)
 
 namespace PinnedConn
 
@@ -642,7 +739,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     onStopItem := onStopItem
     commitStop := commitStop
     commitStopOwner := commitStopOwner
-    cancelStop := cancelStop }⟩
+    cancelStop := cancelStop }, none⟩
 
 /-- The socket and environment behind a pinned connection, for this file's operations. -/
 private def toImpl (pc : PinnedConn) : PinnedConnImpl := (PinnedConn.spec).toImpl pc
@@ -726,7 +823,7 @@ def «finally» {α : Type} (body : Pinned α) (fin : Pinned Unit) : Pinned α :
             -- claimed must still be accounted, or the cancellation's terminal publication — which requires
             -- every claimed slot to be done — would wait forever: report the owner-unavailable failure
             -- through the finalizer's own completion.
-            complete (.error (.userError "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start"))
+            complete (.error (.userError pinnedFinallyRefusedMessage))
       let combine (r : Except IO.Error α) (cleanup : Except IO.Error Unit) : Except IO.Error α :=
         match cleanup with
         | .error e => .error e
@@ -950,11 +1047,9 @@ def cancelShared {α : Type} (t : PinnedTask α) (e : IO.Error) : Shared (Except
                 (Task.Item.ofAction (Task.Task.cancel impl.handle ctx.resumeShared (Except.error e))) with
             | .accepted => k (.ok ()) ctx
             | .refused  =>
-                k (.error (.userError
-                  "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the \
-                   request")) ctx
+                k (.error (.userError pinnedCancelSharedNoAdmissionMessage)) ctx
     else
-      k (.error (.userError "Pinned.cancelShared: the target owner's route is no longer available")) ctx⟩
+      k (.error (.userError pinnedCancelSharedNoRouteMessage)) ctx⟩
 
 /-- **Hand a child's completion to the shared side.** The returned computation may be run by any carrier; the
 child itself keeps running on its owner, and its `Except` outcome travels unchanged.
@@ -1045,8 +1140,7 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
               match policy with
               | .strict =>
                   let refusalError : IO.Error :=
-                    .userError s!"Pinned.placeOn: worker {worker}'s pinned lane refused the placement \
-                      because its executor stopped accepting pinned work"
+                    .userError (placeOnRefusedMessage worker)
                   let refusalItem : Task.Item :=
                     Task.Item.ofDeferred ctx fun ctx'' => do
                       if ← claim then k (.error refusalError) ctx'' else pure ()
@@ -1061,91 +1155,6 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
               | .rerouteShared =>
                   let _ ← ctx.resumeShared bodyItem
                   pure ()⟩
-
-/-- Put a spawned arm's computation on the connection owner's pinned lane. The spawn's own first step uses the
-owner's local route, whose ring a sibling carrier can steal; this placement enqueues the arm body on the
-owner's pinned lane, which only the owner takes, and returns its outcome on that lane. -/
-private def onOwnerLane {α : Type} (env : PinnedEnv) (a : Pinned α) : Pinned α := do
-  match ← Pinned.placeOn env.owner .strict (Pinned.run a env) with
-  | .ok v => pure v
-  | .error e => throw e
-
-/-- **Race two pinned computations; return the arm that settled first.** A generic two-arm composition —
-`inl` carries arm `a`'s value and `inr` carries arm `b`'s — with no N-arm widening and no new settlement
-machinery. The race's own step must be on the connection owner's lane, which both `Pinned.spawn` guards check:
-an absent or foreign firing identity is refused through the pinned error channel exactly as `Pinned.spawn`
-refuses. Both arms are spawned through `Pinned.spawn` before the race registers and parks, and each spawned
-arm's computation is routed onto the owner's pinned lane with `Pinned.placeOn` before the arm body runs, so a
-sibling carrier's steal cannot move an arm off the owner lane. Both arms' completions land on the owner's pinned
-lane: a connection read through the connection's recorded delivery route, a channel await that crosses the
-shared side through `Pinned.awaitShared`'s `cleanupPush` inside the spawned arm.
-
-The race withdraws no arm and cancels no loser — this is select's first-wins discipline rather than racing
-cancellation. **Loser classes.** A *mid-completion loser* is an arm whose completion lands after the other arm
-already won: the arm has finished its leaf and its result is discarded by the first-wins claim; when the read
-arm loses, the abandoned-read caveat applies (its bytes were consumed and are dropped). A *parked loser* is an
-arm still parked when the race settles: it stays parked and settles later through its own operation's path — a
-channel receiver through its own retry/close hook, a parked read through its recorded delivery route — with no
-registration withdrawn by the race. Detached loser children keep running on the owner lane until their own
-operations settle, and their late outcome is discarded by the same claim.
-
-**One native read slot on the connection.** The rule below is about the connection's single native read slot, not
-about the pinned lane: a raw read admitted on one connection is single-slot at the native layer, while raw read
-registrations themselves never replace one another — they stay ticketed in the registry, with an overflow pool of
-4096 entries alongside it. Because the race withdraws no arm and offers no withdrawal verb, a losing read's
-registration stays live until it is withdrawn or the connection closes. A fresh read admitted while a loser is
-still parked — a re-issued race with a fresh connection read arm, or a plain re-read — is allowed and retickets
-the connection's read slot to itself: bytes, end of stream and socket errors arriving from then on are delivered
-to the newest read, and the earlier parked read never completes. Without a newer read the loser remains the
-current ticket, so the next bytes, end of stream or error complete it and its outcome is discarded as above. A
-queued socket-error event still closes the connection even when its ticket was already superseded. Repeated
-un-withdrawn losers accumulate in the context's overflow pool until the connection closes and its entries go
-with it.
-
-**Race-window invariants.** Both arms are spawned (their first steps enqueued) and their arm bodies are placed
-on the owner's pinned lane before the race registers and parks; both arm cells are stateful and observed with
-`Task.Join.onReady`, so a completion that lands in the arm-to-park window is either seen immediately or
-registered on the cell rather than lost. The race registers its own closed settlement item through
-`env.onStopItem` before it parks, and both join handlers commit their winner item through `env.commitStop`
-against that one shared first-wins registration (the `Pinned.await` settlement shape), with the result item
-carried by `ctx` onto the owner's pinned lane: every completion item and the close's closed item compete in one
-transition, only one item reaches the owner's carrier, and exactly one continuation fires on any interleaving.
-A refused registration means the close already took the registrations, so the race settles with the closed
-error inline and exactly once.
-**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
-def race2 {α β : Type} (a : Pinned α) (b : Pinned β) : Pinned (α ⊕ β) :=
-  Pinned.ofRun fun env => do
-    let ta ← Pinned.run (Pinned.spawn (onOwnerLane env a)) env
-    let tb ← Pinned.run (Pinned.spawn (onOwnerLane env b)) env
-    let implA := PinnedTask.toImpl ta
-    let implB := PinnedTask.toImpl tb
-    ⟨fun k ctx => do
-      -- The race's own closed item is armed before the step can park: the stop section places it on the
-      -- owner's lane, where it fires the continuation once with the closed error. A refused registration means
-      -- the close already took its registrations, so the race settles closed on this carrier instead.
-      let closedItem : Task.Item :=
-        Task.Item.ofDeferred ctx fun ctx'' => k (.error closedError) ctx''
-      -- Both arm cells and the close share this one registration: the first accepted commit retires it and
-      -- queues the sole result item on the owner's pinned lane, while a refused commit means the settlement
-      -- was already claimed and queues nothing. The result item fires the continuation on the owner's lane
-      -- exactly once (the `Pinned.await` settlement shape).
-      match ← env.onStopItem closedItem with
-      | none => k (.error closedError) ctx
-      | some stopId =>
-          let resultA (r : Except IO.Error α) : Task.Item :=
-            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
-              | .ok v => .ok (.inl v)
-              | .error e => .error e) ctx''
-          let resultB (r : Except IO.Error β) : Task.Item :=
-            Task.Item.ofDeferred ctx fun ctx'' => k (match r with
-              | .ok v => .ok (.inr v)
-              | .error e => .error e) ctx''
-          Task.Join.onReady implA.handle.cell ctx fun r _ => do
-            let _ ← env.commitStop stopId (resultA r)
-            pure ()
-          Task.Join.onReady implB.handle.cell ctx fun r _ => do
-            let _ ← env.commitStop stopId (resultB r)
-            pure ()⟩
 
 end Pinned
 
@@ -1190,6 +1199,15 @@ private def raw (pc : PinnedConn) : Conn := (PinnedConn.toImpl pc).conn
 
 /-- The environment the handler runs with, which names the connection's owner. -/
 private def envOf (pc : PinnedConn) : PinnedEnv := (PinnedConn.toImpl pc).env
+
+/-- The fired owner-lane context bound for the body of one pinned-body route run, when present. -/
+private def boundCtx? (pc : PinnedConn) : Option Task.Ctx := (PinnedConn.toImpl pc).boundCtx
+
+/-- The same pinned connection with a per-run owner-lane context bound, or its binding cleared. Private: only
+the pinned-body route binds one, for the `PinnedConn` it hands its body at its first step. -/
+private def withBoundCtx (pc : PinnedConn) (ctx? : Option Task.Ctx) : PinnedConn :=
+  let impl := PinnedConn.toImpl pc
+  (PinnedConn.spec).ofImpl { impl with boundCtx := ctx? }
 
 /-- **Refuse unless this step is the connection's owner.** The step's opaque firing-lane identity must name the
 owner lane the connection's serving route recorded — executor token and normalized worker index together — and
@@ -1472,6 +1490,211 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
           -- route outlives it. The effect still runs on the owner's carrier, so its completion is delivered
           -- in place rather than dropped.
           register fun outcome => firstOnly (k (.ok outcome) ctx)⟩
+
+end PinnedConn
+
+/-- **The owner-lane delivery capability of a pinned connection.** A value of this structure is obtained by the
+pure accessor `PinnedConn.route`; its function fields carry the owner-lane operations a compiled pinned body needs
+without adding a new effect verb or awaitability class. The stop verbs and pushes are the connection
+environment's recorded owner-lane verbs, the closed error is the one `Pinned.await`, `Pinned.sleep` and
+`PinnedConn.awaitLeaf` report, and the context builders produce the operation context of a compiled body from the
+per-run bound owner-lane context. -/
+structure PinnedConnRoute where
+  /-- **Run a body on the connection's owner lane.** The calling step's opaque firing-lane identity must name
+  this connection's owner lane (the executor token and normalized worker index together; an absent identity or
+  another lane is refused through the pinned error channel). The body's first step is placed on the owner lane
+  through `Pinned.placeOn`'s strict settlement protocol, and the fired owner-lane context is bound into the
+  `PinnedConn` handed to the body before its first step runs. The result carries `Pinned.placeOn`'s settlements:
+  `.ok outcome` with the body's own `Except` outcome, `.error closedError` when the owner's close took the
+  settlement, and `.error` naming the strict placement refusal when the owner lane refused the body. -/
+  run : {α : Type} → (PinnedConn → Task.EAsync IO.Error α) → Pinned (Except IO.Error α)
+  /-- The stable closed error an owner-side settlement reports when the connection owner's executor closed
+  before the awaited work settled. -/
+  closedError : IO.Error
+  /-- Register a settlement item under this connection owner's stop capability, answering its retirement number
+  or `none` once the owner's executor has taken its registrations. -/
+  onStopItem : Task.Item → BaseIO (Option Nat)
+  /-- Retire a stop registration and place a settlement item on the owner's lane in one committed transition,
+  refusing once the close owns the settlement. -/
+  commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- The owner-origin spelling of `commitStop`, placing the item on the owner's lane with no readiness word,
+  broadcast or wake. -/
+  commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Retire a stop registration whose settlement will be delivered another way. -/
+  cancelStop : Nat → IO Unit
+  /-- Foreign-safe push onto the connection owner's pinned lane, reporting the executor's admission decision. -/
+  admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Foreign-safe push onto a chosen worker's pinned lane of this connection's executor, reporting the
+  executor's admission decision. -/
+  pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Allocate a fresh cancel token and build the operation context with the given source push. -/
+  newOpCtx : (push : Task.Item → BaseIO Unit) → IO Task.Ctx
+  /-- Build the operation context under the given cancel token with the given source push. `resume`, `routeAt`
+  and `resumeShared` all relay the source push; the ambient `Local` is empty. When a per-run owner-lane context
+  is bound, its owner identity state, settlement capability, executor token, worker and owner-wake table are
+  carried; without one, the context carries the connection environment's executor token, owner worker and
+  foreign-safe pinned-lane table with no identity state or settlement capability. -/
+  opCtx : (cancel : Task.Cancel) → (push : Task.Item → BaseIO Unit) → Task.Ctx
+  /-- **Await an operation and deliver its outcome on the owner lane.** Registers the closed settlement item
+  under this connection's owner stop before starting the operation: a refused registration settles the awaiting
+  body once inline with `closedError`, while a live registration lets the stop section settle it on the owner
+  lane. With a live registration the operation context is built from the per-run bound owner-lane context with a
+  fresh cancel token, empty ambient `Local` and the source push as its internal route, and the operation's
+  completion commits the caller's continuation as an item on the owner lane through the stop registration; a
+  refused commit means the stop owns settlement, so no caller code runs on the completing carrier. A synchronous
+  start failure retires the registration and rethrows. -/
+  awaitOp : {α : Type} → (push : Task.Item → BaseIO Unit) → (op : Task.Async α) →
+    (k : α → IO Unit) → (fail : IO.Error → IO Unit) → (abort : IO.Error → IO Unit) → IO Unit
+  /-- **Run a one-continuation start whose completion returns to the owner lane.** Registers the closed
+  settlement item before calling `start`: a refused registration invokes `abort` with `closedError` inline once,
+  while a live registration commits the completion reported to `start`'s continuation as an item on the owner
+  lane through the stop registration; a refused commit invokes no caller code. A synchronous start failure
+  retires the registration and rethrows. -/
+  commitStart : {α : Type} → (abort : IO.Error → IO Unit) →
+    (start : (α → IO Unit) → IO Unit) → (k : α → IO Unit) → IO Unit
+  /-- **Run a two-continuation start whose done and typed-fail completions return to the owner lane.**
+  Registers the closed settlement item before calling `start`: a refused registration invokes `abort` with
+  `closedError` inline once, while a live registration commits both continuations supplied to `start` as items
+  on the owner lane through the stop registration; a refused commit invokes no caller code. A synchronous start
+  failure retires the registration and rethrows. -/
+  commitStart2 : {α ε : Type} → (abort : IO.Error → IO Unit) →
+    (start : (α → IO Unit) → (ε → IO Unit) → IO Unit) →
+    (k : α → IO Unit) → (fail : ε → IO Unit) → IO Unit
+
+namespace PinnedConn
+
+/-- Build the operation context for an awaited operation of a compiled pinned body. The source push replaces
+every scheduling route; the owner identity and owner-wake table come from the per-run bound context when one is
+present, and otherwise from the connection environment's recorded owner worker and foreign-safe pinned-lane
+table without claiming a firing identity or a settlement capability. -/
+private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
+    (push : Task.Item → BaseIO Unit) : Task.Ctx :=
+  let env := PinnedConn.envOf pc
+  match PinnedConn.boundCtx? pc with
+  | some bound =>
+      { bound with
+        cancel := cancel
+        resume := push
+        routeAt := fun _ => push
+        resumeShared := push
+        resumeSharedAdmission := none
+        worker := env.owner
+        workerKnown := true
+        «local» := {} }
+  | none =>
+      { cancel := cancel
+        resume := push
+        routeAt := fun _ => push
+        resumeShared := push
+        resumeSharedAdmission := none
+        ownerStop := none
+        ownerState := none
+        ownerWake := some env.pinnedPush
+        executorToken := some env.executorToken
+        worker := env.owner
+        workerKnown := true
+        «local» := {} }
+
+/-- The closed settlement item a pinned await helper registers: on the owner lane it reports the stable
+closed error through the awaiting body's abort destination. -/
+private def closedStopItem (abort : IO.Error → IO Unit) : Task.Item :=
+  Task.Item.ofAction (abort closedError)
+
+/-- Commit one caller-lane action through the stop registration: an accepted transition retires the
+registration and queues the action as an item on the owner's lane; a refused transition means the stop already
+owns settlement, so the action is dropped. -/
+private def commitCallerItem (pc : PinnedConn) (stopId : Nat) (act : IO Unit) : IO Unit := do
+  let _ ← (PinnedConn.envOf pc).commitStop stopId (Task.Item.ofAction act)
+  pure ()
+
+/-- Implementation of `PinnedConnRoute.awaitOp`: register the closed settlement before starting the operation,
+build the operation context from the per-run bound owner-lane context, and commit the continuation to the owner
+lane on completion. -/
+private def pinnedAwaitOp {α : Type} (pc : PinnedConn) (push : Task.Item → BaseIO Unit)
+    (op : Task.Async α) (k : α → IO Unit) (_fail : IO.Error → IO Unit)
+    (abort : IO.Error → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        let cancel ← Task.Cancel.new
+        let opCtx := PinnedConn.buildOpCtx pc cancel push
+        op.step (fun v _ => commitCallerItem pc stopId (k v)) opCtx
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
+/-- Implementation of `PinnedConnRoute.commitStart`: register the closed settlement before starting, and
+commit the continuation reported by `start` to the owner lane. -/
+private def pinnedCommitStart {α : Type} (pc : PinnedConn)
+    (abort : IO.Error → IO Unit) (start : (α → IO Unit) → IO Unit)
+    (k : α → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        start (fun v => commitCallerItem pc stopId (k v))
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
+/-- Implementation of `PinnedConnRoute.commitStart2`: register the closed settlement before starting, and
+commit both the done and typed-fail continuations reported by `start` to the owner lane. -/
+private def pinnedCommitStart2 {α ε : Type} (pc : PinnedConn)
+    (abort : IO.Error → IO Unit)
+    (start : (α → IO Unit) → (ε → IO Unit) → IO Unit)
+    (k : α → IO Unit) (fail : ε → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        start (fun v => commitCallerItem pc stopId (k v))
+              (fun e => commitCallerItem pc stopId (fail e))
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
+/-- **The owner-lane delivery route of this pinned connection.** A pure accessor: it reads the connection's
+private environment and per-run bound context into the function fields of `PinnedConnRoute`. The `run` field
+validates the calling step's opaque firing-lane identity against the connection's recorded owner before
+delegating placement and settlement, through the connection's own environment, to `Pinned.placeOn`, and binds
+the fired owner-lane context into the `PinnedConn` handed to the body. -/
+def route (pc : PinnedConn) : PinnedConnRoute :=
+  let env := PinnedConn.envOf pc
+  { run := fun {α} body =>
+      Pinned.ofRun fun _ => do
+        PinnedConn.requireOwner pc "PinnedConn.route.run"
+        -- The body computation is wrapped so the fired owner-lane context of its first step is bound into the
+        -- `PinnedConn` the body is handed there, before that first step runs.
+        let bodyAsync : Task.EAsync IO.Error α :=
+          ⟨fun k ctx' => (body (PinnedConn.withBoundCtx pc (some ctx'))).step k ctx'⟩
+        -- Placement and settlement use this connection's own recorded environment, so a connection from another
+        -- connection episode always targets and settles through its own owner lane and stop verbs.
+        Pinned.run (Pinned.placeOn env.owner .strict bodyAsync) env
+    closedError := closedError
+    onStopItem := env.onStopItem
+    commitStop := env.commitStop
+    commitStopOwner := env.commitStopOwner
+    cancelStop := env.cancelStop
+    admissionPush := env.admissionPush
+    pinnedPush := env.pinnedPush
+    newOpCtx := fun push => do
+      let cancel ← Task.Cancel.new
+      pure (PinnedConn.buildOpCtx pc cancel push)
+    opCtx := fun cancel push => PinnedConn.buildOpCtx pc cancel push
+    awaitOp := fun {α : Type} (push : Task.Item → BaseIO Unit) (op : Task.Async α)
+        (k : α → IO Unit) (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) =>
+      pinnedAwaitOp (α := α) pc push op k fail abort
+    commitStart := fun {α : Type} (abort : IO.Error → IO Unit)
+        (start : (α → IO Unit) → IO Unit) (k : α → IO Unit) =>
+      pinnedCommitStart (α := α) pc abort start k
+    commitStart2 := fun {α ε : Type} (abort : IO.Error → IO Unit)
+        (start : (α → IO Unit) → (ε → IO Unit) → IO Unit)
+        (k : α → IO Unit) (fail : ε → IO Unit) =>
+      pinnedCommitStart2 (α := α) (ε := ε) pc abort start k fail }
 
 end PinnedConn
 
@@ -2288,7 +2511,7 @@ caller. The poll also watches the carriers themselves (`Carriers.anyFinished`), 
 program completes — an exception escaping its shift — ends the wait instead of leaving the caller polling for a
 completion that cannot arrive. The carriers are stopped and joined on every exit after they start, and a worker's
 own failure is raised by the join rather than reported as a clean run; a carrier that left without a result
-surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §7.
+surfaces as the existing no-result error. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and the calling thread itself owns no loop; see `docs/interface.md` §8.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def runCarriersWait (e : Executor cap) (p : Nat) (a : Task.Async α) : IO (Carriers cap × α) := do
   if p == 0 then throw (.userError "Runtime.runCarriersWait: at least one carrier is required")
@@ -2359,11 +2582,6 @@ private def PinnedConn.serve (body : PinnedConn → Pinned Unit) (pc : PinnedCon
     | none   => pure ()
     | some e => throw e
 
-/-- The refusal a pinned accept-site installation reports. A user error rather than a panic: a caller that
-invokes the wrapper from the wrong carrier, or a second time, has made a routing mistake the service sees as a
-value. -/
-private def servePinnedRefusal (detail : String) : IO.Error :=
-  .userError s!"Conn.servePinned: {detail}"
 
 /-- **Install the owning carrier's pinned delivery route on an already-accepted connection and start its body
 there.** This is the shared step behind `Conn.servePinned`; a later adapter for another accept route can call it
@@ -2390,8 +2608,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   -- installs nothing: the group route and a pinned connect own its owner placement. This is the first guard,
   -- so a direct group-accepted connection is refused before any owner check or route installation.
   if ← monadLift (Conn.pinsOwner? c) then
-    throw (servePinnedRefusal
-      "the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route")
+    throw (.userError servePinnedPinnedRouteMessage)
   -- The caller's lane must name the supplied executor; an equal worker index of another executor is not
   -- ownership.
   let lane? ← Task.EAsync.ofAsync stepOwnerLane?
@@ -2399,22 +2616,17 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   let worker ←
     match lane? with
     | none =>
-        throw (servePinnedRefusal
-          "the calling step carries no current firing identity, so the connection's current owner cannot be checked")
+        throw (.userError servePinnedNoIdentityMessage)
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (servePinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.userError servePinnedWrongExecutorMessage)
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← monadLift (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (servePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connection's current owner \
-         cannot be verified")
+      throw (.userError servePinnedNotRegisteredMessage)
   -- The ownership proof is the connection's own current loop id: the calling thread must be the thread the
   -- connection names — the accepting thread before a move, the target thread after one. The caller-lane route
   -- keeps the accept chain on that thread, so a general shared-root accept that resumes elsewhere is refused
@@ -2423,13 +2635,10 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
   let accepted? ← monadLift (Conn.acceptedLoopId? c)
   match accepted? with
   | none =>
-      throw (servePinnedRefusal
-        "the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to")
+      throw (.userError servePinnedNotAcceptedMessage)
   | some acceptingThread =>
       unless acceptingThread == here do
-        throw (servePinnedRefusal
-          s!"the connection's current owner is thread {acceptingThread}, not the calling thread {here}; only the \
-             connection's current owner may pin it")
+        throw (.userError (servePinnedOwnerThreadMessage acceptingThread here))
   let routeLive : IO Bool := do return !(← e.isStopping)
   -- The route cell publishes exactly once, so a refusal here is the observation that this connection was
   -- already served (by an earlier `Conn.servePinned` or by `Conn.serveBody`); it happens before the body
@@ -2449,8 +2658,7 @@ private def servePinnedAccepted (e : Executor cap) (c : Conn) (body : PinnedConn
     catch err => pure (.error err))
   match published with
   | .error err =>
-      throw (servePinnedRefusal
-        s!"the connection already has a delivery route installed, so it was already served: {err}")
+      throw (.userError (servePinnedAlreadyServedMessage (toString err)))
   | .ok () => pure ()
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
@@ -2632,27 +2840,20 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
   let worker ←
     match lane? with
     | none =>
-        throw (connectPipePinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPipePinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPipePinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPipePinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPipePinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPipePinned"))
   let (c, ownerToken, owner) ← Io.connectPipePinnedChecked path timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPipePinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   pure (PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
@@ -2714,18 +2915,18 @@ and close the connection when the body exits.** One call is one connection episo
 happen together, the body closure is the caller's reusable value, and this route retains or serializes no
 episode state, so an outer unpinned retry loop calls it again per episode with the same body closure.
 
-Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's opaque identity must name
-`e`'s executor, the runtime's registration for the calling thread must agree that it runs that executor's lane,
-and the `(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent
-identity, another executor's lane at the same worker index, a thread not registered as the executor's lane, and
-a mismatched returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is
-constructed. The dial goes through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery
-route is published before the dial returns and before the body's first step; dial failures — validation, loop,
-deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
+Placement is keyed to the lane executing the call: the route takes no worker parameter; the worker index comes from
+the calling step's opaque firing identity (`Ctx.currentOwnerLane?`), and the supplied executor's token must match that identity's,
+never read from the writable worker metadata. Ownership is verified exactly as `connectPipePinned` verifies it: the calling step's identity must name `e`'s
+executor, the runtime's registration for the calling thread must agree that it runs that executor's lane, and the
+`(token, owner)` `Io.connectPinnedChecked` returns must equal `(ownerToken e, worker)`. An absent identity, another
+executor's lane at the same worker index, a thread not registered as the executor's lane, and a mismatched
+returned identity are each refused as a local `ConnectFailure` before a `PinnedConn` is constructed. The dial goes
+through `Io.connectPinnedChecked`, so the connection is born pinned and its delivery route is published before the dial returns and before the body's first step; dial failures — validation, loop, deadline and libuv causes — travel on `Io.ConnectFailure` unchanged.
 
-The body runs on the owner lane through the same `PinnedEnv` the serving routes build, and the `PinnedConn`
-handle stays live across as many dispatches as the episode has: the body may `placeOn` handler work to other
-lanes and resume on the owner repeatedly, and nothing in this route serializes or retains that state.
+The body runs on that firing lane through the same `PinnedEnv` the serving routes build, and the route is composable with `Pinned.placeOn`: the episode's `PinnedEnv` carries the handler's own executor token and pinned-lane pushes,
+so the body may call `Pinned.placeOn worker policy` to place a sub-body on another worker's pinned lane (strict refusal, or `PlacementPolicy.rerouteShared` through the calling step's shared route) and resume on the connection owner lane repeatedly;
+the `PinnedConn` handle stays live across as many dispatches as the episode has, and nothing in this route serializes or retains that state.
 
 The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports `.done v`; a body that returns
 `.error e` on the pinned `MonadExcept IO.Error` channel, or whose computation fails or throws an `IO.Error`
@@ -2733,7 +2934,7 @@ The result is the two-arm `PinnedBodyExit`: a body that returns `.ok v` reports 
 return is the redial arm, and a body-internal failure the caller does not want treated as redial is the body's
 to catch and encode in its return value. Body exit closes the connection on both arms, mirroring
 `PinnedConn.serve`'s close-on-return-and-failure rule; a close failure on the `.done` arm reports `.lost` with
-the close error, and on an already-`.lost` arm is appended to the body's cause. **Entry-form classification:** loop-required — the calling step must carry its owner-lane identity and the calling thread must own a registered carrier loop; the dial through `Io.connectPinnedChecked` refuses an absent identity, another lane's identity, or no loop rather than falling back to the default context; see `docs/interface.md` §7.
+the close error, and on an already-`.lost` arm is appended to the body's cause. **Entry-form classification:** loop-required — the calling step must carry its owner-lane identity and the calling thread must own a registered carrier loop; the dial through `Io.connectPinnedChecked` refuses an absent identity, another lane's identity, or no loop rather than falling back to the default context; see `docs/interface.md` §8.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs : UInt32 := 10000)
     (body : PinnedConn → Pinned (Except IO.Error α)) :
@@ -2745,27 +2946,20 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
   let worker ←
     match lane? with
     | none =>
-        throw (connectPinnedRefusal
-          "the calling step carries no current firing identity, so the connect's owner cannot be checked")
+        throw (.local (connectPinnedOwnerNoIdentityMessage "Runtime.connectPinned"))
     | some (laneToken, laneWorker) =>
         if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
-        else throw (connectPinnedRefusal
-          "the calling step fires on a different executor than the one given; an equal worker index is not \
-           ownership")
+        else throw (.local (connectPinnedOwnerWrongExecutorMessage "Runtime.connectPinned"))
   let cap := e.ownerStop (e.workerId worker)
   -- The runtime's registration for the calling thread is the only thread fact the lane check consults: a
   -- context that claims this executor's lane but is not running on it is refused.
   match ← liftConnectPinnedBaseIO (Sched.Executor.OwnerStop.firesOnRegisteredLane? cap) with
   | some true => pure ()
   | _ =>
-      throw (connectPinnedRefusal
-        "the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be \
-         verified")
+      throw (.local (connectPinnedOwnerNotRegisteredMessage "Runtime.connectPinned"))
   let (c, ownerToken, owner) ← Io.connectPinnedChecked addr timeoutMs
   unless Sched.Executor.OwnerToken.same ownerToken token && owner == worker do
-    throw (connectPinnedRefusal
-      "the returned connection identity does not name the calling step's executor and worker; an equal worker \
-       index is not ownership")
+    throw (.local (connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned"))
   let routeLive : IO Bool := do return !(← e.isStopping)
   let pc := PinnedConn.ofConn c worker token
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
@@ -3062,25 +3256,115 @@ private def groupAcquire (e : Executor cap) (worker p : Nat) (addr : Std.Net.Soc
           | none => pure ()
           pure (.error e)
 
+/-- The group's admission state: the finite reservation left (if any) and how many accepted connections were
+refused. One lock guards both, and the quota check, `Drain.admit`, the slot reservation and the terminal
+`stopAccepting` for the last slot happen under it. The lock order is this state's mutex then the drain's. -/
+private structure GroupAdmissionState where
+  remaining : Option Nat
+  refusals : Nat := 0
+
+private structure GroupAdmission where
+  state : Std.Mutex GroupAdmissionState
+
+private def GroupAdmission.new (count? : Option Nat) : IO GroupAdmission :=
+  return ⟨← Std.Mutex.new { remaining := count?, refusals := 0 }⟩
+
+private inductive GroupAdmitResult where
+  | admitted (ticket : Drain.Ticket) (exhausted : Bool)
+  | refused
+
+/-- Admit one accepted connection atomically against the group's finite quota and its drain episode. The
+cancel action closes the connection when an abort policy ever requests cancellation; `.settle` does not run it. -/
+private def GroupAdmission.admit (a : GroupAdmission) (drain : Drain) (onCancel : IO Unit) :
+    IO GroupAdmitResult :=
+  a.state.atomically do
+    let st ← get
+    match st.remaining with
+    | some 0 =>
+        set { st with refusals := st.refusals + 1 }
+        return .refused
+    | _ =>
+        let admission ← liftM (Drain.admit drain onCancel : IO Drain.Admission)
+        match admission with
+        | .refused =>
+            set { st with refusals := st.refusals + 1 }
+            return .refused
+        | .accepted ticket =>
+            match st.remaining with
+            | none => return .admitted ticket false
+            | some n =>
+                let n' := n - 1
+                set { st with remaining := some n' }
+                if n' == 0 then
+                  liftM (Drain.stopAccepting drain)
+                  return .admitted ticket true
+                else
+                  return .admitted ticket false
+
+private def GroupAdmission.isExhausted (a : GroupAdmission) : IO Bool :=
+  a.state.atomically do
+    let st ← get
+    return match st.remaining with
+      | some 0 => true
+      | _ => false
+
+/-- One listener's accepted connections, each paired with its admitted drain ticket. Handles are kept newest
+first, the order `Task.Registry.joinAllFirstError` used for the same pin. -/
+private structure GroupTicketHandles where
+  state : Std.Mutex (List (Drain.Ticket × Task.Task (Except IO.Error Unit)))
+
+private def GroupTicketHandles.new : IO GroupTicketHandles :=
+  return ⟨← Std.Mutex.new ([] : List (Drain.Ticket × Task.Task (Except IO.Error Unit)))⟩
+
+private def GroupTicketHandles.add (p : GroupTicketHandles) (ticket : Drain.Ticket)
+    (h : Task.Task (Except IO.Error Unit)) : IO Unit :=
+  p.state.atomically do
+    set ((ticket, h) :: (← get))
+
+private def GroupTicketHandles.take (p : GroupTicketHandles) :
+    IO (List (Drain.Ticket × Task.Task (Except IO.Error Unit))) :=
+  p.state.atomically do
+    let xs ← get
+    set ([] : List (Drain.Ticket × Task.Task (Except IO.Error Unit)))
+    return xs
+
+/-- Await every paired body handle to its terminal, settle its ticket once after that terminal is observed,
+and keep the first body error in the list's order. Every handle is awaited even after a failure. -/
+private def drainGroupTicketHandles (p : GroupTicketHandles) :
+    Task.EAsync IO.Error (Option IO.Error) := do
+  let hs ← monadLift p.take
+  hs.foldlM (fun first entry => do
+    let (ticket, h) := entry
+    let outcome ← Task.EAsync.ofAsync (Task.Async.await h)
+    let _ ← monadLift (Drain.Ticket.settle ticket)
+    match outcome with
+    | .ok () => pure first
+    | .error bodyError => pure (if first.isNone then some bodyError else first))
+    (none : Option IO.Error)
+
+/-- Close one accepted connection best effort, reporting a close failure as a value. -/
+private def closeAcceptedConnection (c : Conn) : IO (Option IO.Error) := do
+  try
+    Io.close c
+    pure none
+  catch closeError => pure (some closeError)
+
 /-- Accept until the group's shared count reaches zero, or without a bound when `count?` is `none`. A stopped
 accept is how this loop learns the group is finished, but only when the stop was deliberate; an operational
 accept failure stops the siblings and is rethrown so the group reports it instead of returning a short run as
-a clean finish. The bodies it already launched stay in `reg` and are drained by the caller.
+a clean finish. The bodies it already launched are paired with their drain tickets in `pairs` and drained by
+the caller.
 
 The loop's own continuation is delivered on the accepting worker's pinned lane, so it cannot be stolen off
 that carrier. The `launch` closure is what places the body: the pinned route installs the connection's owner
 delivery before the body's first step and enqueues that step on the same lane; the shared route spawns it on
 the shared inject. -/
 private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Listener)
-    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    (reg : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
-  let finished : Bool ← match count? with
-    | none => pure false
-    | some _ =>
-        let n ← monadLift (remaining.get : IO Nat)
-        pure (n == 0)
-  if finished then
+    (pairs : GroupTicketHandles) : Task.EAsync IO.Error Unit := do
+  let exhausted ← monadLift admission.isExhausted
+  if exhausted then
     monadLift (group.abortAccepts e (some worker))
   else
     let accepted : Except IO.Error Conn ←
@@ -3097,6 +3381,7 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
           return
         else
           monadLift (group.recordTerminalError acceptError)
+          monadLift (Drain.stopAccepting drain)
           monadLift (group.abortAccepts e (some worker))
           throw acceptError
     | .ok c =>
@@ -3105,71 +3390,127 @@ private partial def groupAcceptLoop (e : Executor cap) (worker : Nat) (l : Liste
         let owner? ← monadLift (Conn.acceptedLoopId? c)
         let expected? ← monadLift (Listener.acceptedLoopId? l)
         unless owner? == expected? do
-          throw (IO.userError
-            "Runtime.serveGroupCarriers: the accepted connection belongs to another loop")
-        let take : Bool ← match count? with
-          | none => pure true
-          | some _ => monadLift ((remaining.modifyGet fun n =>
-              if n == 0 then (false, n) else (true, n - 1)) : IO Bool)
-        if take then
-          let h ← launch worker c
-          monadLift (Task.Registry.add reg h)
-        else
-          monadLift (Io.close c)
-        let nowDone : Bool ← match count? with
-          | none => pure false
-          | some _ =>
-              let n ← monadLift (remaining.get : IO Nat)
-              pure (n == 0)
-        if nowDone then monadLift (group.abortAccepts e (some worker))
-        groupAcceptLoop e worker l count? remaining group launch reg
+          throw (.userError serveGroupConnectionAnotherLoopMessage)
+        let admitted ← monadLift (admission.admit drain (Io.close c))
+        match admitted with
+        | .refused =>
+            let closeFailure? ← monadLift (closeAcceptedConnection c)
+            match closeFailure? with
+            | none => pure ()
+            | some closeError =>
+                monadLift (group.recordTerminalError closeError)
+                monadLift (Drain.stopAccepting drain)
+            monadLift (group.abortAccepts e (some worker))
+            groupAcceptLoop e worker l group admission drain launch pairs
+        | .admitted ticket exhaustedNow =>
+            let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+              try pure (.ok (← launch worker c))
+              catch launchError => pure (.error launchError)
+            match launched with
+            | .ok h =>
+                monadLift (pairs.add ticket h)
+                if exhaustedNow then
+                  monadLift (group.abortAccepts e (some worker))
+                groupAcceptLoop e worker l group admission drain launch pairs
+            | .error launchError =>
+                monadLift (group.recordTerminalError launchError)
+                monadLift (Drain.stopAccepting drain)
+                monadLift (group.abortAccepts e (some worker))
+                let closeFailure? ← monadLift (closeAcceptedConnection c)
+                let _ ← monadLift (Drain.Ticket.settle ticket)
+                match closeFailure? with
+                | none => throw launchError
+                | some closeError =>
+                    throw (.userError
+                      s!"{launchError}; closing the connection also failed: {closeError}")
 
-/-- Serve one group listener on the carrier that bound it. The listener is closed after its acceptors stop and
-its accepted bodies drain, so a per-loop shutdown releases that loop's handle while its siblings keep the port.
-
-The drain is where the bodies this listener registered are accounted for, so it is also where a body failure is
-recovered as the listener's own failure: `joinAllFirstError` awaits every handle and keeps the `Except` values a
-plain `joinAll` would drop, so the failure reaches the group's result instead of a clean finish. Stopping the
-siblings on that failure happened earlier, where the body produced it — the accept loop above leaves only
-through a stop, and a `count? = none` loop would otherwise never reach this drain at all. -/
+/-- Serve one group listener on the carrier that bound it. After the accept loop stops, the listener is closed
+before its paired body handles are awaited, so a pending backlog connection is refused promptly. Every paired
+handle is awaited to its terminal and its ticket settled once after that terminal is observed; the first body
+error is recovered as the listener's own failure when the accept loop did not itself fail. -/
 private def serveGroupListener (e : Executor cap) (worker : Nat) (l : Listener)
-    (count? : Option Nat) (remaining : IO.Ref Nat) (group : GroupListeners)
+    (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
     : Task.EAsync IO.Error Unit := do
-  let reg : Task.Registry (Except IO.Error Unit) ← monadLift (Task.Registry.new (α := Except IO.Error Unit))
-  let failure? ← try
-      groupAcceptLoop e worker l count? remaining group launch reg
-      match ← Task.EAsync.ofAsync (Task.Registry.joinAllFirstError reg) with
-      | some bodyError => pure (some bodyError)
-      | none => pure (none : Option IO.Error)
-    catch e => pure (some e)
-  try
-    monadLift (Listener.close l)
-  catch _ =>
-    pure ()
-  match failure? with
-  | some e => throw e
-  | none   => pure ()
+  let pairs ← monadLift GroupTicketHandles.new
+  let acceptFailure? ←
+    try
+      groupAcceptLoop e worker l group admission drain launch pairs
+      pure (none : Option IO.Error)
+    catch acceptError => pure (some acceptError)
+  monadLift (show IO Unit from try Listener.close l catch _ => pure ())
+  let bodyFailure? ← drainGroupTicketHandles pairs
+  match acceptFailure?, bodyFailure? with
+  | some acceptError, _ => throw acceptError
+  | none, some bodyError => throw bodyError
+  | none, none => pure ()
+
+private def recordGroupReport (cell : Std.Mutex (Option Drain.Report)) (r : Drain.Report) : IO Unit :=
+  cell.atomically do
+    let current ← get
+    if current.isNone then set (some r)
+
+private def closeAndRecordGroupDrain (drain : Drain)
+    (cell : Std.Mutex (Option Drain.Report)) : Task.EAsync IO.Error Unit := do
+  let report ← Task.EAsync.ofAsync (Drain.close drain .settle)
+  monadLift (recordGroupReport cell report)
 
 private def groupBootstrap (e : Executor cap) (p worker : Nat)
-    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (addr : Std.Net.SocketAddress) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
     (launch : Nat → Conn → Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    (start : GroupStart) (group : GroupListeners) (remaining : IO.Ref Nat) :
+    (start : GroupStart) (group : GroupListeners) (admission : GroupAdmission) (drain : Drain)
+    (reportCell : Std.Mutex (Option Drain.Report)) :
     Task.EAsync IO.Error Unit := do
   match ← monadLift (groupAcquire e worker p addr forceHandoff start group) with
-  | .error e => throw e
-  | .ok none => throw (IO.userError "Runtime.serveGroupCarriers: startup produced no listener")
+  | .error acquireError =>
+      monadLift (Drain.stopAccepting drain)
+      closeAndRecordGroupDrain drain reportCell
+      throw acquireError
+  | .ok none =>
+      monadLift (Drain.stopAccepting drain)
+      closeAndRecordGroupDrain drain reportCell
+      throw (IO.userError "Runtime.serveGroupCarriers: startup produced no listener")
   | .ok (some (l, cfg)) =>
-      try
+      let announceFailure? ←
         if worker == 0 then
-          let route ← monadLift (Listener.routeOf l)
-          monadLift (announce cfg.addr route)
-        serveGroupListener e worker l count? remaining group launch
-        pure ()
-      catch serveError =>
-        monadLift (group.abortAccepts e (some worker))
-        throw serveError
+          let outcome : Except IO.Error Unit ←
+            monadLift (show IO (Except IO.Error Unit) from
+              try
+                let route ← Listener.routeOf l
+                announce cfg.addr route
+                pure (.ok ())
+              catch annError => pure (.error annError))
+          match outcome with
+          | .ok () => pure (none : Option IO.Error)
+          | .error annError => pure (some annError)
+        else pure (none : Option IO.Error)
+      match announceFailure? with
+      | some annError =>
+          monadLift (Drain.stopAccepting drain)
+          monadLift (group.abortAccepts e (some worker))
+          monadLift (show IO Unit from try Listener.close l catch _ => pure ())
+          closeAndRecordGroupDrain drain reportCell
+          throw annError
+      | none =>
+          let serviceFailure? ←
+            try
+              serveGroupListener e worker l group admission drain launch
+              pure (none : Option IO.Error)
+            catch serveError =>
+              monadLift (Drain.stopAccepting drain)
+              monadLift (group.abortAccepts e (some worker))
+              pure (some serveError)
+          monadLift (Drain.stopAccepting drain)
+          let closeFailure? ←
+            try
+              closeAndRecordGroupDrain drain reportCell
+              pure (none : Option IO.Error)
+            catch closeError => pure (some closeError)
+          match serviceFailure?, closeFailure? with
+          | some serveError, _ => throw serveError
+          | none, some closeError => throw closeError
+          | none, none => pure ()
 
 /-- **Report a group body's failure where the body produces it.** The group's terminal error is recorded and the
 stop is issued to every sibling acceptor *before* the serving wrapper closes the failing connection, so a peer
@@ -3188,12 +3529,16 @@ shared body may resume on any carrier, so the launch names no carrier at all and
 foreign-safe verb: that one both enqueues and wakes the listener's loop from a thread that may not own it, so it
 is correct without knowing the caller. -/
 private def groupReportFailure {α : Type} (e : Executor cap) (group : GroupListeners)
-    (caller? : Option Nat) (a : Task.EAsync IO.Error α) : Task.EAsync IO.Error α :=
+    (drain? : Option Drain) (caller? : Option Nat) (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
     a.step (fun r ctx' => do
       match r with
       | .error err =>
           group.recordTerminalError err
+          match drain? with
+          | some drain => Drain.stopAccepting drain
+          | none => pure ()
           -- Every member is stopped; a refused stop is recorded for the public call, which reports it after its
           -- carrier cleanup, while the handler's error still delivers through `k` so the wrapper closes the
           -- connection.
@@ -3201,77 +3546,156 @@ private def groupReportFailure {α : Type} (e : Executor cap) (group : GroupList
       | .ok _ => pure ()
       k r ctx') ctx⟩
 
+/-- A raw body exception: record the terminal error, stop admission and every acceptor, close the connection
+explicitly, and report the error the body's terminal carries. -/
+private def groupRawFailure (e : Executor cap) (group : GroupListeners) (drain : Drain)
+    (caller? : Option Nat) (c : Conn) (err : IO.Error) : IO IO.Error := do
+  group.recordTerminalError err
+  Drain.stopAccepting drain
+  group.abortAccepts e caller?
+  let closeFailure? ← closeAcceptedConnection c
+  pure (match closeFailure? with
+    | none => err
+    | some closeError =>
+        .userError s!"{err}; closing the connection also failed: {closeError}")
+
 /-- The pinned body launch's failure report: the body is wrapped, so the report runs on the connection's owner
 before `PinnedConn.serve` closes the connection. -/
-private def groupReportPinned (e : Executor cap) (group : GroupListeners) (worker : Nat)
+private def groupReportPinned (e : Executor cap) (group : GroupListeners) (drain : Drain) (worker : Nat)
     (body : PinnedConn → Pinned Unit) (pc : PinnedConn) : Pinned Unit :=
-  Pinned.ofRun fun env => groupReportFailure e group (some worker) (Pinned.run (body pc) env)
+  Pinned.ofRun fun env =>
+    groupReportFailure e group (some drain) (some worker) (Pinned.run (body pc) env)
 
 /-- The shared body launch's failure report: the body is wrapped, so the report runs on the completing carrier
 before `Conn.serveBody` closes the connection. The completing carrier is not necessarily the accepting one, so
 the stop names no caller and takes the foreign-safe verb for every listener. -/
-private def groupReportShared (e : Executor cap) (group : GroupListeners)
+private def groupReportShared (e : Executor cap) (group : GroupListeners) (drain? : Option Drain)
     (body : Shared (Except IO.Error Unit)) : Shared (Except IO.Error Unit) :=
-  Shared.ofAsync (groupReportFailure e group none (Shared.toAsync body))
+  Shared.ofAsync (groupReportFailure e group drain? none (Shared.toAsync body))
+
+/-- Spawn a group body task on `worker`'s pinned lane with a step-failure handler, so a raw body exception
+closes the connection, reports the group failure, and settles the task cell through its normal completion path. -/
+private def spawnGroupPinned {α : Type} (e : Executor cap) (worker : Nat)
+    (a : Task.Async α) (onRaw : IO.Error → IO α) : Task.Async (Task.Task α) :=
+  ⟨fun k ctx => do
+    let cell ← (Task.Join.new : IO (Task.Join α))
+    let taskRef ← IO.mkRef (none : Option (Task.Task α))
+    let handler : IO.Error → IO Unit := fun err => do
+      let outcome ← onRaw err
+      match ← taskRef.get with
+      | some h => Task.settleCompleted h (sharedPush e) outcome
+      | none => pure ()
+    let cancel ← Task.Cancel.freshCleanup handler
+    let h : Task.Task α := ⟨cell, cancel⟩
+    taskRef.set (some h)
+    let it := Task.Item.ofIndexed (some cancel)
+      (fun i => a.step (fun v ctx' => Task.settleCompleted h ctx'.resume v)
+        { ctx.rebind i with cancel := cancel })
+    pinnedOwnerPush e worker it
+    k h ctx⟩
+
+/-- Spawn a group shared body on the shared inject with the same step-failure handling as `spawnGroupPinned`. -/
+private def spawnGroupShared {α : Type} (e : Executor cap) (a : Task.Async α)
+    (onRaw : IO.Error → IO α) : IO (Task.Task α) := do
+  let cell ← (Task.Join.new : IO (Task.Join α))
+  let taskRef ← IO.mkRef (none : Option (Task.Task α))
+  let handler : IO.Error → IO Unit := fun err => do
+    let outcome ← onRaw err
+    match ← taskRef.get with
+    | some h => Task.settleCompleted h (sharedPush e) outcome
+    | none => pure ()
+  let cancel ← Task.Cancel.freshCleanup handler
+  let h : Task.Task α := ⟨cell, cancel⟩
+  taskRef.set (some h)
+  let it := Task.Item.ofIndexed (some cancel)
+    (fired cancel e a (fun v ctx => Task.settleCompleted h ctx.resumeShared v))
+  e.pushInjectIO (Task.Item.sendable it)
+  return h
 
 /-- The pinned body launch for the group route: install the accepting worker's delivery route before the first
 step, then enqueue that step on the same worker's lane. -/
 private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned Unit) (group : GroupListeners)
-    (worker : Nat) (c : Conn) : Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
+    (drain : Drain) (worker : Nat) (c : Conn) :
+    Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
   let routeLive : IO Bool := do return !(← e.isStopping)
   let cap := e.ownerStop (e.workerId worker)
-  monadLift (Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
-    (some (pinnedForeignAdmissionPush e worker))
-    (some fun item => do
-      match ← Sched.Executor.OwnerStop.register cap item with
-      | some _ => return .accepted
-      | none   => return .refused)
-    (some cap))
-  Task.EAsync.ofAsync (spawnPinned e worker
-    (Pinned.run
-      (PinnedConn.serve (groupReportPinned e group worker body)
-        (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
-          (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
-          (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
-          (Sched.Executor.OwnerStop.register cap)
-          (Sched.Executor.OwnerStop.commit cap)
-          (Sched.Executor.OwnerStop.commitOwner cap)
-          (fun id => Sched.Executor.OwnerStop.cancel cap id)))
-      { owner := worker
-        executorToken := Sched.Executor.ownerToken e
-        cleanupPush := pinnedForeignPush e worker
-        ownerPush := pinnedOwnerPush e worker
-        admissionPush := pinnedForeignAdmissionPush e worker
-        pinnedPush := pinnedForeignAdmissionPush e
-        routeLive := routeLive
-        onStopItem := Sched.Executor.OwnerStop.register cap
-        commitStop := Sched.Executor.OwnerStop.commit cap
-        commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
-        cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }))
+  let delivery : Except IO.Error Unit ←
+    monadLift (show IO (Except IO.Error Unit) from
+      try
+        Conn.setDelivery c (pinnedOwnerPush e worker) (pinnedForeignPush e worker)
+          (some (pinnedForeignAdmissionPush e worker))
+          (some fun item => do
+            match ← Sched.Executor.OwnerStop.register cap item with
+            | some _ => return .accepted
+            | none   => return .refused)
+          (some cap)
+        pure (.ok ())
+      catch deliveryError => pure (.error deliveryError))
+  match delivery with
+  | .error deliveryError => throw deliveryError
+  | .ok () =>
+      let onRaw : IO.Error → IO (Except IO.Error Unit) := fun err => do
+        let settled ← groupRawFailure e group drain (some worker) c err
+        pure (.error settled)
+      Task.EAsync.ofAsync (spawnGroupPinned e worker
+        (Pinned.run
+          (PinnedConn.serve (groupReportPinned e group drain worker body)
+            (PinnedConn.ofConn c worker (Sched.Executor.ownerToken e)
+              (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
+              (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
+              (Sched.Executor.OwnerStop.register cap)
+              (Sched.Executor.OwnerStop.commit cap)
+              (Sched.Executor.OwnerStop.commitOwner cap)
+              (fun id => Sched.Executor.OwnerStop.cancel cap id)))
+          { owner := worker
+            executorToken := Sched.Executor.ownerToken e
+            cleanupPush := pinnedForeignPush e worker
+            ownerPush := pinnedOwnerPush e worker
+            admissionPush := pinnedForeignAdmissionPush e worker
+            pinnedPush := pinnedForeignAdmissionPush e
+            routeLive := routeLive
+            onStopItem := Sched.Executor.OwnerStop.register cap
+            commitStop := Sched.Executor.OwnerStop.commit cap
+            commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
+            cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id })
+        onRaw)
 
 /-- The shared body launch for the group route: spawn the handler on the shared inject and install no delivery
 route, so the connection keeps no pinned owner and an awaited completion falls through to the shared route. -/
 private def groupLaunchedShared (e : Executor cap) (body : Conn → Shared (Except IO.Error Unit))
-    (group : GroupListeners) (_worker : Nat) (c : Conn) :
+    (group : GroupListeners) (drain : Drain) (_worker : Nat) (c : Conn) :
     Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)) := do
-  monadLift (spawnShared e
-    (serveSharedBody (fun c' => groupReportShared e group (body c')) c))
+  let onRaw : IO.Error → IO (Except IO.Error Unit) := fun err => do
+    let settled ← groupRawFailure e group drain none c err
+    pure (.error settled)
+  let started : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
+    monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
+      try
+        pure (.ok (← spawnGroupShared e
+          (serveSharedBody (fun c' => groupReportShared e group (some drain) (body c')) c) onRaw))
+      catch launchError => pure (.error launchError))
+  match started with
+  | .error launchError => throw launchError
+  | .ok h => return h
 
 /-- The group-route body common to the pinned default and its shared counterpart. The launch is built from the
 group, so a body's failure report has the group in hand at the point the body produces its outcome. -/
 private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (mkLaunch : GroupListeners → Nat → Conn →
+    (mkLaunch : GroupListeners → Drain → Nat → Conn →
       Task.EAsync IO.Error (Task.Task (Except IO.Error Unit)))
-    : IO (Carriers cap × Except IO.Error Unit) := do
-  if p == 0 then throw (.userError "Runtime.serveGroupCarriers: at least one carrier is required")
+    : IO (Carriers cap × Except IO.Error Unit × Drain.Report) := do
+  if p == 0 then throw (.userError serveGroupZeroCarriersMessage)
   if p > e.workerCount then
-    throw (.userError s!"Runtime.serveGroupCarriers: {p} carriers exceed the executor's {e.workerCount} workers")
+    throw (.userError (serveGroupCarriersExceedWorkersMessage p e.workerCount))
   let start ← GroupStart.new
   let group ← GroupListeners.new
-  let launch := mkLaunch group
-  let remaining ← IO.mkRef (count?.getD 0)
+  let drain ← Drain.new
+  let admission ← GroupAdmission.new count?
+  if count? == some 0 then Drain.stopAccepting drain
+  let launch := mkLaunch group drain
+  let reportCell ← Std.Mutex.new (none : Option Drain.Report)
   -- Each bootstrap's completion updates this counter on that bootstrap's own carrier, so it is a locked cell
   -- rather than an `IO.Ref`: a lost decrement would leave no completion resolving the group's result, and the
   -- caller would wait for a result that cannot arrive.
@@ -3279,7 +3703,7 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   let result ← (Task.Join.new : IO (Task.Join (Except IO.Error Unit)))
   for worker in List.range p do
     let a : Task.EAsync IO.Error Unit :=
-      groupBootstrap e p worker addr count? forceHandoff announce launch start group remaining
+      groupBootstrap e p worker addr forceHandoff announce launch start group admission drain reportCell
     let cancel ← Task.Cancel.new
     let done : Except IO.Error Unit → Task.Ctx → IO Unit := fun r ctx => do
       -- The last decrement is decided under the same lock, so exactly one completion resolves the result.
@@ -3305,7 +3729,13 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
     e.spawnInto worker (Task.Item.ofIndexed (some cancel) (fired cancel e a done))
   let program : Task.EAsync IO.Error Unit := do
     let cancel ← monadLift Task.Cancel.new
-    Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩)
+    let outcome ← Task.EAsync.ofAsync
+      (Task.Async.await (show Task.Task (Except IO.Error Unit) from ⟨result, cancel⟩))
+    let report ← Task.EAsync.ofAsync (Drain.close drain .settle)
+    monadLift (recordGroupReport reportCell report)
+    match outcome with
+    | .ok () => pure ()
+    | .error err => throw err
   -- The carriers this route starts retire the whole listener group from their own threads as they leave, before
   -- each loop context is released. A raw exception ends a carrier's shift before any group callback runs, so this
   -- is what closes the source and every sibling listener on that path: the leaving carrier still owns its loop,
@@ -3313,6 +3743,7 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- enqueue onto a cell the owner has already destroyed; the tombstone absorbs it by drop.
   let c ← startCarriersFromOnExit e 0 p (fun worker =>
     LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index) do
+      Drain.stopAccepting drain
       group.abortAccepts e worker
       group.closeAll)
   -- The wait raises what a carrier's own exit reported — a raw exception ends that carrier's thread and the
@@ -3326,17 +3757,22 @@ private def serveGroupWith (e : Executor cap) (p : Nat) (addr : Std.Net.SocketAd
   -- A refused accept stop is still the call's outer failure, where the serving wrappers have already closed
   -- their connections and listeners; keep that precedence over the returned pair's outcome.
   let abortError? ← group.abortError?
+  let report ← match ← reportCell.atomically do pure (← get) with
+    | some report => pure report
+    | none =>
+        pure { kind := .closed, accepted := 0, settled := 0,
+               cancelRequested := 0, cancelFailures := 0 }
   match abortError? with
   | some abortError => throw abortError
-  | none => return (c, outcome)
+  | none => return (c, outcome, report)
 
 /-- **Serve one listener per carrier for the explicit group route, pinned by default.** Worker `0` binds the
 first listener on its own loop and publishes the address; every other worker joins on its own loop after that
 single bind, so fanout happens here rather than in `Listener.bind`. With `count? = some n` the acceptors share
 one counter. When it reaches zero, every sibling's parked accept is aborted and each loop closes its own listener.
 Both group routes return the first handler's typed `IO.Error`, and the unbounded form stops accepting after that error.
-Active-sibling drain is not asserted at the public boundary; the public routes make no promise about when already
-accepted sibling bodies complete or are cancelled relative to route return. `forceHandoff` selects the single-acceptor
+Both close through `LeanIn.Runtime.Drain` with `Policy.settle`: each listener closes after its accept loop stops, then every paired body handle is awaited to its actual terminal (after connection close and counted cleanup) and its ticket settles once before route release; a connection refused by the count or a stopped admission is closed with no body. `serveGroupCarriersWithReport` returns the same pair plus the counted `Drain.Report`.
+`forceHandoff` selects the single-acceptor
 fallback for a test or a platform without TCP SO_REUSEPORT; otherwise the first bind attempts an owned SO_REUSEPORT
 listener. If the platform or kernel refuses reuseport, worker 0 owns the only listener and dispatches accepted sockets
 to the other workers' loops. That fallback duplicates a POSIX descriptor per accepted socket, so it is not a Windows
@@ -3355,27 +3791,53 @@ being thrown by this route; this includes raw carrier exit, `c.stop` failure, an
 result. The returned error may come from cleanup or teardown rather than the original failure. On raw carrier
 exit, the route aborts accepts and closes the group's listeners before that carrier's loop is released. Direct
 `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight failures remain outer
-IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and accepted connections stay on the accepting carrier's loop and pinned lane; see `docs/interface.md` §7.
+IO exceptions. Calling `serveGroupCarriers` on an executor with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop, and accepted connections stay on the accepting carrier's loop and pinned lane; see `docs/interface.md` §8.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriers (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (body : PinnedConn → Pinned Unit) : IO (Carriers cap × Except IO.Error Unit) :=
+    (body : PinnedConn → Pinned Unit) : IO (Carriers cap × Except IO.Error Unit) := do
+  let (carriers, outcome, _) ←
+    serveGroupWith e p addr count? forceHandoff announce (groupLaunchedPinned e body)
+  return (carriers, outcome)
+
+/-- The pinned group route with its terminal drain report beside the existing pair. Same parameters as
+`serveGroupCarriers`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveGroupCarriersWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : PinnedConn → Pinned Unit) :
+    IO (Carriers cap × Except IO.Error Unit × LeanIn.Runtime.Drain.Report) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedPinned e body)
 
 /-- **The shared counterpart of `serveGroupCarriers`.** The same carrier-local accept loops and startup
 protocol; each accepted connection's handler is spawned on the shared inject instead of being pinned to the
-accepting worker, and no delivery route is installed. Any failure from `waitCarriers` is returned in the
+accepting worker, and no delivery route is installed. It carries the same `Drain` (`Policy.settle`) closure and report route as the pinned route. Any failure from `waitCarriers` is returned in the
 existing inner `.error` instead of being thrown; this includes raw carrier exit, `c.stop` failure, and a carrier
 that leaves without a result. The returned error may come from cleanup or teardown rather than the original
 failure. On raw carrier exit, the group aborts accepts and closes its listeners before that carrier's loop is
 released. Direct `runCarriersWait`, `Carriers.join`, and `c.stop` calls remain throwing; startup/preflight
-failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop while handlers run on the shared inject rather than a pinned lane; see `docs/interface.md` §7.
+failures remain outer IO exceptions. Serving with pre-existing carriers remains unsupported. **Entry-form classification:** plain-run-safe — each of the `p` carriers owns and registers its own carrier loop while handlers run on the shared inject rather than a pinned lane; see `docs/interface.md` §8.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def serveGroupCarriersShared (e : Executor cap) (_hooks : Hooks) (p : Nat) (addr : Std.Net.SocketAddress)
     (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
-    (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) :=
+    (body : Conn → Shared (Except IO.Error Unit)) : IO (Carriers cap × Except IO.Error Unit) := do
+  let (carriers, outcome, _) ←
+    serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
+  return (carriers, outcome)
+
+/-- The shared group route with its terminal drain report beside the existing pair. Same parameters as
+`serveGroupCarriersShared`, and the same `Policy.settle` closure and body-terminal settlement after counted cleanup; the
+returned third component is the `LeanIn.Runtime.Drain.Report` for this group episode (`kind`, `accepted`, `settled`, `cancelRequested`, `cancelFailures`; `.closed` with `settled = accepted` on normal shutdown).
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveGroupCarriersSharedWithReport (e : Executor cap) (_hooks : Hooks) (p : Nat)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → Shared (Except IO.Error Unit)) :
+    IO (Carriers cap × Except IO.Error Unit × LeanIn.Runtime.Drain.Report) :=
   serveGroupWith e p addr count? forceHandoff announce (groupLaunchedShared e body)
 
 /-! ## The caller-owned serve route
@@ -3463,7 +3925,7 @@ private def ServeBodySlot.settle (slot : ServeBodySlot) (i : Nat) (r : Except IO
       set ({ s with outcome := some r, waiters := [] } : ServeBodyState)
       return (true, s.waiters)
   unless published do
-    throw (.userError "Runtime.serveShared: a served body settled twice")
+    throw (.userError serveSharedSettledTwiceMessage)
   for w in waiters do
     w.run r (w.ctx.rebind i)
 
@@ -3572,7 +4034,7 @@ private def serveSharedBodyLaunched (e : Executor cap) (session : Nat)
 just-accepted connection has no body that could be settled, so the step retires it instead of launching
 one. -/
 private def serveBodyUnregisteredError : IO.Error :=
-  .userError "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered"
+  .userError serveSharedUnregisteredMessage
 
 /-- Retire a just-accepted connection that no serving body owns: close it, append a refused close to the
 refusal that stopped accepting, record the result as the group's terminal error, and stop every listener's
@@ -3660,7 +4122,7 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
                 try
                   pure (.ok (← Spawn.spawnCallerLaneOn e (some session)
                     (serveSharedBodyLaunched e session cap id slot
-                      (serveSharedBody (fun c' => groupReportShared e group (body c')) c))))
+                      (serveSharedBody (fun c' => groupReportShared e group none (body c')) c))))
                 catch spawnError =>
                   -- The root was refused, so no body will commit this registration: retire it here rather
                   -- than leave a stop hook for a body that never started.
@@ -3843,6 +4305,747 @@ def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
 /-- **The loopback address a scenario binds**: `127.0.0.1` and a port. -/
 def loopback (port : UInt16 := 0) : Std.Net.SocketAddress :=
   .v4 ⟨⟨#v[127, 0, 0, 1]⟩, port⟩
+
+/-! ## Parked-lane attach
+
+A bounded per-lane mailbox home and the loop attached to one captured owner lane. The home is a bounded
+channel of offered pending items with an opaque per-item completion cell; an attached loop parks on the home
+across wake cycles, runs a supplied step on the captured lane, settles that item's ticket, and re-arms on the
+same lane. Close drains accepted items to `.closed`; first-wins cancellation closes admission, resolves the
+lane stop handle, and settles pending tickets once; step failure exits `.failed` and typed domain termination
+is `Step.exit`.
+-/
+namespace ParkedLane
+
+/-- Typed exit of an attached lane loop. -/
+inductive Exit (δ : Type) where
+  | done (value : δ)
+  | closed
+  | cancelled (reason : IO.Error)
+  | failed (cause : IO.Error)
+
+/-- What one handled item asks the loop to do after its ticket is settled. -/
+inductive Step (β δ : Type) where
+  | continue (value : β)
+  | exit (value : β) (result : δ)
+
+/-- The completion cell behind a ticket. Its waiters are stored with their own contexts, so a ticket resolved
+from a thread owning no queue delivers each waiter on that waiter's shared route. -/
+private structure TicketState (β : Type) where
+  value : Option (Except IO.Error β) := none
+  waiters : List (Task.Ctx × (Except IO.Error β → Task.Ctx → IO Unit)) := []
+
+private structure TicketImpl (β : Type) where
+  state : Std.Mutex (TicketState β)
+
+namespace Ticket
+private structure Spec (β : Type) where
+  ty : Type
+  ofImpl : TicketImpl β → ty
+  toImpl : ty → TicketImpl β
+
+private def specImpl (β : Type) : Spec β where
+  ty := TicketImpl β
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (β : Type) : Spec β := specImpl β
+end Ticket
+
+/-- **An opaque per-offer completion path.** Produced only by an accepted offer and awaited through
+`Ticket.await`; no constructor, field or eliminator is public. -/
+def Ticket (β : Type) : Type := (Ticket.spec β).ty
+
+namespace Ticket
+private def ofImpl {β : Type} (i : TicketImpl β) : Ticket β := (Ticket.spec β).ofImpl i
+private def toImpl {β : Type} (t : Ticket β) : TicketImpl β := (Ticket.spec β).toImpl t
+
+/-- Settle a ticket cell first-wins and deliver its waiters on their own shared routes. -/
+private def settleImpl {β : Type} (t : TicketImpl β) (v : Except IO.Error β) : IO Unit := do
+  let (won, ws) ← t.state.atomically do
+    let s ← get
+    match s.value with
+    | some _ => return (false, ([] : List (Task.Ctx × (Except IO.Error β → Task.Ctx → IO Unit))))
+    | none =>
+        set { s with value := some v, waiters := [] }
+        return (true, s.waiters)
+  if won then
+    for entry in ws do
+      let wctx := entry.1
+      let k := entry.2
+      let item : Task.Item := Task.Item.ofDeferred wctx (fun c => k v c)
+      wctx.resumeShared item
+
+/-- **Await the completion path of one offered item.** The first settlement is returned to every observer;
+awaiting again after settlement returns the recorded value immediately and never cancels the item or the lane.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def await {β : Type} (t : Ticket β) : Task.EAsync IO.Error β :=
+  ⟨fun k ctx => do
+    let now? ← (Ticket.toImpl t).state.atomically do
+      let s ← get
+      match s.value with
+      | some v => return some v
+      | none =>
+          set { s with waiters := (ctx, k) :: s.waiters }
+          return none
+    match now? with
+    | some v => k v ctx
+    | none => pure ()⟩
+end Ticket
+
+/-- The result of offering one item to a home. -/
+inductive OfferResult (β : Type) where
+  | offered (ticket : Ticket β)
+  | full
+  | closed
+
+/-- One accepted mailbox item and its completion path. -/
+private structure Pending (α β : Type) where
+  a : α
+  ticket : TicketImpl β
+
+/-- The first-wins terminal claim of a home. The done value stays in the attached loop's typed environment; this
+tag is independent of `δ` so cancellation can claim the same terminal cell from `Home.cancel`. -/
+private inductive Terminal where
+  | done
+  | closed
+  | cancelled (reason : IO.Error)
+  | failed (cause : IO.Error)
+
+/-- The in-flight step's ticket and its cancellation action. -/
+private structure Active (β : Type) where
+  ticket : TicketImpl β
+  cancel : IO.Error → IO Unit
+
+/-- The control state shared by a home and its attached loop, including the single-attach slot and the
+first-wins terminal cell. -/
+private structure Control (β : Type) where
+  terminal : Option Terminal := none
+  attached : Bool := false
+  stopTask : Option (Task.Task Unit) := none
+  stopPush : Option (Task.Item → BaseIO Unit) := none
+  publishCancelled : Option (IO.Error → IO Unit) := none
+  active : Option (Active β) := none
+  retireWatch : Option (IO Unit) := none
+
+private structure HomeImpl (α β : Type) where
+  channel : Task.Sync.Channel (Pending α β)
+  control : Std.Mutex (Control β)
+
+namespace Home
+private structure Spec (α β : Type) where
+  ty : Type
+  ofImpl : HomeImpl α β → ty
+  toImpl : ty → HomeImpl α β
+
+private def specImpl (α β : Type) : Spec α β where
+  ty := HomeImpl α β
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (α β : Type) : Spec α β := specImpl α β
+end Home
+
+/-- **An opaque owner-created bounded per-lane mailbox home.** Produced only by `Home.new`; no constructor,
+field or eliminator is public. -/
+def Home (α β : Type) : Type := (Home.spec α β).ty
+
+/-- The `ParkedLane.attach` refusal when the calling step carries no owner-stop capability. -/
+def attachNoOwnerStopMessage : String :=
+  "ParkedLane.attach: the calling step carries no owner-stop capability (Ctx.ownerStop), so its lane cannot be captured; call attach from a served handler or Runtime.runOn on a Runtime.withCarrierLoop loop"
+
+/-- The `ParkedLane.attach` refusal when the calling step carries neither a current firing identity nor an
+owner-wake route. -/
+def attachNoIdentityMessage : String :=
+  "ParkedLane.attach: the calling step carries neither a current firing identity nor an owner-wake route, so its lane cannot be captured; call attach from a runtime step on an executor lane"
+
+/-- The `ParkedLane.attach` refusal when the calling step is not firing on its recorded owner lane. -/
+def attachNotOwnerLaneMessage : String :=
+  "ParkedLane.attach: the calling step is not firing on its recorded owner lane, so its lane cannot be captured; call attach from the lane whose owner-stop capability the step carries"
+
+/-- The `ParkedLane.attach` refusal when the home already has an attached lane. -/
+def attachAlreadyAttachedMessage : String :=
+  "ParkedLane.attach: the home already has an attached lane, so this loop was not attached; create a fresh Home or reuse the existing Lane"
+
+/-- The `ParkedLane.Home.new` refusal when the capacity is zero. -/
+def homeCapacityMessage (capacity : Nat) : String :=
+  s!"ParkedLane.Home.new: capacity {capacity} leaves no room for an offered item; create the home with capacity at least 1, and use Home.tryOffer when the caller must not park on a full mailbox"
+
+/-- The ticket error when an unrun item settled because the lane exited. -/
+def ticketLaneExitedMessage : String :=
+  "ParkedLane: an offered item's ticket settled as the lane exited before the item ran; observe Lane.awaitExit for the done value and offer only while the home is open"
+
+/-- The ticket error when an unrun item settled because the lane closed. -/
+def ticketLaneClosedMessage : String :=
+  "ParkedLane: an offered item's ticket settled as the lane closed before the item ran; stop offering before Home.close and settle or drain accepted offers"
+
+/-- The ticket error when an unrun item settled because the lane was cancelled. -/
+def ticketLaneCancelledMessage (reason : String) : String :=
+  s!"ParkedLane: an offered item's ticket settled as the lane was cancelled before the item ran: {reason}; observe Lane.awaitExit and offer only while the home is open"
+
+/-- The ticket error when an unrun item settled because the lane failed. -/
+def ticketLaneFailedMessage (cause : String) : String :=
+  s!"ParkedLane: an offered item's ticket settled as the lane failed before the item ran: {cause}; observe Lane.awaitExit and use a fresh home after a failed lane"
+
+/-- The error an in-flight step's ticket settles with when the lane's cancellation cancels it. -/
+def stepCancelledMessage : String :=
+  "ParkedLane: the in-flight step was cancelled by the lane's cancellation and did not complete; observe Lane.awaitExit and retry on a fresh home"
+
+/-- The error an unrun accepted item's ticket settles with for a terminal exit. -/
+private def ticketErrorForTerminal : Terminal → IO.Error
+  | .done => .userError ticketLaneExitedMessage
+  | .closed => .userError ticketLaneClosedMessage
+  | .cancelled reason =>
+      .userError (ticketLaneCancelledMessage (toString reason))
+  | .failed cause =>
+      .userError (ticketLaneFailedMessage (toString cause))
+
+/-- Retire the executor-close watcher registration, if one is still live, and clear the stored action. -/
+private def retireWatchOf {α β : Type} (home : HomeImpl α β) : IO Unit := do
+  let act? ← home.control.atomically do
+    let c ← get
+    set { c with retireWatch := none }
+    return c.retireWatch
+  match act? with
+  | some act => act
+  | none => pure ()
+
+/-- Close admission and settle every queued accepted ticket with `err`, leaving no item in the mailbox. -/
+private def closeAndSettleQueued {α β : Type} (home : HomeImpl α β) (err : IO.Error) : IO Unit := do
+  Task.Sync.Channel.close home.channel
+  let mut go := true
+  while go do
+    match ← Task.Sync.Channel.tryRecv home.channel (fun _ => pure ()) with
+    | .value p => Ticket.settleImpl p.ticket (.error err)
+    | .empty => go := false
+    | .closed => go := false
+
+namespace Home
+private def ofImpl {α β : Type} (i : HomeImpl α β) : Home α β := (Home.spec α β).ofImpl i
+private def toImpl {α β : Type} (h : Home α β) : HomeImpl α β := (Home.spec α β).toImpl h
+
+/-- **Create an unattached bounded per-lane mailbox home.** Capacity zero is refused with a typed user error
+naming the capacity. The capacity is the backpressure knob for `offer`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def new {α β : Type} (capacity : Nat) : IO (Home α β) := do
+  if capacity == 0 then
+    throw (.userError (homeCapacityMessage capacity))
+  let channel ← Task.Sync.Channel.new (Pending α β) capacity
+  let control ← Std.Mutex.new ({} : Control β)
+  return Home.ofImpl { channel := channel, control := control }
+
+/-- **Offer one item, parking while the mailbox is full.** Returns `.offered ticket` once enqueued and `.closed`
+when the home is closed or cancelled; it never returns `.full`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def offer {α β : Type} (h : Home α β) (a : α) : Task.Async (OfferResult β) :=
+  ⟨fun k ctx => do
+    let state ← Std.Mutex.new ({} : TicketState β)
+    let ticket : TicketImpl β := ⟨state⟩
+    (Task.Sync.Channel.send (Home.toImpl h).channel { a := a, ticket := ticket }).step
+      (fun r ctx' =>
+        k (match r with
+          | .sent => .offered (Ticket.ofImpl ticket)
+          | .closed => .closed
+          | .full => .closed) ctx') ctx⟩
+
+/-- **Try to offer one item without parking.** Returns `.offered ticket` if room, `.full` if full and open, and
+`.closed` if closed or cancelled; a refusal enqueues nothing.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def tryOffer {α β : Type} (h : Home α β) (a : α) : IO (OfferResult β) := do
+  let state ← Std.Mutex.new ({} : TicketState β)
+  let ticket : TicketImpl β := ⟨state⟩
+  match ← Task.Sync.Channel.trySend (Home.toImpl h).channel { a := a, ticket := ticket }
+      (fun _ => pure ()) with
+  | .sent => pure (.offered (Ticket.ofImpl ticket))
+  | .full => pure .full
+  | .closed => pure .closed
+
+/-- **Close admission.** Idempotent and monotone; later offers are refused `.closed`. Accepted items stay
+queued and are executed by the loop; once drained the loop exits `.closed`.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def close {α β : Type} (h : Home α β) : IO Unit :=
+  Task.Sync.Channel.close (Home.toImpl h).channel
+
+/-- **Request first-wins cancellation.** Claims terminal `.cancelled reason`, closes admission, resolves the
+lane stop handle, settles every unprocessed ticket once, and cancels an in-flight step through the task
+cancellation protocol. The lane exits `.cancelled reason` after the in-flight step's settlement/cleanup reaches
+terminal. A no-op when the lane already terminated.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def cancel {α β : Type} (h : Home α β) (reason : IO.Error) : IO Unit := do
+  let impl := Home.toImpl h
+  let claimed ← impl.control.atomically do
+    let c ← get
+    match c.terminal with
+    | some _ => return none
+    | none =>
+        set { c with terminal := some (.cancelled reason) }
+        return some c
+  match claimed with
+  | none => pure ()
+  | some c =>
+      Task.Sync.Channel.close impl.channel
+      match c.stopTask, c.stopPush with
+      | some stop, some push => let _ ← Task.Task.cancel stop push ()
+      | _, _ => pure ()
+      let err := ticketErrorForTerminal (.cancelled reason)
+      let mut go := true
+      while go do
+        match ← Task.Sync.Channel.tryRecv impl.channel (fun _ => pure ()) with
+        | .value p => Ticket.settleImpl p.ticket (.error err)
+        | .empty => go := false
+        | .closed => go := false
+      match c.active with
+      | some active =>
+          Ticket.settleImpl active.ticket (.error err)
+          active.cancel err
+      | none =>
+          match c.publishCancelled with
+          | some publish => publish reason
+          | none => pure ()
+          retireWatchOf impl
+end Home
+
+private structure LaneImpl (δ : Type) where
+  exitCell : Task.Join (Exit δ)
+
+namespace Lane
+private structure Spec (δ : Type) where
+  ty : Type
+  ofImpl : LaneImpl δ → ty
+  toImpl : ty → LaneImpl δ
+
+private def specImpl (δ : Type) : Spec δ where
+  ty := LaneImpl δ
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (δ : Type) : Spec δ := specImpl δ
+end Lane
+
+/-- **An opaque attached-lane handle.** Produced only by `attach`; observation is `Lane.awaitExit`. -/
+def Lane (δ : Type) : Type := (Lane.spec δ).ty
+
+namespace Lane
+private def ofImpl {δ : Type} (i : LaneImpl δ) : Lane δ := (Lane.spec δ).ofImpl i
+private def toImpl {δ : Type} (l : Lane δ) : LaneImpl δ := (Lane.spec δ).toImpl l
+
+/-- **Observe the attached loop's typed exit.** Resolves once with `.done`, `.closed`, `.cancelled` or
+`.failed`; returns immediately when already terminal and every observer sees the same value.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def awaitExit {δ : Type} (l : Lane δ) : Task.Async (Exit δ) :=
+  ⟨fun k ctx => do
+    let cell := (Lane.toImpl l).exitCell
+    match ← Task.Join.value? cell with
+    | some e => k e ctx
+    | none => Task.Join.onReady cell ctx (fun e ctx' => k e ctx')⟩
+end Lane
+
+/-- The captured owner-lane route: the foreign-safe pinned-lane dispatch, the fallback delivery route, and the
+owner-stop registration/commit/cancel arbitration the loop's root, park wake, completion and re-arm use. -/
+private structure LaneRoute where
+  dispatch : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  fallback : Task.Item → BaseIO Unit
+  registerOp : Task.Item → BaseIO (Option Nat)
+  commitOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  commitOwnerOp : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  cancelOp : Nat → IO Unit
+  ownerOrigin : Option Task.Ctx → BaseIO Bool
+
+/-- The loop's captured route and typed environment. -/
+private structure LoopEnv (α β δ : Type) where
+  home : HomeImpl α β
+  route : LaneRoute
+  routePush : Task.Item → BaseIO Unit
+  laneCtx : Task.Ctx
+  exitCell : Task.Join (Exit δ)
+  stopTask : Task.Task Unit
+  step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ)
+
+private def publishExit {α β δ : Type} (env : LoopEnv α β δ) (e : Exit δ) : IO Unit := do
+  let _ ← Task.Join.resolveFirst? env.exitCell env.routePush e
+  pure ()
+
+private def publishTerminalExit {α β δ : Type} (env : LoopEnv α β δ) (t : Terminal) : IO Unit :=
+  match t with
+  | .done => pure ()
+  | .closed => publishExit env .closed
+  | .cancelled reason => publishExit env (.cancelled reason)
+  | .failed cause => publishExit env (.failed cause)
+
+/-- Commit one item onto the captured lane through the owner-stop registration arbitration: an accepted
+registration is retired and the item queued either lane-only (`commitOwner`, when the origin is that lane) or
+through the foreign commit with its wake. -/
+private def commitToLane {α β δ : Type} (env : LoopEnv α β δ) (origin : Option Task.Ctx)
+    (item : Task.Item) : IO Bool := do
+  match ← env.route.registerOp item with
+  | none => pure false
+  | some id =>
+      match ← env.route.ownerOrigin origin with
+      | true =>
+          let _ ← env.route.commitOwnerOp id item
+          pure true
+      | false =>
+          let _ ← env.route.commitOp id item
+          pure true
+
+/-- One loop event fired on the captured lane. -/
+private inductive LoopEvent (α β δ : Type) where
+  | pump
+  | recv (r : Task.Sync.RecvResult (Pending α β))
+  | childDone (p : Pending α β) (r : Except IO.Error (Step β δ))
+  | executorStop
+
+/-- The loop engine: pump the home, run one step per accepted item, settle its ticket, re-arm on the captured
+lane, and publish the typed exit when terminal. -/
+private partial def runLoop {α β δ : Type} (env : LoopEnv α β δ)
+    (ev : LoopEvent α β δ) (ctx : Task.Ctx) : IO Unit := do
+  match ev with
+  | .pump =>
+      let term? ← env.home.control.atomically do return (← get).terminal
+      match term? with
+      | some t =>
+          publishTerminalExit env t
+          retireWatchOf env.home
+      | none =>
+          (Task.Sync.Channel.recv env.home.channel).step
+            (fun r ctx' => runLoop env (.recv r) ctx') ctx
+  | .recv r =>
+      match r with
+      | .empty =>
+          let item : Task.Item := Task.Item.ofDeferred env.laneCtx (fun c => runLoop env .pump c)
+          let _ ← commitToLane env (some ctx) item
+          pure ()
+      | .closed =>
+          let term? ← env.home.control.atomically do return (← get).terminal
+          match term? with
+          | some t =>
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              let claimed ← env.home.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some _ => return false
+                | none => set { c with terminal := some .closed }; return true
+              if claimed then
+                closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+                publishExit env .closed
+                retireWatchOf env.home
+              else
+                let t2 ← env.home.control.atomically do
+                  let c ← get
+                  match c.terminal with
+                  | some t => return t
+                  | none => return Terminal.closed
+                publishTerminalExit env t2
+                retireWatchOf env.home
+      | .value p =>
+          let term? ← env.home.control.atomically do return (← get).terminal
+          match term? with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              let childCell ← (Task.Join.new : IO (Task.Join (Except IO.Error (Step β δ))))
+              let childToken ← Task.Cancel.new
+              let childHandle : Task.Task (Except IO.Error (Step β δ)) := ⟨childCell, childToken⟩
+              let stepCancelled : IO.Error := .userError stepCancelledMessage
+              let cancelChild : IO.Error → IO Unit := fun _ => do
+                let _ ← Task.Task.cancel childHandle env.routePush (.error stepCancelled)
+                pure ()
+              Task.Join.onReady childCell env.laneCtx (fun r cbCtx => do
+                let item : Task.Item :=
+                  Task.Item.ofDeferred env.laneCtx (fun c => runLoop env (.childDone p r) c)
+                let _ ← commitToLane env (some cbCtx) item
+                pure ())
+              let approved ← env.home.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some _ => return false
+                | none =>
+                    set { c with active := some { ticket := p.ticket, cancel := cancelChild } }
+                    return true
+              if !approved then
+                let t? ← env.home.control.atomically do return (← get).terminal
+                match t? with
+                | some t =>
+                    Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+                    publishTerminalExit env t
+                    retireWatchOf env.home
+                | none =>
+                    Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal .closed))
+              else
+                let childItem : Task.Item :=
+                  Task.Item.ofIndexed (some childToken) (fun i => do
+                    let childCtx : Task.Ctx := { env.laneCtx.rebind i with cancel := childToken }
+                    (env.step env.stopTask p.a).step
+                      (fun r ctx' => do
+                        Task.settleCompleted childHandle ctx'.resume r)
+                      childCtx)
+                let ok ← commitToLane env (some ctx) childItem
+                unless ok do
+                    let active? ← env.home.control.atomically do
+                      let c ← get
+                      let c : Control β := c
+                      match c.terminal with
+                      | some _ => return none
+                      | none =>
+                          set { c with terminal := some .closed, active := (none : Option (Active β)) }
+                          return c.active
+                    match active? with
+                    | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal .closed))
+                    | none => pure ()
+                    closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+                    publishExit env .closed
+                    retireWatchOf env.home
+  | .childDone p r =>
+      match r with
+      | .ok (.exit bval dval) =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with terminal := some .done, active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.ok bval)
+              closeAndSettleQueued env.home (ticketErrorForTerminal .done)
+              publishExit env (.done dval)
+              retireWatchOf env.home
+      | .ok (.continue bval) =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.ok bval)
+              let item : Task.Item := Task.Item.ofDeferred env.laneCtx (fun c => runLoop env .pump c)
+              let _ ← commitToLane env (some ctx) item
+              pure ()
+      | .error cause =>
+          let prior ← env.home.control.atomically do
+            let c ← get
+            let c : Control β := c
+            match c.terminal with
+            | some t => set { c with active := (none : Option (Active β)) }; return some t
+            | none => set { c with terminal := some (.failed cause), active := (none : Option (Active β)) }; return none
+          match prior with
+          | some t =>
+              Ticket.settleImpl p.ticket (.error (ticketErrorForTerminal t))
+              publishTerminalExit env t
+              retireWatchOf env.home
+          | none =>
+              Ticket.settleImpl p.ticket (.error cause)
+              closeAndSettleQueued env.home (ticketErrorForTerminal (.failed cause))
+              publishExit env (.failed cause)
+              retireWatchOf env.home
+  | .executorStop =>
+      let (prior, active?) ← env.home.control.atomically do
+        let c ← get
+        let c : Control β := c
+        match c.terminal with
+        | some t =>
+            set { c with active := (none : Option (Active β)) }
+            return (some t, c.active)
+        | none =>
+            set { c with terminal := some .closed, active := (none : Option (Active β)) }
+            return (none, c.active)
+      match prior with
+      | some t =>
+          match active? with
+          | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal t))
+          | none => pure ()
+          publishTerminalExit env t
+          retireWatchOf env.home
+      | none =>
+          match active? with
+          | some a => Ticket.settleImpl a.ticket (.error (ticketErrorForTerminal .closed))
+          | none => pure ()
+          closeAndSettleQueued env.home (ticketErrorForTerminal .closed)
+          publishExit env .closed
+          retireWatchOf env.home
+
+/-- The shared attach engine: claim the home's single attach slot, build the typed loop environment, register
+the executor-close watcher, enqueue the loop root through the captured route, and return the attached lane. -/
+private def attachWithRoute {α β δ : Type} (h : Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ))
+    (route : LaneRoute) : Task.EAsync IO.Error (Lane δ) :=
+  ⟨fun k ctx => do
+    let impl := Home.toImpl h
+    let claimed ← impl.control.atomically do
+      let c ← get
+      if c.attached then return false
+      else
+        set { c with attached := true }
+        return true
+    if !claimed then
+      k (.error (.userError attachAlreadyAttachedMessage)) ctx
+    else
+      let exitCell ← (Task.Join.new : IO (Task.Join (Exit δ)))
+      let stopCell ← (Task.Join.new : IO (Task.Join Unit))
+      let stopToken ← Task.Cancel.new
+      let stopTask : Task.Task Unit := ⟨stopCell, stopToken⟩
+      let loopToken ← Task.Cancel.new
+      let laneCtx : Task.Ctx := { ctx with cancel := loopToken }
+      let routePush : Task.Item → BaseIO Unit := fun item => do
+        match ← route.dispatch item with
+        | .accepted => pure ()
+        | .refused => route.fallback item
+      let publishCancelled : IO.Error → IO Unit := fun reason => do
+        let _ ← Task.Join.resolveFirst? exitCell routePush (.cancelled reason)
+        pure ()
+      let env : LoopEnv α β δ := {
+        home := impl, route := route, routePush := routePush,
+        laneCtx := laneCtx, exitCell := exitCell, stopTask := stopTask, step := step }
+      impl.control.atomically do
+        let c ← get
+        set { c with stopTask := some stopTask, stopPush := some routePush,
+                     publishCancelled := some publishCancelled }
+      let termAfterSetup ← impl.control.atomically do return (← get).terminal
+      let lane : Lane δ := Lane.ofImpl ⟨exitCell⟩
+      match termAfterSetup with
+      | some t =>
+          let _ ← Task.Task.cancel stopTask routePush ()
+          match t with
+          | .cancelled reason => publishCancelled reason
+          | .closed => publishExit env .closed
+          | .failed cause => publishExit env (.failed cause)
+          | .done => pure ()
+          retireWatchOf impl
+          k (.ok lane) ctx
+      | none =>
+          let stopItem : Task.Item :=
+            Task.Item.ofDeferred laneCtx (fun c => runLoop env .executorStop c)
+          match ← route.registerOp stopItem with
+          | none =>
+              let prior ← impl.control.atomically do
+                let c ← get
+                match c.terminal with
+                | some t => return some t
+                | none => set { c with terminal := some .closed }; return none
+              match prior with
+              | some t =>
+                  match t with
+                  | .cancelled reason => publishCancelled reason
+                  | .closed => publishExit env .closed
+                  | .failed cause => publishExit env (.failed cause)
+                  | .done => pure ()
+              | none =>
+                  closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                  publishExit env .closed
+              retireWatchOf impl
+              k (.ok lane) ctx
+          | some watchId =>
+              let retire : IO Unit := route.cancelOp watchId
+              impl.control.atomically do
+                let c ← get
+                set { c with retireWatch := some retire }
+              let rootItem : Task.Item :=
+                Task.Item.ofDeferred laneCtx (fun c => runLoop env .pump c)
+              match ← route.dispatch rootItem with
+              | .accepted => k (.ok lane) ctx
+              | .refused =>
+                  let prior ← impl.control.atomically do
+                    let c ← get
+                    match c.terminal with
+                    | some t => return some t
+                    | none => set { c with terminal := some .closed }; return none
+                  match prior with
+                  | some t =>
+                      match t with
+                      | .cancelled reason => publishCancelled reason
+                      | .closed => publishExit env .closed
+                      | .failed cause => publishExit env (.failed cause)
+                      | .done => pure ()
+                  | none =>
+                      closeAndSettleQueued impl (ticketErrorForTerminal .closed)
+                      publishExit env .closed
+                  retireWatchOf impl
+                  k (.ok lane) ctx⟩
+
+/-- **Attach one loop to a home on the calling step's captured owner lane.** The calling step must carry the
+opaque current firing identity, an owner-stop capability matching it, the runtime's registered-lane check, and
+the recorded owner-wake route; otherwise the call is refused with a typed error naming `ParkedLane.attach` and
+nothing is started or consumed. The single attach slot is then claimed; a second attach is refused. The loop's
+root is enqueued on the captured lane through its owner route; if that admission is refused, queued tickets are
+settled closed, the home is marked closed, and the returned lane is already `.closed`.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def attach {α β δ : Type} (h : Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (Step β δ)) :
+    Task.EAsync IO.Error (Lane δ) :=
+  ⟨fun k ctx => do
+    let fail (msg : String) : IO Unit := k (.error (.userError msg)) ctx
+    match ctx.ownerStop with
+    | none => fail attachNoOwnerStopMessage
+    | some cap =>
+      match ← ctx.matchesCurrentOwnerStop cap with
+      | some true =>
+        match ctx.currentOwnerLane?, ctx.ownerWake with
+        | some (_, worker), some table =>
+            let route : LaneRoute :=
+              { dispatch := fun it => table worker it
+                fallback := ctx.resumeShared
+                registerOp := Sched.Executor.OwnerStop.register cap
+                commitOp := Sched.Executor.OwnerStop.commit cap
+                commitOwnerOp := Sched.Executor.OwnerStop.commitOwner cap
+                cancelOp := fun id => Sched.Executor.OwnerStop.cancel cap id
+                ownerOrigin := fun origin? => do
+                  match origin? with
+                  | some c =>
+                    match ← c.matchesCurrentOwnerStop cap with
+                    | some true => pure true
+                    | _ => pure false
+                  | none => pure false }
+            (attachWithRoute h step route).step k ctx
+        | _, _ => fail attachNoIdentityMessage
+      | _ => fail attachNotOwnerLaneMessage⟩
+
+end ParkedLane
+
+namespace Pinned
+
+/-- **Attach one parked-lane loop on the connection owner's carrier from a pinned body.** Captures the same
+immutable lane identity from `PinnedEnv` — owner worker, executor token, foreign-safe pinned-lane dispatch, and
+the captured owner-stop registration/commit/cancel verbs — and refuses a firing lane that is absent or not the
+`PinnedEnv` owner through the pinned error channel. The loop runs the same engine as `ParkedLane.attach`; no
+`Pinned` monad lift of `Task.EAsync` is added.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def attachLane {α β δ : Type} (h : ParkedLane.Home α β)
+    (step : Task.Task Unit → α → Task.EAsync IO.Error (ParkedLane.Step β δ)) :
+    Pinned (ParkedLane.Lane δ) :=
+  Pinned.ofRun fun env => do
+    let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+    if laneOwns lane? env.executorToken env.owner then
+      let route : ParkedLane.LaneRoute :=
+        { dispatch := fun it => env.pinnedPush env.owner it
+          fallback := env.cleanupPush
+          registerOp := env.onStopItem
+          commitOp := env.commitStop
+          commitOwnerOp := env.commitStopOwner
+          cancelOp := env.cancelStop
+          -- PinnedEnv exposes no OwnerStop capability for an origin check, so every Pinned-route commit
+          -- uses the foreign-safe commit `env.commitStop` with readiness/wake; off-lane sub-completions
+          -- (a child completion callback fired on the resolver's lane) must wake the captured lane, and the
+          -- owner-only no-wake commit is only for proven owner origin.
+          ownerOrigin := fun _ => pure false }
+      ParkedLane.attachWithRoute h step route
+    else
+      throw (laneRefusal "Pinned.attachLane" lane? env.owner)
+
+end Pinned
 
 end LeanIn.Runtime
 

@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Self-stdio line protocol contract checks: see tests/self-stdio-line-contract.md.
 #
-# Build the public executable once in a clean checkout:
-#   nix develop -c lake build selfStdioLineTest
-#
-# Then run one scenario from the repository root:
+# Run one scenario from the repository root; the fixture builds the public executable it drives
+# (`lake build selfStdioLineTest`) before observation:
 #   nix develop -c bash tests/self-stdio-line-contract.sh SL1
 #   nix develop -c bash tests/self-stdio-line-contract.sh SL2
 #   nix develop -c bash tests/self-stdio-line-contract.sh SL3
@@ -34,9 +32,10 @@ cd "$repo_root" || {
 }
 
 readonly WATCHDOG="${LEANIN_WATCHDOG:-120}"
+readonly BUILD_WATCHDOG="${LEANIN_BUILD_WATCHDOG:-900}"
 readonly EXE=".lake/build/bin/selfStdioLineTest"
 readonly scenario="${1:-}"
-readonly EXPECTED_LOOP_STOPPED_VOICE='Io: the libuv loop has been stopped'
+readonly EXPECTED_LOOP_STOPPED_VOICE='Io: the handle'\''s carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop'
 readonly DELIMITER_DECISION='strip-lf-and-one-cr'
 
 setup_error() {
@@ -57,6 +56,7 @@ then_failed() {
 
 note() { printf '%s\n' "$*"; }
 bounded() { timeout "$WATCHDOG" "$@"; }
+bounded_build() { timeout "$BUILD_WATCHDOG" "$@"; }
 
 case "$scenario" in
 SL1 | SL2 | SL3 | SL4 | SL5) ;;
@@ -66,7 +66,16 @@ SL1 | SL2 | SL3 | SL4 | SL5) ;;
   ;;
 esac
 
-[ -x "$EXE" ] || setup_error "missing executable: $EXE" \
+build_out=""
+build_status=0
+build_out="$(bounded_build lake build selfStdioLineTest 2>&1)" || build_status=$?
+if [ "$build_status" -eq 124 ]; then
+  setup_error "selfStdioLineTest did not build within ${BUILD_WATCHDOG}s" "$(tail -n 20 <<<"$build_out")"
+fi
+if [ "$build_status" -ne 0 ]; then
+  setup_error "selfStdioLineTest did not build (status $build_status)" "$(tail -n 20 <<<"$build_out")"
+fi
+[ -x "$EXE" ] || setup_error "missing executable after build: $EXE" \
   "run 'nix develop -c lake build selfStdioLineTest' in this checkout first"
 SELF="$(realpath "$EXE")" || setup_error "the executable path did not resolve: $EXE"
 

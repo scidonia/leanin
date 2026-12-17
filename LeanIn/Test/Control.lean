@@ -16,8 +16,10 @@ public import LeanIn.Test.Machines
 public import LeanIn.Task.Sync
 public import LeanIn.Task.Registry
 public import LeanIn.Net.Transport
+public import LeanIn.Net.Pipe
 public import LeanIn.Net.Tcp
 public import LeanIn.Net.Udp
+public import LeanIn.Net.Process
 public import LeanIn.Async.Service
 
 public section
@@ -1582,7 +1584,7 @@ def executorPinnedTake : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let groupBody : Runtime.PinnedConn → Runtime.Pinned Unit := fun _ =>
     Runtime.Pinned.fail (IO.userError "carrier range control: a refused group call reached its body")
-  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers"
+  let expectedGroup := s!"Runtime.serveGroupCarriers: 3 carriers exceed the executor's {ce.workerCount} workers; pass p at most the executor's worker count or use an executor with 3 workers"
   let before ← ce.observe
   let mut groupStarted : Option (Runtime.Carriers 256) := none
   let mut groupRefusal : Option IO.Error := none
@@ -8511,6 +8513,347 @@ private def cfCleanupDeliveryRecord : LeanIn.Task.Async Unit := do
       (s!"cf|case=CF12|drainSelectIndex={sel}" ++
        "|awaitOutcome=-|awaitError=-|cleanupOutcome=-|cleanupError=-"))
 
+/-- **CF7a's record.** A running handler has a gated counted finalizer, so the cancellation's batch take keeps
+the token claimed and the handle unsettled while its slot is parked. A dedicated non-carrier thread runs the
+cancellation, and a handler step then registers a second, gated cleanup through the public `Task.onCancel` seam;
+that registration loses the batch take yet stays counted, dispatches under a fresh cleanup token on the
+registering step's recorded owner route, and holds settlement until its continuation is released. -/
+private def cf7aRecord : LeanIn.Task.Async Unit := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupDone ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let baseFinals ← monadLift (IO.mkRef (0 : Nat))
+  let onCancelFinals ← monadLift (IO.mkRef (0 : Nat))
+  let cancellerTid ← monadLift (IO.mkRef (0 : UInt64))
+  let cleanupTid ← monadLift (IO.mkRef (0 : UInt64))
+  let cleanupBodySet ← monadLift (IO.mkRef false)
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal bodyStarted
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal baseEntered
+      cfTaskWait baseGate
+      monadLift (baseFinals.modify (· + 1) : IO Unit)))
+  cfTaskWait bodyStarted
+  let cancelThread ← monadLift (IO.asTask (do
+    let tid ← IO.getTID
+    cancellerTid.set tid
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "cf: CF7a child cancelled") : Except IO.Error Unit)
+    catch e =>
+      cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"cf: CF7a cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait baseEntered
+  let regTid ← monadLift (IO.getTID : IO UInt64)
+  let cleanup : LeanIn.Task.Async Unit := do
+    cfTaskSignal cleanupEntered
+    cfTaskWait cleanupGate
+    monadLift (cleanupTid.set (← IO.getTID) : IO Unit)
+    let bodySet ← monadLift ((do let b ← LeanIn.Task.Cancel.isSet h.token; pure b) : IO Bool)
+    monadLift (cleanupBodySet.set bodySet : IO Unit)
+    monadLift (onCancelFinals.modify (· + 1) : IO Unit)
+    cfTaskSignal cleanupDone
+  let accepted ← LeanIn.Task.Task.onCancel h cleanup
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  let cellBeforeText := if cellBefore.isNone then "pending" else "settled"
+  let cleanupBeforeText := if probeBefore.isNone then "pending" else "settled"
+  cfTaskSignal cleanupGate
+  cfTaskWait cleanupDone
+  cfTaskSignal baseGate
+  let _ ← LeanIn.Task.Async.await probe
+  let probeResult ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let cellAfter ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let beforeSecond ← monadLift (onCancelFinals.get : IO Nat)
+  let secondAccepted ← LeanIn.Task.Task.onCancel h (do
+    monadLift (onCancelFinals.modify (· + 1) : IO Unit))
+  let finalCount ← monadLift (onCancelFinals.get : IO Nat)
+  let baseCount ← monadLift (baseFinals.get : IO Nat)
+  let cleanupTidV ← monadLift (cleanupTid.get : IO UInt64)
+  let cancellerTidV ← monadLift (cancellerTid.get : IO UInt64)
+  let bodySet ← monadLift (cleanupBodySet.get : IO Bool)
+  let ownerRoute := cleanupTidV == regTid && regTid != cancellerTidV
+  let freshTokenEffect := bodySet && finalCount == 1
+  let cellSettled := cellAfter.isSome
+  let cleanupSettled := probeResult.isSome
+  let cellOutcome := match cellAfter with
+    | some r => cfKind r
+    | none   => "pending"
+  let cleanupOutcome := match probeResult with
+    | some r => cfKind r
+    | none   => "pending"
+  monadLift (IO.println
+    (s!"cf|case=CF7a|accepted={if accepted then "yes" else "no"}" ++
+     s!"|finalizerCount={finalCount}" ++
+     s!"|ownerRoute={if ownerRoute then "yes" else "no"}" ++
+     s!"|freshTokenEffect={if freshTokenEffect then "yes" else "no"}" ++
+     s!"|cellBeforeRelease={cellBeforeText}|cleanupBeforeRelease={cleanupBeforeText}" ++
+     s!"|cellSettled={if cellSettled then "yes" else "no"}" ++
+     s!"|cleanupSettled={if cleanupSettled then "yes" else "no"}" ++
+     s!"|cellOutcome={cellOutcome}|cleanupOutcome={cleanupOutcome}" ++
+     s!"|postSettlementAccepted={if secondAccepted then "yes" else "no"}" ++
+     s!"|secondCleanupCount={finalCount - beforeSecond}" ++
+     s!"|baseFinalizerCount={baseCount}") : IO Unit)
+
+/-- The caller-supplied route for a CH1 handler: every delivered item is queued for deterministic draining
+and counted, so a retry a retired registration must not receive is observable as zero deliveries. -/
+private structure ChRoute where
+  queue : Std.Mutex (List LeanIn.Task.Item)
+  count : Std.Mutex Nat
+
+private def ChRoute.new : IO ChRoute := do
+  return { queue := ← Std.Mutex.new ([] : List LeanIn.Task.Item), count := ← Std.Mutex.new (0 : Nat) }
+
+private def ChRoute.push (r : ChRoute) : LeanIn.Task.Item → BaseIO Unit := fun it => do
+  r.queue.atomically do set ((← get) ++ [it])
+  r.count.atomically do set ((← get) + 1)
+
+private def ChRoute.countOf (r : ChRoute) : IO Nat := r.count.atomically do get
+
+private def ChRoute.resetCount (r : ChRoute) : IO Unit := r.count.atomically do set 0
+
+private partial def ChRoute.drain (r : ChRoute) : IO Unit := do
+  let items ← r.queue.atomically do
+    let xs ← get
+    set ([] : List LeanIn.Task.Item)
+    pure xs
+  if items.isEmpty then pure ()
+  else
+    for it in items do it.fire
+    ChRoute.drain r
+
+/-- One CH1 suspension form: the operation that parks, the natural release, and a form-specific observation. -/
+private structure Ch1Suspended where
+  suspend : LeanIn.Task.Async Unit
+  release : ChRoute → IO Unit
+  observe : ChRoute → IO String
+
+private structure Ch1Phase where
+  stage : Bool
+  cellOutcome : String
+  cleanupCount : Nat
+  cleanupOutcome : String
+  postSteps : Nat
+  deliveries : Nat
+  cleanupBeforeSettlement : Bool
+  extra : String
+
+private structure Ch1Result where
+  form : String
+  cancelled : Ch1Phase
+  control : Ch1Phase
+
+private def ch1RunPhase (form : String) (route : ChRoute) (s : Ch1Suspended)
+    (cancel : Bool) : IO Ch1Phase := do
+  let stageC ← LeanIn.Task.Sync.Channel.new Unit 1
+  let postSteps ← IO.mkRef (0 : Nat)
+  let cleanupCount ← IO.mkRef (0 : Nat)
+  let cellPendingAtCleanup ← IO.mkRef false
+  let cell ← LeanIn.Task.Join.new (α := Except IO.Error Unit)
+  let tok ← LeanIn.Task.Cancel.new
+  let h : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, tok⟩
+  let push := ChRoute.push route
+  let body : LeanIn.Task.Async (Except IO.Error Unit) := do
+    match ← LeanIn.Task.Sync.Channel.send stageC () with
+    | .sent => pure ()
+    | _ => monadLift (throw (IO.userError "ch: CH1 stage signal was refused") : IO Unit)
+    let _ ← s.suspend
+    monadLift (postSteps.modify (· + 1) : IO Unit)
+    pure (Except.ok ())
+  let prog : LeanIn.Task.Async (Except IO.Error Unit) :=
+    LeanIn.Task.Async.«finally» body (do
+      let pending? ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+      monadLift (cellPendingAtCleanup.set pending?.isNone : IO Unit)
+      monadLift (cleanupCount.modify (· + 1) : IO Unit))
+  let ctx := LeanIn.Task.Ctx.unbound tok push
+  prog.step (fun v ctx' => LeanIn.Task.settleCompleted h ctx'.resume v) ctx
+  let stageRead ← LeanIn.Task.Sync.Channel.tryRecv stageC push
+  let stageOk := match stageRead with | .value () => true | _ => false
+  let extra : String := ""
+  if cancel then
+    LeanIn.Task.Task.cancel h push
+      (Except.error (IO.userError s!"ch: CH1 {form} cancelled") : Except IO.Error Unit)
+    ChRoute.drain route
+    let cleanupRef ← IO.mkRef (none : Option (Except IO.Error Unit))
+    (LeanIn.Task.Task.awaitCleanup h).step (fun r _ => cleanupRef.set (some r))
+      (LeanIn.Task.Ctx.unbound tok push)
+    let cleanupOutcome := match ← cleanupRef.get with
+      | some r => cfKind r
+      | none   => "pending"
+    ChRoute.resetCount route
+    s.release route
+    let deliveries ← ChRoute.countOf route
+    ChRoute.drain route
+    let post ← postSteps.get
+    let cellAfter ← LeanIn.Task.Join.value? h.cell
+    let cellOutcome := match cellAfter with | some r => cfKind r | none => "pending"
+    let cleanups ← cleanupCount.get
+    let pendingAtCleanup ← cellPendingAtCleanup.get
+    let obs ← s.observe route
+    return { stage := stageOk, cellOutcome, cleanupCount := cleanups, cleanupOutcome,
+             postSteps := post, deliveries, cleanupBeforeSettlement := pendingAtCleanup, extra := obs }
+  else
+    ChRoute.resetCount route
+    s.release route
+    let deliveries ← ChRoute.countOf route
+    ChRoute.drain route
+    let post ← postSteps.get
+    let cellAfter ← LeanIn.Task.Join.value? h.cell
+    let cellOutcome := match cellAfter with | some r => cfKind r | none => "pending"
+    let cleanups ← cleanupCount.get
+    let pendingAtCleanup ← cellPendingAtCleanup.get
+    let cleanupOutcome : String := "ok"
+    return { stage := stageOk, cellOutcome, cleanupCount := cleanups, cleanupOutcome,
+             postSteps := post, deliveries, cleanupBeforeSettlement := pendingAtCleanup, extra }
+
+private def ch1Form (form : String) (setup : IO Ch1Suspended) : IO Unit := do
+  let routeC ← ChRoute.new
+  let suspendC ← setup
+  let cancelled ← ch1RunPhase form routeC suspendC true
+  let routeT ← ChRoute.new
+  let suspendT ← setup
+  let control ← ch1RunPhase form routeT suspendT false
+  IO.println
+    (s!"record:cancelhandler|case=CH1|form={form}" ++
+     s!"|stage={if cancelled.stage then "yes" else "no"}" ++
+     s!"|cellOutcome={cancelled.cellOutcome}|cleanupCount={cancelled.cleanupCount}" ++
+     s!"|cleanupOutcome={cancelled.cleanupOutcome}|postSteps={cancelled.postSteps}" ++
+     s!"|deliveries={cancelled.deliveries}" ++
+     s!"|cleanupBeforeSettlement={if cancelled.cleanupBeforeSettlement then "yes" else "no"}" ++
+     s!"|controlDeliveries={control.deliveries}" ++
+     s!"|controlPostSteps={control.postSteps}|controlOutcome={control.cellOutcome}" ++
+     s!"|controlCleanupCount={control.cleanupCount}" ++
+     s!"|controlStage={if control.stage then "yes" else "no"}" ++
+     cancelled.extra)
+
+/-- The never-parked control handler: it completes inline on the same counted route, and its settlement
+delivers one continuation item, proving the route detector sees deliveries. -/
+private def ch1NeverParkedControl : IO Unit := do
+  let route ← ChRoute.new
+  let push := ChRoute.push route
+  let steps ← IO.mkRef (0 : Nat)
+  let observed ← IO.mkRef false
+  let cell ← LeanIn.Task.Join.new (α := Except IO.Error Unit)
+  let tok ← LeanIn.Task.Cancel.new
+  let h : LeanIn.Task.Task (Except IO.Error Unit) := ⟨cell, tok⟩
+  let watchCtx := LeanIn.Task.Ctx.unbound tok push
+  LeanIn.Task.Join.onReady h.cell watchCtx (fun _ _ => observed.set true)
+  let body : LeanIn.Task.Async (Except IO.Error Unit) := do
+    monadLift (steps.modify (· + 1) : IO Unit)
+    pure (Except.ok ())
+  body.step (fun v ctx' => LeanIn.Task.settleCompleted h ctx'.resume v) watchCtx
+  let deliveries ← ChRoute.countOf route
+  ChRoute.drain route
+  let obs ← observed.get
+  let stepCount ← steps.get
+  IO.println
+    (s!"record:cancelhandler|case=CH1|form=control" ++
+     s!"|delivered={if obs then "yes" else "no"}" ++
+     s!"|deliveries={deliveries}" ++
+     s!"|steps={stepCount}")
+
+/-- **CH1 observation mode.** Runs a fresh phase per Task-layer suspension form: a handler signals the stage
+channel in its step immediately before parking, is cancelled from outside its step through public `Task.cancel`,
+and then the suspension is released naturally. A same-form uncancelled control proves the route detector sees
+deliveries. Every observation is printed as a `record:cancelhandler|case=CH1|` line. -/
+private def cancelHandlerCH1 : IO UInt32 := do
+  ch1Form "await" (do
+    let targetCell ← LeanIn.Task.Join.new (α := Unit)
+    let targetTok ← LeanIn.Task.Cancel.new
+    let target : LeanIn.Task.Task Unit := ⟨targetCell, targetTok⟩
+    return {
+      suspend := (do let _ ← LeanIn.Task.Async.await target; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Join.resolveFirst? targetCell route.push (); pure ()
+      observe := fun _ => pure "" })
+  ch1Form "select" (do
+    let c1 ← LeanIn.Task.Join.new (α := Unit)
+    let t1 ← LeanIn.Task.Cancel.new
+    let c2 ← LeanIn.Task.Join.new (α := Unit)
+    let t2 ← LeanIn.Task.Cancel.new
+    let h1 : LeanIn.Task.Task Unit := ⟨c1, t1⟩
+    let h2 : LeanIn.Task.Task Unit := ⟨c2, t2⟩
+    return {
+      suspend := (do let _ ← LeanIn.Task.select h1 [h2]; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Join.resolveFirst? c1 route.push (); pure ()
+      observe := fun _ => pure "" })
+  ch1Form "channel-recv" (do
+    let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Channel.recv ch; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Sync.Channel.trySend ch 42 route.push; pure ()
+      observe := fun route => do
+        let r ← LeanIn.Task.Sync.Channel.tryRecv ch route.push
+        pure (match r with
+          | .value v => s!"|valueAfterCancel={v}"
+          | .empty   => "|valueAfterCancel=empty"
+          | .closed  => "|valueAfterCancel=closed") })
+  ch1Form "channel-send" (do
+    let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+    let _ ← LeanIn.Task.Sync.Channel.trySend ch 1 (fun _ => (pure () : BaseIO Unit))
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Channel.send ch 2; pure ())
+      release := fun route => do let _ ← LeanIn.Task.Sync.Channel.tryRecv ch route.push; pure ()
+      observe := fun route => do
+        let r ← LeanIn.Task.Sync.Channel.tryRecv ch route.push
+        pure (match r with
+          | .value v => s!"|queueAfterCancel=value:{v}"
+          | .empty   => "|queueAfterCancel=empty"
+          | .closed  => "|queueAfterCancel=closed") })
+  ch1Form "mutex" (do
+    let m ← LeanIn.Task.Sync.Mutex.new
+    let _ ← LeanIn.Task.Sync.Mutex.tryLock m
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Mutex.lock m; pure ())
+      release := fun route => LeanIn.Task.Sync.Mutex.unlock m route.push
+      observe := fun _ => do
+        let free ← LeanIn.Task.Sync.Mutex.tryLock m
+        pure s!"|permitAfterCancel={if free then "yes" else "no"}" })
+  ch1Form "semaphore" (do
+    let sem ← LeanIn.Task.Sync.Semaphore.new 1
+    let _ ← LeanIn.Task.Sync.Semaphore.tryAcquire sem
+    return {
+      suspend := (do let _ ← LeanIn.Task.Sync.Semaphore.acquire sem; pure ())
+      release := fun route => LeanIn.Task.Sync.Semaphore.release sem route.push
+      observe := fun _ => do
+        let free ← LeanIn.Task.Sync.Semaphore.tryAcquire sem
+        pure s!"|permitAfterCancel={if free then "yes" else "no"}" })
+  ch1Form "waitgroup" (do
+    let wg ← LeanIn.Task.Sync.WaitGroup.new
+    LeanIn.Task.Sync.WaitGroup.add wg 1
+    return {
+      suspend := LeanIn.Task.Sync.WaitGroup.wait wg
+      release := fun _ => LeanIn.Task.Sync.WaitGroup.done wg
+      observe := fun _ => do
+        let pending ← LeanIn.Task.Sync.WaitGroup.pending wg
+        pure s!"|pendingAfterCancel={pending}" })
+  ch1NeverParkedControl
+  return 0
+
 /-- The child's first step: announce that it has started, then park. The announcement resumes a parked
 parent through the connection's owner route; the parent therefore cancels a child whose body has run. -/
 private def cfSignalStart (pc : Runtime.PinnedConn) (started : IO.Ref Bool)
@@ -8948,6 +9291,7 @@ private def cancelFinalizer (args : List String) : IO UInt32 := do
   match scenario with
   | "CF5" => cfRunTaskScript cfRaceRecord
   | "CF-drain" => cfRunTaskScript cfDrainRecord
+  | "CF7a" => cfRunTaskScript cf7aRecord
   | "CF7b" => cfRunTaskScript cfCancelWhileGatedRecord
   | "CF11" => cfRunTaskScript cfEntryObserverRecord
   | "CF12" => cfRunTaskScript cfCleanupDeliveryRecord
@@ -12217,6 +12561,6073 @@ private def udpContractUD3 : IO UInt32 := do
       else IO.println rec
   return 0
 
+/-! ## Compiled-versus-reference raise pairing -/
+
+/-- The small typed error vocabulary the raise-pair controls use. Constructors are distinct for the
+handler-selection, rethrow and close-tail outcomes, plus the ordinary control catch and an operation
+failure mapped by `IntoRaise`. -/
+inductive VePairError where
+  | handlerSelection
+  | rethrowInner
+  | rethrowOuter
+  | closeTail
+  | ordinaryCatch
+  | operationFailure
+
+instance : LeanIn.Runtime.IntoRaise VePairError where
+  ofIOError _ := .operationFailure
+
+instance : LeanIn.Runtime.OutOfRaise VePairError where
+  toIOError
+    | .handlerSelection => .userError "VePairError.handlerSelection"
+    | .rethrowInner => .userError "VePairError.rethrowInner"
+    | .rethrowOuter => .userError "VePairError.rethrowOuter"
+    | .closeTail => .userError "VePairError.closeTail"
+    | .ordinaryCatch => .userError "VePairError.ordinaryCatch"
+    | .operationFailure => .userError "VePairError.operationFailure"
+
+/-- The constructor names the trace reports for a terminal typed failure. -/
+def vePairErrorName : VePairError → String
+  | .handlerSelection => "handlerSelection"
+  | .rethrowInner => "rethrowInner"
+  | .rethrowOuter => "rethrowOuter"
+  | .closeTail => "closeTail"
+  | .ordinaryCatch => "ordinaryCatch"
+  | .operationFailure => "operationFailure"
+
+/-- Which side of a raise-pair case to run. -/
+inductive VePairSide where
+  | compiled
+  | reference
+
+/-- Parse a `--side` value. -/
+def VePairSide.parse? : String → Option VePairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The trace recorder shared by both sides: one `vmerrorpair-step` line per recorded label/value and
+one arm per line, then one `vmerrorpair-summary` line carrying the count. The side is never printed. -/
+structure VePairRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace VePairRecorder
+
+def new (caseName : String) : IO VePairRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : VePairRecorder) (label value : String) : IO Unit := do
+  IO.println s!"vmerrorpair-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : VePairRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"vmerrorpair-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end VePairRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. No network,
+process or live clock is reached. -/
+def vePairArm (rec : VePairRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Compiled handler selection: the inner typed handler observes the constructor while the outer
+handler does not run, and the post-try continuation continues. -/
+async def vePairHandlerSelection (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  let _unused := u
+  let _outerStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin")))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-throw")))
+          throw VePairError.handlerSelection
+        catch e =>
+          match e with
+          | VePairError.handlerSelection =>
+              let _innerCatch : String := await (LeanIn.Async.awaitOp push
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "handlerSelection")))
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+    let _afterInner : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "after-inner" "continued")))
+  catch e =>
+    let _outerCatch : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "unexpected")))
+  let _afterOuter : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-outer" "done")))
+  return ()
+
+/-- Reference CPS handler selection: ordinary do-notation try/catch over the same scripted arms. -/
+def vePairHandlerSelectionRef (u : Unit) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  let _unused := u
+  let _outerStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin"))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-throw"))
+          throw VePairError.handlerSelection
+        catch e =>
+          match e with
+          | VePairError.handlerSelection =>
+              let _innerCatch : String ← LeanIn.Task.EAsync.ofAsync
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "handlerSelection"))
+              pure ()
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+    let _afterInner : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "after-inner" "continued"))
+  catch e =>
+    let _outerCatch : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "unexpected"))
+  let _afterOuter : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-outer" "done"))
+  return ()
+
+/-- Compiled rethrow: the inner handler throws a different typed constructor that the outer typed
+handler catches and matches, then the post-try continuation continues. -/
+async def vePairRethrow (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  let _unused := u
+  let _outerStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin")))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String := await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-rethrow")))
+          throw VePairError.rethrowInner
+        catch e =>
+          match e with
+          | VePairError.rethrowInner =>
+              let _innerCatch : String := await (LeanIn.Async.awaitOp push
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "rethrowInner")))
+              throw VePairError.rethrowOuter
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+  catch e =>
+    match e with
+    | VePairError.rethrowOuter =>
+        let _outerCatch : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "rethrowOuter")))
+    | _ => throw e
+  let _afterTry : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-try" "continued")))
+  return ()
+
+/-- Reference CPS rethrow: ordinary do-notation try/catch over the same scripted arms. -/
+def vePairRethrowRef (u : Unit) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  let _unused := u
+  let _outerStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "outer-start" "begin"))
+  let innerGuard : Bool := true
+  try
+    match innerGuard with
+    | true =>
+        try
+          let _innerBody : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (vePairArm rec "inner-body" "before-rethrow"))
+          throw VePairError.rethrowInner
+        catch e =>
+          match e with
+          | VePairError.rethrowInner =>
+              let _innerCatch : String ← LeanIn.Task.EAsync.ofAsync
+                (LeanIn.Task.Async.ofIO (vePairArm rec "inner-catch" "rethrowInner"))
+              throw VePairError.rethrowOuter
+          | _ => throw e
+    | false =>
+        throw VePairError.operationFailure
+  catch e =>
+    match e with
+    | VePairError.rethrowOuter =>
+        let _outerCatch : String ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (vePairArm rec "outer-catch" "rethrowOuter"))
+        pure ()
+    | _ => throw e
+  let _afterTry : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "after-try" "continued"))
+  return ()
+
+/-- Compiled close-tail: the ordinary throw/catch control arm fires its catch, then the close tail
+throws a typed constructor after `closeRaw`; the enclosing catch would record `catch-fired` if it
+were reached. -/
+async def vePairCloseTail (c : LeanIn.Runtime.Conn) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : VePairRecorder) : Unit raises VePairError := do
+  try
+    let _controlBody : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "control-body" "before-throw")))
+    throw VePairError.ordinaryCatch
+  catch e =>
+    match e with
+    | VePairError.ordinaryCatch =>
+        let _controlCatch : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (vePairArm rec "control-catch" "ordinaryCatch")))
+    | _ => throw e
+  let _closeStart : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (vePairArm rec "close-start" "begin")))
+  try
+    let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+    let _closed := accepted
+    throw VePairError.closeTail
+  catch _ =>
+    let _catchFired : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (vePairArm rec "catch-fired" "unexpected")))
+    return ()
+
+/-- Reference CPS close-tail: the same ordinary catch control arm, then the tail throw placed
+outside any catch handler as its semantic model of close-tail terminality. -/
+def vePairCloseTailRef (c : LeanIn.Runtime.Conn) (rec : VePairRecorder) : LeanIn.Task.EAsync VePairError Unit := do
+  try
+    let _controlBody : String ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (vePairArm rec "control-body" "before-throw"))
+    throw VePairError.ordinaryCatch
+  catch e =>
+    match e with
+    | VePairError.ordinaryCatch =>
+        let _controlCatch : String ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (vePairArm rec "control-catch" "ordinaryCatch"))
+        pure ()
+    | _ => throw e
+  let _closeStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (vePairArm rec "close-start" "begin"))
+  let accepted ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Io.closeRaw c))
+  let _closed := accepted
+  throw VePairError.closeTail
+
+/-- Run one simple raise-pair case (handler selection or rethrow) on a fresh single-carrier executor. -/
+private def runVePairSimple (caseName : String) (side : VePairSide) (rec : VePairRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome ← match caseName, side with
+    | "handler-selection", .compiled =>
+        LeanIn.Runtime.run e (vePairHandlerSelection () push rec)
+    | "handler-selection", .reference =>
+        LeanIn.Runtime.run e (vePairHandlerSelectionRef () rec)
+    | "rethrow", .compiled =>
+        LeanIn.Runtime.run e (vePairRethrow () push rec)
+    | "rethrow", .reference =>
+        LeanIn.Runtime.run e (vePairRethrowRef () rec)
+    | _, _ => throw (IO.userError s!"vm-errors-raise-pair: unknown case {caseName}")
+  match outcome with
+  | .ok () => pure ()
+  | .error err =>
+      throw (IO.userError s!"vm-errors-raise-pair: {caseName}: failed with {vePairErrorName err}")
+
+/-- Run the close-tail raise-pair case on a local pipe pair adopted on a fresh carrier loop and
+single-carrier executor; both sides record the terminal typed failure through the shared recorder. -/
+private def runVePairCloseTail (side : VePairSide) (rec : VePairRecorder) : IO Unit := do
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let push := LeanIn.Runtime.sharedPush e
+    let (left, right) ← LeanIn.Net.Pipe.pair
+    let adopted ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Pipe.End.adopt left lp)
+    match adopted with
+    | .error err =>
+        LeanIn.Net.Pipe.End.dispose right
+        throw err
+    | .ok conn =>
+        let outcome ← match side with
+          | .compiled => LeanIn.Runtime.runOn lp e (vePairCloseTail conn push rec)
+          | .reference => LeanIn.Runtime.runOn lp e (vePairCloseTailRef conn rec)
+        LeanIn.Net.Pipe.End.dispose right
+        match outcome with
+        | .error VePairError.closeTail => rec.record "terminal" "closeTail"
+        | .ok () =>
+            throw (IO.userError "vm-errors-raise-pair: close-tail: machine completed instead of failing")
+        | .error err =>
+            rec.record "terminal" (vePairErrorName err)
+            throw (IO.userError s!"vm-errors-raise-pair: close-tail: unexpected failure {vePairErrorName err}")
+
+/-- Controls mode `--vm-errors-raise-pair <case> --side <compiled|reference>`: run one compiled or
+reference raise-pair case, printing its deterministic trace and arm summary. Unknown or missing
+arguments exit 2 with a stderr diagnostic and no trace stdout. -/
+def vmErrorsRaisePair (args : List String) : IO UInt32 := do
+  let parsed : Option (String × VePairSide) :=
+    match args with
+    | [caseName, "--side", side] =>
+        if ["handler-selection", "rethrow", "close-tail"].contains caseName then
+          (VePairSide.parse? side).map (fun pairSide => (caseName, pairSide))
+        else none
+    | _ => none
+  match parsed with
+  | none =>
+      IO.eprintln "controls --vm-errors-raise-pair <handler-selection|rethrow|close-tail> --side <compiled|reference>"
+      (← IO.getStderr).flush
+      return 2
+  | some (caseName, side) =>
+      let rec ← VePairRecorder.new caseName
+      match caseName with
+      | "close-tail" => runVePairCloseTail side rec
+      | _ => runVePairSimple caseName side rec
+      rec.finish
+      return 0
+
+/-! ## Machine-composition contracts (`--machine-composition <case> --side <compiled|reference>`) -/
+
+/-- The raise vocabulary of the machine-composition contract driver. -/
+inductive McSessionError where
+  | callbackRefused
+  | calleeRefused
+  | sessionRefused
+  | teardownRefused
+
+instance : LeanIn.Runtime.IntoRaise McSessionError where
+  ofIOError _ := .sessionRefused
+
+instance : LeanIn.Runtime.OutOfRaise McSessionError where
+  toIOError
+    | .callbackRefused => .userError "McSessionError.callbackRefused"
+    | .calleeRefused => .userError "McSessionError.calleeRefused"
+    | .sessionRefused => .userError "McSessionError.sessionRefused"
+    | .teardownRefused => .userError "McSessionError.teardownRefused"
+
+/-- Render a typed failure for a driver diagnostic. -/
+def mcErrorName : McSessionError → String
+  | .callbackRefused => "callbackRefused"
+  | .calleeRefused => "calleeRefused"
+  | .sessionRefused => "sessionRefused"
+  | .teardownRefused => "teardownRefused"
+
+/-- The deliverable handle value the scripted reap slot may carry. -/
+structure McHandle where
+  label : String
+  deriving Inhabited
+
+/-- Which side of a machine-composition pairing case to run. -/
+inductive McPairSide where
+  | compiled
+  | reference
+
+/-- Parse a `--side` value. -/
+def McPairSide.parse? : String → Option McPairSide
+  | "compiled" => some .compiled
+  | "reference" => some .reference
+  | _ => none
+
+/-- The in-process trace recorder shared by both sides: one `mccomposition-step` line per recorded
+label/value and one arm per line, then one `mccomposition-summary` line carrying the count. The side
+is never printed. -/
+structure McRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+
+namespace McRecorder
+
+def new (caseName : String) : IO McRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0 }
+
+def record (rec : McRecorder) (label value : String) : IO Unit := do
+  IO.println s!"mccomposition-step|case={rec.caseName}|step={label}|value={value}"
+  (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+def finish (rec : McRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mccomposition-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+end McRecorder
+
+/-- One scripted in-process effect arm: record its label/value and deliver the value. No network,
+process or live clock is reached. -/
+def mcArm (rec : McRecorder) (label value : String) : IO String := do
+  rec.record label value
+  pure value
+
+/-- Driver-local public-API join await: `Join` is not machine-awaitable, so a `Task.Async` waits on
+`Join.value?`/`Join.onReady` and is passed to `Machine.awaitOp`. -/
+def mcJoinAwait {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+    match ← LeanIn.Task.Join.value? j with
+    | some v => k v ctx
+    | none => LeanIn.Task.Join.onReady j ctx k⟩
+
+/-- Compiled Process.reap-shaped host: `callback reap` awaits the publication join, cancels the
+internal task on `push`, awaits its settlement, reads the slot, returns on `none` or records the
+teardown refusal and throws `McSessionError.teardownRefused` on a delivered handle. -/
+async def mcReapHost (c : Unit) (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reap : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mcArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            mcArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (mcArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                rec.record "slot-read" "none"
+                pure none
+            | some _ =>
+                rec.record "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (mcArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (mcArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reap)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" "completed")))
+  return ()
+
+/-- Reference CPS Process.reap-shaped body over the same scripted effects and recorder. -/
+def mcReapRef (u : Unit) (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let published : Option (LeanIn.Task.Task Unit) ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait pubCell)
+  match published with
+  | some activeTask =>
+      let _join : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (mcArm rec "join-wait" "published-task"))
+      let _cancel : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          LeanIn.Task.Task.cancel activeTask push ()
+          mcArm rec "task-cancel" "requested")
+      let _settledValue : Unit ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait activeTask.cell)
+      let _settled : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (mcArm rec "task-settled" "settled"))
+      let handle? : Option McHandle ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          let held ← slot.get
+          match held with
+          | none =>
+              rec.record "slot-read" "none"
+              pure none
+          | some _ =>
+              rec.record "slot-read" "handle"
+              pure held)
+      match handle? with
+      | none =>
+          let _returned : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "reap-return" "clean"))
+          let _done : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "host-done" "completed"))
+          pure ()
+      | some _ =>
+          let _teardown : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (mcArm rec "teardown" "refused"))
+          throw McSessionError.teardownRefused
+  | none =>
+      throw McSessionError.sessionRefused
+
+/-- Scripted publication join, task handle and slot for one reap side. -/
+private def mcReapSetup (caseName : String) :
+    IO (LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)) × IO.Ref (Option McHandle)) := do
+  let taskJoin ← LeanIn.Task.Join.resolved (α := Unit) ()
+  let token ← LeanIn.Task.Cancel.new
+  let activeTask : LeanIn.Task.Task Unit := ⟨taskJoin, token⟩
+  let pubCell ← LeanIn.Task.Join.resolved (α := Option (LeanIn.Task.Task Unit)) (some activeTask)
+  let slot ← match caseName with
+    | "reap-clean" => IO.mkRef (none : Option McHandle)
+    | _ => IO.mkRef (some (McHandle.mk "handle"))
+  pure (pubCell, slot)
+
+/-- Run one compiled or reference reap case on a fresh single-carrier executor. -/
+private def runMcReap (caseName : String) (side : McPairSide) (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup caseName
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (mcReapHost () pubCell slot push rec)
+    | .reference => LeanIn.Runtime.run e (mcReapRef () pubCell slot push rec)
+  match caseName, outcome with
+  | "reap-clean", .ok () => pure ()
+  | "reap-clean", .error err =>
+      throw (IO.userError s!"machine-composition: reap-clean: failed with {mcErrorName err}")
+  | "reap-teardown", .ok () =>
+      throw (IO.userError "machine-composition: reap-teardown: completed instead of failing")
+  | "reap-teardown", .error err =>
+      match err with
+      | McSessionError.teardownRefused => rec.record "host-failed" "teardownRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: reap-teardown: unexpected failure {mcErrorName err}")
+  | _, _ =>
+      throw (IO.userError s!"machine-composition: unknown reap case {caseName}")
+
+/-- A same-family callee machine throwing `McSessionError.calleeRefused`. -/
+async def mcRaiseCallee (c : Unit) : Unit raises McSessionError := do
+  let _unit := c
+  throw McSessionError.calleeRefused
+
+/-- A host whose callback throws the enclosing `McSessionError` directly. -/
+async def mcRaiseDirectHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback failDirect : Unit := do
+    throw McSessionError.callbackRefused
+  await (callback failDirect)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "direct-after" "continued")))
+  return ()
+
+/-- A host whose callback awaits a same-family callee that throws `calleeRefused`. -/
+async def mcRaiseCalleeHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback viaCallee : Unit := do
+    await (mcRaiseCallee.run ())
+    return ()
+  await (callback viaCallee)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "callee-after" "continued")))
+  return ()
+
+/-- A clean affirmative-control host whose callback returns and whose continuation runs. -/
+async def mcRaiseCleanHost (c : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : McRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback clean : Unit := do
+    return ()
+  await (callback clean)
+  let _after : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "clean-after-callback" "returned")))
+  return ()
+
+/-- Run the three raise-share hosts through the public runner, matching outcomes by constructor. -/
+private def runMcRaiseShare (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let direct ← LeanIn.Runtime.run e (mcRaiseDirectHost () push rec)
+  match direct with
+  | .error err =>
+      match err with
+      | McSessionError.callbackRefused =>
+          rec.record "direct-outcome" "error:callbackRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: raise-share: direct host failed with {mcErrorName err}")
+  | .ok () =>
+      throw (IO.userError "machine-composition: raise-share: direct host completed instead of failing")
+  let callee ← LeanIn.Runtime.run e (mcRaiseCalleeHost () push rec)
+  match callee with
+  | .error err =>
+      match err with
+      | McSessionError.calleeRefused =>
+          rec.record "callee-outcome" "error:calleeRefused"
+      | _ => throw (IO.userError
+          s!"machine-composition: raise-share: callee host failed with {mcErrorName err}")
+  | .ok () =>
+      throw (IO.userError "machine-composition: raise-share: callee host completed instead of failing")
+  let clean ← LeanIn.Runtime.run e (mcRaiseCleanHost () push rec)
+  match clean with
+  | .ok () => rec.record "clean-outcome" "ok"
+  | .error err =>
+      throw (IO.userError
+        s!"machine-composition: raise-share: clean host failed with {mcErrorName err}")
+
+/-- Compiled acyclic callback-chain host: `callback first` (declared before `second`) awaits
+`(callback second)` without naming `seed`; `second` captures `seed`, records its arms and returns it;
+`first` resumes with that result, records it and returns one more. -/
+async def mcChainHost (c : Unit) (label : String) (seed : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : McRecorder) : Nat raises McSessionError := do
+  let _unit := c
+  callback first : Nat := do
+    let _start : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "first-start" label)))
+    let n : Nat := await (callback second)
+    let _resumed : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "first-resumed" (toString n))))
+    return n + 1
+  callback second : Nat := do
+    let _start : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "second-start" "inner")))
+    let _seed : String := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (mcArm rec "second-seed" (toString seed))))
+    return seed
+  let result : Nat := await (callback first)
+  let _done : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" (toString result))))
+  return result
+
+/-- Reference CPS acyclic callback-chain body over the same scripted effects and recorder. -/
+def mcChainRef (u : Unit) (label : String) (seed : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : McRecorder)
+    : LeanIn.Task.EAsync McSessionError Nat := do
+  let _unit := u
+  let _firstStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "first-start" label))
+  let _secondStart : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "second-start" "inner"))
+  let _secondSeed : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "second-seed" (toString seed)))
+  let n : Nat := seed
+  let _resumed : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "first-resumed" (toString n)))
+  let result : Nat := n + 1
+  let _hostDone : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (mcArm rec "host-done" (toString result)))
+  pure result
+
+/-- Run one compiled or reference callback-chain case on a fresh single-carrier executor. -/
+private def runMcChain (side : McPairSide) (rec : McRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (mcChainHost () "outer" 7 push rec)
+    | .reference => LeanIn.Runtime.run e (mcChainRef () "outer" 7 push rec)
+  match outcome with
+  | .ok 8 => pure ()
+  | .ok other =>
+      throw (IO.userError
+        s!"machine-composition: callback-chain: returned {other}, expected 8")
+  | .error err =>
+      throw (IO.userError
+        s!"machine-composition: callback-chain: failed with {mcErrorName err}")
+
+/-- Controls mode `--machine-composition <case> --side <compiled|reference>`: run one compiled or
+reference machine-composition case, printing its deterministic trace and arm summary. Unknown,
+missing or unsupported arguments exit 2 with a stderr diagnostic and no trace stdout. -/
+def machineComposition (args : List String) : IO UInt32 := do
+  let parsed : Option (String × McPairSide) :=
+    match args with
+    | [caseName, "--side", side] =>
+        let caseAllowed :=
+          match caseName with
+          | "reap-clean" | "reap-teardown" => true
+          | "raise-share" => side == "compiled"
+          | "callback-chain" => true
+          | _ => false
+        if caseAllowed then
+          (McPairSide.parse? side).map (fun pairSide => (caseName, pairSide))
+        else none
+    | _ => none
+  match parsed with
+  | none =>
+      IO.eprintln "controls --machine-composition <reap-clean|reap-teardown|raise-share|callback-chain> --side <compiled|reference>"
+      (← IO.getStderr).flush
+      return 2
+  | some (caseName, side) =>
+      let rec ← McRecorder.new caseName
+      match caseName with
+      | "raise-share" => runMcRaiseShare rec
+      | "callback-chain" => runMcChain side rec
+      | _ => runMcReap caseName side rec
+      rec.finish
+      return 0
+
+/-! ## Machine-inlining contracts (`--machine-inlining <case> --side <compiled|reference>`) -/
+
+/-- The in-process trace recorder for the machine-inlining controls: one `mcinlining-step` line per
+recorded label/value and one arm per line, then one `mcinlining-summary` line carrying the count. -/
+private structure MiRecorder where
+  caseName : String
+  arms : IO.Ref Nat
+  quiet : Bool
+
+private def miRecorderNew (caseName : String) : IO MiRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0, quiet := false }
+
+/-- A recorder whose arms are counted but not printed, used by the measurement arms so timing
+does not include trace output. -/
+private def miQuietRecorderNew (caseName : String) : IO MiRecorder := do
+  pure { caseName := caseName, arms := ← IO.mkRef 0, quiet := true }
+
+private def miRecord (rec : MiRecorder) (label value : String) : IO Unit := do
+  unless rec.quiet do
+    IO.println s!"mcinlining-step|case={rec.caseName}|step={label}|value={value}"
+    (← IO.getStdout).flush
+  rec.arms.modify (· + 1)
+
+private def miFinish (rec : MiRecorder) : IO Unit := do
+  let arms ← rec.arms.get
+  IO.println s!"mcinlining-summary|case={rec.caseName}|arms={arms}"
+  (← IO.getStdout).flush
+
+/-- One scripted in-process effect arm for the machine-inlining controls. -/
+private def miArm (rec : MiRecorder) (label value : String) : IO String := do
+  miRecord rec label value
+  pure value
+
+/-- Private Process.reap-shaped two-wrapper host: exactly two independently declared callbacks `reapA`
+and `reapB`, each invoked once by its own call site in the host body. -/
+private async def miTwoWrapperHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reapA : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  callback reapB : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reapA)
+  let _afterA : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned")))
+  await (callback reapB)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Reference CPS body for one Process.reap-shaped sequence over the same scripted effects. -/
+private def miReapRefBody (u : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let published : Option (LeanIn.Task.Task Unit) ←
+    LeanIn.Task.EAsync.ofAsync (mcJoinAwait pubCell)
+  match published with
+  | some activeTask =>
+      let _join : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task"))
+      let _cancel : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          LeanIn.Task.Task.cancel activeTask push ()
+          miArm rec "task-cancel" "requested")
+      let _settledValue : Unit ← LeanIn.Task.EAsync.ofAsync (mcJoinAwait activeTask.cell)
+      let _settled : String ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled"))
+      let handle? : Option McHandle ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO do
+          let held ← slot.get
+          match held with
+          | none =>
+              miRecord rec "slot-read" "none"
+              pure none
+          | some _ =>
+              miRecord rec "slot-read" "handle"
+              pure held)
+      match handle? with
+      | none =>
+          let _returned : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean"))
+          pure ()
+      | some _ =>
+          let _teardown : String ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused"))
+          throw McSessionError.teardownRefused
+  | none =>
+      throw McSessionError.sessionRefused
+
+/-- Hand-written reference CPS body for the two-wrapper trace: two reap sequences with a
+wrapper-continuation arm between them, then the host completion arm. -/
+private def miTwoWrapperRef (u : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : LeanIn.Task.EAsync McSessionError Unit := do
+  let _unit := u
+  let _first ← miReapRefBody () pubCell slot push rec
+  let _afterA : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned"))
+  let _second ← miReapRefBody () pubCell slot push rec
+  let _hostDone : String ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed"))
+  return ()
+
+/-- Private shared-helper control: one Process.reap-shaped callback declaration invoked at two call sites. -/
+private async def miSharedHelperHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reap : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reap)
+  let _between : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "shared-between" "returned")))
+  await (callback reap)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Run one two-wrapper compiled or reference case on a fresh single-carrier executor. -/
+private def runMiTwoWrapper (teardown : Bool) (side : McPairSide) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup (if teardown then "reap-teardown" else "reap-clean")
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (miTwoWrapperHost () pubCell slot push rec)
+    | .reference => LeanIn.Runtime.run e (miTwoWrapperRef () pubCell slot push rec)
+  match teardown, outcome with
+  | false, .ok () => pure ()
+  | false, .error err =>
+      throw (IO.userError s!"machine-inlining: two-wrapper-clean: failed with {mcErrorName err}")
+  | true, .ok () =>
+      throw (IO.userError "machine-inlining: two-wrapper-teardown: completed instead of failing")
+  | true, .error err =>
+      match err with
+      | McSessionError.teardownRefused => miRecord rec "host-failed" "teardownRefused"
+      | _ => throw (IO.userError
+          s!"machine-inlining: two-wrapper-teardown: unexpected failure {mcErrorName err}")
+
+/-- Run the compiled shared-helper control on a fresh single-carrier executor with clean slots. -/
+private def runMiSharedHelper (side : McPairSide) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup "reap-clean"
+  let outcome ← match side with
+    | .compiled => LeanIn.Runtime.run e (miSharedHelperHost () pubCell slot push rec)
+    | .reference =>
+        throw (IO.userError "machine-inlining: shared-helper has no reference side")
+  match outcome with
+  | .ok () => pure ()
+  | .error err =>
+      throw (IO.userError s!"machine-inlining: shared-helper: failed with {mcErrorName err}")
+
+-- The same Process.reap-shaped two-wrapper host compiled with computed inlining disabled, the kept
+-- arm paired against `miTwoWrapperHost` in the measurement driver.
+set_option LeanIn.Async.computedInlining false in
+private async def miTwoWrapperKeptHost (c : Unit)
+    (pubCell : LeanIn.Task.Join (Option (LeanIn.Task.Task Unit)))
+    (slot : IO.Ref (Option McHandle)) (push : LeanIn.Task.Item → BaseIO Unit)
+    (rec : MiRecorder) : Unit raises McSessionError := do
+  let _unit := c
+  callback reapA : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  callback reapB : Unit := do
+    let published : Option (LeanIn.Task.Task Unit) := await
+      (LeanIn.Async.awaitOp push (mcJoinAwait pubCell))
+    match published with
+    | some publishedTask =>
+        let activeTask : LeanIn.Task.Task Unit := publishedTask
+        let _join : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "join-wait" "published-task")))
+        let _cancel : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            LeanIn.Task.Task.cancel activeTask push ()
+            miArm rec "task-cancel" "requested"))
+        let _settledValue : Unit := await
+          (LeanIn.Async.awaitOp push (mcJoinAwait activeTask.cell))
+        let _settled : String := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (miArm rec "task-settled" "settled")))
+        let handle? : Option McHandle := await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO do
+            let held ← slot.get
+            match held with
+            | none =>
+                miRecord rec "slot-read" "none"
+                pure none
+            | some _ =>
+                miRecord rec "slot-read" "handle"
+                pure held))
+        match handle? with
+        | none =>
+            let _returned : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "reap-return" "clean")))
+            return ()
+        | some _ =>
+            let _teardown : String := await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (miArm rec "teardown" "refused")))
+            throw McSessionError.teardownRefused
+    | none =>
+        throw McSessionError.sessionRefused
+  await (callback reapA)
+  let _afterA : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "wrapper-a-done" "returned")))
+  await (callback reapB)
+  let _hostDone : String := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (miArm rec "host-done" "completed")))
+  return ()
+
+/-- Exported kept two-suspension callback capturing a large array used only before the first
+suspension; the retained capture-lifetime control. -/
+async def miCaptureHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+/-- The small-capture arm of the capture-lifetime measurement: same body shape with a scalar capture. -/
+async def miCaptureSmallHost (c : Unit) (small : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := small
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+-- The same large-capture two-suspension host compiled with dead-capture pruning enabled.
+set_option LeanIn.Async.pruneDeadCaptures true in
+async def miCapturePrunedHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback work : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    return ()
+  await (callback work)
+  return ()
+
+/-- Recursion control: the callback uses the capture before its first suspension and its `recurse`
+jumps back to state 0, which needs the capture, so later states must retain it under pruning too. -/
+async def miCaptureRecurseHost (c : Unit) (big : Array Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit) (steps : IO.Ref Nat) : Unit raises McSessionError := do
+  let _unit := c
+  callback poll : Unit := do
+    let before : Nat := big.size
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + before))))
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO (steps.modify (· + 1))))
+    if before == 0 then
+      recurse
+    else
+      return ()
+  await (callback poll)
+  return ()
+
+/-- Private small merge-sweep host: one callback with four sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepSmallInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private small merge-sweep kept arm: positive merge bound 2 keeps the four-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepSmallBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Private medium merge-sweep host: one callback with eight sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepMediumInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private medium merge-sweep kept arm: positive merge bound 2 keeps the eight-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepMediumBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Private large merge-sweep host: one callback with sixteen sequential suspensions, inlined at the
+default bound 0. -/
+private async def miSweepLargeInlineHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+-- Private large merge-sweep kept arm: positive merge bound 2 keeps the sixteen-state callback.
+set_option LeanIn.Async.mergeBound 2 in
+private async def miSweepLargeBoundHost (c : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit raises McSessionError := do
+  let _unit := c
+  callback step : Unit := do
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO (pure () : IO Unit)))
+    return ()
+  await (callback step)
+  return ()
+
+/-- Fail a measurement arm loudly when its host did not complete cleanly. -/
+private def miExpectOk (what : String) : Except McSessionError Unit → IO Unit
+  | .ok () => pure ()
+  | .error err => throw (IO.userError s!"machine-inlining: {what}: failed with {mcErrorName err}")
+
+/-- One fresh-executor run of the inlined or kept two-wrapper host, with trace output silenced. -/
+private def miTwoWrapperOnce (inlined : Bool) (rec : MiRecorder) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let (pubCell, slot) ← mcReapSetup "reap-clean"
+  let act :=
+    if inlined then miTwoWrapperHost () pubCell slot push rec
+    else miTwoWrapperKeptHost () pubCell slot push rec
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk (if inlined then "bench two-wrapper inlined" else "bench two-wrapper kept") outcome
+
+/-- One fresh-executor run of one merge-sweep shape in its inlined or bound-kept arm. -/
+private def miSweepOnce (shape : String) (inlined : Bool) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act ← match shape, inlined with
+    | "merge-small", true => pure (miSweepSmallInlineHost () push)
+    | "merge-small", false => pure (miSweepSmallBoundHost () push)
+    | "merge-medium", true => pure (miSweepMediumInlineHost () push)
+    | "merge-medium", false => pure (miSweepMediumBoundHost () push)
+    | "merge-large", true => pure (miSweepLargeInlineHost () push)
+    | "merge-large", false => pure (miSweepLargeBoundHost () push)
+    | _, _ => throw (IO.userError s!"machine-inlining: unknown sweep shape {shape}")
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk s!"bench {shape} {if inlined then "inlined" else "bound-kept"}" outcome
+
+/-- One fresh-executor run of a capture-lifetime host arm. -/
+private def miCaptureArm (which : String) (big : Array Nat) (small : Nat)
+    (steps : IO.Ref Nat) : IO Unit := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush e
+  let act ← match which with
+    | "retained" => pure (miCaptureHost () big push steps)
+    | "pruned" => pure (miCapturePrunedHost () big push steps)
+    | "small" => pure (miCaptureSmallHost () small push steps)
+    | "recurse" => pure (miCaptureRecurseHost () big push steps)
+    | _ => throw (IO.userError s!"machine-inlining: unknown capture arm {which}")
+  let outcome ← LeanIn.Runtime.run e act
+  miExpectOk s!"capture {which}" outcome
+
+/-- Paired interleaved batches: warm both arms, then alternate arm A and arm B per pair
+(`A/B/A/B…`), returning each arm's minimum batch elapsed nanoseconds. -/
+private def miPairedMin (iterations pairs : Nat) (armA armB : IO Unit) : IO (Nat × Nat) := do
+  for _ in List.range 2 do armA
+  for _ in List.range 2 do armB
+  let mut minA : Nat := 0
+  let mut minB : Nat := 0
+  for _ in List.range pairs do
+    let t0 ← IO.monoNanosNow
+    for _ in List.range iterations do armA
+    let t1 ← IO.monoNanosNow
+    let a := t1 - t0
+    let t2 ← IO.monoNanosNow
+    for _ in List.range iterations do armB
+    let t3 ← IO.monoNanosNow
+    let b := t3 - t2
+    if minA == 0 || a < minA then minA := a
+    if minB == 0 || b < minB then minB := b
+  pure (minA, minB)
+
+/-- Print the paired-arm measurement record for one shape: per-arm minima over the stated iteration
+count, the paired ratio from those minima, and the host load average before and after the run. -/
+private def miBenchShape (shape armAName armBName : String) (iterations pairs : Nat)
+    (armA armB : IO Unit) : IO Unit := do
+  let loadBefore ← loadAvg
+  let (minA, minB) ← miPairedMin iterations pairs armA armB
+  let loadAfter ← loadAvg
+  let perA := minA / iterations
+  let perB := minB / iterations
+  let ratio := (perB * 1000) / (max 1 perA)
+  IO.println s!"mcinlining-bench|shape={shape}|arm={armAName}|pairs={pairs}|iterations={iterations}|warmupIterations=2|minElapsedNs={minA}|minNsPerOp={perA}|load={loadBefore}"
+  IO.println s!"mcinlining-bench|shape={shape}|arm={armBName}|pairs={pairs}|iterations={iterations}|warmupIterations=2|minElapsedNs={minB}|minNsPerOp={perB}|load={loadBefore}"
+  IO.println s!"mcinlining-bench-pair|shape={shape}|armA={armAName}|armB={armBName}|armAMinNsPerOp={perA}|armBMinNsPerOp={perB}|ratioBOverApermille={ratio}|pairs={pairs}|iterations={iterations}|loadBefore={loadBefore}|loadAfter={loadAfter}"
+  (← IO.getStdout).flush
+
+/-- Parse the bench flags: `--iterations N` and `--pairs P`, both positive, any order. -/
+private def miBenchArgsAux (args : List String) (iterations pairs : Nat) :
+    Option (Nat × Nat) :=
+  match args with
+  | [] => some (iterations, pairs)
+  | "--iterations" :: v :: rest =>
+      match v.toNat? with
+      | some n => if n == 0 then none else miBenchArgsAux rest n pairs
+      | none => none
+  | "--pairs" :: v :: rest =>
+      match v.toNat? with
+      | some p => if p == 0 then none else miBenchArgsAux rest iterations p
+      | none => none
+  | _ => none
+
+private def miBenchUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-inlining bench [--iterations N] [--pairs P]"
+  (← IO.getStderr).flush
+  return 2
+
+/-- Measurement mode `--machine-inlining bench`: paired interleaved runtime-cost arms in one
+invocation for the two-wrapper inlined/kept hosts, the merge-bound sweep shapes, and the
+capture-lifetime retained/pruned arms. Prints deterministic records and exits 0; timing values are
+measurements, never assertions, and a host or setup failure exits 2 with a stderr diagnostic. -/
+private def miBench (args : List String) : IO UInt32 := do
+  match miBenchArgsAux args 10 5 with
+  | none => miBenchUsage
+  | some (iterations, pairs) =>
+      try
+        let recIn ← miQuietRecorderNew "bench-two-wrapper-inlined"
+        let recKept ← miQuietRecorderNew "bench-two-wrapper-kept"
+        miBenchShape "two-wrapper" "inlined" "kept" iterations pairs
+          (miTwoWrapperOnce true recIn) (miTwoWrapperOnce false recKept)
+        miBenchShape "merge-small" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-small" true) (miSweepOnce "merge-small" false)
+        miBenchShape "merge-medium" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-medium" true) (miSweepOnce "merge-medium" false)
+        miBenchShape "merge-large" "inlined" "bound-kept" iterations pairs
+          (miSweepOnce "merge-large" true) (miSweepOnce "merge-large" false)
+        let big : Array Nat := Array.replicate 1024 1
+        let small : Nat := 4
+        let stepsRetained ← IO.mkRef (0 : Nat)
+        let stepsPruned ← IO.mkRef (0 : Nat)
+        miBenchShape "capture-prune" "retained" "pruned" iterations pairs
+          (miCaptureArm "retained" big small stepsRetained)
+          (miCaptureArm "pruned" big small stepsPruned)
+        return 0
+      catch e =>
+        IO.eprintln s!"machine-inlining bench setup failure: {e}"
+        (← IO.getStderr).flush
+        return 2
+
+/-- Runtime control mode `--machine-inlining capture`: run the capture-lifetime hosts once each on
+a fresh single-carrier executor and print deterministic step-sum records. The state-type dumps are
+taken by `#print` on the same declarations. -/
+private def miCaptureMode : IO UInt32 := do
+  try
+    let big : Array Nat := Array.replicate 1024 1
+    let small : Nat := 4
+    let cases : List (String × String × Array Nat × Nat) := [
+      ("capture-retained", "retained", big, small),
+      ("capture-small", "small", big, small),
+      ("capture-pruned", "pruned", big, small),
+      ("capture-recurse", "recurse", big, small)]
+    for (caseName, arm, bigArg, smallArg) in cases do
+      let steps ← IO.mkRef (0 : Nat)
+      miCaptureArm arm bigArg smallArg steps
+      let total ← steps.get
+      IO.println s!"mcinlining-capture|case={caseName}|arm={arm}|steps={total}|outcome=ok"
+      (← IO.getStdout).flush
+    return 0
+  catch e =>
+    IO.eprintln s!"machine-inlining capture setup failure: {e}"
+    (← IO.getStderr).flush
+    return 2
+
+private def miRunUsage : IO UInt32 := do
+  IO.eprintln "controls --machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side <compiled|reference> | run <case> --side <compiled|reference> | bench [--iterations N --pairs P] | capture"
+  (← IO.getStderr).flush
+  return 2
+
+private def miRunCase (caseName side : String) : IO UInt32 := do
+  let caseAllowed :=
+    match caseName with
+    | "two-wrapper-clean" | "two-wrapper-teardown" => true
+    | "shared-helper" => side == "compiled"
+    | _ => false
+  if caseAllowed then
+    match McPairSide.parse? side with
+    | some pairSide =>
+        let rec ← miRecorderNew caseName
+        match caseName with
+        | "two-wrapper-clean" => runMiTwoWrapper false pairSide rec
+        | "two-wrapper-teardown" => runMiTwoWrapper true pairSide rec
+        | "shared-helper" => runMiSharedHelper pairSide rec
+        | _ => throw (IO.userError s!"machine-inlining: unknown case {caseName}")
+        miFinish rec
+        return 0
+    | none => miRunUsage
+  else miRunUsage
+
+/-- Controls mode `--machine-inlining <two-wrapper-clean|two-wrapper-teardown|shared-helper> --side
+<compiled|reference> | run <case> --side <compiled|reference> | bench [--iterations N --pairs P] |
+capture`: run one compiled or reference machine-inlining control, the paired measurement driver, or
+the capture-lifetime controls. Unknown, missing or unsupported arguments exit 2 with a stderr
+diagnostic and no trace stdout. -/
+def machineInlining (args : List String) : IO UInt32 := do
+  match args with
+  | "bench" :: rest => miBench rest
+  | ["capture"] => miCaptureMode
+  | "run" :: [caseName, "--side", side] => miRunCase caseName side
+  | [caseName, "--side", side] => miRunCase caseName side
+  | _ => miRunUsage
+
+/-! ## Parked-lane attach (`--parked-lane PK1|PK2|PK3|PK4`) -/
+
+private def parkedLaneStage (caseId name : String) : IO Unit := do
+  IO.println s!"parkedlane|case={caseId}|stage={name}"
+  (← IO.getStdout).flush
+
+private def parkedLaneField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def parkedLaneNatList (xs : List Nat) : String :=
+  String.intercalate "," (xs.map toString)
+
+private def parkedLaneBoolText (b : Bool) : String := if b then "yes" else "no"
+
+private def parkedLaneExitText : Runtime.ParkedLane.Exit Nat → String
+  | .done v => s!"done:{v}"
+  | .closed => "closed"
+  | .cancelled r => s!"cancelled:{parkedLaneField (toString r)}"
+  | .failed c => s!"failed:{parkedLaneField (toString c)}"
+
+private def parkedLaneOfferKind {β : Type} : Runtime.ParkedLane.OfferResult β → String
+  | .offered _ => "offered"
+  | .full => "full"
+  | .closed => "closed"
+
+private def parkedLaneRequireOffered {β : Type} (r : Runtime.ParkedLane.OfferResult β)
+    (what : String) : Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match r with
+  | .offered t => pure t
+  | _ => throw (IO.userError s!"{what}: the offer was refused")
+
+private def parkedLaneEntryOf {β : Type}
+    (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat)) :
+    Option (String × Bool × Nat) :=
+  match entry with
+  | some (res, released, tid) => some (parkedLaneOfferKind res, released, tid)
+  | none => none
+
+private def parkedLaneTicketOfEntry {β : Type} (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat))
+    (what : String) : Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match entry with
+  | some (.offered t, _, _) => pure t
+  | _ => throw (IO.userError s!"{what}: the parked offer did not return a ticket")
+
+private def parkedLaneRequireEntry {β : Type}
+    (entry : Option (Runtime.ParkedLane.OfferResult β × Bool × Nat))
+    (what : String) : Task.EAsync IO.Error (String × Bool × Nat) :=
+  match parkedLaneEntryOf entry with
+  | some v => pure v
+  | none => throw (IO.userError s!"{what}: no parked-offer result")
+
+/-- Observe an EAsync outcome as an `Except` value instead of short-circuiting the surrounding EAsync. -/
+private def parkedLaneObserve {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def parkedLaneTicketText (r : Except IO.Error Nat) : String :=
+  match r with
+  | .ok v => s!"ok:{v}"
+  | .error e => s!"error:{parkedLaneField (toString e)}"
+
+private def parkedLaneTicketKind : Except IO.Error Nat → String
+  | .ok _ => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "other"
+
+private def parkedLaneStepEnter (state : Std.Mutex (Nat × Nat)) : IO Unit :=
+  state.atomically do
+    let (active, peak) ← get
+    let next := active + 1
+    set (next, max peak next)
+
+private def parkedLaneStepLeave (state : Std.Mutex (Nat × Nat)) : IO Unit :=
+  state.atomically do
+    let (active, peak) ← get
+    set ((if active > 0 then active - 1 else 0), peak)
+
+private def parkedLaneNewGate : IO (IO.Promise (Except IO.Error Unit)) :=
+  (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+
+private def parkedLaneResolve (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  IO.Promise.resolve (.ok () : Except IO.Error Unit) p
+
+private def parkedLaneAppendLog (log : Std.Mutex (List (Nat × Nat × Nat))) (entry : Nat × Nat × Nat) :
+    IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+private def parkedLaneAppendPair (log : Std.Mutex (List (Nat × Nat))) (entry : Nat × Nat) :
+    IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+private def parkedLaneGet {α : Type} (m : Std.Mutex α) : IO α :=
+  m.atomically do return (← get)
+
+private def parkedLaneSet {α : Type} (m : Std.Mutex α) (v : α) : IO Unit :=
+  m.atomically do set v
+
+/-- Wait, bounded by rounds, until at least `atLeast` carriers are parked in the executor's own observation.
+No clock is read: the bound turns a setup stall into a setup error. -/
+private def parkedLaneWaitParked (e : Runtime.Executor 256) (atLeast : Nat) : IO Unit := do
+  let mut parked := 0
+  let mut rounds := 0
+  while parked < atLeast && rounds < 2000000 do
+    let (_, pk) ← e.observe
+    parked := pk
+    rounds := rounds + 1
+  if parked < atLeast then
+    throw (IO.userError
+      s!"controls --parked-lane: no carrier parked within {rounds} rounds")
+
+/-- Start one actor on a chosen worker's pinned lane through the public executor primitive. -/
+private def parkedLaneStartOn (e : Runtime.Executor 256) (worker : Nat)
+    (prog : Task.Async α) : IO (Task.Task α) := do
+  let cell ← Task.Join.new
+  let cancel ← Task.Cancel.new
+  let it := Task.Item.ofIndexed (some cancel)
+    (fun i => Runtime.fired cancel e prog
+      (fun v ctx => Task.settleCompleted ⟨cell, cancel⟩ ctx.resume v) i)
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker (Task.Item.sendable it).val with
+  | .accepted => pure ⟨cell, cancel⟩
+  | .refused =>
+      throw (IO.userError
+        s!"controls --parked-lane: worker {worker}'s pinned lane refused the actor")
+
+/-- **PK1 — repeated park, execute, return, re-arm and typed exit on one lane.** The owner attaches on worker 0's
+pinned lane of a metered two-worker executor; an off-lane actor on worker 1 makes the offer that parks while the
+capacity-2 home is full. The step records its own tid and per-item input/output and blocks item 1 until released;
+item 4 exits `.done 900`. -/
+private def parkedLanePK1 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let stepCounters ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let zeroCapVoice ← Std.Mutex.new (none : Option String)
+  let step1Started ← parkedLaneNewGate
+  let step1Release ← parkedLaneNewGate
+  let offerEntered ← parkedLaneNewGate
+  let offerDone ← parkedLaneNewGate
+  let offerRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let releaseFlag ← Std.Mutex.new false
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK1" "start")
+    let zeroErr? ← monadLift (show IO (Option String) from do
+      try
+        let _ ← Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 0
+        pure none
+      catch err => pure (some (toString err)))
+    monadLift (parkedLaneSet zeroCapVoice zeroErr?)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        monadLift (parkedLaneStepEnter stepCounters)
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step1Started : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks step1Release
+          pure ()
+        else pure ()
+        monadLift (parkedLaneStepLeave stepCounters)
+        if a == 4 then
+          return Runtime.ParkedLane.Step.exit out 900
+        else
+          return Runtime.ParkedLane.Step.continue out
+    monadLift (parkedLaneStage "PK1" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    let doubleErr? ← try
+        let _ ← Runtime.ParkedLane.attach h step
+        pure (none : Option IO.Error)
+      catch e => pure (some e)
+    let doubleRefused := doubleErr?.isSome
+    let doubleAttachKind := match doubleErr? with
+      | some (.userError _) => "userError"
+      | some _ => "other"
+      | none => "none"
+    let doubleAttachNamesAttach := match doubleErr? with
+      | some e => (toString e).contains "ParkedLane.attach"
+      | none => false
+    monadLift (parkedLaneStage "PK1" "offer1")
+    let r1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered r1 "PK1 setup: the first offer"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks step1Started
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 2)
+    let t2 ← parkedLaneRequireOffered r2 "PK1 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 3)
+    let t3 ← parkedLaneRequireOffered r3 "PK1 setup: offer 3"
+    let rFull ← monadLift (Runtime.ParkedLane.Home.tryOffer h 4)
+    let tryFullText := parkedLaneOfferKind rFull
+    monadLift (parkedLaneStage "PK1" "parked-offer")
+    let actor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) offerEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 4)
+      let released ← monadLift (parkedLaneGet releaseFlag)
+      monadLift (parkedLaneSet offerRef (some (res, released, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) offerDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 actor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks offerEntered
+    monadLift (parkedLaneStage "PK1" "fence")
+    monadLift (parkedLaneWaitParked e 1)
+    monadLift (parkedLaneSet releaseFlag true)
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step1Release : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks offerDone
+    let entry ← monadLift (parkedLaneGet offerRef)
+    let (parkedOfferText, parkedResumed, offerTid) ← parkedLaneRequireEntry entry "PK1 setup"
+    let t4 ← parkedLaneTicketOfEntry entry "PK1 setup: the parked offer"
+    monadLift (parkedLaneStage "PK1" "await")
+    let v1 ← Runtime.ParkedLane.Ticket.await t1
+    let v2 ← Runtime.ParkedLane.Ticket.await t2
+    let v3 ← Runtime.ParkedLane.Ticket.await t3
+    let v4 ← Runtime.ParkedLane.Ticket.await t4
+    let v2again ← Runtime.ParkedLane.Ticket.await t2
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let tids := logs.map (fun r => r.2.2)
+    let outOf (a : Nat) : Option Nat := (logs.find? (fun r => r.1 == a)).map (fun r => r.2.1)
+    let ticketsMatch := outOf 1 == some v1 && outOf 2 == some v2 &&
+      outOf 3 == some v3 && outOf 4 == some v4
+    let allOnOwner := tids.all (fun t => t == ownerTid)
+    let stepCounterState : Nat × Nat ← monadLift (parkedLaneGet stepCounters)
+    let maxConcurrentSteps := stepCounterState.2
+    let zeroVoice : Option String ← monadLift (parkedLaneGet zeroCapVoice)
+    let zeroText := zeroVoice.getD ""
+    let zeroRefused := !zeroText.isEmpty
+    let zeroNamesCap := zeroText.contains "capacity 0"
+    let lineText :=
+      s!"record:parkedlane|case=PK1|capacity=2|cycles=4" ++
+      s!"|zeroCapacityRefused={parkedLaneBoolText zeroRefused}" ++
+      s!"|zeroCapacityNamesCapacity={parkedLaneBoolText zeroNamesCap}" ++
+      s!"|doubleAttachRefused={parkedLaneBoolText doubleRefused}" ++
+      s!"|doubleAttachKind={doubleAttachKind}|doubleAttachNamesAttach={parkedLaneBoolText doubleAttachNamesAttach}" ++
+      s!"|maxConcurrentSteps={maxConcurrentSteps}" ++
+      s!"|stepInputs={parkedLaneNatList inputs}|stepValues={parkedLaneNatList outs}" ++
+      s!"|stepTids={parkedLaneNatList tids}|ownerTid={ownerTid}" ++
+      s!"|allStepTidsOwner={parkedLaneBoolText allOnOwner}" ++
+      s!"|offerTid={offerTid}|offerOffLane={parkedLaneBoolText (offerTid != ownerTid)}" ++
+      s!"|tryFull={tryFullText}|parkedOffer={parkedOfferText}" ++
+      s!"|parkedOfferResumedAfterRoom={parkedLaneBoolText parkedResumed}" ++
+      s!"|ticketValues={v1},{v2},{v3},{v4}|ticketsMatch={parkedLaneBoolText ticketsMatch}" ++
+      s!"|ticketRepeat={v2again}|ticketRepeatSame={parkedLaneBoolText (v2again == v2)}" ++
+      s!"|exit={parkedLaneExitText ex1}|exitAgain={parkedLaneExitText ex2}" ++
+      s!"|exitSame={parkedLaneBoolText (parkedLaneExitText ex1 == parkedLaneExitText ex2)}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK1" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK1|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK1|setupError={parkedLaneField err}"
+      return 2
+
+/-- **PK3 — close drain, cancellation typed exit, and exactly-once ticket settlement.** Phase 1 closes a full
+capacity-2 home with a parked off-lane offerer and accepted items, drains the accepted items, and exits `.closed`.
+Phase 2 gate-parks an in-flight step, has an off-lane canceller call `Home.cancel` with a supplied reason, observes
+the step's stop handle, the parked offerer/new offer `.closed`, the cancellation error on every ticket, the
+in-flight cleanup count, and the `.cancelled reason` exit. -/
+private def parkedLanePK3 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  -- phase 1: close drain
+  let closeLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let closeStarted ← parkedLaneNewGate
+  let closeRelease ← parkedLaneNewGate
+  let closeOfferEntered ← parkedLaneNewGate
+  let closeOfferDone ← parkedLaneNewGate
+  let closeOfferRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let closeCalled ← Std.Mutex.new false
+  -- phase 2: cancellation
+  let cancelLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelStarted ← parkedLaneNewGate
+  let cancelStopSeen ← Std.Mutex.new false
+  let cancelReleaseGate ← parkedLaneNewGate
+  let cancelOfferEntered ← parkedLaneNewGate
+  let cancelOfferDone ← parkedLaneNewGate
+  let cancelGo ← parkedLaneNewGate
+  let cancelDone ← parkedLaneNewGate
+  let cancelOfferRef ← Std.Mutex.new (none : Option (Runtime.ParkedLane.OfferResult Nat × Bool × Nat))
+  let cancelCalled ← Std.Mutex.new false
+  let cleanups ← IO.mkRef (0 : Nat)
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK3" "phase1-start")
+    let closeStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 100 + 1
+        monadLift (parkedLaneAppendLog closeLog (a, out, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeStarted : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks closeRelease
+          pure ()
+        else pure ()
+        return Runtime.ParkedLane.Step.continue out
+    let hClose ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let laneClose ← Runtime.ParkedLane.attach hClose closeStep
+    monadLift (parkedLaneStage "PK3" "phase1-offer")
+    let r1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hClose 1)
+    let c1 ← parkedLaneRequireOffered r1 "PK3 phase1 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeStarted
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 2)
+    let c2 ← parkedLaneRequireOffered r2 "PK3 phase1 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 3)
+    let c3 ← parkedLaneRequireOffered r3 "PK3 phase1 setup: offer 3"
+    let closeFull ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 4)
+    let closeTryFull := parkedLaneOfferKind closeFull
+    let closeActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeOfferEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hClose 4)
+      let called ← monadLift (parkedLaneGet closeCalled)
+      monadLift (parkedLaneSet closeOfferRef (some (res, called, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) closeOfferDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 closeActor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeOfferEntered
+    monadLift (parkedLaneWaitParked e 1)
+    monadLift (parkedLaneSet closeCalled true)
+    monadLift (parkedLaneStage "PK3" "phase1-close")
+    monadLift (Runtime.ParkedLane.Home.close hClose)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks closeOfferDone
+    let closeEntry ← monadLift (parkedLaneGet closeOfferRef)
+    let (closeParkedOffer, closeResumed, closeOfferTid) ←
+      parkedLaneRequireEntry closeEntry "PK3 phase1 setup"
+    let closeNewOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer hClose 5)
+    let closeNewOfferText := parkedLaneOfferKind closeNewOffer
+    monadLift (parkedLaneResolve closeRelease)
+    let cv1 ← Runtime.ParkedLane.Ticket.await c1
+    let cv2 ← Runtime.ParkedLane.Ticket.await c2
+    let cv3 ← Runtime.ParkedLane.Ticket.await c3
+    let cv2again ← Runtime.ParkedLane.Ticket.await c2
+    let cex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneClose)
+    let cex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneClose)
+    let closeLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet closeLog)
+    let closeInputs := closeLogs.map (fun r => r.1)
+    let closeOuts := closeLogs.map (fun r => r.2.1)
+    let closeTids := closeLogs.map (fun r => r.2.2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let closeOutOf (a : Nat) : Option Nat :=
+      (closeLogs.find? (fun r => r.1 == a)).map (fun r => r.2.1)
+    let closeTicketsMatch := closeOutOf 1 == some cv1 && closeOutOf 2 == some cv2 &&
+      closeOutOf 3 == some cv3
+    let closeAllOwner := closeTids.all (fun t => t == ownerTid)
+    let closeFields :=
+      s!"record:parkedlane|case=PK3|closeCapacity=2" ++
+      s!"|ownerTid={ownerTid}" ++
+      s!"|closeTryFull={closeTryFull}" ++
+      s!"|closeParkedOffer={closeParkedOffer}" ++
+      s!"|closeParkedResumedAfterClose={parkedLaneBoolText closeResumed}" ++
+      s!"|closeNewOffer={closeNewOfferText}" ++
+      s!"|closeStepInputs={parkedLaneNatList closeInputs}" ++
+      s!"|closeStepValues={parkedLaneNatList closeOuts}" ++
+      s!"|closeStepTids={parkedLaneNatList closeTids}|closeOfferTid={closeOfferTid}" ++
+      s!"|closeTicketValues={cv1},{cv2},{cv3}" ++
+      s!"|closeTicketsMatch={parkedLaneBoolText closeTicketsMatch}" ++
+      s!"|closeTicketRepeat={cv2again}|closeTicketRepeatSame={parkedLaneBoolText (cv2again == cv2)}" ++
+      s!"|closeAllStepTidsOwner={parkedLaneBoolText closeAllOwner}" ++
+      s!"|closeOfferOffLane={parkedLaneBoolText (closeOfferTid != ownerTid)}" ++
+      s!"|closeExit={parkedLaneExitText cex1}|closeExitAgain={parkedLaneExitText cex2}" ++
+      s!"|closeExitSame={parkedLaneBoolText (parkedLaneExitText cex1 == parkedLaneExitText cex2)}"
+
+    monadLift (parkedLaneStage "PK3" "phase2-start")
+    let cancelCore : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 100 + 1
+        monadLift (parkedLaneAppendLog cancelLog (a, out, tid))
+        if a == 10 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelStarted : BaseIO Unit)
+          let _ ← Task.MonadAsync.spawn (show Task.EAsync IO.Error Unit from do
+            let _ ← Task.EAsync.ofAsync (Task.Async.await stop)
+            monadLift (parkedLaneSet cancelStopSeen true))
+          let _ ← Runtime.Leaf.awaitPromiseE hooks cancelReleaseGate
+          pure ()
+        else pure ()
+        return Runtime.ParkedLane.Step.continue out
+    let cancelStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop a =>
+        Task.Async.«finally» (cancelCore stop a)
+          (Task.Async.ofIO (cleanups.modify (· + 1)))
+    let hCancel ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let laneCancel ← Runtime.ParkedLane.attach hCancel cancelStep
+    monadLift (parkedLaneStage "PK3" "phase2-offer")
+    let r10 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hCancel 10)
+    let d10 ← parkedLaneRequireOffered r10 "PK3 phase2 setup: offer 10"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelStarted
+    let r11 ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 11)
+    let d11 ← parkedLaneRequireOffered r11 "PK3 phase2 setup: offer 11"
+    let r12 ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 12)
+    let d12 ← parkedLaneRequireOffered r12 "PK3 phase2 setup: offer 12"
+    let cancelFull ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 13)
+    let cancelTryFull := parkedLaneOfferKind cancelFull
+    let cancelOfferActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelOfferEntered : BaseIO Unit)
+      let res ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hCancel 13)
+      let called ← monadLift (parkedLaneGet cancelCalled)
+      monadLift (parkedLaneSet cancelOfferRef (some (res, called, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelOfferDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 cancelOfferActor)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelOfferEntered
+    monadLift (parkedLaneWaitParked e 1)
+    let cancelReason : IO.Error := .userError "pk3-cancel-reason"
+    let canceller : Task.EAsync IO.Error Unit := do
+      let _ ← Runtime.Leaf.awaitPromiseE hooks cancelGo
+      monadLift (parkedLaneSet cancelCalled true)
+      monadLift (Runtime.ParkedLane.Home.cancel hCancel cancelReason)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 canceller)
+    monadLift (parkedLaneStage "PK3" "phase2-cancel")
+    monadLift (parkedLaneResolve cancelGo)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelDone
+    let cancelNewOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer hCancel 14)
+    let cancelNewOfferText := parkedLaneOfferKind cancelNewOffer
+    monadLift (parkedLaneResolve cancelReleaseGate)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelOfferDone
+    let cancelEntry ← monadLift (parkedLaneGet cancelOfferRef)
+    let (cancelParkedOffer, cancelResumed, cancelOfferTid) ←
+      parkedLaneRequireEntry cancelEntry "PK3 phase2 setup"
+    let t10 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d10)
+    let t11 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d11)
+    let t12 ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d12)
+    let t10again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d10)
+    let t11again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await d11)
+    let xex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneCancel)
+    let xex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneCancel)
+    -- The stop watcher item (when the stop handle resolved) is queued on the captured pinned lane before the
+    -- in-flight child cancellation and the loop exit, so awaiting the exit is the deterministic order point:
+    -- a resolved stop has run its watcher cell by here, and an unreached stop reads false instead of hanging.
+    let stopObservedNow ← monadLift (parkedLaneGet cancelStopSeen)
+    let cleanupCount ← monadLift (show IO Nat from cleanups.get)
+    let cancelLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet cancelLog)
+    let cancelInputs := cancelLogs.map (fun r => r.1)
+    let cancelOuts := cancelLogs.map (fun r => r.2.1)
+    let cancelTids := cancelLogs.map (fun r => r.2.2)
+    let cancelAllOwner := cancelTids.all (fun t => t == ownerTid)
+    let t10Text := parkedLaneTicketText t10
+    let t11Text := parkedLaneTicketText t11
+    let t12Text := parkedLaneTicketText t12
+    let xex1Text := parkedLaneExitText xex1
+    let cancelFields :=
+      s!"|cancelCapacity=2|cancelTryFull={cancelTryFull}" ++
+      s!"|cancelParkedOffer={cancelParkedOffer}" ++
+      s!"|cancelParkedResumedAfterCancel={parkedLaneBoolText cancelResumed}" ++
+      s!"|cancelNewOffer={cancelNewOfferText}" ++
+      s!"|cancelReasonObserved={parkedLaneBoolText (xex1Text.contains "pk3-cancel-reason")}" ++
+      s!"|cancelStopObserved={parkedLaneBoolText stopObservedNow}" ++
+      s!"|cancelStepInputs={parkedLaneNatList cancelInputs}" ++
+      s!"|cancelStepValues={parkedLaneNatList cancelOuts}" ++
+      s!"|cancelStepTids={parkedLaneNatList cancelTids}|cancelOfferTid={cancelOfferTid}" ++
+      s!"|cancelInFlightTicket={t10Text}|cancelInFlightTicketKind={parkedLaneTicketKind t10}" ++
+      s!"|cancelInFlightTicketAgain={parkedLaneTicketText t10again}" ++
+      s!"|cancelInFlightTicketSame={parkedLaneBoolText (t10Text == parkedLaneTicketText t10again)}" ++
+      s!"|cancelPendingTicket={t11Text}|cancelPendingTicketKind={parkedLaneTicketKind t11}" ++
+      s!"|cancelPendingTicketAgain={parkedLaneTicketText t11again}" ++
+      s!"|cancelPendingTicketSame={parkedLaneBoolText (t11Text == parkedLaneTicketText t11again)}" ++
+      s!"|cancelSecondPendingTicket={t12Text}" ++
+      s!"|cancelSecondPendingTicketKind={parkedLaneTicketKind t12}" ++
+      s!"|cancelCleanupCount={cleanupCount}" ++
+      s!"|cancelAllStepTidsOwner={parkedLaneBoolText cancelAllOwner}" ++
+      s!"|cancelOfferOffLane={parkedLaneBoolText (cancelOfferTid != ownerTid)}" ++
+      s!"|cancelExit={xex1Text}|cancelExitAgain={parkedLaneExitText xex2}" ++
+      s!"|cancelExitSame={parkedLaneBoolText (xex1Text == parkedLaneExitText xex2)}"
+    monadLift (show IO Unit from line.set (closeFields ++ cancelFields))
+    monadLift (parkedLaneStage "PK3" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK3|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK3|setupError={parkedLaneField err}"
+      return 2
+
+private def parkedLaneCapture {ε α : Type} (a : Task.EAsync ε α) :
+    Task.EAsync IO.Error (Except ε α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def parkedLaneNetKind : LeanIn.Net.Error → String
+  | .connect _ => "connect"
+  | .dns _ => "dns"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io _ => "io"
+
+private def parkedLaneNetDetail : LeanIn.Net.Error → String
+  | .connect m => m
+  | .dns m => m
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io m => m
+
+private def parkedLaneNetOutcomeKind {α : Type} : Except LeanIn.Net.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneNetKind e
+
+private def parkedLaneNetOutcomeDetail {α : Type} : Except LeanIn.Net.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneField (parkedLaneNetDetail e)
+
+private def parkedLaneIOErrorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "other"
+
+private def parkedLaneConnectFailureText : LeanIn.Runtime.Io.ConnectFailure → String
+  | .timedOut => "timedOut"
+  | .failed m => s!"failed:{parkedLaneField m}"
+  | .local m => s!"local:{parkedLaneField m}"
+
+private def parkedLaneIOErrorKindOf {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneIOErrorKind e
+
+private def parkedLaneIOErrorNamesAttach {α : Type} : Except IO.Error α → Bool
+  | .ok _ => false
+  | .error e => (toString e).contains "ParkedLane.attach"
+
+private def parkedLaneCurrentCtx : Task.Async Task.Ctx :=
+  ⟨fun k ctx => k ctx ctx⟩
+
+private def parkedLaneRunInCtx {α : Type} (runCtx : Task.Ctx) (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k outerCtx => a.step (fun r _ => k (.ok r) outerCtx) runCtx⟩
+
+private def parkedLaneNeverStop : IO (Task.Task Unit) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Wait for a unit gate, delivering the continuation on the waiter's own local route so a resolver actor
+started on worker 1 resumes there rather than competing for the shared inject. -/
+private def parkedLaneAwaitGateLocal (p : IO.Promise (Except IO.Error Unit)) : Task.Async Unit :=
+  ⟨fun k ctx => do
+    let _ ← BaseIO.bindTask (Std.Async.AsyncTask.ofPromise p) (fun r => do
+      match r with
+      | .ok () => ctx.resume (Task.Item.ofDeferred ctx (k ()))
+      | .error e => panic! s!"parkedLaneAwaitGateLocal: {e}"
+      return _root_.Task.pure ())
+    pure ()⟩
+
+private structure ParkedLanePk2Step where
+  cmd : Nat
+  value : Nat
+  tid : Nat
+  kind : String
+  text : String
+
+private def parkedLanePk2Append (log : Std.Mutex (List ParkedLanePk2Step))
+    (entry : ParkedLanePk2Step) : IO Unit :=
+  log.atomically do set ((← get) ++ [entry])
+
+/-- **PK2 — one-read-at-a-time and captured-route owner checks through the attach loop.** The owner loop runs on
+worker 0 over a `Tcp.PinnedClient` to a same-host loopback peer. A second worker-0 computation issues a
+concurrent read while the first is parked; a worker-1 actor and a second executor's worker-0 actor issue handle
+reads; unbound/forged/foreign/double Task-level attach and a Pinned-body `Pinned.attachLane` owner attach are
+observed. No external network, no live-clock assertion; the peer's bytes are released by one-shot promises. -/
+private def parkedLanePK2 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers1 ← Runtime.startCarriersFrom e 1 1
+  let e2 ← Runtime.Executor.newMetered 256 1
+  let carriers2 ← Runtime.startCarriers e2 1
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let addr ← Runtime.Listener.sockName listener
+  let peerHooks ← Runtime.Hooks.new
+  let ownerHooks ← Runtime.Hooks.new
+  let peerE ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload1 : ByteArray := "pk2-first-read".toUTF8
+  let payload2 : ByteArray := "pk2-next-read".toUTF8
+  let peerAccepted ← parkedLaneNewGate
+  let peerGate1 ← parkedLaneNewGate
+  let peerGate2 ← parkedLaneNewGate
+  let peerCloseGate ← parkedLaneNewGate
+  let peer2Accepted ← parkedLaneNewGate
+  let peer2Gate ← parkedLaneNewGate
+  let peer2Done ← parkedLaneNewGate
+  let peerProg : Task.EAsync IO.Error Unit := do
+    let c ← Runtime.Listener.accept listener peerHooks
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peerAccepted : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerGate1
+    let _ ← Runtime.Conn.send c peerHooks payload1
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerGate2
+    let _ ← Runtime.Conn.send c peerHooks payload2
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peerCloseGate
+    let _ ← (try Runtime.Conn.shutdown c peerHooks catch _ => pure ())
+    let c2 ← Runtime.Listener.accept listener peerHooks
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peer2Accepted : BaseIO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE peerHooks peer2Gate
+    let _ ← (try Runtime.Conn.shutdown c2 peerHooks catch _ => pure ())
+    monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) peer2Done : BaseIO Unit)
+  let peerTask ← IO.asTask (Runtime.run peerE peerProg) _root_.Task.Priority.dedicated
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List ParkedLanePk2Step)
+  let stepCounters ← Std.Mutex.new ((0, 0) : Nat × Nat)
+  let secondReadRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let foreignWorkerRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let foreignExecRef ← Std.Mutex.new (none : Option (String × String × Nat))
+  let unboundAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let forgedAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let foreignAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let doubleAttachRef ← Std.Mutex.new (none : Option (String × Bool))
+  let pinnedStepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let pinnedResumeRef ← Std.Mutex.new (none : Option Nat)
+  let pinnedAtAwait ← parkedLaneNewGate
+  let pinnedResolveGo ← parkedLaneNewGate
+  let read1Gate ← parkedLaneNewGate
+  let secondDone ← parkedLaneNewGate
+  let foreignWorkerDone ← parkedLaneNewGate
+  let foreignExecDone ← parkedLaneNewGate
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK2" "connect")
+    let pcRes ← parkedLaneCapture (LeanIn.Net.Tcp.PinnedClient.connect addr)
+    let pc ← match pcRes with
+      | .ok pc => pure pc
+      | .error err =>
+          throw (IO.userError
+            s!"PK2 setup: connect failed: {parkedLaneNetKind err}: {parkedLaneNetDetail err}")
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peerAccepted
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let clock := Runtime.Clock.live ownerHooks
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun stop cmd => do
+        monadLift (parkedLaneStepEnter stepCounters)
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        if cmd == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) read1Gate : BaseIO Unit)
+        let r ← parkedLaneCapture
+          (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+        let (kind, len, text) :=
+          match r with
+          | .ok (some (some bytes)) =>
+              ("data", bytes.size, parkedLaneField (String.fromUTF8! bytes))
+          | .ok (some none) => ("eof", 0, "")
+          | .ok none => ("stop", 0, "")
+          | .error err => (parkedLaneNetKind err, 0, parkedLaneField (parkedLaneNetDetail err))
+        monadLift (parkedLanePk2Append stepLog ⟨cmd, len, tid, kind, text⟩)
+        monadLift (parkedLaneStepLeave stepCounters)
+        return Runtime.ParkedLane.Step.continue len
+    monadLift (parkedLaneStage "PK2" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    let offer1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered offer1 "PK2 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks read1Gate
+    monadLift (parkedLaneStage "PK2" "first-read-parked")
+    let secondProg : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet secondReadRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) secondDone : BaseIO Unit)
+    let _ ← monadLift (Runtime.Spawn.spawnCallerLane e secondProg)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks secondDone
+    let foreignWorkerActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet foreignWorkerRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) foreignWorkerDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 foreignWorkerActor)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks foreignWorkerDone
+    let foreignExecActor : Task.EAsync IO.Error Unit := do
+      let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+      let stop ← monadLift parkedLaneNeverStop
+      let r ← parkedLaneCapture
+        (LeanIn.Net.Tcp.PinnedClient.recv? pc ownerHooks clock stop none)
+      monadLift (parkedLaneSet foreignExecRef
+        (some (parkedLaneNetOutcomeKind r, parkedLaneNetOutcomeDetail r, tid)))
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) foreignExecDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e2 0 foreignExecActor)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks foreignExecDone
+    monadLift (parkedLaneStage "PK2" "attach-controls")
+    let ownerCtx ← Task.EAsync.ofAsync parkedLaneCurrentCtx
+    monadLift (parkedLaneStage "PK2" "ctx-captured")
+    let idStep : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => pure (Runtime.ParkedLane.Step.continue a)
+    let hU ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let unboundToken ← monadLift Task.Cancel.new
+    let unboundCtx : Task.Ctx :=
+      { Task.Ctx.unbound unboundToken (fun _ => pure ()) with worker := 0, workerKnown := true }
+    let rU ← parkedLaneRunInCtx unboundCtx (Runtime.ParkedLane.attach hU idStep)
+    monadLift (parkedLaneSet unboundAttachRef
+      (some (parkedLaneIOErrorKindOf rU, parkedLaneIOErrorNamesAttach rU)))
+    monadLift (parkedLaneStage "PK2" "unbound-attach-refused")
+    let hForged ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let forgedCtx : Task.Ctx := { unboundCtx with executorToken := some (Sched.Executor.ownerToken e) }
+    let rForged ← parkedLaneRunInCtx forgedCtx (Runtime.ParkedLane.attach hForged idStep)
+    monadLift (parkedLaneSet forgedAttachRef
+      (some (parkedLaneIOErrorKindOf rForged, parkedLaneIOErrorNamesAttach rForged)))
+    let hF ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let foreignCtx : Task.Ctx := { ownerCtx with executorToken := some (Sched.Executor.ownerToken e2) }
+    let rF ← parkedLaneRunInCtx foreignCtx (Runtime.ParkedLane.attach hF idStep)
+    monadLift (parkedLaneSet foreignAttachRef
+      (some (parkedLaneIOErrorKindOf rF, parkedLaneIOErrorNamesAttach rF)))
+    monadLift (parkedLaneStage "PK2" "foreign-attach-refused")
+    let hD ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    monadLift (parkedLaneStage "PK2" "double-home-new")
+    let laneDRes ← parkedLaneRunInCtx ownerCtx (Runtime.ParkedLane.attach hD idStep)
+    monadLift (parkedLaneStage "PK2" "double-attach-first")
+    let laneD ← match laneDRes with
+      | .ok l => pure l
+      | .error e => throw e
+    let rD ← parkedLaneRunInCtx ownerCtx (Runtime.ParkedLane.attach hD idStep)
+    monadLift (parkedLaneSet doubleAttachRef
+      (some (parkedLaneIOErrorKindOf rD, parkedLaneIOErrorNamesAttach rD)))
+    monadLift (parkedLaneStage "PK2" "double-attach-refused")
+    monadLift (Runtime.ParkedLane.Home.close hD)
+    let _ ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneD)
+    monadLift (parkedLaneStage "PK2" "double-attach-exit")
+    monadLift (parkedLaneStage "PK2" "release-first")
+    monadLift (parkedLaneResolve peerGate1)
+    let v1 ← Runtime.ParkedLane.Ticket.await t1
+    let offer2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 2)
+    let t2 ← parkedLaneRequireOffered offer2 "PK2 setup: offer 2"
+    monadLift (parkedLaneResolve peerGate2)
+    let v2 ← Runtime.ParkedLane.Ticket.await t2
+    monadLift (Runtime.ParkedLane.Home.close h)
+    let laneExit ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let pcClose ← parkedLaneCapture (LeanIn.Net.Tcp.PinnedClient.close pc)
+    let closeKind := parkedLaneNetOutcomeKind pcClose
+    monadLift (parkedLaneResolve peerCloseGate)
+    monadLift (parkedLaneStage "PK2" "pinned-attach")
+    let hP ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let offCell ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let awaitOff : Task.Async Unit := ⟨fun k ctx => do
+      match ← Task.Join.value? offCell with
+      | some () => do
+          let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait
+          k () ctx
+      | none =>
+          Task.Join.onReady offCell ctx (fun () ctx' => k () ctx')
+          let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) pinnedAtAwait
+          pure ()⟩
+    let stepP : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (show IO Unit from pinnedStepLog.atomically do
+          set ((← get) ++ [(a, out, tid)]))
+        if a == 1 then
+          let _ ← Task.EAsync.ofAsync awaitOff
+          let resumeTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+          monadLift (parkedLaneSet pinnedResumeRef (some resumeTid))
+          return Runtime.ParkedLane.Step.continue out
+        else
+          return Runtime.ParkedLane.Step.exit out 77
+    let pinnedBody : Runtime.PinnedConn →
+        Runtime.Pinned (Except IO.Error (Runtime.ParkedLane.Lane Nat)) :=
+      fun _ => do
+        let laneP ← Runtime.Pinned.attachLane hP stepP
+        pure (.ok laneP)
+    let pRes ← parkedLaneCapture (Runtime.connectPinned e addr 10000 pinnedBody)
+    let (pinnedAttachKind, pinnedLane?) :=
+      match pRes with
+      | .error cf => (s!"connectFailure:{parkedLaneConnectFailureText cf}", none)
+      | .ok (.done laneP) => ("ok", some laneP)
+      | .ok (.lost err) => (s!"lost:{parkedLaneIOErrorKind err}", none)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peer2Accepted
+    monadLift (parkedLaneResolve peer2Gate)
+    let _ ← Runtime.Leaf.awaitPromiseE ownerHooks peer2Done
+    let resolver : Task.EAsync IO.Error Unit := do
+      let _ ← Task.EAsync.ofAsync (parkedLaneAwaitGateLocal pinnedResolveGo)
+      let push ← Task.EAsync.ofAsync Task.Async.push
+      monadLift (Task.Join.resolveFirst offCell push ())
+    let (pinnedTicket1, pinnedTicket2, pinnedExit) ← match pinnedLane? with
+      | some laneP =>
+          let _ ← monadLift (parkedLaneStartOn e 1 resolver)
+          let offerP1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hP 1)
+          let tP1 ← parkedLaneRequireOffered offerP1 "PK2 setup: pinned offer 1"
+          let _ ← Runtime.Leaf.awaitPromiseE ownerHooks pinnedAtAwait
+          monadLift (parkedLaneResolve pinnedResolveGo)
+          let ticketP1 ← Runtime.ParkedLane.Ticket.await tP1
+          let offerP2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer hP 2)
+          let tP2 ← parkedLaneRequireOffered offerP2 "PK2 setup: pinned offer 2"
+          let ticketP2 ← Runtime.ParkedLane.Ticket.await tP2
+          let exP ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit laneP)
+          pure (ticketP1, ticketP2, parkedLaneExitText exP)
+      | none => pure (0, 0, "-")
+    let logs : List ParkedLanePk2Step ← monadLift (parkedLaneGet stepLog)
+    let stepInputs := logs.map (fun o => o.cmd)
+    let stepValues := logs.map (fun o => o.value)
+    let stepTids := logs.map (fun o => o.tid)
+    let stepKinds := logs.map (fun o => o.kind)
+    let stepTexts := logs.map (fun o => o.text)
+    let read1 := logs.find? (fun o => o.cmd == 1)
+    let read2 := logs.find? (fun o => o.cmd == 2)
+    let step1Tid := read1.map (fun o => o.tid) |>.getD 0
+    let step2Tid := read2.map (fun o => o.tid) |>.getD 0
+    let step1Kind := read1.map (fun o => o.kind) |>.getD "-"
+    let step2Kind := read2.map (fun o => o.kind) |>.getD "-"
+    let step1Len := read1.map (fun o => o.value) |>.getD 0
+    let step2Len := read2.map (fun o => o.value) |>.getD 0
+    let step1Text := read1.map (fun o => o.text) |>.getD "-"
+    let step2Text := read2.map (fun o => o.text) |>.getD "-"
+    let ticketMatch := v1 == step1Len && v2 == step2Len
+    let allStepTidsOwner := stepTids.all (fun t => t == ownerTid)
+    let stepCountersNow : Nat × Nat ← monadLift (parkedLaneGet stepCounters)
+    let maxConcurrentSteps := stepCountersNow.2
+    let secondEntry ← monadLift (parkedLaneGet secondReadRef)
+    let (secondKind, secondDetail, secondTid) :=
+      match secondEntry with
+      | some x => x
+      | none => ("-", "-", 0)
+    let fwEntry ← monadLift (parkedLaneGet foreignWorkerRef)
+    let (fwKind, fwDetail, fwTid) := match fwEntry with | some x => x | none => ("-", "-", 0)
+    let feEntry ← monadLift (parkedLaneGet foreignExecRef)
+    let (feKind, feDetail, feTid) := match feEntry with | some x => x | none => ("-", "-", 0)
+    let unboundEntry ← monadLift (parkedLaneGet unboundAttachRef)
+    let (unboundKind, unboundNames) := match unboundEntry with | some x => x | none => ("-", false)
+    let forgedEntry ← monadLift (parkedLaneGet forgedAttachRef)
+    let (forgedKind, forgedNames) := match forgedEntry with | some x => x | none => ("-", false)
+    let foreignEntry ← monadLift (parkedLaneGet foreignAttachRef)
+    let (foreignKind, foreignNames) := match foreignEntry with | some x => x | none => ("-", false)
+    let doubleEntry ← monadLift (parkedLaneGet doubleAttachRef)
+    let (doubleKind, doubleNames) := match doubleEntry with | some x => x | none => ("-", false)
+    let pinnedLogs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet pinnedStepLog)
+    let pinnedInputs := pinnedLogs.map (fun r => r.1)
+    let pinnedValues := pinnedLogs.map (fun r => r.2.1)
+    let pinnedTids := pinnedLogs.map (fun r => r.2.2)
+    let pinnedResume ← monadLift (parkedLaneGet pinnedResumeRef)
+    let pinnedResumeTid := pinnedResume.getD 0
+    let worker1CarrierTid ← monadLift (show IO Nat from do
+      let cs : List LeanIn.Sched.CarrierCounters := (← e.metrics).getD []
+      return ((cs[1]?.map (fun (c : LeanIn.Sched.CarrierCounters) => c.tid)).getD 0).toNat)
+    let foreignExecCarrierTid ← monadLift (show IO Nat from do
+      let cs : List LeanIn.Sched.CarrierCounters := (← e2.metrics).getD []
+      return ((cs[0]?.map (fun (c : LeanIn.Sched.CarrierCounters) => c.tid)).getD 0).toNat)
+    let read1Payload := parkedLaneField (String.fromUTF8! payload1)
+    let read2Payload := parkedLaneField (String.fromUTF8! payload2)
+    let read1Match := step1Kind == "data" && step1Text == read1Payload &&
+      step1Len == payload1.size && step1Tid == ownerTid
+    let read2Match := step2Kind == "data" && step2Text == read2Payload &&
+      step2Len == payload2.size && step2Tid == ownerTid
+    let secondBusy := secondKind == "busy"
+    let ownerRefusalText := LeanIn.Net.Tcp.PinnedClient.pinnedClientOwnerRefusalMessage "PinnedClient.recv?"
+    let fwOwnerRefusal := fwKind == "io" && fwDetail == ownerRefusalText
+    let feOwnerRefusal := feKind == "io" && feDetail == ownerRefusalText
+    let lineText :=
+      s!"record:parkedlane|case=PK2|capacity=2|ownerTid={ownerTid}" ++
+      s!"|worker1CarrierTid={worker1CarrierTid}|foreignExecCarrierTid={foreignExecCarrierTid}" ++
+      s!"|stepCount={logs.length}|maxConcurrentSteps={maxConcurrentSteps}" ++
+      s!"|stepInputs={parkedLaneNatList stepInputs}|stepValues={parkedLaneNatList stepValues}" ++
+      s!"|stepKinds={String.intercalate "," stepKinds}" ++
+      s!"|stepTids={parkedLaneNatList stepTids}|allStepTidsOwner={parkedLaneBoolText allStepTidsOwner}" ++
+      s!"|stepTexts={String.intercalate "," stepTexts}" ++
+      s!"|ticket1={v1}|ticket2={v2}|ticketsMatch={parkedLaneBoolText ticketMatch}" ++
+      s!"|read1Kind={step1Kind}|read1Len={step1Len}|read1Tid={step1Tid}" ++
+      s!"|read1Text={step1Text}|read1Match={parkedLaneBoolText read1Match}" ++
+      s!"|read2Kind={step2Kind}|read2Len={step2Len}|read2Tid={step2Tid}" ++
+      s!"|read2Text={step2Text}|read2Match={parkedLaneBoolText read2Match}" ++
+      s!"|secondReadKind={secondKind}|secondReadDetail={secondDetail}|secondReadTid={secondTid}" ++
+      s!"|secondReadIsBusy={parkedLaneBoolText secondBusy}" ++
+      s!"|secondReadOwnerTid={parkedLaneBoolText (secondTid == ownerTid)}" ++
+      s!"|foreignWorkerKind={fwKind}|foreignWorkerDetail={fwDetail}|foreignWorkerTid={fwTid}" ++
+      s!"|foreignWorkerOwnerRefusal={parkedLaneBoolText fwOwnerRefusal}" ++
+      s!"|foreignWorkerCarrierMatch={parkedLaneBoolText (fwTid == worker1CarrierTid)}" ++
+      s!"|foreignExecKind={feKind}|foreignExecDetail={feDetail}|foreignExecTid={feTid}" ++
+      s!"|foreignExecOwnerRefusal={parkedLaneBoolText feOwnerRefusal}" ++
+      s!"|foreignExecCarrierMatch={parkedLaneBoolText (feTid == foreignExecCarrierTid)}" ++
+      s!"|unboundAttachKind={unboundKind}|unboundAttachNamesAttach={parkedLaneBoolText unboundNames}" ++
+      s!"|forgedAttachKind={forgedKind}|forgedAttachNamesAttach={parkedLaneBoolText forgedNames}" ++
+      s!"|foreignAttachKind={foreignKind}|foreignAttachNamesAttach={parkedLaneBoolText foreignNames}" ++
+      s!"|doubleAttachKind={doubleKind}|doubleAttachNamesAttach={parkedLaneBoolText doubleNames}" ++
+      s!"|pinnedAttachLane={pinnedAttachKind}|pinnedStepInputs={parkedLaneNatList pinnedInputs}" ++
+      s!"|pinnedStepValues={parkedLaneNatList pinnedValues}" ++
+      s!"|pinnedStepTids={parkedLaneNatList pinnedTids}" ++
+      s!"|pinnedResumeTid={pinnedResumeTid}|pinnedTicket1={pinnedTicket1}" ++
+      s!"|pinnedTicket2={pinnedTicket2}|pinnedAttachExit={pinnedExit}|closeKind={closeKind}" ++
+      s!"|exit={parkedLaneExitText laneExit}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK2" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    parkedLaneResolve pinnedResolveGo
+    parkedLaneResolve pinnedAtAwait
+  catch _ => pure ()
+  try
+    carriers1.stop
+    carriers1.join
+    carriers2.stop
+    carriers2.join
+    match outcome with
+    | .ok () => let _ ← IO.wait peerTask
+    | .error _ => pure ()
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK2|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK2|setupError={parkedLaneField err}"
+      return 2
+
+private def parkedLanePK4 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let line ← IO.mkRef ""
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat))
+  let stepEntered ← parkedLaneNewGate
+  let stepRelease ← parkedLaneNewGate
+  let program : Task.EAsync IO.Error Unit := do
+    monadLift (parkedLaneStage "PK4" "start")
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        monadLift (parkedLaneAppendPair stepLog (a, tid))
+        if a == 1 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) stepEntered : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks stepRelease
+          throw (IO.Error.userError "pk4-step-failure")
+        else
+          return Runtime.ParkedLane.Step.continue a
+    monadLift (parkedLaneStage "PK4" "attach")
+    let lane ← Runtime.ParkedLane.attach h step
+    monadLift (parkedLaneStage "PK4" "offer")
+    let offer1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered offer1 "PK4 setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks stepEntered
+    monadLift (parkedLaneStage "PK4" "step-entered")
+    let r2 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 2)
+    let t2 ← parkedLaneRequireOffered r2 "PK4 setup: offer 2"
+    let r3 ← monadLift (Runtime.ParkedLane.Home.tryOffer h 3)
+    let t3 ← parkedLaneRequireOffered r3 "PK4 setup: offer 3"
+    monadLift (parkedLaneStage "PK4" "release")
+    monadLift (parkedLaneResolve stepRelease)
+    monadLift (parkedLaneStage "PK4" "await")
+    let t1a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let t1b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let t2a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t2)
+    let t2b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t2)
+    let t3a ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t3)
+    let t3b ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t3)
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let postOffer ← monadLift (Runtime.ParkedLane.Home.tryOffer h 4)
+    let logs : List (Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let stepInputs := logs.map (fun r => r.1)
+    let stepTids := logs.map (fun r => r.2)
+    let t1aText := parkedLaneTicketText t1a
+    let t1bText := parkedLaneTicketText t1b
+    let t2aText := parkedLaneTicketText t2a
+    let t2bText := parkedLaneTicketText t2b
+    let t3aText := parkedLaneTicketText t3a
+    let t3bText := parkedLaneTicketText t3b
+    let ex1Text := parkedLaneExitText ex1
+    let ex2Text := parkedLaneExitText ex2
+    let lineText :=
+      s!"record:parkedlane|case=PK4|capacity=2|ownerTid={ownerTid}" ++
+      s!"|stepCount={logs.length}|stepInputs={parkedLaneNatList stepInputs}" ++
+      s!"|stepTids={parkedLaneNatList stepTids}" ++
+      s!"|ticket1={t1aText}|ticket1Kind={parkedLaneTicketKind t1a}" ++
+      s!"|ticket1Again={t1bText}|ticket1Same={parkedLaneBoolText (t1aText == t1bText)}" ++
+      s!"|ticket2={t2aText}|ticket2Kind={parkedLaneTicketKind t2a}" ++
+      s!"|ticket2Again={t2bText}|ticket2Same={parkedLaneBoolText (t2aText == t2bText)}" ++
+      s!"|ticket3={t3aText}|ticket3Kind={parkedLaneTicketKind t3a}" ++
+      s!"|ticket3Again={t3bText}|ticket3Same={parkedLaneBoolText (t3aText == t3bText)}" ++
+      s!"|postFailureOffer={parkedLaneOfferKind postOffer}" ++
+      s!"|exit={ex1Text}|exitAgain={ex2Text}" ++
+      s!"|exitSame={parkedLaneBoolText (ex1Text == ex2Text)}"
+    monadLift (show IO Unit from line.set lineText)
+    monadLift (parkedLaneStage "PK4" "record")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"parkedlane|case=PK4|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"parkedlane|case=PK4|setupError={parkedLaneField err}"
+      return 2
+
+/-! ## Cancellation-handler scoped VM observations (CH2)
+
+Each phase runs one `Runtime.VM` machine through `VM.runAsyncScoped scope (VM.requestScope machine)` on a
+fresh carrier loop, cancels it from outside with the public `Scope.cancelNow` from a dedicated thread, probes
+the request outcome synchronously at cancellation, supplies the natural release twice, and repeats the
+cancellation and `Scope.exit`. Only public operations are used; every observation is one
+`record:cancelhandler|case=CH2|...` line and the shell fixture owns the assertions. -/
+
+private def chField (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def chBool (b : Bool) : String := if b then "yes" else "no"
+
+private def ch2ErrText (e : IO.Error) : String :=
+  match e with
+  | .userError m => s!"userError:{m}"
+  | _ => chField (toString e)
+
+private def ch2OutcomeKind (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error _) => "error"
+  | some (.aborted _) => "aborted"
+
+private def ch2OutcomeText (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error e) => s!"error:{ch2ErrText e}"
+  | some (.aborted r) => s!"aborted:{ch2ErrText r}"
+
+private def ch2OutcomeReason (o : Option (Runtime.Outcome Unit)) : String :=
+  match o with
+  | none => "-"
+  | some (.ok _) => "-"
+  | some (.error e) => ch2ErrText e
+  | some (.aborted r) => ch2ErrText r
+
+/-- A never-firing fake clock for the timer phases: `scheduleCancel` records a pending timer and returns a
+retirement action that removes that exact entry and runs the clock's token-selected continuation. -/
+private structure Ch2FakeClockState where
+  nextId : Nat := 0
+  timers : List (Nat × LeanIn.Task.Cancel × IO Unit × IO Unit) := []
+  fires : Nat := 0
+  retires : Nat := 0
+
+private structure Ch2FakeClock where
+  state : Std.Mutex Ch2FakeClockState
+
+private def Ch2FakeClock.new : IO Ch2FakeClock :=
+  return { state := ← Std.Mutex.new {} }
+
+private def Ch2FakeClock.pending (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).timers.length
+
+private def Ch2FakeClock.fires (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).fires
+
+private def Ch2FakeClock.retires (c : Ch2FakeClock) : IO Nat :=
+  c.state.atomically do return (← get).retires
+
+private def Ch2FakeClock.fireAll (c : Ch2FakeClock) : IO Nat := do
+  let ts ← c.state.atomically do
+    let s ← get
+    set { s with timers := [] }
+    pure s.timers
+  let mut fired := 0
+  for (_, cancel, fire, onCancel) in ts do
+    if ← LeanIn.Task.Cancel.isSet cancel then
+      onCancel
+    else
+      fired := fired + 1
+      c.state.atomically do modify (fun s => { s with fires := s.fires + 1 })
+      fire
+  return fired
+
+private def Ch2FakeClock.clock (c : Ch2FakeClock) : Runtime.Clock :=
+  { now := pure 0
+  , sleep := fun _ => Runtime.Time.never
+  , schedule := fun _ _ _ => pure ()
+  , scheduleCancel := fun _ cancel fire onCancel => do
+      let id ← c.state.atomically do
+        let s ← get
+        let id := s.nextId
+        set { s with nextId := id + 1, timers := s.timers ++ [(id, cancel, fire, onCancel)] }
+        pure id
+      let retire : IO Unit := do
+        let taken ← c.state.atomically do
+          let s ← get
+          let hit := s.timers.filter (fun t => t.1 == id)
+          let rest := s.timers.filter (fun t => t.1 != id)
+          set { s with timers := rest, retires := s.retires + (if hit.isEmpty then 0 else 1) }
+          pure hit
+        for (_, cancel, fire, onCancel) in taken do
+          if ← LeanIn.Task.Cancel.isSet cancel then onCancel else fire
+      return retire
+  , swept := false }
+
+private structure Ch2Refs where
+  stage : Std.Mutex Bool
+  postSteps : Std.Mutex Nat
+  leafWithdraws : Std.Mutex Nat
+  leafCallback : Std.Mutex (Option (Unit → IO Unit))
+
+private def Ch2Refs.new : IO Ch2Refs := do
+  return { stage := ← Std.Mutex.new false,
+           postSteps := ← Std.Mutex.new (0 : Nat),
+           leafWithdraws := ← Std.Mutex.new (0 : Nat),
+           leafCallback := ← Std.Mutex.new (none : Option (Unit → IO Unit)) }
+
+private def Ch2Refs.step {α : Type} (refs : Ch2Refs) (effect : Runtime.VM α) : Runtime.VM Unit := do
+  monadLift (show IO Unit from refs.stage.atomically do set true)
+  let _ ← effect
+  monadLift (show IO Unit from refs.postSteps.atomically do modify (· + 1))
+
+private structure Ch2Setup where
+  machine : Runtime.VM Unit
+  cleanup : IO Bool
+  release : LeanIn.Task.EAsync IO.Error String
+  pendingTimers : IO Nat
+  timerFires : IO Nat
+  timerRetires : IO Nat
+  leafWithdraw : Bool
+
+private def ch2AdoptCleanup (lp : Runtime.Io.CarrierLoop) :
+    LeanIn.Task.EAsync IO.Error Runtime.Conn := do
+  let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+  let conn ← LeanIn.Net.Pipe.End.adopt left lp
+  monadLift (LeanIn.Net.Pipe.End.dispose right : IO Unit)
+  pure conn
+
+private def ch2AdoptPair (lp : Runtime.Io.CarrierLoop) :
+    LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn) := do
+  let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+  let a ← LeanIn.Net.Pipe.End.adopt left lp
+  let b ← LeanIn.Net.Pipe.End.adopt right lp
+  pure (a, b)
+
+private def ch2RunPhase (lp : Runtime.Io.CarrierLoop) (e : Runtime.Executor 256)
+    (form variant : String)
+    (make : Runtime.Io.CarrierLoop → Ch2Refs → LeanIn.Task.EAsync IO.Error Ch2Setup) : IO String := do
+  let refs ← Ch2Refs.new
+  let setupRes ← Runtime.runOn lp e (make lp refs)
+  let setup ← match setupRes with
+    | .ok s => pure s
+    | .error err => throw (IO.userError s!"CH2 {form}: setup failed: {toString err}")
+  let scope ← Runtime.Scope.new
+  let exitCount ← Std.Mutex.new (0 : Nat)
+  let closeOk ← Std.Mutex.new false
+  Runtime.Scope.onExit scope (do
+    exitCount.atomically do modify (· + 1)
+    let ok ← setup.cleanup
+    closeOk.atomically do set ok)
+  let outcomeRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let resolutions ← Std.Mutex.new (0 : Nat)
+  let stageRef ← Std.Mutex.new false
+  let outcomeAtStageRef ← Std.Mutex.new "pending"
+  let pendingBeforeRef ← Std.Mutex.new (0 : Nat)
+  let pendingAfterRef ← Std.Mutex.new (0 : Nat)
+  let outcomeBeforeRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let outcomeAfterRef ← Std.Mutex.new (none : Option (Runtime.Outcome Unit))
+  let resAtCancelRef ← Std.Mutex.new (0 : Nat)
+  let resAfterRef ← Std.Mutex.new (0 : Nat)
+  let postStepsRef ← Std.Mutex.new (0 : Nat)
+  let exitBeforeRef ← Std.Mutex.new (0 : Nat)
+  let exitAfterRef ← Std.Mutex.new (0 : Nat)
+  let lateTextRef ← Std.Mutex.new "-"
+  let lateFiresRef ← Std.Mutex.new (0 : Nat)
+  let timerRetiresRef ← Std.Mutex.new (0 : Nat)
+  let leafWithdrawsRef ← Std.Mutex.new (0 : Nat)
+  let go ← CsEvent.new
+  let cancelDone ← CsEvent.new
+  let cancelErr ← Std.Mutex.new (none : Option String)
+  let cancelTask ← IO.asTask (do
+    CsEvent.wait go
+    try
+      Runtime.Scope.cancelNow scope
+    catch e =>
+      cancelErr.atomically do set (some (toString e))
+    CsEvent.signal cancelDone) _root_.Task.Priority.dedicated
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let launch : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx => do
+        Runtime.VM.runAsyncScoped scope (Runtime.VM.requestScope setup.machine)
+          (fun o => do
+            resolutions.atomically do modify (· + 1)
+            outcomeRef.atomically do set (some o))
+        k (.ok ()) ctx⟩
+    let _ ← launch
+    let stage ← monadLift (show IO Bool from refs.stage.atomically do get)
+    monadLift (show IO Unit from stageRef.atomically do set stage)
+    let outcomeAtStage ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeAtStageRef.atomically do set (ch2OutcomeKind outcomeAtStage))
+    let pendingBefore ← monadLift setup.pendingTimers
+    monadLift (show IO Unit from pendingBeforeRef.atomically do set pendingBefore)
+    monadLift (show IO Unit from CsEvent.signal go)
+    monadLift (show IO Unit from CsEvent.wait cancelDone)
+    let _ ← monadLift (show IO (Except IO.Error Unit) from IO.wait cancelTask)
+    match ← monadLift (show IO (Option String) from cancelErr.atomically do get) with
+    | some msg => monadLift (throw (IO.userError s!"CH2 {form}: cancel failed: {msg}") : IO Unit)
+    | none => pure ()
+    let outcomeBefore ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeBeforeRef.atomically do set outcomeBefore)
+    let resBefore ← monadLift (show IO Nat from resolutions.atomically do get)
+    monadLift (show IO Unit from resAtCancelRef.atomically do set resBefore)
+    let pendingAfter ← monadLift setup.pendingTimers
+    monadLift (show IO Unit from pendingAfterRef.atomically do set pendingAfter)
+    monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+    let late1 ← setup.release
+    let _ ← setup.release
+    monadLift (show IO Unit from lateTextRef.atomically do set late1)
+    let lateFires ← monadLift setup.timerFires
+    monadLift (show IO Unit from lateFiresRef.atomically do set lateFires)
+    let timerRetires ← monadLift setup.timerRetires
+    monadLift (show IO Unit from timerRetiresRef.atomically do set timerRetires)
+    let outcomeAfter ← monadLift (show IO (Option (Runtime.Outcome Unit)) from outcomeRef.atomically do get)
+    monadLift (show IO Unit from outcomeAfterRef.atomically do set outcomeAfter)
+    let resAfter ← monadLift (show IO Nat from resolutions.atomically do get)
+    monadLift (show IO Unit from resAfterRef.atomically do set resAfter)
+    let postSteps ← monadLift (show IO Nat from refs.postSteps.atomically do get)
+    monadLift (show IO Unit from postStepsRef.atomically do set postSteps)
+    let leafWithdraws ← monadLift (show IO Nat from refs.leafWithdraws.atomically do get)
+    monadLift (show IO Unit from leafWithdrawsRef.atomically do set leafWithdraws)
+    let exits ← monadLift (show IO Nat from exitCount.atomically do get)
+    monadLift (show IO Unit from exitBeforeRef.atomically do set exits)
+    monadLift (Runtime.Scope.exit scope : IO Unit)
+    let exitsAfter ← monadLift (show IO Nat from exitCount.atomically do get)
+    monadLift (show IO Unit from exitAfterRef.atomically do set exitsAfter)
+    pure ()
+  let outcome ← Runtime.runOn lp e program
+  let _ ← match outcome with
+    | .error err => throw (IO.userError s!"CH2 {form}: phase failed: {toString err}")
+    | .ok () => pure ()
+  let stage ← stageRef.atomically do get
+  let outcomeAtStage ← outcomeAtStageRef.atomically do get
+  let pendingBefore ← pendingBeforeRef.atomically do get
+  let pendingAfter ← pendingAfterRef.atomically do get
+  let outcomeBefore ← outcomeBeforeRef.atomically do get
+  let outcomeAfter ← outcomeAfterRef.atomically do get
+  let resAtCancel ← resAtCancelRef.atomically do get
+  let resAfter ← resAfterRef.atomically do get
+  let postSteps ← postStepsRef.atomically do get
+  let exits ← exitBeforeRef.atomically do get
+  let exitsAfter ← exitAfterRef.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let lateFires ← lateFiresRef.atomically do get
+  let timerRetires ← timerRetiresRef.atomically do get
+  let leafWithdraws ← leafWithdrawsRef.atomically do get
+  let closed ← closeOk.atomically do get
+  let beforeText := ch2OutcomeText outcomeBefore
+  let afterText := ch2OutcomeText outcomeAfter
+  let lateIgnored := (beforeText == afterText) && resAtCancel == 1 && resAfter == 1 && postSteps == 0
+  let variantField := if variant.isEmpty then "" else s!"|variant={variant}"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH2|form={form}{variantField}" ++
+    s!"|stage={chBool stage}|outcomeAtStage={outcomeAtStage}" ++
+    s!"|outcomeBefore={ch2OutcomeKind outcomeBefore}|reasonBefore={chField (ch2OutcomeReason outcomeBefore)}" ++
+    s!"|settledAtCancel={chBool outcomeBefore.isSome}" ++
+    s!"|outcomeAfter={ch2OutcomeKind outcomeAfter}|sameOutcome={chBool (beforeText == afterText)}" ++
+    s!"|resolutionsAtCancel={resAtCancel}|resolutionsAfter={resAfter}" ++
+    s!"|postSteps={postSteps}" ++
+    s!"|exitCount={exits}|exitAfterRepeat={exitsAfter}" ++
+    s!"|pendingTimersBefore={pendingBefore}|pendingTimersAfter={pendingAfter}" ++
+    s!"|timerRetires={timerRetires}|timerFiresLate={lateFires}|cleanupClose={chBool closed}" ++
+    s!"|lateRelease={chField lateText}|lateIgnored={chBool lateIgnored}" ++
+    s!"|leafWithdraw={chBool setup.leafWithdraw}|leafWithdrawCount={leafWithdraws}"
+  return recordLine
+
+/-- **CH2 observation mode.** One fresh phase per scoped VM parking effect (`recvE`, `recvTimeoutE`, `sendE`,
+`sendAllE`, `sleepE`, and `ioLeaf` both with and without a leaf-registered withdrawal). Every record is a
+`record:cancelhandler|case=CH2|...` line; the shell fixture owns the assertions. -/
+private def cancelHandlerCH2 : IO UInt32 := do
+  let payload : ByteArray := ByteArray.mk (Array.replicate (1024 * 1024) (0 : UInt8))
+  let chunk : ByteArray := ByteArray.mk (Array.replicate 65536 (0 : UInt8))
+  let chunks : Array ByteArray := Array.replicate 16 chunk
+  let lateBytes : ByteArray := "late".toUTF8
+  let runOne (form variant : String)
+      (make : Runtime.Io.CarrierLoop → Ch2Refs → LeanIn.Task.EAsync IO.Error Ch2Setup) : IO Unit := do
+    let rec' ← Runtime.withCarrierLoop fun lp => do
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      ch2RunPhase lp e form variant make
+    IO.println rec'
+  runOne "recvE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.recv conn)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let r ← try
+          let _ ← LeanIn.Runtime.Io.send peer lateBytes
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      pure r
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "recvTimeoutE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let clockState ← monadLift (Ch2FakeClock.new : IO Ch2FakeClock)
+    let clock := Ch2FakeClock.clock clockState
+    let effect : Runtime.VM Unit := do
+      let _ ← Runtime.VM.recvTimeout conn clock (Std.Time.Millisecond.Offset.ofNat 60000)
+      pure ()
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      let r ← try
+          let _ ← LeanIn.Runtime.Io.send peer lateBytes
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      pure s!"clockFires={fired},peer={r}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release,
+           pendingTimers := (Ch2FakeClock.pending clockState : IO Nat),
+           timerFires := (Ch2FakeClock.fires clockState : IO Nat),
+           timerRetires := (Ch2FakeClock.retires clockState : IO Nat),
+           leafWithdraw := false })
+  runOne "sendE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.send conn payload)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let drained ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      let closed ← monadLift (LeanIn.Runtime.Io.closeRaw conn : IO Bool)
+      let after ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      pure s!"{drained};close={chBool closed};{after}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "sendAllE" "" (fun lp refs => do
+    let (conn, peer) ← ch2AdoptPair lp
+    let cleanupConn ← ch2AdoptCleanup lp
+    let machine := Ch2Refs.step refs (Runtime.VM.sendAll conn chunks)
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let drained ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      let closed ← monadLift (LeanIn.Runtime.Io.closeRaw conn : IO Bool)
+      let after ← try
+          let d ← LeanIn.Runtime.Io.recv peer 65536
+          pure (match d with
+            | some bs => s!"read={bs.size}"
+            | none => "read=eof")
+        catch e => pure s!"read-error:{ch2ErrText e}"
+      pure s!"{drained};close={chBool closed};{after}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "sleepE" "" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let clockState ← monadLift (Ch2FakeClock.new : IO Ch2FakeClock)
+    let clock := Ch2FakeClock.clock clockState
+    let machine := Ch2Refs.step refs
+      (Runtime.VM.sleep clock (Std.Time.Millisecond.Offset.ofNat 60000))
+    let release : LeanIn.Task.EAsync IO.Error String := do
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      pure s!"clockFires={fired}"
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release,
+           pendingTimers := (Ch2FakeClock.pending clockState : IO Nat),
+           timerFires := (Ch2FakeClock.fires clockState : IO Nat),
+           timerRetires := (Ch2FakeClock.retires clockState : IO Nat),
+           leafWithdraw := false })
+  runOne "ioLeaf" "no-withdraw" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let effect : Runtime.VM Unit := Runtime.VM.ioE fun kok _kerr => do
+      refs.leafCallback.atomically do set (some (fun (_ : Unit) => kok ()))
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := ⟨fun k ctx => do
+      match ← refs.leafCallback.atomically do get with
+      | some cb => cb ()
+      | none => pure ()
+      k (.ok "callback") ctx⟩
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := false })
+  runOne "ioLeaf" "with-withdraw" (fun lp refs => do
+    let cleanupConn ← ch2AdoptCleanup lp
+    let effect : Runtime.VM Unit := .ioLeaf fun scope kok _kerr _kab => do
+      match scope with
+      | some s =>
+          let _ ← Runtime.Scope.addWait s (do
+            refs.leafWithdraws.atomically do modify (· + 1))
+          pure ()
+      | none => pure ()
+      refs.leafCallback.atomically do set (some (fun (_ : Unit) => kok ()))
+    let machine := Ch2Refs.step refs effect
+    let release : LeanIn.Task.EAsync IO.Error String := ⟨fun k ctx => do
+      match ← refs.leafCallback.atomically do get with
+      | some cb => cb ()
+      | none => pure ()
+      k (.ok "callback") ctx⟩
+    pure { machine := machine,
+           cleanup := (LeanIn.Runtime.Io.closeRaw cleanupConn : IO Bool),
+           release := release, pendingTimers := pure (0 : Nat),
+           timerFires := pure (0 : Nat), timerRetires := pure (0 : Nat),
+           leafWithdraw := true })
+  return 0
+
+/-! ## Cancellation-handler ordering, cleanup and ParkedLane composition (CH3)
+
+Phase (a) mirrors delivery-before-retirement on a scoped VM read: completion delivered before cancellation in
+one run, cancellation before late completion in the other. Phase (b) withdraws a raw timed read first and
+supplies late peer bytes and a clock advance. Phase (c) probes a gated counted cleanup on a cancelled task
+before and after release, for `Async.finally` and for `Task.onCancel` including cleanup-failure separation.
+Phase (d) composes `ParkedLane.Home.cancel` with a gated in-flight step cleanup on a one-carrier metered
+executor. Every observation is a `record:cancelhandler|case=CH3|...` line. -/
+
+private def ch3OutcomeKind {α : Type} : Option (Runtime.Outcome α) → String
+  | none => "pending"
+  | some (.ok _) => "ok"
+  | some (.error _) => "error"
+  | some (.aborted _) => "aborted"
+
+private def ch3OutcomeBytes : Option (Runtime.Outcome (Option ByteArray)) → Nat
+  | some (.ok (some bs)) => bs.size
+  | _ => 0
+
+private def ch3ExceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error (.userError _) => "userError"
+  | .error _ => "otherError"
+
+private def ch3ExceptText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error (.userError m) => s!"userError:{m}"
+  | .error _ => "-"
+
+private def ch3PhaseA (completionFirst : Bool) : IO String := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let scope ← Runtime.Scope.new
+  let exitCount ← Std.Mutex.new (0 : Nat)
+  Runtime.Scope.onExit scope (exitCount.atomically do modify (· + 1))
+  let outcomeRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let resolutions ← Std.Mutex.new (0 : Nat)
+  let postSteps ← Std.Mutex.new (0 : Nat)
+  let stage ← Std.Mutex.new false
+  let stageOkRef ← Std.Mutex.new false
+  let atStageRef ← Std.Mutex.new "pending"
+  let beforeCancelRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let afterCancelRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let afterReleaseRef ← Std.Mutex.new (none : Option (Runtime.Outcome (Option ByteArray)))
+  let lateTextRef ← Std.Mutex.new "-"
+  let exitRef ← Std.Mutex.new (0 : Nat)
+  Runtime.withCarrierLoop fun lp => do
+    let pairRes ← Runtime.runOn lp e (do
+      let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+      let conn ← LeanIn.Net.Pipe.End.adopt left lp
+      let peer ← LeanIn.Net.Pipe.End.adopt right lp
+      pure (conn, peer) : LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn))
+    let (conn, peer) ← match pairRes with
+      | .ok p => pure p
+      | .error err => throw (IO.userError s!"CH3 phase a: pipe setup failed: {toString err}")
+    let machine : Runtime.VM (Option ByteArray) := do
+      monadLift (show IO Unit from stage.atomically do set true)
+      let d ← Runtime.VM.recv conn
+      monadLift (show IO Unit from postSteps.atomically do modify (· + 1))
+      pure d
+    let program : LeanIn.Task.EAsync IO.Error Unit := do
+      let launch : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx => do
+          Runtime.VM.runAsyncScoped scope (Runtime.VM.requestScope machine)
+            (fun o => do
+              resolutions.atomically do modify (· + 1)
+              outcomeRef.atomically do set (some o))
+          k (.ok ()) ctx⟩
+      let _ ← launch
+      let st ← monadLift (show IO Bool from stage.atomically do get)
+      monadLift (show IO Unit from stageOkRef.atomically do set st)
+      let atStage ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+        from outcomeRef.atomically do get)
+      monadLift (show IO Unit from atStageRef.atomically do set (ch3OutcomeKind atStage))
+      if completionFirst then
+        let sent ← try
+            let _ ← LeanIn.Runtime.Io.send peer "data".toUTF8
+            pure "sent"
+          catch e => pure s!"send-error:{ch2ErrText e}"
+        monadLift (show IO Unit from lateTextRef.atomically do set sent)
+        let beforeCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from beforeCancelRef.atomically do set beforeCancel)
+        monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+        let afterCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterCancelRef.atomically do set afterCancel)
+        let _ ← try
+            let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+            pure ()
+          catch _ => pure ()
+        let afterRelease ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterReleaseRef.atomically do set afterRelease)
+      else
+        monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+        let beforeCancel ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from beforeCancelRef.atomically do set beforeCancel)
+        let _ ← try
+            let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+            pure ()
+          catch _ => pure ()
+        let afterRelease ← monadLift (show IO (Option (Runtime.Outcome (Option ByteArray)))
+          from outcomeRef.atomically do get)
+        monadLift (show IO Unit from afterReleaseRef.atomically do set afterRelease)
+        monadLift (show IO Unit from afterCancelRef.atomically do set afterRelease)
+        monadLift (show IO Unit from lateTextRef.atomically do set "late-sent")
+      monadLift (Runtime.Scope.cancelNow scope : IO Unit)
+      let exits ← monadLift (show IO Nat from exitCount.atomically do get)
+      monadLift (show IO Unit from exitRef.atomically do set exits)
+      monadLift (Runtime.Scope.exit scope : IO Unit)
+      pure ()
+    let outcome ← Runtime.runOn lp e program
+    let _ ← match outcome with
+      | .error err => throw (IO.userError s!"CH3 phase a: phase failed: {toString err}")
+      | .ok () => pure ()
+  let stageOk ← stageOkRef.atomically do get
+  let atStage ← atStageRef.atomically do get
+  let beforeCancel ← beforeCancelRef.atomically do get
+  let afterCancel ← afterCancelRef.atomically do get
+  let afterRelease ← afterReleaseRef.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let postStepsV ← postSteps.atomically do get
+  let resolutionsV ← resolutions.atomically do get
+  let exits ← exitRef.atomically do get
+  let beforeKind := ch3OutcomeKind beforeCancel
+  let afterCancelKind := ch3OutcomeKind afterCancel
+  let afterReleaseKind := ch3OutcomeKind afterRelease
+  let bytes := ch3OutcomeBytes afterRelease
+  let same := beforeKind == afterCancelKind && beforeKind == afterReleaseKind
+  let phase := if completionFirst then "a-completion-first" else "a-cancellation-first"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase={phase}|stage={chBool stageOk}" ++
+    s!"|outcomeAtStage={atStage}|outcomeBeforeCancel={beforeKind}" ++
+    s!"|outcomeAfterCancel={afterCancelKind}|outcomeAfterRelease={afterReleaseKind}" ++
+    s!"|sameOutcome={chBool same}|deliveredBytes={bytes}" ++
+    s!"|postSteps={postStepsV}|resolutions={resolutionsV}" ++
+    s!"|exitCount={exits}|lateRelease={lateText}"
+  pure recordLine
+
+private def ch3PhaseB : IO String := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let callbacks ← Std.Mutex.new (0 : Nat)
+  let callbackText ← Std.Mutex.new "-"
+  let clockState ← Ch2FakeClock.new
+  let clock := Ch2FakeClock.clock clockState
+  let pendingBeforeRef ← Std.Mutex.new (0 : Nat)
+  let pendingAfterRef ← Std.Mutex.new (0 : Nat)
+  let retiresRef ← Std.Mutex.new (0 : Nat)
+  let lateFiresRef ← Std.Mutex.new (0 : Nat)
+  let lateTextRef ← Std.Mutex.new "-"
+  Runtime.withCarrierLoop fun lp => do
+    let pairRes ← Runtime.runOn lp e (do
+      let (left, right) ← monadLift (LeanIn.Net.Pipe.pair : IO (LeanIn.Net.Pipe.End × LeanIn.Net.Pipe.End))
+      let conn ← LeanIn.Net.Pipe.End.adopt left lp
+      let peer ← LeanIn.Net.Pipe.End.adopt right lp
+      pure (conn, peer) : LeanIn.Task.EAsync IO.Error (Runtime.Conn × Runtime.Conn))
+    let (conn, peer) ← match pairRes with
+      | .ok p => pure p
+      | .error err => throw (IO.userError s!"CH3 phase b: pipe setup failed: {toString err}")
+    let program : LeanIn.Task.EAsync IO.Error Unit := do
+      let withdraw ← monadLift (LeanIn.Runtime.Io.recvTimeoutWithdrawable conn clock.scheduleCancel
+        (Std.Time.Millisecond.Offset.ofNat 60000) 64 fun r => do
+          callbacks.atomically do modify (· + 1)
+          let t := match r with
+            | none => "none"
+            | some (.ok (some bs)) => s!"bytes:{bs.size}"
+            | some (.ok none) => "eof"
+            | some (.error e) => s!"error:{ch2ErrText e}"
+          callbackText.atomically do set t)
+      let pb ← monadLift (Ch2FakeClock.pending clockState : IO Nat)
+      monadLift (show IO Unit from pendingBeforeRef.atomically do set pb)
+      monadLift (withdraw : IO Unit)
+      monadLift (withdraw : IO Unit)
+      let pa ← monadLift (Ch2FakeClock.pending clockState : IO Nat)
+      monadLift (show IO Unit from pendingAfterRef.atomically do set pa)
+      let rf ← monadLift (Ch2FakeClock.retires clockState : IO Nat)
+      monadLift (show IO Unit from retiresRef.atomically do set rf)
+      let fired ← monadLift (Ch2FakeClock.fireAll clockState : IO Nat)
+      monadLift (show IO Unit from lateFiresRef.atomically do set fired)
+      let sent ← try
+          let _ ← LeanIn.Runtime.Io.send peer "late".toUTF8
+          pure "sent"
+        catch e => pure s!"send-error:{ch2ErrText e}"
+      let _ ← try
+          let _ ← LeanIn.Runtime.Io.send peer "late2".toUTF8
+          pure ()
+        catch _ => pure ()
+      monadLift (show IO Unit from lateTextRef.atomically do set sent)
+      pure ()
+    let outcome ← Runtime.runOn lp e program
+    let _ ← match outcome with
+      | .error err => throw (IO.userError s!"CH3 phase b: phase failed: {toString err}")
+      | .ok () => pure ()
+  let pendingBefore ← pendingBeforeRef.atomically do get
+  let pendingAfter ← pendingAfterRef.atomically do get
+  let retires ← retiresRef.atomically do get
+  let lateFires ← lateFiresRef.atomically do get
+  let lateCallbacks ← callbacks.atomically do get
+  let cbText ← callbackText.atomically do get
+  let lateText ← lateTextRef.atomically do get
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=b|registered={chBool (pendingBefore == 1)}" ++
+    s!"|pendingTimersBefore={pendingBefore}|pendingTimersAfter={pendingAfter}" ++
+    s!"|timerRetires={retires}|lateClockFires={lateFires}" ++
+    s!"|lateCallbacks={lateCallbacks}|callbackAfterWithdraw={cbText}" ++
+    s!"|lateRelease={chField lateText}|withdrawCalls=2"
+  pure recordLine
+
+private def ch3PhaseCFinalizer : LeanIn.Task.Async String := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupCount ← monadLift (IO.mkRef (0 : Nat))
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (LeanIn.Task.Async.«finally»
+    (do
+      cfTaskSignal bodyStarted
+      let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+      pure (Except.ok () : Except IO.Error Unit))
+    (do
+      cfTaskSignal cleanupEntered
+      cfTaskWait cleanupGate
+      monadLift (cleanupCount.modify (· + 1) : IO Unit)))
+  cfTaskWait bodyStarted
+  let cancelThread ← monadLift (IO.asTask (do
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "ch3: c-finalizer cancelled") : Except IO.Error Unit)
+    catch e => cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"ch3: c-finalizer cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  cfTaskSignal cleanupGate
+  let _ ← LeanIn.Task.Async.await probe
+  let cleanupRes ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let handleRes ← LeanIn.Task.Async.await h
+  let cleanupCountV ← monadLift (cleanupCount.get : IO Nat)
+  let cleanupKind := match cleanupRes with
+    | some r => ch3ExceptKind r
+    | none => "pending"
+  let cleanupText := match cleanupRes with
+    | some r => ch3ExceptText r
+    | none => "-"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=c-finalizer-ok" ++
+    s!"|cellBeforeRelease={if cellBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupBeforeRelease={if probeBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupCount={cleanupCountV}|cleanupOutcome={cleanupKind}|cleanupError={chField cleanupText}" ++
+    s!"|handleOutcome={ch3ExceptKind handleRes}|handleError={chField (ch3ExceptText handleRes)}" ++
+    s!"|lateCleanupCount={cleanupCountV}"
+  pure recordLine
+
+private def ch3PhaseCOnCancel : LeanIn.Task.Async String := do
+  let bodyStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupEntered ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupGate ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let probeStarted ← monadLift (LeanIn.Task.Sync.Channel.new Unit 1)
+  let cleanupCount ← monadLift (IO.mkRef (0 : Nat))
+  let cancelErr ← monadLift (IO.mkRef (none : Option String))
+  let probeOutcome ← monadLift (IO.mkRef (none : Option (Except IO.Error Unit)))
+  let cancelDoneCell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancelDoneTok ← monadLift LeanIn.Task.Cancel.new
+  let sharedPush ← LeanIn.Task.Async.resumeShared
+  let h ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal bodyStarted
+    let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+    pure (Except.ok () : Except IO.Error Unit))
+  cfTaskWait bodyStarted
+  let cleanup : LeanIn.Task.Async Unit := do
+    cfTaskSignal cleanupEntered
+    cfTaskWait cleanupGate
+    monadLift (cleanupCount.modify (· + 1) : IO Unit)
+    monadLift (throw (IO.userError "ch3: cleanup failed") : IO Unit)
+  let accepted ← LeanIn.Task.Task.onCancel h cleanup
+  let cancelThread ← monadLift (IO.asTask (do
+    try
+      LeanIn.Task.Task.cancel h sharedPush
+        (Except.error (IO.userError "ch3: c-oncancel cancelled") : Except IO.Error Unit)
+    catch e => cancelErr.set (some (toString e))
+    let _ ← LeanIn.Task.Join.resolveFirst? cancelDoneCell sharedPush ()
+    pure ()) _root_.Task.Priority.dedicated)
+  let _ ← LeanIn.Task.Async.await (⟨cancelDoneCell, cancelDoneTok⟩ : LeanIn.Task.Task Unit)
+  let _ ← monadLift (IO.wait cancelThread : IO (Except IO.Error Unit))
+  match ← monadLift (cancelErr.get : IO (Option String)) with
+  | some e => monadLift (throw (IO.userError s!"ch3: c-oncancel cancel thread failed: {e}") : IO Unit)
+  | none => pure ()
+  cfTaskWait cleanupEntered
+  let probe ← LeanIn.Task.Async.spawn (do
+    cfTaskSignal probeStarted
+    let r ← LeanIn.Task.Task.awaitCleanup h
+    monadLift (probeOutcome.set (some r) : IO Unit)
+    pure ())
+  cfTaskWait probeStarted
+  let cellBefore ← monadLift (LeanIn.Task.Join.value? h.cell : IO (Option (Except IO.Error Unit)))
+  let probeBefore ← monadLift (LeanIn.Task.Join.value? probe.cell : IO (Option Unit))
+  cfTaskSignal cleanupGate
+  let _ ← LeanIn.Task.Async.await probe
+  let cleanupRes ← monadLift (probeOutcome.get : IO (Option (Except IO.Error Unit)))
+  let handleRes ← LeanIn.Task.Async.await h
+  let cleanupCountV ← monadLift (cleanupCount.get : IO Nat)
+  let cleanupKind := match cleanupRes with
+    | some r => ch3ExceptKind r
+    | none => "pending"
+  let cleanupText := match cleanupRes with
+    | some r => ch3ExceptText r
+    | none => "-"
+  let separation := ch3ExceptKind handleRes == "userError" && cleanupKind == "userError"
+  let recordLine :=
+    s!"record:cancelhandler|case=CH3|phase=c-oncancel-fail|accepted={chBool accepted}" ++
+    s!"|cellBeforeRelease={if cellBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupBeforeRelease={if probeBefore.isNone then "pending" else "settled"}" ++
+    s!"|cleanupCount={cleanupCountV}|cleanupOutcome={cleanupKind}|cleanupError={chField cleanupText}" ++
+    s!"|handleOutcome={ch3ExceptKind handleRes}|handleError={chField (ch3ExceptText handleRes)}" ++
+    s!"|separation={chBool separation}|lateCleanupCount={cleanupCountV}"
+  pure recordLine
+
+private def ch3PhaseD : IO String := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let lineRef ← IO.mkRef "-"
+  let stepStarted ← parkedLaneNewGate
+  let cleanupEntered ← parkedLaneNewGate
+  let cleanupGate ← parkedLaneNewGate
+  let cleanupDone ← parkedLaneNewGate
+  let cancelGo ← parkedLaneNewGate
+  let cancelDone ← parkedLaneNewGate
+  let watcherStarted ← parkedLaneNewGate
+  let exitDone ← parkedLaneNewGate
+  let cleanups ← IO.mkRef (0 : Nat)
+  let exitResult ← Std.Mutex.new (none : Option (Runtime.ParkedLane.Exit Nat))
+  let program : LeanIn.Task.EAsync IO.Error Unit := do
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let step : LeanIn.Task.Task Unit → Nat →
+        LeanIn.Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a =>
+        LeanIn.Task.Async.«finally»
+          (do
+            if a == 1 then
+              monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) stepStarted : BaseIO Unit)
+              let _ ← (Runtime.Time.never : LeanIn.Task.Async Unit)
+              pure ()
+            pure (Except.ok (Runtime.ParkedLane.Step.continue a) :
+              Except IO.Error (Runtime.ParkedLane.Step Nat Nat)))
+          (do
+            monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cleanupEntered : BaseIO Unit)
+            let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupGate
+            monadLift (cleanups.modify (· + 1) : IO Unit)
+            monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cleanupDone : BaseIO Unit))
+    let lane ← Runtime.ParkedLane.attach h step
+    let r1 ← LeanIn.Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let t1 ← parkedLaneRequireOffered r1 "CH3 phase d setup: offer 1"
+    let _ ← Runtime.Leaf.awaitPromiseE hooks stepStarted
+    let exitWatcher : LeanIn.Task.Async Unit := do
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) watcherStarted : BaseIO Unit)
+      let ex ← Runtime.ParkedLane.Lane.awaitExit lane
+      monadLift (exitResult.atomically do set (some ex) : IO Unit)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) exitDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 exitWatcher)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks watcherStarted
+    let reason : IO.Error := .userError "ch3-cancel-reason"
+    let canceller : LeanIn.Task.Async Unit := do
+      let _ ← Runtime.Leaf.awaitPromiseE hooks cancelGo
+      monadLift (Runtime.ParkedLane.Home.cancel h reason : IO Unit)
+      monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) cancelDone : BaseIO Unit)
+    let _ ← monadLift (parkedLaneStartOn e 1 canceller)
+    monadLift (parkedLaneResolve cancelGo : IO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cancelDone
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupEntered
+    let t1Obs ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let exitBefore ← monadLift (show IO Bool from exitResult.atomically do return (← get).isNone)
+    let cleanupsBefore ← monadLift (show IO Nat from cleanups.get)
+    monadLift (parkedLaneResolve cleanupGate : IO Unit)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks cleanupDone
+    let _ ← Runtime.Leaf.awaitPromiseE hooks exitDone
+    let exitObs ← monadLift (show IO (Option (Runtime.ParkedLane.Exit Nat))
+      from exitResult.atomically do get)
+    let exitText := match exitObs with
+      | some ex => parkedLaneExitText ex
+      | none => "pending"
+    let reasonObserved := exitText.contains "ch3-cancel-reason"
+    monadLift (Runtime.ParkedLane.Home.cancel h (.userError "ch3-second-cancel") : IO Unit)
+    let exitAgain ← monadLift (show IO (Option (Runtime.ParkedLane.Exit Nat))
+      from exitResult.atomically do get)
+    let exitAgainText := match exitAgain with
+      | some ex => parkedLaneExitText ex
+      | none => "pending"
+    let t1Again ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await t1)
+    let cleanupsAfter ← monadLift (show IO Nat from cleanups.get)
+    let t1Text := parkedLaneTicketText t1Obs
+    let recordLine :=
+      s!"record:cancelhandler|case=CH3|phase=d" ++
+      s!"|cleanupEntered=yes|cleanupsBeforeRelease={cleanupsBefore}" ++
+      s!"|exitPendingBeforeRelease={chBool exitBefore}" ++
+      s!"|ticketBeforeRelease={chField t1Text}|ticketKind={parkedLaneTicketKind t1Obs}" ++
+      s!"|exit={chField exitText}|exitHasReason={chBool reasonObserved}" ++
+      s!"|exitAgain={chField exitAgainText}|exitSame={chBool (exitText == exitAgainText)}" ++
+      s!"|ticketRepeatSame={chBool (t1Text == parkedLaneTicketText t1Again)}" ++
+      s!"|cleanupCount={cleanupsAfter}"
+    monadLift (show IO Unit from lineRef.set recordLine)
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ => throw (IO.userError s!"CH3 phase d: carrier join failed: {je}")
+  | none, .error err => throw (IO.userError s!"CH3 phase d: phase failed: {err}")
+  | none, .ok () => lineRef.get
+
+/-- **CH3 observation mode.** Prints phase (a) mirrored delivery/retirement, phase (b) raw withdrawal and late
+completion, phase (c) gated counted cleanup and failure separation, and phase (d) ParkedLane cancellation
+composition, each as a `record:cancelhandler|case=CH3|...` line. -/
+private def cancelHandlerCH3 : IO UInt32 := do
+  IO.println (← ch3PhaseA true)
+  IO.println (← ch3PhaseA false)
+  IO.println (← ch3PhaseB)
+  let e1 ← Sched.Executor.new LeanIn.Task.Item 256 1
+  IO.println (← Runtime.run e1 (ch3PhaseCFinalizer : LeanIn.Task.Async String))
+  let e2 ← Sched.Executor.new LeanIn.Task.Item 256 1
+  IO.println (← Runtime.run e2 (ch3PhaseCOnCancel : LeanIn.Task.Async String))
+  IO.println (← ch3PhaseD)
+  return 0
+
+/-! ## Drain combinator (`--drain-combinator DR1|DR2|DR3|DR4|DR5|DR6|DR7|DR8`)
+
+Public-boundary observations of `LeanIn.Runtime.Drain` and its `ParkedLane` and `Service` compositions. DR1
+covers stop-accept, refusal, duplicate settlement, the close wait and idempotent close; DR2 the completion
+branch of the timeout policy with a `HarnessClock` and timer retirement; DR3 the deadline branch with a cancel
+action settling outside the lock; DR4 abort with refusal and cancel-failure accounting; DR5 a captured-lane
+close-drain composition; DR6 a captured-lane timeout composition with `Home.cancel` as the registered cancel
+action; DR7 `Service.drainWith` timeout cancellation of a stop-aware handler beside a complete fast request;
+and DR8 `Service.drainWith` waiting for an uncancellable publication after the deadline. Each invocation prints
+one `record:draincombinator|case=<DRn>|...` line with fixed field order; all actors use public APIs, local
+executors, `IO.Promise`/channel gates and `HarnessClock` only, with no live clock or network. -/
+
+private def drainKindText : Runtime.Drain.CloseKind → String
+  | .closed => "closed"
+  | .timedOut => "timedOut"
+  | .aborted => "aborted"
+
+private def drainReportTail (r : Runtime.Drain.Report) : String :=
+  s!"kind={drainKindText r.kind}|accepted={r.accepted}|settled={r.settled}" ++
+  s!"|cancelRequested={r.cancelRequested}|cancelFailures={r.cancelFailures}"
+
+private def drainTicketOf (adm : Runtime.Drain.Admission) (what : String) :
+    Task.EAsync IO.Error Runtime.Drain.Ticket :=
+  match adm with
+  | .accepted t => pure t
+  | .refused => throw (IO.userError s!"{what}: Drain.admit refused")
+
+private def drainAwaitClose (d : Runtime.Drain) (policy : Runtime.Drain.Policy) :
+    Task.EAsync IO.Error Runtime.Drain.Report :=
+  Task.EAsync.ofAsync (Runtime.Drain.close d policy)
+
+private def drainGateNew : IO (Task.Sync.Channel Nat) :=
+  Task.Sync.Channel.new Nat 1
+
+private def drainGateMarker (gate : Task.Sync.Channel Nat) : Task.EAsync IO.Error Unit := do
+  let push ← Task.EAsync.ofAsync Task.Async.push
+  let _ ← monadLift (Task.Sync.Channel.trySend gate 1 push)
+  pure ()
+
+private def drainGateAwait (gate : Task.Sync.Channel Nat) : Task.EAsync IO.Error Unit := do
+  let r ← Task.EAsync.ofAsync (Task.Sync.Channel.recv gate)
+  match r with
+  | .value _ => pure ()
+  | _ => throw (IO.userError "drain gate: the marker channel closed")
+
+private def drainOfferOf {β : Type} (r : Runtime.ParkedLane.OfferResult β) (what : String) :
+    Task.EAsync IO.Error (Runtime.ParkedLane.Ticket β) :=
+  match r with
+  | .offered t => pure t
+  | _ => throw (IO.userError s!"{what}: ParkedLane offer refused")
+
+private def drainParkedWaiter (dt : Runtime.Drain.Ticket) (pt : Runtime.ParkedLane.Ticket Nat) :
+    Task.EAsync IO.Error (Except IO.Error Nat × Bool × Bool) := do
+  let r ← parkedLaneObserve (Runtime.ParkedLane.Ticket.await pt)
+  let first ← monadLift (Runtime.Drain.Ticket.settle dt)
+  let again ← monadLift (Runtime.Drain.Ticket.settle dt)
+  pure (r, first, again)
+
+/-- **DR1 — stop-accept, refusal, duplicate settlement, close wait and idempotent close.** Three tickets are
+admitted; admission stops and one further `admit` is refused; ticket 1 settles twice; `close .settle` starts
+with tickets 2 and 3 unsettled and a channel-marker fence shows it is still unresolved; the remaining tickets
+settle; close reports `.closed` and a repeated close returns the same report; a late settlement is `false`. -/
+private def drainDR1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let onCancel : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 2"
+    let t3 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR1 setup: admit 3"
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d onCancel)
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    let s1First ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let s1Again ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    -- Local spawns take the worker's LIFO slot, displacing the earlier task to the ring: spawn the gate
+    -- marker first so the close child holds the slot and its first step runs before the marker wakes us.
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync (Runtime.Drain.close d .settle))
+    drainGateAwait gate
+    let closePending ← monadLift (show IO Bool from do
+      return (← Task.Join.value? closeHandle.cell).isNone)
+    let s2First ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let s3First ← monadLift (Runtime.Drain.Ticket.settle t3)
+    let report ← Task.MonadAwait.await closeHandle
+    let report2 ← drainAwaitClose d .settle
+    let lateSettle ← monadLift (Runtime.Drain.Ticket.settle t3)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    return (s!"record:draincombinator|case=DR1" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|settle1First={parkedLaneBoolText s1First}" ++
+      s!"|settle1Again={parkedLaneBoolText s1Again}" ++
+      s!"|closeBeforeLastSettle={parkedLaneBoolText closePending}" ++
+      s!"|settle2First={parkedLaneBoolText s2First}" ++
+      s!"|settle3First={parkedLaneBoolText s3First}" ++
+      s!"|closeAgainSame={parkedLaneBoolText (report == report2)}" ++
+      s!"|lateSettle={parkedLaneBoolText lateSettle}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.run e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR1|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR2 — timeout policy completion branch.** Two tickets are admitted; `close .cancelAfter clock 10` arms
+the harness timer; both tickets settle before the clock advances; the timer is retired and the advance sees
+nothing pending, so the report is `.closed` with no cancel call. -/
+private def drainDR2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let onCancel : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR2 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR2 setup: admit 2"
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    -- The marker goes first; the close child takes the LIFO slot, so its step arms the timer before the
+    -- marker wakes the parent.
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingArmed ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let s1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let s2 ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let report ← Task.MonadAwait.await closeHandle
+    let pendingAfter ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    return (s!"record:draincombinator|case=DR2" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingArmed == 1)}" ++
+      s!"|timerPendingBefore={pendingArmed}" ++
+      s!"|timerPendingAfter={pendingAfter}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|settle1={parkedLaneBoolText s1}" ++
+      s!"|settle2={parkedLaneBoolText s2}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR2|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR3 — timeout policy cancellation branch.** Two tickets are admitted; ticket 1 settles before the
+deadline and ticket 2 is held. `close .cancelAfter clock 10` arms the harness timer, the clock advances to
+the deadline, and the held ticket's registered cancel action records its call and settles the ticket outside
+the lock, returning `true`; the report is `.timedOut` with one requested cancel and a repeat settle is
+`false`. -/
+private def drainDR3 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let t2Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let cancelSettle ← monadLift (Std.Mutex.new (none : Option Bool))
+    let onCancel1 : IO Unit := cancelCalls.atomically do modify (· + 1)
+    let onCancel2 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t2Slot with
+      | some t2 =>
+          let ok ← Runtime.Drain.Ticket.settle t2
+          parkedLaneSet cancelSettle (some ok)
+      | none => pure ()
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel1)) "DR3 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel2)) "DR3 setup: admit 2"
+    monadLift (parkedLaneSet t2Slot (some t2))
+    let s1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let report ← Task.MonadAwait.await closeHandle
+    let pendingAfter ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let repeatSettle ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let settleResult? ← monadLift (parkedLaneGet cancelSettle)
+    let cancelSettleText := match settleResult? with
+      | some true => "yes"
+      | some false => "no"
+      | none => "none"
+    return (s!"record:draincombinator|case=DR3" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|settle1Before={parkedLaneBoolText s1}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|timerPendingAfter={pendingAfter}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|cancelSettle={cancelSettleText}" ++
+      s!"|settleRepeat={parkedLaneBoolText repeatSettle}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR3|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR4 — abort path, refusal and cancel-failure accounting.** Two tickets are admitted and one further
+admit after `stopAccepting` is refused. `close .abort` requests both cancellations: one settles normally, one
+settles and then throws, which is counted in `cancelFailures` without aborting the close. The report is
+`.aborted` with both tickets settled exactly once, a repeated close returns the same report, and duplicate
+settlements are `false`. -/
+private def drainDR4 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let cancelCalls ← monadLift (Std.Mutex.new (0 : Nat))
+    let t1Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let t2Slot ← monadLift (Std.Mutex.new (none : Option Runtime.Drain.Ticket))
+    let settle1Ref ← monadLift (Std.Mutex.new true)
+    let settle2Ref ← monadLift (Std.Mutex.new true)
+    let onCancel1 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t1Slot with
+      | some t1 =>
+          let ok ← Runtime.Drain.Ticket.settle t1
+          parkedLaneSet settle1Ref ok
+      | none => pure ()
+    let onCancel2 : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      match ← parkedLaneGet t2Slot with
+      | some t2 =>
+          let ok ← Runtime.Drain.Ticket.settle t2
+          parkedLaneSet settle2Ref ok
+          throw (IO.userError "dr4-cancel-failure")
+      | none => pure ()
+    let t1 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel1)) "DR4 setup: admit 1"
+    let t2 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel2)) "DR4 setup: admit 2"
+    monadLift (parkedLaneSet t1Slot (some t1))
+    monadLift (parkedLaneSet t2Slot (some t2))
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d (pure ()))
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    let report ← drainAwaitClose d .abort
+    let report2 ← drainAwaitClose d .settle
+    let again1 ← monadLift (Runtime.Drain.Ticket.settle t1)
+    let again2 ← monadLift (Runtime.Drain.Ticket.settle t2)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let s1InCancel ← monadLift (parkedLaneGet settle1Ref)
+    let s2InCancel ← monadLift (parkedLaneGet settle2Ref)
+    return (s!"record:draincombinator|case=DR4" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|cancelSettle1={parkedLaneBoolText s1InCancel}" ++
+      s!"|cancelSettle2={parkedLaneBoolText s2InCancel}" ++
+      s!"|settleAgain1={parkedLaneBoolText again1}" ++
+      s!"|settleAgain2={parkedLaneBoolText again2}" ++
+      s!"|closeAgainSame={parkedLaneBoolText (report == report2)}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.run e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR4|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR5 — ParkedLane close-drain composition on a captured lane.** Two items are admitted through the
+Drain gate and offered to a fresh capacity-2 home; each item's waiter awaits its parked ticket and settles its
+Drain ticket once (a repeat settle is `false`); admission stops and the home closes; the captured lane runs
+both items, `Drain.close .settle` reports `.closed` with both tickets counted, and `Lane.awaitExit` reports
+`.closed` stably. -/
+private def drainDR5 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelCalls ← Std.Mutex.new (0 : Nat)
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let onCancel : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      Runtime.ParkedLane.Home.cancel h (.userError "dr5-cancel-reason")
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        pure (Runtime.ParkedLane.Step.continue out)
+    let lane ← Runtime.ParkedLane.attach h step
+    let dt10 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR5 setup: admit 10"
+    let pt10 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 10))
+      "DR5 setup: offer 10"
+    let w10 ← Task.MonadAsync.spawn (drainParkedWaiter dt10 pt10)
+    let dt20 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR5 setup: admit 20"
+    let pt20 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 20))
+      "DR5 setup: offer 20"
+    let w20 ← Task.MonadAsync.spawn (drainParkedWaiter dt20 pt20)
+    monadLift (Runtime.Drain.stopAccepting d)
+    let afterStop ← monadLift (Runtime.Drain.admit d onCancel)
+    let refused := match afterStop with
+      | .refused => true
+      | .accepted _ => false
+    monadLift (Runtime.ParkedLane.Home.close h)
+    let report ← drainAwaitClose d .settle
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let res10 ← Task.MonadAwait.await w10
+    let res20 ← Task.MonadAwait.await w20
+    let (r10, first10, again10) := res10
+    let (r20, first20, again20) := res20
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let tids := logs.map (fun r => r.2.2)
+    let ownerTid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+    let ticketVals : List Nat := [r10, r20].filterMap (fun r =>
+      match r with
+      | .ok v => some v
+      | .error _ => none)
+    let valuesMatch := ticketVals == inputs.map (fun a => a * 10 + 1) && outs == ticketVals
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let exitText := parkedLaneExitText ex1
+    let exitAgainText := parkedLaneExitText ex2
+    return (s!"record:draincombinator|case=DR5" ++
+      s!"|stopped={parkedLaneBoolText refused}" ++
+      s!"|refused={parkedLaneBoolText refused}" ++
+      s!"|acceptedAfterRefusal={report.accepted}" ++
+      s!"|itemInputs={parkedLaneNatList inputs}|itemValues={parkedLaneNatList outs}" ++
+      s!"|ticketValues={parkedLaneTicketText r10},{parkedLaneTicketText r20}" ++
+      s!"|valuesMatchInputs={parkedLaneBoolText valuesMatch}" ++
+      s!"|drainSettleFirst={parkedLaneBoolText first10},{parkedLaneBoolText first20}" ++
+      s!"|drainSettleAgain={parkedLaneBoolText again10},{parkedLaneBoolText again20}" ++
+      s!"|ownerTid={ownerTid}|stepTids={parkedLaneNatList tids}" ++
+      s!"|allStepTidsOwner={parkedLaneBoolText (tids.all (fun t => t == ownerTid))}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|exit={exitText}|exitAgain={exitAgainText}" ++
+      s!"|exitSame={parkedLaneBoolText (exitText == exitAgainText)}" ++
+      s!"|{drainReportTail report}")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok line => pure (.ok line : Except String String)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"draincombinator|case=DR5|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok line =>
+      IO.println line
+      return 0
+  | none, .error err =>
+      IO.println s!"draincombinator|case=DR5|setupError={parkedLaneField err}"
+      return 2
+
+/-- **DR6 — ParkedLane timeout composition with `Home.cancel` as the registered cancel action.** A
+capacity-2 home holds one in-flight gated step and one queued item, each with a Drain ticket whose cancel
+action is `Home.cancel h reason`. `close .cancelAfter clock 10` arms the harness timer; advancing to the
+deadline invokes the cancel action, which cancels the lane with the named reason and settles both parked
+tickets once; each item waiter settles its Drain ticket once. The report is `.timedOut` counting both
+accepted items and both requested cancels, and the lane exits `.cancelled reason`. -/
+private def drainDR6 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hooks ← Runtime.Hooks.new
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let stepLog ← Std.Mutex.new ([] : List (Nat × Nat × Nat))
+  let cancelCalls ← Std.Mutex.new (0 : Nat)
+  let step10Started ← parkedLaneNewGate
+  let step10Release ← parkedLaneNewGate
+  let reason : IO.Error := .userError "dr6-cancel-reason"
+  let program : Task.EAsync IO.Error String := do
+    let d ← monadLift (Runtime.Drain.new : IO Runtime.Drain)
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2)
+    let onCancel : IO Unit := do
+      cancelCalls.atomically do modify (· + 1)
+      Runtime.ParkedLane.Home.cancel h reason
+    let step : Task.Task Unit → Nat → Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ a => do
+        let tid ← monadLift (show IO Nat from do return (← IO.getTID).toNat)
+        let out := a * 10 + 1
+        monadLift (parkedLaneAppendLog stepLog (a, out, tid))
+        if a == 10 then
+          monadLift (IO.Promise.resolve (.ok () : Except IO.Error Unit) step10Started : BaseIO Unit)
+          let _ ← Runtime.Leaf.awaitPromiseE hooks step10Release
+          pure ()
+        else pure ()
+        pure (Runtime.ParkedLane.Step.continue out)
+    let lane ← Runtime.ParkedLane.attach h step
+    let dt10 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR6 setup: admit 10"
+    let pt10 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 10))
+      "DR6 setup: offer 10"
+    let w10 ← Task.MonadAsync.spawn (drainParkedWaiter dt10 pt10)
+    let _ ← Runtime.Leaf.awaitPromiseE hooks step10Started
+    let dt20 ← drainTicketOf (← monadLift (Runtime.Drain.admit d onCancel)) "DR6 setup: admit 20"
+    let pt20 ← drainOfferOf (← monadLift (Runtime.ParkedLane.Home.tryOffer h 20))
+      "DR6 setup: offer 20"
+    let w20 ← Task.MonadAsync.spawn (drainParkedWaiter dt20 pt20)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (Runtime.Drain.close d (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let report ← Task.MonadAwait.await closeHandle
+    let ex1 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let ex2 ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    monadLift (parkedLaneResolve step10Release)
+    let res10 ← Task.MonadAwait.await w10
+    let res20 ← Task.MonadAwait.await w20
+    let (r10, first10, again10) := res10
+    let (r20, first20, again20) := res20
+    let logs : List (Nat × Nat × Nat) ← monadLift (parkedLaneGet stepLog)
+    let inputs := logs.map (fun r => r.1)
+    let outs := logs.map (fun r => r.2.1)
+    let cancels ← monadLift (parkedLaneGet cancelCalls)
+    let exitText := parkedLaneExitText ex1
+    let exitAgainText := parkedLaneExitText ex2
+    let t10Text := parkedLaneTicketText r10
+    let t20Text := parkedLaneTicketText r20
+    let reasonPresent := exitText.contains "dr6-cancel-reason"
+    let ticketsHaveReason := t10Text.contains "dr6-cancel-reason" &&
+      t20Text.contains "dr6-cancel-reason"
+    return (s!"record:draincombinator|case=DR6" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|inFlightTicket={t10Text}|queuedTicket={t20Text}" ++
+      s!"|ticketsHaveReason={parkedLaneBoolText ticketsHaveReason}" ++
+      s!"|drainSettleFirst={parkedLaneBoolText first10},{parkedLaneBoolText first20}" ++
+      s!"|drainSettleAgain={parkedLaneBoolText again10},{parkedLaneBoolText again20}" ++
+      s!"|stepInputs={parkedLaneNatList inputs}|stepValues={parkedLaneNatList outs}" ++
+      s!"|cancelCalls={cancels}" ++
+      s!"|exit={exitText}|exitAgain={exitAgainText}" ++
+      s!"|exitSame={parkedLaneBoolText (exitText == exitAgainText)}" ++
+      s!"|reasonPresent={parkedLaneBoolText reasonPresent}" ++
+      s!"|{drainReportTail report}")
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok line => pure (.ok line : Except String String)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"draincombinator|case=DR6|setupError=carrier join: {parkedLaneField je}"
+      return 2
+  | none, .ok line =>
+      IO.println line
+      return 0
+  | none, .error err =>
+      IO.println s!"draincombinator|case=DR6|setupError={parkedLaneField err}"
+      return 2
+
+private def drainNatLogText (xs : List Nat) : String :=
+  "[" ++ String.intercalate "," (xs.map toString) ++ "]"
+
+private def drainNewTask (α : Type) : IO (Task.Task α) := do
+  let cell ← Task.Join.new (α := α)
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+private def drainFaultTag : LeanIn.Async.Service.Fault IO.Error → String
+  | .handler _ => "handler"
+  | .publish _ => "publish"
+
+/-- The DR7 handler body: request 1 answers immediately; request 2 signals its start, parks on its entry's
+stop handle, and after cancellation resumes one post-await step and returns (which the cancelled entry drops). -/
+async def drainDR7StopHandler (u : Unit) (push : Task.Item → BaseIO Unit)
+    (stop : Task.Task Unit) (heldStarted : IO.Promise (Except IO.Error Unit))
+    (heldPostSteps : Std.Mutex Nat) (payload : Nat) : Nat := do
+  if payload == 2 then
+    let _started : Unit := await (LeanIn.Async.awaitOp push (Task.Async.ofIO (parkedLaneResolve heldStarted)))
+    let _stopped : Unit := await (LeanIn.Async.awaitOp push (Task.Async.await stop))
+    let _post : Unit := await (LeanIn.Async.awaitOp push (Task.Async.ofIO (do
+      heldPostSteps.atomically do modify (· + 1))))
+    return 202
+  else
+    return 101
+
+/-- **DR7 — `Service.drainWith` timeout cancellation of a stop-aware handler beside a completed request.**
+A service accepts one fast request and one stop-aware request parked on its stop handle; after the fast answer
+publishes and the held handler is observed waiting, `drainWith (.cancelAfter clock 10)` arms the harness timer
+and the clock advances to its deadline. The timeout invokes the entry's registered `Entry.cancel`: the held
+handler resumes, returns and publishes nothing, the fast request remains published once, and the report counts
+two accepted and settled entries with one requested cancellation. -/
+private def drainDR7 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let hooks ← Runtime.Hooks.new
+  let published ← Std.Mutex.new ([] : List Nat)
+  let faults ← Std.Mutex.new ([] : List String)
+  let heldPostSteps ← Std.Mutex.new (0 : Nat)
+  let heldRetired ← Std.Mutex.new false
+  let fastPublished ← parkedLaneNewGate
+  let heldStarted ← parkedLaneNewGate
+  let heldRetiredPromise ← parkedLaneNewGate
+  let handler : LeanIn.Async.Service.Handler Nat Nat :=
+    LeanIn.Async.Service.Handler.machine fun push acc shellDone =>
+      let payload := acc.payload.payload
+      let completion : LeanIn.Async.Completion Nat :=
+        { done := fun v => do
+            shellDone.done v
+            if payload == 2 then
+              heldRetired.atomically do set true
+              parkedLaneResolve heldRetiredPromise
+          fail := fun err => shellDone.fail err }
+      drainDR7StopHandler.run () push acc.payload.stop heldStarted heldPostSteps payload completion
+  let publish : Nat → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      published.atomically do set ((← get) ++ [res])
+      if res == 101 then parkedLaneResolve fastPublished
+      pure ())
+  let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+    faults.atomically do set ((← get) ++ [drainFaultTag f])
+  let svc ← LeanIn.Async.Service.new handler publish onFault (Runtime.sharedPush e) 4
+  let program : LeanIn.Task.EAsync IO.Error String := do
+    let acceptReq (n : Nat) : LeanIn.Task.EAsync IO.Error LeanIn.Async.Service.Entry := do
+      match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.accept svc n) with
+      | .accepted entry => pure entry
+      | .full => throw (IO.userError s!"DR7 setup: accept {n} was refused as full")
+      | .closed => throw (IO.userError s!"DR7 setup: accept {n} was refused as closed")
+    let _ ← acceptReq 1
+    let _ ← acceptReq 2
+    let _ ← Runtime.Leaf.awaitPromiseE hooks fastPublished
+    let _ ← Runtime.Leaf.awaitPromiseE hooks heldStarted
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (LeanIn.Async.Service.drainWith svc
+          (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let report ← Task.MonadAwait.await closeHandle
+    let _ ← Runtime.Leaf.awaitPromiseE hooks heldRetiredPromise
+    let postSteps ← monadLift (parkedLaneGet heldPostSteps)
+    let retired ← monadLift (parkedLaneGet heldRetired)
+    let pubs ← monadLift (parkedLaneGet published)
+    let faultList ← monadLift (parkedLaneGet faults)
+    let out ← monadLift (LeanIn.Async.Service.outstanding svc)
+    return (s!"record:draincombinator|case=DR7" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|heldPostSteps={postSteps}" ++
+      s!"|heldRetired={parkedLaneBoolText retired}" ++
+      s!"|published={drainNatLogText pubs}" ++
+      s!"|outstanding={out}" ++
+      s!"|faults={faultList.length}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR7|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-- **DR8 — `Service.drainWith` with an uncancellable publication.** A service handler completes and its
+publication starts but is held at a gate; `drainWith (.cancelAfter clock 10)` arms the harness timer and the
+clock advances to its deadline. The timeout requests cancellation of the publishing entry once (the report's
+`cancelRequested` is 1, while a direct `Entry.cancel` returns `false`), but the entry stays uncancellable and
+the close remains unresolved while the publication is held. Releasing the publication gate publishes the
+answer once, settles the entry and returns the `.timedOut` report. -/
+private def drainDR8 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let hooks ← Runtime.Hooks.new
+  let published ← Std.Mutex.new ([] : List Nat)
+  let faults ← Std.Mutex.new ([] : List String)
+  let handlerCompleted ← Std.Mutex.new false
+  let pubStartedRef ← Std.Mutex.new false
+  let pubStarted ← parkedLaneNewGate
+  let pubGate ← drainNewTask Unit
+  let handler : LeanIn.Async.Service.Handler Nat Nat :=
+    LeanIn.Async.Service.Handler.machine fun _push _acc shellDone => do
+      handlerCompleted.atomically do set true
+      shellDone.done 808
+  let publish : Nat → LeanIn.Task.EAsync IO.Error Unit := fun res =>
+    LeanIn.Task.EAsync.ofAsync do
+      LeanIn.Task.Async.ofIO (do
+        parkedLaneSet pubStartedRef true
+        parkedLaneResolve pubStarted)
+      let _ ← LeanIn.Task.Async.await pubGate
+      LeanIn.Task.Async.ofIO (do
+        published.atomically do set ((← get) ++ [res]))
+  let onFault : LeanIn.Async.Service.Fault IO.Error → IO Unit := fun f =>
+    faults.atomically do set ((← get) ++ [drainFaultTag f])
+  let svc ← LeanIn.Async.Service.new handler publish onFault (Runtime.sharedPush e) 4
+  let program : LeanIn.Task.EAsync IO.Error String := do
+    let entry ← match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Async.Service.accept svc 8) with
+      | .accepted entry => pure entry
+      | .full => throw (IO.userError "DR8 setup: the accept was refused as full")
+      | .closed => throw (IO.userError "DR8 setup: the accept was refused as closed")
+    let _ ← Runtime.Leaf.awaitPromiseE hooks pubStarted
+    let handlerDone ← monadLift (parkedLaneGet handlerCompleted)
+    let started ← monadLift (parkedLaneGet pubStartedRef)
+    let gate ← monadLift (drainGateNew : IO (Task.Sync.Channel Nat))
+    let _ ← Task.MonadAsync.spawn (drainGateMarker gate)
+    let closeHandle ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync
+        (LeanIn.Async.Service.drainWith svc
+          (.cancelAfter clock (Std.Time.Millisecond.Offset.ofNat 10))))
+    drainGateAwait gate
+    let pendingBefore ← monadLift (Runtime.HarnessClock.pending hc : IO Nat)
+    let advanced ← monadLift (Runtime.HarnessClock.advance hc : IO Bool)
+    let now ← monadLift (Runtime.HarnessClock.now hc : IO Nat)
+    let closePending ← monadLift (show IO Bool from do
+      return (← Task.Join.value? closeHandle.cell).isNone)
+    let entryCancel ← monadLift (LeanIn.Async.Service.Entry.cancel svc entry)
+    let publishedBefore ← monadLift (parkedLaneGet published)
+    monadLift (Task.Join.resolve pubGate.cell (Runtime.sharedPush e) () : IO Unit)
+    let report ← Task.MonadAwait.await closeHandle
+    let pubs ← monadLift (parkedLaneGet published)
+    let out ← monadLift (LeanIn.Async.Service.outstanding svc)
+    let faultList ← monadLift (parkedLaneGet faults)
+    return (s!"record:draincombinator|case=DR8" ++
+      s!"|timerArmed={parkedLaneBoolText (pendingBefore == 1)}" ++
+      s!"|advanced={parkedLaneBoolText advanced}" ++
+      s!"|clockNow={now}" ++
+      s!"|handlerCompleted={parkedLaneBoolText handlerDone}" ++
+      s!"|pubStarted={parkedLaneBoolText started}" ++
+      s!"|closeBeforeRelease={parkedLaneBoolText closePending}" ++
+      s!"|entryCancelResult={parkedLaneBoolText entryCancel}" ++
+      s!"|publishedBeforeRelease={drainNatLogText publishedBefore}" ++
+      s!"|published={drainNatLogText pubs}" ++
+      s!"|outstanding={out}" ++
+      s!"|faults={faultList.length}" ++
+      s!"|{drainReportTail report}")
+  let result ← try
+      Runtime.runVirtual hc e program
+    catch err => pure (.error (IO.userError (toString err)))
+  match result with
+  | .ok line =>
+      IO.println line
+      return 0
+  | .error err =>
+      IO.println s!"draincombinator|case=DR8|setupError={parkedLaneField (toString err)}"
+      return 2
+
+/-! ## Group drain contract (`--drain-contract DC1|DC2|DC3|DC4`)
+
+Public-boundary observations of the report-returning group routes. DC1/DC2 run the finite shape (`p=2`,
+`count? = some 2`, `forceHandoff = true`) through the pinned and shared report routes with four loopback
+clients: two handlers enter and park, their cleanup finalizers block on a cleanup gate after the handlers return,
+clients 3 and 4 are attempted while the quota is saturated, and the route task's completion cell is read
+non-blockingly while cleanup is blocked. DC3/DC4 run the unbounded shape (`count? = none`) with three clients: A
+parks, B fails with `.userError "drain-fail"`, C is attempted after B's close, and the route waits for A. Each
+invocation prints one `record:draincontract|case=<DCn>|...` line with fixed field order; only public APIs and
+deterministic in-process loopback/promise gates are used. -/
+
+private structure DcpCounts where
+  entries : Nat := 0
+  terminals : Nat := 0
+  cleanupEntries : Nat := 0
+  cleanupCompletions : Nat := 0
+  nextRole : Nat := 0
+  aEntries : Nat := 0
+  aTerminals : Nat := 0
+  aCleanupEntries : Nat := 0
+  aCleanupCompletions : Nat := 0
+  bEntries : Nat := 0
+  unexpectedEntries : Nat := 0
+
+private def dcpRecordEntry (m : Std.Mutex DcpCounts) : IO Bool :=
+  m.atomically do
+    let c ← get
+    let n := c.entries + 1
+    set { c with entries := n }
+    return n == 2
+
+private def dcpRecordTerminal (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with terminals := c.terminals + 1 }
+
+private def dcpRecordCleanupEntry (m : Std.Mutex DcpCounts) : IO Bool :=
+  m.atomically do
+    let c ← get
+    let n := c.cleanupEntries + 1
+    set { c with cleanupEntries := n }
+    return n == 2
+
+private def dcpRecordCleanupCompletion (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with cleanupCompletions := c.cleanupCompletions + 1 }
+
+private def dcpAssignRole (m : Std.Mutex DcpCounts) : IO Nat :=
+  m.atomically do
+    let c ← get
+    let role := c.nextRole
+    set { c with nextRole := role + 1 }
+    return role
+
+private def dcpRecordAEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aEntries := c.aEntries + 1 }
+
+private def dcpRecordATerminal (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aTerminals := c.aTerminals + 1 }
+
+private def dcpRecordACleanupEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aCleanupEntries := c.aCleanupEntries + 1 }
+
+private def dcpRecordACleanupCompletion (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with aCleanupCompletions := c.aCleanupCompletions + 1 }
+
+private def dcpRecordBEntry (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with bEntries := c.bEntries + 1 }
+
+private def dcpRecordUnexpected (m : Std.Mutex DcpCounts) : IO Unit :=
+  m.atomically do
+    let c ← get
+    set { c with unexpectedEntries := c.unexpectedEntries + 1 }
+
+private def dcpSignal (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  IO.Promise.resolve (.ok () : Except IO.Error Unit) p
+
+private def dcpAwaitSignal (p : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  match ← IO.wait p.result? with
+  | some (.ok ()) => pure ()
+  | some (.error err) => throw err
+  | none => throw (IO.userError "drain-contract: signal promise was dropped")
+
+private def dcpPinnedAwaitGate (hooks : Runtime.Hooks) (p : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Pinned Unit :=
+  Runtime.Pinned.awaitShared (Runtime.Shared.ofEAsync (Runtime.Leaf.awaitPromiseE hooks p))
+
+private def dcpReplyBytes (req : ByteArray) : ByteArray :=
+  ("dc-reply:" ++ String.fromUTF8! req).toUTF8
+
+private structure DcpClientResult where
+  outcome : String
+  reply : String := ""
+  bytes : Nat := 0
+
+private def dcpClientRun (addr : Std.Net.SocketAddress) (request : String) :
+    Std.Async.Async DcpClientResult := do
+  let c ← Std.Async.TCP.Socket.Client.mk
+  let connected ← try
+      c.connect addr
+      pure true
+    catch _ => pure false
+  if !connected then
+    return { outcome := "connectRefused", reply := "", bytes := 0 }
+  try
+    c.send request.toUTF8
+  catch _ => pure ()
+  let mut acc : ByteArray := ByteArray.empty
+  let mut more := true
+  while more do
+    try
+      match ← c.recv? 4096 with
+      | none => more := false
+      | some bs =>
+        acc := acc ++ bs
+        if acc.size >= 65536 then more := false
+    catch _ => more := false
+  let outcome := if acc.size == 0 then "closedZero" else "reply"
+  return { outcome := outcome, reply := String.fromUTF8! acc, bytes := acc.size }
+
+private def dcpStartClient (addr : Std.Net.SocketAddress) (request : String) :
+    IO (_root_.Task (Except IO.Error DcpClientResult)) :=
+  IO.asTask (do
+    Std.Async.Async.block (dcpClientRun addr request)) _root_.Task.Priority.dedicated
+
+private def dcpAwaitClient (t : _root_.Task (Except IO.Error DcpClientResult)) :
+    IO DcpClientResult := do
+  match ← IO.wait t with
+  | .ok r => pure r
+  | .error err => pure { outcome := "ioError", reply := parkedLaneField (toString err), bytes := 0 }
+
+private def dcpPinnedFiniteHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (entriesReady cleanupEntriesReady handlerGate cleanupGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let body : Runtime.Pinned Unit := do
+    let req? ← Runtime.PinnedConn.recv pc 65536
+    let req := req?.getD ByteArray.empty
+    let reached ← ownerIO pc (dcpRecordEntry countsM)
+    if reached then ownerIO pc (dcpSignal entriesReady)
+    let _ ← dcpPinnedAwaitGate hooks handlerGate
+    Runtime.PinnedConn.send pc (dcpReplyBytes req)
+  let fin : Runtime.Pinned Unit := do
+    let reached ← ownerIO pc (dcpRecordCleanupEntry countsM)
+    if reached then ownerIO pc (dcpSignal cleanupEntriesReady)
+    let _ ← dcpPinnedAwaitGate hooks cleanupGate
+    ownerIO pc (dcpRecordCleanupCompletion countsM)
+  let _ ← Runtime.Pinned.finally body fin
+  ownerIO pc (dcpRecordTerminal countsM)
+
+private def dcpSharedFiniteHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (entriesReady cleanupEntriesReady handlerGate cleanupGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+  Runtime.Shared.ofEAsync <| do
+    let bodyAsync : Task.EAsync IO.Error Unit := do
+      let req? ← Runtime.Conn.recv c hooks 65536
+      let req := req?.getD ByteArray.empty
+      let reached ← monadLift (dcpRecordEntry countsM)
+      if reached then monadLift (dcpSignal entriesReady)
+      let _ ← Runtime.Leaf.awaitPromiseE hooks handlerGate
+      let _ ← Runtime.Conn.send c hooks (dcpReplyBytes req)
+      pure ()
+    let cleanupAsync : Task.Async Unit := do
+      let reached ← monadLift (dcpRecordCleanupEntry countsM)
+      if reached then monadLift (dcpSignal cleanupEntriesReady)
+      let _ ← Runtime.Leaf.awaitPromise hooks cleanupGate
+      monadLift (dcpRecordCleanupCompletion countsM)
+    let _ ← Task.Async.«finally» bodyAsync cleanupAsync
+    monadLift (dcpRecordTerminal countsM)
+    pure ()
+
+private def dcpPinnedUnboundedHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (aEntered bEntered : IO.Promise (Except IO.Error Unit))
+    (aGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let role ← ownerIO pc (dcpAssignRole countsM)
+  match role with
+  | 0 =>
+      let body : Runtime.Pinned Unit := do
+        ownerIO pc (dcpRecordAEntry countsM)
+        ownerIO pc (dcpSignal aEntered)
+        let req? ← Runtime.PinnedConn.recv pc 65536
+        let req := req?.getD ByteArray.empty
+        let _ ← dcpPinnedAwaitGate hooks aGate
+        Runtime.PinnedConn.send pc (dcpReplyBytes req)
+      let fin : Runtime.Pinned Unit := do
+        ownerIO pc (dcpRecordACleanupEntry countsM)
+        ownerIO pc (dcpRecordACleanupCompletion countsM)
+      let _ ← Runtime.Pinned.finally body fin
+      ownerIO pc (dcpRecordATerminal countsM)
+  | 1 =>
+      ownerIO pc (dcpRecordBEntry countsM)
+      ownerIO pc (dcpSignal bEntered)
+      throw (IO.userError "drain-fail")
+  | _ =>
+      ownerIO pc (dcpRecordUnexpected countsM)
+      throw (IO.userError "unexpected connection")
+
+private def dcpSharedUnboundedHandler (hooks : Runtime.Hooks) (countsM : Std.Mutex DcpCounts)
+    (aEntered bEntered : IO.Promise (Except IO.Error Unit))
+    (aGate : IO.Promise (Except IO.Error Unit)) :
+    Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+  Runtime.Shared.ofEAsync <| do
+    let role ← monadLift (dcpAssignRole countsM)
+    match role with
+    | 0 =>
+        let bodyAsync : Task.EAsync IO.Error Unit := do
+          monadLift (dcpRecordAEntry countsM)
+          monadLift (dcpSignal aEntered)
+          let req? ← Runtime.Conn.recv c hooks 65536
+          let req := req?.getD ByteArray.empty
+          let _ ← Runtime.Leaf.awaitPromiseE hooks aGate
+          let _ ← Runtime.Conn.send c hooks (dcpReplyBytes req)
+          pure ()
+        let cleanupAsync : Task.Async Unit := do
+          monadLift (dcpRecordACleanupEntry countsM)
+          monadLift (dcpRecordACleanupCompletion countsM)
+        let _ ← Task.Async.«finally» bodyAsync cleanupAsync
+        monadLift (dcpRecordATerminal countsM)
+        pure ()
+    | 1 =>
+        monadLift (dcpRecordBEntry countsM)
+        monadLift (dcpSignal bEntered)
+        throw (IO.userError "drain-fail")
+    | _ =>
+        monadLift (dcpRecordUnexpected countsM)
+        throw (IO.userError "unexpected connection")
+
+private structure DcpRouteResult where
+  carriers : Nat := 0
+  outcome : Except IO.Error Unit := .ok ()
+  report : Option Runtime.Drain.Report := none
+  outer : String := "raised"
+  outerText : String := "-"
+
+private def dcpStartRoute {cap : Nat}
+    (routeCell : Task.Join Unit)
+    (announced : IO.Promise (Except IO.Error Std.Net.SocketAddress))
+    (run : (Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit) →
+      IO (Runtime.Carriers cap × Except IO.Error Unit × Runtime.Drain.Report)) :
+    IO (_root_.Task (Except IO.Error
+      (Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report)))) :=
+  IO.asTask (do
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      IO.Promise.resolve (.ok addr : Except IO.Error Std.Net.SocketAddress) announced
+    let res : Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report) ←
+      try
+        let (carriers, outcome, report) ← run announce
+        pure (.ok (carriers.count, outcome, report))
+      catch err =>
+        pure (.error (toString err))
+    let _ ← Task.Join.resolveFirst routeCell (fun _ => (pure () : BaseIO Unit)) ()
+    pure res) _root_.Task.Priority.dedicated
+
+private def dcpAwaitAnnounced (p : IO.Promise (Except IO.Error Std.Net.SocketAddress)) :
+    IO Std.Net.SocketAddress := do
+  match ← IO.wait p.result? with
+  | some (.ok addr) => pure addr
+  | some (.error err) => throw err
+  | none => throw (IO.userError "drain-contract: announce promise was dropped")
+
+private def dcpRouteResultOf
+    (res : Except IO.Error (Except String (Nat × Except IO.Error Unit × Runtime.Drain.Report))) :
+    DcpRouteResult :=
+  match res with
+  | .ok (.ok (n, outcome, report)) =>
+      { carriers := n, outcome := outcome, report := some report, outer := "returned", outerText := "-" }
+  | .ok (.error msg) =>
+      { outer := "raised", outerText := parkedLaneField msg }
+  | .error err =>
+      { outer := "raised", outerText := parkedLaneField (toString err) }
+
+private def dcpErrorText (e : IO.Error) : String :=
+  match e with
+  | .userError msg => parkedLaneField msg
+  | other => parkedLaneField (toString other)
+
+private def dcpOutcomeKind : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error _ => "error"
+
+private def dcpOutcomeText : Except IO.Error Unit → String
+  | .ok () => "-"
+  | .error err => dcpErrorText err
+
+private def dcpFallbackReport : Runtime.Drain.Report :=
+  { kind := .closed, accepted := 0, settled := 0, cancelRequested := 0, cancelFailures := 0 }
+
+private def dcpRefusedOk (c : DcpClientResult) : Bool :=
+  c.bytes == 0 && (c.outcome == "closedZero" || c.outcome == "connectRefused")
+
+private def dcpFiniteRecord (caseId : String) (counts afterRefused whileCleanup : DcpCounts)
+    (routePending : Bool) (routeRes : DcpRouteResult)
+    (c1 c2 c3 c4 : DcpClientResult) : String :=
+  let report := routeRes.report.getD dcpFallbackReport
+  let refusedCount := (if dcpRefusedOk c3 then 1 else 0) + (if dcpRefusedOk c4 then 1 else 0)
+  let servedCount := (if c1.outcome == "reply" then 1 else 0) + (if c2.outcome == "reply" then 1 else 0)
+  ("record:draincontract|case=" ++ caseId ++
+   s!"|bodyEntries={counts.entries}|bodyTerminals={counts.terminals}" ++
+   s!"|cleanupEntries={counts.cleanupEntries}|cleanupCompletions={counts.cleanupCompletions}" ++
+   s!"|entriesAfterRefused={afterRefused.entries}" ++
+   s!"|cleanupEntriesWhileBlocked={whileCleanup.cleanupEntries}" ++
+   s!"|cleanupCompletionsWhileBlocked={whileCleanup.cleanupCompletions}" ++
+   s!"|routePendingBeforeCleanupRelease={parkedLaneBoolText routePending}" ++
+   s!"|routeReturned={parkedLaneBoolText (routeRes.outer == "returned")}" ++
+   s!"|servedClients={servedCount}" ++
+   s!"|client1Outcome={c1.outcome}|client1Bytes={c1.bytes}|client1Reply={parkedLaneField c1.reply}" ++
+   s!"|client2Outcome={c2.outcome}|client2Bytes={c2.bytes}|client2Reply={parkedLaneField c2.reply}" ++
+   s!"|refusedClients={refusedCount}" ++
+   s!"|client3Outcome={c3.outcome}|client3Bytes={c3.bytes}" ++
+   s!"|client4Outcome={c4.outcome}|client4Bytes={c4.bytes}" ++
+   s!"|carriers={routeRes.carriers}" ++
+   s!"|outer={routeRes.outer}|outerText={routeRes.outerText}" ++
+   s!"|inner={dcpOutcomeKind routeRes.outcome}|innerText={dcpOutcomeText routeRes.outcome}" ++
+   s!"|{drainReportTail report}")
+
+private def dcpUnboundedRecord (caseId : String) (counts : DcpCounts)
+    (routePending : Bool) (routeRes : DcpRouteResult)
+    (cA cB cC : DcpClientResult) (bClosedBeforeC : Bool) : String :=
+  let report := routeRes.report.getD dcpFallbackReport
+  let refusedCount := if dcpRefusedOk cC then 1 else 0
+  ("record:draincontract|case=" ++ caseId ++
+   s!"|aEntries={counts.aEntries}|aTerminals={counts.aTerminals}" ++
+   s!"|aCleanupEntries={counts.aCleanupEntries}|aCleanupCompletions={counts.aCleanupCompletions}" ++
+   s!"|bEntries={counts.bEntries}|unexpectedEntries={counts.unexpectedEntries}" ++
+   s!"|routePendingWhileParked={parkedLaneBoolText routePending}" ++
+   s!"|routeReturned={parkedLaneBoolText (routeRes.outer == "returned")}" ++
+   s!"|bClosedBeforeC={parkedLaneBoolText bClosedBeforeC}" ++
+   s!"|clientAOutcome={cA.outcome}|clientABytes={cA.bytes}|clientAReply={parkedLaneField cA.reply}" ++
+   s!"|clientBOutcome={cB.outcome}|clientBBytes={cB.bytes}" ++
+   s!"|clientCOutcome={cC.outcome}|clientCBytes={cC.bytes}" ++
+   s!"|refusedClients={refusedCount}" ++
+   s!"|carriers={routeRes.carriers}" ++
+   s!"|outer={routeRes.outer}|outerText={routeRes.outerText}" ++
+   s!"|inner={dcpOutcomeKind routeRes.outcome}|innerText={dcpOutcomeText routeRes.outcome}" ++
+   s!"|{drainReportTail report}")
+
+private def dcpRunMode (caseId : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch err =>
+    IO.println s!"draincontract|case={caseId}|setupError={parkedLaneField (toString err)}"
+    return 2
+
+private def drainContractDC1 : IO UInt32 := dcpRunMode "DC1" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let handlerGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let entriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupEntriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpPinnedFiniteHandler hooks countsM entriesReady cleanupEntriesReady handlerGate cleanupGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersWithReport e hooks 2 (Runtime.loopback 0) (some 2) true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let client1 ← dcpStartClient addr "dc1-request-one"
+  let client2 ← dcpStartClient addr "dc1-request-two"
+  dcpAwaitSignal entriesReady
+  let client3 ← dcpStartClient addr "dc1-request-refused-three"
+  let client4 ← dcpStartClient addr "dc1-request-refused-four"
+  let c3 ← dcpAwaitClient client3
+  let c4 ← dcpAwaitClient client4
+  let afterRefused ← parkedLaneGet countsM
+  dcpSignal handlerGate
+  dcpAwaitSignal cleanupEntriesReady
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  let whileCleanup ← parkedLaneGet countsM
+  dcpSignal cleanupGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let c1 ← dcpAwaitClient client1
+  let c2 ← dcpAwaitClient client2
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpFiniteRecord "DC1" counts afterRefused whileCleanup routePending routeRes c1 c2 c3 c4)
+  return 0
+
+private def drainContractDC2 : IO UInt32 := dcpRunMode "DC2" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let handlerGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let entriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let cleanupEntriesReady ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpSharedFiniteHandler hooks countsM entriesReady cleanupEntriesReady handlerGate cleanupGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersSharedWithReport e hooks 2 (Runtime.loopback 0) (some 2) true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let client1 ← dcpStartClient addr "dc2-request-one"
+  let client2 ← dcpStartClient addr "dc2-request-two"
+  dcpAwaitSignal entriesReady
+  let client3 ← dcpStartClient addr "dc2-request-refused-three"
+  let client4 ← dcpStartClient addr "dc2-request-refused-four"
+  let c3 ← dcpAwaitClient client3
+  let c4 ← dcpAwaitClient client4
+  let afterRefused ← parkedLaneGet countsM
+  dcpSignal handlerGate
+  dcpAwaitSignal cleanupEntriesReady
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  let whileCleanup ← parkedLaneGet countsM
+  dcpSignal cleanupGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let c1 ← dcpAwaitClient client1
+  let c2 ← dcpAwaitClient client2
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpFiniteRecord "DC2" counts afterRefused whileCleanup routePending routeRes c1 c2 c3 c4)
+  return 0
+
+private def drainContractDC3 : IO UInt32 := dcpRunMode "DC3" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let aEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let bEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let aGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpPinnedUnboundedHandler hooks countsM aEntered bEntered aGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersWithReport e hooks 2 (Runtime.loopback 0) none true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let clientA ← dcpStartClient addr "dc3-request-a"
+  dcpAwaitSignal aEntered
+  let clientB ← dcpStartClient addr "dc3-request-b"
+  dcpAwaitSignal bEntered
+  let cB ← dcpAwaitClient clientB
+  let clientC ← dcpStartClient addr "dc3-request-c"
+  let cC ← dcpAwaitClient clientC
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  dcpSignal aGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let cA ← dcpAwaitClient clientA
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpUnboundedRecord "DC3" counts routePending routeRes cA cB cC true)
+  return 0
+
+private def drainContractDC4 : IO UInt32 := dcpRunMode "DC4" do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let countsM ← Std.Mutex.new ({} : DcpCounts)
+  let aEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let bEntered ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let aGate ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let routeCell ← (Task.Join.new : IO (Task.Join Unit))
+  let body := dcpSharedUnboundedHandler hooks countsM aEntered bEntered aGate
+  let routeTask ← dcpStartRoute routeCell announced
+    (fun announce => Runtime.serveGroupCarriersSharedWithReport e hooks 2 (Runtime.loopback 0) none true announce body)
+  let addr ← dcpAwaitAnnounced announced
+  let clientA ← dcpStartClient addr "dc4-request-a"
+  dcpAwaitSignal aEntered
+  let clientB ← dcpStartClient addr "dc4-request-b"
+  dcpAwaitSignal bEntered
+  let cB ← dcpAwaitClient clientB
+  let clientC ← dcpStartClient addr "dc4-request-c"
+  let cC ← dcpAwaitClient clientC
+  let routeCellValue ← Task.Join.value? routeCell
+  let routePending := routeCellValue.isNone
+  dcpSignal aGate
+  let routeRes := dcpRouteResultOf (← IO.wait routeTask)
+  let cA ← dcpAwaitClient clientA
+  let counts ← parkedLaneGet countsM
+  IO.println (dcpUnboundedRecord "DC4" counts routePending routeRes cA cB cC true)
+  return 0
+
+/-! ## Native select contract (`--select-contract SL1|SL2|SL3|SL4|SL5`) -/
+
+private def selectContractBool (b : Bool) : String := if b then "yes" else "no"
+
+private def selectContractEsc (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def selectContractOptNat : Option Nat → String
+  | some n => s!"some:{n}"
+  | none => "none"
+
+private inductive SelectBytesOutcome where
+  | read (bytes : ByteArray)
+  | wake (n : Nat)
+  | idle
+
+private def selectBytesTag : SelectBytesOutcome → String
+  | .read _ => "read"
+  | .wake _ => "wake"
+  | .idle => "idle"
+
+private def selectBytesHex (bytes : ByteArray) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out := ""
+  for b in bytes.toList do
+    out := (out.push digits[(b.toNat / 16)]!).push digits[(b.toNat % 16)]!
+  return out
+
+private def selectBytesValue : SelectBytesOutcome → String
+  | .read b => selectBytesHex b
+  | .wake n => toString n
+  | .idle => "idle"
+
+private inductive SelectNatOutcome where
+  | read (n : Nat)
+  | wake (n : Nat)
+  | idle
+  | cell (n : Nat)
+
+private def selectNatTag : SelectNatOutcome → String
+  | .read _ => "read"
+  | .wake _ => "wake"
+  | .idle => "idle"
+  | .cell _ => "cell"
+
+private def selectNatValue : SelectNatOutcome → String
+  | .read n => toString n
+  | .wake n => toString n
+  | .idle => "idle"
+  | .cell n => toString n
+
+/-- Await a Join cell through its public value?/onReady operations. -/
+private def selectAwaitJoin {α : Type} (cell : Task.Join α) : Task.Async α :=
+  ⟨fun k ctx => do
+    match ← Task.Join.value? cell with
+    | some v => k v ctx
+    | none => Task.Join.onReady cell ctx k⟩
+
+/-- **SL1 — three-arm heterogeneous select.** Already-ready later wake arm wins by list order, a
+parked select wakes on the wake cell, and a parked select wins on the harness timer arm; each
+continuation records the losing waiter counts and timer pending at its entry. -/
+private def selectContractSL1 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let readA ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeA ← monadLift (Task.Join.resolved (α := Nat) 7)
+    let outA ← Runtime.select
+      (Runtime.SelectArm.cell readA (fun b => SelectBytesOutcome.read b))
+      [ Runtime.SelectArm.cell wakeA (fun n => SelectBytesOutcome.wake n),
+        Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+    let readAWaiters ← monadLift (Task.Join.waiterCount readA)
+    let pendingA ← monadLift (Runtime.HarnessClock.pending hc)
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childB ← Task.Async.spawn (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readB (fun b => SelectBytesOutcome.read b))
+        [ Runtime.SelectArm.cell wakeB (fun n => SelectBytesOutcome.wake n),
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readB)
+      let ww ← monadLift (Task.Join.waiterCount wakeB)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateB
+    let preBRead ← monadLift (Task.Join.waiterCount readB)
+    let preBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let preBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let pushB ← Task.Async.push
+    monadLift (Task.Join.resolve wakeB pushB 42)
+    let (outB, rwB, wwB, pendB) ← Task.Async.await childB
+
+    let readC ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeC ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateC ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childC ← Task.Async.spawn (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateC childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readC (fun b => SelectBytesOutcome.read b))
+        [ Runtime.SelectArm.cell wakeC (fun n => SelectBytesOutcome.wake n),
+          Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readC)
+      let ww ← monadLift (Task.Join.waiterCount wakeC)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateC
+    let preCRead ← monadLift (Task.Join.waiterCount readC)
+    let preCWake ← monadLift (Task.Join.waiterCount wakeC)
+    let preCPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let advC ← monadLift (Runtime.HarnessClock.advance hc)
+    let (outC, rwC, wwC, pendC) ← Task.Async.await childC
+    let record :=
+      s!"record:selectcontract|case=SL1" ++
+      s!"|readyTag={selectBytesTag outA}|readyValue={selectBytesValue outA}" ++
+      s!"|readyReadWaiters={readAWaiters}|readyPending={pendingA}" ++
+      s!"|parkedPreReadWaiters={preBRead}|parkedPreWakeWaiters={preBWake}|parkedPrePending={preBPend}" ++
+      s!"|parkedTag={selectBytesTag outB}|parkedValue={selectBytesValue outB}" ++
+      s!"|parkedReadWaiters={rwB}|parkedWakeWaiters={wwB}|parkedPending={pendB}" ++
+      s!"|timerPreReadWaiters={preCRead}|timerPreWakeWaiters={preCWake}|timerPrePending={preCPend}" ++
+      s!"|timerAdvance={selectContractBool advC}" ++
+      s!"|timerTag={selectBytesTag outC}|timerValue={selectBytesValue outC}" ++
+      s!"|timerReadWaiters={rwC}|timerWakeWaiters={wwC}|timerPending={pendC}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL1|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL2 — timer-as-effect winner and loser retirement.** A parked timer arm wins on harness
+advance; a cell winner retires the timer wheel entry synchronously so `HarnessClock.pending` is
+zero at the continuation checkpoint and a later advance finds nothing to fire. -/
+private def selectContractSL2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let cellA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateA ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let childA ← Task.Async.spawn (show Task.Async (SelectNatOutcome × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateA childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell cellA SelectNatOutcome.cell)
+        [ Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let cw ← monadLift (Task.Join.waiterCount cellA)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      pure (out, cw, pend))
+    let _ ← selectAwaitJoin gateA
+    let prePendA ← monadLift (Runtime.HarnessClock.pending hc)
+    let preCwA ← monadLift (Task.Join.waiterCount cellA)
+    let advA ← monadLift (Runtime.HarnessClock.advance hc)
+    let (outA, cwA, pendA) ← Task.Async.await childA
+    let postPendA ← monadLift (Runtime.HarnessClock.pending hc)
+
+    let cellB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let idleCont ← Std.Mutex.new (0 : Nat)
+    let childB ← Task.Async.spawn (show Task.Async (SelectNatOutcome × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell cellB SelectNatOutcome.cell)
+        [ Runtime.SelectArm.timer clock (5 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let cw ← monadLift (Task.Join.waiterCount cellB)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      monadLift (match out with
+        | .idle => show IO Unit from idleCont.atomically do set ((← get) + 1)
+        | _ => pure ())
+      pure (out, cw, pend))
+    let _ ← selectAwaitJoin gateB
+    let prePendB ← monadLift (Runtime.HarnessClock.pending hc)
+    let preCwB ← monadLift (Task.Join.waiterCount cellB)
+    let pushB ← Task.Async.push
+    monadLift (Task.Join.resolve cellB pushB 11)
+    let (outB, cwB, pendB) ← Task.Async.await childB
+    let lateAdv ← monadLift (Runtime.HarnessClock.advance hc)
+    let idleLater ← monadLift (show IO Nat from idleCont.atomically do get)
+    let latePend ← monadLift (Runtime.HarnessClock.pending hc)
+    let record :=
+      s!"record:selectcontract|case=SL2" ++
+      s!"|timerPrePending={prePendA}|timerPreCellWaiters={preCwA}" ++
+      s!"|timerAdvance={selectContractBool advA}" ++
+      s!"|timerTag={selectNatTag outA}|timerValue={selectNatValue outA}" ++
+      s!"|timerPostCellWaiters={cwA}|timerPostPending={pendA}|timerPostAdvancePending={postPendA}" ++
+      s!"|cellPrePending={prePendB}|cellPreCellWaiters={preCwB}" ++
+      s!"|cellTag={selectNatTag outB}|cellValue={selectNatValue outB}" ++
+      s!"|cellPostCellWaiters={cwB}|cellPostPending={pendB}" ++
+      s!"|cellLateAdvance={selectContractBool lateAdv}" ++
+      s!"|cellIdleContinuations={idleLater}|cellLatePending={latePend}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL2|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL3 — atomic loser retirement and cancellation withdrawal.** A read winner withdraws both
+awaiting cell registrations and the timer before its continuation; a cancelled selecting task
+withdraws the same registrations and runs no continuation. -/
+private def selectContractSL3 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let readA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeA ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateA ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let contA ← Std.Mutex.new (0 : Nat)
+    let childA ← Task.Async.spawn
+        (show Task.Async (SelectNatOutcome × Nat × Nat × Nat) from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateA childPush ())
+      let out ← Runtime.select
+        (Runtime.SelectArm.cell readA SelectNatOutcome.read)
+        [ Runtime.SelectArm.cell wakeA SelectNatOutcome.wake,
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      let rw ← monadLift (Task.Join.waiterCount readA)
+      let ww ← monadLift (Task.Join.waiterCount wakeA)
+      let pend ← monadLift (Runtime.HarnessClock.pending hc)
+      monadLift (show IO Unit from contA.atomically do set ((← get) + 1))
+      pure (out, rw, ww, pend))
+    let _ ← selectAwaitJoin gateA
+    let preARead ← monadLift (Task.Join.waiterCount readA)
+    let preAWake ← monadLift (Task.Join.waiterCount wakeA)
+    let preAPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let push ← Task.Async.push
+    monadLift (Task.Join.resolve readA push 17)
+    let (outA, rwA, wwA, pendA) ← Task.Async.await childA
+    monadLift (Task.Join.resolve wakeA push 23)
+    let wakeValue ← monadLift (Task.Join.value? wakeA)
+    let flushGate ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let flushChild ← Task.Async.spawn (show Task.Async Unit from do
+      let flushPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst flushGate flushPush ())
+      pure ())
+    let _ ← selectAwaitJoin flushGate
+    let _ ← Task.Async.await flushChild
+    let contTotal ← monadLift (show IO Nat from contA.atomically do get)
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let gateB ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let contB ← Std.Mutex.new (0 : Nat)
+    let childB ← Task.Async.spawn (show Task.Async Unit from do
+      let childPush ← Task.Async.push
+      monadLift (Task.Join.resolveFirst gateB childPush ())
+      let _ ← Runtime.select
+        (Runtime.SelectArm.cell readB SelectNatOutcome.read)
+        [ Runtime.SelectArm.cell wakeB SelectNatOutcome.wake,
+          Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ]
+      monadLift (show IO Unit from contB.atomically do set ((← get) + 1))
+      pure ())
+    let _ ← selectAwaitJoin gateB
+    let preBRead ← monadLift (Task.Join.waiterCount readB)
+    let preBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let preBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    monadLift (Task.Task.cancel childB push ())
+    let _ ← Task.Async.await childB
+    let postBRead ← monadLift (Task.Join.waiterCount readB)
+    let postBWake ← monadLift (Task.Join.waiterCount wakeB)
+    let postBPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let contBTotal ← monadLift (show IO Nat from contB.atomically do get)
+    let record :=
+      s!"record:selectcontract|case=SL3" ++
+      s!"|readWinPreReadWaiters={preARead}|readWinPreWakeWaiters={preAWake}" ++
+      s!"|readWinPrePending={preAPend}" ++
+      s!"|readWinTag={selectNatTag outA}|readWinValue={selectNatValue outA}" ++
+      s!"|readWinReadWaiters={rwA}|readWinWakeWaiters={wwA}|readWinPending={pendA}" ++
+      s!"|readWinContinuations={contTotal}" ++
+      s!"|readWinWakeValue={selectContractOptNat wakeValue}" ++
+      s!"|cancelPreReadWaiters={preBRead}|cancelPreWakeWaiters={preBWake}" ++
+      s!"|cancelPrePending={preBPend}" ++
+      s!"|cancelReadWaiters={postBRead}|cancelWakeWaiters={postBWake}" ++
+      s!"|cancelPending={postBPend}|cancelContinuations={contBTotal}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL3|setupError={selectContractEsc err}"
+      return 2
+
+/-- **SL4 — homogeneous select-cancels-nothing and producer non-cancellation.** `Task.select`
+returns the resolved second handle and leaves the first awaitable with its later value; the new
+select withdraws its read registration on wake win and leaves the read cell's value available. -/
+private def selectContractSL4 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : Task.Async String := do
+    let cell1 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let cell2 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let tok1 ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let tok2 ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let h1 : Task.Task Nat := ⟨cell1, tok1⟩
+    let h2 : Task.Task Nat := ⟨cell2, tok2⟩
+    let push ← Task.Async.push
+    monadLift (Task.Join.resolve cell2 push 20)
+    let winner ← Task.select h1 [h2]
+    let homIndex := winner.1
+    let homValue := winner.2
+    monadLift (Task.Join.resolve cell1 push 10)
+    let homLoserValue ← Task.Async.await h1
+
+    let readB ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let wakeB ← monadLift (Task.Join.resolved (α := Nat) 7)
+    let outB ← Runtime.select
+      (Runtime.SelectArm.cell readB SelectNatOutcome.read)
+      [ Runtime.SelectArm.cell wakeB SelectNatOutcome.wake ]
+    let readBWaiters ← monadLift (Task.Join.waiterCount readB)
+    monadLift (Task.Join.resolve readB push 17)
+    let readBValue ← monadLift (Task.Join.value? readB)
+    let tokB ← monadLift (Task.Cancel.new : IO Task.Cancel)
+    let hB : Task.Task Nat := ⟨readB, tokB⟩
+    let newReadAwait ← Task.Async.await hB
+    let record :=
+      s!"record:selectcontract|case=SL4" ++
+      s!"|homIndex={homIndex}|homValue={homValue}|homLoserValue={homLoserValue}" ++
+      s!"|newTag={selectNatTag outB}|newValue={selectNatValue outB}" ++
+      s!"|newReadWaiters={readBWaiters}" ++
+      s!"|newReadValue={selectContractOptNat readBValue}|newReadAwait={newReadAwait}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:selectcontract|case=SL4|setupError={selectContractEsc err}"
+      return 2
+
+private structure SelectCtrlObs where
+  found : Bool := false
+  rounds : Nat := 0
+  prePending : Nat := 0
+  preRead : Nat := 0
+  preWake : Nat := 0
+  advance : Bool := false
+  afterPending : Nat := 0
+
+private structure SelectStepCheck where
+  outcome : Option SelectNatOutcome := none
+  readWaiters : Nat := 0
+  wakeWaiters : Nat := 0
+  pending : Nat := 0
+
+/-- Bounded parked fence for SL5: poll the public timer pending count and both cell waiter
+counts until the three-arm select is parked with its timer armed. The bound turns a stall into a
+setup error; no clock is read and no sleep is taken. -/
+private def selectPollParked (hc : Runtime.HarnessClock) (readCell wakeCell : Task.Join Nat) :
+    IO (Bool × Nat × Nat × Nat × Nat) := do
+  let mut rounds := 0
+  while rounds < 2000000 do
+    let p ← Runtime.HarnessClock.pending hc
+    let rw ← Task.Join.waiterCount readCell
+    let ww ← Task.Join.waiterCount wakeCell
+    if p == 1 && rw == 1 && ww == 1 then
+      return (true, rounds + 1, p, rw, ww)
+    rounds := rounds + 1
+  let p ← Runtime.HarnessClock.pending hc
+  let rw ← Task.Join.waiterCount readCell
+  let ww ← Task.Join.waiterCount wakeCell
+  return (false, rounds, p, rw, ww)
+
+/-- **SL5 — ParkedLane step three-arm select and idle reaping.** An attached step selects over a
+read cell, a wake cell and a harness timer; a controller actor on worker 1 observes the parked
+fence, advances the clock, and the idle winner's continuation sees both waiters and timer pending
+withdrawn before the ticket and lane exit deliver `900`. -/
+private def selectContractSL5 : IO UInt32 := do
+  let e ← Runtime.Executor.newMetered 256 2
+  let carriers ← Runtime.startCarriersFrom e 1 1
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let readCell ← (Task.Join.new : IO (Task.Join Nat))
+  let wakeCell ← (Task.Join.new : IO (Task.Join Nat))
+  let checkCell ← Std.Mutex.new ({} : SelectStepCheck)
+  let ctrlCell ← Std.Mutex.new ({} : SelectCtrlObs)
+  let line ← IO.mkRef ""
+  let controller : Task.Async Unit := do
+    let (found, rounds, preP, preRw, preWw) ← Task.Async.ofIO (selectPollParked hc readCell wakeCell)
+    let adv ← Task.Async.ofIO (if found then Runtime.HarnessClock.advance hc else pure false)
+    let afterP ← Task.Async.ofIO (Runtime.HarnessClock.pending hc)
+    monadLift (show IO Unit from ctrlCell.atomically do
+      set ({ found := found, rounds := rounds, prePending := preP, preRead := preRw,
+             preWake := preWw, advance := adv, afterPending := afterP } : SelectCtrlObs))
+  let program : Task.EAsync IO.Error Unit := do
+    let h ← monadLift (Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 1)
+    let step : Task.Task Unit → Nat →
+        Task.EAsync IO.Error (Runtime.ParkedLane.Step Nat Nat) :=
+      fun _ _ => do
+        let out ← Task.EAsync.ofAsync (Runtime.select
+          (Runtime.SelectArm.cell readCell SelectNatOutcome.read)
+          [ Runtime.SelectArm.cell wakeCell SelectNatOutcome.wake,
+            Runtime.SelectArm.timer clock (10 : Std.Time.Millisecond.Offset) SelectNatOutcome.idle ])
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let ww ← monadLift (Task.Join.waiterCount wakeCell)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        monadLift (show IO Unit from checkCell.atomically do
+          set (({ outcome := some out, readWaiters := rw, wakeWaiters := ww, pending := pend } :
+            SelectStepCheck)))
+        match out with
+        | .idle => return Runtime.ParkedLane.Step.exit 900 900
+        | .read n => return Runtime.ParkedLane.Step.continue n
+        | .wake n => return Runtime.ParkedLane.Step.continue n
+        | .cell n => return Runtime.ParkedLane.Step.continue n
+    let lane ← Runtime.ParkedLane.attach h step
+    let offered ← Task.EAsync.ofAsync (Runtime.ParkedLane.Home.offer h 1)
+    let ticket ← parkedLaneRequireOffered offered "SL5 setup: offer 1"
+    let ctrlHandle ← monadLift (parkedLaneStartOn e 1 controller)
+    let _ ← Task.EAsync.ofAsync (Task.Async.await ctrlHandle)
+    let ctrlNow ← monadLift (show IO SelectCtrlObs from ctrlCell.atomically do get)
+    unless ctrlNow.found do
+      throw (IO.userError
+        s!"SL5 setup: no parked three-arm select within {ctrlNow.rounds} rounds")
+    let ticketValue ← Runtime.ParkedLane.Ticket.await ticket
+    let exitValue ← Task.EAsync.ofAsync (Runtime.ParkedLane.Lane.awaitExit lane)
+    let finalRead ← monadLift (Task.Join.waiterCount readCell)
+    let finalWake ← monadLift (Task.Join.waiterCount wakeCell)
+    let finalPending ← monadLift (Runtime.HarnessClock.pending hc)
+    let check ← monadLift (show IO SelectStepCheck from checkCell.atomically do get)
+    let winnerTag := match check.outcome with
+      | some o => selectNatTag o
+      | none => "missing"
+    let winnerValue := match check.outcome with
+      | some o => selectNatValue o
+      | none => "missing"
+    let record :=
+      s!"record:selectcontract|case=SL5" ++
+      s!"|prePending={ctrlNow.prePending}|preReadWaiters={ctrlNow.preRead}" ++
+      s!"|preWakeWaiters={ctrlNow.preWake}" ++
+      s!"|fenceFound={selectContractBool ctrlNow.found}|fenceRounds={ctrlNow.rounds}" ++
+      s!"|advance={selectContractBool ctrlNow.advance}" ++
+      s!"|postAdvancePending={ctrlNow.afterPending}" ++
+      s!"|checkpointWinner={winnerTag}|checkpointValue={winnerValue}" ++
+      s!"|checkpointReadWaiters={check.readWaiters}|checkpointWakeWaiters={check.wakeWaiters}" ++
+      s!"|checkpointPending={check.pending}" ++
+      s!"|ticket={ticketValue}|exit={parkedLaneExitText exitValue}" ++
+      s!"|finalReadWaiters={finalRead}|finalWakeWaiters={finalWake}|finalPending={finalPending}"
+    monadLift (show IO Unit from line.set record)
+  let outcome ← try
+      match ← Runtime.runFresh e program with
+      | .ok () => pure (.ok () : Except String Unit)
+      | .error err => pure (.error (toString err))
+    catch err => pure (.error (toString err))
+  let mut joinErr? : Option String := none
+  try
+    carriers.stop
+    carriers.join
+  catch err => joinErr? := some (toString err)
+  match joinErr?, outcome with
+  | some je, _ =>
+      IO.println s!"record:selectcontract|case=SL5|setupError={selectContractEsc je}"
+      return 2
+  | none, .ok () =>
+      IO.println (← line.get)
+      return 0
+  | none, .error err =>
+      IO.println s!"record:selectcontract|case=SL5|setupError={selectContractEsc err}"
+      return 2
+
+/-! ## Persistent-read probe (`--persistent-read-probe PR1|PR2`) -/
+
+/-- Live payload count read from the public `Join.value?` observable: 0 when unresolved, 1 when
+resolved. -/
+private def persistentReadLive {α : Type} (cell : Task.Join α) : IO Nat := do
+  match ← Task.Join.value? cell with
+  | some _ => pure 1
+  | none => pure 0
+
+/-- A select outcome rendered as `tag:value` for the repeated-cycle winner sequence. -/
+private def persistentReadWinner : SelectBytesOutcome → String
+  | .read b => s!"read:{selectBytesHex b}"
+  | .wake n => s!"wake:{n}"
+  | .idle => "idle"
+
+/-- **PR1 — pre-resolution quiescent checkpoint.** One persistent read cell stays unresolved while a
+child select parks on read, wake and harness timer arms; checkpoint A records one read waiter, zero
+live payloads, zero read deliveries and one pending timer (affirmative controls); resolving the wake
+cell makes the child's continuation checkpoint record the read waiter retired, the timer retired at
+zero pending, and the wake winner; resolving the read cell once makes a final single-arm select
+return the exact payload with one read delivery and one live payload. -/
+private def persistentReadPR1 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload : ByteArray := "pr1-persistent-read-payload".toUTF8
+  let wakeNum : Nat := 11
+  let program : Task.Async String := do
+    let readCell ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let wakeCell ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let entered ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let ledger ← monadLift (Std.Mutex.new (0 : Nat))
+    let bumpIfRead (out : SelectBytesOutcome) : IO Unit :=
+      match out with
+      | .read _ => ledger.atomically do set ((← get) + 1)
+      | _ => pure ()
+    let child ← Task.Async.spawn
+      (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat × Nat) from do
+        let childPush ← Task.Async.push
+        monadLift (Task.Join.resolveFirst entered childPush ())
+        let out ← Runtime.select
+          (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+          [ Runtime.SelectArm.cell wakeCell (fun n => SelectBytesOutcome.wake n),
+            Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+        monadLift (bumpIfRead out)
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let lv ← monadLift (persistentReadLive readCell)
+        let led ← monadLift (show IO Nat from ledger.atomically do get)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        pure (out, rw, lv, led, pend))
+    let _ ← selectAwaitJoin entered
+    let cpW ← monadLift (Task.Join.waiterCount readCell)
+    let cpLv ← monadLift (persistentReadLive readCell)
+    let cpLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let cpPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let wakePush ← Task.Async.push
+    monadLift (Task.Join.resolve wakeCell wakePush wakeNum)
+    let (outB, rwB, lvB, ledB, pendB) ← Task.Async.await child
+    let readPush ← Task.Async.push
+    monadLift (Task.Join.resolve readCell readPush payload)
+    let finalOut ← Runtime.select
+      (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+      []
+    monadLift (bumpIfRead finalOut)
+    let finalRw ← monadLift (Task.Join.waiterCount readCell)
+    let finalCell ← monadLift (Task.Join.value? readCell)
+    let finalLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let finalLv ← monadLift (persistentReadLive readCell)
+    let finalPayload := match finalOut with
+      | .read b => selectBytesHex b
+      | _ => "none"
+    let finalCellValue := match finalCell with
+      | some b => selectBytesHex b
+      | none => "none"
+    let payloadOk := match finalOut, finalCell with
+      | .read b, some b2 => b == payload && b2 == payload
+      | _, _ => false
+    let record :=
+      s!"record:persistentread|case=PR1" ++
+      s!"|controlWaiters={cpW}|controlLivePayloads={cpLv}" ++
+      s!"|controlReadDeliveries={cpLed}|controlTimerPending={cpPend}" ++
+      s!"|postWaiterCount={rwB}|postLivePayloads={lvB}" ++
+      s!"|postReadDeliveries={ledB}|postTimerPending={pendB}" ++
+      s!"|winnerTag={selectBytesTag outB}|winnerValue={selectBytesValue outB}" ++
+      s!"|finalTag={selectBytesTag finalOut}|finalPayload={finalPayload}" ++
+      s!"|finalCellValue={finalCellValue}|payloadMatches={selectContractBool payloadOk}" ++
+      s!"|finalReadWaiterCount={finalRw}|livePayloadsAfterResolution={finalLv}" ++
+      s!"|finalReadDeliveries={finalLed}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:persistentread|case=PR1|setupError={selectContractEsc err}"
+      return 2
+
+/-- **PR2 — repeated losing cycles against one persistent read cell.** Cycle 1 starts with a parked
+child select and records the pre-resolution affirmative controls (one read waiter, zero live
+payloads, one pending timer), then loses to wake value 1001. Cycles 2–64 each select the read arm
+against a fresh pre-resolved wake cell and a timer arm so both loser registrations retire before the
+continuation; every cycle checkpoint records zero read waiters, zero live payloads and zero pending
+timers. The persistent read cell stays unresolved for all 64 cycles and is then resolved once, with
+a final select returning the exact payload. -/
+private def persistentReadPR2 : IO UInt32 := do
+  let hc ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock hc
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let payload : ByteArray := "pr2-persistent-read-payload".toUTF8
+  let program : Task.Async String := do
+    let readCell ← monadLift (Task.Join.new : IO (Task.Join ByteArray))
+    let ledger ← monadLift (Std.Mutex.new (0 : Nat))
+    let bumpIfRead (out : SelectBytesOutcome) : IO Unit :=
+      match out with
+      | .read _ => ledger.atomically do set ((← get) + 1)
+      | _ => pure ()
+    let wake1 ← monadLift (Task.Join.new : IO (Task.Join Nat))
+    let entered ← monadLift (Task.Join.new : IO (Task.Join Unit))
+    let child1 ← Task.Async.spawn
+      (show Task.Async (SelectBytesOutcome × Nat × Nat × Nat × Nat) from do
+        let childPush ← Task.Async.push
+        monadLift (Task.Join.resolveFirst entered childPush ())
+        let out ← Runtime.select
+          (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+          [ Runtime.SelectArm.cell wake1 (fun n => SelectBytesOutcome.wake n),
+            Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle ]
+        monadLift (bumpIfRead out)
+        let rw ← monadLift (Task.Join.waiterCount readCell)
+        let lv ← monadLift (persistentReadLive readCell)
+        let led ← monadLift (show IO Nat from ledger.atomically do get)
+        let pend ← monadLift (Runtime.HarnessClock.pending hc)
+        pure (out, rw, lv, led, pend))
+    let _ ← selectAwaitJoin entered
+    let cpW ← monadLift (Task.Join.waiterCount readCell)
+    let cpLv ← monadLift (persistentReadLive readCell)
+    let cpLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let cpPend ← monadLift (Runtime.HarnessClock.pending hc)
+    let push1 ← Task.Async.push
+    monadLift (Task.Join.resolve wake1 push1 1001)
+    let (out1, rw1, lv1, led1, pend1) ← Task.Async.await child1
+    let seq1 := persistentReadWinner out1
+    let rec runCycles (remaining wakeVal : Nat) (seq : String)
+        (maxW maxLv maxLed maxPend cnt nonRead : Nat) :
+        Task.Async (String × Nat × Nat × Nat × Nat × Nat × Nat) := do
+      match remaining with
+      | 0 => pure (seq, maxW, maxLv, maxLed, maxPend, cnt, nonRead)
+      | n + 1 => do
+          let wake ← monadLift (Task.Join.resolved (α := Nat) wakeVal)
+          let out ← Runtime.select
+            (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+            [ Runtime.SelectArm.timer clock (50 : Std.Time.Millisecond.Offset) SelectBytesOutcome.idle,
+              Runtime.SelectArm.cell wake (fun n => SelectBytesOutcome.wake n) ]
+          monadLift (bumpIfRead out)
+          let rw ← monadLift (Task.Join.waiterCount readCell)
+          let lv ← monadLift (persistentReadLive readCell)
+          let led ← monadLift (show IO Nat from ledger.atomically do get)
+          let pend ← monadLift (Runtime.HarnessClock.pending hc)
+          runCycles n (wakeVal + 1) (seq ++ "," ++ persistentReadWinner out)
+            (max maxW rw) (max maxLv lv) (max maxLed led) (max maxPend pend)
+            (cnt + 1) (if selectBytesTag out == "read" then nonRead else nonRead + 1)
+    let (seqAll, maxW, maxLv, maxLed, maxPend, cycleCount, nonReadCount) ←
+      runCycles 63 1002 seq1 (max cpW rw1) (max cpLv lv1) (max cpLed led1) pend1 1
+        (if selectBytesTag out1 == "read" then 0 else 1)
+    let retainedAfter ← monadLift (Task.Join.waiterCount readCell)
+    let timerPendingAfter ← monadLift (Runtime.HarnessClock.pending hc)
+    let readPush ← Task.Async.push
+    monadLift (Task.Join.resolve readCell readPush payload)
+    let finalOut ← Runtime.select
+      (Runtime.SelectArm.cell readCell (fun b => SelectBytesOutcome.read b))
+      []
+    monadLift (bumpIfRead finalOut)
+    let finalRw ← monadLift (Task.Join.waiterCount readCell)
+    let finalCell ← monadLift (Task.Join.value? readCell)
+    let finalLed ← monadLift (show IO Nat from ledger.atomically do get)
+    let finalLv ← monadLift (persistentReadLive readCell)
+    let finalPayload := match finalOut with
+      | .read b => selectBytesHex b
+      | _ => "none"
+    let finalCellValue := match finalCell with
+      | some b => selectBytesHex b
+      | none => "none"
+    let payloadOk := match finalOut, finalCell with
+      | .read b, some b2 => b == payload && b2 == payload
+      | _, _ => false
+    let record :=
+      s!"record:persistentread|case=PR2" ++
+      s!"|controlWaiters={cpW}|controlLivePayloads={cpLv}" ++
+      s!"|controlReadDeliveries={cpLed}|controlTimerPending={cpPend}" ++
+      s!"|cycle1Winner={persistentReadWinner out1}" ++
+      s!"|cycle1PostWaiters={rw1}|cycle1PostLivePayloads={lv1}" ++
+      s!"|cycle1PostReadDeliveries={led1}|cycle1PostTimerPending={pend1}" ++
+      s!"|cycleCount={cycleCount}|winnerNonReadCount={nonReadCount}" ++
+      s!"|winnerSequence={seqAll}" ++
+      s!"|maxRetainedWaiters={maxW}|retainedAfterCycles={retainedAfter}" ++
+      s!"|maxLivePayloadsBeforeResolution={maxLv}" ++
+      s!"|maxReadDeliveriesBeforeResolution={maxLed}" ++
+      s!"|timerPendingAfterCycle={timerPendingAfter}" ++
+      s!"|maxTimerPendingAfterCycle={maxPend}" ++
+      s!"|finalTag={selectBytesTag finalOut}|finalPayload={finalPayload}" ++
+      s!"|finalCellValue={finalCellValue}|payloadMatches={selectContractBool payloadOk}" ++
+      s!"|finalReadWaiterCount={finalRw}|livePayloadsAfterResolution={finalLv}" ++
+      s!"|finalReadDeliveries={finalLed}"
+    return record
+  let line? : Except String String ← try
+      pure (.ok (← Runtime.runVirtual hc e program))
+    catch err => pure (.error (toString err))
+  match line? with
+  | .ok line => IO.println line; return 0
+  | .error err =>
+      IO.println s!"record:persistentread|case=PR2|setupError={selectContractEsc err}"
+      return 2
+/-- Escape a refusal-message record field so one observation is one line and one `|`-delimited record. -/
+private def refusalField (s : String) : String := parkedLaneField s
+
+private def refusalEventNew : IO (Std.Mutex Bool × Std.Condvar) := do
+  return (← Std.Mutex.new false, ← Std.Condvar.new)
+
+private def refusalEventSignal (ev : Std.Mutex Bool × Std.Condvar) : IO Unit := do
+  ev.1.atomically do
+    set true
+    ev.2.notifyAll
+
+private def refusalEventWait (ev : Std.Mutex Bool × Std.Condvar) : IO Unit := do
+  ev.1.atomicallyOnce ev.2 (pred := do return (← get)) (k := pure ())
+
+/-- Step a computation with an explicit public context and return its first continuation value when the
+computation settles synchronously; `none` means it parked and the case did not reach its preflight refusal. -/
+private def refusalStepWithCtx {ε α : Type} (ctx : Task.Ctx) (a : Task.EAsync ε α) :
+    IO (Option (Except ε α)) := do
+  let cell ← Std.Mutex.new (none : Option (Except ε α))
+  a.step (fun r _ => cell.atomically do set (some r)) ctx
+  cell.atomically do pure (← get)
+
+/-- Build a public runtime-shaped context for one executor and firing worker, with the supplied settlement
+capability and identity lookup. -/
+private def refusalCtx (e : Sched.Executor LeanIn.Task.Item 256)
+    (ownerStop : Option (Sched.Executor.OwnerStop LeanIn.Task.Item))
+    (worker : Nat)
+    (ownerIdentities : Nat → Option Sched.Executor.WorkerId) : IO Task.Ctx := do
+  let cancel ← Task.Cancel.new
+  let shared := LeanIn.Runtime.sharedPush e
+  let ownerWake : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e n it
+  pure (Task.Ctx.at cancel (fun _ it => shared it) shared ownerWake
+    (Sched.Executor.ownerToken e) ({} : Task.Local) worker none ownerStop ownerIdentities)
+
+private def refusalConnectKind {α : Type} :
+    Option (Except LeanIn.Runtime.Io.ConnectFailure α) → String
+  | some (.error .timedOut) => "timedOut"
+  | some (.error (.failed _)) => "failed"
+  | some (.error (.local _)) => "local"
+  | some (.ok _) => "ok"
+  | none => "parked"
+
+private def refusalConnectMessage {α : Type} :
+    Option (Except LeanIn.Runtime.Io.ConnectFailure α) → String
+  | some (.error .timedOut) => "-"
+  | some (.error (.failed m)) => m
+  | some (.error (.local m)) => m
+  | some (.ok _) => "-"
+  | none => "-"
+
+private def refusalClientKind {α : Type} :
+    Option (Except LeanIn.Net.Error α) → String
+  | some (.ok _) => "ok"
+  | some (.error err) => parkedLaneNetKind err
+  | none => "parked"
+
+private def refusalClientMessage {α : Type} :
+    Option (Except LeanIn.Net.Error α) → String
+  | some (.error (.io m)) => m
+  | _ => "-"
+
+private def refusalClientConnectProgram (addr : Std.Net.SocketAddress) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  let pc ← LeanIn.Net.Tcp.PinnedClient.connect addr 1000
+  LeanIn.Net.Tcp.PinnedClient.close pc
+
+private def refusalSpawnKind :
+    Option (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) → String
+  | some (.error (.refused _)) => "refused"
+  | some (.error (.spawnFailed _ _)) => "spawnFailed"
+  | some (.ok _) => "ok"
+  | none => "parked"
+
+private def refusalSpawnMessage :
+    Option (Except LeanIn.Net.Process.SpawnError LeanIn.Net.Process.Process) → String
+  | some (.error (.refused m)) => m
+  | some (.error (.spawnFailed status name)) => s!"{status}:{name}"
+  | some (.ok _) => "-"
+  | none => "-"
+
+private def refusalIOBody {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def refusalAttemptPlaceOn {α : Type}
+    (call : LeanIn.Runtime.Pinned (Except IO.Error α)) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  LeanIn.Runtime.Pinned.handle
+    (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+/-- **RM1 — missing-ownerStop pinned connect refusal.** Steps public `Io.connectPinnedChecked` and
+`Io.connectPipePinnedChecked` under a public `Task.Ctx.at` context naming the executor and firing lane but
+carrying no `ownerStop`, then runs the same TCP connect under a runtime step inside `withCarrierLoop`/`runOn`
+as the owner-capable control. Prints one named-field refusal record. -/
+private def refusalRM1 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ctxNoStop ← refusalCtx e none 0 (LeanIn.Runtime.ownerIdentities e)
+  let connectRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.Io.connectPinnedChecked (LeanIn.Runtime.loopback 0) 1000)
+  let pipeRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.Io.connectPipePinnedChecked "a198-refusal-pipe".toUTF8 1000)
+  let clientRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Net.Tcp.PinnedClient.connect (LeanIn.Runtime.loopback 0) 1000)
+  let (affirmative, clientAffirmative) ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+    let addr ← LeanIn.Runtime.Listener.sockName listener
+    let res ← LeanIn.Runtime.runOn lp e
+      (LeanIn.Runtime.Io.connectPinnedChecked addr 1000)
+    let outcome ← match res with
+      | .ok (conn, _, _) => do
+          let _ ← try LeanIn.Runtime.Io.close conn catch _ => pure ()
+          pure "connected"
+      | .error .timedOut => pure "timedOut"
+      | .error (.failed m) => pure s!"failed:{m}"
+      | .error (.local m) => pure s!"local:{m}"
+    let clientRes : Except LeanIn.Net.Error Unit ← LeanIn.Runtime.runOn lp e
+      (refusalClientConnectProgram addr)
+    let clientOutcome ← match clientRes with
+      | .ok () => pure "connected"
+      | .error err => pure s!"{parkedLaneNetKind err}:{parkedLaneNetDetail err}"
+    let _ ← try LeanIn.Runtime.Listener.close listener catch _ => pure ()
+    pure (outcome, clientOutcome)
+  IO.println (s!"record:refusal|case=RM1" ++
+    s!"|connectKind={refusalConnectKind connectRes}" ++
+    s!"|connectMessage={refusalField (refusalConnectMessage connectRes)}" ++
+    s!"|pipeKind={refusalConnectKind pipeRes}" ++
+    s!"|pipeMessage={refusalField (refusalConnectMessage pipeRes)}" ++
+    s!"|clientKind={refusalClientKind clientRes}" ++
+    s!"|clientMessage={refusalField (refusalClientMessage clientRes)}" ++
+    s!"|affirmativeOutcome={refusalField affirmative}" ++
+    s!"|clientAffirmativeOutcome={refusalField clientAffirmative}")
+  return 0
+
+/-- **RM5 — pinned spawn, strict placeOn and connectPinned owner-check refusals.** Drives the public
+`Process.spawnPinned` preflights under public contexts (missing owner stop, lane mismatch, no identity, and a
+lane-registered driver with no carrier loop), the public `Runtime.connectPinned`/`connectPipePinned` owner
+checks, and one public group route whose handler takes an accepted strict placement and then a refused strict
+placement after `Sched.Executor.stop`. Prints one named-field refusal record. -/
+private def refusalRM5 : IO UInt32 := do
+  let eSpawn ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let spawnCap := Sched.Executor.ownerStop eSpawn (Sched.Executor.workerId eSpawn 0)
+  let spawnNoOwnerCtx ← refusalCtx eSpawn none 0 (LeanIn.Runtime.ownerIdentities eSpawn)
+  let spawnLaneMismatchCtx ← refusalCtx eSpawn (some spawnCap) 1 (LeanIn.Runtime.ownerIdentities eSpawn)
+  let spawnNoIdentityCtx ← refusalCtx eSpawn (some spawnCap) 0 (fun _ => none)
+  let spawnNoOwnerRes ← refusalStepWithCtx spawnNoOwnerCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnLaneMismatchRes ← refusalStepWithCtx spawnLaneMismatchCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnNoIdentityRes ← refusalStepWithCtx spawnNoIdentityCtx
+    (LeanIn.Net.Process.spawnPinned "true")
+  let spawnNoLoopRes ← LeanIn.Runtime.runWith eSpawn (pure 0) (pure false)
+    (LeanIn.Net.Process.spawnPinned "true")
+  let eConn ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let eOther ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let connAddr := LeanIn.Runtime.loopback 0
+  let connBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+    fun _ => pure (.ok ())
+  let connNoIdentityCtx ← refusalCtx eConn none 0 (fun _ => none)
+  let connWrongExecutorCtx ← refusalCtx eOther none 0 (LeanIn.Runtime.ownerIdentities eOther)
+  let connNotRegisteredCtx ← refusalCtx eConn none 0 (LeanIn.Runtime.ownerIdentities eConn)
+  let connNoIdentityRes ← refusalStepWithCtx connNoIdentityCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let connWrongExecutorRes ← refusalStepWithCtx connWrongExecutorCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let connNotRegisteredRes ← refusalStepWithCtx connNotRegisteredCtx
+    (LeanIn.Runtime.connectPinned eConn connAddr 1000 connBody)
+  let pipePath := "a198-refusal-pipe".toUTF8
+  let pipeNoIdentityRes ← refusalStepWithCtx connNoIdentityCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let pipeWrongExecutorRes ← refusalStepWithCtx connWrongExecutorCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let pipeNotRegisteredRes ← refusalStepWithCtx connNotRegisteredCtx
+    (LeanIn.Runtime.connectPipePinned eConn pipePath 1000)
+  let ePlace ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let acceptedRuns ← Std.Mutex.new (0 : Nat)
+  let refusedBodyRuns ← Std.Mutex.new (0 : Nat)
+  let acceptedValue ← Std.Mutex.new "-"
+  let placeChannel ← Std.Mutex.new "-"
+  let placeKind ← Std.Mutex.new "-"
+  let placeMessage ← Std.Mutex.new "-"
+  let placeResumedOwner ← Std.Mutex.new false
+  let heldGate ← refusalEventNew
+  let releaseGate ← refusalEventNew
+  let handler : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+    let ownerTid ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    let body1 : LeanIn.Task.EAsync IO.Error Nat := refusalIOBody do
+      acceptedRuns.atomically do modify (fun n => n + 1)
+      pure (7 : Nat)
+    let res1 ← refusalAttemptPlaceOn (LeanIn.Runtime.Pinned.placeOn 1 (body := body1))
+    ownerIO pc (show IO Unit from do
+      match res1 with
+      | .ok (.ok v) => acceptedValue.atomically do set (toString v)
+      | .ok (.error err) =>
+          placeChannel.atomically do set "phase1-exceptValue"
+          placeMessage.atomically do set (toString err)
+      | .error err =>
+          placeChannel.atomically do set "phase1-thrown"
+          placeMessage.atomically do set (toString err))
+    ownerIO pc (refusalEventSignal heldGate)
+    ownerIO pc (refusalEventWait releaseGate)
+    let body2 : LeanIn.Task.EAsync IO.Error Nat := refusalIOBody do
+      refusedBodyRuns.atomically do modify (fun n => n + 1)
+      pure (9 : Nat)
+    let res2 ← refusalAttemptPlaceOn
+      (LeanIn.Runtime.Pinned.placeOn 1 LeanIn.Runtime.Pinned.PlacementPolicy.strict body2)
+    let tidAfter ← ownerIO pc (show IO Nat from do return (← IO.getTID).toNat)
+    ownerIO pc (show IO Unit from do
+      match res2 with
+      | .error err =>
+          placeChannel.atomically do set "thrown"
+          placeKind.atomically do set (parkedLaneIOErrorKind err)
+          placeMessage.atomically do set (match err with | .userError m => m | _ => toString err)
+      | .ok (.error err) =>
+          placeChannel.atomically do set "exceptValue"
+          placeKind.atomically do set (parkedLaneIOErrorKind err)
+          placeMessage.atomically do set (match err with | .userError m => m | _ => toString err)
+      | .ok (.ok v) =>
+          placeChannel.atomically do set "value"
+          placeMessage.atomically do set (toString v)
+      placeResumedOwner.atomically do set (tidAfter == ownerTid))
+  let announced ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Std.Net.SocketAddress)))
+  let server ← IO.asTask (do
+    let (_, outcome) ← LeanIn.Runtime.serveGroupCarriers ePlace hooks 2 (LeanIn.Runtime.loopback 0)
+      (some 1) true
+      (fun addr _ => IO.Promise.resolve (.ok addr : Except IO.Error Std.Net.SocketAddress) announced)
+      handler
+    pure outcome) _root_.Task.Priority.dedicated
+  let addr ← match ← IO.wait announced.result? with
+    | some (.ok a) => pure a
+    | some (.error err) => throw err
+    | none => throw (IO.userError "RM5: the group route announced no address")
+  let client ← IO.asTask (do
+    Std.Async.Async.block do
+      let c ← Std.Async.TCP.Socket.Client.mk
+      c.connect addr
+      c.shutdown) _root_.Task.Priority.dedicated
+  refusalEventWait heldGate
+  ePlace.stop
+  refusalEventSignal releaseGate
+  let _ ← IO.wait server
+  let _ ← IO.wait client
+  let acceptedRunsN ← acceptedRuns.atomically do pure (← get)
+  let refusedBodyRunsN ← refusedBodyRuns.atomically do pure (← get)
+  let acceptedValueText ← acceptedValue.atomically do pure (← get)
+  let placeChannelText ← placeChannel.atomically do pure (← get)
+  let placeKindText ← placeKind.atomically do pure (← get)
+  let placeMessageText ← placeMessage.atomically do pure (← get)
+  let placeResumedOwnerBool ← placeResumedOwner.atomically do pure (← get)
+  IO.println (s!"record:refusal|case=RM5" ++
+    s!"|spawnNoOwnerKind={refusalSpawnKind spawnNoOwnerRes}" ++
+    s!"|spawnNoOwnerMessage={refusalField (refusalSpawnMessage spawnNoOwnerRes)}" ++
+    s!"|spawnLaneMismatchKind={refusalSpawnKind spawnLaneMismatchRes}" ++
+    s!"|spawnLaneMismatchMessage={refusalField (refusalSpawnMessage spawnLaneMismatchRes)}" ++
+    s!"|spawnNoIdentityKind={refusalSpawnKind spawnNoIdentityRes}" ++
+    s!"|spawnNoIdentityMessage={refusalField (refusalSpawnMessage spawnNoIdentityRes)}" ++
+    s!"|spawnNoLoopKind={refusalSpawnKind (some spawnNoLoopRes)}" ++
+    s!"|spawnNoLoopMessage={refusalField (refusalSpawnMessage (some spawnNoLoopRes))}" ++
+    s!"|connectNoIdentityKind={refusalConnectKind connNoIdentityRes}" ++
+    s!"|connectNoIdentityMessage={refusalField (refusalConnectMessage connNoIdentityRes)}" ++
+    s!"|connectWrongExecutorKind={refusalConnectKind connWrongExecutorRes}" ++
+    s!"|connectWrongExecutorMessage={refusalField (refusalConnectMessage connWrongExecutorRes)}" ++
+    s!"|connectNotRegisteredKind={refusalConnectKind connNotRegisteredRes}" ++
+    s!"|connectNotRegisteredMessage={refusalField (refusalConnectMessage connNotRegisteredRes)}" ++
+    s!"|connectPipeNoIdentityMessage={refusalField (refusalConnectMessage pipeNoIdentityRes)}" ++
+    s!"|connectPipeWrongExecutorMessage={refusalField (refusalConnectMessage pipeWrongExecutorRes)}" ++
+    s!"|connectPipeNotRegisteredMessage={refusalField (refusalConnectMessage pipeNotRegisteredRes)}" ++
+    s!"|connectIdentityMismatch=not-stageable-via-public-context" ++
+    s!"|placeOnWorker=1" ++
+    s!"|placeOnAcceptedValue={refusalField acceptedValueText}" ++
+    s!"|placeOnAcceptedRuns={acceptedRunsN}" ++
+    s!"|placeOnRefusalBodyRuns={refusedBodyRunsN}" ++
+    s!"|placeOnChannel={placeChannelText}" ++
+    s!"|placeOnKind={placeKindText}" ++
+    s!"|placeOnMessage={refusalField placeMessageText}" ++
+    s!"|placeOnResumedOnOwner={if placeResumedOwnerBool then "yes" else "no"}")
+  return 0
+
+/-- Escape-safe yes/no text for a named-field refusal record. -/
+private def refusalYesNo (b : Bool) : String := if b then "yes" else "no"
+
+private def refusalOptU64 : Option UInt64 → String
+  | some v => toString v
+  | none => "none"
+
+private def refusalErrorText : IO.Error → String
+  | .userError m => m
+  | other => toString other
+
+private def refusalOutcomeText {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => refusalErrorText e
+
+private def refusalUnitOutcome : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error _ => "refused"
+
+private def refusalPrintLine (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def refusalMainCtx : IO Task.Ctx := do
+  let cancel ← Task.Cancel.new
+  pure (Task.Ctx.unbound cancel (fun _ => pure ()))
+
+private def refusalOldAffinityVoice : String :=
+  "Io: the calling thread owns no carrier loop"
+
+private def refusalOldStoppedLoopVoice : String :=
+  "Io: the libuv loop has been stopped"
+
+private def refusalOldNestedWithCarrierLoopVoice : String :=
+  "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn"
+
+/-- **RM3 — self-stdio adoption entry refusal (no carrier loop) with affinity control.** Steps public
+`Runtime.selfStdout`/`selfStdin`/`selfStderr` on the main thread, which owns no carrier loop, records the refusal
+and the `isAffinityNoCarrier` predicate, calls the public affinity verb on the same thread as the unchanged
+affinity-voice control, then adopts `Runtime.selfStdout` twice under `withCarrierLoop`/`runOn` and closes the
+duplicate cleanly. Prints one named-field refusal record. -/
+private def refusalRM3 : IO UInt32 := do
+  let ctx ← refusalMainCtx
+  let stdoutRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStdout
+  let stdinRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStdin
+  let stderrRes ← refusalStepWithCtx ctx LeanIn.Runtime.selfStderr
+  let affinityRes : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.Io.setCarrierAffinity [0]
+      pure (.ok ())
+    catch err => pure (.error err)
+  let stdoutKind := match stdoutRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stdoutMsg := match stdoutRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stdoutAff := match stdoutRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let stdinKind := match stdinRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stdinMsg := match stdinRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stdinAff := match stdinRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let stderrKind := match stderrRes with
+    | some (.ok _) => "ok"
+    | some (.error err) => parkedLaneIOErrorKind err
+    | none => "parked"
+  let stderrMsg := match stderrRes with
+    | some (.error err) => refusalErrorText err
+    | _ => "-"
+  let stderrAff := match stderrRes with
+    | some (.error err) => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | _ => "no"
+  let affinityKind := match affinityRes with
+    | .ok () => "ok"
+    | .error err => parkedLaneIOErrorKind err
+  let affinityMsg := refusalOutcomeText affinityRes
+  let affinityIs := match affinityRes with
+    | .error err => refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err)
+    | .ok () => "no"
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let adoptProg : LeanIn.Task.EAsync IO.Error (Option UInt64 × Option UInt64 × String) := do
+    let first ← LeanIn.Runtime.selfStdout
+    let firstCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? first)
+    let second ← LeanIn.Runtime.selfStdout
+    let secondCtx ← monadLift (LeanIn.Runtime.Conn.nativeContext? second)
+    let closeOutcome : String ←
+      try
+        let _ ← LeanIn.Runtime.Io.closeWait first
+        pure "ok"
+      catch err => pure s!"failed:{refusalField (refusalErrorText err)}"
+    pure (firstCtx, secondCtx, closeOutcome)
+  let adoption : Except IO.Error (UInt64 × Option UInt64 × Option UInt64 × String) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let res ← LeanIn.Runtime.runOn lp e adoptProg
+        match res with
+        | .ok (firstCtx, secondCtx, closeOutcome) =>
+            pure (.ok (lp.nativeHandle, firstCtx, secondCtx, closeOutcome))
+        | .error err => pure (.error err)
+    catch err => pure (.error err)
+  let (adoptOutcome, adoptMsg, adoptAff, loopCtx, firstCtx, secondCtx, sameCtx, ctxMatches, closeText) :=
+    match adoption with
+    | .ok (loopHandle, firstCtx, secondCtx, closeOutcome) =>
+        let fc := refusalOptU64 firstCtx
+        let sc := refusalOptU64 secondCtx
+        let same := firstCtx.isSome && firstCtx == secondCtx
+        let matchesLoop := firstCtx == some loopHandle
+        ("adopted", "-", "no", toString loopHandle, fc, sc,
+         refusalYesNo same, refusalYesNo matchesLoop, closeOutcome)
+    | .error err =>
+        ("failed", refusalErrorText err,
+         refusalYesNo (LeanIn.Runtime.Io.isAffinityNoCarrier err),
+         "none", "none", "none", "no", "no", "-")
+  let oldAdoptionVoice := refusalOldAffinityVoice
+  let newAdoptionVoice := stdoutMsg
+  refusalPrintLine (s!"record:refusal|case=RM3" ++
+    s!"|stdoutKind={stdoutKind}|stdoutMessage={refusalField stdoutMsg}|stdoutIsAffinityNoCarrier={stdoutAff}" ++
+    s!"|stdinKind={stdinKind}|stdinMessage={refusalField stdinMsg}|stdinIsAffinityNoCarrier={stdinAff}" ++
+    s!"|stderrKind={stderrKind}|stderrMessage={refusalField stderrMsg}|stderrIsAffinityNoCarrier={stderrAff}" ++
+    s!"|affinityKind={affinityKind}|affinityMessage={refusalField affinityMsg}" ++
+    s!"|affinityIsAffinityNoCarrier={affinityIs}" ++
+    s!"|affinityConstant={refusalField LeanIn.Runtime.Io.affinityNoCarrierMessage}" ++
+    s!"|adoptionOutcome={adoptOutcome}|adoptionMessage={refusalField adoptMsg}" ++
+    s!"|adoptionIsAffinityNoCarrier={adoptAff}" ++
+    s!"|loopContext={loopCtx}|adoptionFirstContext={firstCtx}|adoptionSecondContext={secondCtx}" ++
+    s!"|adoptionSameContext={sameCtx}|adoptionContextMatchesLoop={ctxMatches}" ++
+    s!"|adoptionCloseOutcome={refusalField closeText}" ++
+    s!"|newAdoptionVoice={refusalField newAdoptionVoice}" ++
+    s!"|oldAdoptionVoice={refusalField oldAdoptionVoice}" ++
+    s!"|oldEqualsAffinity={refusalYesNo (oldAdoptionVoice == LeanIn.Runtime.Io.affinityNoCarrierMessage)}" ++
+    s!"|newDiffersFromOld={refusalYesNo (newAdoptionVoice != oldAdoptionVoice)}")
+  return 0
+
+private def refusalStdoutWrite (text : String) : LeanIn.Task.EAsync IO.Error Unit := do
+  let conn ← LeanIn.Runtime.selfStdout
+  let _ ← LeanIn.Net.Pipe.connectedStream.write conn text.toUTF8
+  pure ()
+
+/-- **RM4 plain — a post-return write on a plain-run adopted connection.** Runs two sequential plain
+`Runtime.run e` calls adopting `Runtime.selfStdout`: the first writes `P1\n`, the second writes `P2\n` and is
+refused. Prints one named-field refusal record. -/
+private def refusalRM4Plain : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let first : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (refusalStdoutWrite "P1\n")
+    catch err => pure (.error err)
+  let second : Except IO.Error Unit ←
+    try LeanIn.Runtime.run e (refusalStdoutWrite "P2\n")
+    catch err => pure (.error err)
+  let secondKind := match second with
+    | .ok () => "ok"
+    | .error err => parkedLaneIOErrorKind err
+  let secondMsg := refusalOutcomeText second
+  let secondIsStopped := match second with
+    | .error err => refusalYesNo (LeanIn.Runtime.Io.isStoppedLoop err)
+    | .ok () => "no"
+  let oldVoice := refusalOldStoppedLoopVoice
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=plain" ++
+    s!"|firstOutcome={refusalUnitOutcome first}|firstMessage={refusalField (refusalOutcomeText first)}" ++
+    s!"|secondOutcome={refusalUnitOutcome second}|secondMessage={refusalField secondMsg}" ++
+    s!"|secondKind={secondKind}|secondIsStoppedLoop={secondIsStopped}" ++
+    s!"|newStoppedVoice={refusalField secondMsg}|oldStoppedVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (secondMsg != oldVoice)}")
+  return 0
+
+/-- **RM4 carrier — two sequential writes on one carrier loop.** Runs `withCarrierLoop` with two sequential
+`runOn lp e` calls adopting `Runtime.selfStdout` and writing `C1\n` then `C2\n`. Prints one named-field refusal
+record. -/
+private def refusalRM4Carrier : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let result : Except IO.Error (Except IO.Error Unit × Except IO.Error Unit) ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let r1 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (refusalStdoutWrite "C1\n")
+          catch err => pure (.error err)
+        let r2 : Except IO.Error Unit ←
+          try LeanIn.Runtime.runOn lp e (refusalStdoutWrite "C2\n")
+          catch err => pure (.error err)
+        pure (.ok (r1, r2))
+    catch err => pure (.error err)
+  match result with
+  | .ok (r1, r2) =>
+      refusalPrintLine (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome={refusalUnitOutcome r1}|firstMessage={refusalField (refusalOutcomeText r1)}" ++
+        s!"|secondOutcome={refusalUnitOutcome r2}|secondMessage={refusalField (refusalOutcomeText r2)}")
+  | .error err =>
+      let msg := refusalField (refusalErrorText err)
+      refusalPrintLine (s!"record:refusal|case=RM4|leg=carrier" ++
+        s!"|firstOutcome=failed|firstMessage={msg}" ++
+        s!"|secondOutcome=failed|secondMessage={msg}")
+  return 0
+
+/-- **RM4 nested — a nested `withCarrierLoop` call.** Inside one carrier loop, calls `withCarrierLoop` again and
+records the refusal. Prints one named-field refusal record. -/
+private def refusalRM4Nested : IO UInt32 := do
+  let result : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun _ => do
+        let inner : Except IO.Error Unit ←
+          try
+            LeanIn.Runtime.withCarrierLoop fun _ => pure ()
+            pure (.ok ())
+          catch err => pure (.error err)
+        pure inner
+    catch err => pure (.error err)
+  let (kind, msg) := match result with
+    | .ok () => ("ok", "-")
+    | .error err => (parkedLaneIOErrorKind err, refusalErrorText err)
+  let oldVoice := refusalOldNestedWithCarrierLoopVoice
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=nested|kind={kind}" ++
+    s!"|message={refusalField msg}" ++
+    s!"|oldNestedVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (msg != oldVoice)}")
+  return 0
+
+/-- **RM4 drive — a non-owner drive refusal.** A loop is created unbound, bound and bootstrapped by a worker
+thread, and the main thread calls public `CarrierLoop.driveOnce` while that worker waits on a detach gate.
+Prints one named-field refusal record with the owner and caller thread ids. -/
+private def refusalRM4Drive : IO UInt32 := do
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.newUnbound
+  let ownerIdP ← (IO.Promise.new : IO (IO.Promise Nat))
+  let attached ← refusalEventNew
+  let detach ← refusalEventNew
+  let worker ← IO.asTask (do
+    LeanIn.Runtime.Io.CarrierLoop.bindOwner lp
+    LeanIn.Runtime.Io.CarrierLoop.bootstrap lp
+    let tid := (← IO.getTID).toNat
+    IO.Promise.resolve tid ownerIdP
+    refusalEventSignal attached
+    refusalEventWait detach
+    LeanIn.Runtime.Io.CarrierLoop.shutdownAndFree lp) _root_.Task.Priority.dedicated
+  refusalEventWait attached
+  let ownerTid ← match ← IO.wait ownerIdP.result? with
+    | some tid => pure tid
+    | none => throw (IO.userError "RM4 drive: owner thread did not report its thread id")
+  let hereTid := (← IO.getTID).toNat
+  let driveRes : Except IO.Error Bool ←
+    try
+      let _ ← LeanIn.Runtime.Io.CarrierLoop.driveOnce lp true
+      pure (.ok true)
+    catch err => pure (.error err)
+  refusalEventSignal detach
+  let _ ← IO.wait worker
+  let (kind, msg) := match driveRes with
+    | .ok _ => ("ok", "-")
+    | .error err => (parkedLaneIOErrorKind err, refusalErrorText err)
+  let oldVoice := s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({ownerTid}), not {hereTid}"
+  refusalPrintLine (s!"record:refusal|case=RM4|leg=drive|kind={kind}" ++
+    s!"|message={refusalField msg}|ownerTid={ownerTid}|hereTid={hereTid}" ++
+    s!"|oldOwnerVoice={refusalField oldVoice}" ++
+    s!"|oldVoiceDiffers={refusalYesNo (msg != oldVoice)}")
+  return 0
+
+/-- The kind of an `Except IO.Error` or an absent synchronous result. -/
+private def refusalExceptKind {α : Type} : Except IO.Error α → String
+  | .ok _ => "ok"
+  | .error e => parkedLaneIOErrorKind e
+
+/-- The message of an `Except IO.Error` or an absent synchronous result. -/
+private def refusalExceptMessage {α : Type} : Except IO.Error α → String
+  | .ok _ => "-"
+  | .error e => refusalErrorText e
+
+private def refusalOptionKind {α : Type} : Option (Except IO.Error α) → String
+  | some r => refusalExceptKind r
+  | none => "parked"
+
+private def refusalOptionMessage {α : Type} : Option (Except IO.Error α) → String
+  | some r => refusalExceptMessage r
+  | none => "-"
+
+/-- Run an IO probe on worker 0's registered lane of a fresh executor, so owner-origin checks observe the lane
+provenance the runtime installs for that worker. Returns the probe's value or its raised error. -/
+private def refusalRunOnLane {α : Type} (e : Sched.Executor LeanIn.Task.Item 256)
+    (act : IO α) : IO (Except IO.Error α) := do
+  let cell ← Std.Mutex.new (none : Option (Except IO.Error α))
+  let prog : Task.Async Unit := ⟨fun k ctx => do
+    let res : Except IO.Error α ←
+      try
+        pure (.ok (← act))
+      catch err => pure (.error err)
+    cell.atomically do set (some res)
+    k () ctx⟩
+  let _ ← LeanIn.Runtime.run e prog
+  match ← cell.atomically do pure (← get) with
+  | some res => pure res
+  | none => pure (.error (.userError "RM6 setup: the lane program recorded no value"))
+
+/-- **RM6 — bounded-route delivery refusals.** Runs the public worker-0 root push before and after
+`Sched.Executor.stop` (MT44), public `ParkedLane.attach` under public `Task.Ctx.at` contexts for the
+missing-owner-stop, missing-identity/wake and not-owner-lane guards (MT34a/MT34b/MT34c), `ParkedLane.Home.new 0`
+(MT34e), `Runtime.serveShared` from a loopless main thread as the unchanged MT40 control, and
+`Runtime.serveGroupCarriers` with zero and excess carrier counts (MT46/MT47). Prints one named-field refusal
+record. -/
+private def refusalRM6 : IO UInt32 := do
+  let eSpawn ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let spawnBefore : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (101 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+  LeanIn.Sched.Executor.stop eSpawn
+  let spawnAfter : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane eSpawn (pure (102 : Nat))
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let attachStep : Task.Task Unit → Nat → Task.EAsync IO.Error (LeanIn.Runtime.ParkedLane.Step Nat Nat) :=
+    fun _ a => pure (LeanIn.Runtime.ParkedLane.Step.continue a)
+  let eAttachA ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ctxNoStop ← refusalCtx eAttachA none 0 (LeanIn.Runtime.ownerIdentities eAttachA)
+  let hA ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoStopRes ← refusalStepWithCtx ctxNoStop
+    (LeanIn.Runtime.ParkedLane.attach hA attachStep)
+
+  let eAttachB ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapB := Sched.Executor.ownerStop eAttachB (Sched.Executor.workerId eAttachB 0)
+  let ctxB0 ← refusalCtx eAttachB (some attachCapB) 0 (LeanIn.Runtime.ownerIdentities eAttachB)
+  let ctxNoWake : Task.Ctx := { ctxB0 with ownerWake := none }
+  let hB ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNoIdentityRun ← refusalRunOnLane eAttachB
+    (refusalStepWithCtx ctxNoWake (LeanIn.Runtime.ParkedLane.attach hB attachStep))
+  let attachNoIdentityRes : Option (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Nat)) :=
+    match attachNoIdentityRun with
+    | .ok res => res
+    | .error err => some (.error err)
+
+  let eAttachC ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let attachCapC := Sched.Executor.ownerStop eAttachC (Sched.Executor.workerId eAttachC 0)
+  let ctxNotOwner ← refusalCtx eAttachC (some attachCapC) 0 (LeanIn.Runtime.ownerIdentities eAttachC)
+  let hC ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 2
+  let attachNotOwnerRes ← refusalStepWithCtx ctxNotOwner
+    (LeanIn.Runtime.ParkedLane.attach hC attachStep)
+
+  let homeCapacityRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.ParkedLane.Home.new (α := Nat) (β := Nat) 0
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eShared ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let sharedBody : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    fun _ => pure (.ok ())
+  let lp ← LeanIn.Runtime.Io.CarrierLoop.new
+  let serveSharedNoLoopRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveShared lp eShared (← LeanIn.Runtime.Hooks.new)
+        (LeanIn.Runtime.loopback 0) (some 0) (fun _ _ => pure ()) sharedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+  let _ ← try
+      lp.shutdownAndFree
+      pure ()
+    catch _ => pure ()
+
+  let pinnedBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun _ => pure ()
+  let announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+    fun _ _ => pure ()
+  let eGroupZero ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupZeroRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupZero (← LeanIn.Runtime.Hooks.new) 0
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  let eGroupExcess ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let groupExcessWorkers := eGroupExcess.workerCount
+  let groupExcessRes : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.serveGroupCarriers eGroupExcess (← LeanIn.Runtime.Hooks.new) 2
+        (LeanIn.Runtime.loopback 0) (some 0) false announce pinnedBody
+      pure (.ok ())
+    catch err => pure (.error err)
+
+  refusalPrintLine (s!"record:refusal|case=RM6" ++
+    s!"|spawnBefore={refusalExceptKind spawnBefore}" ++
+    s!"|spawnAfter={if spawnAfter.isOk then "ok" else "refused"}" ++
+    s!"|spawnNoAdmitKind={refusalExceptKind spawnAfter}" ++
+    s!"|spawnNoAdmitMessage={refusalField (refusalExceptMessage spawnAfter)}" ++
+    s!"|attachNoStopKind={refusalOptionKind attachNoStopRes}" ++
+    s!"|attachNoStopMessage={refusalField (refusalOptionMessage attachNoStopRes)}" ++
+    s!"|attachNoIdentityKind={refusalOptionKind attachNoIdentityRes}" ++
+    s!"|attachNoIdentityMessage={refusalField (refusalOptionMessage attachNoIdentityRes)}" ++
+    s!"|attachNotOwnerKind={refusalOptionKind attachNotOwnerRes}" ++
+    s!"|attachNotOwnerMessage={refusalField (refusalOptionMessage attachNotOwnerRes)}" ++
+    s!"|homeCapacityKind={refusalExceptKind homeCapacityRes}" ++
+    s!"|homeCapacityMessage={refusalField (refusalExceptMessage homeCapacityRes)}" ++
+    s!"|serveSharedNoLoopKind={refusalExceptKind serveSharedNoLoopRes}" ++
+    s!"|serveSharedNoLoopMessage={refusalField (refusalExceptMessage serveSharedNoLoopRes)}" ++
+    s!"|groupZeroKind={refusalExceptKind groupZeroRes}" ++
+    s!"|groupZeroMessage={refusalField (refusalExceptMessage groupZeroRes)}" ++
+    s!"|groupExcessKind={refusalExceptKind groupExcessRes}" ++
+    s!"|groupExcessMessage={refusalField (refusalExceptMessage groupExcessRes)}" ++
+    s!"|groupExcessWorkers={groupExcessWorkers}")
+  return 0
+
+/-- **RM2 — stable-voice message table.** Prints one `record:refusal` row per concrete MT01–MT48
+instantiation (82 rows: 38 over MT01–MT26 and 44 over MT27–MT48), with the production new message, its
+recorded old voice, the definition site of the public constant or builder (the production literal for the
+unchanged MT40 and MT48 controls), and the unchanged marker. -/
+private def refusalTable : IO UInt32 := do
+  let rows : List (String × String × String × String × String × String) := [
+    ("MT01", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoOwnerMessage "Io.connect",
+      "Io.connect: a pinned connect requires an owning carrier", "LeanIn/Runtime/Io.lean:5971", "no"),
+    ("MT01", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoOwnerMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires an owning carrier", "LeanIn/Runtime/Io.lean:5971", "no"),
+    ("MT02", "Io.connect", LeanIn.Runtime.Io.connectPinnedLaneMismatchMessage "Io.connect",
+      "Io.connect: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:5975", "no"),
+    ("MT02", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedLaneMismatchMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:5975", "no"),
+    ("MT03", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoLaneIdentityMessage "Io.connect",
+      "Io.connect: a pinned connect requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:5979", "no"),
+    ("MT03", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoLaneIdentityMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:5979", "no"),
+    ("MT04", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoLoopMessage "Io.connect",
+      "Io.connect: a pinned connect requires an owning carrier loop", "LeanIn/Runtime/Io.lean:5983", "no"),
+    ("MT04", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoLoopMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: a pinned connect requires an owning carrier loop", "LeanIn/Runtime/Io.lean:5983", "no"),
+    ("MT05", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoTokenMessage "Io.connect",
+      "Io.connect: the connect-token space is exhausted", "LeanIn/Runtime/Io.lean:5987", "no"),
+    ("MT05", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoTokenMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the connect-token space is exhausted", "LeanIn/Runtime/Io.lean:5987", "no"),
+    ("MT06", "Io.connect", LeanIn.Runtime.Io.connectPinnedNoTicketMessage "Io.connect",
+      "Io.connect: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:5991", "no"),
+    ("MT06", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedNoTicketMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:5991", "no"),
+    ("MT07a", "Io.connect", LeanIn.Runtime.Io.connectSubmissionRefusedMessage,
+      "Io.connect: the loop refused a connect submission", "LeanIn/Runtime/Io.lean:5995", "no"),
+    ("MT07b", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPipeSubmissionRefusedMessage,
+      "Io.connectPipePinned: the loop refused a path connect submission", "LeanIn/Runtime/Io.lean:5999", "no"),
+    ("MT08", "Io.connect", LeanIn.Runtime.Io.connectPinnedMismatchedCompletionMessage "Io.connect",
+      "Io.connect: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6003", "no"),
+    ("MT08", "Io.connectPipePinned", LeanIn.Runtime.Io.connectPinnedMismatchedCompletionMessage "Io.connectPipePinned",
+      "Io.connectPipePinned: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6003", "no"),
+    ("MT09", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerNoIdentityMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling step carries no current firing identity, so the connect's owner cannot be checked", "LeanIn/Runtime/Net.lean:314", "no"),
+    ("MT09", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerNoIdentityMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling step carries no current firing identity, so the connect's owner cannot be checked", "LeanIn/Runtime/Net.lean:314", "no"),
+    ("MT10", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerWrongExecutorMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:318", "no"),
+    ("MT10", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerWrongExecutorMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:318", "no"),
+    ("MT11", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerNotRegisteredMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified", "LeanIn/Runtime/Net.lean:322", "no"),
+    ("MT11", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerNotRegisteredMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the calling thread is not registered as the supplied executor's lane, so the connect's owner cannot be verified", "LeanIn/Runtime/Net.lean:322", "no"),
+    ("MT12", "Runtime.connectPinned", LeanIn.Runtime.connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPinned",
+      "Runtime.connectPinned: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:326", "no"),
+    ("MT12", "Runtime.connectPipePinned", LeanIn.Runtime.connectPinnedOwnerIdentityMismatchMessage "Runtime.connectPipePinned",
+      "Runtime.connectPipePinned: the returned connection identity does not name the calling step's executor and worker; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:326", "no"),
+    ("MT13", "exact", LeanIn.Net.Tcp.PinnedClient.pinnedClientConnectNoOwnerMessage,
+      "PinnedClient.connect: the owning step carried no owner-stop capability", "LeanIn/Net/Tcp.lean:2551", "no"),
+    ("MT14", "op=PinnedClient.recv", LeanIn.Net.Tcp.PinnedClient.pinnedClientOwnerRefusalMessage "PinnedClient.recv",
+      "PinnedClient: operation is not on its owning carrier", "LeanIn/Net/Tcp.lean:2556", "no"),
+    ("MT15", "exact", LeanIn.Runtime.Io.spawnPinnedNoOwnerMessage,
+      "Process.spawnPinned: a pinned spawn requires an owning carrier", "LeanIn/Runtime/Io.lean:8566", "no"),
+    ("MT16", "exact", LeanIn.Runtime.Io.spawnPinnedLaneMismatchMessage,
+      "Process.spawnPinned: the recorded current identity names a different lane than the settlement capability", "LeanIn/Runtime/Io.lean:8570", "no"),
+    ("MT17", "exact", LeanIn.Runtime.Io.spawnPinnedNoLaneIdentityMessage,
+      "Process.spawnPinned: a pinned spawn requires a recorded current lane identity", "LeanIn/Runtime/Io.lean:8574", "no"),
+    ("MT18", "exact", LeanIn.Runtime.Io.spawnPinnedNoLoopMessage,
+      "Process.spawnPinned: a pinned spawn requires an owning carrier loop", "LeanIn/Runtime/Io.lean:8578", "no"),
+    ("MT19", "exact", LeanIn.Runtime.Io.spawnPinnedNoTokenMessage,
+      "Process.spawnPinned: the spawn-token space is exhausted", "LeanIn/Runtime/Io.lean:8582", "no"),
+    ("MT20", "exact", LeanIn.Runtime.Io.spawnPinnedNoTicketMessage,
+      "Process.spawnPinned: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:8586", "no"),
+    ("MT21", "exact", LeanIn.Runtime.Io.spawnPinnedMismatchedCompletionMessage,
+      "Process.spawnPinned: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:8590", "no"),
+    ("MT22", "worker=1", LeanIn.Runtime.placeOnRefusedMessage 1,
+      "Pinned.placeOn: worker 1's pinned lane refused the placement because its executor stopped accepting pinned work", "LeanIn/Runtime/Net.lean:302", "no"),
+    ("MT23", "exact", LeanIn.Runtime.pinnedFinallyRefusedMessage,
+      "Pinned.finally: the connection owner's executor stopped accepting work before the finalizer could start", "LeanIn/Runtime/Net.lean:298", "no"),
+    ("MT24", "exact", LeanIn.Runtime.pinnedCancelSharedNoAdmissionMessage,
+      "Pinned.cancelShared: the target owner's executor stopped accepting pinned work before the request", "LeanIn/Runtime/Net.lean:306", "no"),
+    ("MT25", "exact", LeanIn.Runtime.pinnedCancelSharedNoRouteMessage,
+      "Pinned.cancelShared: the target owner's route is no longer available", "LeanIn/Runtime/Net.lean:310", "no"),
+    ("MT26", "exact", LeanIn.Runtime.pinnedClosedMessage,
+      "Pinned: the connection owner's executor closed before the awaited work settled", "LeanIn/Runtime/Net.lean:294", "no"),
+    ("MT27", "what=Pinned.spawn", LeanIn.Runtime.laneOwnerNoIdentityMessage "Pinned.spawn",
+      "Pinned.spawn: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Runtime/Net.lean:333", "no"),
+    ("MT28", "what=Pinned.spawn,worker=1,owner=0", LeanIn.Runtime.laneOwnerWrongWorkerMessage "Pinned.spawn" 1 0,
+      "Pinned.spawn: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Runtime/Net.lean:338", "no"),
+    ("MT29", "what=Io.Conn.send", LeanIn.Runtime.connOwnerNoIdentityMessage "Io.Conn.send",
+      "Io.Conn.send: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Runtime/Io.lean:1130", "no"),
+    ("MT30", "what=Io.Conn.send,worker=1,owner=0", LeanIn.Runtime.connOwnerWrongWorkerMessage "Io.Conn.send" 1 0,
+      "Io.Conn.send: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Runtime/Io.lean:1135", "no"),
+    ("MT31", "open1", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenNoOwnerMessage,
+      "Udp.PinnedClient.open: the owning step carried no owner-stop capability", "LeanIn/Net/Udp.lean:242", "no"),
+    ("MT31", "open2", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenWrongLaneMessage,
+      "Udp.PinnedClient.open: the step is not firing on its owner-stop capability's lane", "LeanIn/Net/Udp.lean:247", "no"),
+    ("MT31", "open3", LeanIn.Net.Udp.PinnedClient.pinnedClientOpenNoIdentityMessage,
+      "Udp.PinnedClient.open: the step carries no current firing identity", "LeanIn/Net/Udp.lean:251", "no"),
+    ("MT32", "op=Udp.PinnedClient.sendTo,worker=1,owner=0", LeanIn.Net.Udp.PinnedClient.pinnedClientOwnerWrongWorkerMessage "sendTo" 1 0,
+      "Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another executor)", "LeanIn/Net/Udp.lean:256", "no"),
+    ("MT32", "op=Udp.PinnedClient.sendTo,noIdentity", LeanIn.Net.Udp.PinnedClient.pinnedClientOwnerNoIdentityMessage "sendTo",
+      "Udp.PinnedClient.sendTo: the step carries no current firing identity, so the owner lane cannot be checked", "LeanIn/Net/Udp.lean:260", "no"),
+    ("MT33a", "exact", LeanIn.Runtime.servePinnedPinnedRouteMessage,
+      "Conn.servePinned: the connection was constructed on a pinned owner route (a group listener, a pinned connect, or a born-pinned process's stdio end), so this wrapper does not install its owner route", "LeanIn/Runtime/Net.lean:342", "no"),
+    ("MT33b", "exact", LeanIn.Runtime.servePinnedNoIdentityMessage,
+      "Conn.servePinned: the calling step carries no current firing identity, so the connection's current owner cannot be checked", "LeanIn/Runtime/Net.lean:346", "no"),
+    ("MT33c", "exact", LeanIn.Runtime.servePinnedWrongExecutorMessage,
+      "Conn.servePinned: the calling step fires on a different executor than the one given; an equal worker index is not ownership", "LeanIn/Runtime/Net.lean:350", "no"),
+    ("MT33d", "exact", LeanIn.Runtime.servePinnedNotRegisteredMessage,
+      "Conn.servePinned: the calling thread is not registered as the supplied executor's lane, so the connection's current owner cannot be verified", "LeanIn/Runtime/Net.lean:354", "no"),
+    ("MT33e", "exact", LeanIn.Runtime.servePinnedNotAcceptedMessage,
+      "Conn.servePinned: the connection was not accepted on a carrier loop, so there is no current owner loop to pin it to", "LeanIn/Runtime/Net.lean:358", "no"),
+    ("MT33f", "acceptingThread=1,here=2", LeanIn.Runtime.servePinnedOwnerThreadMessage 1 2,
+      "Conn.servePinned: the connection's current owner is thread 1, not the calling thread 2; only the connection's current owner may pin it", "LeanIn/Runtime/Net.lean:362", "no"),
+    ("MT33g", "err=route-detail", LeanIn.Runtime.servePinnedAlreadyServedMessage "route-detail",
+      "Conn.servePinned: the connection already has a delivery route installed, so it was already served: route-detail", "LeanIn/Runtime/Net.lean:366", "no"),
+    ("MT34a", "exact", LeanIn.Runtime.ParkedLane.attachNoOwnerStopMessage,
+      "ParkedLane.attach: the calling step carries no owner-stop capability, so its lane cannot be captured", "LeanIn/Runtime/Net.lean:4454", "no"),
+    ("MT34b", "exact", LeanIn.Runtime.ParkedLane.attachNoIdentityMessage,
+      "ParkedLane.attach: the calling step carries no current firing identity or owner-wake route, so its lane cannot be captured", "LeanIn/Runtime/Net.lean:4459", "no"),
+    ("MT34c", "exact", LeanIn.Runtime.ParkedLane.attachNotOwnerLaneMessage,
+      "ParkedLane.attach: the calling step is not firing on its recorded owner lane", "LeanIn/Runtime/Net.lean:4463", "no"),
+    ("MT34d", "exact", LeanIn.Runtime.ParkedLane.attachAlreadyAttachedMessage,
+      "ParkedLane.attach: the home already has an attached lane; one loop may attach", "LeanIn/Runtime/Net.lean:4467", "no"),
+    ("MT34e", "capacity=0", LeanIn.Runtime.ParkedLane.homeCapacityMessage 0,
+      "ParkedLane.Home.new: capacity 0 leaves no room for a value, so an offerer could never be served", "LeanIn/Runtime/Net.lean:4471", "no"),
+    ("MT34f", "ticket=laneExited", LeanIn.Runtime.ParkedLane.ticketLaneExitedMessage,
+      "ParkedLane: the lane exited before this item ran", "LeanIn/Runtime/Net.lean:4475", "no"),
+    ("MT34f", "ticket=laneClosed", LeanIn.Runtime.ParkedLane.ticketLaneClosedMessage,
+      "ParkedLane: the lane closed before this item ran", "LeanIn/Runtime/Net.lean:4479", "no"),
+    ("MT34f", "ticket=cancelled,reason=test-reason", LeanIn.Runtime.ParkedLane.ticketLaneCancelledMessage "test-reason",
+      "ParkedLane: the lane was cancelled before this item ran: test-reason", "LeanIn/Runtime/Net.lean:4483", "no"),
+    ("MT34f", "ticket=failed,cause=test-cause", LeanIn.Runtime.ParkedLane.ticketLaneFailedMessage "test-cause",
+      "ParkedLane: the lane failed before this item ran: test-cause", "LeanIn/Runtime/Net.lean:4487", "no"),
+    ("MT34f", "ticket=stepCancelled", LeanIn.Runtime.ParkedLane.stepCancelledMessage,
+      "ParkedLane: the in-flight step was cancelled", "LeanIn/Runtime/Net.lean:4491", "no"),
+    ("MT35", "exact", LeanIn.Runtime.Io.selfStdioNoCarrierMessage,
+      "Io: the calling thread owns no carrier loop", "LeanIn/Runtime/Io.lean:8772", "no"),
+    ("MT36", "fd=2,e=dup-detail", LeanIn.Runtime.Io.selfStdioDuplicateMessage 2 "dup-detail",
+      "Io.selfStdio: could not duplicate standard descriptor 2: dup-detail", "LeanIn/Runtime/Io.lean:8780", "no"),
+    ("MT37", "exact", LeanIn.Runtime.Io.stoppedLoopMessage,
+      "Io: the libuv loop has been stopped", "LeanIn/Runtime/Io.lean:2462", "no"),
+    ("MT38", "exact", LeanIn.Runtime.withCarrierLoopNestedMessage,
+      "Runtime.withCarrierLoop: the calling thread already owns a carrier loop; nest operations on one loop through runOn", "LeanIn/Runtime/Basic.lean:904", "no"),
+    ("MT39", "owner=1,here=2", LeanIn.Runtime.Io.carrierLoopOwnerRefusedMessage 1 2,
+      "Io.CarrierLoop: a loop is driven only by its owning carrier thread (1), not 2", "LeanIn/Runtime/Io.lean:2495", "no"),
+    ("MT40", "exact", "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides",
+      "Runtime.serveShared: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides", "LeanIn/Runtime/Net.lean:4274", "yes"),
+    ("MT41", "exact", LeanIn.Runtime.serveSharedUnregisteredMessage,
+      "Runtime.serveShared: the serving owner's executor closed admission before the accepted body could be registered", "LeanIn/Runtime/Net.lean:371", "no"),
+    ("MT42", "exact", LeanIn.Runtime.serveSharedSettledTwiceMessage,
+      "Runtime.serveShared: a served body settled twice", "LeanIn/Runtime/Net.lean:375", "no"),
+    ("MT43", "exact", LeanIn.Runtime.serveGroupConnectionAnotherLoopMessage,
+      "Runtime.serveGroupCarriers: the accepted connection belongs to another loop", "LeanIn/Runtime/Net.lean:379", "no"),
+    ("MT44", "exact", LeanIn.Runtime.Spawn.spawnCallerLaneClosedMessage,
+      "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission", "LeanIn/Runtime/Basic.lean:208", "no"),
+    ("MT45", "exact", LeanIn.Runtime.drainNoDeliveryRouteMessage,
+      "Drain: the terminal report has no delivery route for its waiters", "LeanIn/Runtime/Scope.lean:342", "no"),
+    ("MT46", "exact", LeanIn.Runtime.serveGroupZeroCarriersMessage,
+      "Runtime.serveGroupCarriers: at least one carrier is required", "LeanIn/Runtime/Net.lean:383", "no"),
+    ("MT47", "p=2,workers=1", LeanIn.Runtime.serveGroupCarriersExceedWorkersMessage 2 1,
+      "Runtime.serveGroupCarriers: 2 carriers exceed the executor's 1 workers", "LeanIn/Runtime/Net.lean:387", "no"),
+    ("MT48", "adopt=shuttingDown", "Io.adoptPipe: the selected loop is shutting down and has no table",
+      "Io.adoptPipe: the selected loop is shutting down and has no table", "LeanIn/Runtime/Io.lean:6187", "yes"),
+    ("MT48", "adopt=noToken", "Io.adoptPipe: the adoption-token space is exhausted",
+      "Io.adoptPipe: the adoption-token space is exhausted", "LeanIn/Runtime/Io.lean:6197", "yes"),
+    ("MT48", "adopt=noTicket", "Io.adoptPipe: the registration-ticket space is exhausted",
+      "Io.adoptPipe: the registration-ticket space is exhausted", "LeanIn/Runtime/Io.lean:6202", "yes"),
+    ("MT48", "adopt=submissionRefused", "Io.adoptPipe: the selected loop refused the adoption submission",
+      "Io.adoptPipe: the selected loop refused the adoption submission", "LeanIn/Runtime/Io.lean:6222", "yes"),
+    ("MT48", "adopt=mismatchedCompletion", "Io.adoptPipe: the loop delivered a mismatched completion",
+      "Io.adoptPipe: the loop delivered a mismatched completion", "LeanIn/Runtime/Io.lean:6229", "yes")
+  ]
+  for entry in rows do
+    let (row, inst, newText, oldText, controlSite, unchanged) := entry
+    IO.println (s!"record:refusal|row={row}|instance={inst}" ++
+      s!"|new={refusalField newText}|old={refusalField oldText}" ++
+      s!"|controlSite={controlSite}|unchanged={unchanged}")
+  return 0
+
+/-- **Refusal-message observation mode.** `--refusal-message <RM1|RM2|RM3|RM4|RM5|RM6|table>` prints the
+named-field refusal records for the requested case; `RM4` takes a `plain`, `carrier`, `nested` or `drive` leg,
+and `RM2` is an alias for `table`. -/
+private def refusalMessageMode (args : List String) : IO UInt32 := do
+  match args with
+  | "RM1" :: _ => refusalRM1
+  | "RM5" :: _ => refusalRM5
+  | "RM3" :: _ => refusalRM3
+  | "RM4" :: rest =>
+      match rest with
+      | "plain" :: _ => refusalRM4Plain
+      | "carrier" :: _ => refusalRM4Carrier
+      | "nested" :: _ => refusalRM4Nested
+      | "drive" :: _ => refusalRM4Drive
+      | _ =>
+          IO.eprintln "controls --refusal-message RM4 takes plain, carrier, nested or drive"
+          return 2
+  | "RM6" :: _ => refusalRM6
+  | "RM2" :: _ => refusalTable
+  | "table" :: _ => refusalTable
+  | _ =>
+      IO.eprintln "controls --refusal-message takes RM1, RM2, RM3, RM4, RM5, RM6 or table"
+      return 2
+
+/-- Entry point for `controls --refusal-message <case|table>`, keeping the standard controls baseline
+header before the observation. -/
+def refusalMessageRun (args : List String) : IO UInt32 := do
+  IO.println "controls for the bridge axioms"
+  (← IO.getStdout).flush
+  refusalMessageMode args
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -12281,6 +18692,14 @@ def runMode (args : List String) : IO UInt32 := do
   | "--runtime-drain" :: _ => return ← runtimeDrain
   | "--runtime-cancel" :: _ => return ← runtimeCancel
   | "--cancel-finalizer" :: rest => return ← cancelFinalizer rest
+  | "--cancel-handler" :: rest =>
+    match rest with
+    | [] | "CH1" :: _ => return ← cancelHandlerCH1
+    | "CH2" :: _ => return ← cancelHandlerCH2
+    | "CH3" :: _ => return ← cancelHandlerCH3
+    | _ =>
+        IO.eprintln "controls --cancel-handler takes CH1, CH2 or CH3"
+        return 2
   | "--cancel-shared" :: rest => return ← cancelSharedControl rest
   | "--cancel-model" :: rest => return ← cancelModel rest
   | "--runtime-resolve-cancel" :: _ => return ← runtimeResolveCancel
@@ -12333,6 +18752,56 @@ def runMode (args : List String) : IO UInt32 := do
     | _ =>
       IO.eprintln "controls --udp-contract takes UD1, UD2 or UD3"
       return 2
+  | "--select-contract" :: rest =>
+    match rest with
+    | [] | "SL1" :: _ => return ← selectContractSL1
+    | "SL2" :: _ => return ← selectContractSL2
+    | "SL3" :: _ => return ← selectContractSL3
+    | "SL4" :: _ => return ← selectContractSL4
+    | "SL5" :: _ => return ← selectContractSL5
+    | _ =>
+        IO.eprintln "controls --select-contract takes SL1, SL2, SL3, SL4 or SL5"
+        return 2
+  | "--persistent-read-probe" :: rest =>
+    match rest with
+    | [] | "PR1" :: _ => return ← persistentReadPR1
+    | "PR2" :: _ => return ← persistentReadPR2
+    | _ =>
+        IO.eprintln "controls --persistent-read-probe takes PR1 or PR2"
+        return 2
+  | "--refusal-message" :: rest =>
+    return ← refusalMessageMode rest
+  | "--parked-lane" :: rest =>
+    match rest with
+    | [] | "PK1" :: _ => return ← parkedLanePK1
+    | "PK2" :: _ => return ← parkedLanePK2
+    | "PK3" :: _ => return ← parkedLanePK3
+    | "PK4" :: _ => return ← parkedLanePK4
+    | _ =>
+        IO.eprintln "controls --parked-lane takes PK1, PK2, PK3 or PK4"
+        return 2
+  | "--drain-combinator" :: rest =>
+    match rest with
+    | [] | "DR1" :: _ => return ← drainDR1
+    | "DR2" :: _ => return ← drainDR2
+    | "DR3" :: _ => return ← drainDR3
+    | "DR4" :: _ => return ← drainDR4
+    | "DR5" :: _ => return ← drainDR5
+    | "DR6" :: _ => return ← drainDR6
+    | "DR7" :: _ => return ← drainDR7
+    | "DR8" :: _ => return ← drainDR8
+    | _ =>
+        IO.eprintln "controls --drain-combinator takes DR1, DR2, DR3, DR4, DR5, DR6, DR7 or DR8"
+        return 2
+  | "--drain-contract" :: rest =>
+    match rest with
+    | [] | "DC1" :: _ => return ← drainContractDC1
+    | "DC2" :: _ => return ← drainContractDC2
+    | "DC3" :: _ => return ← drainContractDC3
+    | "DC4" :: _ => return ← drainContractDC4
+    | _ =>
+        IO.eprintln "controls --drain-contract takes DC1, DC2, DC3 or DC4"
+        return 2
   | "--runtime-handle" :: rest =>
     let readyFile :=
       match argValue rest "--ready-file" with

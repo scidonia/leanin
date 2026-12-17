@@ -268,8 +268,9 @@ capability for the operation's owner lane.
 armed receiver.
 
 **Then:** the operation refuses with the exact per-operation owner-refusal sentence in the established shape
-(`Udp.PinnedClient.sendTo: the step is firing on worker 1, not the owner worker 0 (or it is on another
-executor)`), parsed by `lane_refusal_parse` so the voice, the attempt worker index and the owner worker index
+(`Udp.PinnedClient.sendTo: the step is firing on worker 1, not the client's owner worker 0 (or it is on another
+executor); run the operation on the client's owner lane`), parsed by `lane_refusal_parse` so the voice, the
+attempt worker index and the owner worker index
 are all bound and equal to the record's `foreignLane` and `ownerWorker` fields; `sendResult=error` and the
 whole sentence is anchored. The driver then completes an owner-lane control round-trip on the same armed
 receiver and reports no delivery for the refused attempt: the received `payloadHex` is byte-identical to the

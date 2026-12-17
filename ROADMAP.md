@@ -1,349 +1,2405 @@
-# Roadmap: 0.13.0 - lock fixes on the hot paths
+# Roadmap: 0.20.0 — machine target and runtime line
 
-0.13.0 is the current versioned release; v0.12.0 was the last tag before it. Its core is removing unnecessary synchronization and Lean marking from hot runtime paths. Landed in this collector (the merge ancestry is the record): the per-carrier start hook (A1), the pinned-lane atomic readiness bit (A2, kept on the component gate), the explicit `Task.JoinSet` (A5), the documentation rewrite, A3 (the Join fast path), A4 (the checked atomic task ids), L3 (the deque-backed owner ring), S1 (the pinned-lane stop/admission, partial: C1/C2/C4/C6/C9 recorded gaps), L1 (the lean owner cell) and L2 (the private pinned owner lane). The lock slate is complete, and the pre-promotion gate is closed: M1 landed (merge `3f74889`, the model/FIFO narrowing). Released as `v0.13.0`; the release record is [`docs/releases/0.13.0.md`](docs/releases/0.13.0.md). The release gate is met. After the release, the deferred documentation/test-doc workstream and the S1 C-gap decision remain. For the DAG frontier, the merged set is A1,A2,A3,A4,A5,L3,S1,L1,L2,M1. The item descriptions below are the slate's history:
+0.20.0 turns the machine specification into emitted behavior and completes the migrated-surface cutover before the release closes. The written contract is `docs/design/12-machine-spec.md` (merged at `bcaa4dd`); this line implements it through M1–M5 and carries the named runtime items that the 0.20 consultations selected: parked-lane attach (#195), general handler cancellation (#189), guaranteed-lossless pinned-group drain (#197), native heterogeneous select and the persistent-read probe (#170), the refusal-message audit (#198), the `async def` visibility-modifier fix, and the delivery documentation.
 
-- **S1** - the pinned-lane stop/admission gap (#139): an item accepted between an empty take and the stop flag is currently stranded, in the current lane and both alternatives.
-- **L1** - the ordinary worker pool's lean owner cell: keep the same mutex semantics for thieves/flush, remove `Std.Mutex.atomically`'s wrapper from the owner path.
-- **L2** - the private pinned owner lane (#138): a carrier-local C/FFI cell for the owner's own wins, a mutex submission queue for foreign producers, the owner drains; per-producer FIFO.
-- **A3/A4** - the per-task Join fast path and the atomic spawn-id counter, queued behind A2.
-- **L3** - the owner ring's capacity-scaled copy: measure and either replace it with a depth-independent representation or record the rejection.
+The machine-target chain is serial on the shared compiler surface. M1 closes the reference-CPS pairing oracle; M2 pins typed-raise preservation and decides the native abort route; M3 compiles completion-callback bodies as machine entries, records the native abort acceptance case (#204), and applies the computed inlining policy from its defined analysis graph; M4 lands owner-lane delivery for machine-await in pinned bodies; M5 migrates the named surface and retires the transitional `Pinned.race2` sites. M5 waits for both M4 and #170, because the replacement selection API is cleared by the persistent-read probe before the old path is removed.
 
-Shared surfaces order the work. S1, L1 and L2 all edit `LeanIn/Sched/Executor.lean` and land in that order; L2 also depends on S1's stop/admission contract (interface T1) and follows L1 in the serialize component. A3 and A4 share `LeanIn/Task/Basic.lean` and `c/netuv.c` and land in that order. L3 owns `LeanIn/Sched/Pool.lean` and is independent. L2 uses a new C file, not `c/netuv.c`, so the pinned-lane work does not serialise behind A3/A4.
+The runtime line is independent of the compiler chain except where files are shared: #195 defines the parked-lane attach shape; #189 composes cancellation with its typed exit; the drain combinator and #197 compose the teardown family; #170 adds native select and the persistent-read probe over the loop shape; #198 audits the final refusal surface; the documentation item records the resulting contracts. Items that share `LeanIn/Test/Control.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, or `LeanIn/Async.lean` serialise in the listed order; an item that needs a path outside its owned paths asks for an ownership amendment before editing.
 
-The private lane's ordering decision is recorded here: the owner's private lane preserves owner-push order, the foreign submission queue preserves submission order, and **global cross-producer oldest-first is not part of the contract** after L2; the current lane's implementation happens to be one FIFO per carrier, and the model/doc must be narrowed accordingly. SC1/SC2 and PLA/PLB do not observe the cross-producer order.
+M1 shares `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh` with M5 to re-pin the reference-form totals with measured provenance, including the M1 continuation-lambda and M2 direct-`step` counts the spawn-await reference form necessarily adds; M2 shares the same two census files to re-pin the totals its typed reference-CPS raise-pairing declarations move under the same provenance rule; A195 shares them to re-pin the totals and needle counts its parked-lane control additions move under the same provenance rule; A189 and M3C share the same two census files for their measured totals under that rule; M5 re-pins the migrated-surface census at cutover. A189 carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/05-cancellation.md` for the cancellation contract changes its wiki stage creates, plus `docs/async-workplan.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the retired no-general-cancellation note, generalized scope waits and VM parking-effect wording; M3C carries `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` alongside its machine-target pages. M3A carries the same census files plus `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. DRAIN and A170 share the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown, native-select and persistent-read contract changes their wiki stages create. DRAIN also carries `docs/design/08-service.md` for the drain-gate, `drainWith`, `Drain.Policy` and `Drain.Report` contract its addition makes stale. A170 carries `docs/decisions.md`, `docs/tokio-workplan.md` and `docs/async-workplan.md` to mark the retired heterogeneous-select and deadline-arm absence claims superseded. A197 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/08-service.md`, `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` for the teardown-contract changes its wiki stage creates. A197 also carries `LeanIn/Runtime/Multi.lean` for the contradicted active-sibling drain claim and `docs/design/04-pinning.md`, `docs/design/06-io-and-timers.md`, `docs/decisions.md` and `docs/design/00-glossary.md` for the line anchors its changes displace. M3I shares the census files and `docs/interface.md`, `docs/async-guide.md` and `docs/design/07-compiled-machines.md` for the inlining status, measurement-bound and generated-shape wording it creates. M3I also carries `LeanIn/Async.lean` module comments, `LeanIn/Test/TracePairing.lean`, `tests/trace-harness-contract.md` and `tests/machine-composition-contract.md` for the replaced callback-family, finalizer and M3 cannot-cover wording its computed-inlining change makes stale. M4 shares the census files and `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/05-cancellation.md` for the machine-await pinned delivery boundary, refusal and stop-case wording its wiki stage creates. M4 also carries `docs/design/04-pinning.md` and `docs/pinned-conn.md` for the cross-reference to the new `PinnedConn.route`/`PinnedConnRoute` owner-lane delivery route and pinned-body lowering. M5 carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/05-cancellation.md`, `docs/design/07-compiled-machines.md`, `docs/design/04-pinning.md`, `docs/design/08-service.md`, `docs/decisions.md`, `docs/async-workplan.md`, `docs/tokio-workplan.md`, `docs/PERFORMANCE.md`, `docs/pinned-conn.md`, `docs/design/06-io-and-timers.md` and `README.md` for the surface migration and transitional `race2` retirement its cutover makes stale. A198 shares the census files and `docs/async-guide.md`, `docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`, `docs/design/05-cancellation.md` and `docs/decisions.md` for the refusal-message contract and name-link audit wording its wiki stage makes stale. A198 also carries `LeanIn/Net/Udp.lean`, `LeanIn/Exe/SelfStdioLineDriver.lean`, `LeanIn/Net/SelfStdio.lean`, the consumer contract fixtures it lists (loop-boundary, run-fresh, self-stdio-line, tcp-released-loop, process, uds-pinned, tcp-client, pinned-client, parked-lane, pinned-cross-executor-cancel, udp, stop-drain, native-registration, rehome) and doc-only `docs/design/04-pinning.md`, `docs/design/06-io-and-timers.md`, `docs/pinned-conn.md` for the refusal-message contract replacement and affected rows. A198 also carries `docs/transport.md`, `docs/releases/0.20.0.md`, `docs/design/00-glossary.md`, `docs/design/01-mental-model.md`, `docs/design/02-sharing.md`, `docs/design/08-service.md`, `docs/design/10-using.md` and `docs/design/11-signals.md` for the dependent refusal wording and source anchors its runtime changes displace. M1 also updates the `AGENTS.md` trace-pairing paragraph and the `docs/design/12-machine-spec.md` M1 status, migration path and oracle-check limits that its oracle changes make stale; `docs/design/12-machine-spec.md` is shared with M5. M2–M5 carry the same two pages as shared doc paths for the status, migration and contract changes each stage makes, so their wiki stages do not leave the reader-facing pages asserting the previous stage. M2 also carries `docs/interface.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md` and `tests/trace-harness-contract.md` for the raise/abort channel, internal abort destination, generated-field and oracle-limit wording its lowering changes make stale. VIS carries `docs/async-guide.md`, `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md` and the `LeanIn/Async/Machine.lean` comment for the visibility-modifier wording its declaration change makes stale.
 
-Measurement rules: paired or interleaved in one invocation, host load recorded, commit and command recorded, and no ratio from a single reading. The focused owner-pair numbers are mechanism attribution; the end-to-end continuation and bulk numbers are the claim. Performance records go to `docs/PERFORMANCE.md` with the commit each was measured on after the release.
-
-The release is cut after the slate lands and the full gate is green; the final pull request is the existing draft against `main` (#124). The IO breadth line (0.14) is unchanged.
+Evidence that observes behavior states the revision it observed. Native abort (#204) is a test plan until M3 runs it; the channel matrix, the pinned entry-point boundary table and the persistent-read probe are labelled planned until their owning contract is green. The release closes when the full gate is green on the collector and PR #196 is ready.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/leanin-0.13.0",
-  "base": "06bbbefdb66882f2592d033aac127150bbe187ed",
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "M1 reference CPS forms enter the DC1 census marker; M1 must re-pin the M3a/M3b totals with measured provenance while M5 retains the migrated-surface cutover re-pin",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean"
+          ],
+          "to": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "M1 oracle changes reader-facing trace-pairing and machine-spec status pages; authorize AGENTS.md and the shared machine spec status/oracle limits",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/TracePairing.lean",
+            "tests/trace-harness-contract.md",
+            "tests/trace-harness-contract.sh",
+            "tests/trace-harness/records",
+            "lakefile.lean",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "Every machine-target item lands reader-facing trace-pairing and machine-spec status updates; pre-assign AGENTS.md and docs/design/12-machine-spec.md to M2-M5 as shared surfaces",
+      "changes": [
+        {
+          "item": "M2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3A",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3I",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "VIS changes the async def declaration visibility surface; authorize the reader-facing async guide, compiled-machines page, machine spec and Machine.lean terminology updates its change makes stale",
+      "changes": [
+        {
+          "item": "VIS",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/visibility-modifier-contract.md",
+            "tests/visibility-modifier-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/visibility-modifier-contract.md",
+            "tests/visibility-modifier-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md",
+            "LeanIn/Async/Machine.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "M2 typed reference-CPS raise-pairing declarations enter the DC1 M3a census; authorize M2 to re-pin the measured totals with provenance while detector, needles and arms stay unchanged",
+      "changes": [
+        {
+          "item": "M2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "M2 changes generated runner/abort fields and the raise/abort contract; authorize the reader-facing interface, async guide, compiled-machines and trace-harness contract updates its change makes stale",
+      "changes": [
+        {
+          "item": "M2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "tests/trace-harness-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "A195 parked-lane controls add six continuation-lambda census markers in Control.lean; authorize measured DC1 re-pin of totals and needle counts with provenance",
+      "changes": [
+        {
+          "item": "A195",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "M3C and A189 add census markers and reader-facing contract changes; pre-assign the census files and affected doc pages as shared surfaces",
+      "changes": [
+        {
+          "item": "A189",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "M3C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Async/StdAsync.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-composition-contract.md",
+            "tests/machine-composition-contract.sh",
+            "tests/machine-composition",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 10,
+      "source": "#proposal",
+      "reason": "M3A inlining changes generated machine code and reader-facing contracts; pre-assign census files and affected doc pages as shared surfaces",
+      "changes": [
+        {
+          "item": "M3A",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/vm-errors-contract.md",
+            "tests/vm-errors-contract.sh",
+            "tests/native-abort-contract.md",
+            "tests/native-abort-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 11,
+      "source": "#proposal",
+      "reason": "A189 generalizes scope cancellation beyond timers; authorize the async workplan, machine spec and compiled machines updates its change makes stale",
+      "changes": [
+        {
+          "item": "A189",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/cancel-handler-contract.md",
+            "tests/cancel-handler-contract.sh",
+            "tests/cancel-finalizer-contract.md",
+            "tests/cancel-finalizer-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/async-workplan.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "DRAIN and A170 add census markers and reader-facing cancellation/select docs; pre-assign census files and affected doc pages as shared surfaces",
+      "changes": [
+        {
+          "item": "DRAIN",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-combinator-contract.md",
+            "tests/drain-combinator-contract.sh",
+            "docs/interface.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-combinator-contract.md",
+            "tests/drain-combinator-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "A170",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Select.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/select-contract.md",
+            "tests/select-contract.sh",
+            "tests/persistent-read-probe.md",
+            "tests/persistent-read-probe.sh",
+            "docs/interface.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Select.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/select-contract.md",
+            "tests/select-contract.sh",
+            "tests/persistent-read-probe.md",
+            "tests/persistent-read-probe.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 13,
+      "source": "#proposal",
+      "reason": "M3I inlining changes generated machine code and measurement docs; pre-assign census files and affected reader pages as shared surfaces",
+      "changes": [
+        {
+          "item": "M3I",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 14,
+      "source": "#proposal",
+      "reason": "DRAIN changes the service drain contract; authorize the service chapter update and its stale anchors",
+      "changes": [
+        {
+          "item": "DRAIN",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-combinator-contract.md",
+            "tests/drain-combinator-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Async/Service.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-combinator-contract.md",
+            "tests/drain-combinator-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/08-service.md"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 15,
+      "source": "#proposal",
+      "reason": "A170 lands native heterogeneous select; authorize superseding notes in decisions, tokio workplan and async workplan",
+      "changes": [
+        {
+          "item": "A170",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Select.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/select-contract.md",
+            "tests/select-contract.sh",
+            "tests/persistent-read-probe.md",
+            "tests/persistent-read-probe.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Select.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/select-contract.md",
+            "tests/select-contract.sh",
+            "tests/persistent-read-probe.md",
+            "tests/persistent-read-probe.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/decisions.md",
+            "docs/tokio-workplan.md",
+            "docs/async-workplan.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 16,
+      "source": "#proposal",
+      "reason": "A197 teardown contracts add census markers and reader-facing teardown documentation; pre-assign census files and affected doc pages as shared surfaces",
+      "changes": [
+        {
+          "item": "A197",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-contract.md",
+            "tests/drain-contract.sh",
+            "docs/interface.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-contract.md",
+            "tests/drain-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/08-service.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 17,
+      "source": "#proposal",
+      "reason": "A197 lands pinned-group serve-loop drain; authorize the contradicted Multi.lean claim and displaced anchor pages",
+      "changes": [
+        {
+          "item": "A197",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-contract.md",
+            "tests/drain-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/08-service.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/drain-contract.md",
+            "tests/drain-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/08-service.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "LeanIn/Runtime/Multi.lean",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/decisions.md",
+            "docs/design/00-glossary.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 18,
+      "source": "#proposal",
+      "reason": "M3I computed inlining replaces callback-family and M3 cannot-cover wording; authorize the stale doc remediation",
+      "changes": [
+        {
+          "item": "M3I",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "tests/trace-harness-contract.md",
+            "tests/machine-composition-contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 19,
+      "source": "#proposal",
+      "reason": "M3I replaces the stale finalizer future-tense comment in TracePairing; authorize the comment remediation",
+      "changes": [
+        {
+          "item": "M3I",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "tests/trace-harness-contract.md",
+            "tests/machine-composition-contract.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-inlining-contract.md",
+            "tests/machine-inlining-contract.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "tests/trace-harness-contract.md",
+            "tests/machine-composition-contract.md",
+            "LeanIn/Test/TracePairing.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 20,
+      "source": "#proposal",
+      "reason": "M4 machine-await in pinned bodies changes the pinned delivery boundary and docs; pre-assign census files and affected doc pages",
+      "changes": [
+        {
+          "item": "M4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 21,
+      "source": "#proposal",
+      "reason": "M4 adds the PinnedConn route contract; authorize cross-references in the pinning chapter and pinned-conn guide",
+      "changes": [
+        {
+          "item": "M4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/placement-verb-contract.md",
+            "tests/placement-verb-contract.sh",
+            "AGENTS.md",
+            "docs/design/12-machine-spec.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/04-pinning.md",
+            "docs/pinned-conn.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 22,
+      "source": "#proposal",
+      "reason": "M5 cutover migrates the named surface and retires race2; pre-assign reader-facing doc pages the cutover makes stale",
+      "changes": [
+        {
+          "item": "M5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "docs/design/08-service.md",
+            "docs/decisions.md",
+            "docs/async-workplan.md",
+            "docs/tokio-workplan.md",
+            "docs/PERFORMANCE.md",
+            "docs/pinned-conn.md",
+            "README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 23,
+      "source": "#proposal",
+      "reason": "M5 deletes Pinned.race2; authorize the I/O chapter update that removes live race2 references",
+      "changes": [
+        {
+          "item": "M5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "docs/design/08-service.md",
+            "docs/decisions.md",
+            "docs/async-workplan.md",
+            "docs/tokio-workplan.md",
+            "docs/PERFORMANCE.md",
+            "docs/pinned-conn.md",
+            "README.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Exe/TcpClient.lean",
+            "LeanIn/Exe/StreamContract.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/releases/0.20.0.md",
+            "AGENTS.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/05-cancellation.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "docs/design/08-service.md",
+            "docs/decisions.md",
+            "docs/async-workplan.md",
+            "docs/tokio-workplan.md",
+            "docs/PERFORMANCE.md",
+            "docs/pinned-conn.md",
+            "README.md",
+            "docs/design/06-io-and-timers.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 24,
+      "source": "#proposal",
+      "reason": "A198 refusal audit adds test controls and reader-facing refusal documentation; pre-assign census files and affected doc pages",
+      "changes": [
+        {
+          "item": "A198",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 25,
+      "source": "#proposal",
+      "reason": "A198 refusal-message audit changes stable-voice refusal strings; authorize the unowned UDP/SelfStdio dependents, consumer contracts and doc anchors",
+      "changes": [
+        {
+          "item": "A198",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md",
+            "LeanIn/Net/Udp.lean",
+            "LeanIn/Exe/SelfStdioLineDriver.lean",
+            "LeanIn/Net/SelfStdio.lean",
+            "tests/loop-boundary-contract.md",
+            "tests/loop-boundary-contract.sh",
+            "tests/run-fresh-contract.sh",
+            "tests/run-fresh-carriers-contract.sh",
+            "tests/self-stdio-line-contract.md",
+            "tests/self-stdio-line-contract.sh",
+            "tests/tcp-released-loop-contract.md",
+            "tests/tcp-released-loop-contract.lean",
+            "tests/tcp-released-loop-contract.sh",
+            "tests/process-contract.md",
+            "tests/process-contract.sh",
+            "tests/uds-pinned-contract.md",
+            "tests/uds-pinned-contract.sh",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/pinned-client-contract.md",
+            "tests/pinned-client-contract.sh",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "tests/pinned-cross-executor-cancel-contract.md",
+            "tests/pinned-cross-executor-cancel-contract.sh",
+            "tests/udp-contract.md",
+            "tests/udp-contract.sh",
+            "tests/stop-drain-contract.sh",
+            "tests/native-registration-contract.md",
+            "tests/native-registration-contract.sh",
+            "tests/rehome.md",
+            "tests/rehome.sh",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/pinned-conn.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 26,
+      "source": "#proposal",
+      "reason": "A198 refusal audit shifts runtime lines and changes refusal voices; authorize the dependent prose and anchor refreshes",
+      "changes": [
+        {
+          "item": "A198",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md",
+            "LeanIn/Net/Udp.lean",
+            "LeanIn/Exe/SelfStdioLineDriver.lean",
+            "LeanIn/Net/SelfStdio.lean",
+            "tests/loop-boundary-contract.md",
+            "tests/loop-boundary-contract.sh",
+            "tests/run-fresh-contract.sh",
+            "tests/run-fresh-carriers-contract.sh",
+            "tests/self-stdio-line-contract.md",
+            "tests/self-stdio-line-contract.sh",
+            "tests/tcp-released-loop-contract.md",
+            "tests/tcp-released-loop-contract.lean",
+            "tests/tcp-released-loop-contract.sh",
+            "tests/process-contract.md",
+            "tests/process-contract.sh",
+            "tests/uds-pinned-contract.md",
+            "tests/uds-pinned-contract.sh",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/pinned-client-contract.md",
+            "tests/pinned-client-contract.sh",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "tests/pinned-cross-executor-cancel-contract.md",
+            "tests/pinned-cross-executor-cancel-contract.sh",
+            "tests/udp-contract.md",
+            "tests/udp-contract.sh",
+            "tests/stop-drain-contract.sh",
+            "tests/native-registration-contract.md",
+            "tests/native-registration-contract.sh",
+            "tests/rehome.md",
+            "tests/rehome.sh",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/pinned-conn.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md",
+            "LeanIn/Net/Udp.lean",
+            "LeanIn/Exe/SelfStdioLineDriver.lean",
+            "LeanIn/Net/SelfStdio.lean",
+            "tests/loop-boundary-contract.md",
+            "tests/loop-boundary-contract.sh",
+            "tests/run-fresh-contract.sh",
+            "tests/run-fresh-carriers-contract.sh",
+            "tests/self-stdio-line-contract.md",
+            "tests/self-stdio-line-contract.sh",
+            "tests/tcp-released-loop-contract.md",
+            "tests/tcp-released-loop-contract.lean",
+            "tests/tcp-released-loop-contract.sh",
+            "tests/process-contract.md",
+            "tests/process-contract.sh",
+            "tests/uds-pinned-contract.md",
+            "tests/uds-pinned-contract.sh",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/pinned-client-contract.md",
+            "tests/pinned-client-contract.sh",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "tests/pinned-cross-executor-cancel-contract.md",
+            "tests/pinned-cross-executor-cancel-contract.sh",
+            "tests/udp-contract.md",
+            "tests/udp-contract.sh",
+            "tests/stop-drain-contract.sh",
+            "tests/native-registration-contract.md",
+            "tests/native-registration-contract.sh",
+            "tests/rehome.md",
+            "tests/rehome.sh",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/pinned-conn.md",
+            "docs/transport.md",
+            "docs/releases/0.20.0.md",
+            "docs/design/00-glossary.md",
+            "docs/design/01-mental-model.md",
+            "docs/design/02-sharing.md",
+            "docs/design/08-service.md",
+            "docs/design/10-using.md",
+            "docs/design/11-signals.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 27,
+      "source": "#proposal",
+      "reason": "A198 updates stop-drain-contract.md alongside the stop-drain fixture for the new refusal voice",
+      "changes": [
+        {
+          "item": "A198",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md",
+            "LeanIn/Net/Udp.lean",
+            "LeanIn/Exe/SelfStdioLineDriver.lean",
+            "LeanIn/Net/SelfStdio.lean",
+            "tests/loop-boundary-contract.md",
+            "tests/loop-boundary-contract.sh",
+            "tests/run-fresh-contract.sh",
+            "tests/run-fresh-carriers-contract.sh",
+            "tests/self-stdio-line-contract.md",
+            "tests/self-stdio-line-contract.sh",
+            "tests/tcp-released-loop-contract.md",
+            "tests/tcp-released-loop-contract.lean",
+            "tests/tcp-released-loop-contract.sh",
+            "tests/process-contract.md",
+            "tests/process-contract.sh",
+            "tests/uds-pinned-contract.md",
+            "tests/uds-pinned-contract.sh",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/pinned-client-contract.md",
+            "tests/pinned-client-contract.sh",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "tests/pinned-cross-executor-cancel-contract.md",
+            "tests/pinned-cross-executor-cancel-contract.sh",
+            "tests/udp-contract.md",
+            "tests/udp-contract.sh",
+            "tests/stop-drain-contract.sh",
+            "tests/native-registration-contract.md",
+            "tests/native-registration-contract.sh",
+            "tests/rehome.md",
+            "tests/rehome.sh",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/pinned-conn.md",
+            "docs/transport.md",
+            "docs/releases/0.20.0.md",
+            "docs/design/00-glossary.md",
+            "docs/design/01-mental-model.md",
+            "docs/design/02-sharing.md",
+            "docs/design/08-service.md",
+            "docs/design/10-using.md",
+            "docs/design/11-signals.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Scope.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Net/Tcp.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/effect-naming-contract.md",
+            "tests/effect-naming-contract.sh",
+            "docs/interface.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/decisions.md",
+            "LeanIn/Net/Udp.lean",
+            "LeanIn/Exe/SelfStdioLineDriver.lean",
+            "LeanIn/Net/SelfStdio.lean",
+            "tests/loop-boundary-contract.md",
+            "tests/loop-boundary-contract.sh",
+            "tests/run-fresh-contract.sh",
+            "tests/run-fresh-carriers-contract.sh",
+            "tests/self-stdio-line-contract.md",
+            "tests/self-stdio-line-contract.sh",
+            "tests/tcp-released-loop-contract.md",
+            "tests/tcp-released-loop-contract.lean",
+            "tests/tcp-released-loop-contract.sh",
+            "tests/process-contract.md",
+            "tests/process-contract.sh",
+            "tests/uds-pinned-contract.md",
+            "tests/uds-pinned-contract.sh",
+            "tests/tcp-client-contract.md",
+            "tests/tcp-client-contract.sh",
+            "tests/pinned-client-contract.md",
+            "tests/pinned-client-contract.sh",
+            "tests/parked-lane-contract.md",
+            "tests/parked-lane-contract.sh",
+            "tests/pinned-cross-executor-cancel-contract.md",
+            "tests/pinned-cross-executor-cancel-contract.sh",
+            "tests/udp-contract.md",
+            "tests/udp-contract.sh",
+            "tests/stop-drain-contract.md",
+            "tests/stop-drain-contract.sh",
+            "tests/native-registration-contract.md",
+            "tests/native-registration-contract.sh",
+            "tests/rehome.md",
+            "tests/rehome.sh",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/pinned-conn.md",
+            "docs/transport.md",
+            "docs/releases/0.20.0.md",
+            "docs/design/00-glossary.md",
+            "docs/design/01-mental-model.md",
+            "docs/design/02-sharing.md",
+            "docs/design/08-service.md",
+            "docs/design/10-using.md",
+            "docs/design/11-signals.md"
+          ]
+        }
+      ]
+    }
+  ],
+  "collector": "dag/0.20.0",
+  "base": "bcaa4dd3095252827f105729a0173989d70dfbae",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop -c lake build",
   "interfaces": [
     {
-      "id": "T1",
-      "name": "pinned-lane stop/admission contract",
-      "owner": "S1",
+      "id": "ORACLE",
+      "name": "trace-pairing record and pair oracle",
+      "owner": "M1",
       "surface": [
-        "LeanIn/Sched/Executor.lean"
+        "LeanIn/Test/TracePairing.lean",
+        "LeanIn/Exe/TracePairing.lean",
+        "tests/trace-harness-contract.md",
+        "tests/trace-harness-contract.sh"
+      ]
+    },
+    {
+      "id": "MACRO",
+      "name": "async def macro declaration surface",
+      "owner": "VIS",
+      "surface": [
+        "LeanIn/Async.lean"
+      ]
+    },
+    {
+      "id": "CHANNEL",
+      "name": "compiled raise and abort channel contract",
+      "owner": "M2",
+      "surface": [
+        "LeanIn/Async/Machine.lean",
+        "tests/vm-errors-contract.md",
+        "tests/vm-errors-contract.sh"
+      ]
+    },
+    {
+      "id": "MACHINE",
+      "name": "composed machine emission contract",
+      "owner": "M3C",
+      "surface": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean"
+      ]
+    },
+    {
+      "id": "DELIVERY",
+      "name": "pinned owner-lane delivery boundary",
+      "owner": "M4",
+      "surface": [
+        "LeanIn/Async.lean",
+        "LeanIn/Runtime/Io.lean"
+      ]
+    },
+    {
+      "id": "ATTACH",
+      "name": "parked-lane attach loop interface",
+      "owner": "A195",
+      "surface": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Async/Service.lean"
+      ]
+    },
+    {
+      "id": "TEARDOWN",
+      "name": "episode drain combinator",
+      "owner": "DRAIN",
+      "surface": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Scope.lean"
+      ]
+    },
+    {
+      "id": "SELECT",
+      "name": "native heterogeneous select and persistent-read probe",
+      "owner": "A170",
+      "surface": [
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Task/Basic.lean"
       ]
     }
   ],
-  "settlements": [
-    {
-      "interface": "T1",
-      "commit": "081abb5",
-      "reason": "S1 landed as partial (C1/C2/C4/C6/C9 unresolved evidence gaps); the T1 pinned-lane stop/admission surface is implemented in the landing and its SD39/SD42 behavior contracts are green"
-    }
-  ],
+  "settlements": [],
   "items": [
     {
-      "id": "A1",
-      "title": "runtime: per-carrier start hook (#122-A)",
-      "outcome": "A public per-carrier start callback runs on each new carrier thread as its first act, before the carrier shift, so user code can set a thread name, TLS, profiling hooks, or CPU affinity from inside the thread it describes. The runtime claims no placement guarantee. A throwing hook fails that carrier and the error surfaces through Carriers.join instead of a silently unpinned carrier.",
-      "profile": "Standard",
-      "workflow": "build-first",
+      "id": "M1",
+      "title": "M1: reference-CPS pairing oracle closure",
+      "outcome": "The trace-pairing harness pairs every machine emission shape that M2–M4 exercise against a hand-written reference CPS form of the same body, with byte-identical traces and equal arm counts; the reference forms and paired records cover the linear, result-bearing, try/catch, machine-call, spawn-await, finalizer and timer shapes the migration uses.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Test/TracePairing.lean",
+        "LeanIn/Exe/TracePairing.lean",
+        "tests/trace-harness-contract.md",
+        "tests/trace-harness-contract.sh",
+        "tests/trace-harness/records",
+        "lakefile.lean",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "TracePairing.lean and lakefile.lean are shared with the compiler chain; the oracle lands first.",
+      "order": 1,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/trace-harness-contract.sh TH1–TH6 and DC1 green",
+        "paired records for the machine-spec shapes with equal arm counts",
+        "the contract page states which shapes the oracle covers and which it cannot"
+      ],
+      "commit": "machine: close the reference-CPS pairing oracle"
+    },
+    {
+      "id": "VIS",
+      "title": "macro: the async def visibility-modifier fix",
+      "outcome": "An `async def` declaration carrying a visibility modifier compiles as that modifier rather than being rejected or misread; a contract pins the declaration form and its visibility behavior.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
-        "tests/carrier-start-hook-contract.md",
-        "tests/carrier-start-hook-contract.sh"
+        "tests/visibility-modifier-contract.md",
+        "tests/visibility-modifier-contract.sh",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/12-machine-spec.md",
+        "LeanIn/Async/Machine.lean"
       ],
-      "order": 1,
-      "commit": "runtime: add a per-carrier start hook",
-      "evidence": [
-        "tests/carrier-start-hook-contract.md and .sh: hook runs first on the carrier thread, distinct threads, throwing hook fails the carrier and surfaces through join"
-      ]
-    },
-    {
-      "id": "A2",
-      "title": "runtime: pinned-lane atomic readiness bit (#125 stages 1-2)",
-      "outcome": "The foreign pinned push and the draining take stop taking the shared inject lock only to publish the readiness bit: the bit is a single-cell AtomicUInt64 (release store under the lane lock, acquire read by the park, the route-cell and carrier-owner-record precedent), and the lane's bitSet mirror is gone. The component keep/revert gate measured the owner push+take pair before/after; the end-to-end owner-work retention arm is blocked by its placement instrument (#136), so no end-to-end claim is made. The lane lock and the notification path remain.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/Sched/Executor.lean",
-        "c/netuv.c",
-        "LeanIn/Runtime/Io.lean",
-        "LeanIn/Runtime/AtomicUInt64.lean",
-        "LeanIn/Exe/PinnedLaneBench.lean",
-        "LeanIn/Test/Control.lean",
-        "tests/pinned-lane-bench.sh",
-        "tests/pinned-readiness-publication.sh",
-        "tests/pinned-lane-contract.sh",
-        "tests/pinned-api-contract.sh",
-        "tests/pinned-cross-executor-cancel-contract.sh"
-      ],
+      "overlap": "advisory",
+      "overlapNote": "LeanIn/Async.lean and Control.lean are shared with the compiler chain; this small macro fix lands before M2.",
       "order": 2,
-      "commit": "runtime: publish the pinned readiness bit atomically",
-      "evidence": [
-        "tests/pinned-readiness-publication.sh: 0 -> store1 -> 1 -> store0 -> 0, absence with an affirmative publication=1, fetch-add prior 10/11/12 -> 13, payload release/acquire edge",
-        "tests/pinned-lane-contract.sh PL1-PL2: pinnedBroadcasts owner 0, foreign +1, wake worker1->owner0",
-        "tests/pinned-api-contract.sh PA2-PA7 and SCR1; tests/pinned-cross-executor-cancel-contract.sh PCX1-PCX3; SC6; SC2",
-        "tests/pinned-lane-bench.sh component entry (wall and callgrind) and the component keep/revert with distinct base/candidate digests"
-      ]
-    },
-    {
-      "id": "A5",
-      "title": "runtime: Task.JoinSet - an explicit task group (#127)",
-      "outcome": "A policy-free group mirroring tokio's JoinSet: spawn, joinNext/tryJoinNext returning one settled member with no ordering promise, abortAll (request cancellation, never closes), shutdown (close, take, cancel, drain), joinAll returning results in spawn order with errors as values. A closed set rejects spawn with a typed EAsync IO.Error failure without running the member body, and joinNext/tryJoinNext return none while joinAll returns []. No automatic failure propagation; the documented fail-fast recipe is joinNext plus abortAll/shutdown. Cancellation-request failure behavior is deliberately not contracted, and later asynchronous finalizer failures are outside it.",
       "profile": "Standard",
       "workflow": "build-first",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn.lean",
-        "LeanIn/Task/Registry.lean",
-        "LeanIn/Task/Set.lean",
-        "LeanIn/Test/Control.lean",
-        "tests/join-set-contract.md",
-        "tests/join-set-contract.sh"
+      "evidence": [
+        "tests/visibility-modifier-contract.sh: a visibility-modifier async def compiles and runs",
+        "red-before-green observation against the pre-fix macro"
       ],
-      "order": 3,
-      "commit": "runtime: add an explicit task group",
-      "evidence": [
-        "tests/join-set-contract.sh JS1-JS6 and PARSER: settled-member positive, closed rejection tag, per-member cleanup counts, empty-set observations",
-        "SC15 and CF-drain on the frozen bytes",
-        "JS2 and JS6 mutation controls each failing only at its own Then, with the rest baseline-equivalent"
-      ]
+      "commit": "macro: accept visibility modifiers on async def"
     },
     {
-      "id": "S1",
-      "title": "runtime: synchronize pinned-lane stop and admission (#139)",
-      "outcome": "A stop requested after a foreign enqueue is accepted does not strand the item. Close and admission are synchronized so an item is either refused before acceptance or drained after it, the owner performs a final drain on the stop path, and the owner identity used for that decision is enforceable and not a transient OS thread id. The staged sequence empty take -> foreign enqueue completes -> stop -> owner checks stopping, plus the parked and quiet variants, are contracted; PL1/PL2, PCX1-PCX3 and the queue-scaling control stay green.",
-      "profile": "Standard",
-      "workflow": "build-first",
+      "id": "A195",
+      "title": "runtime: parked-lane attach for long-lived pinned loops (#195)",
+      "outcome": "The owner creates a bounded per-lane mailbox home and hands it to a lane whose loop parks across many wake cycles with a typed exit, re-arming on the same lane while preserving one-read-at-a-time and captured-route owner exclusivity; the primitive is hostable from a Task/IO owner loop over a PinnedClient-class handle, not only from inside a Pinned body, and its design states the Pinned-context versus Task/IO-carrier boundary now that the machine spec direction is fixed.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/Sched/Executor.lean",
-        "LeanIn/Runtime/Basic.lean",
         "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/parked-lane-contract.md",
+        "tests/parked-lane-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Runtime/Net.lean, Runtime/Io.lean, Control.lean and interface.md are shared with the runtime and delivery items; attach lands before its consumers.",
+      "order": 3,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/parked-lane-contract.sh: repeated park, execute, return, re-arm and typed exit on one lane",
+        "one-read-at-a-time and captured-route owner checks",
+        "tests/placement-verb-contract.sh PV1–PV4 green"
+      ],
+      "commit": "runtime: add parked-lane attach for pinned loops"
+    },
+    {
+      "id": "M2",
+      "title": "M2: preserve raises and abort across lowering",
+      "outcome": "Compiled try/catch lowering preserves typed raises across handler selection, rethrow and close-tail terminality against the reference CPS oracle; the seven channel-matrix cases carry their recorded status and owning milestone; an internal abort destination distinct from CompletionOf.fail is decided and carried with the waiting state so it survives suspension to cleanup; the absent native abort source and observer are recorded with M3A and #204 owning the first acceptance case.",
+      "dependsOn": [
+        "M1",
+        "VIS"
+      ],
+      "consumes": [
+        "ORACLE",
+        "MACRO"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/vm-errors-contract.md",
+        "tests/vm-errors-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "tests/trace-harness-contract.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "LeanIn/Async.lean and Control.lean are shared with the compiler chain and runtime controls; M2 follows M1.",
+      "order": 4,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/vm-errors-contract.sh VE3, VE6 and VE7 green",
+        "compiled-versus-reference raise pairing for handler selection, rethrow and close-tail terminality",
+        "channel matrix statuses recorded for all seven cases against their cited contracts"
+      ],
+      "commit": "machine: preserve typed raises and decide the abort route"
+    },
+    {
+      "id": "A189",
+      "title": "runtime: general cancellation of a running handler (#189)",
+      "outcome": "Machine-level cancellation spans suspensions and settles a parked handler through its cancellation path from outside stop; cancellation-versus-settlement ordering, exactly-once settlement and counted cleanup hold, with terminal close-tail throws and abort unchanged; the typed exit composes with parked-lane attach.",
+      "dependsOn": [
+        "A195"
+      ],
+      "consumes": [
+        "ATTACH"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Scope.lean",
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Task/Basic.lean",
         "LeanIn/Task/Sync.lean",
-        "LeanIn/Async/Service.lean",
-        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Runtime/VM.lean",
         "LeanIn/Test/Control.lean",
-        "tests/stop-drain-contract.md",
-        "tests/stop-drain-contract.sh"
+        "LeanIn/Exe/Controls.lean",
+        "tests/cancel-handler-contract.md",
+        "tests/cancel-handler-contract.sh",
+        "tests/cancel-finalizer-contract.md",
+        "tests/cancel-finalizer-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md",
+        "docs/async-workplan.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md"
       ],
-      "overlap": "serialize",
-      "overlapNote": "LeanIn/Sched/Executor.lean is shared with L1 and L2; LeanIn/Test/Control.lean with L2",
-      "order": 6,
-      "commit": "runtime: synchronize pinned-lane stop and admission",
-      "evidence": [
-        "tests/stop-drain-contract.sh: the staged accepted-then-stopped sequence drains or refuses exactly once in the current lane",
-        "PL1/PL2; PCX1-PCX3; tests/queue-scaling.sh",
-        "the reproducer from the private-lane integration: empty take, completed foreign enqueue, stop, owner stops"
-      ]
-    },
-    {
-      "id": "L1",
-      "title": "runtime: lean owner cell for the ordinary worker pool",
-      "outcome": "The ordinary worker pool's owner submit/take path stops paying Std.Mutex.atomically's closure and try-finally while keeping the same mutex semantics for thieves and flush and the existing pool laws. A paired owner-cell measurement records the gain, and the queue-scaling and executor contracts are unchanged and green.",
+      "overlap": "advisory",
+      "overlapNote": "Runtime/Scope.lean, Runtime/Io.lean, Task/Basic.lean and Control.lean are shared with the teardown, select and delivery items; cancellation lands after attach.",
+      "order": 5,
       "profile": "Standard",
       "workflow": "build-first",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/Sched/Executor.lean",
-        "LeanIn/Sched/OwnerCell.lean",
-        "tests/pool-owner-cell.sh"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L2",
-      "order": 7,
-      "commit": "runtime: use a lean owner cell for the worker pool",
       "evidence": [
-        "tests/pool-owner-cell.sh: paired owner submit/take against the current cell, commit/command/load recorded",
-        "tests/queue-scaling.sh: depth independence unchanged",
-        "the existing executor and pool contracts"
-      ]
+        "tests/cancel-handler-contract.sh: a handler parked on each suspension form settles through cancellation once",
+        "CF4, CF7a, CF9b, CF9c and CF9f and stop-drain-contract.sh green",
+        "typed exit from A195 carries the cancellation settlement"
+      ],
+      "commit": "runtime: cancel a running handler across suspensions"
     },
     {
-      "id": "L2",
-      "title": "runtime: private owner lane for pinned deliveries (#138)",
-      "outcome": "The pinned lane's owner push and take use a carrier-local C/FFI cell outside Lean's marking traversal; foreign producers hand off through a mutex submission queue and the readiness word, and the owner alone drains it. The owner path no longer takes the lane mutex; the foreign interface is unchanged in kind. Per-producer FIFO is explicit; global cross-producer oldest-first is not promised. The owner cell's lifetime is tied to the executor/worker with an explicit destroy; items are RC-managed, never stored in a Lean container. The stop path includes S1's final drain and enforceable owner identity. PL1/PL2, PCX1-PCX3, the stop/drain contract and the existing executor contracts stay green, the private container is not marked, and the stress check shows no RC leaks.",
-      "profile": "Assurance",
-      "workflow": "plan-first",
+      "id": "M3C",
+      "title": "M3: completion-callback bodies compile as machine entries",
+      "outcome": "Completion-callback bodies compile to their own machine entries, starting with a Process.reap-shaped callback; captured free variables become threaded parameters in state 0; a callback shares the enclosing machine family's raise type and a differing raise type is refused; a direct continuation carries no fresh CompletionOf cell; the pairing oracle shows byte-identical traces and equal arm counts against the reference CPS form.",
       "dependsOn": [
-        "S1"
+        "M2"
       ],
       "consumes": [
-        "T1"
+        "ORACLE",
+        "CHANNEL"
       ],
       "ownedPaths": [
-        "LeanIn/Sched/Executor.lean",
-        "LeanIn/Runtime/PinnedCell.lean",
-        "LeanIn/Runtime/Io.lean",
-        "c/pinned_cell.c",
-        "lakefile.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Async/Op.lean",
+        "LeanIn/Async/StdAsync.lean",
+        "LeanIn/Net/Process.lean",
         "LeanIn/Test/Control.lean",
-        "LeanIn/Exe/PinnedPrivateBench.lean",
-        "tests/pinned-private-lane.md",
-        "tests/pinned-private-lane.sh",
-        "tests/pinned-lane-contract.sh",
-        "tests/pinned-cross-executor-cancel-contract.sh"
+        "LeanIn/Exe/Controls.lean",
+        "tests/machine-composition-contract.md",
+        "tests/machine-composition-contract.sh",
+        "tests/machine-composition",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md"
       ],
-      "overlap": "serialize",
-      "overlapNote": "LeanIn/Sched/Executor.lean is shared with S1 and L1; LeanIn/Test/Control.lean with S1",
-      "order": 8,
-      "commit": "runtime: give the pinned lane a private owner queue",
-      "evidence": [
-        "tests/pinned-private-lane.sh: owner-only pushes/takes, foreign timer into a busy and a parked owner, cross-carrier and cross-executor cancellation, drain/finalizer, 40,000-delivery stress, per-producer FIFO",
-        "PL1/PL2; PCX1-PCX3; tests/stop-drain-contract.sh; the existing executor contracts",
-        "RC/marking check: the private container is not marked or traversed; Valgrind or a counted finalizer shows no leak/double-free",
-        "paired owner continuation, foreign bulk completion and parked-handoff measurements with commit/command/load; timer handoff reported unchanged"
-      ]
-    },
-    {
-      "id": "A3",
-      "title": "runtime: per-task Join fast path - atomic published value",
-      "outcome": "Join.value? on an already-resolved cell becomes an acquire load of an atomically published value instead of a mutex acquisition, so every Async.await of a finished handle stops paying a lock; the lock remains only for waiter registration and delivery. resolve stays loud on a second writer and resolveFirst? keeps first-wins semantics. Scheduled behind A2 because both items add to the same atomic extern family in c/netuv.c.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "dependsOn": [
-        "A2"
-      ],
-      "ownedPaths": [
-        "LeanIn/Task/Basic.lean",
-        "c/netuv.c",
-        "LeanIn/Test/Control.lean",
-        "tests/join-fast-path.sh"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "c/netuv.c and Task/Basic.lean are shared with A4; Control.lean is a narrow comment correction shared with S1/L2, landing first",
-      "order": 4,
-      "commit": "runtime: publish a resolved join value atomically",
-      "evidence": [
-        "tests/join-fast-path.sh: paired await of a finished handle against the current lock path, commit/command/load recorded",
-        "the existing Join/executor contracts; resolve and resolveFirst? loudness/first-wins controls",
-        "the atomic published-value control with an acquire load and a second-writer refusal"
-      ]
-    },
-    {
-      "id": "A4",
-      "title": "runtime: spawn id allocation - atomic counter",
-      "outcome": "The global Std.Mutex counter that hands out task ids on every spawn is replaced by an atomic fetch-add in the same extern family; id uniqueness at one moment is argued and a control observes distinct ids across carriers. Depends on A3 because both edit LeanIn/Task/Basic.lean and c/netuv.c.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "dependsOn": [
-        "A2",
-        "A3"
-      ],
-      "ownedPaths": [
-        "LeanIn/Task/Basic.lean",
-        "c/netuv.c",
-        "tests/cancel-counter-visibility-contract.md",
-        "tests/cancel-counter-visibility-contract.sh",
-        "tests/caller-multicarrier-serve-contract.sh",
-        "tests/channel-mailbox-contract.sh",
-        "tests/channel-opacity-contract.sh",
-        "tests/channel-owner-route-contract.sh",
-        "tests/clock-seam-contract.sh",
-        "tests/concurrent-driver-contract.sh",
-        "tests/effect-interface-contract.sh",
-        "tests/happy-eyeballs-contract.sh",
-        "tests/join-fast-path.sh",
-        "tests/multi-chunk-read-contract.sh",
-        "tests/native-registration-contract.sh",
-        "tests/off-carrier-submit-contract.sh",
-        "tests/pinned-api-contract.sh",
-        "tests/pinned-client-contract.sh",
-        "tests/resolve-telemetry-contract.sh",
-        "tests/resolver-cache-contract.sh",
-        "tests/resolver-contract.sh",
-        "tests/run-fresh-carriers-contract.sh",
-        "tests/spawn-id.sh",
-        "tests/std-async-contract.sh"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "c/netuv.c and LeanIn/Task/Basic.lean are shared with A3; the listed shell contracts receive narrow test-only native-loader adaptations of their existing callers, every assertion/name/outcome preserved",
-      "order": 9,
-      "commit": "runtime: allocate task ids atomically",
-      "evidence": [
-        "tests/spawn-id.sh: distinct ids across carriers at one moment, exact count against spawns",
-        "the existing spawn/executor contracts; the queue-scaling control",
-        "the atomic fetch-add prior-value control"
-      ]
-    },
-    {
-      "id": "L3",
-      "title": "runtime: make the owner ring independent of its capacity",
-      "outcome": "The ordinary owner ring's cap-scaled copy is measured with a capacity sweep. Either a representation whose owner-path cost is independent of capacity is adopted and the queue-scaling control plus the pool laws stay green, or the change is rejected and recorded with the measurement and the reason; no unmeasured performance claim is made.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "dependsOn": [],
-      "ownedPaths": [
-        "LeanIn/Sched/Pool.lean",
-        "LeanIn/Data/Ring.lean",
-        "LeanIn/Sched/Executor.lean",
-        "LeanIn/Sched/Basic.lean",
-        "LeanIn/Task/Send.lean",
-        "tests/ring-capacity.sh",
-        "tests/queue-scaling.sh"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "LeanIn/Sched/Executor.lean is a comment-only correction shared with S1/L1/L2; L3 lands first on that file",
-      "order": 5,
-      "commit": "runtime: remove the owner ring's capacity-scaled copy",
-      "evidence": [
-        "tests/ring-capacity.sh: paired owner ring pair at several capacities, commit/command/load recorded",
-        "tests/queue-scaling.sh: depth independence preserved or the rejection recorded",
-        "the adopted representation's contract or the recorded rejection"
-      ]
-    },
-    {
-      "id": "M1",
-      "title": "model: narrow the pinned FIFO order promise (#138 follow-up)",
-      "outcome": "The model and its documentation state the post-L2 order contract - owner pushes preserve owner-push order, each foreign producer's submissions preserve submission order, and global cross-producer oldest-first is not promised - and any model statement or theorem asserting the old one-FIFO-per-carrier order is narrowed or removed, with the kernel check and the axiom audit green and no sorry.",
+      "overlap": "advisory",
+      "overlapNote": "LeanIn/Async.lean, Process.lean and Control.lean are shared with the compiler chain; composition follows M2.",
+      "order": 6,
       "profile": "Assurance",
-      "workflow": "lean-proof",
-      "dependsOn": ["L2"],
-      "ownedPaths": [
-        "LeanIn/Model/Multi.lean",
-        "LeanIn/Model/Ordering.lean",
-        "docs/proof-strategy.md"
-      ],
-      "order": 10,
-      "commit": "model: narrow the pinned FIFO order promise",
+      "workflow": "build-first",
       "evidence": [
-        "the narrowed model definitions/statements in LeanIn/Model/Multi.lean (and Ordering if the FIFO order lives there)",
-        "the model/theory build with the affected proof targets green",
-        "the axiom audit and #print axioms on the narrowed theorems, with no sorry",
-        "docs/proof-strategy.md and the design-series wording matching the narrowed contract",
-        "SC1/SC2 and PLA/PLB unchanged (they do not observe the cross-producer order)"
-      ]
+        "tests/machine-composition-contract.sh green",
+        "byte-identical traces and equal arm counts against the reference CPS form",
+        "a callback with a different raise type is refused",
+        "Process and vm-errors contracts green"
+      ],
+      "commit": "machine: compile completion callbacks as machine entries"
+    },
+    {
+      "id": "DRAIN",
+      "title": "runtime: episode drain combinator",
+      "outcome": "A public drain combinator stops accepting new work, lets accepted work settle or cancels it under an explicit timeout policy, then closes, with exactly-once counted settlement and no lost accepted item; it composes with parked-lane attach and handler cancellation.",
+      "dependsOn": [
+        "A195",
+        "A189"
+      ],
+      "consumes": [
+        "ATTACH"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Scope.lean",
+        "LeanIn/Async/Service.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/drain-combinator-contract.md",
+        "tests/drain-combinator-contract.sh",
+        "docs/interface.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/08-service.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Runtime/Io.lean, Scope.lean, Service.lean and Control.lean are shared with cancellation, teardown and delivery; drain follows cancellation.",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/drain-combinator-contract.sh: stop-accept, cancel-or-complete timeout policy and close with counted settlements",
+        "refusal and abort paths settle exactly once as named"
+      ],
+      "commit": "runtime: add the episode drain combinator"
+    },
+    {
+      "id": "M3A",
+      "title": "M3: native compiled abort source, observer and acceptance case (#204)",
+      "outcome": "A compiled generated parent and suspending child with ε = IO.Error distinguish an ordinary raise from a native transport abort: the typed handler runs once on ordinary raise and never on abort; the designated observer sees the scripted recovery result on raise and the original abort reason on abort; registered cleanup with a successful finalizer runs once before settlement on ready and parked paths.",
+      "dependsOn": [
+        "M3C"
+      ],
+      "consumes": [
+        "MACHINE",
+        "CHANNEL",
+        "ORACLE"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Async/Op.lean",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/vm-errors-contract.md",
+        "tests/vm-errors-contract.sh",
+        "tests/native-abort-contract.md",
+        "tests/native-abort-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "LeanIn/Async.lean and runtime delivery files are shared with the compiler and runtime chains; the native abort case follows composition.",
+      "order": 8,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/native-abort-contract.sh: ready and parked ordinary-raise versus native-abort observations (#204)",
+        "the emitted lowering distinguishes the internal abort destination from CompletionOf.fail",
+        "tests/vm-errors-contract.sh green"
+      ],
+      "commit": "machine: preserve native transport abort across compiled calls"
+    },
+    {
+      "id": "A197",
+      "title": "runtime: guaranteed-lossless drain for pinned-group serve loops (#197)",
+      "outcome": "Pinned-group serve loops close through the drain combinator so every accepted item is fully served or explicitly refused before release; reservation counting and the rehome-delivery gate drain without loss under the counted-cleanup protocol, for the sc-http-lean pinned-group teardown case.",
+      "dependsOn": [
+        "DRAIN"
+      ],
+      "consumes": [
+        "ATTACH",
+        "TEARDOWN"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/drain-contract.md",
+        "tests/drain-contract.sh",
+        "docs/interface.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md",
+        "docs/design/08-service.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "LeanIn/Runtime/Multi.lean",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/decisions.md",
+        "docs/design/00-glossary.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Runtime/Net.lean, Net/Tcp.lean, Control.lean and interface.md are shared with attach and select; pinned-group drain follows the combinator.",
+      "order": 9,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/drain-contract.sh: accepted items settle exactly once and explicitly refused items are counted",
+        "stop-drain-contract.sh and the rehome-delivery gate contracts green"
+      ],
+      "commit": "runtime: drain pinned-group serve loops without loss"
+    },
+    {
+      "id": "M3I",
+      "title": "M3: computed inlining policy, graph and measured merge bound",
+      "outcome": "Computed inlining defines its analysis graph before policy (compiler-created local callbacks with known uses, exported roots kept, counted unit stated); the graph's prediction for the Process.reap-shaped two-wrapper control is reported before code size and runtime cost judge the policy; a merge bound is applied only when the measured evidence supports it; the capture-lifetime test compares a large capture used only before a suspension against a recursion control.",
+      "dependsOn": [
+        "M3A"
+      ],
+      "consumes": [
+        "MACHINE",
+        "ORACLE"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/machine-inlining-contract.md",
+        "tests/machine-inlining-contract.sh",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "tests/trace-harness-contract.md",
+        "tests/machine-composition-contract.md",
+        "LeanIn/Test/TracePairing.lean"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "LeanIn/Async.lean and Control.lean are shared with the compiler chain; inlining follows the native abort case.",
+      "order": 10,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/machine-inlining-contract.sh green",
+        "the defined graph and its prediction are recorded before the measurement",
+        "merge bound and capture-lifetime results recorded with commit and command"
+      ],
+      "commit": "machine: compute inlining from the defined graph"
+    },
+    {
+      "id": "A170",
+      "title": "select: persistent-read probe and native heterogeneous select (#170)",
+      "outcome": "The persistent-read probe measures live payloads and waiters at quiescent checkpoints before the read resolves and clears the replacement API against the bounded-waiter rule; native heterogeneous select over cells and timer-as-effect retires loser registrations atomically at winner selection while preserving the homogeneous select-cancels-nothing contract for the nats-lean three-arm and sc-http-lean idle-reaping cases.",
+      "dependsOn": [
+        "A195",
+        "A189"
+      ],
+      "consumes": [
+        "ATTACH"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Select.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/select-contract.md",
+        "tests/select-contract.sh",
+        "tests/persistent-read-probe.md",
+        "tests/persistent-read-probe.sh",
+        "docs/interface.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/decisions.md",
+        "docs/tokio-workplan.md",
+        "docs/async-workplan.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Runtime/VM.lean, Task/Basic.lean, Runtime/Net.lean and Control.lean are shared with cancellation, drain and delivery; select follows attach.",
+      "order": 11,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/persistent-read-probe.sh: live-payload and waiter measurements with affirmative control before resolution",
+        "tests/select-contract.sh: three-arm select and timer-as-effect cases, homogeneous select unchanged",
+        "executor-contract selection cases green"
+      ],
+      "commit": "runtime: add native heterogeneous select and persistent-read probe"
+    },
+    {
+      "id": "M4",
+      "title": "M4: machine-await in pinned bodies and owner-lane delivery",
+      "outcome": "Machine-await in pinned bodies delivers the first user-visible effect of a resumed pinned caller, including entry to a typed failure handler and cleanup registration, on the owner lane while internal delivery work and child callbacks may run on the completing carrier; a refused delivery settles once through the awaiting scope's stop/abort path; boundary-table rows are verified with recorded firing workers and owner-action counts; a focused stop case aborts a machine parked on an await inside a pinned body through the pinned stop protocol without loss or double settlement.",
+      "dependsOn": [
+        "M3I"
+      ],
+      "consumes": [
+        "MACHINE",
+        "CHANNEL",
+        "ORACLE"
+      ],
+      "ownedPaths": [
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Scope.lean",
+        "LeanIn/Task/Sync.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/machine-await-contract.md",
+        "tests/machine-await-contract.sh",
+        "tests/placement-verb-contract.md",
+        "tests/placement-verb-contract.sh",
+        "AGENTS.md",
+        "docs/design/12-machine-spec.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/05-cancellation.md",
+        "docs/design/04-pinning.md",
+        "docs/pinned-conn.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Compiler and runtime delivery files are shared with the machine and runtime chains; the pinned delivery change follows the compiler chain.",
+      "order": 12,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/machine-await-contract.sh: boundary-table rows with recorded firing workers and owner-action counts",
+        "the pinned probe is green and the pin-during-machine-await stop case is green",
+        "tests/placement-verb-contract.sh PV1–PV4 and cancellation contracts green"
+      ],
+      "commit": "runtime: land machine-await delivery on the pinned owner lane"
+    },
+    {
+      "id": "M5",
+      "title": "M5: migrated-surface cutover and race2 retirement",
+      "outcome": "The named surface migrates to the machine target, the transitional Pinned.race2 convenience and its call sites are deleted, and the dogfood census is read over the migrated-surface subset with per-file arms and recorded reasons for deliberately resident CPS programs kept; the replacement API has been cleared by the persistent-read probe in #170.",
+      "dependsOn": [
+        "M4",
+        "A170"
+      ],
+      "consumes": [
+        "MACHINE",
+        "CHANNEL",
+        "DELIVERY",
+        "SELECT",
+        "ORACLE"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Exe/TcpClient.lean",
+        "LeanIn/Exe/StreamContract.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/tcp-client-contract.md",
+        "tests/tcp-client-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/design/12-machine-spec.md",
+        "docs/releases/0.20.0.md",
+        "AGENTS.md",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/05-cancellation.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/04-pinning.md",
+        "docs/design/08-service.md",
+        "docs/decisions.md",
+        "docs/async-workplan.md",
+        "docs/tokio-workplan.md",
+        "docs/PERFORMANCE.md",
+        "docs/pinned-conn.md",
+        "README.md",
+        "docs/design/06-io-and-timers.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Runtime/Net.lean, Async.lean, Runtime/VM.lean and Control.lean are shared with the machine and runtime chains; the cutover lands after M4 and select.",
+      "order": 13,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "dogfood census re-pinned over the migrated surface with its affirmative controls",
+        "no Pinned.race2 definition or call site remains; tcp-client-contract.sh adjusted or retired with the reason recorded",
+        "full gate and the affected contract fixtures green on the collector"
+      ],
+      "commit": "machine: complete the migrated-surface cutover"
+    },
+    {
+      "id": "A198",
+      "title": "runtime: refusal-message audit for pinned and entry forms (#198)",
+      "outcome": "Every refusal on the pinned connect/spawn/placeOn family, adoption entries, entry-form refusals and bounded-route deliveries states what was attempted, the missing capability or shape, and the supported alternative; stable-voice messages change with their contracts and a same-run contrast with the old voice.",
+      "dependsOn": [
+        "M5",
+        "A197",
+        "A170"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Scope.lean",
+        "LeanIn/Runtime/VM.lean",
+        "LeanIn/Net/Tcp.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/refusal-message-contract.md",
+        "tests/refusal-message-contract.sh",
+        "tests/effect-naming-contract.md",
+        "tests/effect-naming-contract.sh",
+        "docs/interface.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/05-cancellation.md",
+        "docs/decisions.md",
+        "LeanIn/Net/Udp.lean",
+        "LeanIn/Exe/SelfStdioLineDriver.lean",
+        "LeanIn/Net/SelfStdio.lean",
+        "tests/loop-boundary-contract.md",
+        "tests/loop-boundary-contract.sh",
+        "tests/run-fresh-contract.sh",
+        "tests/run-fresh-carriers-contract.sh",
+        "tests/self-stdio-line-contract.md",
+        "tests/self-stdio-line-contract.sh",
+        "tests/tcp-released-loop-contract.md",
+        "tests/tcp-released-loop-contract.lean",
+        "tests/tcp-released-loop-contract.sh",
+        "tests/process-contract.md",
+        "tests/process-contract.sh",
+        "tests/uds-pinned-contract.md",
+        "tests/uds-pinned-contract.sh",
+        "tests/tcp-client-contract.md",
+        "tests/tcp-client-contract.sh",
+        "tests/pinned-client-contract.md",
+        "tests/pinned-client-contract.sh",
+        "tests/parked-lane-contract.md",
+        "tests/parked-lane-contract.sh",
+        "tests/pinned-cross-executor-cancel-contract.md",
+        "tests/pinned-cross-executor-cancel-contract.sh",
+        "tests/udp-contract.md",
+        "tests/udp-contract.sh",
+        "tests/stop-drain-contract.md",
+        "tests/stop-drain-contract.sh",
+        "tests/native-registration-contract.md",
+        "tests/native-registration-contract.sh",
+        "tests/rehome.md",
+        "tests/rehome.sh",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/pinned-conn.md",
+        "docs/transport.md",
+        "docs/releases/0.20.0.md",
+        "docs/design/00-glossary.md",
+        "docs/design/01-mental-model.md",
+        "docs/design/02-sharing.md",
+        "docs/design/08-service.md",
+        "docs/design/10-using.md",
+        "docs/design/11-signals.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Refusal messages live across runtime and control files shared with the runtime and machine chains; the audit lands on the final surface.",
+      "order": 14,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/refusal-message-contract.sh: the c5 missing-ownerStop case and the message table with same-run old-voice contrast",
+        "tests/effect-naming-contract.sh EN1 and EN2 green",
+        "affected contract strings updated together with the messages"
+      ],
+      "commit": "runtime: name the missing capability in refusals"
+    },
+    {
+      "id": "DOC",
+      "title": "docs: connectPinned firing-lane keying and runtime diagnosability contracts",
+      "outcome": "The connectPinned docstring states that placement is keyed to the lane executing the call and composable with placeOn; the refusal-message contract and the loser-cell, wake-cell and Join contracts are documented on the runtime delivery pages as implemented.",
+      "dependsOn": [
+        "A198"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Io.lean",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/06-io-and-timers.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "The docstring and pages sit beside the runtime files changed by the audit; documentation lands after the messages settle.",
+      "order": 15,
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "connectPinned docstring states the firing-lane keying and placeOn composition",
+        "refusal, loser-cell, wake-cell and Join contracts stated on the delivery pages",
+        "changed links and anchors verified"
+      ],
+      "commit": "docs: state connectPinned lane keying and delivery contracts"
     }
   ]
 }
 ```
-
-## Notes
-
-- **A2's end-to-end gap.** The readiness bit is kept on the component gate (owner/foreign push+take pair). The owner-work retention arm was blocked by its placement instrument (#136); the release does not claim an end-to-end gain for A2 beyond what the component and the deep integration measured.
-- **L2's design basis.** The deep integration spike gives the protocol: payload before the readiness word, the owner-only swap, clear only when the submission queue is empty inside that section, park re-check, exactly-once transfer, parked-submission-empty. The focused C/FFI cell spike gives the cell ownership/marking result. The item's plan reads both, plus #138 and #139.
-- **L2's FFI details.** `BaseIO Bool` is an unboxed `uint8_t` in this toolchain; `BaseIO (Option α)` is an object; the submission queue is a list/deque, not a marked Lean `Array` (push copies O(n)). The private cell holds RC-managed Lean items, never in a Lean container.
-- **A3/A4 placement.** Both are per-task locks and were queued behind A2; they do not depend on S1/L1/L2. The c/netuv.c and Task/Basic.lean overlap is serialized, and L2 uses a new C file to stay out of that chain.
-- **Full gate.** The wave gates run the item's evidence; the release gate runs the full suite: `nix develop -c lake build`, `nix develop -c lake build controls`, and the contract shells (carrier-start-hook, pinned readiness/lane/API/cross-executor, join-set JS1-JS6 and PARSER, stop-drain, pool-owner-cell, join-fast-path, spawn-id, pinned-private-lane, queue-scaling, ring-capacity) on the collector tip.
-
-## Next release (0.16.0 shipped)
-
-The 0.16.0 line shipped scoped spawn (`Process.withSpawn`/`withSpawnPinned`, #171), the `select!` sugar (#167), the deadline race with full-protocol loser cancellation (#168), and the registry cancellation arm (#169); its record is [`docs/releases/0.16.0.md`](docs/releases/0.16.0.md). Follow-ups on file: #175 (foreign pinned push wake latency; the `pushPinnedOwnerRaw` maker invariant), the held native heterogeneous select (#170), the `interface.md` `Ctx.at` docstring repair. UDP (#128) has since shipped on the 0.17.0 line (shared and pinned datagram clients); QUIC belongs downstream.
-The 0.17.0 line shipped the general-utility wave: CPU affinity (#122), executor wake hardening (#175), inherited-fd stdio (#145), signals as executor events (#177), and shared + pinned UDP (#128); its record is [`docs/releases/0.17.0.md`](docs/releases/0.17.0.md). Follow-ups on file: #178 (the cross-socket buffer recv family), #170 (held), and the 0.18.0 line under way with #179 landed (#180 pending).
-The 0.18.0 line shipped the outbound pinned story (#179, the first downstream consumer's binding requirements), the stop-raced receive and pinned two-arm race with exactly-once losers (#180), async self-stdio (#182), `recvUntil` delimiter-delimited reads with a mandatory cap (#184), and the typed error channel for `async def` (#183 — `VMOf ε α`, `raises E`, compiled `try`/`catch`, the match-count collapse pinned by contract); its record is [`docs/releases/0.18.0.md`](docs/releases/0.18.0.md). Follow-ups on file: #178 (cross-socket buffer recv family), #170 (held), the recorded prose-register findings, and the 0.19.0 design-first items from the deferred list.
-
-The 0.19.0 line shipped the async workplan's M4 milestone (#185 spawn/timers/channels as machine effects, with the dogfood pass #186 riding the compiled machine form and the cps-vs-Node gap closed on the echo benchmark #187), the effect-naming convention with its EN1/EN2 guardrail contracts (#194), the self-stdio line protocol (#192), the entry-form boundary table with the Join one-shot paragraph (#193, #200), the PHC pinned-host contract family (#202), and the async prose ledger cleared; its record is [`docs/releases/0.19.0.md`](docs/releases/0.19.0.md). Follow-ups on file: SD24's base-level timeout diagnosis, the residual stale anchors, #191 (trace-pairing harness, deferred with brief preserved). The 0.20.0 line is filed and shaped by the three-repo consultations: #195 (parked-lane attach, design-first), #197 (drain), #198 (refusal-message audit, sequenced behind 0.19.0's naming), #199 (loser-cell/wake-cell docs), #188 (CPS-to-spec, design-first — its constraint table and opening documents are staged), #170 (raceN, two named cases), #202's per-address accounting extension (fenced from #88's needs).
-
-The 0.15.1 patch line shipped the stop-deadline abort across registered carrier loops with its fixture in CI for the first time (#163), the CF1 disposition (#164), and the CI flake recipe (#166); its record is [`docs/releases/0.15.1.md`](docs/releases/0.15.1.md). The 0.16.0 line — cancellation and lifecycle: scoped spawn (#171), the `select!` macro (#167), the deadline race with loser cancellation (#168), and the registry membership cancellation arm (#169) — is in progress under draft PR `#173`. UDP (#128) has since shipped on the 0.17.0 line (shared and pinned datagram clients); QUIC belongs downstream.
-
-## Documentation
-
-The design series is updated for the landed A1/A2/A5 work (commit `06bbbef`). The lock slate's performance records are in `docs/PERFORMANCE.md` section 8, each with the commit it was measured on. The reference/register pages and the `AGENTS.md` test decisions remain with the documentation workstream.

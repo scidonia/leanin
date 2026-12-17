@@ -1,0 +1,10 @@
+trace-record|scenario=selfstdio-sl1|base=6a7559941ef82575429410f585c5abc7a54d3b5f|exit=0|bytes-out=173|bytes-err=44
+trace-arg|0|.lake/build/bin/selfStdioLineTest
+trace-arg|1|SL1
+trace-column|label=shortAccepted|where=record:selfstdioline|case=SL1|leg=short|:accepted|value=3
+trace-column|label=fullAccepted|where=record:selfstdioline|case=SL1|leg=full|:accepted|value=10
+trace-stdout
+record:selfstdioline|case=SL1|leg=short|shortWrite=yes|accepted=3|size=10|ops=write
+record:selfstdioline|case=SL1|leg=full|shortWrite=no|accepted=10|size=10|ops=write,flush
+trace-stderr
+Net.SelfStdio: write accepted 3 of 10 bytes

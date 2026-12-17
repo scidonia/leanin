@@ -1,0 +1,8 @@
+trace-record|scenario=bufreader-until-straddle|base=6a7559941ef82575429410f585c5abc7a54d3b5f|exit=0|bytes-out=178|bytes-err=0
+trace-arg|0|.lake/build/bin/bufReaderTest
+trace-arg|1|until-straddle
+trace-column|label=underlyingReads|where=bufReaderTest|until-straddle|:underlyingReads|value=3
+trace-column|label=readSize|where=bufReaderTest|until-straddle|:readSize|value=5
+trace-stdout
+bufReaderTest|until-straddle|source=abcde|delimiter=cde|maxLen=10|outcome=found|read=abcde|readSize=5|underlyingReads=3|underlyingShort=yes|delivery1=ab|delivery2=cd|delivery3=e
+trace-stderr

@@ -79,7 +79,7 @@ private def rawText (r : Except IO.Error Unit) : String :=
 
 /-- The refusal a raw runtime write has always reported for a connection whose owning loop is gone. The typed
 carrier may re-classify it, but this operation's constructor and full text are the control. -/
-private def legacyLoopRefusal : String := "Io: the libuv loop has been stopped"
+private def legacyLoopRefusal : String := "Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop"
 
 /-- The caller's raw-outcome detector: the captured raw result is exactly `IO.Error.userError` carrying the
 legacy refusal text. It is computed from this run's actual raw outcome and emitted as the record's `rawIo`, so

@@ -428,7 +428,7 @@ rfc1|carrier|tid=5151|control=found|anyFinished=false
 rfc1|exchange|index=1|id=rfc1-1|reply=reply:rfc1 rfc1-1 payload-rfc1-1
 rfc1|exchange|index=2|id=rfc1-2|reply=reply:rfc1 rfc1-2 payload-rfc1-2
 rfc1|root|tid=4242|callerTid=4242|carrierTids=5151|carrierControl=found|rootAbsent=true|anyFinished=false
-rfc1|postReturn|result=refused|detail=Io: the libuv loop has been stopped
+rfc1|postReturn|result=refused|detail=Io: the handle's carrier loop has been released (for example after plain Runtime.run returned), so the operation cannot submit; open the handle under Runtime.withCarrierLoop and use Runtime.runOn on the same loop
 rfc1|carrierAfter|anyFinished=false
 rfc1Driver|done
 EOF

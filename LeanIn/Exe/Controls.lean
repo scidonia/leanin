@@ -13,12 +13,22 @@ public section
 
 /-- Entry point for the `controls` executable: `--pinned-lane-bench` runs the pinned lane's measurement
 driver (`nix develop -c lake exe controls --pinned-lane-bench`), `--self-stdio <id>` runs the self-stdio
-driver modes (`SS5`–`SS8`), and every other invocation is the bridge-axiom controls, unchanged. -/
+driver modes (`SS5`–`SS8`), `--vm-errors-raise-pair <case> --side <compiled|reference>` runs one
+raise-pair case, `--machine-composition <case> --side <compiled|reference>` runs one machine-composition
+case, `--machine-inlining <case> --side <compiled|reference>` runs one machine-inlining case,
+`--machine-inlining bench [--iterations N --pairs P]` runs the paired inlining/capture measurement
+driver, `--machine-inlining capture` runs the capture-lifetime controls, `--refusal-message <RM1|RM2|RM3|RM4|RM5|RM6|table>`
+runs the refusal-message observation mode (with `RM4` taking the `plain`, `carrier`, `nested` or `drive` leg),
+and every other invocation is the bridge-axiom controls, unchanged. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest
   | "--self-stdio" :: rest => LeanIn.Exe.SelfStdioDriver.run rest
   | "--loop-boundary" :: rest => LeanIn.Exe.LoopBoundaryDriver.run rest
+  | "--vm-errors-raise-pair" :: rest => LeanIn.Test.vmErrorsRaisePair rest
+  | "--machine-composition" :: rest => LeanIn.Test.machineComposition rest
+  | "--machine-inlining" :: rest => LeanIn.Test.machineInlining rest
+  | "--refusal-message" :: rest => LeanIn.Test.refusalMessageRun rest
   | _ => LeanIn.Test.main args
 
 end

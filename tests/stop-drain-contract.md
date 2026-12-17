@@ -231,7 +231,7 @@ sd|scenario=SD12|timerWins=<value|closed|userError|otherError|none>|timerWinsSet
 ```
 
 In SD11's `outcomeKind` (and in SD15's and SD17's), `closed` labels exactly the contract's designated closed
-message (`Pinned: the connection owner's executor closed before the awaited work settled`); any other user error
+message (`Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle`); any other user error
 is `userError`, and a non-user error is `otherError`. SD12's `stopWins` uses the same labels. The SD11 record
 shape is used by SD15 and SD17. `routeOutcome` is the public route's own outcome text,
 `outcome` is the body's recorded result, `settles` counts the settlement continuations that ran, `contWorker` is
@@ -676,7 +676,7 @@ staged point, and awaits it.
 **When.** The caller stops the executor after the staged point and awaits the route's return.
 
 **Then.** The body's await settles with the designated closed error exactly once — `outcomeKind = closed`, which
-labels only the exact message `Pinned: the connection owner's executor closed before the awaited work settled`
+labels only the exact message `Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle`
 (any other user error stays `userError`) — the settling continuation runs on the owner's carrier
 (`contWorker = 0`), no settlement remains on the lane (`laneResidue = 0`), and the route returns a clean outcome.
 
@@ -697,7 +697,7 @@ the second timer only after the drain has passed.
 
 **Then.** Order one: `timerWins = value` and `timerWinsSettles = 1`. Order two: `stopWins = closed` — the
 designated closed outcome, labelled `closed` only for the exact message
-`Pinned: the connection owner's executor closed before the awaited work settled` while any other user error stays
+`Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle` while any other user error stays
 `userError` — and `stopWinsSettles = 1`; the stop section places the registered `closedItem`, and the late
 timer's one-shot commit refuses, so `lateAdds = 1` (no second settlement, no lane entry) and
 `laneResidue = 0`. The late timer never takes a path that calls a late `ownerStopPush` and then silently returns

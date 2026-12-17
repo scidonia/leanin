@@ -1745,7 +1745,7 @@ message is `closed`; every other user error stays `userError`, and a non-user er
 private def settlementKind (e : IO.Error) : String :=
   match e with
   | .userError message =>
-      if message == "Pinned: the connection owner's executor closed before the awaited work settled" then
+      if message == "Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle" then
         "closed"
       else "userError"
   | _ => "otherError"
@@ -3288,7 +3288,7 @@ check_sd24() {
   [ "$(field "$rec" serveKind)" = "userError" ] ||
     assertion_failed "the refused root's terminal error is not the spawn refusal" \
       "serveKind=$(field "$rec" serveKind)" "serveText=$(field "$rec" serveText)" "record: $rec"
-  [ "$(field "$rec" serveText)" = "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission" ] ||
+  [ "$(field "$rec" serveText)" = "Runtime.Spawn.spawnCallerLane: worker 0's pinned lane has closed admission, so the launch root was not enqueued; launch before the executor stops admitting work or use Runtime.serveShared, which opens an owner-poll session for drain deliveries" ] ||
     assertion_failed "the serving terminal error is not exactly the spawn refusal" \
       "serveText=$(field "$rec" serveText)" "record: $rec"
   [ "$(field "$rec" bodyRuns)" = "1" ] ||

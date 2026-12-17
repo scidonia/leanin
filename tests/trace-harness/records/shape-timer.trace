@@ -1,0 +1,13 @@
+trace-record|scenario=shape-timer|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=118|bytes-err=0
+trace-arg|0|.lake/build/bin/tracePair
+trace-arg|1|shape
+trace-arg|2|--shape
+trace-arg|3|timer
+trace-arg|4|--side
+trace-arg|5|compiled
+trace-column|label=arms|where=shape-summary|name=timer|:arms|value=2
+trace-stdout
+shape-step|name=timer|step=pre|value=start
+shape-step|name=timer|step=post|value=done
+shape-summary|name=timer|arms=2
+trace-stderr

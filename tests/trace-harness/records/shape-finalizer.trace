@@ -1,0 +1,17 @@
+trace-record|scenario=shape-finalizer|base=335275db0d2047f8f732cf7fc52d538a5bfe8083|exit=0|bytes-out=346|bytes-err=0
+trace-arg|0|.lake/build/bin/tracePair
+trace-arg|1|shape
+trace-arg|2|--shape
+trace-arg|3|finalizer
+trace-arg|4|--side
+trace-arg|5|compiled
+trace-column|label=arms|where=shape-summary|name=finalizer|:arms|value=4
+trace-stdout
+shape-step|name=finalizer|step=body-ok|value=ok
+shape-step|name=finalizer|step=fin-ok|value=ok
+shape-step|name=finalizer|step=result|value=ok
+shape-step|name=finalizer|step=body-raise|value=raise
+shape-step|name=finalizer|step=fin-raise|value=ok
+shape-step|name=finalizer|step=error|value=finalizer-raise-boom
+shape-summary|name=finalizer|arms=4
+trace-stderr
