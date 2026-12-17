@@ -10,6 +10,10 @@
 #
 # Usage, from the repository root:
 #   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
+#   nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
+#
+# DM1 drives the built perfDispatch executable and bench/dispatch.sh. DM2 reads the benchmark record,
+# design chapter, PERFORMANCE section and campaign sidecar only; it builds nothing.
 #
 # Exit status: 0 the selected scenario holds; 1 the scenario's own Then assertion fails;
 # 2 setup failure (build, missing executable, scratch or watchdog timeout).
@@ -27,9 +31,9 @@ cd "$repo_root" || {
 
 selector="${1:-}"
 case "$selector" in
-  DM1) ;;
+  DM1 | DM2) ;;
   *)
-    printf 'usage: %s DM1\n' "$0" >&2
+    printf 'usage: %s DM1|DM2\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -556,6 +560,119 @@ run_DM1() {
   fi
 }
 
+# --- DM2 — documentation and benchmark record pin --------------------------------------------
+
+run_DM2() {
+  local raw="bench/results/machine-fastpath-d4669d0.txt"
+  local design="docs/design/14-direct-machine-fast-path.md"
+  local perf="docs/PERFORMANCE.md"
+  local sidecar="bench/results/campaign-d4669d0.md"
+  local raw_commit="d4669d05275809efdb96e38eef7d73c814df4b8f"
+
+  # Raw record: 60 nonempty machine-fastpath records in exact 25-token field order.
+  [ -f "$raw" ] || then_failed "DM2 raw record Then: raw record file is missing" "path=$raw"
+  local total nonempty line mode op key
+  total=$(wc -l <"$raw" | tr -d ' ')
+  mapfile -t LINES <"$raw"
+  nonempty=0
+  local i=0
+  while [ "$i" -lt "${#LINES[@]}" ]; do
+    [ -n "${LINES[$i]}" ] && nonempty=$((nonempty + 1))
+    i=$((i + 1))
+  done
+  [ "$total" -eq 60 ] && [ "$nonempty" -eq 60 ] && [ "${#LINES[@]}" -eq 60 ] ||
+    then_failed "DM2 raw record Then: expected 60 nonempty lines" "total_lines=$total" "nonempty_lines=$nonempty" "lines=${#LINES[@]}"
+
+  local -A pair_count=()
+  i=0
+  while [ "$i" -lt "${#LINES[@]}" ]; do
+    line="${LINES[$i]}"
+    case "$line" in
+      bench\|*) ;;
+      *) then_failed "DM2 raw record Then: line $((i + 1)) is not a bench record" "line=[$line]" ;;
+    esac
+    mode="$(field "$line" mode)" || then_failed "DM2 raw record Then: line $((i + 1)) has no unique mode field" "line=[$line]"
+    op="$(field "$line" operator)" || then_failed "DM2 raw record Then: line $((i + 1)) has no unique operator field" "line=[$line]"
+    expect_mf "$line" "$op" 1000 "$mode" 1 ||
+      then_failed "DM2 raw record Then: line $((i + 1)) violates the machine-fastpath record contract" "$CHECK_ERR" "line=[$line]"
+    bind_field "$line" commit "$raw_commit" ||
+      then_failed "DM2 raw record Then: line $((i + 1)) does not bind the measured commit" "$CHECK_ERR" "line=[$line]"
+    key="$op|$mode"
+    pair_count["$key"]=$(( ${pair_count["$key"]:-0} + 1 ))
+    i=$((i + 1))
+  done
+
+  local o m count
+  for o in spawn select channel timer; do
+    for m in async cps direct; do
+      key="$o|$m"
+      count="${pair_count["$key"]:-0}"
+      [ "$count" -eq 5 ] ||
+        then_failed "DM2 raw record Then: operator $o mode $m must appear 5 times" "got=$count"
+    done
+  done
+
+  # Design chapter: required sections and anchor phrases.
+  [ -f "$design" ] || then_failed "DM2 design doc Then: design chapter is missing" "path=$design"
+  local needle
+  for needle in \
+    'Direct-machine fast-path' \
+    '## Candidate direct lowering' \
+    '### Cancellation' \
+    '### Loser settlement' \
+    '### Owner lane' \
+    '#185' \
+    '#188' \
+    'GO for a narrowed #185 follow-up' \
+    'NO-GO for standalone timer-only lowering' \
+    'spawnAwait'; do
+    grep -Fq -- "$needle" "$design" ||
+      then_failed "DM2 design doc Then: required design phrase or section is absent" "phrase=[$needle]" "path=$design"
+  done
+
+  # PERFORMANCE section 14.8: provenance, links, command, decision and limits.
+  [ -f "$perf" ] || then_failed "DM2 PERFORMANCE Then: docs/PERFORMANCE.md is missing" "path=$perf"
+  local sec="$tmp/dm2-perf-148.txt"
+  awk '/^### 14\.8 /{f=1; print; next} f && /^#{2,3} /{exit} f{print}' "$perf" >"$sec"
+  [ -s "$sec" ] ||
+    then_failed "DM2 PERFORMANCE Then: section 14.8 is missing or empty" "path=$perf"
+  for needle in \
+    'd4669d0' \
+    '../bench/results/machine-fastpath-d4669d0.txt' \
+    '../bench/results/campaign-d4669d0.md' \
+    '../design/14-direct-machine-fast-path.md' \
+    '--scenario machine-fastpath' \
+    'NO-GO' \
+    '#185' \
+    '#188' \
+    'Limits'; do
+    grep -Fq -- "$needle" "$sec" ||
+      then_failed "DM2 PERFORMANCE Then: section 14.8 is missing a required element" "phrase=[$needle]"
+  done
+  if ! grep -Eiq 'go/no-go' "$sec"; then
+    then_failed "DM2 PERFORMANCE Then: section 14.8 does not state the go/no-go decision" "phrase=[go/no-go]"
+  fi
+
+  # Campaign sidecar: commit, date, host, commands, coverage, limits and file index.
+  [ -f "$sidecar" ] || then_failed "DM2 sidecar Then: campaign sidecar is missing" "path=$sidecar"
+  for needle in \
+    "$raw_commit" \
+    'd4669d0' \
+    '2026-12-17' \
+    'guanyin' \
+    '## Commands' \
+    '--scenario machine-fastpath' \
+    '60 records' \
+    '## Limits' \
+    '## File index' \
+    'machine-fastpath-d4669d0.txt' \
+    'campaign-d4669d0.md'; do
+    grep -Fq -- "$needle" "$sidecar" ||
+      then_failed "DM2 sidecar Then: campaign sidecar is missing a required element" "phrase=[$needle]" "path=$sidecar"
+  done
+}
+
 case "$selector" in
   DM1) run_DM1; exit 0 ;;
+  DM2) run_DM2; exit 0 ;;
 esac

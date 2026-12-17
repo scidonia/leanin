@@ -6,15 +6,18 @@ boundaries by this page and its adjacent shell fixture,
 
 ```sh
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
 ```
 
-The fixture drives only external boundaries: the built `perfDispatch` executable and
-`bench/dispatch.sh`, observing their stdout, stderr and exit status. No check calls an internal Lean
-entry point, reaches a network service or model, or reads a live clock as evidence. Timing fields are
-diagnostic record fields only: every assertion binds parsed key/value structure, exact field order,
-enum tokens, count identities, percentile ordering (`p50Ns <= p99Ns <= p999Ns`), exit statuses and
-stdout/stderr separation. No assertion compares an elapsed duration, `nsPerOp`, process CPU/wall
-value or percentile magnitude against a bound, and no assertion claims a ratio between rows or modes.
+The fixture drives only external boundaries: DM1 invokes the built `perfDispatch` executable and
+`bench/dispatch.sh`, observing their stdout, stderr and exit status; DM2 reads the benchmark record,
+design chapter, `docs/PERFORMANCE.md` section and campaign sidecar as files and builds nothing. No
+check calls an internal Lean entry point, reaches a network service or model, or reads a live clock as
+evidence. Timing fields are diagnostic record fields only: every assertion binds parsed key/value
+structure, exact field order, enum tokens, count identities, percentile ordering
+(`p50Ns <= p99Ns <= p999Ns`), exit statuses and stdout/stderr separation. No assertion compares an
+elapsed duration, `nsPerOp`, process CPU/wall value or percentile magnitude against a bound, and no
+assertion claims a ratio between rows or modes.
 
 Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
 `tests/direct-machine-fast-path-contract.sh`. Implementation surfaces under check:
@@ -90,3 +93,49 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
 - **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
   `tests/direct-machine-fast-path-contract.sh`; sources `LeanIn/Exe/PerfDispatch.lean`,
   `bench/dispatch.sh`.
+
+## DM2 — documentation and benchmark record pin
+
+- **Actor:** benchmark operator or documentation reader invoking
+  `tests/direct-machine-fast-path-contract.sh DM2` from the repository root.
+- **Boundary:** the tracked files `bench/results/machine-fastpath-d4669d0.txt`,
+  `docs/design/14-direct-machine-fast-path.md`, `docs/PERFORMANCE.md` and
+  `bench/results/campaign-d4669d0.md`, read as external files. Nothing is built or executed from the
+  runtime, and no internal Lean entry point is called.
+- **Given:** the repository tree with the measured raw record, design chapter, PERFORMANCE section
+  14.8 and campaign sidecar present.
+- **When:** the operator runs
+  `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2`.
+- **Then:**
+  - `bench/results/machine-fastpath-d4669d0.txt` exists with exactly 60 nonempty lines. Every line is
+    a `machine-fastpath` `bench` record with the 19 required fields followed by the exact optional
+    chain `operator, completed, samples, p50Ns, p99Ns, p999Ns` (25 tokens total), unique keys, mode
+    in `async|cps|direct`, operator in `spawn|select|channel|timer`,
+    `commit=d4669d05275809efdb96e38eef7d73c814df4b8f`, `iterations=1000`, `repeat=1`,
+    `completed=1000`, `samples=1000`, nonnegative decimal percentiles ordered
+    `p50Ns <= p99Ns <= p999Ns`, and each operator × mode pair appears exactly 5 times.
+  - `docs/design/14-direct-machine-fast-path.md` exists and contains the anchor phrases and sections
+    `Direct-machine fast-path`, `## Candidate direct lowering`, `### Cancellation`,
+    `### Loser settlement`, `### Owner lane`, `#185`, `#188`, `GO for a narrowed #185 follow-up`,
+    `NO-GO for standalone timer-only lowering` and `spawnAwait`.
+  - `docs/PERFORMANCE.md` has a `### 14.8 ` section containing `d4669d0`, the raw link
+    `../bench/results/machine-fastpath-d4669d0.txt`, the sidecar link
+    `../bench/results/campaign-d4669d0.md`, the design-doc link
+    `../design/14-direct-machine-fast-path.md`, the command `--scenario machine-fastpath`, the
+    go/no-go decision (`NO-GO`, `#185`, `#188`) and a `Limits` passage.
+  - `bench/results/campaign-d4669d0.md` exists and contains the full commit
+    `d4669d05275809efdb96e38eef7d73c814df4b8f`, `d4669d0`, the date `2026-12-17`, host `guanyin`,
+    `## Commands` with `--scenario machine-fastpath`, coverage `60 records`, `## Limits`,
+    `## File index` naming `machine-fastpath-d4669d0.txt` and `campaign-d4669d0.md`.
+- **Why:** pins the measured benchmark record, the design/evaluation chapter, the PERFORMANCE section
+  and the campaign sidecar together so the documented commit, links, shapes, findings and go/no-go
+  decision cannot drift from the raw records.
+- **Limits:** DM2 is a documentation and record pin only; it builds nothing, runs no benchmark and
+  asserts no timing magnitude, percentile bound, ratio or speedup. It does not call an internal Lean
+  entry point, use a network service or read a live clock.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked records and pages
+  `bench/results/machine-fastpath-d4669d0.txt`,
+  `bench/results/campaign-d4669d0.md`, `docs/design/14-direct-machine-fast-path.md`,
+  `docs/PERFORMANCE.md`.
