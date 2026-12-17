@@ -9,6 +9,40 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "User clarified H214 is specifically the lock-free hot path; keep slow-path lifecycle explicit rather than claiming full lock-free end-to-end.",
+      "changes": [
+        {
+          "item": "H214",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, no lost wakeup and owner-lane delivery",
+            "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
+            "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes",
+            "ParkedLane.Home MPMC behavior and existing tests unchanged"
+          ],
+          "to": [
+            "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and owner-lane delivery",
+            "hot-path tryOffer/tryTake contain no mutex/lock in steady state and the slow path boundaries (full, close, cancel, drain, ticket) are stated and pinned",
+            "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
+            "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes, separating lock-free hot-path throughput from full handoff",
+            "ParkedLane.Home MPMC behavior and existing tests unchanged"
+          ]
+        },
+        {
+          "item": "H214",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A distinct single-producer/single-consumer lane handoff primitive serves the h2/nats dispatcher topology with bounded backpressure, close/cancel/drain settlement, owner-lane wake delivery and no-lost-wakeup while keeping ParkedLane.Home's general MPMC semantics unchanged; benchmarks compare it with Home/Channel on the same shapes and focused contracts pin misuse refusal and lifecycle guarantees.",
+          "to": "A distinct single-producer/single-consumer lane handoff primitive provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, and a separately stated slow path for full-queue parking, close/cancel/drain and ticket/outcome settlement; ParkedLane.Home MPMC semantics stay unchanged and benchmarks compare the hot path and full handoff with Home/Channel on the same shapes."
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.21",
   "base": "21fcda45a76580b9aeb2ad37aed68d57ba89d4de",
   "merge": "merge",
@@ -126,7 +160,9 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "id": "S211",
       "title": "Document heterogeneous-awaitable select idiom (#211)",
       "outcome": "The machine spec and async guide state the endorsed idiom for heterogeneous branch types: Runtime.select over SelectArm cell/timer arms versus the select!/Sum wrapper helper consumed from a compiled body through awaitOp, including spawn/cancel semantics and the deliberate absence of a native arbitrary-awaitable heterogeneous select.",
-      "dependsOn": ["F205"],
+      "dependsOn": [
+        "F205"
+      ],
       "ownedPaths": [
         "docs/design/12-machine-spec.md",
         "docs/async-guide.md",
@@ -175,8 +211,10 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
     {
       "id": "H214",
       "title": "Single-producer/single-consumer lane handoff fast path (#214)",
-      "outcome": "A distinct single-producer/single-consumer lane handoff primitive serves the h2/nats dispatcher topology with bounded backpressure, close/cancel/drain settlement, owner-lane wake delivery and no-lost-wakeup while keeping ParkedLane.Home's general MPMC semantics unchanged; benchmarks compare it with Home/Channel on the same shapes and focused contracts pin misuse refusal and lifecycle guarantees.",
-      "dependsOn": ["B213"],
+      "outcome": "A distinct single-producer/single-consumer lane handoff primitive provides a lock-free hot path: a bounded SPSC ring with wait-free tryOffer/tryTake using atomic publication and readiness, no mutex in its steady-state enqueue/dequeue path, explicit single-producer/single-consumer ownership and misuse refusal, and a separately stated slow path for full-queue parking, close/cancel/drain and ticket/outcome settlement; ParkedLane.Home MPMC semantics stay unchanged and benchmarks compare the hot path and full handoff with Home/Channel on the same shapes.",
+      "dependsOn": [
+        "B213"
+      ],
       "ownedPaths": [
         "LeanIn/Runtime/LaneHandoff.lean",
         "LeanIn/Runtime/Net.lean",
@@ -196,9 +234,10 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, no lost wakeup and owner-lane delivery",
+        "focused contracts for single-producer/single-consumer misuse refusal, bounded capacity, atomic publication ordering, no lost wakeup and owner-lane delivery",
+        "hot-path tryOffer/tryTake contain no mutex/lock in steady state and the slow path boundaries (full, close, cancel, drain, ticket) are stated and pinned",
         "close/cancel/drain settlement and accepted-item observation pinned with the same guarantees as Home",
-        "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes",
+        "bench comparison against ParkedLane.Home/Channel on per-stream dispatch and mailbox shapes, separating lock-free hot-path throughput from full handoff",
         "ParkedLane.Home MPMC behavior and existing tests unchanged"
       ],
       "commit": "runtime: add the single-producer/single-consumer lane handoff"
