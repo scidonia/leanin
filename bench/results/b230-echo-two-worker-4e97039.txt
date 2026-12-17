@@ -1,0 +1,34 @@
+serve|host=0.0.0.0|ports=8391,8395,8396,8392,8393,8394|commit=4e97039|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=0.0.0.0|topology=two-worker
+order|A/B/C/D/A/B/C/D/A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,b2=node,c2=tokio,d2=ceiling,a3=lean-vm,b3=node,c3=tokio,d3=ceiling
+session|i=1|arm=A|mode=async|peer=leanin|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=79422.2|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=1|arm=B|mode=node|peer=node|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=164512.9|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=1|arm=C|mode=tokio|peer=tokio|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=383581.0|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=1|arm=D|mode=ceiling|peer=ceiling|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=782872.5|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+pair|i=1|mode=async|leaninRps=79422.2|nodeRps=164512.9|ratio=2.071|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+pair|i=1|mode=async|leaninRps=79422.2|tokioRps=383581.0|ratio=4.830|leanWorkers=2|leanCarriers=2|peerWorkers=2|peerCarriers=2|bindHost=127.0.0.1|topology=two-worker
+pair|i=1|mode=async|control=client-ceiling|leaninRps=79422.2|ceilingRps=782872.5|ratio=9.857|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+session|i=2|arm=A|mode=cps|peer=leanin|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=56197.8|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=2|arm=B|mode=node|peer=node|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=165761.8|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=2|arm=C|mode=tokio|peer=tokio|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=380409.8|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+session|i=2|arm=D|mode=ceiling|peer=ceiling|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=772040.0|loadBefore=0.77 0.58 0.29|loadAfter=0.77 0.58 0.29
+pair|i=2|mode=cps|leaninRps=56197.8|nodeRps=165761.8|ratio=2.950|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+pair|i=2|mode=cps|leaninRps=56197.8|tokioRps=380409.8|ratio=6.769|leanWorkers=2|leanCarriers=2|peerWorkers=2|peerCarriers=2|bindHost=127.0.0.1|topology=two-worker
+pair|i=2|mode=cps|control=client-ceiling|leaninRps=56197.8|ceilingRps=772040.0|ratio=13.738|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+session|i=3|arm=A|mode=vm|peer=leanin|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=72388.2|loadBefore=0.77 0.58 0.29|loadAfter=0.87 0.60 0.30
+session|i=3|arm=B|mode=node|peer=node|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=163371.7|loadBefore=0.87 0.60 0.30|loadAfter=0.87 0.60 0.30
+session|i=3|arm=C|mode=tokio|peer=tokio|client=compiled|workers=2|carriers=2|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=379710.8|loadBefore=0.87 0.60 0.30|loadAfter=0.87 0.60 0.30
+session|i=3|arm=D|mode=ceiling|peer=ceiling|client=compiled|workers=1|carriers=1|bindHost=127.0.0.1|topology=two-worker|rounds=80000|rps=757408.5|loadBefore=0.87 0.60 0.30|loadAfter=0.87 0.60 0.30
+pair|i=3|mode=vm|leaninRps=72388.2|nodeRps=163371.7|ratio=2.257|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+pair|i=3|mode=vm|leaninRps=72388.2|tokioRps=379710.8|ratio=5.245|leanWorkers=2|leanCarriers=2|peerWorkers=2|peerCarriers=2|bindHost=127.0.0.1|topology=two-worker
+pair|i=3|mode=vm|control=client-ceiling|leaninRps=72388.2|ceilingRps=757408.5|ratio=10.463|leanWorkers=2|leanCarriers=2|peerWorkers=1|peerCarriers=1|bindHost=127.0.0.1|topology=two-worker
+summary|commit=4e97039|node=unobserved|kernel=6.18.64|tokio=1.54.2|client=compiled|serverHost=127.0.0.1|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=127.0.0.1|topology=two-worker|cores=8|pinning=0-7|cpuPlatform=AMD EPYC 9B45
+summary|order=A/B/C/D/A/B/C/D/A/B/C/D|a1=lean-async,b1=node,c1=tokio,d1=ceiling,a2=lean-cps,b2=node,c2=tokio,d2=ceiling,a3=lean-vm,b3=node,c3=tokio,d3=ceiling
+summary|mode=async|pairs=1|leaninMinRps=79422.2|nodeMinRps=164512.9
+summary|mode=async|peer=tokio|pairs=1|leaninMinRps=79422.2|tokioMinRps=383581.0
+summary|mode=async|peer=ceiling|pairs=1|leaninMinRps=79422.2|ceilingMinRps=782872.5
+summary|mode=cps|pairs=1|leaninMinRps=56197.8|nodeMinRps=165761.8
+summary|mode=cps|peer=tokio|pairs=1|leaninMinRps=56197.8|tokioMinRps=380409.8
+summary|mode=cps|peer=ceiling|pairs=1|leaninMinRps=56197.8|ceilingMinRps=772040.0
+summary|mode=vm|pairs=1|leaninMinRps=72388.2|nodeMinRps=163371.7
+summary|mode=vm|peer=tokio|pairs=1|leaninMinRps=72388.2|tokioMinRps=379710.8
+summary|mode=vm|peer=ceiling|pairs=1|leaninMinRps=72388.2|ceilingMinRps=757408.5
