@@ -8016,6 +8016,92 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
         -- context is not admitting reads, so report the refusal without a native submission.
         c.deliverForeign (resume (some (Except.error loopGoneError)))
 
+/-- **Read with a swept stall bound, with withdrawal**: like `recvStallRaw`, but returns the action that erases
+this operation's exact stall slot and drops this operation's exact ticketed registration without completing it.
+The action is idempotent and never invokes `resume`; a normal read completion erases the slot and resumes `some`
+of its outcome once, a sweep expiry erases the slot and resumes `none` once, and a late completion after
+withdrawal finds no registration and is ignored.
+**Awaitability:** cps-only — completion-callback form; not classifier-recognized — bridge it yourself. -/
+def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
+    (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO (IO Unit) := do
+  let ci := c.toImpl
+  let ticket ← match ← freshTicket with
+    | some t => pure t
+    | none =>
+        c.deliverForeign (resume (some (.error
+          (.userError "Io.recvStallWithdrawable: the registration-ticket space is exhausted"))))
+        return (do pure ())
+  let offsetNanos := d.toInt.toNat * 1000000
+  let won ← Std.Mutex.new false
+  let claim : IO Bool := won.atomically do
+    if ← get then return false
+    set true
+    return true
+  let finish : Except IO.Error Result → IO Unit := fun r => do
+    if ← claim then
+      match r with
+      | .ok .timedOut    => resume none
+      | .ok (.read data) => resume (some (Except.ok data))
+      | .ok _            => resume (some (Except.error
+        (.userError "Io.recvStallWithdrawable: the loop delivered a mismatched completion")))
+      | .error e         => resume (some (Except.error e))
+  match ← (if ci.ctx == 0 then pure none else carrierLoopForCtx? ci.ctx) with
+  | some l =>
+      let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (do
+        l.eraseStallSlot ticket
+        finish r)
+      match ← l.admitRead
+          (do
+            l.insertStall ci.idx ci.id offsetNanos ticket
+            match ← tryRegisterRawCtx ci.ctx ci.id .read ticket complete with
+            | .error e => do
+                l.eraseStallSlot ticket
+                pure (.error e)
+            | .ok () => pure (.ok ()))
+          (npUvCtxReadT ci.ctx ci.id size ticket)
+          (do
+            l.eraseStallSlot ticket
+            withdrawRawCtx ci.ctx ci.id .read ticket
+            closeOnRefusal ci "a refused read submission") with
+      | .error e =>
+          c.deliverForeign (resume (some (.error e)))
+          return (do pure ())
+      | .ok () =>
+          return (do
+            let _ ← claim
+            l.eraseStallSlot ticket
+            withdrawRawCtx ci.ctx ci.id .read ticket)
+  | none =>
+      if ci.ctx == 0 then
+        let now ← IO.monoNanosNow
+        stallRef.atomically do
+          modify (fun reg => stallInsertSlot reg
+            { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket })
+        unless (← npRawRegisterT ci.id (opIdx .read) ticket (fun r => c.deliver (do
+          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          finish r))) != 0 do
+          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          closeOnRefusal ci "a refused read registration"
+          c.deliverForeign (resume (some (Except.error
+            (.userError "Io.recvStallWithdrawable: the raw registration was refused"))))
+          return (do pure ())
+        unless (← npUvReadT ci.id size ticket) != 0 do
+          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          withdrawRawTicket ci.id .read ticket
+          closeOnRefusal ci "a refused read submission"
+          c.deliverForeign (resume (some (Except.error
+            (.userError "Io.recvStallWithdrawable: the loop refused a read submission"))))
+          return (do pure ())
+        return (do
+          let _ ← claim
+          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          withdrawRawTicket ci.id .read ticket)
+      else
+        -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the
+        -- context is not admitting reads, so report the refusal without a native submission.
+        c.deliverForeign (resume (some (Except.error loopGoneError)))
+        return (do pure ())
+
 /-- **Receive with a stall deadline**, awaited as one of ours. `none` means the deadline expired; `some none`
 is end of stream. The deadline uses the driver's own stall sweep, so no live clock is read in the client.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
