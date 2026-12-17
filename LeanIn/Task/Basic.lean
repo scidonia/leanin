@@ -538,15 +538,17 @@ private def completedCommitment (c : Cancel) : IO Bool :=
 /-- The lock-time decision of one completion attempt: the observers it took, or a loss/deferral. -/
 private inductive CompletedDecision where
   | lost
-  | observers (observers : List (Nat × (Settlement → IO Unit)))
+  | observers (clearReservation : Bool) (observers : List (Nat × (Settlement → IO Unit)))
   | deferred
 
 /-- What a completion's settlement attempt decided. -/
 private inductive CompletedDelivery where
   /-- The outcome was already settled (or another completion owns it): this completion writes nothing. -/
   | lost
-  /-- The completion owns the outcome and its observers have run; the caller writes the cell. -/
-  | publish (failure : Option IO.Error)
+  /-- The completion owns the outcome and its observers have run; the caller writes the cell. `clearReservation`
+  is `true` only when this completion released a `.completed` reservation, whose record must be cleared after the
+  cell publisher; an ordinary first-wins completion has installed no reservation to clear. -/
+  | publish (failure : Option IO.Error) (clearReservation : Bool)
   /-- The completion owns the outcome but a counted cleanup slot remains: the cell publisher is queued until the
   last slot is accounted. -/
   | deferred
@@ -579,7 +581,7 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         return CompletedDecision.deferred
       else
         set (take s)
-        return CompletedDecision.observers s.observers
+        return CompletedDecision.observers true s.observers
     else
       let owned :=
         match s.claim with
@@ -587,10 +589,11 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         | _               => s.cleanup.slots.isEmpty
       if !owned then return CompletedDecision.lost
       set (take s)
-      return CompletedDecision.observers s.observers
+      return CompletedDecision.observers false s.observers
   match decision with
   | .lost => return .lost
-  | .observers observers => return .publish (← runSettlementObservers observers .completed)
+  | .observers clearReservation observers =>
+      return .publish (← runSettlementObservers observers .completed) clearReservation
   | .deferred => return .deferred
 
 /-- **Deliver the reserved completion whose publisher was taken atomically.** The publisher and its running
@@ -1643,22 +1646,17 @@ def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Uni
   | none   =>
       -- Register the cancellation wait before inserting the entry, so a cancellation that lands after insertion
       -- drains this entry; a cancellation observed during registration runs the removal itself and no waiter is
-      -- inserted. Registration stores the watch id in a mutex-guarded cell so the action that ran before the id
-      -- was published still finds nothing to remove, and the post-registration check below sees the flag.
+      -- inserted. Cancellation is per token, so the action removes every entry on this Join whose waiter carries
+      -- the token identity — the watch id is not available to the action when it runs during registration.
       let token := ctx.cancel
-      let regRef ← IO.mkRef (none : Option Nat)
+      let tokenId := Cancel.id token
       let remove : IO Unit := do
-        match ← regRef.get with
-        | none   => pure ()
-        | some id =>
-            j.waiters.atomically do
-              let ws ← get
-              set (ws.filter fun e =>
-                !(e.watchId == some id && Cancel.id e.waiter.ctx.cancel == Cancel.id token))
+        j.waiters.atomically do
+          let ws ← get
+          set (ws.filter fun e => Cancel.id e.waiter.ctx.cancel != tokenId)
       match ← Cancel.watch token remove with
       | none => pure ()
       | some id =>
-          regRef.set (some id)
           let outcome : Option (Option α) ← j.waiters.atomically do
             match ← liftM (joinValueAcquire cell) with
             | some v => return (some (some v))
@@ -1796,8 +1794,10 @@ def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Un
     Cancel.clearCompletedReservation t.token
   match ← Cancel.settleCompletedOrDefer t.token publishCell with
   | .lost => pure ()
-  | .publish failure => do
-      publishCell
+  | .publish failure clearReservation => do
+      let _ ← Join.resolveFirst? t.cell push v
+      if clearReservation then
+        Cancel.clearCompletedReservation t.token
       if let some e := failure then throw e
   | .deferred => pure ()
 
