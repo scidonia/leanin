@@ -1,0 +1,64 @@
+# target: echo-async
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-echo-async.data -- .lake/build/bin/defuncEcho 18392 async ; ./bench/echo-client 127.0.0.1 18392 8 40000 1024
+# ready: 1 client-rc: 0 perf-record-rc: 143
+# loadBefore: 0.30 0.46 0.29 loadAfter: 0.51 0.51 0.30
+[ perf record: Captured and wrote 0.040 MB /tmp/b4-echo-async.data (979 samples) ]
+client|rounds=320000|elapsedUs=2078239|rps=153976.5
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 979  of event 'cpu-clock:u'
+# Event count (approx.): 979979979
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    24.00%  libc.so.6           [.] __syscall_cancel_arch_end                                                               -      -            
+     7.87%  libc.so.6           [.] syscall                                                                                 -      -            
+     5.52%  defuncEcho          [.] lean_dec_ref_cold                                                                       -      -            
+     4.90%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     3.68%  defuncEcho          [.] lean_st_ref_get                                                                         -      -            
+     3.58%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     2.86%  defuncEcho          [.] mi_free                                                                                 -      -            
+     2.45%  defuncEcho          [.] lean_alloc_small_object_core                                                            -      -            
+     1.94%  defuncEcho          [.] mi_malloc                                                                               -      -            
+     1.74%  defuncEcho          [.] lean_apply_1                                                                            -      -            
+     1.53%  defuncEcho          [.] lean_mark_mt                                                                            -      -            
+     1.53%  defuncEcho          [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00__private_LeanIn_Runtime_Io_  -      -            
+     1.33%  defuncEcho          [.] apply_submits                                                                           -      -            
+     1.33%  defuncEcho          [.] lean_free_object                                                                        -      -            
+     1.33%  defuncEcho          [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_  -      -            
+     1.33%  libc.so.6           [.] __GI___libc_write                                                                       -      -            
+     1.12%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Table_takeWhere_go              -      -            
+     1.12%  libc.so.6           [.] __strncmp_evex                                                                          -      -            
+     1.02%  defuncEcho          [.] uv__try_write.isra.6                                                                    -      -            
+     1.02%  defuncEcho          [.] uv__write                                                                               -      -            
+     0.82%  defuncEcho          [.] lean_st_ref_swap                                                                        -      -            
+     0.82%  defuncEcho          [.] np_ctx_raw_register_t                                                                   -      -            
+     0.82%  defuncEcho          [.] np_ctx_raw_take_t                                                                       -      -            
+     0.82%  libc.so.6           [.] getenv                                                                                  -      -            
+     0.82%  libc.so.6           [.] malloc                                                                                  -      -            
+     0.72%  [vdso]              [.] __vdso_clock_gettime                                                                    -      -            
+     0.72%  defuncEcho          [.] lp_leanin_LeanIn_Runtime_Io_sendAllRaw                                                  -      -            
+     0.72%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome      -      -            
+     0.72%  defuncEcho          [.] np_uv_ctx_take_t                                                                        -      -            
+     0.72%  defuncEcho          [.] uv__read                                                                                -      -            
+     0.72%  libc.so.6           [.] read                                                                                    -      -            
+     0.61%  defuncEcho          [.] lean_apply_2                                                                            -      -            
+     0.61%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone                     -      -            
+     0.61%  defuncEcho          [.] np_uv_ctx_writev_t                                                                      -      -            
+     0.61%  defuncEcho          [.] uv__epoll_ctl_flush                                                                     -      -            
+     0.61%  libc.so.6           [.] cfree@GLIBC_2.2.5                                                                       -      -            
+     0.51%  defuncEcho          [.] _mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)              -      -            
+     0.51%  defuncEcho          [.] drain_events                                                                            -      -            
+     0.51%  defuncEcho          [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     0.51%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx            -      -            
+     0.51%  defuncEcho          [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Table_takeWhere                 -      -            
+     0.51%  libc.so.6           [.] __memmove_avx512_unaligned_erms                                                         -      -            
+
+
+#
+# (Tip: To set sample time separation other than 100ms with --sort time use --time-quantum)
+#

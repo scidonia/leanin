@@ -100,19 +100,39 @@ Scenarios name an actor, an external boundary and an observable outcome, and liv
 
 ## Benchmark
 
-The standing external benchmark is recreated under [`bench/`](bench/): one invocation pairs LeanIn's `defuncEcho` against Node 24 on the same loopback echo shape, strictly A/B interleaved:
+The current baseline is the cloud-isolated campaign measured on `88d4b13` (2026-12-17; worker `bench-01a27fa0`, zone `europe-west4-a`, `n4d-standard-8` 8 vCPU / 32 GB, AMD EPYC 9B45, kernel 6.18.64, NixOS). Method, full tables, profile evidence, limits and ranked optimization hypotheses are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §12; the raw records are in [`bench/results/`](bench/results/) with campaign metadata in [`bench/results/campaign-88d4b13.md`](bench/results/campaign-88d4b13.md); the record grammar and driver options are in [`bench/PROTOCOL.md`](bench/PROTOCOL.md).
 
 ```sh
-nix develop -c bash bench/run.sh
+nix develop -c lake build perfBench perfWorkloads
+nix develop -c bash bench/runtime.sh        # perfBench: 24 scenario/mode pairs
+nix develop -c bash bench/workloads.sh      # perfWorkloads: pinned-serve, mailbox-loop, tcp-framed
+nix develop -c bash bench/run.sh --client compiled  # echo calibration: LeanIn async/cps/vm vs Node 24, Tokio 1.54.2 and client-ceiling control
 ```
 
-Headline row, measured on commit `6b7e53a` (`nix develop -c bash bench/run.sh`, C=8 connections, echo depth 1, 10 000 ping-pong rounds per connection of a 1024-byte payload, ratio from that invocation's pair line):
+Echo calibration, measured on `88d4b13` (`ROUNDS=9 CONNS=8 REQS=10000 PAYLOAD=1024 bash bench/run.sh --client compiled`, compiled client, 8 connections × 10 000 round trips × 1024-byte payload, Node v24.22.3, Tokio 1.54.2, loopback `127.0.0.1`). Each row is the per-arm minimum over that mode's 3 paired cycles; the ratio columns are the ranges of the same-invocation `pair|` ratios (peer/LeanIn; above 1 means LeanIn is slower), not ratios computed across invocations. The client-ceiling arm is the compiled client against itself as a control. Every row names its commit:
 
-| shape                                 | leanin rps | Node 24 rps | ratio (node/leanin) | measured on |
-| ------------------------------------- | ---------- | ----------- | ------------------- | ----------- |
-| `defuncEcho async` vs Node stdlib net | 130 455    | 138 505     | 1.062               | `6b7e53a`   |
+| mode    | LeanIn min rps | Node min rps | Tokio min rps | ceiling min rps | node/LeanIn (pairs) | tokio/LeanIn (pairs) | ceiling/LeanIn (pairs) | measured on |
+| ------- | -------------- | ------------ | ------------- | --------------- | ------------------- | -------------------- | ---------------------- | ----------- |
+| `async` | 139 530.5      | 160 604.2    | 333 686.7     | 787 976.8       | 1.036–1.151         | 2.022–2.392          | 4.775–5.702            | `88d4b13`   |
+| `cps`   | 52 662.7       | 159 231.6    | 324 350.2     | 794 819.7       | 2.710–3.058         | 5.849–6.356          | 13.528–15.224          | `88d4b13`   |
+| `vm`    | 132 821.1      | 164 945.1    | 327 753.2     | 786 930.2       | 1.242–1.286         | 2.451–2.468          | 5.787–6.029            | `88d4b13`   |
 
-A second invocation at `6b7e53a` read 129 508 / 138 734 (ratio 1.071), so the compiled echo is parity-to-slightly-behind on this shape; the CPS and VM forms and the method's limits are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10. Re-measure at each release commit by re-running `bench/run.sh`.
+Runtime suite rows, measured on `88d4b13` (`nix develop -c bash bench/runtime.sh --iterations 1000 --repeats 3 --pin-cpus first`; minimum of 3 repeats, ns/op; `calibration` is a host control, not a target):
+
+| scenario           | mode   | min ns/op | measured on |
+| ------------------ | ------ | --------- | ----------- |
+| `spawn-join`       | `async` | 1750     | `88d4b13`   |
+| `spawn-join`       | `cps`   | 4628     | `88d4b13`   |
+| `cross-worker-wake` | `cps`  | 25557    | `88d4b13`   |
+| `channel`          | `cps`   | 653      | `88d4b13`   |
+| `mailbox`          | `cps`   | 20313    | `88d4b13`   |
+| `owner-lane`       | `cps`   | 30616    | `88d4b13`   |
+| `mutex`            | `cps`   | 383      | `88d4b13`   |
+| `semaphore`        | `cps`   | 377      | `88d4b13`   |
+
+The displayed echo rows were measured at host load 0.67–0.89 / 0.46–0.52 / 0.23–0.26 and the runtime rows at 0.22–0.28 / 0.34–0.35 / 0.18–0.19 (1/5/15-minute load averages), on device `bench-01a27fa0` / `n4d-standard-8` / AMD EPYC 9B45 (kernel 6.18.64); every row names its commit.
+
+The earlier `6b7e53a` headline (`defuncEcho async` 130 455 rps vs Node 138 505, ratio 1.062, Python client, A/B only) is **superseded** by this compiled-client campaign and remains a historical measurement of the earlier instrument in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10, which also keeps the `d776e9b` rows. Re-measure at each release commit by re-running the drivers above; profile summaries and their limits are in §12.4–§12.5 and `bench/results/profile-*.txt`.
 
 There is no HTTP request benchmark in this tree. The request benchmarks measured LeanIn's HTTP server against Node and the shipped `Std.Http.Server`, and the server, the arms it drove (`server`, `hello keep`, `stdServer`) and the `bench/` harness were removed in 0.11.0, so those rows cannot be re-run from this repository. They are kept in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) as the run records they are, each with the commit it was measured on; that page's §1 states which of its sections are such a record.
 

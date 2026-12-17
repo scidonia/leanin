@@ -1,0 +1,55 @@
+# target: workload-mailbox-loop
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-workload-mailbox-loop.data -- .lake/build/bin/perfWorkloads --scenario mailbox-loop --mode cps --iterations 50000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.040 MB /tmp/b4-workload-mailbox-loop.data (992 samples) ]
+bench|protocol=1|repeat=1|scenario=mailbox-loop|mode=cps|iterations=50000|wallNs=1007633704|nsPerOp=20152|processWallMs=1008|processCpuUserMs=970|processCpuSysMs=30|processCpuMs=1000|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.94/0.57/0.30|loadAfter=0.94/0.57/0.30|mailboxCapacity=1
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 992  of event 'cpu-clock:u'
+# Event count (approx.): 992992992
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    24.19%  perfWorkloads       [.] lean_dec_ref_cold                                                                       -      -            
+    20.36%  libc.so.6           [.] syscall                                                                                 -      -            
+     4.44%  perfWorkloads       [.] lean_st_ref_get                                                                         -      -            
+     4.03%  perfWorkloads       [.] lean_mark_mt                                                                            -      -            
+     3.43%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     3.23%  perfWorkloads       [.] lean_alloc_small_object_core                                                            -      -            
+     2.42%  perfWorkloads       [.] lean_apply_1                                                                            -      -            
+     2.32%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Ctx_rebind                                                        -      -            
+     2.12%  perfWorkloads       [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     1.61%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     1.61%  perfWorkloads       [.] mi_free                                                                                 -      -            
+     1.41%  perfWorkloads       [.] lean_apply_2                                                                            -      -            
+     1.01%  perfWorkloads       [.] lean_apply_3                                                                            -      -            
+     1.01%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_onSettled_spec__0___redArg   -      -            
+     1.01%  perfWorkloads       [.] lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_cancelSpecImpl___lam__0___boxed    -      -            
+     1.01%  perfWorkloads       [.] lp_leanin___private_LeanIn_Task_Sync_0__LeanIn_Task_Sync_Channel_recvStep___redArg      -      -            
+     0.81%  perfWorkloads       [.] lean_st_ref_swap                                                                        -      -            
+     0.81%  perfWorkloads       [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockO  -      -            
+     0.71%  perfWorkloads       [.] lean_io_get_tid                                                                         -      -            
+     0.71%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Cancel_isSet                                                      -      -            
+     0.71%  perfWorkloads       [.] lp_leanin___private_LeanIn_Runtime_Net_0__LeanIn_Runtime_ParkedLane_runLoop___redArg    -      -            
+     0.60%  perfWorkloads       [.] lean_st_ref_take                                                                        -      -            
+     0.60%  perfWorkloads       [.] lp_leanin_LeanIn_Sched_LaneProvenance_currentLane_x3f___lam__0                          -      -            
+     0.60%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Item_cancelled                                                    -      -            
+     0.60%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Sched_Executor_pushItems_spec__1___redA  -      -            
+     0.60%  perfWorkloads       [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_specImpl  -      -            
+     0.60%  perfWorkloads       [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore_  -      -            
+     0.60%  perfWorkloads       [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport_  -      -            
+     0.50%  perfWorkloads       [.] l_List_reverseAux___redArg                                                              -      -            
+     0.50%  perfWorkloads       [.] lean_free_object                                                                        -      -            
+     0.50%  perfWorkloads       [.] lp_leanin_LeanIn_Sched_Executor_OwnerStop_commitOwner___redArg                          -      -            
+     0.50%  perfWorkloads       [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_commitStopItemCore_  -      -            
+     0.50%  perfWorkloads       [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redA  -      -            
+     0.50%  perfWorkloads       [.] mi_malloc                                                                               -      -            
+
+
+#
+# (Tip: To filter subset of samples with report or script add --time X-Y or --cpu A,B,C or --socket-filter ...)
+#

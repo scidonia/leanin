@@ -1,0 +1,55 @@
+# target: cross-worker-wake-cps
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-cross-worker-wake-cps.data -- .lake/build/bin/perfBench --scenario cross-worker-wake --mode cps --iterations 100000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.113 MB /tmp/b4-cross-worker-wake-cps.data (2900 samples) ]
+bench|protocol=1|repeat=1|scenario=cross-worker-wake|mode=cps|iterations=100000|wallNs=2674077555|nsPerOp=26740|processWallMs=2743|processCpuUserMs=2610|processCpuSysMs=920|processCpuMs=3530|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.50/0.46/0.25|loadAfter=0.50/0.46/0.25
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'cpu-clock:u'
+# Event count (approx.): 2902902900
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    17.66%  perfBench           [.] lean_dec_ref_cold                                                                       -      -            
+     6.45%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     5.90%  perfBench           [.] lean_st_ref_get                                                                         -      -            
+     5.83%  libc.so.6           [.] syscall                                                                                 -      -            
+     4.66%  perfBench           [.] lean_mark_mt                                                                            -      -            
+     3.90%  libc.so.6           [.] __GI___lll_lock_wake                                                                    -      -            
+     3.66%  libc.so.6           [.] pthread_cond_broadcast@@GLIBC_2.3.2                                                     -      -            
+     3.59%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     2.62%  perfBench           [.] lp_leanin_List_forIn_x27_loop___at___00__private_LeanIn_Exe_PerfBench_0__LeanIn_Exe_Pe  -      -            
+     2.48%  perfBench           [.] mi_free_block_mt(mi_page_s*, mi_block_s*, bool, bool)                                   -      -            
+     2.41%  perfBench           [.] lean_apply_2                                                                            -      -            
+     1.93%  perfBench           [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     1.86%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_  -      -            
+     1.86%  perfBench           [.] mi_page_thread_collect_to_local(mi_page_s*, mi_block_s*)                                -      -            
+     1.72%  perfBench           [.] lp_leanin_LeanIn_Sched_Executor_ownerStop___redArg                                      -      -            
+     1.66%  perfBench           [.] mi_free                                                                                 -      -            
+     1.62%  perfBench           [.] lean_alloc_small_object_core                                                            -      -            
+     1.48%  perfBench           [.] lean_st_ref_swap                                                                        -      -            
+     1.48%  perfBench           [.] lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce                                       -      -            
+     1.45%  perfBench           [.] lp_leanin_LeanIn_Sched_Executor_tryPushPinnedRaw___redArg                               -      -            
+     1.10%  perfBench           [.] lean_apply_1                                                                            -      -            
+     1.10%  perfBench           [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrie  -      -            
+     1.03%  perfBench           [.] mi_malloc                                                                               -      -            
+     1.00%  perfBench           [.] lp_leanin___private_LeanIn_Runtime_Basic_0__LeanIn_Runtime_firedWithShared___redArg     -      -            
+     0.83%  libc.so.6           [.] __libc_malloc2                                                                          -      -            
+     0.83%  perfBench           [.] lean_free_object                                                                        -      -            
+     0.79%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sche  -      -            
+     0.72%  perfBench           [.] lp_leanin_LeanIn_Runtime_fired___redArg                                                 -      -            
+     0.72%  perfBench           [.] lp_leanin_LeanIn_Task_Item_fireWith                                                     -      -            
+     0.69%  perfBench           [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport_  -      -            
+     0.62%  perfBench           [.] lean_apply_3                                                                            -      -            
+     0.59%  libc.so.6           [.] _int_free_chunk                                                                         -      -            
+     0.59%  perfBench           [.] lp_leanin___private_LeanIn_Sched_OwnerCell_0__LeanIn_Sched_ownerCellSpecImpl___redArg_  -      -            
+     0.55%  libc.so.6           [.] pthread_cond_wait@@GLIBC_2.3.2                                                          -      -            
+
+
+#
+# (Tip: To only collect call graph on one event use perf record -e cpu/cpu-cycles,callgraph=1/,branches ; perf report --show-ref-call-graph)
+#

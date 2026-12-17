@@ -1,0 +1,48 @@
+# target: spawn-join-async
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-spawn-join-async.data -- .lake/build/bin/perfBench --scenario spawn-join --mode async --iterations 1500000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.098 MB /tmp/b4-spawn-join-async.data (2514 samples) ]
+bench|protocol=1|repeat=1|scenario=spawn-join|mode=async|iterations=1500000|wallNs=2541282889|nsPerOp=1694|processWallMs=2542|processCpuUserMs=2470|processCpuSysMs=50|processCpuMs=2520|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.45/0.45/0.25|loadAfter=0.50/0.46/0.25
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 2K of event 'cpu-clock:u'
+# Event count (approx.): 2516516514
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    26.33%  perfBench           [.] lean_dec_ref_cold                                                                       -      -            
+    16.75%  libc.so.6           [.] syscall                                                                                 -      -            
+     6.25%  perfBench           [.] lean_st_ref_get                                                                         -      -            
+     6.21%  perfBench           [.] lean_mark_mt                                                                            -      -            
+     3.98%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     3.90%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     3.02%  perfBench           [.] lean_apply_2                                                                            -      -            
+     2.78%  perfBench           [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     2.67%  perfBench           [.] lp_leanin___private_LeanIn_Exe_PerfBench_0__LeanIn_Exe_PerfBench_spawnJoinLoop_step___  -      -            
+     2.55%  perfBench           [.] mi_free                                                                                 -      -            
+     1.87%  perfBench           [.] lean_alloc_small_object_core                                                            -      -            
+     1.87%  perfBench           [.] lean_apply_1                                                                            -      -            
+     1.75%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Runtime_RawCell_resolve_spec__0___redAr  -      -            
+     1.63%  perfBench           [.] lean_st_ref_swap                                                                        -      -            
+     1.19%  perfBench           [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockO  -      -            
+     1.03%  perfBench           [.] lp_leanin___private_LeanIn_Exe_PerfBench_0__LeanIn_Exe_PerfBench_spawnChild_step___at_  -      -            
+     0.88%  perfBench           [.] lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0                             -      -            
+     0.76%  perfBench           [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sche  -      -            
+     0.72%  perfBench           [.] lp_leanin_LeanIn_Task_Item_ofAction___lam__0___boxed                                    -      -            
+     0.68%  perfBench           [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport_  -      -            
+     0.64%  perfBench           [.] lp_leanin_LeanIn_Runtime_RawCell_resolve___redArg                                       -      -            
+     0.64%  perfBench           [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redA  -      -            
+     0.60%  perfBench           [.] lean_io_get_tid                                                                         -      -            
+     0.60%  perfBench           [.] lp_leanin_LeanIn_Sched_Executor_tryPushInjectRaw___redArg___lam__0                      -      -            
+     0.56%  perfBench           [.] lean_free_object                                                                        -      -            
+     0.56%  perfBench           [.] lp_leanin_LeanIn_Sched_Executor_tryPushInjectRaw___redArg                               -      -            
+     0.52%  perfBench           [.] lp_leanin___private_LeanIn_Runtime_VM_0__LeanIn_Runtime_rawCellSpecImpl___redArg___lam  -      -            
+
+
+#
+# (Tip: To analyze particular parallelism levels, try: perf report --latency --parallelism=32-64)
+#

@@ -1,0 +1,49 @@
+# target: workload-tcp-framed
+# command: perf record -e cpu-clock -F 999 -o /tmp/b4-workload-tcp-framed.data -- .lake/build/bin/perfWorkloads --scenario tcp-framed --mode cps --iterations 10000 --commit 88d4b1332c64fe48ab61c18a8dd114c243a4d61e
+# perf-record-rc: 0
+[ perf record: Captured and wrote 0.056 MB /tmp/b4-workload-tcp-framed.data (1397 samples) ]
+bench|protocol=1|repeat=1|scenario=tcp-framed|mode=cps|iterations=10000|wallNs=1554778385|nsPerOp=155477|processWallMs=1556|processCpuUserMs=1350|processCpuSysMs=130|processCpuMs=1480|cores=8|pinning=0-7|commit=88d4b1332c64fe48ab61c18a8dd114c243a4d61e|kernel=6.18.64|cpuPlatform=AMD EPYC 9B45|loadBefore=0.94/0.57/0.30|loadAfter=0.94/0.57/0.30|connections=1|frameBytes=64
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cpu-clock:u'
+# Event count (approx.): 1398398397
+#
+# Overhead  Shared Object       Symbol                                                                                      IPC   [IPC Coverage]
+# ........  ..................  ..........................................................................................  ....................
+#
+    25.20%  perfWorkloads       [.] lean_dec_ref_cold                                                                       -      -            
+     7.87%  libc.so.6           [.] syscall                                                                                 -      -            
+     6.87%  perfWorkloads       [.] lean_st_ref_get                                                                         -      -            
+     4.87%  libc.so.6           [.] __syscall_cancel_arch_end                                                               -      -            
+     4.58%  perfWorkloads       [.] lean_mark_mt                                                                            -      -            
+     2.86%  libc.so.6           [.] pthread_mutex_lock@@GLIBC_2.2.5                                                         -      -            
+     2.79%  perfWorkloads       [.] lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)                    -      -            
+     2.72%  libc.so.6           [.] __GI___pthread_mutex_unlock_usercnt                                                     -      -            
+     2.15%  perfWorkloads       [.] lean_apply_3                                                                            -      -            
+     2.08%  perfWorkloads       [.] mi_free                                                                                 -      -            
+     1.93%  perfWorkloads       [.] lean_alloc_small_object_core                                                            -      -            
+     1.79%  perfWorkloads       [.] lean_apply_2                                                                            -      -            
+     1.65%  perfWorkloads       [.] lean_free_object                                                                        -      -            
+     1.50%  perfWorkloads       [.] lean_apply_1                                                                            -      -            
+     1.22%  perfWorkloads       [.] mi_malloc                                                                               -      -            
+     1.15%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Ctx_rebind                                                        -      -            
+     1.07%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_set_spec__0___redArg         -      -            
+     0.93%  perfWorkloads       [.] lean_st_ref_swap                                                                        -      -            
+     0.93%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Join_onReady___redArg                                             -      -            
+     0.93%  perfWorkloads       [.] lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_cancelSpecImpl___lam__0___boxed    -      -            
+     0.86%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_  -      -            
+     0.86%  perfWorkloads       [.] lp_leanin___private_LeanIn_Task_Basic_0__LeanIn_Task_joinSpecImpl___redArg___lam__0___  -      -            
+     0.72%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00LeanIn_Task_Cancel_onSettled_spec__0___redArg   -      -            
+     0.64%  perfWorkloads       [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockO  -      -            
+     0.57%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Task_cancelCore___redArg                                          -      -            
+     0.50%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Item_fireWith                                                     -      -            
+     0.50%  perfWorkloads       [.] lp_leanin_LeanIn_Task_Join_resolveFirst_x3f___redArg                                    -      -            
+     0.50%  perfWorkloads       [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Basic_0__LeanIn_Runti  -      -            
+
+
+#
+# (Tip: See assembly instructions with percentage: perf annotate <symbol>)
+#
