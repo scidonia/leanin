@@ -226,6 +226,64 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           ]
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "F205 wiki found tests/process-contract.md:721 still names Async.finally in the raw-IO step-throw limit; Process.withSpawn now uses Async.finallyWith with unchanged guarantee. Authorize F205 to correct that stale contract claim.",
+      "changes": [
+        {
+          "item": "F205",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-bracket-contract.md",
+            "tests/machine-bracket-contract.sh",
+            "tests/machine-bracket",
+            "tests/trace-harness-contract.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/decisions.md",
+            "docs/releases"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Test/TracePairing.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/machine-bracket-contract.md",
+            "tests/machine-bracket-contract.sh",
+            "tests/machine-bracket",
+            "tests/trace-harness-contract.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "tests/process-contract.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/decisions.md",
+            "docs/releases"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -257,6 +315,7 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "tests/trace-harness-contract.md",
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
+        "tests/process-contract.md",
         "docs/design/12-machine-spec.md",
         "docs/design/07-compiled-machines.md",
         "docs/interface.md",
