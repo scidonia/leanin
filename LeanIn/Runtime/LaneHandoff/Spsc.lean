@@ -21,10 +21,11 @@ payload multi-threaded, retains it once, writes the next slot, and release-excha
 wake obligation. A take acquire-loads the packed word, moves the slot's owned reference out without an extra
 increment or decrement, clears the slot, and release-stores the separate consumer head counter. Occupancy is the
 modular difference of two 63-bit counters; full and empty are equality and modular checks, never signed
-comparisons. Both operations are fixed-step under exclusive producer/consumer ownership: an offer performs one
-publication exchange and, when the old word was armed, at most three nonblocking doorbell write attempts, and a
-take completes in at most two loop passes. Neither operation takes a mutex, a condition variable, or any lock in
-steady state, and neither allocates or returns a per-item ticket, `Join`, waiter, or result cell.
+comparisons. The steady-state ring hot path is wait-free and mutex-free under exclusive producer and consumer
+ownership: an offer performs one publication exchange and, when the old word was armed, at most three nonblocking
+doorbell write attempts, and a take completes in at most two loop passes. Neither operation takes a mutex, a
+condition variable, or any lock in steady state, and neither allocates or returns a per-item ticket, `Join`,
+waiter, or result cell.
 
 Every pre-publication refusal of `tryOffer` (`.full`, `.closed`, `.wrongOwner`) leaves the caller's borrowed payload
 untouched: no retain, no multi-threaded mark, and no drop. `.wakeFailed` is a post-publication outcome: the payload
@@ -52,7 +53,8 @@ the same fixed three-attempt bound and treats persistent `EINTR` as a sticky fau
 `.ownerRefused` and a route without an owner push as `.noOwnerRoute`; the shared `WakeTarget.fallback` is never
 invoked for pinned work, so no shared worker executes a pinned continuation. This handoff module does not claim
 nonblocking dual-mode executor integration (scheduler condition variable plus native poll), `PinnedConn` or
-executor stop integration, or a wait-free lifecycle.
+executor stop integration, or a wait-free lifecycle; that integration is deferred to separate roadmap work (I217),
+and the module makes no sub-microsecond end-to-end dispatch claim.
 
 ## Explicit slow-path boundaries
 

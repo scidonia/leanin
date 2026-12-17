@@ -9,7 +9,9 @@ import LeanIn.Runtime.LaneHandoff.Spsc
 One invocation runs every selected shape/variant/capacity in interleaved repeats and prints one
 `spsc-bench|...` record per row after all repeats. Records carry the commit, UTC date, command, host,
 load average, iteration/repeat counts, per-operation nanosecond min/median/max, and the row's limits.
-No speed ratio is asserted; the records are printed and compared.
+No speed ratio is asserted; the records are printed and compared. Each row measures its named same-process
+one-thread Lean FFI pair, not end-to-end executor dispatch, and makes no sub-microsecond end-to-end dispatch or
+executor/PinnedConn integration claim.
 
 Stream rows compare the Spsc hot path (`spsc-hot`, no arm or wake), the full Spsc handoff
 (`spsc-full`, arm plus claimed-kick offer plus doorbell drain/delivery plus take), and
