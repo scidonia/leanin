@@ -47,9 +47,11 @@ saturator_spins_arg="${BENCH_SATURATOR_SPINS:-10000}"
 latency_env="${BENCH_LATENCY:-0}"
 perf_stat_env="${BENCH_PERF_STAT:-0}"
 perf_stat_out="${BENCH_PERF_STAT_OUT:-}"
+perf_stat_mode_arg="${BENCH_PERF_STAT_MODE:-auto}"
 commit_arg="${BENCH_COMMIT:-}"
 list_flag=0
 help_flag=0
+perf_stat_mode_given=0
 
 carriers_given=0
 waiters_given=0
@@ -158,6 +160,12 @@ while (($# > 0)); do
       perf_stat_env=1
       shift
       ;;
+    --perf-stat-mode)
+      (($# >= 2)) || bad_arg "--perf-stat-mode needs a value"
+      perf_stat_mode_arg="$2"
+      perf_stat_mode_given=1
+      shift 2
+      ;;
     --perf-stat-out)
       (($# >= 2)) || bad_arg "--perf-stat-out needs a value"
       [[ -n "$2" ]] || bad_arg "--perf-stat-out needs a nonempty value"
@@ -210,6 +218,10 @@ Options:
   --saturator-spins <N>       spin count for worker0-contention (default 10000; env BENCH_SATURATOR_SPINS)
   --latency                   collect per-operation latency percentiles (env BENCH_LATENCY=1)
   --perf-stat                 emit a perfstat| sidecar line per invocation (env BENCH_PERF_STAT=1)
+  --perf-stat-mode <auto|hardware|software>
+                              perf counter mode: auto prefers hardware counters and falls back to
+                              software counters only on a non-permission failure (default auto;
+                              env BENCH_PERF_STAT_MODE; requires --perf-stat)
   --perf-stat-out <path>      append perfstat| lines to path instead of stderr (env BENCH_PERF_STAT_OUT)
   --commit <sha>              pass --commit to perfBench and require every record commit to match
                               the sanitized value (default unset; env BENCH_COMMIT)
@@ -333,6 +345,13 @@ case "$perf_stat_env" in
   1) perf_stat_flag=1 ;;
   *) bad_arg "BENCH_PERF_STAT must be 0 or 1, got '$perf_stat_env'" ;;
 esac
+case "$perf_stat_mode_arg" in
+  auto | hardware | software) perf_stat_mode="$perf_stat_mode_arg" ;;
+  *) bad_arg "--perf-stat-mode/BENCH_PERF_STAT_MODE must be auto, hardware or software, got '$perf_stat_mode_arg'" ;;
+esac
+if ((perf_stat_mode_given)) && ((perf_stat_flag == 0)); then
+  bad_arg "--perf-stat-mode requires --perf-stat"
+fi
 
 case "$saturator_arg" in
   off) saturator_on=0 ;;
@@ -550,28 +569,64 @@ if [[ -n "$perf_stat_out" ]]; then
   fi
 fi
 
+run_perf_probe() {
+  local events="$1" err_path="$2"
+  local st=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  else
+    perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  fi
+  return "$st"
+}
+
+classify_perf_probe_failure() {
+  local err_path="$1"
+  if grep -qiE 'permission|not permitted|paranoid|not allowed|operation not allowed|access denied|denied' "$err_path" 2>/dev/null; then
+    printf 'perf-refused'
+  else
+    printf 'perf-failed'
+  fi
+}
+
 perf_available=0
 perf_reason=""
+perf_mode_resolved=""
 if ((perf_stat_flag)); then
   if ! command -v perf >/dev/null 2>&1; then
     perf_reason="perf-not-found"
   else
     probe_err="$tmpdir/perf-probe.err"
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 10 perf stat -e cycles -x, -- true >/dev/null 2>"$probe_err"
-      probe_status=$?
+    if [[ "$perf_stat_mode" == "hardware" ]]; then
+      if run_perf_probe "cycles" "$probe_err"; then
+        perf_mode_resolved="hardware"
+      else
+        perf_reason="$(classify_perf_probe_failure "$probe_err")"
+      fi
+    elif [[ "$perf_stat_mode" == "software" ]]; then
+      if run_perf_probe "task-clock,context-switches,page-faults" "$probe_err"; then
+        perf_mode_resolved="software"
+      else
+        perf_reason="$(classify_perf_probe_failure "$probe_err")"
+      fi
     else
-      perf stat -e cycles -x, -- true >/dev/null 2>"$probe_err"
-      probe_status=$?
-    fi
-    if ((probe_status == 0)); then
-      perf_available=1
-    elif grep -qiE 'permission|paranoid|not allowed|access denied|denied' "$probe_err" 2>/dev/null; then
-      perf_reason="perf-refused"
-    else
-      perf_reason="perf-failed"
+      if run_perf_probe "cycles" "$probe_err"; then
+        perf_mode_resolved="hardware"
+      else
+        hw_reason="$(classify_perf_probe_failure "$probe_err")"
+        if [[ "$hw_reason" == "perf-refused" ]]; then
+          perf_reason="perf-refused"
+        elif run_perf_probe "task-clock,context-switches,page-faults" "$probe_err"; then
+          perf_mode_resolved="software"
+        else
+          perf_reason="$(classify_perf_probe_failure "$probe_err")"
+        fi
+      fi
     fi
     rm -f "$probe_err"
+    if [[ -n "$perf_mode_resolved" ]]; then
+      perf_available=1
+    fi
   fi
 fi
 
@@ -627,12 +682,50 @@ parse_perf_counts() {
   ' "$path"
 }
 
+parse_perf_software_counts() {
+  local path="$1"
+  awk -F, '
+    BEGIN { tc = ""; ctx = ""; pf = "" }
+    /^#/ { next }
+    {
+      event = ""
+      for (i = 2; i <= NF; i++) {
+        f = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", f)
+        if (f == "task-clock" || index(f, "task-clock:") == 1) { event = "task-clock"; break }
+        if (f == "context-switches" || index(f, "context-switches:") == 1) { event = "context-switches"; break }
+        if (f == "page-faults" || index(f, "page-faults:") == 1) { event = "page-faults"; break }
+      }
+      if (event == "") next
+      v = $1
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if (event == "task-clock") {
+        if (v !~ /^[0-9]+(\.[0-9]+)?$/) next
+        tc = v
+      } else if (event == "context-switches") {
+        if (v !~ /^[0-9]+$/) next
+        ctx = v
+      } else if (event == "page-faults") {
+        if (v !~ /^[0-9]+$/) next
+        pf = v
+      }
+    }
+    END {
+      if (tc == "" || ctx == "" || pf == "") exit 1
+      printf "%s %s %s\n", tc, ctx, pf
+    }
+  ' "$path"
+}
+
 emit_perfstat() {
   local scenario="$1" mode="$2" repeat="$3" status="$4" reason="$5"
   local cycles="$6" instructions="$7" ctx="$8" pf="$9" rss="${10}" cmd="${11}"
+  local task_clock="${12:-}"
   local line
   if [[ "$status" == "ok" ]]; then
     line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+  elif [[ "$status" == "software" ]]; then
+    line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=software|cycles=na|instructions=na|taskClockMs=$task_clock|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
   else
     line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=$reason|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
   fi
@@ -812,8 +905,12 @@ emit_invocation() {
       wrapped+=(taskset -c "$pin_cpus")
     fi
     wrapped+=("$binary_arg" "${args[@]}")
+    local perf_events="cycles,instructions,context-switches,page-faults"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      perf_events="task-clock,context-switches,page-faults"
+    fi
     LD_LIBRARY_PATH="$child_lib_path" perf stat \
-      -e cycles,instructions,context-switches,page-faults -x, -o "$perf_metrics_tmp" \
+      -e "$perf_events" -x, -o "$perf_metrics_tmp" \
       -- "${wrapped[@]}" >"$out_file"
     status=$?
   else
@@ -842,29 +939,47 @@ emit_invocation() {
   printf '%s\n' "$record"
   if ((perf_stat_flag)); then
     if ((perf_available)); then
-      local counts=""
-      if counts="$(parse_perf_counts "$perf_metrics_tmp")"; then
-        local perf_cycles="" perf_instr="" perf_ctx="" perf_pf=""
-        read -r perf_cycles perf_instr perf_ctx perf_pf <<<"$counts"
-        local rss="na"
-        if [[ -s "$perf_rss_tmp" ]]; then
-          local raw
-          raw="$(tr -d '\r\n' <"$perf_rss_tmp")"
-          if [[ "$raw" =~ ^__RSS__([0-9]+)$ ]]; then
-            rss="${BASH_REMATCH[1]}"
-          fi
+      local rss="na" raw=""
+      if [[ -s "$perf_rss_tmp" ]]; then
+        raw="$(tr -d '\r\n' <"$perf_rss_tmp")"
+        if [[ "$raw" =~ ^__RSS__([0-9]+)$ ]]; then
+          rss="${BASH_REMATCH[1]}"
         fi
-        if [[ "$perf_cycles" =~ ^[0-9]+$ && "$perf_instr" =~ ^[0-9]+$ &&
-              "$perf_ctx" =~ ^[0-9]+$ && "$perf_pf" =~ ^[0-9]+$ ]]; then
-          emit_perfstat "$scenario" "$mode" "$repeat" "ok" "" \
-            "$perf_cycles" "$perf_instr" "$perf_ctx" "$perf_pf" "$rss" "$cmd_display"
+      fi
+      if [[ "$perf_mode_resolved" == "software" ]]; then
+        local scounts=""
+        if scounts="$(parse_perf_software_counts "$perf_metrics_tmp")"; then
+          local perf_tc="" perf_ctx="" perf_pf=""
+          read -r perf_tc perf_ctx perf_pf <<<"$scounts"
+          if [[ "$perf_tc" =~ ^[0-9]+(\.[0-9]+)?$ && "$perf_ctx" =~ ^[0-9]+$ &&
+                "$perf_pf" =~ ^[0-9]+$ ]]; then
+            emit_perfstat "$scenario" "$mode" "$repeat" "software" "" \
+              "" "" "$perf_ctx" "$perf_pf" "$rss" "$cmd_display" "$perf_tc"
+          else
+            emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
+              "" "" "" "" "na" "$cmd_display"
+          fi
         else
           emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
             "" "" "" "" "na" "$cmd_display"
         fi
       else
-        emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
-          "" "" "" "" "na" "$cmd_display"
+        local counts=""
+        if counts="$(parse_perf_counts "$perf_metrics_tmp")"; then
+          local perf_cycles="" perf_instr="" perf_ctx="" perf_pf=""
+          read -r perf_cycles perf_instr perf_ctx perf_pf <<<"$counts"
+          if [[ "$perf_cycles" =~ ^[0-9]+$ && "$perf_instr" =~ ^[0-9]+$ &&
+                "$perf_ctx" =~ ^[0-9]+$ && "$perf_pf" =~ ^[0-9]+$ ]]; then
+            emit_perfstat "$scenario" "$mode" "$repeat" "ok" "" \
+              "$perf_cycles" "$perf_instr" "$perf_ctx" "$perf_pf" "$rss" "$cmd_display"
+          else
+            emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
+              "" "" "" "" "na" "$cmd_display"
+          fi
+        else
+          emit_perfstat "$scenario" "$mode" "$repeat" "unavailable" "perf-failed" \
+            "" "" "" "" "na" "$cmd_display"
+        fi
       fi
       rm -f "$perf_metrics_tmp" "$perf_rss_tmp"
     else

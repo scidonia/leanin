@@ -50,6 +50,7 @@ variant_arg="${BENCH_DISPATCH_VARIANT:-all}"
 outcome_arg="${BENCH_DISPATCH_OUTCOME_CELL:-all}"
 perf_stat_arg="${BENCH_DISPATCH_PERF_STAT:-0}"
 perf_stat_out_arg="${BENCH_DISPATCH_PERF_STAT_OUT:-}"
+perf_stat_mode_arg="${BENCH_DISPATCH_PERF_STAT_MODE:-auto}"
 commit_arg="${BENCH_DISPATCH_COMMIT:-}"
 capacity_arg="${BENCH_DISPATCH_CAPACITY:-default}"
 burst_arg="${BENCH_DISPATCH_BURST:-default}"
@@ -67,6 +68,7 @@ native_path_arg="${BENCH_DISPATCH_NATIVE_PATH:-public}"
 operator_arg="${BENCH_DISPATCH_OPERATOR:-all}"
 list_flag=0
 help_flag=0
+perf_stat_mode_given=0
 
 workers_given=0
 streams_given=0
@@ -287,6 +289,12 @@ while (($# > 0)); do
       perf_stat_arg=1
       shift
       ;;
+    --perf-stat-mode)
+      (($# >= 2)) || bad_arg "--perf-stat-mode needs a value"
+      perf_stat_mode_arg="$2"
+      perf_stat_mode_given=1
+      shift 2
+      ;;
     --perf-stat-out)
       (($# >= 2)) || bad_arg "--perf-stat-out needs a value"
       [[ -n "$2" ]] || bad_arg "--perf-stat-out needs a nonempty path"
@@ -378,6 +386,10 @@ Options:
                                     (default all; env BENCH_DISPATCH_OPERATOR)
   --perf-stat                       wrap each invocation in perf stat and emit perfstat| sidecar lines
                                     (env BENCH_DISPATCH_PERF_STAT=1)
+  --perf-stat-mode <auto|hardware|software>
+                                    perf counter mode: auto prefers hardware counters and falls back
+                                    to software counters only on a non-permission failure; requires
+                                    --perf-stat (default auto; env BENCH_DISPATCH_PERF_STAT_MODE)
   --perf-stat-out <path>            append perfstat| sidecar lines to PATH instead of stderr
                                     (env BENCH_DISPATCH_PERF_STAT_OUT)
   --list                            print the scenario list (same lines as perfDispatch
@@ -416,10 +428,12 @@ Optional BENCH-RECORD fields appended after loadAfter, in documented order:
 Relative --binary paths resolve from the repository root. The driver prepends
 <repo-root>/.lake/build/lib to LD_LIBRARY_PATH for every child and builds on demand when the binary
 is absent or not executable or --build is set (build output on stderr). With --perf-stat, each child
-is wrapped in `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> --` when a
-bounded preflight succeeds; otherwise it runs unwrapped and the sidecar records
-status=unavailable|reason=perf-not-found|perf-refused|perf-failed while the normal BENCH-RECORD is
-still printed. rssKb is a best-effort /usr/bin/time -f __RSS__%M reading when present, else na.
+is wrapped in `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> --` on the
+hardware path or `perf stat -e task-clock,context-switches,page-faults -x, -o <tmp> --` on the
+software path, chosen by --perf-stat-mode and the bounded preflight probes. Otherwise it runs
+unwrapped and the sidecar records status=unavailable|reason=perf-not-found|perf-refused|perf-failed
+while the normal BENCH-RECORD is still printed. rssKb is a best-effort /usr/bin/time -f __RSS__%M
+reading when present, else na.
 Sidecar lines go to --perf-stat-out PATH if given, else stderr; stdout stays records-only.
 
 Exit codes: 0 every expected record was produced and validated; 1 an executable invocation failed or
@@ -495,6 +509,14 @@ case "$mode_arg" in
     bad_arg "--mode/BENCH_DISPATCH_MODE must be async, cps or direct, got '$mode_arg'"
     ;;
 esac
+
+case "$perf_stat_mode_arg" in
+  auto | hardware | software) perf_stat_mode="$perf_stat_mode_arg" ;;
+  *) bad_arg "--perf-stat-mode/BENCH_DISPATCH_PERF_STAT_MODE must be auto, hardware or software, got '$perf_stat_mode_arg'" ;;
+esac
+if ((perf_stat_mode_given)) && ((perf_stat_arg != 1)); then
+  bad_arg "--perf-stat-mode requires --perf-stat"
+fi
 
 is_power_of_two() {
   local n=$((10#$1))
@@ -846,12 +868,33 @@ if ((has_native_sync)) && ((native_cdirect)); then
   [[ -x "$helper_binary" ]] || setup_error "native-sync-direct helper executable was not produced"
 fi
 
+run_perf_probe() {
+  local events="$1" err_path="$2"
+  local st=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  else
+    perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  fi
+  return "$st"
+}
+
+classify_perf_probe_failure() {
+  local err_path="$1"
+  if grep -qiE 'permission|not permitted|paranoid|not allowed|operation not allowed|access denied|denied' "$err_path" 2>/dev/null; then
+    printf 'perf-refused'
+  else
+    printf 'perf-failed'
+  fi
+}
+
 perf_enabled=0
 if ((perf_stat_arg)); then
   perf_enabled=1
 fi
 perf_available=0
 perf_reason=""
+perf_mode_resolved=""
 rss_available=0
 
 if ((perf_enabled)); then
@@ -861,26 +904,37 @@ if ((perf_enabled)); then
     fi
   fi
   if ! command -v perf >/dev/null 2>&1; then
-    perf_available=0
     perf_reason="perf-not-found"
   else
-    perf_probe_out="$tmpdir/perf-probe.out"
     perf_probe_err="$tmpdir/perf-probe.err"
-    probe_status=0
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 10 perf stat -e cycles -x, -- true >"$perf_probe_out" 2>"$perf_probe_err" || probe_status=$?
-    else
-      perf stat -e cycles -x, -- true >"$perf_probe_out" 2>"$perf_probe_err" || probe_status=$?
-    fi
-    if ((probe_status == 0)); then
-      perf_available=1
-    else
-      if grep -qiE 'permission|not permitted|paranoid|operation not allowed|access denied' "$perf_probe_err" 2>/dev/null; then
-        perf_reason="perf-refused"
+    if [[ "$perf_stat_mode" == "hardware" ]]; then
+      if run_perf_probe "cycles" "$perf_probe_err"; then
+        perf_mode_resolved="hardware"
       else
-        perf_reason="perf-failed"
+        perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
       fi
-      perf_available=0
+    elif [[ "$perf_stat_mode" == "software" ]]; then
+      if run_perf_probe "task-clock,context-switches,page-faults" "$perf_probe_err"; then
+        perf_mode_resolved="software"
+      else
+        perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+      fi
+    else
+      if run_perf_probe "cycles" "$perf_probe_err"; then
+        perf_mode_resolved="hardware"
+      else
+        hw_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+        if [[ "$hw_reason" == "perf-refused" ]]; then
+          perf_reason="perf-refused"
+        elif run_perf_probe "task-clock,context-switches,page-faults" "$perf_probe_err"; then
+          perf_mode_resolved="software"
+        else
+          perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+        fi
+      fi
+    fi
+    if [[ -n "$perf_mode_resolved" ]]; then
+      perf_available=1
     fi
   fi
   if ((perf_available)); then
@@ -1046,16 +1100,19 @@ validate_record() {
 }
 
 perf_event_value() {
-  local ev="$1" file="$2"
-  awk -F, -v ev="$ev" '
+  local ev="$1" file="$2" kind="${3:-int}"
+  awk -F, -v ev="$ev" -v kind="$kind" '
+    /^#/ { next }
     {
       for (i = 2; i <= NF; i++) {
         f = $i
         gsub(/^[ \t]+|[ \t]+$/, "", f)
         if (f == ev || index(f, ev ":") == 1) {
           v = $1
-          gsub(/[ \t]/, "", v)
-          if (v ~ /^[0-9]+$/) { print v; exit }
+          gsub(/^[ \t]+|[ \t]+$/, "", v)
+          if (kind == "decimal") {
+            if (v ~ /^[0-9]+(\.[0-9]+)?$/) { print v; exit }
+          } else if (v ~ /^[0-9]+$/) { print v; exit }
         }
       }
     }
@@ -1067,20 +1124,32 @@ emit_sidecar() {
   ((perf_enabled)) || return 0
   local line="" reason="" cycles="" instructions="" ctx="" pf="" rss="na" parsed=""
   if ((perf_available)); then
-    cycles="$(perf_event_value cycles "$perf_file")"
-    instructions="$(perf_event_value instructions "$perf_file")"
-    ctx="$(perf_event_value context-switches "$perf_file")"
-    pf="$(perf_event_value page-faults "$perf_file")"
     if ((rss_available)); then
       parsed="$(sed -n 's/^__RSS__\([0-9][0-9]*\)$/\1/p' "$rss_file" 2>/dev/null | head -n1 || true)"
       if [[ -n "$parsed" ]]; then
         rss="$parsed"
       fi
     fi
-    if [[ -n "$cycles" && -n "$instructions" && -n "$ctx" && -n "$pf" ]]; then
-      line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      local task_clock=""
+      task_clock="$(perf_event_value task-clock "$perf_file" decimal)"
+      ctx="$(perf_event_value context-switches "$perf_file")"
+      pf="$(perf_event_value page-faults "$perf_file")"
+      if [[ -n "$task_clock" && -n "$ctx" && -n "$pf" ]]; then
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=software|cycles=na|instructions=na|taskClockMs=$task_clock|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+      else
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      fi
     else
-      line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      cycles="$(perf_event_value cycles "$perf_file")"
+      instructions="$(perf_event_value instructions "$perf_file")"
+      ctx="$(perf_event_value context-switches "$perf_file")"
+      pf="$(perf_event_value page-faults "$perf_file")"
+      if [[ -n "$cycles" && -n "$instructions" && -n "$ctx" && -n "$pf" ]]; then
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+      else
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      fi
     fi
   else
     line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=$perf_reason|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
@@ -1124,7 +1193,11 @@ emit_invocation() {
   fi
   if ((perf_enabled && perf_available)); then
     rm -f "$perf_file" "$rss_file"
-    cmd+=(perf stat -e cycles,instructions,context-switches,page-faults -x, -o "$perf_file" --)
+    local perf_events="cycles,instructions,context-switches,page-faults"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      perf_events="task-clock,context-switches,page-faults"
+    fi
+    cmd+=(perf stat -e "$perf_events" -x, -o "$perf_file" --)
     if ((rss_available)); then
       cmd+=(/usr/bin/time -f '__RSS__%M' -o "$rss_file")
     fi
@@ -1171,7 +1244,11 @@ emit_generic() {
   fi
   if ((perf_enabled && perf_available)); then
     rm -f "$perf_file" "$rss_file"
-    cmd+=(perf stat -e cycles,instructions,context-switches,page-faults -x, -o "$perf_file" --)
+    local perf_events="cycles,instructions,context-switches,page-faults"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      perf_events="task-clock,context-switches,page-faults"
+    fi
+    cmd+=(perf stat -e "$perf_events" -x, -o "$perf_file" --)
     if ((rss_available)); then
       cmd+=(/usr/bin/time -f '__RSS__%M' -o "$rss_file")
     fi
