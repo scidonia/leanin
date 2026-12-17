@@ -143,6 +143,45 @@ and no automated benchmark cadence is introduced.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "P125 wiki found stale pinned-cell/backlog docs and drifted anchors after batch-detach; add those docs/contracts to P125 scope for the same reviewed change.",
+      "changes": [
+        {
+          "item": "P125",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/PinnedCell.lean",
+            "c/pinned_cell.c",
+            "lakefile.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/pinned-lane-contract.md",
+            "tests/pinned-lane-contract.sh",
+            "tests/pinned-lane"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/PinnedCell.lean",
+            "c/pinned_cell.c",
+            "lakefile.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/pinned-lane-contract.md",
+            "tests/pinned-lane-contract.sh",
+            "tests/pinned-lane",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "docs/proof-strategy.md",
+            "tests/pinned-private-lane.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -245,7 +284,11 @@ and no automated benchmark cadence is introduced.
         "LeanIn/Exe/Controls.lean",
         "tests/pinned-lane-contract.md",
         "tests/pinned-lane-contract.sh",
-        "tests/pinned-lane/"
+        "tests/pinned-lane",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/proof-strategy.md",
+        "tests/pinned-private-lane.md"
       ],
       "overlap": "serialize",
       "order": 2,
