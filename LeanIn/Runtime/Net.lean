@@ -1529,6 +1529,31 @@ structure PinnedConnRoute where
   carried; without one, the context carries the connection environment's executor token, owner worker and
   foreign-safe pinned-lane table with no identity state or settlement capability. -/
   opCtx : (cancel : Task.Cancel) → (push : Task.Item → BaseIO Unit) → Task.Ctx
+  /-- **Await an operation and deliver its outcome on the owner lane.** Registers the closed settlement item
+  under this connection's owner stop before starting the operation: a refused registration settles the awaiting
+  body once inline with `closedError`, while a live registration lets the stop section settle it on the owner
+  lane. With a live registration the operation context is built from the per-run bound owner-lane context with a
+  fresh cancel token, empty ambient `Local` and the source push as its internal route, and the operation's
+  completion commits the caller's continuation as an item on the owner lane through the stop registration; a
+  refused commit means the stop owns settlement, so no caller code runs on the completing carrier. A synchronous
+  start failure retires the registration and rethrows. -/
+  awaitOp : {α : Type} → (push : Task.Item → BaseIO Unit) → (op : Task.Async α) →
+    (k : α → IO Unit) → (fail : IO.Error → IO Unit) → (abort : IO.Error → IO Unit) → IO Unit
+  /-- **Run a one-continuation start whose completion returns to the owner lane.** Registers the closed
+  settlement item before calling `start`: a refused registration invokes `abort` with `closedError` inline once,
+  while a live registration commits the completion reported to `start`'s continuation as an item on the owner
+  lane through the stop registration; a refused commit invokes no caller code. A synchronous start failure
+  retires the registration and rethrows. -/
+  commitStart : {α : Type} → (abort : IO.Error → IO Unit) →
+    (start : (α → IO Unit) → IO Unit) → (k : α → IO Unit) → IO Unit
+  /-- **Run a two-continuation start whose done and typed-fail completions return to the owner lane.**
+  Registers the closed settlement item before calling `start`: a refused registration invokes `abort` with
+  `closedError` inline once, while a live registration commits both continuations supplied to `start` as items
+  on the owner lane through the stop registration; a refused commit invokes no caller code. A synchronous start
+  failure retires the registration and rethrows. -/
+  commitStart2 : {α ε : Type} → (abort : IO.Error → IO Unit) →
+    (start : (α → IO Unit) → (ε → IO Unit) → IO Unit) →
+    (k : α → IO Unit) → (fail : ε → IO Unit) → IO Unit
 
 namespace PinnedConn
 
@@ -1564,6 +1589,68 @@ private def buildOpCtx (pc : PinnedConn) (cancel : Task.Cancel)
         workerKnown := true
         «local» := {} }
 
+/-- The closed settlement item a pinned await helper registers: on the owner lane it reports the stable
+closed error through the awaiting body's abort destination. -/
+private def closedStopItem (abort : IO.Error → IO Unit) : Task.Item :=
+  Task.Item.ofAction (abort closedError)
+
+/-- Commit one caller-lane action through the stop registration: an accepted transition retires the
+registration and queues the action as an item on the owner's lane; a refused transition means the stop already
+owns settlement, so the action is dropped. -/
+private def commitCallerItem (pc : PinnedConn) (stopId : Nat) (act : IO Unit) : IO Unit := do
+  let _ ← (PinnedConn.envOf pc).commitStop stopId (Task.Item.ofAction act)
+  pure ()
+
+/-- Implementation of `PinnedConnRoute.awaitOp`: register the closed settlement before starting the operation,
+build the operation context from the per-run bound owner-lane context, and commit the continuation to the owner
+lane on completion. -/
+private def pinnedAwaitOp {α : Type} (pc : PinnedConn) (push : Task.Item → BaseIO Unit)
+    (op : Task.Async α) (k : α → IO Unit) (_fail : IO.Error → IO Unit)
+    (abort : IO.Error → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        let cancel ← Task.Cancel.new
+        let opCtx := PinnedConn.buildOpCtx pc cancel push
+        op.step (fun v _ => commitCallerItem pc stopId (k v)) opCtx
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
+/-- Implementation of `PinnedConnRoute.commitStart`: register the closed settlement before starting, and
+commit the continuation reported by `start` to the owner lane. -/
+private def pinnedCommitStart {α : Type} (pc : PinnedConn)
+    (abort : IO.Error → IO Unit) (start : (α → IO Unit) → IO Unit)
+    (k : α → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        start (fun v => commitCallerItem pc stopId (k v))
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
+/-- Implementation of `PinnedConnRoute.commitStart2`: register the closed settlement before starting, and
+commit both the done and typed-fail continuations reported by `start` to the owner lane. -/
+private def pinnedCommitStart2 {α ε : Type} (pc : PinnedConn)
+    (abort : IO.Error → IO Unit)
+    (start : (α → IO Unit) → (ε → IO Unit) → IO Unit)
+    (k : α → IO Unit) (fail : ε → IO Unit) : IO Unit := do
+  let env := PinnedConn.envOf pc
+  match ← env.onStopItem (closedStopItem abort) with
+  | none => abort closedError
+  | some stopId =>
+      try
+        start (fun v => commitCallerItem pc stopId (k v))
+              (fun e => commitCallerItem pc stopId (fail e))
+      catch e =>
+        env.cancelStop stopId
+        throw e
+
 /-- **The owner-lane delivery route of this pinned connection.** A pure accessor: it reads the connection's
 private environment and per-run bound context into the function fields of `PinnedConnRoute`. The `run` field
 validates the calling step's opaque firing-lane identity against the connection's recorded owner before
@@ -1591,7 +1678,17 @@ def route (pc : PinnedConn) : PinnedConnRoute :=
     newOpCtx := fun push => do
       let cancel ← Task.Cancel.new
       pure (PinnedConn.buildOpCtx pc cancel push)
-    opCtx := fun cancel push => PinnedConn.buildOpCtx pc cancel push }
+    opCtx := fun cancel push => PinnedConn.buildOpCtx pc cancel push
+    awaitOp := fun {α : Type} (push : Task.Item → BaseIO Unit) (op : Task.Async α)
+        (k : α → IO Unit) (fail : IO.Error → IO Unit) (abort : IO.Error → IO Unit) =>
+      pinnedAwaitOp (α := α) pc push op k fail abort
+    commitStart := fun {α : Type} (abort : IO.Error → IO Unit)
+        (start : (α → IO Unit) → IO Unit) (k : α → IO Unit) =>
+      pinnedCommitStart (α := α) pc abort start k
+    commitStart2 := fun {α ε : Type} (abort : IO.Error → IO Unit)
+        (start : (α → IO Unit) → (ε → IO Unit) → IO Unit)
+        (k : α → IO Unit) (fail : ε → IO Unit) =>
+      pinnedCommitStart2 (α := α) (ε := ε) pc abort start k fail }
 
 end PinnedConn
 

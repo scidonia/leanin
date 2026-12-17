@@ -40,9 +40,9 @@ readonly watchdog="${LEANIN_MACHINE_AWAIT_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_MACHINE_AWAIT_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  MA1 | MA2) ;;
+  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7) ;;
   *)
-    printf 'setup error: usage: %s MA1|MA2\n' "$0" >&2
+    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -147,6 +147,17 @@ helper_source() {
 module
 
 import LeanIn.Runtime.Net
+LEAN
+  case "$scenario" in
+    MA1 | MA2) ;;
+    MA3 | MA4 | MA5 | MA6 | MA7)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
+import LeanIn.Async
+import LeanIn.Async.Op
+LEAN
+      ;;
+  esac
+  cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
 
@@ -324,7 +335,10 @@ private def slotStore (m : Std.Mutex (Option Runtime.PinnedConn)) (pc : Runtime.
 
 private def slotTake (m : Std.Mutex (Option Runtime.PinnedConn)) : IO (Option Runtime.PinnedConn) :=
   m.atomically do pure (← get)
-
+LEAN
+  case "$scenario" in
+    MA1 | MA2)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
 private def runMA1 : IO UInt32 := do
   let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
   let bodyRuns ← Std.Mutex.new 0
@@ -605,6 +619,522 @@ public def main (args : List String) : IO UInt32 :=
     IO.eprintln s!"machine-await-contract: setup failure: {err}"
     IO.Process.exit 2
 LEAN
+      ;;
+    MA3 | MA4 | MA5 | MA6 | MA7)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+/-- Increment a numeric observation stored in the record. -/
+private def bump (r : Rec) (k : String) (delta : Nat := 1) : IO Nat :=
+  r.m.atomically do
+    let lst ← get
+    let cur := match lst.find? (fun kv => kv.1 == k) with
+      | some (_, v) => (v.toNat?).getD 0
+      | none        => 0
+    let n := cur + delta
+    set ((k, toString n) :: lst.filter (fun kv => kv.1 != k))
+    return n
+
+/-- Count one caller-visible action on the owner lane, or on another carrier. The owner identity is the metered
+executor's recorded worker-0 thread, stored in `ownerTid` before the machine runs. -/
+private def bumpAction (r : Rec) (ownerKey : String) : IO Unit := do
+  let tid := toString (← tidNow)
+  let owner ← r.finding "ownerTid"
+  if tid == owner then
+    let _ ← bump r ownerKey 1
+    pure ()
+  else
+    let _ ← bump r "nonOwnerActionCount" 1
+    pure ()
+
+/-- Record the public fields of the context an awaited operation's step received. -/
+private def recordOpCtx (r : Rec) (ctx : LeanIn.Task.Ctx) : IO Unit := do
+  let lane? := LeanIn.Task.Ctx.currentOwnerLane? ctx
+  r.put "opLane" (match lane? with | some _ => "some" | none => "none")
+  r.put "opWorker" (match lane? with | some (_, w) => toString w | none => "none")
+  r.put "opWake" (match LeanIn.Task.Ctx.ownerWake? ctx with | some _ => "yes" | none => "no")
+  r.put "opStop" (match ctx.ownerStop with | some _ => "yes" | none => "no")
+
+private abbrev OpSlot :=
+  Std.Mutex (Option ((Except IO.Error Unit → LeanIn.Task.Ctx → IO Unit) × LeanIn.Task.Ctx))
+
+/-- A scripted public `Task.Async` operation: its step stores the resume continuation and its context, records
+the operation context's public fields, and signals the coordinator through a one-shot gate. -/
+private def scriptedOp (slot : OpSlot)
+    (rec : Rec) (armed : Gate) : LeanIn.Task.Async (Except IO.Error Unit) :=
+  ⟨fun resume ctx => do
+    recordOpCtx rec ctx
+    slot.atomically do set (some (resume, ctx))
+    Gate.signal armed "armed"⟩
+
+/-- Place one `Pinned.placeOn` result into its two-channel record shape. -/
+private def attemptPlace {α : Type} (call : Runtime.Pinned (Except IO.Error α)) :
+    Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  Runtime.Pinned.handle (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+/-- Record a `Pinned.placeOn` outcome, keeping the outer pinned error apart from the body's own `Except`. -/
+private def recordPlaceResult {α : Type} [ToString α] (rec : Rec)
+    (res : Except IO.Error (Except IO.Error α)) : IO Unit := do
+  match res with
+  | .error err =>
+      rec.put "error" (errorKind err)
+      rec.put "resultChannel" "thrown"
+      rec.put "errorMessage" (errorText err)
+  | .ok (.ok v) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "ok"
+      rec.put "resultValue" (toString v)
+  | .ok (.error err) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "exceptValue"
+      rec.put "closed" "yes"
+      rec.put "errorMessage" (errorText err)
+
+/-- The off-carrier coordinator for MA3/MA4: waits for the operation to be armed, then invokes its stored
+continuation from a worker-1 pinned item with the scripted result. -/
+private def startOpCoordinator (e : Ex)
+    (slot : OpSlot)
+    (rec : Rec) (armed : Gate) (result : Except IO.Error Unit) :
+    IO (Task (Except IO.Error Unit)) :=
+  IO.asTask (do
+      let _ ← Gate.wait armed
+      let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (do
+        let tid ← tidNow
+        rec.put "opCallbackTid" (toString tid)
+        let _ ← bump rec "opCallbackCount" 1
+        let stored? ← slot.atomically do pure (← get)
+        match stored? with
+        | some (resume, ctx) => resume result ctx
+        | none => pure ())
+      let _ ← e.tryPushPinnedRaw 1 (LeanIn.Task.Item.sendable item).val
+      pure ()) _root_.Task.Priority.dedicated
+
+async def ma3Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (op : LeanIn.Task.Async (Except IO.Error Unit)) : String := do
+  let r : Except IO.Error Unit := await (LeanIn.Async.awaitOp push op)
+  let out : String := "ma3-body-value"
+  (do
+    let tid ← tidNow
+    rec.put "resumeTid" (toString tid)
+    rec.put "logTid" (toString tid)
+    let _ ← bump rec "resumeCount" 1
+    let _ ← bump rec "logCount" 1
+    bumpAction rec "ownerActionCount"
+    rec.put "bodyValue" out
+    match r with
+    | .ok () => pure ()
+    | .error _ => pure ())
+  return out
+
+private def runMA3 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("opCallbackTid", "none"), ("opCallbackCount", "0"),
+    ("opLane", "none"), ("opWorker", "none"), ("opWake", "no"), ("opStop", "no"),
+    ("resumeTid", "none"), ("logTid", "none"), ("resumeCount", "0"), ("logCount", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none"), ("ownerTid", "none")]
+  let slot ← Std.Mutex.new (none : Option ((Except IO.Error Unit → LeanIn.Task.Ctx → IO Unit) × LeanIn.Task.Ctx))
+  let armed ← Gate.new
+  let op := scriptedOp slot rec armed
+  let coord ← startOpCoordinator e slot rec armed (.ok ())
+  let push := Runtime.sharedPush e
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← attemptPlace (Runtime.Pinned.placeOn 0 .strict (ma3Parent pc push rec op))
+    let _ ← ownerTry pc (recordPlaceResult rec res)
+    pure ()
+  let server ← startRoute e 2 "0" handler []
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  printActorsMA1 e
+  let line ← rowLine rec "ma3" [
+    "opCallbackTid", "opCallbackCount", "opLane", "opWorker", "opWake", "opStop",
+    "resumeTid", "logTid", "resumeCount", "logCount", "ownerActionCount",
+    "nonOwnerActionCount", "resultChannel", "resultValue", "bodyValue", "error",
+    "errorMessage"]
+  say line
+  return 0
+
+async def ma4Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (op : LeanIn.Task.Async (Except IO.Error Unit))
+    (scope : LeanIn.Runtime.Scope) : String := do
+  try
+    let r : Except IO.Error Unit := await (LeanIn.Async.awaitOp push op)
+    match r with
+    | .ok () => return "ma4-ok"
+    | .error err => throw err
+  catch e =>
+    let handled : String := "ma4-handled"
+    (do
+      let tid ← tidNow
+      rec.put "handlerTid" (toString tid)
+      rec.put "caughtKind" (errorKind e)
+      let _ ← bump rec "handlerCount" 1
+      bumpAction rec "ownerActionCount"
+      let regTid ← tidNow
+      rec.put "cleanupRegisterTid" (toString regTid)
+      let _ ← bump rec "cleanupRegisterCount" 1
+      bumpAction rec "ownerActionCount"
+      LeanIn.Runtime.Scope.onExit scope (do
+        let runTid ← tidNow
+        rec.put "cleanupRunTid" (toString runTid)
+        let _ ← bump rec "cleanupRunCount" 1
+        bumpAction rec "ownerActionCount")
+      LeanIn.Runtime.Scope.exit scope
+      rec.put "bodyValue" handled)
+    return handled
+
+private def runMA4 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("opCallbackTid", "none"), ("opCallbackCount", "0"), ("handlerTid", "none"),
+    ("handlerCount", "0"), ("cleanupRegisterTid", "none"), ("cleanupRegisterCount", "0"),
+    ("cleanupRunTid", "none"), ("cleanupRunCount", "0"), ("ownerActionCount", "0"),
+    ("nonOwnerActionCount", "0"), ("caughtKind", "none"), ("resultChannel", "none"),
+    ("resultValue", "none"), ("bodyValue", "none"), ("error", "none"),
+    ("errorMessage", ""), ("closed", "none"), ("ownerTid", "none")]
+  let slot ← Std.Mutex.new (none : Option ((Except IO.Error Unit → LeanIn.Task.Ctx → IO Unit) × LeanIn.Task.Ctx))
+  let armed ← Gate.new
+  let op := scriptedOp slot rec armed
+  let scope ← LeanIn.Runtime.Scope.new
+  let coord ← startOpCoordinator e slot rec armed
+    (.error (IO.Error.userError "ma2-ma4-op-error"))
+  let push := Runtime.sharedPush e
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← attemptPlace (Runtime.Pinned.placeOn 0 .strict (ma4Parent pc push rec op scope))
+    let _ ← ownerTry pc (recordPlaceResult rec res)
+    pure ()
+  let server ← startRoute e 2 "0" handler []
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  printActorsMA1 e
+  let line ← rowLine rec "ma4" [
+    "opCallbackTid", "opCallbackCount", "handlerTid", "handlerCount",
+    "cleanupRegisterTid", "cleanupRegisterCount", "cleanupRunTid", "cleanupRunCount",
+    "ownerActionCount", "nonOwnerActionCount", "caughtKind", "resultChannel",
+    "resultValue", "bodyValue", "error", "errorMessage"]
+  say line
+  return 0
+
+async def ma5ReadyChild (u : Unit) (rec : Rec) : String := do
+  (do
+    let tid ← tidNow
+    rec.put "readyChildTid" (toString tid)
+    let _ ← bump rec "readyChildCount" 1)
+  return "ma5-ready-value"
+
+async def ma5ParkedChild (u : Unit) (rec : Rec) (release : Gate) : String := do
+  (do
+    let tid ← tidNow
+    rec.put "parkedChildTid" (toString tid)
+    let _ ← bump rec "parkedChildCount" 1)
+  (do
+    let _ ← Gate.wait release
+    pure ())
+  (do rec.put "parkedChildDoneTid" (toString (← tidNow)))
+  return "ma5-parked-value"
+
+async def ma5Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (readyMarker : Event) (nearJoin : Event) (childRelease : Gate) : String := do
+  let hReady : LeanIn.Runtime.RawCell (Except IO.Error String) :=
+    await (ma5ReadyChild.spawn push () rec)
+  (do
+    let _ ← Event.wait readyMarker
+    pure ())
+  let vReady : Except IO.Error String := await (LeanIn.Runtime.RawCell.await hReady)
+  (do
+    let tid ← tidNow
+    rec.put "readyJoinTid" (toString tid)
+    rec.put "readyJoinValue" (match vReady with | .ok s => s | .error _ => "error")
+    let _ ← bump rec "readyJoinCount" 1
+    bumpAction rec "readyOwnerActionCount")
+  let hParked : LeanIn.Runtime.RawCell (Except IO.Error String) :=
+    await (ma5ParkedChild.spawn push () rec childRelease)
+  (do Event.signal nearJoin)
+  let vParked : Except IO.Error String := await (LeanIn.Runtime.RawCell.await hParked)
+  let out : String := "ma5-body-value"
+  (do
+    let tid ← tidNow
+    rec.put "parkedResumeTid" (toString tid)
+    rec.put "parkedResumeValue" (match vParked with | .ok s => s | .error _ => "error")
+    let _ ← bump rec "parkedResumeCount" 1
+    bumpAction rec "parkedOwnerActionCount"
+    rec.put "bodyValue" out)
+  return out
+
+private def runMA5 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("readyChildTid", "none"), ("readyChildCount", "0"), ("readyJoinTid", "none"),
+    ("readyJoinCount", "0"), ("readyJoinValue", "none"), ("readyOwnerActionCount", "0"),
+    ("parkedChildTid", "none"), ("parkedChildCount", "0"), ("parkedChildDoneTid", "none"),
+    ("parkedResumeTid", "none"), ("parkedResumeCount", "0"), ("parkedResumeValue", "none"),
+    ("parkedOwnerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none"), ("ownerTid", "none")]
+  let readyMarker ← Event.new
+  let nearJoin ← Event.new
+  let childRelease ← Gate.new
+  let push : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable it).val
+    let marker : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Event.signal readyMarker)
+    e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable marker).val
+  let coord ← IO.asTask (do
+      let _ ← Event.wait nearJoin
+      let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Gate.signal childRelease "release")
+      let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+      pure ()) _root_.Task.Priority.dedicated
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← attemptPlace
+      (Runtime.Pinned.placeOn 0 .strict
+        (ma5Parent pc push rec readyMarker nearJoin childRelease))
+    let _ ← ownerTry pc (recordPlaceResult rec res)
+    pure ()
+  let server ← startRoute e 2 "0" handler []
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  printActorsMA1 e
+  let line ← rowLine rec "ma5" [
+    "readyChildTid", "readyChildCount", "readyJoinTid", "readyJoinCount",
+    "readyJoinValue", "readyOwnerActionCount", "parkedChildTid", "parkedChildCount",
+    "parkedChildDoneTid", "parkedResumeTid", "parkedResumeCount", "parkedResumeValue",
+    "parkedOwnerActionCount", "nonOwnerActionCount", "resultChannel", "resultValue",
+    "bodyValue", "error", "errorMessage"]
+  say line
+  return 0
+
+async def ma6Child (u : Unit) (rec : Rec) (gate : Gate) : String := do
+  (do
+    let tid ← tidNow
+    rec.put "childTid" (toString tid)
+    let _ ← bump rec "childCount" 1)
+  (do
+    let _ ← Gate.wait gate
+    pure ())
+  let out : String := "ma6-child-value"
+  (do
+    rec.put "childDoneTid" (toString (← tidNow))
+    rec.put "childValue" out)
+  return out
+
+async def ma6Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec) (gate : Gate) : String := do
+  let v : String := await (ma6Child.spawnAwait push () rec gate)
+  (do
+    let tid ← tidNow
+    rec.put "resumeTid" (toString tid)
+    let _ ← bump rec "resumeCount" 1
+    bumpAction rec "ownerActionCount"
+    rec.put "bodyValue" v)
+  return v
+
+private def runMA6 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("childTid", "none"), ("childCount", "0"), ("childDoneTid", "none"),
+    ("childValue", "none"), ("resumeTid", "none"), ("resumeCount", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none"), ("ownerTid", "none")]
+  let releaseGate ← Gate.new
+  let childStarted ← Event.new
+  let push : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let wrapped : LeanIn.Task.Item :=
+      { it with act := fun i => do
+        Event.signal childStarted
+        it.act i }
+    e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable wrapped).val
+  let coord ← IO.asTask (do
+      let _ ← Event.wait childStarted
+      let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Gate.signal releaseGate "release")
+      let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+      pure ()) _root_.Task.Priority.dedicated
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← attemptPlace
+      (Runtime.Pinned.placeOn 0 .strict (ma6Parent pc push rec releaseGate))
+    let _ ← ownerTry pc (recordPlaceResult rec res)
+    pure ()
+  let server ← startRoute e 2 "0" handler []
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  printActorsMA1 e
+  let line ← rowLine rec "ma6" [
+    "childTid", "childCount", "childDoneTid", "childValue", "resumeTid",
+    "resumeCount", "ownerActionCount", "nonOwnerActionCount", "resultChannel",
+    "resultValue", "bodyValue", "error", "errorMessage"]
+  say line
+  return 0
+
+async def ma7Child (u : Unit) (rec : Rec) (gate : Gate) : Unit := do
+  (do
+    let tid ← tidNow
+    rec.put "childTid" (toString tid)
+    let _ ← bump rec "childCount" 1)
+  (do
+    let _ ← Gate.wait gate
+    pure ())
+  (do rec.put "childDoneTid" (toString (← tidNow)))
+  throw (IO.Error.userError "ma7-child-fail")
+
+async def ma7Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec) (gate : Gate)
+    (scope : LeanIn.Runtime.Scope) : String := do
+  try
+    let childResult : Unit := await (ma7Child.spawnAwait push () rec gate)
+    return "ma7-unexpected"
+  catch e =>
+    let handled : String := "ma7-handled"
+    (do
+      let tid ← tidNow
+      rec.put "handlerTid" (toString tid)
+      rec.put "caughtKind" (errorKind e)
+      let _ ← bump rec "handlerCount" 1
+      bumpAction rec "ownerActionCount"
+      let regTid ← tidNow
+      rec.put "cleanupRegisterTid" (toString regTid)
+      let _ ← bump rec "cleanupRegisterCount" 1
+      bumpAction rec "ownerActionCount"
+      LeanIn.Runtime.Scope.onExit scope (do
+        let runTid ← tidNow
+        rec.put "cleanupRunTid" (toString runTid)
+        let _ ← bump rec "cleanupRunCount" 1
+        bumpAction rec "ownerActionCount")
+      LeanIn.Runtime.Scope.exit scope
+      rec.put "bodyValue" handled)
+    return handled
+
+async def ma7AbortChild (c : LeanIn.Async.Op.Interface) (rec : Rec) : Unit := do
+  let r : Except IO.Error Unit := await (LeanIn.Async.Op.send c "abort".toUTF8)
+  match r with
+  | .ok () => return ()
+  | .error e => throw e
+
+async def ma7AbortParent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (op : LeanIn.Async.Op.Interface) (rec : Rec) : Unit := do
+  try
+    let abortChildResult : Unit := await (ma7AbortChild.spawnAwait push op rec)
+    return ()
+  catch _ =>
+    (do
+      let _ ← bump rec "abortTypedHandlerCount" 1
+      pure ())
+    return ()
+
+private def runMA7 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("childTid", "none"), ("childCount", "0"), ("childDoneTid", "none"),
+    ("handlerTid", "none"), ("handlerCount", "0"), ("cleanupRegisterTid", "none"),
+    ("cleanupRegisterCount", "0"), ("cleanupRunTid", "none"), ("cleanupRunCount", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"), ("caughtKind", "none"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none"), ("ownerTid", "none"),
+    ("scriptedAbortPayload", "none"), ("abortSendTid", "none"), ("abortSendCount", "0"),
+    ("abortObserverTid", "none"), ("abortReason", "none"), ("abortReasonMatches", "none"),
+    ("abortObserverCount", "0"), ("abortTypedHandlerCount", "0")]
+  let subjectGate ← Gate.new
+  let subjectStarted ← Event.new
+  let scope ← LeanIn.Runtime.Scope.new
+  let abortPayload := "ma7-abort-payload"
+  let subjectPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let wrapped : LeanIn.Task.Item :=
+      { it with act := fun i => do
+        Event.signal subjectStarted
+        it.act i }
+    e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable wrapped).val
+  let abortPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable it).val
+  let op : LeanIn.Async.Op.Interface :=
+    { readFn := fun _ _ _ => pure ()
+      sendFn := fun _ resume => do
+        rec.put "scriptedAbortPayload" abortPayload
+        rec.put "abortSendTid" (toString (← tidNow))
+        let _ ← bump rec "abortSendCount" 1
+        resume (.error (IO.userError abortPayload))
+      sendAllFn := fun _ _ => pure ()
+      closeFn := fun _ => pure () }
+  let coord ← IO.asTask (do
+      let _ ← Event.wait subjectStarted
+      let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Gate.signal subjectGate "release")
+      let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+      pure ()) _root_.Task.Priority.dedicated
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let subjRes ← attemptPlace
+      (Runtime.Pinned.placeOn 0 .strict
+        (ma7Parent pc subjectPush rec subjectGate scope))
+    let _ ← ownerTry pc (recordPlaceResult rec subjRes)
+    let abortBody : LeanIn.Task.EAsync IO.Error Unit := ⟨fun k ctx => do
+      let once ← Std.Mutex.new (false : Bool)
+      let observerAbort : LeanIn.Async.AbortDestination := fun reason => do
+        let first ← once.atomically do
+          let f : Bool ← get
+          if f then return false
+          set true
+          return true
+        if first then
+          rec.put "abortObserverTid" (toString (← tidNow))
+          rec.put "abortReason" (errorText reason)
+          let payload ← rec.finding "scriptedAbortPayload"
+          rec.put "abortReasonMatches" (if errorText reason == payload then "yes" else "no")
+          let _ ← bump rec "abortObserverCount" 1
+          k (.error reason) ctx
+        else
+          pure ()
+      ma7AbortParent.runWithAbort pc abortPush op rec
+        { done := fun _ => k (.ok ()) ctx
+          fail := fun err => k (.error err) ctx }
+        observerAbort⟩
+    let _ ← attemptPlace (Runtime.Pinned.placeOn 0 .strict abortBody)
+    pure ()
+  let server ← startRoute e 2 "0" handler []
+  let _ ← IO.wait server
+  let _ ← IO.wait coord
+  printActorsMA1 e
+  let line ← rowLine rec "ma7" [
+    "childTid", "childCount", "childDoneTid", "handlerTid", "handlerCount",
+    "cleanupRegisterTid", "cleanupRegisterCount", "cleanupRunTid", "cleanupRunCount",
+    "ownerActionCount", "nonOwnerActionCount", "caughtKind", "resultChannel",
+    "resultValue", "bodyValue", "error", "errorMessage", "scriptedAbortPayload",
+    "abortSendTid", "abortSendCount", "abortObserverTid", "abortReason",
+    "abortReasonMatches", "abortObserverCount", "abortTypedHandlerCount"]
+  say line
+  return 0
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MA3" :: _ => runMA3
+  | "MA4" :: _ => runMA4
+  | "MA5" :: _ => runMA5
+  | "MA6" :: _ => runMA6
+  | "MA7" :: _ => runMA7
+  | _ =>
+      say "ma|usage=MA3|MA4|MA5|MA6|MA7"
+      return 2
+
+end MachineAwaitContract
+
+public def main (args : List String) : IO UInt32 :=
+  try
+    MachineAwaitContract.main args
+  catch err =>
+    IO.eprintln s!"machine-await-contract: setup failure: {err}"
+    IO.Process.exit 2
+LEAN
+      ;;
+  esac
 }
 
 build_driver() {
@@ -993,10 +1523,567 @@ run_ma2() {
   check_ma2 "$log"
 }
 
+# ma3_core <record> <actors> — MA3's own relational assertions; exits 1 at a failed Then, 2 at a malformed
+# observation. Called directly for the selected run and in a subshell on near-miss mutants.
+ma3_core() {
+  local line="$1" actors="$2" body_value w0 w1
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA3's record" opCallbackCount resumeCount logCount ownerActionCount nonOwnerActionCount
+  [ "$(field "$line" opCallbackTid)" = "$w1" ] ||
+    assertion_failed "the scripted operation's callback did not run on worker 1's carrier thread" \
+      "opCallbackTid=$(field "$line" opCallbackTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" opCallbackCount)" = "1" ] ||
+    assertion_failed "the scripted operation's callback ran $(field "$line" opCallbackCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" opWake)" = "yes" ] ||
+    assertion_failed "the operation context carried no owner-wake route" \
+      "opWake=$(field "$line" opWake)" "record: $line"
+  [ "$(field "$line" resumeTid)" = "$w0" ] ||
+    assertion_failed "the post-await continuation did not run on the connection owner thread" \
+      "resumeTid=$(field "$line" resumeTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" logTid)" = "$w0" ] ||
+    assertion_failed "the post-await trace/log action did not run on the connection owner thread" \
+      "logTid=$(field "$line" logTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" resumeCount)" = "1" ] ||
+    assertion_failed "the post-await continuation ran $(field "$line" resumeCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" logCount)" = "1" ] ||
+    assertion_failed "the post-await trace/log action ran $(field "$line" logCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" ownerActionCount)" = "1" ] ||
+    assertion_failed "the resumed caller action count on the owner lane was $(field "$line" ownerActionCount), not 1" \
+      "record: $line"
+  [ "$(field "$line" nonOwnerActionCount)" = "0" ] ||
+    assertion_failed "the resumed caller action ran off the owner lane $(field "$line" nonOwnerActionCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" resultChannel)" = "ok" ] ||
+    assertion_failed "the placed machine arrived as '$(field "$line" resultChannel)', not ok" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the machine recorded no value; the value relation was not staged" "record: $line"
+  [ "$(field "$line" resultValue)" = "$body_value" ] ||
+    assertion_failed "the machine's value did not cross unchanged" \
+      "resultValue=$(field "$line" resultValue)" "bodyValue=$body_value" "record: $line"
+  [ "$(field "$line" error)" = "none" ] ||
+    assertion_failed "the placed machine recorded an outer error '$(field "$line" error)'" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  return 0
+}
+
+expect_ma3_rejected() {
+  local mutant="$1" actors="$2" what="$3" rc
+  ( ma3_core "$mutant" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA3 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma3_self_controls() {
+  local line="$1" actors="$2" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|opCallbackTid=[^|]*/|opCallbackTid=999999/')"
+  expect_ma3_rejected "$mutant" "$actors" "opCallbackTid"
+  mutant="$(printf '%s' "$line" | sed 's/|opWake=[^|]*/|opWake=no/')"
+  expect_ma3_rejected "$mutant" "$actors" "opWake"
+  mutant="$(printf '%s' "$line" | sed 's/|resumeTid=[^|]*/|resumeTid=999999/')"
+  expect_ma3_rejected "$mutant" "$actors" "resumeTid"
+  mutant="$(printf '%s' "$line" | sed 's/|logTid=[^|]*/|logTid=999999/')"
+  expect_ma3_rejected "$mutant" "$actors" "logTid"
+  mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=0/')"
+  expect_ma3_rejected "$mutant" "$actors" "ownerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma3_rejected "$mutant" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|resultChannel=[^|]*/|resultChannel=exceptValue/')"
+  expect_ma3_rejected "$mutant" "$actors" "resultChannel"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma3_rejected "$mutant" "$actors" "resultValue"
+}
+
+check_ma3() {
+  local log="$1" line actors
+  line="$(one_row "$log" '^ma3\|' "MA3's record")"
+  actors="$(actors_row_ma1 "$log")"
+  ma3_self_controls "$line" "$actors"
+  ma3_core "$line" "$actors"
+  printf 'machine-await-contract|MA3|opCallbackTid=%s|opWake=%s|resumeTid=%s|logTid=%s|ownerActionCount=%s|nonOwnerActionCount=%s|resultValue=%s\n' \
+    "$(field "$line" opCallbackTid)" "$(field "$line" opWake)" "$(field "$line" resumeTid)" \
+    "$(field "$line" logTid)" "$(field "$line" ownerActionCount)" \
+    "$(field "$line" nonOwnerActionCount)" "$(field "$line" resultValue)"
+}
+
+# ma4_core <record> <actors> — MA4's own relational assertions.
+ma4_core() {
+  local line="$1" actors="$2" body_value w0 w1
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA4's record" opCallbackCount handlerCount cleanupRegisterCount \
+    cleanupRunCount ownerActionCount nonOwnerActionCount
+  [ "$(field "$line" opCallbackTid)" = "$w1" ] ||
+    assertion_failed "the scripted operation's callback did not run on worker 1's carrier thread" \
+      "opCallbackTid=$(field "$line" opCallbackTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" opCallbackCount)" = "1" ] ||
+    assertion_failed "the scripted operation's callback ran $(field "$line" opCallbackCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" handlerTid)" = "$w0" ] ||
+    assertion_failed "the typed catch-handler entry did not run on the connection owner thread" \
+      "handlerTid=$(field "$line" handlerTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" cleanupRegisterTid)" = "$w0" ] ||
+    assertion_failed "the cleanup registration did not run on the connection owner thread" \
+      "cleanupRegisterTid=$(field "$line" cleanupRegisterTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" cleanupRunTid)" = "$w0" ] ||
+    assertion_failed "the cleanup execution did not run on the connection owner thread" \
+      "cleanupRunTid=$(field "$line" cleanupRunTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" handlerCount)" = "1" ] ||
+    assertion_failed "the typed catch handler ran $(field "$line" handlerCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" cleanupRegisterCount)" = "1" ] ||
+    assertion_failed "the cleanup was registered $(field "$line" cleanupRegisterCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" cleanupRunCount)" = "1" ] ||
+    assertion_failed "the cleanup ran $(field "$line" cleanupRunCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" ownerActionCount)" = "3" ] ||
+    assertion_failed "the three typed-handler caller actions counted $(field "$line" ownerActionCount) on the owner lane, not 3" \
+      "record: $line"
+  [ "$(field "$line" nonOwnerActionCount)" = "0" ] ||
+    assertion_failed "typed-handler actions ran off the owner lane $(field "$line" nonOwnerActionCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" caughtKind)" = "userError" ] ||
+    assertion_failed "the catch handler saw caught error kind '$(field "$line" caughtKind)', not userError" \
+      "record: $line"
+  [ "$(field "$line" resultChannel)" = "ok" ] ||
+    assertion_failed "the placed machine arrived as '$(field "$line" resultChannel)', not ok" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the machine recorded no value; the value relation was not staged" "record: $line"
+  [ "$(field "$line" resultValue)" = "$body_value" ] ||
+    assertion_failed "the handled machine value did not cross unchanged" \
+      "resultValue=$(field "$line" resultValue)" "bodyValue=$body_value" "record: $line"
+  [ "$(field "$line" error)" = "none" ] ||
+    assertion_failed "the placed machine recorded an outer error '$(field "$line" error)'" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  return 0
+}
+
+expect_ma4_rejected() {
+  local mutant="$1" actors="$2" what="$3" rc
+  ( ma4_core "$mutant" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA4 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma4_self_controls() {
+  local line="$1" actors="$2" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|handlerTid=[^|]*/|handlerTid=999999/')"
+  expect_ma4_rejected "$mutant" "$actors" "handlerTid"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRegisterTid=[^|]*/|cleanupRegisterTid=999999/')"
+  expect_ma4_rejected "$mutant" "$actors" "cleanupRegisterTid"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRunTid=[^|]*/|cleanupRunTid=999999/')"
+  expect_ma4_rejected "$mutant" "$actors" "cleanupRunTid"
+  mutant="$(printf '%s' "$line" | sed 's/|handlerCount=[^|]*/|handlerCount=2/')"
+  expect_ma4_rejected "$mutant" "$actors" "handlerCount"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRegisterCount=[^|]*/|cleanupRegisterCount=2/')"
+  expect_ma4_rejected "$mutant" "$actors" "cleanupRegisterCount"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRunCount=[^|]*/|cleanupRunCount=2/')"
+  expect_ma4_rejected "$mutant" "$actors" "cleanupRunCount"
+  mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=2/')"
+  expect_ma4_rejected "$mutant" "$actors" "ownerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma4_rejected "$mutant" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|caughtKind=[^|]*/|caughtKind=other/')"
+  expect_ma4_rejected "$mutant" "$actors" "caughtKind"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma4_rejected "$mutant" "$actors" "resultValue"
+}
+
+check_ma4() {
+  local log="$1" line actors
+  line="$(one_row "$log" '^ma4\|' "MA4's record")"
+  actors="$(actors_row_ma1 "$log")"
+  ma4_self_controls "$line" "$actors"
+  ma4_core "$line" "$actors"
+  printf 'machine-await-contract|MA4|opCallbackTid=%s|handlerTid=%s|cleanupRunTid=%s|ownerActionCount=%s|nonOwnerActionCount=%s|caughtKind=%s|resultValue=%s\n' \
+    "$(field "$line" opCallbackTid)" "$(field "$line" handlerTid)" \
+    "$(field "$line" cleanupRunTid)" "$(field "$line" ownerActionCount)" \
+    "$(field "$line" nonOwnerActionCount)" "$(field "$line" caughtKind)" \
+    "$(field "$line" resultValue)"
+}
+
+# ma5_core <record> <actors> — MA5's own relational assertions.
+ma5_core() {
+  local line="$1" actors="$2" body_value w0 w1
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA5's record" readyChildCount readyJoinCount readyOwnerActionCount \
+    parkedChildCount parkedResumeCount parkedOwnerActionCount nonOwnerActionCount
+  [ "$(field "$line" readyChildTid)" = "$w1" ] ||
+    assertion_failed "the ready-cell child did not run on worker 1's carrier thread" \
+      "readyChildTid=$(field "$line" readyChildTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" readyJoinTid)" = "$w0" ] ||
+    assertion_failed "the ready-cell join continuation did not run on the connection owner thread" \
+      "readyJoinTid=$(field "$line" readyJoinTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" readyJoinCount)" = "1" ] ||
+    assertion_failed "the ready-cell join continuation ran $(field "$line" readyJoinCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" readyOwnerActionCount)" = "1" ] ||
+    assertion_failed "the ready-cell control counted $(field "$line" readyOwnerActionCount) owner action(s), not 1" \
+      "record: $line"
+  [ "$(field "$line" parkedChildTid)" = "$w1" ] ||
+    assertion_failed "the parked child did not run on worker 1's carrier thread" \
+      "parkedChildTid=$(field "$line" parkedChildTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" parkedResumeTid)" = "$w0" ] ||
+    assertion_failed "the parked join continuation did not run on the connection owner thread" \
+      "parkedResumeTid=$(field "$line" parkedResumeTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" parkedResumeCount)" = "1" ] ||
+    assertion_failed "the parked join continuation ran $(field "$line" parkedResumeCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" parkedOwnerActionCount)" = "1" ] ||
+    assertion_failed "the parked join counted $(field "$line" parkedOwnerActionCount) owner action(s), not 1" \
+      "record: $line"
+  [ "$(field "$line" nonOwnerActionCount)" = "0" ] ||
+    assertion_failed "join caller actions ran off the owner lane $(field "$line" nonOwnerActionCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" resultChannel)" = "ok" ] ||
+    assertion_failed "the placed parent machine arrived as '$(field "$line" resultChannel)', not ok" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the parent machine recorded no value; the value relation was not staged" "record: $line"
+  [ "$(field "$line" resultValue)" = "$body_value" ] ||
+    assertion_failed "the parent machine's value did not cross unchanged" \
+      "resultValue=$(field "$line" resultValue)" "bodyValue=$body_value" "record: $line"
+  [ "$(field "$line" error)" = "none" ] ||
+    assertion_failed "the placed parent machine recorded an outer error '$(field "$line" error)'" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  return 0
+}
+
+expect_ma5_rejected() {
+  local mutant="$1" actors="$2" what="$3" rc
+  ( ma5_core "$mutant" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA5 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma5_self_controls() {
+  local line="$1" actors="$2" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|readyChildTid=[^|]*/|readyChildTid=999999/')"
+  expect_ma5_rejected "$mutant" "$actors" "readyChildTid"
+  mutant="$(printf '%s' "$line" | sed 's/|readyJoinTid=[^|]*/|readyJoinTid=999999/')"
+  expect_ma5_rejected "$mutant" "$actors" "readyJoinTid"
+  mutant="$(printf '%s' "$line" | sed 's/|readyJoinCount=[^|]*/|readyJoinCount=2/')"
+  expect_ma5_rejected "$mutant" "$actors" "readyJoinCount"
+  mutant="$(printf '%s' "$line" | sed 's/|readyOwnerActionCount=[^|]*/|readyOwnerActionCount=0/')"
+  expect_ma5_rejected "$mutant" "$actors" "readyOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|parkedChildTid=[^|]*/|parkedChildTid=999999/')"
+  expect_ma5_rejected "$mutant" "$actors" "parkedChildTid"
+  mutant="$(printf '%s' "$line" | sed 's/|parkedResumeTid=[^|]*/|parkedResumeTid=999999/')"
+  expect_ma5_rejected "$mutant" "$actors" "parkedResumeTid"
+  mutant="$(printf '%s' "$line" | sed 's/|parkedResumeCount=[^|]*/|parkedResumeCount=2/')"
+  expect_ma5_rejected "$mutant" "$actors" "parkedResumeCount"
+  mutant="$(printf '%s' "$line" | sed 's/|parkedOwnerActionCount=[^|]*/|parkedOwnerActionCount=0/')"
+  expect_ma5_rejected "$mutant" "$actors" "parkedOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma5_rejected "$mutant" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma5_rejected "$mutant" "$actors" "resultValue"
+}
+
+check_ma5() {
+  local log="$1" line actors
+  line="$(one_row "$log" '^ma5\|' "MA5's record")"
+  actors="$(actors_row_ma1 "$log")"
+  ma5_self_controls "$line" "$actors"
+  ma5_core "$line" "$actors"
+  printf 'machine-await-contract|MA5|readyChildTid=%s|readyJoinTid=%s|parkedChildTid=%s|parkedResumeTid=%s|parkedOwnerActionCount=%s|nonOwnerActionCount=%s|resultValue=%s\n' \
+    "$(field "$line" readyChildTid)" "$(field "$line" readyJoinTid)" \
+    "$(field "$line" parkedChildTid)" "$(field "$line" parkedResumeTid)" \
+    "$(field "$line" parkedOwnerActionCount)" "$(field "$line" nonOwnerActionCount)" \
+    "$(field "$line" resultValue)"
+}
+
+# ma6_core <record> <actors> — MA6's own relational assertions.
+ma6_core() {
+  local line="$1" actors="$2" body_value w0 w1
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA6's record" childCount resumeCount ownerActionCount nonOwnerActionCount
+  [ "$(field "$line" childTid)" = "$w1" ] ||
+    assertion_failed "the spawn-awaited child did not run on worker 1's carrier thread" \
+      "childTid=$(field "$line" childTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" childCount)" = "1" ] ||
+    assertion_failed "the spawn-awaited child ran $(field "$line" childCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" childDoneTid)" = "$w1" ] ||
+    assertion_failed "the child's terminal step did not run on worker 1's carrier thread" \
+      "childDoneTid=$(field "$line" childDoneTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" resumeTid)" = "$w0" ] ||
+    assertion_failed "the spawn-await continuation did not run on the connection owner thread" \
+      "resumeTid=$(field "$line" resumeTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" resumeCount)" = "1" ] ||
+    assertion_failed "the spawn-await continuation ran $(field "$line" resumeCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" ownerActionCount)" = "1" ] ||
+    assertion_failed "the spawn-await continuation counted $(field "$line" ownerActionCount) owner action(s), not 1" \
+      "record: $line"
+  [ "$(field "$line" nonOwnerActionCount)" = "0" ] ||
+    assertion_failed "the spawn-await continuation ran off the owner lane $(field "$line" nonOwnerActionCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" resultChannel)" = "ok" ] ||
+    assertion_failed "the placed parent machine arrived as '$(field "$line" resultChannel)', not ok" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the parent machine recorded no value; the value relation was not staged" "record: $line"
+  [ "$(field "$line" resultValue)" = "$body_value" ] ||
+    assertion_failed "the spawn-await value did not cross unchanged" \
+      "resultValue=$(field "$line" resultValue)" "bodyValue=$body_value" "record: $line"
+  [ "$(field "$line" error)" = "none" ] ||
+    assertion_failed "the placed parent machine recorded an outer error '$(field "$line" error)'" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  return 0
+}
+
+expect_ma6_rejected() {
+  local mutant="$1" actors="$2" what="$3" rc
+  ( ma6_core "$mutant" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA6 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma6_self_controls() {
+  local line="$1" actors="$2" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|childTid=[^|]*/|childTid=999999/')"
+  expect_ma6_rejected "$mutant" "$actors" "childTid"
+  mutant="$(printf '%s' "$line" | sed 's/|childDoneTid=[^|]*/|childDoneTid=999999/')"
+  expect_ma6_rejected "$mutant" "$actors" "childDoneTid"
+  mutant="$(printf '%s' "$line" | sed 's/|resumeTid=[^|]*/|resumeTid=999999/')"
+  expect_ma6_rejected "$mutant" "$actors" "resumeTid"
+  mutant="$(printf '%s' "$line" | sed 's/|resumeCount=[^|]*/|resumeCount=2/')"
+  expect_ma6_rejected "$mutant" "$actors" "resumeCount"
+  mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=0/')"
+  expect_ma6_rejected "$mutant" "$actors" "ownerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma6_rejected "$mutant" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma6_rejected "$mutant" "$actors" "resultValue"
+}
+
+check_ma6() {
+  local log="$1" line actors
+  line="$(one_row "$log" '^ma6\|' "MA6's record")"
+  actors="$(actors_row_ma1 "$log")"
+  ma6_self_controls "$line" "$actors"
+  ma6_core "$line" "$actors"
+  printf 'machine-await-contract|MA6|childTid=%s|childDoneTid=%s|resumeTid=%s|ownerActionCount=%s|nonOwnerActionCount=%s|resultValue=%s\n' \
+    "$(field "$line" childTid)" "$(field "$line" childDoneTid)" \
+    "$(field "$line" resumeTid)" "$(field "$line" ownerActionCount)" \
+    "$(field "$line" nonOwnerActionCount)" "$(field "$line" resultValue)"
+}
+
+# ma7_core <record> <actors> — MA7's own relational assertions.
+ma7_core() {
+  local line="$1" actors="$2" body_value abort_payload w0 w1
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA7's record" childCount handlerCount cleanupRegisterCount \
+    cleanupRunCount ownerActionCount nonOwnerActionCount abortSendCount abortObserverCount \
+    abortTypedHandlerCount
+  [ "$(field "$line" childTid)" = "$w1" ] ||
+    assertion_failed "the spawn-awaited child did not run on worker 1's carrier thread" \
+      "childTid=$(field "$line" childTid)" "worker1Tid=$w1" "record: $line"
+  [ "$(field "$line" childCount)" = "1" ] ||
+    assertion_failed "the spawn-awaited child ran $(field "$line" childCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" abortObserverCount)" = "1" ] ||
+    assertion_failed "the inherited abort destination ran $(field "$line" abortObserverCount) time(s), not once" \
+      "record: $line"
+  abort_payload="$(field "$line" scriptedAbortPayload)"
+  [ "$abort_payload" != "none" ] && [ -n "$abort_payload" ] ||
+    setup_error "the scripted operation recorded no abort payload; the reason relation was not staged" \
+      "record: $line"
+  [ "$(field "$line" abortReason)" = "$abort_payload" ] ||
+    assertion_failed "the inherited abort reason did not equal the scripted payload" \
+      "abortReason=$(field "$line" abortReason)" "scriptedAbortPayload=$abort_payload" "record: $line"
+  [ "$(field "$line" abortReasonMatches)" = "yes" ] ||
+    assertion_failed "the inherited abort observer did not see its reason match the scripted payload" \
+      "abortReasonMatches=$(field "$line" abortReasonMatches)" "record: $line"
+  [ "$(field "$line" abortTypedHandlerCount)" = "0" ] ||
+    assertion_failed "the child transport abort entered the typed catch handler $(field "$line" abortTypedHandlerCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" handlerTid)" = "$w0" ] ||
+    assertion_failed "the typed catch-handler entry did not run on the connection owner thread" \
+      "handlerTid=$(field "$line" handlerTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" cleanupRegisterTid)" = "$w0" ] ||
+    assertion_failed "the cleanup registration did not run on the connection owner thread" \
+      "cleanupRegisterTid=$(field "$line" cleanupRegisterTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" cleanupRunTid)" = "$w0" ] ||
+    assertion_failed "the cleanup execution did not run on the connection owner thread" \
+      "cleanupRunTid=$(field "$line" cleanupRunTid)" "worker0Tid=$w0" "record: $line"
+  [ "$(field "$line" handlerCount)" = "1" ] ||
+    assertion_failed "the typed catch handler ran $(field "$line" handlerCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" cleanupRegisterCount)" = "1" ] ||
+    assertion_failed "the cleanup was registered $(field "$line" cleanupRegisterCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" cleanupRunCount)" = "1" ] ||
+    assertion_failed "the cleanup ran $(field "$line" cleanupRunCount) time(s), not once" \
+      "record: $line"
+  [ "$(field "$line" ownerActionCount)" = "3" ] ||
+    assertion_failed "the three typed-handler caller actions counted $(field "$line" ownerActionCount) on the owner lane, not 3" \
+      "record: $line"
+  [ "$(field "$line" nonOwnerActionCount)" = "0" ] ||
+    assertion_failed "typed-handler actions ran off the owner lane $(field "$line" nonOwnerActionCount) time(s)" \
+      "record: $line"
+  [ "$(field "$line" caughtKind)" = "userError" ] ||
+    assertion_failed "the catch handler saw caught error kind '$(field "$line" caughtKind)', not userError" \
+      "record: $line"
+  [ "$(field "$line" resultChannel)" = "ok" ] ||
+    assertion_failed "the placed parent machine arrived as '$(field "$line" resultChannel)', not ok" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the parent machine recorded no value; the value relation was not staged" "record: $line"
+  [ "$(field "$line" resultValue)" = "$body_value" ] ||
+    assertion_failed "the handled spawn-await value did not cross unchanged" \
+      "resultValue=$(field "$line" resultValue)" "bodyValue=$body_value" "record: $line"
+  [ "$(field "$line" error)" = "none" ] ||
+    assertion_failed "the placed parent machine recorded an outer error '$(field "$line" error)'" \
+      "errorMessage=$(field "$line" errorMessage)" "record: $line"
+  return 0
+}
+
+expect_ma7_rejected() {
+  local mutant="$1" actors="$2" what="$3" rc
+  ( ma7_core "$mutant" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA7 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma7_self_controls() {
+  local line="$1" actors="$2" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|childTid=[^|]*/|childTid=999999/')"
+  expect_ma7_rejected "$mutant" "$actors" "childTid"
+  mutant="$(printf '%s' "$line" | sed 's/|handlerTid=[^|]*/|handlerTid=999999/')"
+  expect_ma7_rejected "$mutant" "$actors" "handlerTid"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRegisterTid=[^|]*/|cleanupRegisterTid=999999/')"
+  expect_ma7_rejected "$mutant" "$actors" "cleanupRegisterTid"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRunTid=[^|]*/|cleanupRunTid=999999/')"
+  expect_ma7_rejected "$mutant" "$actors" "cleanupRunTid"
+  mutant="$(printf '%s' "$line" | sed 's/|handlerCount=[^|]*/|handlerCount=2/')"
+  expect_ma7_rejected "$mutant" "$actors" "handlerCount"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRunCount=[^|]*/|cleanupRunCount=2/')"
+  expect_ma7_rejected "$mutant" "$actors" "cleanupRunCount"
+  mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=2/')"
+  expect_ma7_rejected "$mutant" "$actors" "ownerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma7_rejected "$mutant" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|caughtKind=[^|]*/|caughtKind=other/')"
+  expect_ma7_rejected "$mutant" "$actors" "caughtKind"
+  mutant="$(printf '%s' "$line" | sed 's/|abortObserverCount=[^|]*/|abortObserverCount=0/')"
+  expect_ma7_rejected "$mutant" "$actors" "abortObserverCount"
+  mutant="$(printf '%s' "$line" | sed 's/|abortReasonMatches=[^|]*/|abortReasonMatches=no/')"
+  expect_ma7_rejected "$mutant" "$actors" "abortReasonMatches"
+  mutant="$(printf '%s' "$line" | sed 's/|abortTypedHandlerCount=[^|]*/|abortTypedHandlerCount=1/')"
+  expect_ma7_rejected "$mutant" "$actors" "abortTypedHandlerCount"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma7_rejected "$mutant" "$actors" "resultValue"
+}
+
+check_ma7() {
+  local log="$1" line actors
+  line="$(one_row "$log" '^ma7\|' "MA7's record")"
+  actors="$(actors_row_ma1 "$log")"
+  ma7_self_controls "$line" "$actors"
+  ma7_core "$line" "$actors"
+  printf 'machine-await-contract|MA7|childTid=%s|handlerTid=%s|cleanupRunTid=%s|ownerActionCount=%s|nonOwnerActionCount=%s|abortObserverCount=%s|abortReasonMatches=%s|abortTypedHandlerCount=%s|resultValue=%s\n' \
+    "$(field "$line" childTid)" "$(field "$line" handlerTid)" \
+    "$(field "$line" cleanupRunTid)" "$(field "$line" ownerActionCount)" \
+    "$(field "$line" nonOwnerActionCount)" "$(field "$line" abortObserverCount)" \
+    "$(field "$line" abortReasonMatches)" "$(field "$line" abortTypedHandlerCount)" \
+    "$(field "$line" resultValue)"
+}
+
+run_ma3() {
+  local log="$tmp/ma3.log" port
+  out="$log"
+  start_scenario MA3 "$log"
+  port="$(ready_port "$log" 0)"
+  client_run "$port" hold "$tmp/ma3-client.log"
+  finish_scenario "$log"
+  require_group_ok "$log" 0
+  check_actors_distinct_ma1 "$(actors_row_ma1 "$log")"
+  check_ma3 "$log"
+}
+
+run_ma4() {
+  local log="$tmp/ma4.log" port
+  out="$log"
+  start_scenario MA4 "$log"
+  port="$(ready_port "$log" 0)"
+  client_run "$port" hold "$tmp/ma4-client.log"
+  finish_scenario "$log"
+  require_group_ok "$log" 0
+  check_actors_distinct_ma1 "$(actors_row_ma1 "$log")"
+  check_ma4 "$log"
+}
+
+run_ma5() {
+  local log="$tmp/ma5.log" port
+  out="$log"
+  start_scenario MA5 "$log"
+  port="$(ready_port "$log" 0)"
+  client_run "$port" hold "$tmp/ma5-client.log"
+  finish_scenario "$log"
+  require_group_ok "$log" 0
+  check_actors_distinct_ma1 "$(actors_row_ma1 "$log")"
+  check_ma5 "$log"
+}
+
+run_ma6() {
+  local log="$tmp/ma6.log" port
+  out="$log"
+  start_scenario MA6 "$log"
+  port="$(ready_port "$log" 0)"
+  client_run "$port" hold "$tmp/ma6-client.log"
+  finish_scenario "$log"
+  require_group_ok "$log" 0
+  check_actors_distinct_ma1 "$(actors_row_ma1 "$log")"
+  check_ma6 "$log"
+}
+
+run_ma7() {
+  local log="$tmp/ma7.log" port
+  out="$log"
+  start_scenario MA7 "$log"
+  port="$(ready_port "$log" 0)"
+  client_run "$port" hold "$tmp/ma7-client.log"
+  finish_scenario "$log"
+  require_group_ok "$log" 0
+  check_actors_distinct_ma1 "$(actors_row_ma1 "$log")"
+  check_ma7 "$log"
+}
+
 write_client_script
 build_driver
 
 case "$scenario" in
   MA1) run_ma1 ;;
   MA2) run_ma2 ;;
+  MA3) run_ma3 ;;
+  MA4) run_ma4 ;;
+  MA5) run_ma5 ;;
+  MA6) run_ma6 ;;
+  MA7) run_ma7 ;;
 esac
