@@ -22,9 +22,10 @@
 #   1. On the server host, start the persistent peers and wait for the serve record:
 #        nix develop -c bash bench/run.sh --serve --bind-host 0.0.0.0
 #      It prints one line and keeps running until SIGTERM or SIGINT:
-#        serve|host=<bind>|ports=<async>,<cps>,<vm>,<node>,<tokio>,<ceiling>|commit=<rev>
-#      LeanIn's defuncEcho binds loopback only, so a remote LeanIn peer needs forwarding on the
-#      server host; node, tokio and the ceiling peer listen on --bind-host.
+#        serve|host=<bind>|ports=<async>,<cps>,<vm>,<node>,<tokio>,<ceiling>|commit=<rev>|leanWorkers=<N>|leanCarriers=<N>|tokioFlavor=<f>|tokioWorkers=<N>|nodeWorkers=1|bindHost=<bind>|topology=two-worker
+#      All six peers listen on --bind-host: LeanIn's echo-lean passes --bind-host and --workers to
+#      defuncEcho (which maps 0.0.0.0 to the IPv6 wildcard :: with dualStack=true), and node,
+#      tokio and the ceiling peer listen on --bind-host directly.
 #   2. On the load-generator host, connect to the already-listening peers:
 #        nix develop -c bash bench/run.sh --server-host <host> [--client compiled|python]
 #      This launches no servers, performs no local peer build or node check, and only needs the

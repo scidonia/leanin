@@ -21,10 +21,12 @@ Scenarios (canonical order):
   `Runtime.ParkedLane.Home` attached through `Runtime.ParkedLane.attach`, and the stream awaits the
   `ParkedLane.Ticket` and checks its value and completion. Outcome-cell variants: `join` waits on a
   `Task.Join` resolved by handler completion (value/error checked); `cell` waits on a fresh
-  single-assignment outcome cell implemented locally here as `Std.Mutex (Option (Except IO.Error α))`
-  plus `Std.Condvar` publish/await. No public `OutcomeCell` primitive exists in `LeanIn`, so this is a
-  measured baseline cell and not a runtime claim. Optional fields after `loadAfter`, in order: `workers`,
-  `streams`, `variant`, `outcomeCell`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns`.
+  single-assignment cooperative outcome cell implemented locally here as one `Std.Mutex` holding the
+  published `Option (Except IO.Error α)` value and the pending waiter list, with first-wins publish
+  resuming waiters and await registering a waiter or returning inline. No public `OutcomeCell` primitive
+  exists in `LeanIn`, so this is a measured baseline cell and not a runtime claim. Optional fields after
+  `loadAfter`, in order: `workers`, `streams`, `variant`, `outcomeCell`, `dispatched`, `completed`,
+  `samples`, `p50Ns`, `p99Ns`, `p999Ns`.
 * `lifecycle-join` — per operation `Task.Join.new`, `Task.Join.resolve` through the shared push,
   `Task.Async.await` and a value check.
 * `lifecycle-rawcell` — per operation `Runtime.RawCell.new`, resolve, `Runtime.RawCell.await` and a
@@ -746,7 +748,8 @@ private def helpText : String :=
   "    workers, streams, completed, samples, p50Ns, p99Ns, p999Ns\n" ++
   "    completed == N as a lifecycle completion count.\n" ++
   "  Every other optional value is decimal. The dispatch cell outcome is a local measured baseline\n" ++
-  "  Std.Mutex/Std.Condvar single-assignment cell, not a runtime primitive claim.\n" ++
+  "  single-assignment cell holding its value and waiter list under one Std.Mutex, not a runtime\n" ++
+  "  primitive claim.\n" ++
   "\n" ++
   "Exit codes: 0 record printed; 1 scenario runtime or verification failure; 2 bad argument,\n" ++
   "invalid knob, unsupported mode, unreadable host metadata, or setup failure. No record is\n" ++

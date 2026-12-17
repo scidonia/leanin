@@ -100,14 +100,18 @@ Scenarios name an actor, an external boundary and an observable outcome, and liv
 
 ## Benchmark
 
-The current baseline is the cloud-isolated campaign measured on `88d4b13` (2026-12-17; worker `bench-01a27fa0`, zone `europe-west4-a`, `n4d-standard-8` 8 vCPU / 32 GB, AMD EPYC 9B45, kernel 6.18.64, NixOS). Method, full tables, profile evidence, limits and ranked optimization hypotheses are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §12; the raw records are in [`bench/results/`](bench/results/) with campaign metadata in [`bench/results/campaign-88d4b13.md`](bench/results/campaign-88d4b13.md); the record grammar and driver options are in [`bench/PROTOCOL.md`](bench/PROTOCOL.md).
+The current baseline is the cloud-isolated campaign measured on `88d4b13` (2026-12-17; worker `bench-01a27fa0`, zone `europe-west4-a`, `n4d-standard-8` 8 vCPU / 32 GB, AMD EPYC 9B45, kernel 6.18.64, NixOS). Method, full tables, profile evidence, limits and ranked optimization hypotheses are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §12; the raw records are in [`bench/results/`](bench/results/) with campaign metadata in [`bench/results/campaign-88d4b13.md`](bench/results/campaign-88d4b13.md); the record grammar and driver options are in [`bench/PROTOCOL.md`](bench/PROTOCOL.md). The 0.21.0 benchmark coverage expansion is recorded in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §13 as local shared-host smoke on `2780314` (not a fixed-worker campaign), with raw records in `bench/results/smoke-*-2780314.txt` and provenance in [`bench/results/campaign-smoke-2780314.md`](bench/results/campaign-smoke-2780314.md).
 
 ```sh
-nix develop -c lake build perfBench perfWorkloads
-nix develop -c bash bench/runtime.sh        # perfBench: 24 scenario/mode pairs
+nix develop -c lake build perfBench perfWorkloads perfDispatch
+nix develop -c bash bench/runtime.sh        # perfBench: 30 scenario/mode pairs (including scaling, contention and wake decomposition)
 nix develop -c bash bench/workloads.sh      # perfWorkloads: pinned-serve, mailbox-loop, tcp-framed
+nix develop -c bash bench/dispatch.sh       # perfDispatch: dispatch variants and lifecycle microbenchmarks
 nix develop -c bash bench/run.sh --client compiled  # echo calibration: LeanIn async/cps/vm vs Node 24, Tokio 1.54.2 and client-ceiling control
+nix develop -c bash bench/run.sh --suite executor   # matched-worker executor suite: LeanIn vs Tokio (current_thread/multi_thread) and Node
 ```
+
+`bench/runtime.sh` adds `--carriers`, `--waiters`, `--stage`, `--saturator`, `--saturator-spins`, `--latency` and `--perf-stat`/`--perf-stat-out`; `bench/dispatch.sh` selects dispatch `--variant`s, `--outcome-cell`s, `--workers` and `--streams` over `dispatch` and the four `lifecycle-*` scenarios; `bench/run.sh` accepts `--lean-workers`, `--tokio-flavor`, `--tokio-workers`, `--bind-host`/`--server-host` and `--suite executor` with `--peer-carriers` and `--iterations`.
 
 Echo calibration, measured on `88d4b13` (`ROUNDS=9 CONNS=8 REQS=10000 PAYLOAD=1024 bash bench/run.sh --client compiled`, compiled client, 8 connections × 10 000 round trips × 1024-byte payload, Node v24.22.3, Tokio 1.54.2, loopback `127.0.0.1`). Each row is the per-arm minimum over that mode's 3 paired cycles; the ratio columns are the ranges of the same-invocation `pair|` ratios (peer/LeanIn; above 1 means LeanIn is slower), not ratios computed across invocations. The client-ceiling arm is the compiled client against itself as a control. Every row names its commit:
 
@@ -130,7 +134,7 @@ Runtime suite rows, measured on `88d4b13` (`nix develop -c bash bench/runtime.sh
 | `mutex`            | `cps`   | 383      | `88d4b13`   |
 | `semaphore`        | `cps`   | 377      | `88d4b13`   |
 
-The displayed echo rows were measured at host load 0.67–0.89 / 0.46–0.52 / 0.23–0.26 and the runtime rows at 0.22–0.28 / 0.34–0.35 / 0.18–0.19 (1/5/15-minute load averages), on device `bench-01a27fa0` / `n4d-standard-8` / AMD EPYC 9B45 (kernel 6.18.64); every row names its commit.
+The displayed echo rows were measured at host load 0.67–0.89 / 0.46–0.52 / 0.23–0.26 and the runtime rows at 0.22–0.28 / 0.34–0.35 / 0.18–0.19 (1/5/15-minute load averages), on device `bench-01a27fa0` / `n4d-standard-8` / AMD EPYC 9B45 (kernel 6.18.64); every row names its commit. The local shared-host smoke on `2780314` in [§13](docs/PERFORMANCE.md#13-the-0210-benchmark-coverage-expansion-local-smoke-on-2780314) records only instrument checks and limits; a fixed-worker campaign for the added shapes is still required and is not claimed here.
 
 The earlier `6b7e53a` headline (`defuncEcho async` 130 455 rps vs Node 138 505, ratio 1.062, Python client, A/B only) is **superseded** by this compiled-client campaign and remains a historical measurement of the earlier instrument in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §10, which also keeps the `d776e9b` rows. Re-measure at each release commit by re-running the drivers above; profile summaries and their limits are in §12.4–§12.5 and `bench/results/profile-*.txt`.
 
