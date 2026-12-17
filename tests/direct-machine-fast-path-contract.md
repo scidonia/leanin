@@ -7,6 +7,7 @@ boundaries by this page and its adjacent shell fixture,
 ```sh
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
 ```
 
 The fixture drives only external boundaries: DM1 invokes the built `perfDispatch` executable and
@@ -139,3 +140,73 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
   `bench/results/machine-fastpath-d4669d0.txt`,
   `bench/results/campaign-d4669d0.md`, `docs/design/14-direct-machine-fast-path.md`,
   `docs/PERFORMANCE.md`.
+
+## DM3 — ready channel/mutex/semaphore direct lowering with wrapped fallback
+
+- **Actor:** module author elaborating an `async def` probe through `lake env lean`, and an
+  operator running the fixture's temporary compiled caller on fresh executors, public gates and
+  events, and a `HarnessClock` where a virtual deadline is needed.
+- **Boundary:** elaborate-time output of the generated machine declarations (`step` expression
+  name/dependency extraction and declaration-name set), a pinned source read of `LeanIn/Async.lean`
+  (classifier pattern groups and public declaration set), and public runtime records/exit status of
+  the temporary caller. No internal Lean entry point, private queue/waiter/state field, live clock,
+  external network or model is read. The same-host loopback peer obtains a public `PinnedConn`
+  handler for the pinned-body probes.
+- **Given:** probe `async def` machines awaiting `awaitOp push (Channel.send ch v)`,
+  `awaitOp push (Channel.recv ch)`, `awaitOp push (Mutex.lock m)` and
+  `awaitOp push (Semaphore.acquire s)` in non-pinned and pinned-body (`c : LeanIn.Runtime.PinnedConn`)
+  forms, with mutex/semaphore bindings ascribed `: Unit`; Tier-1 `timeoutRaw` body probes over a
+  channel op and over a mutex/semaphore op with `Option Unit`/typed-result ascriptions and a
+  `HarnessClock`; operand-marked probes; finalizer-bearing machines; fresh channels, mutexes,
+  semaphores, public gates/events, fresh single/metered executors, an executor-stop cancellation
+  control, and a loopback-served handler for the pinned-body probes.
+- **When:** elaborate the probe module and extract each generated `step`'s constants, fallback
+  wrapper relation and ready-arm leak count, plus the generated declaration-name sets; run the
+  temporary caller across ready send/recv/mutex/semaphore, closed-channel, full/empty/false parked
+  fallback, operand-once, timeout ready/deadline, finalizer and CPS parity probes; run the pinned
+  ready, parked fallback, and executor-stop probes through the loopback handler.
+- **Then:**
+  - Each probe's generated `step` contains the direct public ready call
+    (`LeanIn.Task.Sync.Channel.trySend`/`tryRecv`, `Mutex.tryLock`, `Semaphore.tryAcquire`) and, in
+    the same declaration, the corresponding not-ready wrapper (`Channel.send`/`recv`, `Mutex.lock`,
+    `Semaphore.acquire`) passed to `LeanIn.Async.Machine.awaitOp` for non-pinned bodies or through
+    `LeanIn.Runtime.PinnedConn.route ... .awaitOp` for pinned bodies; the timeout probe's start
+    closure carries the same direct call and wrapper with `deadlineCell` present.
+  - The ready arm outside the fallback wrapper carries no `Task.Cancel.new`, op context, stop
+    registration, route or await-wrapper constant; pinned ready continuations are emitted inline
+    in the current step.
+  - The classifier top-level pattern set equals the pinned Runtime 15 unique names / Async 6 names
+    with the existing 17 Runtime pattern lines, the pinned `LeanIn/Async.lean` public declaration
+    set is unchanged, and each probe's generated declaration-name set is the existing family
+    (`entry`, `run`, `runWithAbort`, `step`, `spawn`, `spawnAwait`, `spawnWithAbort`,
+    `spawnAwaitWithAbort`, and `finally.run`/`finally.step` where declared); same-run affirmative
+    hits and synthetic near-miss rejection keep the detectors live.
+  - Ready send records `.sent` with the value delivered in-step; ready recv records
+    `.value x`; ready mutex and semaphore record `()` and are observably acquired through public
+    `tryLock`/`tryAcquire`; closed send and closed empty recv record `.closed`; the timeout ready
+    probes record `some` of the typed outcome (`some:sent` / `some:unit`) with the timer retired
+    (`pending=0`), and the deadline-win parked probes record `none` with `pending=0`.
+  - Parked full/empty/false fallbacks resume once (continuation count 1, wake delivered through the
+    public release/send/recv/unlock operation, no polling) with the expected typed outcome and
+    observable acquisition; the same channel/value is used on fallback.
+  - Each marked operand (push, channel, mutex, semaphore, value) is evaluated exactly once on the
+    ready path and exactly once on the parked fallback path.
+  - Pinned ready send/recv/mutex/semaphore continuations run on the owner-lane handler thread, and
+    the pinned parked fallback resumes on that owner-lane thread (not the releasing carrier thread)
+    with the expected value and outcome.
+  - A `finally do` machine runs its finalizer once on ready completion and once on typed failure;
+    the parked pinned fallback stopped through `Sched.Executor.stop` runs the finalizer once, calls
+    the abort destination once, and enters no typed done/fail handler and no post-await body code.
+  - The compiled async channel round-trip and the hand-written CPS/public `Task.Async` reference
+    record identical typed outcome sequences and final values.
+- **Why:** pins the in-step ready channel/mutex/semaphore lowering, its wrapped fallback and its
+  no-new-surface boundary so the compiled lowering, preserved fallback semantics and existing
+  declaration/effect groups cannot drift apart.
+- **Limits:** no timing magnitude, elapsed duration, live clock, external network/model or private
+  state is asserted; the timeout probes pin only the existing Tier-1 channel/sync body path under
+  the ready lowering and do not change deadline/executor policy; the loopback peer is a same-host
+  public transport used only to obtain a `PinnedConn`; the structural checks read elaboration
+  output, not runtime timing.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
