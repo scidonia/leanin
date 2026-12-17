@@ -416,6 +416,37 @@ and no automated benchmark cadence is introduced.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#proposal",
+      "reason": "B213F adds --perf-stat-mode; authorize localized README/AGENTS option-list updates so the reader-facing lists stay exhaustive",
+      "changes": [
+        {
+          "item": "B213F",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "bench/dispatch.sh",
+            "bench/runtime.sh",
+            "bench/PROTOCOL.md",
+            "LeanIn/Exe/PerfDispatch.lean"
+          ],
+          "to": [
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "bench/dispatch.sh",
+            "bench/runtime.sh",
+            "bench/PROTOCOL.md",
+            "LeanIn/Exe/PerfDispatch.lean",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -832,7 +863,9 @@ and no automated benchmark cadence is introduced.
         "bench/dispatch.sh",
         "bench/runtime.sh",
         "bench/PROTOCOL.md",
-        "LeanIn/Exe/PerfDispatch.lean"
+        "LeanIn/Exe/PerfDispatch.lean",
+        "README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 12,
