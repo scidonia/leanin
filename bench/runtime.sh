@@ -47,6 +47,7 @@ saturator_spins_arg="${BENCH_SATURATOR_SPINS:-10000}"
 latency_env="${BENCH_LATENCY:-0}"
 perf_stat_env="${BENCH_PERF_STAT:-0}"
 perf_stat_out="${BENCH_PERF_STAT_OUT:-}"
+commit_arg="${BENCH_COMMIT:-}"
 list_flag=0
 help_flag=0
 
@@ -163,6 +164,12 @@ while (($# > 0)); do
       perf_stat_out="$2"
       shift 2
       ;;
+    --commit)
+      (($# >= 2)) || bad_arg "--commit needs a value"
+      [[ -n "$2" ]] || bad_arg "--commit needs a nonempty value"
+      commit_arg="$2"
+      shift 2
+      ;;
     --build)
       build_force=1
       shift
@@ -204,6 +211,8 @@ Options:
   --latency                   collect per-operation latency percentiles (env BENCH_LATENCY=1)
   --perf-stat                 emit a perfstat| sidecar line per invocation (env BENCH_PERF_STAT=1)
   --perf-stat-out <path>      append perfstat| lines to path instead of stderr (env BENCH_PERF_STAT_OUT)
+  --commit <sha>              pass --commit to perfBench and require every record commit to match
+                              the sanitized value (default unset; env BENCH_COMMIT)
   --build                     force `nix develop -c lake build perfBench` (env BENCH_BUILD=1)
   --list                      print the scenario/mode list and exit
   --help                      print this help and exit
@@ -302,6 +311,17 @@ is_positive_nat "$saturator_spins_arg" || bad_arg "--saturator-spins/BENCH_SATUR
 iterations=$((10#$iterations_arg))
 repeats=$((10#$repeats_arg))
 saturator_spins=$((10#$saturator_spins_arg))
+
+commit_set=0
+commit_expect=""
+if [[ -n "$commit_arg" ]]; then
+  commit_trim="$commit_arg"
+  commit_trim="${commit_trim#"${commit_trim%%[![:space:]]*}"}"
+  commit_trim="${commit_trim%"${commit_trim##*[![:space:]]}"}"
+  [[ -n "$commit_trim" ]] || bad_arg "--commit/BENCH_COMMIT must be nonempty"
+  commit_set=1
+  commit_expect="$(printf '%s' "$commit_trim" | tr '\r\n' '  ' | sed 's/|/\//g')"
+fi
 
 case "$latency_env" in
   0 | '') latency_flag=0 ;;
@@ -628,7 +648,7 @@ validate_record() {
   local exp_carriers="$6" exp_waiters="$7" exp_stage="$8" exp_sat="$9" exp_spins="${10}"
   printf '%s\n' "$record" | awk \
     -v es="$scenario" -v em="$mode" -v er="$repeat" -v en="$iterations" \
-    -v optkeys="$opt_keys" \
+    -v optkeys="$opt_keys" -v ecommit="$commit_expect" \
     -v ecarriers="$exp_carriers" -v ewaiters="$exp_waiters" -v estage="$exp_stage" \
     -v esat="$exp_sat" -v espins="$exp_spins" '
     BEGIN {
@@ -667,6 +687,9 @@ validate_record() {
       if (vals["mode"] != em) { bad = "mode mismatch"; exit }
       if (vals["repeat"] != er) { bad = "repeat mismatch"; exit }
       if (vals["iterations"] != en) { bad = "iterations mismatch"; exit }
+      if (ecommit != "" && vals["commit"] != ecommit) {
+        bad = "commit mismatch: got " vals["commit"] ", expected " ecommit; exit
+      }
       numeric[1]="protocol"; numeric[2]="repeat"; numeric[3]="iterations"; numeric[4]="wallNs"
       numeric[5]="nsPerOp"; numeric[6]="processWallMs"; numeric[7]="processCpuUserMs"
       numeric[8]="processCpuSysMs"; numeric[9]="processCpuMs"; numeric[10]="cores"
@@ -759,6 +782,9 @@ emit_invocation() {
   shift 9
   local extra_args=("$@")
   local args=(--scenario "$scenario" --mode "$mode" --iterations "$iterations" --repeat "$repeat")
+  if ((commit_set)); then
+    args+=(--commit "$commit_arg")
+  fi
   args+=("${extra_args[@]}")
   local existing_lib_path="${LD_LIBRARY_PATH:-}"
   local child_lib_path="$repo_root/.lake/build/lib"

@@ -222,7 +222,10 @@ perfBench --help
 - `--stage full|park|placement|wake` (default `full`) is accepted only for `wake-*`; explicit use
   elsewhere is exit 2.
 - `--latency` collects per-operation nanosecond samples and appends the latency percentile fields for
-  existing scenarios; the new scenarios always collect them.
+  existing scenarios; the new scenarios always collect them. `--commit`/`BENCH_COMMIT` is optional:
+  when set, the driver passes `--commit` to `perfBench` and rejects any record whose `commit` differs
+  from the sanitized value with exit 1; when unset the child argv and git-based commit detection are
+  unchanged.
 - `--list-scenarios` prints one line per scenario in canonical order:
 
   ```
@@ -275,6 +278,7 @@ Options and environment equivalents (CLI overrides the environment):
 | `--latency` | `BENCH_LATENCY=1` | off | pass `--latency` to existing scenarios (new scenarios always sample) |
 | `--perf-stat` | `BENCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit one `perfstat\|` sidecar line per invocation (best-effort; unavailability never fails the record run) |
 | `--perf-stat-out <path>` | `BENCH_PERF_STAT_OUT` | none | append `perfstat\|` lines to path instead of stderr |
+| `--commit <sha>` | `BENCH_COMMIT` | unset | pass `--commit <sha>` to `perfBench` and require every record `commit` to equal the sanitized value (mismatch exit 1) |
 | `--list` | — | — | print the scenario/mode list (same lines as `perfBench --list-scenarios`) and exit 0 |
 | `--help` | — | — | print driver usage and exit 0 |
 
@@ -341,16 +345,24 @@ the same required fields and key order.
 ## Per-stream dispatch and lifecycle records (`perfDispatch` / `bench/dispatch.sh`)
 
 `perfDispatch` (`LeanIn/Exe/PerfDispatch.lean`) is a `BENCH-RECORD` (`protocol=1`) producer for a
-non-HTTP per-stream request/reply service and per-stream lifecycle microbenchmarks. One invocation runs
-one scenario in mode `cps` and prints one `bench|...` line; `wallNs` covers the N exchanges or
-operations after setup (`nsPerOp = wallNs / iterations`), and every scenario collects one nanosecond
-sample per operation and reports nearest-rank `p50Ns`, `p99Ns` and `p999Ns`.
+non-HTTP per-stream request/reply service, per-stream lifecycle microbenchmarks, indicative handoff
+dispatch/matrix shapes and native-sync contention/parked/cancel/close shapes. One invocation runs
+one scenario in mode `cps` (or `async`/`cps` for `native-sync`) and prints one `bench|...` line;
+`wallNs` covers the N exchanges, operations or rounds after setup (`nsPerOp = wallNs / iterations`),
+and every scenario collects one nanosecond sample per operation/round and reports nearest-rank
+`p50Ns`, `p99Ns` and `p999Ns`.
 
 ```
-perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel>
-             --mode cps [--iterations N] [--repeat R] [--commit <sha>]
+perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel|handoff-dispatch|handoff-matrix|native-sync>
+             --mode <async|cps> [--iterations N] [--repeat R] [--commit <sha>]
              [--workers N] [--streams C] [--variant inline|shared|mailbox]
-             [--outcome-cell join|cell]
+             [--outcome-cell join|cell] [--arm spsc|mpsc|channel|home]
+             [--path public|ffi] [--capacity C] [--burst B]
+             [--wake scheduler|native-poll|external] [--tail none|close|drain|cancel]
+             [--route pinned-to-shared|shared-to-pinned|external]
+             [--handoff inline|shared|mailbox|spsc|mpsc] [--contention 0|1]
+             [--family channel|mutex|semaphore] [--case contention|parked|cancel|close]
+             [--waiters N]
 perfDispatch --list-scenarios
 perfDispatch --help
 ```
@@ -364,28 +376,183 @@ Canonical scenario order is the order of `--list-scenarios` and `bench/dispatch.
 | `lifecycle-rawcell` | `cps` | Per operation `Runtime.RawCell.new`, resolve, `Runtime.RawCell.await` and value check; `streams` splits N operations. | N RawCell new/resolve/await cycles |
 | `lifecycle-outcome` | `cps` | Per operation local single-assignment outcome cell new, publish, await and value check; `streams` splits N operations. | N outcome-cell new/publish/await cycles |
 | `lifecycle-spawn-cancel` | `cps` | Per operation `Task.Join.new` + `Task.Cancel.new` + `Task.Async.spawn` of a child parked on a never-resolved await with a `Task.Async.finally` counter, `Task.Task.cancel`, await settlement, cancelled-result requirement, and finalizer count exactly 1; `streams` splits N operations. | N spawn/cancel/settlement cycles |
+| `handoff-dispatch` | `cps` | Handoff dispatch across arms `spsc`, `mpsc`, `channel`, `home` and wake modes `scheduler`, `native-poll`, `external` on the public path plus single-thread `ffi` baselines for `spsc`/`mpsc`/`channel`; each burst operation offers and verifies `burst` items, with `none`, `close`, `drain` and `cancel` tails where supported. | N burst operations (`dispatched == completed == N * burst`) |
+| `handoff-matrix` | `cps` | Origin-to-destination handoff matrix on routes `pinned-to-shared` (`inline`, `shared`), `shared-to-pinned` (`mailbox`, `spsc`, `mpsc`) and `external` (`inline`, `spsc`, `mpsc`), with capacity/burst/contention/tail axes and verified values. | N burst operations (`dispatched == completed == N * burst`) |
+| `native-sync` | `async`, `cps` | Native sync core attribution shapes over families `channel`, `mutex`, `semaphore` and cases `contention`, `parked`, `cancel`, `close` with `waiters` competing/parked computations; public path only (`path=public`), compiled `async def` machines in `async` and hand-written `Task.EAsync` loops in `cps`. | N operations/rounds (`completed == samples == N`) |
 
 Each scenario verifies its `N` completions (`dispatched == completed == N` for `dispatch`,
 `completed == N` for lifecycle scenarios) and exits 1 on a shortfall or mismatch. Optional fields
 follow `loadAfter` in the exact order below; keys are unique, values contain no `|` or newline, and
-every optional value is decimal except `variant` and `outcomeCell`.
+every optional value is decimal except the documented token fields (`variant`, `outcomeCell`, and
+the new scenario token fields listed below).
 
 | scenario | optional fields after `loadAfter`, in exact order |
 | --- | --- |
 | `dispatch` | `workers`, `streams`, `variant`, `outcomeCell`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
 | `lifecycle-join`, `lifecycle-rawcell`, `lifecycle-outcome`, `lifecycle-spawn-cancel` | `workers`, `streams`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `handoff-dispatch` | `workers`, `streams`, `capacity`, `burst`, `arm`, `path`, `wakeMode`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `handoff-matrix` | `workers`, `streams`, `capacity`, `burst`, `route`, `handoff`, `contention`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `native-sync` | `family`, `path`, `case`, `waiters`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
 
-Token values: `variant` is `inline|shared|mailbox`; `outcomeCell` is `join|cell`; `dispatched ==
-completed == N` for `dispatch`; `completed == N` for lifecycle scenarios; `samples == N` and
-`p50Ns <= p99Ns <= p999Ns` use the same nearest-rank rule as `perfBench`.
+Token values: `variant` is `inline|shared|mailbox`; `outcomeCell` is `join|cell`; `arm` is
+`spsc|mpsc|channel|home`; `path` is `public|ffi|c-direct` (`public` from `perfDispatch`, `ffi` for the
+single-thread handoff baseline, `c-direct` from the helper); `wakeMode` is
+`scheduler|native-poll|external|none`; `tail` is `none|close|drain|cancel`; `route` is
+`pinned-to-shared|shared-to-pinned|external`; `handoff` is `inline|shared|mailbox|spsc|mpsc`;
+`family` is `channel|mutex|semaphore`; `case` is `contention|parked|cancel|close`; `contention` is
+`0|1`. `dispatched == completed == N` for `dispatch`; `dispatched == completed == N * burst` for
+`handoff-dispatch` and `handoff-matrix`; `completed == N` for lifecycle scenarios; `completed == N`
+and `samples == N` for `native-sync`; `samples == N` and `p50Ns <= p99Ns <= p999Ns` use the same
+nearest-rank rule as `perfBench`.
 
-Defaults and validation: `iterations=1000`, `repeat=1`, `workers=1` (`1..64`), `streams=1` (positive,
-`iterations >= streams`), `variant=inline`, `outcome-cell=join`. `--variant` and `--outcome-cell` are
-valid for `dispatch` only; an explicit value with a lifecycle scenario is exit 2. Only mode `cps` is
-supported. `--list-scenarios` prints `scenario|<name>|modes=cps|description=<text>` lines in canonical
-order, and `--help` prints usage. Exit codes: `0` record printed; `1` scenario runtime/verification
-failure; `2` bad argument, invalid knob, unsupported mode, unreadable host metadata or setup failure;
-no record is printed on exit 1 or 2.
+Defaults and validation: `iterations=1000`, `repeat=1`, `workers=1` (`1..64`; default 2 and
+`workers >= 2` required for `handoff-matrix`), `streams=1` (positive, `iterations >= streams`),
+`variant=inline`, `outcome-cell=join`, `arm=spsc`, `path=public`, `capacity=8` (`1..65536`; `spsc`
+requires a power of two), `burst=1` (`1..64`), `wake=scheduler`, `tail=none`, `route=pinned-to-shared`,
+`handoff=inline`, `contention=0`, `family=channel`, `case=parked`, `waiters=1` (`1..256`).
+`--variant` and `--outcome-cell` are valid for `dispatch` only; `--arm`, `--path` and `--wake` for
+`handoff-dispatch`; `--route`, `--handoff` and `--contention` for `handoff-matrix`; `--capacity`,
+`--burst` and `--tail` for `handoff-dispatch` and `handoff-matrix`; `--family`, `--case` and
+`--waiters` for `native-sync`; explicit use elsewhere is exit 2. `--path ffi` fixes `workers=1`,
+`streams=1` and `wakeMode=none`, rejects explicit `--wake`, and rejects arm `home`. `native-sync`
+rejects explicit `--workers`/`--streams`; `--case close` is valid only for family `channel`. Handoff
+and native-sync applicability and refusal matrices are listed below. Only mode `cps` is supported for
+existing and handoff scenarios; `async` is accepted only for `native-sync`. `--list-scenarios`
+prints `scenario|<name>|modes=<csv>|description=<text>` lines in canonical order, and `--help` prints
+usage. Exit codes: `0` record printed; `1` scenario runtime/verification failure; `2` bad argument,
+invalid knob, unsupported mode/pair, unreadable host metadata or setup failure; no record is printed
+on exit 1 or 2.
+
+### Handoff-dispatch axes, wake mappings and tails
+
+`handoff-dispatch` optional fields bind the selected knobs and observed counts: `workers`, `streams`,
+`capacity`, `burst`, `arm`, `path`, `wakeMode`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`,
+`p99Ns`, `p999Ns`, with `dispatched == completed == iterations * burst` and
+`samples == iterations`. Each stream splits the N burst operations; an operation offers and verifies
+`burst` items (FIFO per stream, exact values).
+
+| arm | scheduler (`SharedWake`) | native-poll (`SharedWake`) | external (`ExternalWorker`) | `ffi` (workers=1, streams=1, wakeMode=none) | tails |
+| --- | --- | --- | --- | --- | --- |
+| `spsc` | yes | yes | yes (explicit `deliverWake` pump) | yes | none, close, drain, cancel |
+| `mpsc` | yes | yes (`Mpsc.attachOwner` target) | yes (`Mpsc.attachOwner` target) | yes | none, close, drain |
+| `channel` | yes | yes (owner-route `Channel.recv`) | yes (`ExternalWorker.spawn` receiver task) | yes | none, close, drain |
+| `home` | yes (`ParkedLane.Home`) | N/A | N/A | N/A | none, close |
+
+Every other arm/wake/path pair exits 2 (or is filtered with a stderr note by `--scenario all` /
+multi-value driver selection, erroring only when nothing remains).
+
+Wake-mode mappings and limits:
+
+- `scheduler` (public path): `SharedWake.new e worker` + `attach` registers one live
+  `WakeRegistration` per stream with `routeKind = shared`; carriers start with
+  `Runtime.startCarriers`/`Runtime.runCarriers`. SPSC consumers arm and park; `tryOffer` publishes,
+  and the claimed doorbell kick is drained by `SpscConsumer.deliverWake` with the registration's
+  strict owner `target`, whose accepted prompt resumes the owner lane and takes via `tryTake`. MPSC
+  attaches the strict target with `Mpsc.attachOwner`, parks on `awaitOwner`, takes with
+  `takeDataBatch`, verifies items and calls `settleInFlight`; blocked producers use `Mpsc.offer`.
+  Channel uses `Channel.send`/`recv` on the owner lane with the recorded-owner route; drains use
+  `trySend` plus owner-lane `tryRecv`. Home attaches a `ParkedLane.Home` lane directly.
+- `native-poll` (public path): mirrors the lane-integration native shape: one shared worker per
+  selected stream, a staged `Runtime.Leaf.awaitSignal .sigterm false` task on each worker so
+  `Executor.observe` reports `parked=0` and the carrier loop polls, `Sched.Executor.setCarrierWake e
+  Runtime.wakeOwnerLoops`, and the same `SharedWake` registration target feeding the handoff
+  operations. Arm `home` is not supported (ParkedLane attached-lane setup is not a SharedWake
+  registration path). The observed parked/poll condition is setup evidence, not a timing assertion.
+- `external` (public path): `ExternalWorker.new` and `attachWake` provide one dedicated OS thread and
+  an external registration (`routeKind = external`, `ownerWorker? = none`, `matchesOwner = false`);
+  owner tasks are spawned with `ExternalWorker.spawn`. MPSC uses `Mpsc.attachOwner` with the external
+  registration target; SPSC uses the external target to drive an explicit `SpscConsumer.deliverWake`
+  pump on the external thread (the pump item runs on the external thread and takes/verifies the
+  item) — this is not an autonomous blocking SPSC consumer, because SPSC exposes no blocking wait.
+  Channel uses an `ExternalWorker.spawn` receiver task; no lane-handoff registration is involved for
+  channel dispatch. Producers briefly take the external worker's short mutex when enqueuing;
+  teardown closes the registration and calls `shutdownAndWait` outside the timed span. Arm `home`
+  is not supported.
+- `ffi` (single-thread baseline): `workers=1`, `streams=1`, `wakeMode=none`; the calling thread drives
+  the loop with no executor or carriers: SPSC uses `tryOffer`/`tryTake`, MPSC uses
+  `tryOffer`/`takeDataBatch`/`settleInFlight`, channel uses `trySend`/`tryRecv` with a no-op push.
+  When capacity is smaller than burst, full offers fall back to consuming one buffered item so every
+  burst item stays accounted for. Arm `home` is not defined and exits 2.
+- Tails: `none` reuses one open handoff per stream; `drain` reuses it and drains each operation
+  through the arm's drain (`SpscConsumer.drain`, `takeDataBatch`/`settleInFlight`, `tryRecv` until
+  empty); `close` constructs a fresh handoff outside each operation's sample, offers burst items,
+  cuts admission (`SpscProducer.close`, `Mpsc.sealData`/`sealControl` + `finish == settled`,
+  `Channel.close`, `Home.close` + `Lane.awaitExit == closed`) and accounts every accepted item;
+  `cancel` is SPSC only (fresh ring, `SpscProducer.cancel` first cut, `isCancelled == true`,
+  `SpscConsumer.drain`, phase `.closed`). Unsupported arm/tail pairs exit 2. External close/cancel
+  rows create and tear down a fresh `ExternalWorker` + registration outside each sample.
+
+### Handoff-matrix axes and applicability
+
+`handoff-matrix` optional fields are `workers`, `streams`, `capacity`, `burst`, `route`, `handoff`,
+`contention`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns`, with
+`workers >= 2`, `dispatched == completed == iterations * burst`, `samples == iterations` and
+`contention` in `0|1`. Route semantics: `pinned-to-shared` places the origin on worker 0's pinned lane
+and runs the handler inline or through `Runtime.spawnShared`; `shared-to-pinned` runs origin tasks on
+shared carriers and the destination on worker 0 (`ParkedLane.Home` for mailbox, `SharedWake`
+registration target for SPSC `deliverWake`/`Mpsc.attachOwner` for MPSC); `external` uses
+`ExternalWorker.new`/`attachWake`/`spawn` with `shutdownAndWait` outside the timed span (`inline`
+runs the handler on the dedicated external thread and verifies its thread id; `spsc` drives the
+explicit `deliverWake` pump on the external thread; `mpsc` uses `Mpsc.attachOwner` with the external
+registration target and an owner task spawned on the external worker). `shared` and `mailbox` are
+unsupported on `external` (no shared executor inject or ParkedLane attach path).
+
+| route | inline | shared | mailbox | spsc | mpsc |
+| --- | --- | --- | --- | --- | --- |
+| `pinned-to-shared` | yes | yes | N/A | N/A | N/A |
+| `shared-to-pinned` | N/A | N/A | yes | yes | yes |
+| `external` | yes | N/A | N/A | yes | yes |
+
+Tail applicability by handoff: `inline`/`shared` accept `none` only; `mailbox` accepts `none` and
+`close`; `spsc` accepts `none`, `close`, `drain`, `cancel`; `mpsc` accepts `none`, `close`, `drain`.
+Semantics match handoff-dispatch tails, including fresh handoff/worker outside each sample for
+`close`/`cancel` and external teardown outside the timed span. `contention=1` enqueues a bounded CPU
+spin (fixed 10000 iterations, no record field) on worker 0's pinned lane for the pinned/shared routes
+and on the external worker queue via `ExternalWorker.spawn` for the external route during each measured
+pass; every value is still verified. Unsupported route×handoff or handoff×tail pairs exit 2 (and are
+filtered with stderr notes under driver `all`/multi-value selections).
+
+### Native-sync public shapes, C-direct helper and attribution limits
+
+`native-sync` optional fields are `family`, `path`, `case`, `waiters`, `completed`, `samples`,
+`p50Ns`, `p99Ns`, `p999Ns`; `path=public` from `perfDispatch`, `completed == samples == iterations`,
+and `waiters` in `1..256`. `mode async` uses compiled `async def` machines with
+`LeanIn.Async.awaitOp` on `Task.Sync` operations; `mode cps` uses hand-written `Task.EAsync` loops.
+Public cases: `contention` partitions N operations across waiters on a capacity-1 channel, one-permit
+mutex, or one-permit semaphore; `parked` parks waiters on an empty channel `recv`, held mutex `lock`,
+or exhausted semaphore `acquire` and wakes them via `send`, `unlock`, or `release` (fresh primitive per
+round); `cancel` parks waiters under a cancellation token and cancels each via `Task.Task.cancel`,
+requiring cancelled settlement, exactly-once finalizer cleanup, and no accepted value/permit after
+cancellation; `close` is channel only, parks receivers and closes the channel, requiring every waiter
+to settle `.closed`. Explicit `--case close` with mutex/semaphore exits 2; `--workers`/`--streams`
+with native-sync exit 2.
+
+The standalone attribution helper is `tests/lane-benchmark/native-sync-direct.lean` (no lake target,
+not imported by production sources). It re-declares the private `np_sync_*` C symbols locally with
+local ABI mirrors matching constructor tags, never imports `LeanIn.Task.Sync`, and emits the same
+required BENCH-RECORD fields with `path=c-direct` and the same native-sync optional field order. It
+builds on demand in a temporary directory:
+
+```bash
+export TMP="$(mktemp -d)"
+nix develop -c lake build LeanIn:static netuv sync_core
+nix develop -c bash -c 'lake env lean --stdin -c "$TMP/native-sync-direct.c" < tests/lane-benchmark/native-sync-direct.lean'
+nix develop -c bash -c 'lake env leanc -o "$TMP/native-sync-direct" "$TMP/native-sync-direct.c" -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread'
+```
+
+Shape/attribution limits: the helper's C calls are synchronous at the C layer, so `--mode
+async|cps` is only a requested pairing label there; `contention` uses `waiters` stock `IO.asTask`
+Lean tasks with start/finish promises driving partitioned direct `try_send`/`try_recv` or
+`try_acquire`/`release`; `parked`/`cancel`/`close` use bare native `WaitNode`s parked through direct
+`lock` + `park_*_locked` + `unlock` (no attached Lean `Waiter` descriptors), cancelled with direct
+`cancel_node` under the core lock (which returns none), woken by direct send/recv or permit release,
+and destroyed; channel `close` requires an empty waiter list. The helper exits 0 with one record, 1 on
+verification failure, 2 on bad argument/unsupported pair/setup failure, and prints no record on a
+nonzero exit. Attribution is represented by paired `path=public` and `path=c-direct` rows under
+identical knobs; no ratio between them is asserted. In compiled `async` mode the `cancel` case
+cancels the spawned task machine (settled cancelled with exactly-once finalizer cleanup) over a fresh
+per-round primitive; the native waiter retired with that primitive is not observed as a permit/value
+acquired after cancellation.
 
 ### Driver `bench/dispatch.sh`
 
@@ -400,7 +567,7 @@ Options and environment equivalents (CLI overrides the environment):
 | option | env | default | meaning |
 | --- | --- | --- | --- |
 | `--scenario <name\|all>` | `BENCH_DISPATCH_SCENARIO` | `all` | scenario selection, run in canonical order |
-| `--mode <cps>` | `BENCH_DISPATCH_MODE` | `cps` | mode passed to the executable (only `cps`) |
+| `--mode <async\|cps>` | `BENCH_DISPATCH_MODE` | `cps` | mode passed to the executable; `async` applies to `native-sync` only |
 | `--iterations <N>` | `BENCH_DISPATCH_ITERATIONS` | `1000` | iterations per invocation (positive) |
 | `--repeats <N>` | `BENCH_DISPATCH_REPEATS` | `1` | repeated invocations per selection, labelled `repeat=1..N` |
 | `--pin-cpus <csv\|first\|none>` | `BENCH_DISPATCH_PIN_CPUS` | `first` | CPU affinity for each invocation |
@@ -410,6 +577,20 @@ Options and environment equivalents (CLI overrides the environment):
 | `--streams <csv\|default>` | `BENCH_DISPATCH_STREAMS` | `default` (1) | stream counts, positive and `<= --iterations` |
 | `--variant <inline\|shared\|mailbox\|all>` | `BENCH_DISPATCH_VARIANT` | `all` | dispatch variant selection (dispatch only) |
 | `--outcome-cell <join\|cell\|all>` | `BENCH_DISPATCH_OUTCOME_CELL` | `all` | outcome-cell selection (dispatch only) |
+| `--commit <sha>` | `BENCH_DISPATCH_COMMIT` | unset | pass `--commit` to the executable/helper and require every record `commit` to equal the sanitized value (mismatch exit 1) |
+| `--capacity <csv\|default>` | `BENCH_DISPATCH_CAPACITY` | `default` (8) | handoff-dispatch/handoff-matrix capacities, `1..65536` (`spsc` power of two) |
+| `--burst <csv\|default>` | `BENCH_DISPATCH_BURST` | `default` (1) | handoff-dispatch/handoff-matrix bursts, `1..64` |
+| `--arm <csv\|all>` | `BENCH_DISPATCH_ARM` | `all` | handoff-dispatch arms `spsc,mpsc,channel,home` |
+| `--lane-path <public\|ffi\|all>` | `BENCH_DISPATCH_LANE_PATH` | `public` | handoff-dispatch path; `ffi` requires workers=1, streams=1 and wake none; `all` runs public selections then ffi at 1/1/none |
+| `--wake <csv\|all>` | `BENCH_DISPATCH_WAKE` | `scheduler` | handoff-dispatch wake modes `scheduler,native-poll,external` (`all` selects all three) |
+| `--route <csv\|all>` | `BENCH_DISPATCH_ROUTE` | `all` | handoff-matrix routes `pinned-to-shared,shared-to-pinned,external` |
+| `--handoff <csv\|all>` | `BENCH_DISPATCH_HANDOFF` | `all` | handoff-matrix handoffs `inline,shared,mailbox,spsc,mpsc` |
+| `--contention <csv>` | `BENCH_DISPATCH_CONTENTION` | `off` | handoff-matrix contention values `off,on` (each csv value passes `--contention 0` or `1`) |
+| `--tail <csv\|default>` | `BENCH_DISPATCH_TAIL` | `default` (none) | handoff-dispatch/matrix tails `none,close,drain,cancel` |
+| `--family <csv\|all>` | `BENCH_DISPATCH_FAMILY` | `channel` | native-sync families `channel,mutex,semaphore` |
+| `--case <csv\|all>` | `BENCH_DISPATCH_CASE` | `parked` | native-sync cases `contention,parked,cancel,close` |
+| `--waiters <csv>` | `BENCH_DISPATCH_WAITERS` | `1` | native-sync waiters `1..256` |
+| `--native-path <public\|c-direct\|both>` | `BENCH_DISPATCH_NATIVE_PATH` | `public` | native-sync rows: public executable, c-direct helper, or both (comma list `public,c-direct` accepted) |
 | `--perf-stat` | `BENCH_DISPATCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit `perfstat\|` sidecar lines |
 | `--perf-stat-out <path>` | `BENCH_DISPATCH_PERF_STAT_OUT` | none | append `perfstat\|` sidecar lines to path instead of stderr |
 | `--list` | — | — | print the scenario list (same lines as `perfDispatch --list-scenarios`) and exit 0 |
@@ -417,26 +598,55 @@ Options and environment equivalents (CLI overrides the environment):
 
 Selection order: scenarios in canonical order; for `dispatch`, variants `inline`, `shared`,
 `mailbox`, outcome cells `join`, `cell`, worker counts, stream counts, then repeats `1..N` inside; for
-lifecycle scenarios, worker counts, stream counts, then repeats `1..N` inside. The driver validates
-every argument and knob before running: `--workers` values in `1..64`, `--streams` positive and no
-greater than `--iterations`, known scenario, `cps` mode, and that `--variant`/`--outcome-cell` are only
-set when a dispatch scenario is selected. With `--binary` missing or not executable, or `--build`
-set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the binary must
-exist and be executable afterwards. The driver prepends `<repo-root>/.lake/build/lib` to
-`LD_LIBRARY_PATH` for every child (preserving any existing value and leaving the caller's environment
-unchanged). Only `bench|...` records and `--list`/`--help` text go to stdout; build output, skip
-diagnostics and diagnostics go to stderr.
+lifecycle scenarios, worker counts, stream counts, then repeats `1..N` inside; for `handoff-dispatch`,
+arms, lane paths (public selections first, then ffi at 1/1/none), capacities, bursts, wake modes,
+tails, workers, streams, then repeats; for `handoff-matrix`, routes, handoffs, capacities, bursts,
+contention, tails, workers, streams, then repeats; for `native-sync`, families, cases, waiters,
+repeats with public then c-direct per selection. The driver validates every argument and knob before
+running: `--workers` values in `1..64` (`handoff-matrix` default 2 and requires `>= 2`; explicit `<2`
+with `handoff-matrix` is exit 2; under `all` lower values are skipped for `handoff-matrix` with a
+stderr note), `--streams` positive and `<= --iterations`, known scenario, `cps` mode except `async`
+for `native-sync` only, and scenario scoping for every new axis (explicit use with a non-supporting
+scenario is exit 2; under `--scenario all` the axis applies only to supporting scenarios and
+unsupported pairs/values are filtered with stderr notes, erroring only when nothing remains).
+`--lane-path ffi` requires selected workers/streams exactly 1 and rejects explicit `--wake`;
+`native-sync` rejects explicit `--workers`/`--streams`. With `--binary` missing or not executable, or
+`--build` set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the
+binary must exist and be executable afterwards. For native-sync c-direct rows the driver builds
+`tests/lane-benchmark/native-sync-direct.lean` once into its temporary directory (`mktemp -d`, removed
+on exit) with `lake build LeanIn:static netuv sync_core`, `lake env lean --stdin -c`, and `lake env
+leanc ... -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread`; helper build output
+goes to stderr and a build/setup failure exits 2. The driver prepends `<repo-root>/.lake/build/lib`
+to `LD_LIBRARY_PATH` for every child (preserving any existing value and leaving the caller's
+environment unchanged) and applies the same pinning and optional perf-stat wrapper to the helper.
+Only `bench|...` records and `--list`/`--help` text go to stdout; build output, skip diagnostics and
+diagnostics go to stderr. `--commit`/`BENCH_DISPATCH_COMMIT` is optional: when set, the driver passes
+`--commit` to the executable and helper and requires every record `commit` to equal the sanitized
+value (mismatch exit 1); when unset existing child argv and git-based commit detection are unchanged.
 
 Record validation: each invocation must exit 0, print exactly one line, and satisfy the required
 `bench|...` grammar, required-key order, uniqueness and value consistency (`protocol=1`, matching
-scenario, mode, repeat and iterations, numeric required fields), and the exact scenario optional keys
-in their documented order with values matching the selected knobs: for `dispatch`, `workers`,
-`streams`, `variant`, `outcomeCell`, `dispatched == completed == iterations`, `samples == iterations`
-and ordered percentiles; for lifecycle scenarios, `workers`, `streams`, `completed == iterations`,
-`samples == iterations` and ordered percentiles. Any mismatch or nonzero child status is exit 1.
-`--perf-stat` applies the shared sidecar grammar below. Exit codes: `0` every expected record was
-produced and validated; `1` an executable invocation failed, or a record was missing, extra or
-malformed; `2` bad argument, invalid knob, build failure or pinning setup failure.
+scenario, mode, repeat and iterations, numeric required fields, and commit when `--commit` is set),
+and the exact scenario optional keys in their documented order with values matching the selected
+knobs and enum vocabularies: for `dispatch`, `workers`, `streams`, `variant`, `outcomeCell`,
+`dispatched == completed == iterations`, `samples == iterations` and ordered percentiles; for
+lifecycle scenarios, `workers`, `streams`, `completed == iterations`, `samples == iterations` and
+ordered percentiles; for `handoff-dispatch`, `workers`, `streams`, `capacity`, `burst`, `arm`,
+`path`, `wakeMode`, `tail`, `dispatched == completed == iterations * burst`, `samples == iterations`
+and ordered percentiles; for `handoff-matrix`, `workers`, `streams`, `capacity`, `burst`, `route`,
+`handoff`, `contention`, `tail`, `dispatched == completed == iterations * burst`, `samples ==
+iterations` and ordered percentiles; for `native-sync`, `family`, `path` (`public` or `c-direct`),
+`case`, `waiters`, `completed == iterations`, `samples == iterations` and ordered percentiles.
+Every failure class (missing/extra/reordered/duplicate key, empty value, non-numeric numeric or
+percentile field, enum token mismatch, knob/count/percentile mismatch) exits 1 with a stderr
+diagnostic naming the scenario, mode, repeat and key defect; no validator checks duration
+magnitudes. `--perf-stat` applies the shared sidecar grammar below. Exit codes: `0` every expected
+record was produced and validated; `1` an executable invocation failed, or a record was missing,
+extra or malformed; `2` bad argument, invalid knob, build/helper build failure or pinning setup
+failure.
+
+Records are printed, compared and reported with device, load and commit; no duration, percentile or
+ratio threshold is asserted anywhere in this protocol or its drivers.
 
 ## `perfstat|` sidecar
 
