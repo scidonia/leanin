@@ -15,6 +15,10 @@
 # installed on that loop's wheel, and one in-process local loopback peer. The shell parses the caller's
 # single structured record and owns the assertions.
 #
+# PR-g is a literal docs detector over docs/interface.md, docs/async-guide.md and
+# docs/design/12-machine-spec.md; it needs no Lean build or driver and checks the affirmative control
+# anchors before the required new rows/notes and retained anchors.
+#
 # Exit: 0 when the scenario's record holds; 1 when the scenario's own Then fails; 2 on a setup error (build,
 # compile, link, run, watchdog, missing/repeated/malformed record or field).
 
@@ -31,9 +35,9 @@ readonly watchdog="${LEANIN_PINNED_RECV_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_PINNED_RECV_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  PR-a | PR-b | PR-c | PR-d | PR-e | PR-f) ;;
+  PR-a | PR-b | PR-c | PR-d | PR-e | PR-f | PR-g) ;;
   *)
-    printf 'setup error: usage: %s PR-a|PR-b|PR-c|PR-d|PR-e|PR-f\n' "$0" >&2
+    printf 'setup error: usage: %s PR-a|PR-b|PR-c|PR-d|PR-e|PR-f|PR-g\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -73,6 +77,214 @@ is_nat() {
     *) return 0 ;;
   esac
 }
+
+# --- PR-g: literal docs detector over the three tracked reader-facing pages ---
+pr_g_bit() {
+  if grep -Fq -- "$2" "$1"; then printf 1; else printf 0; fi
+}
+
+pr_g_exact_bit() {
+  if grep -Fxq -- "$2" "$1"; then printf 1; else printf 0; fi
+}
+
+pr_g_spec_row_bit() {
+  if awk '
+    index($0, "| Controlled pinned receive (`PinnedConn.recvWith?`) |") == 1 {
+      line = $0
+      n = gsub(/\|/, "|", line)
+      if (n == 7 && substr($0, length($0), 1) == "|") found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$1"; then
+    printf 1
+  else
+    printf 0
+  fi
+}
+
+pr_g_detect() {
+  local iface="docs/interface.md"
+  local async="docs/async-guide.md"
+  local spec="docs/design/12-machine-spec.md"
+  local ctlIfacePinnedRow ctlAsyncPinnedBody ctlSpecOpRouteRow
+  # Pass 1: affirmative controls over existing anchors, evaluated before any new literal.
+  ctlIfacePinnedRow="$(pr_g_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recv?` | pinned |')"
+  ctlAsyncPinnedBody="$(pr_g_bit "$async" '**Pinned-body machines.**')"
+  ctlSpecOpRouteRow="$(pr_g_bit "$spec" '| Op-route await |')"
+  # Pass 2: required new rows/notes and retained anchors.
+  local ifaceRecvWithRow ifaceStallWithdrawableRow ifaceNoteHeading ifaceNoteMachineOp \
+    ifaceNoteControls ifaceNoteResultShape ifaceNoteCancelled ifaceNoteClosed ifaceNoteIo \
+    ifaceNoteWithdrawalLimit ifaceNoteNativeLimit ifaceRetainedReceiveOps \
+    ifaceRetainedRecvRow ifaceRetainedTimeoutRow ifaceRetainedAfterRow \
+    ifaceRetainedRecvOtherRow ifaceRetainedStreamNote
+  ifaceRecvWithRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |')"
+  ifaceStallWithdrawableRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.Io.recvStallWithdrawable` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |')"
+  ifaceNoteHeading="$(pr_g_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**')"
+  ifaceNoteMachineOp="$(pr_g_bit "$iface" 'is a machine-op through `Machine.awaitOp push`/`Task.Async.await`')"
+  ifaceNoteControls="$(pr_g_bit "$iface" 'Its per-call controls are `size : UInt64` (default 65536), an optional `deadline : Option Std.Time.Millisecond.Offset` and an optional caller-owned `stop : Option (Task.Task Unit)`.')"
+  ifaceNoteResultShape="$(pr_g_bit "$iface" 'The result value is Option-shaped directly: `some (some bytes)` is data, including a short read (one read per call, no hidden retry or accumulation); `some none` is clean end of stream; outer `none` is per-call deadline or stall expiry.')"
+  ifaceNoteCancelled="$(pr_g_bit "$iface" 'The typed `LeanIn.Net.Error` channel preserves `.cancelled` when the caller stop fires')"
+  ifaceNoteClosed="$(pr_g_bit "$iface" '`.closed` when this operation arbitrates')"
+  ifaceNoteIo="$(pr_g_bit "$iface" '`.io` for a raw read or loop failure with its carrier description')"
+  ifaceNoteWithdrawalLimit="$(pr_g_bit "$iface" '**Withdrawal limit:** an accepted native libuv read cannot be recalled')"
+  ifaceNoteNativeLimit="$(pr_g_bit "$iface" 'the later native completion is consumed into a discarded outcome.')"
+  ifaceRetainedReceiveOps="$(pr_g_bit "$iface" 'Existing pinned receive operations — `PinnedConn.recv?`, `recvTimeout`, `recvTimeoutAfterSubmit` and the other pinned monad receives — remain pinned monad APIs with their signatures unchanged.')"
+  ifaceRetainedRecvRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recv?` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |')"
+  ifaceRetainedTimeoutRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvTimeout` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |')"
+  ifaceRetainedAfterRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvTimeoutAfterSubmit` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |')"
+  ifaceRetainedRecvOtherRow="$(pr_g_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recv` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |')"
+  ifaceRetainedStreamNote="$(pr_g_bit "$iface" '**A pinned connection exposes a stream record that generic readers compose over.**')"
+  local asyncControlledHeading asyncRecvWithName asyncRouteLowering asyncControls \
+    asyncOptionResult asyncTypedCancelled asyncTypedClosed asyncTypedClosedOwner asyncTypedIo \
+    asyncWithdrawalLimit asyncRetainedPinnedBody asyncRetainedLowering asyncRetainedCloseText
+  asyncControlledHeading="$(pr_g_bit "$async" '**Controlled pinned receive through the op route.**')"
+  asyncRecvWithName="$(pr_g_bit "$async" 'PinnedConn.recvWith?')"
+  asyncRouteLowering="$(pr_g_bit "$async" 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change')"
+  asyncControls="$(pr_g_bit "$async" '`controls : PinnedRecvControls` carries the request `size`, an optional per-call `deadline` and an optional caller-owned `Task.Task Unit` stop handle.')"
+  asyncOptionResult="$(pr_g_bit "$async" '`some (some bytes)` is data (short reads included, one read per call), `some none` is clean EOF')"
+  asyncTypedCancelled="$(pr_g_bit "$async" 'the typed channel preserves `.error .cancelled`')"
+  asyncTypedClosed="$(pr_g_bit "$async" '`.error .closed`')"
+  asyncTypedClosedOwner="$(pr_g_bit "$async" 'own owner-close arbitration')"
+  asyncTypedIo="$(pr_g_bit "$async" '`.error (.io ...)` (raw read/loop failure or foreign-lane refusal)')"
+  asyncWithdrawalLimit="$(pr_g_bit "$async" 'a native libuv read already accepted by a loop cannot be recalled, so a later native completion is consumed into a discarded outcome and is inert.')"
+  asyncRetainedPinnedBody="$(pr_g_bit "$async" '**Pinned-body machines.**')"
+  asyncRetainedLowering="$(pr_g_bit "$async" 'its lowering is pinned-only')"
+  asyncRetainedCloseText="$(pr_g_bit "$async" 'A refused registration settles the awaiting body once inline through its abort destination with the stable closed error')"
+  local specControlledRow specControlledRowStructure specStatusHeading specNoNewChannel \
+    specPinnedLoweringUnchanged specDeadlineMapping specStopClose specRouteAbort \
+    specRetainedOpRouteRow specChannelMatrix specChannelMatrixRow specChannelMatrixExclusion
+  specControlledRow="$(pr_g_bit "$spec" '| Controlled pinned receive (`PinnedConn.recvWith?`) |')"
+  specControlledRowStructure="$(pr_g_spec_row_bit "$spec")"
+  specStatusHeading="$(pr_g_bit "$spec" '**Controlled pinned receive machine-op status.**')"
+  specNoNewChannel="$(pr_g_bit "$spec" 'adds no channel or compiler form')"
+  specPinnedLoweringUnchanged="$(pr_g_bit "$spec" 'with the pinned-body `route.awaitOp` lowering unchanged')"
+  specDeadlineMapping="$(pr_g_bit "$spec" 'maps to outer `none` on both the swept (`clock.swept = true`, `Io.recvStallWithdrawable`) and scheduled (`clock.swept = false`) branches with `deadline = none` arming no timer')"
+  specStopClose="$(pr_g_bit "$spec" '`Task.Task.cancel`/`Task.Cancel.cancel` token drain or direct stop-cell `Join.resolveFirst`) maps to `.cancelled`, its own owner-close arbitration to `.closed`')"
+  specRouteAbort="$(pr_g_bit "$spec" 'the compiled pinned-body `route.awaitOp` closed abort (MA8, MA10, MA11) is preserved')"
+  specRetainedOpRouteRow="$(pr_g_bit "$spec" '| Op-route await |')"
+  specChannelMatrix="$(pr_g_bit "$spec" '**Channel matrix — status of the seven cases.**')"
+  specChannelMatrixRow="$(pr_g_bit "$spec" '| Ordinary raise | pinned')"
+  specChannelMatrixExclusion="$(pr_g_bit "$spec" '| Raw IO step throws | **documented exclusion retained (not covered)**')"
+  printf 'record:pinnedRecv|case=PR-g|ctlIfacePinnedRow=%s|ctlAsyncPinnedBody=%s|ctlSpecOpRouteRow=%s|ifaceRecvWithRow=%s|ifaceStallWithdrawableRow=%s|ifaceNoteHeading=%s|ifaceNoteMachineOp=%s|ifaceNoteControls=%s|ifaceNoteResultShape=%s|ifaceNoteCancelled=%s|ifaceNoteClosed=%s|ifaceNoteIo=%s|ifaceNoteWithdrawalLimit=%s|ifaceNoteNativeLimit=%s|ifaceRetainedReceiveOps=%s|ifaceRetainedRecvRow=%s|ifaceRetainedTimeoutRow=%s|ifaceRetainedAfterRow=%s|ifaceRetainedRecvOtherRow=%s|ifaceRetainedStreamNote=%s|asyncControlledHeading=%s|asyncRecvWithName=%s|asyncRouteLowering=%s|asyncControls=%s|asyncOptionResult=%s|asyncTypedCancelled=%s|asyncTypedClosed=%s|asyncTypedClosedOwner=%s|asyncTypedIo=%s|asyncWithdrawalLimit=%s|asyncRetainedPinnedBody=%s|asyncRetainedLowering=%s|asyncRetainedCloseText=%s|specControlledRow=%s|specControlledRowStructure=%s|specStatusHeading=%s|specNoNewChannel=%s|specPinnedLoweringUnchanged=%s|specDeadlineMapping=%s|specStopClose=%s|specRouteAbort=%s|specRetainedOpRouteRow=%s|specChannelMatrix=%s|specChannelMatrixRow=%s|specChannelMatrixExclusion=%s|done=1\n' \
+    "$ctlIfacePinnedRow" "$ctlAsyncPinnedBody" "$ctlSpecOpRouteRow" \
+    "$ifaceRecvWithRow" "$ifaceStallWithdrawableRow" "$ifaceNoteHeading" "$ifaceNoteMachineOp" \
+    "$ifaceNoteControls" "$ifaceNoteResultShape" "$ifaceNoteCancelled" "$ifaceNoteClosed" \
+    "$ifaceNoteIo" "$ifaceNoteWithdrawalLimit" "$ifaceNoteNativeLimit" \
+    "$ifaceRetainedReceiveOps" "$ifaceRetainedRecvRow" "$ifaceRetainedTimeoutRow" \
+    "$ifaceRetainedAfterRow" "$ifaceRetainedRecvOtherRow" "$ifaceRetainedStreamNote" \
+    "$asyncControlledHeading" "$asyncRecvWithName" "$asyncRouteLowering" "$asyncControls" \
+    "$asyncOptionResult" "$asyncTypedCancelled" "$asyncTypedClosed" "$asyncTypedClosedOwner" \
+    "$asyncTypedIo" "$asyncWithdrawalLimit" "$asyncRetainedPinnedBody" "$asyncRetainedLowering" \
+    "$asyncRetainedCloseText" "$specControlledRow" "$specControlledRowStructure" \
+    "$specStatusHeading" "$specNoNewChannel" "$specPinnedLoweringUnchanged" \
+    "$specDeadlineMapping" "$specStopClose" "$specRouteAbort" "$specRetainedOpRouteRow" \
+    "$specChannelMatrix" "$specChannelMatrixRow" "$specChannelMatrixExclusion"
+}
+
+load_pr_g_record() {
+  local expected_keys=(
+    ctlIfacePinnedRow ctlAsyncPinnedBody ctlSpecOpRouteRow
+    ifaceRecvWithRow ifaceStallWithdrawableRow ifaceNoteHeading ifaceNoteMachineOp
+    ifaceNoteControls ifaceNoteResultShape ifaceNoteCancelled ifaceNoteClosed ifaceNoteIo
+    ifaceNoteWithdrawalLimit ifaceNoteNativeLimit ifaceRetainedReceiveOps
+    ifaceRetainedRecvRow ifaceRetainedTimeoutRow ifaceRetainedAfterRow
+    ifaceRetainedRecvOtherRow ifaceRetainedStreamNote
+    asyncControlledHeading asyncRecvWithName asyncRouteLowering asyncControls
+    asyncOptionResult asyncTypedCancelled asyncTypedClosed asyncTypedClosedOwner asyncTypedIo
+    asyncWithdrawalLimit asyncRetainedPinnedBody asyncRetainedLowering asyncRetainedCloseText
+    specControlledRow specControlledRowStructure specStatusHeading specNoNewChannel
+    specPinnedLoweringUnchanged specDeadlineMapping specStopClose specRouteAbort
+    specRetainedOpRouteRow specChannelMatrix specChannelMatrixRow specChannelMatrixExclusion
+    done
+  )
+  local tokens=() i key tok
+  IFS='|' read -r -a tokens <<<"$record"
+  [ "${tokens[0]:-}" = "record:pinnedRecv" ] ||
+    setup_error "PR-g record does not begin with record:pinnedRecv" "record=[$record]"
+  [ "${tokens[1]:-}" = "case=PR-g" ] ||
+    setup_error "PR-g record does not carry case=PR-g" "record=[$record]"
+  [ "${#tokens[@]}" -eq "$((2 + ${#expected_keys[@]}))" ] ||
+    setup_error "PR-g record has ${#tokens[@]} members, expected $((2 + ${#expected_keys[@]}))" "record=[$record]"
+  for i in "${!expected_keys[@]}"; do
+    key="${expected_keys[$i]}"
+    tok="${tokens[$((i + 2))]}"
+    case "$tok" in
+      "$key=0" | "$key=1") ;;
+      *) setup_error "PR-g record member $((i + 2)) is not a $key field carrying 0 or 1" "record=[$record]" ;;
+    esac
+  done
+}
+
+assert_pr_g() {
+  local iface="docs/interface.md"
+  local async="docs/async-guide.md"
+  local spec="docs/design/12-machine-spec.md"
+  [ -f "$iface" ] || setup_error "docs/interface.md is absent"
+  [ -f "$async" ] || setup_error "docs/async-guide.md is absent"
+  [ -f "$spec" ] || setup_error "docs/design/12-machine-spec.md is absent"
+  record="$(pr_g_detect)"
+  load_pr_g_record
+  # Affirmative control fields first; the same literal detector must find the existing anchors.
+  assert_eq ctlIfacePinnedRow 1 "docs/interface.md does not contain the existing | LeanIn.Runtime.PinnedConn.recv? | pinned | row"
+  assert_eq ctlAsyncPinnedBody 1 "docs/async-guide.md does not contain the existing **Pinned-body machines.** note"
+  assert_eq ctlSpecOpRouteRow 1 "docs/design/12-machine-spec.md does not contain the existing | Op-route await | row"
+  # docs/interface.md required rows, localized note and retained rows.
+  assert_eq ifaceRecvWithRow 1 "docs/interface.md is missing the exact PinnedConn.recvWith? machine-op row"
+  assert_eq ifaceStallWithdrawableRow 1 "docs/interface.md is missing the exact Io.recvStallWithdrawable cps-only row"
+  assert_eq ifaceNoteHeading 1 "docs/interface.md is missing the localized pinned-connection note heading"
+  assert_eq ifaceNoteMachineOp 1 "docs/interface.md note does not record the machine-op awaitability"
+  assert_eq ifaceNoteControls 1 "docs/interface.md note does not record the size/deadline/stop controls"
+  assert_eq ifaceNoteResultShape 1 "docs/interface.md note does not record the Option-shaped result typing"
+  assert_eq ifaceNoteCancelled 1 "docs/interface.md note does not record the typed .cancelled error"
+  assert_eq ifaceNoteClosed 1 "docs/interface.md note does not record the typed .closed error"
+  assert_eq ifaceNoteIo 1 "docs/interface.md note does not record the typed .io error with its carrier description"
+  assert_eq ifaceNoteWithdrawalLimit 1 "docs/interface.md note does not record the withdrawal native-read limit"
+  assert_eq ifaceNoteNativeLimit 1 "docs/interface.md note does not record the discarded-outcome limit"
+  assert_eq ifaceRetainedReceiveOps 1 "docs/interface.md does not retain the existing pinned receive operations statement"
+  assert_eq ifaceRetainedRecvRow 1 "docs/interface.md changed or lost the retained PinnedConn.recv? pinned row"
+  assert_eq ifaceRetainedTimeoutRow 1 "docs/interface.md changed or lost the retained PinnedConn.recvTimeout pinned row"
+  assert_eq ifaceRetainedAfterRow 1 "docs/interface.md changed or lost the retained PinnedConn.recvTimeoutAfterSubmit pinned row"
+  assert_eq ifaceRetainedRecvOtherRow 1 "docs/interface.md changed or lost another retained pinned operation row (PinnedConn.recv)"
+  assert_eq ifaceRetainedStreamNote 1 "docs/interface.md lost the retained PinnedConn stream note"
+  # docs/async-guide.md required note and retained pinned-body text.
+  assert_eq asyncControlledHeading 1 "docs/async-guide.md is missing the Controlled pinned receive through the op route. note"
+  assert_eq asyncRecvWithName 1 "docs/async-guide.md note does not name PinnedConn.recvWith?"
+  assert_eq asyncRouteLowering 1 "docs/async-guide.md note does not record the route.awaitOp lowering with no compiler/classifier change"
+  assert_eq asyncControls 1 "docs/async-guide.md note does not record PinnedRecvControls size/deadline/stop"
+  assert_eq asyncOptionResult 1 "docs/async-guide.md note does not record the Option-shaped data/EOF result"
+  assert_eq asyncTypedCancelled 1 "docs/async-guide.md note does not record the typed .cancelled error"
+  assert_eq asyncTypedClosed 1 "docs/async-guide.md note does not record the typed .closed error"
+  assert_eq asyncTypedClosedOwner 1 "docs/async-guide.md note does not record the operation's owner-close arbitration"
+  assert_eq asyncTypedIo 1 "docs/async-guide.md note does not record the typed .io error"
+  assert_eq asyncWithdrawalLimit 1 "docs/async-guide.md note does not record the withdrawal/native-read limit"
+  assert_eq asyncRetainedPinnedBody 1 "docs/async-guide.md lost the retained **Pinned-body machines.** note"
+  assert_eq asyncRetainedLowering 1 "docs/async-guide.md lost the retained pinned-only lowering text"
+  assert_eq asyncRetainedCloseText 1 "docs/async-guide.md lost the retained refused-registration closed-error text"
+  # docs/design/12-machine-spec.md required row/status and retained matrix.
+  assert_eq specControlledRow 1 "docs/design/12-machine-spec.md is missing the controlled pinned receive await-entry row"
+  assert_eq specControlledRowStructure 1 "docs/design/12-machine-spec.md controlled pinned receive row is not a structured six-column table row"
+  assert_eq specStatusHeading 1 "docs/design/12-machine-spec.md is missing the controlled pinned receive machine-op status note"
+  assert_eq specNoNewChannel 1 "docs/design/12-machine-spec.md status does not record that no channel or compiler form is added"
+  assert_eq specPinnedLoweringUnchanged 1 "docs/design/12-machine-spec.md status does not record the pinned-body route.awaitOp lowering unchanged"
+  assert_eq specDeadlineMapping 1 "docs/design/12-machine-spec.md status does not record the swept/scheduled outer-none mapping and no-timer deadline=none"
+  assert_eq specStopClose 1 "docs/design/12-machine-spec.md status does not record caller stop and owner-close mapping"
+  assert_eq specRouteAbort 1 "docs/design/12-machine-spec.md status does not record the preserved compiled route closed abort"
+  assert_eq specRetainedOpRouteRow 1 "docs/design/12-machine-spec.md lost the retained | Op-route await | row"
+  assert_eq specChannelMatrix 1 "docs/design/12-machine-spec.md lost the retained channel matrix heading"
+  assert_eq specChannelMatrixRow 1 "docs/design/12-machine-spec.md lost a retained channel matrix row"
+  assert_eq specChannelMatrixExclusion 1 "docs/design/12-machine-spec.md lost the retained raw IO step exclusion row"
+  assert_eq done 1 "the PR-g detector record did not complete"
+  printf 'pinned-recv-contract|PR-g|controls=%s,%s,%s|interface=%s,%s|async=%s|machine-spec=%s,%s|ok=1\n' \
+    "$(field "$record" ctlIfacePinnedRow)" "$(field "$record" ctlAsyncPinnedBody)" \
+    "$(field "$record" ctlSpecOpRouteRow)" "$(field "$record" ifaceRecvWithRow)" \
+    "$(field "$record" ifaceStallWithdrawableRow)" "$(field "$record" asyncControlledHeading)" \
+    "$(field "$record" specControlledRow)" "$(field "$record" specStatusHeading)"
+}
+
+if [ "$scenario" = "PR-g" ]; then
+  assert_pr_g
+  exit $?
+fi
 
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"

@@ -143,6 +143,37 @@ The nominated pre-S2 base is the S1 commit `94604e0` (`94604e0f4e917640f3ebd6f06
 
 **Mock/fake shape.** Local loopback silent peer, harness clock, explicit completion barriers; no live clock or external network. Retained checks use their existing public fixtures; no private access.
 
+## S3 docs scenario PR-g
+
+The S3 scenario exercises the reader-facing documentation itself. It is a literal docs detector invoked by the shell fixture over the three tracked public pages; no Lean caller, loop, clock or network is involved, and no row or paragraph is asserted byte-for-byte beyond the named required rows, headings and claim phrases.
+
+### PR-g — documentation records the controlled machine-awaitable receive and retained pinned operations
+
+**Actor.** A reader of the repository's public documentation and the docs-contract detector: the tracked reader-facing pages `docs/interface.md`, `docs/async-guide.md` and `docs/design/12-machine-spec.md` at their public paths, evaluated by the literal docs detector.
+
+**Boundary.** The three docs files `docs/interface.md`, `docs/async-guide.md` and `docs/design/12-machine-spec.md` read by the literal docs detector invoked from `tests/pinned-recv-contract.sh PR-g`. The detector reads only those files and the existing anchors already present in them; no runtime API, network, clock, private source or test-only hook is reached.
+
+**Given.** The S3 docs implementation at the worktree: `docs/interface.md` adds the machine-op row `| \`LeanIn.Runtime.PinnedConn.recvWith?\` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |`, the cps-only row `| \`LeanIn.Runtime.Io.recvStallWithdrawable\` | cps-only | completion-callback form; not classifier-recognized — bridge it yourself. |`, and the localized pinned-connection note; `docs/async-guide.md` adds the `**Controlled pinned receive through the op route.**` note; and `docs/design/12-machine-spec.md` adds the await-entry row `Controlled pinned receive (\`PinnedConn.recvWith?\`)` and the channel-matrix status note `**Controlled pinned receive machine-op status.**`. Existing pinned rows and surrounding text remain present.
+
+**When.** The actor invokes the public docs detector through `nix develop -c bash tests/pinned-recv-contract.sh PR-g` in two ordered passes over the same files: first the affirmative control pass reads the existing pinned-operation anchor (`| \`LeanIn.Runtime.PinnedConn.recv?\` | pinned |` in `docs/interface.md`, the existing `**Pinned-body machines.**` text in `docs/async-guide.md`, and the existing `| Op-route await |` row in `docs/design/12-machine-spec.md`) with the same literal detector; then the required-new-row pass reads each new row/note and the retained-anchor assertions. The detector reports one structured record naming each checked file and whether its required literal and affirmative control were found; the shell rejects a missing, repeated, extra or malformed field.
+
+**Then.**
+
+1. `docs/interface.md` contains the exact new `LeanIn.Runtime.PinnedConn.recvWith?` machine-op row and the exact new `LeanIn.Runtime.Io.recvStallWithdrawable` cps-only row, the localized pinned-connection note records the machine-op awaitability, controls, Option-shaped result typing, typed errors and the withdrawal/native-read discarded-outcome limit, and the existing pinned rows (`PinnedConn.recv?`, `recvTimeout`, `recvTimeoutAfterSubmit` and another pinned operation) remain present and unchanged in their required text, as does the pinned stream note.
+2. `docs/async-guide.md` contains the `**Controlled pinned receive through the op route.**` note naming `PinnedConn.recvWith?`, the `route.awaitOp` lowering with no compiler or classifier change, `PinnedRecvControls` (`size`/`deadline`/`stop`), the Option-shaped result and typed `.error .cancelled`/`.error .closed`/`.error (.io ...)` channel, and the withdrawal/native-read limit, while the existing `**Pinned-body machines.**` note, pinned-only lowering text and refused-registration closed-error close text remain present.
+3. `docs/design/12-machine-spec.md` contains the controlled-pinned-receive await-entry row as a structured six-column table row, and the channel-matrix status note recording no new channel or compiler form, the unchanged pinned-body `route.awaitOp` lowering, the swept/scheduled per-call deadline mapping (outer `none`, `deadline = none` arming no timer), caller stop and owner-close behavior, and the preserved compiled route closed-abort semantics, while the existing `| Op-route await |` row, channel matrix heading, matrix row and raw-IO exclusion row remain present.
+4. The detector's affirmative control fields are present and true before the required-new-row fields are read; a missing new row/note or a missing retained anchor fails the scenario's own `Then`. Whitespace-only formatting differences are not a content change, but a missing or semantically narrowed claim is.
+
+**Why.** Documentation is the advertisement of the new public machine-awaitable receive and its retained pinned operations; a missing or narrowed row, note, limit or retained-anchor claim leaves the route advertised incorrectly or silently drops the existing pinned receive contract.
+
+**Reachability / Base observation — red at S3 base `bd03612` (S2 commit).** The scenario's own `Then` fails on the unfixed docs in an isolated throwaway archive copy of `bd03612`; the detector's same-run affirmative control matches the existing anchors on the same base.
+
+- *Absence evidence on unfixed docs.* At `bd03612`, the exact literal search in `docs/interface.md` for `LeanIn.Runtime.PinnedConn.recvWith?` and `LeanIn.Runtime.Io.recvStallWithdrawable` finds no such row, the exact search in `docs/async-guide.md` for `**Controlled pinned receive through the op route.**` finds no such note, and the exact search in `docs/design/12-machine-spec.md` for `Controlled pinned receive (\`PinnedConn.recvWith?\`)` and `**Controlled pinned receive machine-op status.**` finds no such row or status. The detector's required-new-row assertion therefore fails at its own `Then` on the unfixed docs, reproducing the missing documentation.
+- *Detector-validity control.* On the same `bd03612` base and the same literal detector and files, the existing anchors `| \`LeanIn.Runtime.PinnedConn.recv?\` | pinned |` in `docs/interface.md`, `**Pinned-body machines.**` in `docs/async-guide.md`, and `| Op-route await |` in `docs/design/12-machine-spec.md` are found (true in the same run), proving the detector finds present documentation while the new rows are absent. This control is on the same detector and carries the separate control role; it does not establish absence.
+- *Expected failure.* The scenario's own `Then` fails on the unfixed docs because the required new rows and notes are absent; a setup failure, a missing fixture or a grep-detector malfunction is not a valid red. After the docs change the same bytes run green.
+
+**Mock/fake shape.** A literal docs detector only: shell/read-only text checks (`grep`, `awk`) over the three tracked Markdown files, never a live service, clock, model or network. The structured detector record names each required literal and its observed present/absent state plus the affirmative-control fields; the shell rejects a missing, repeated, extra or malformed field. No runtime mock is needed; the docs files themselves are the observable artifact. The detector runs the affirmative control before reading the new-row fields and uses no test-only hook.
+
 ## Command and exit status
 
 In a clean checkout run the setup step once; it resolves local dependencies and builds the executable the fixture links against, without `lake update` or manifest changes:
@@ -160,6 +191,9 @@ nix develop -c bash tests/pinned-recv-contract.sh PR-c
 nix develop -c bash tests/pinned-recv-contract.sh PR-d
 nix develop -c bash tests/pinned-recv-contract.sh PR-e
 nix develop -c bash tests/pinned-recv-contract.sh PR-f
+nix develop -c bash tests/pinned-recv-contract.sh PR-g
 ```
+
+PR-g is a literal docs detector over the three tracked Markdown pages and needs no `lake build controls` setup step or Lean caller; it exits `1` at its own assertion when a required row, note or retained anchor is absent.
 
 Exit status: `0` when the record and every assertion hold; `1` when the scenario's own `Then` does not hold; `2` on a setup condition before the assertion (build, compile, link, caller failure, watchdog or a missing, repeated, extra or malformed record or field).
