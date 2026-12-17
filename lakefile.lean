@@ -43,6 +43,15 @@ extern_lib pinned_cell pkg := do
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "pinned_cell") #[oJob]
 
+/-- The lane-handoff common core's native slot support: `c/lane_handoff_common.c` compiled and archived the same
+way, into `.lake/build/lib/liblane_handoff_common.a`. A Lake-built executable includes the package's extern
+archives itself; a manual `leanc` link adds `-llane_handoff_common` after `-lleanin_LeanIn`. -/
+extern_lib lane_handoff_common pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "lane_handoff_common.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "lane_handoff_common.o") srcJob
+    #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_common") #[oJob]
+
 /-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second
 copy of the cell under `np_pinned_bench_cell_*` plus the `np_pinned_probe_*` helpers, including the MT sample
 between the mark and the append. The production archive above contains no probe and no bench symbol. A Lake-built
