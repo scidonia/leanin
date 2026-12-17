@@ -2457,3 +2457,120 @@ on this shared host. Raw paired records are kept as produced, including the two 
 drain invocations (3/3 rows in that arm); their transient cause was not isolated. §14.6 remains the
 fixed-worker record measured on `0ec0edb` and is not rewritten. A same-shape fixed-worker rerun would
 need a separately authorized cloud worker; none was created or deleted for this pass.
+
+### 14.8 Direct-machine fast-path evaluation (local paired, measured on d4669d0)
+
+This subsection records the direct-machine fast-path benchmark evaluation measured on code commit
+`d4669d05275809efdb96e38eef7d73c814df4b8f` (`d4669d0`) on 2026-12-17. Raw records are
+[`bench/results/machine-fastpath-d4669d0.txt`](../bench/results/machine-fastpath-d4669d0.txt), the
+campaign sidecar is [`bench/results/campaign-d4669d0.md`](../bench/results/campaign-d4669d0.md), and
+the design and evaluation chapter is
+[`docs/design/14-direct-machine-fast-path.md`](../design/14-direct-machine-fast-path.md).
+
+**Provenance and limits stated up front.** Measured on local host `guanyin`, NixOS 27.05, kernel
+`6.18.67`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs; `--pin-cpus none`. The 60
+raw records carry `cores=32`, `pinning=0-31`, `kernel=6.18.67`,
+`cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor`, and load range
+`2.92-3.00 / 3.93-3.98 / 4.62-4.64` (1/5/15-minute, `loadBefore`/`loadAfter` equal in each record).
+No cloud worker was created, reused or deleted. The scenario is
+`perfDispatch --scenario machine-fastpath` with one single-carrier executor, `iterations=1000`,
+`repeats=1`, and operators `spawn`, `select`, `channel`, `timer` in modes `async` (current compiled
+lowering), `cps` (`EAsync`/awaitable baseline) and `direct` (candidate prototype). Each operation is
+sampled between raw `OpSampler.beginOp`/`endOp` clock reads; `p50Ns`/`p99Ns`/`p999Ns` are
+nearest-rank percentiles within each 1000-sample invocation, then medians across the 5 interleaved
+cycles.
+
+The record was produced by this 5-cycle interleaved loop:
+
+```bash
+M=d4669d05275809efdb96e38eef7d73c814df4b8f
+out=bench/results/machine-fastpath-d4669d0.txt
+: > "$out"
+for op in spawn select channel timer; do
+  for cycle in 1 2 3 4 5; do
+    if (( cycle % 2 == 1 )); then modes=(async cps direct); else modes=(direct cps async); fi
+    for mode in "${modes[@]}"; do
+      bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" \
+        --iterations 1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch \
+        --commit "$M" >> "$out"
+    done
+  done
+done
+```
+
+The scenario shapes and fallbacks are those recorded in `bench/PROTOCOL.md`: `spawn` joins a child
+returning `i + 1` (compiled `async def` with `RawCell.await`, `Task.Async.spawn`/`await`, and compiled
+`spawnAwait` direct continuation in `async`/`cps`/`direct`); `channel` performs capacity-one
+send/recv round trips (compiled `awaitOp`, `Task.Sync.Channel` steps, and hand-written public
+`Channel.trySend`/`tryRecv` ready path with send/recv fallback); `select` selects over two
+pre-resolved `Task.Join` cells holding 1 and 2 plus an unreached harness timer arm
+(`awaitOp` of `Runtime.select`, `Task.EAsync` `Runtime.select`, and hand-written ready-first
+`Task.Join.value?` check with `Runtime.select` fallback); `timer` performs N sequential 1 ms virtual
+waits on `Runtime.HarnessClock` under `Runtime.runVirtual` and verifies the clock advanced
+`N * 1_000_000` ns with no pending timer (compiled `Io.sleepRaw`, `Runtime.Time.sleep`, and a
+hand-written `clock.schedule` loop reusing one `Task.Cancel` per invocation).
+
+**Observed medians (median of 5 interleaved cycles, ns).** Each row gives `nsPerOp / p50 / p99 / p999`
+in nanoseconds; every row is measured on `d4669d0`.
+
+| operator | mode | nsPerOp (ns) | p50 (ns) | p99 (ns) | p999 (ns) | measured on |
+| --- | --- | --- | --- | --- | --- | --- |
+| spawn | async | 2769 | 1393 | 2134 | 14418 | `d4669d0` |
+| spawn | cps | 5150 | 3606 | 8406 | 27983 | `d4669d0` |
+| spawn | direct | 2266 | 1102 | 1834 | 6813 | `d4669d0` |
+| select | async | 1798 | 1092 | 4248 | 10109 | `d4669d0` |
+| select | cps | 2033 | 962 | 3266 | 6171 | `d4669d0` |
+| select | direct | 517 | 40 | 130 | 221 | `d4669d0` |
+| channel | async | 1470 | 511 | 3947 | 6773 | `d4669d0` |
+| channel | cps | 1385 | 231 | 2254 | 3807 | `d4669d0` |
+| channel | direct | 557 | 80 | 151 | 531 | `d4669d0` |
+| timer | async | 2591 | 1823 | 2876 | 16582 | `d4669d0` |
+| timer | cps | 2645 | 1994 | 3056 | 7364 | `d4669d0` |
+| timer | direct | 2166 | 1654 | 2585 | 6071 | `d4669d0` |
+
+**Observation and attribution (measured on `d4669d0`).** On `d4669d0`, direct `spawn` p50 is 1102 ns
+against compiled `async` 1393 ns (`nsPerOp` 2266 vs 2769); the direct `spawnAwait` shape removes the
+`RawCell`/waiter mutex, and the gain is modest because child start/wake still dominate (`cps` p50
+3606 ns). Direct `channel` ready-path p50 is 80 ns against `async` 511 ns (wall `nsPerOp` 557 vs 1470
+ns; `cps` p50 231 ns); the direct try path removes the `awaitOp` `Task.Cancel`/synthetic `Task.Ctx`
+and `Task.Async` step on each ready send/recv, and per-invocation p50/p99 exclude first-use ring
+allocation and outliers. Direct `select` ready-first p50 is 40 ns against `async` 1092 ns (`cps` p50
+962 ns); it removes the result `Task.Join`, state mutex, `Cancel.watch` and per-arm cancel tokens,
+with two `Task.Join.value?` reads on already-resolved cells. Direct `timer` p50 is 1654 ns against
+`async` 1823 ns (`cps` p50 1994 ns; `nsPerOp` 2166 vs 2591); one reused `Task.Cancel` per invocation
+versus one per wait gives a modest gain because the virtual clock/driver dominates. The `cps` rows
+are 3606 ns (`spawn`), 962 ns (`select`), 231 ns (`channel`) and 1994 ns (`timer`) p50 on `d4669d0`.
+Raw samples include first-use allocation and scheduling outliers, visible in the p999 and `nsPerOp`
+columns (for example direct `select` p999 221 ns against p50 40 ns measured on `d4669d0`). The
+direct prototypes use public API only, omit compiler state-machine dispatch and native waiter
+integration, and their channel/select arms measure only the ready fast path; fallbacks keep the
+current path, and parked/cancellation paths were not measured in this arm.
+
+**Go/no-go and recommendation (measured on `d4669d0`).** Criterion: GO for an operator when the
+direct candidate shows a consistent ≥20% p50 reduction over the current compiled path across the
+interleaved medians without adding a new public surface or moving scheduler/cancellation policy out
+of Lean; NO-GO for standalone where the difference is within about 10% or noise. On `d4669d0`,
+`spawn` (1393 → 1102 ns p50, about 20.9%), `channel` (511 → 80 ns) and `select` (1092 → 40 ns) meet
+the criterion and `timer` (1823 → 1654 ns, about 9%) does not. The decision is **GO for a narrowed
+#185 follow-up**: select ready-first direct lowering; an in-step ready channel/mutex/semaphore path
+with a direct continuation; and collapsing single-use spawn+join to the existing `spawnAwait` direct
+continuation. **NO-GO for standalone timer-only lowering** (absorb a shared-token timer arm only
+inside the select form). Direct parked channel/sync/select waiter integration — a machine waiter
+descriptor on the native sync core — is deferred to the #188 machine-entry substrate work or a
+focused follow-up, not a separate public surface. Do not port the lowering to Sealean/zigolean or
+move scheduler, cancellation or route policy into native code; CPS stays the reference semantics.
+#185 owns the compiler lowering in the existing machine forms, while #188 owns the native
+waiter/route integration needed to park a machine continuation without a `Task.Async`/`Join` outcome
+cell.
+
+**Limits of this campaign.** Single carrier on local host `guanyin`; no cross-machine ratio or
+fixed-worker claim against §14.6 (`0ec0edb`) or §14.7 (`e9f9af5`), and no cloud worker was created,
+reused or deleted. The direct prototypes are hand-written public-API shapes, not the compiled
+candidate, and their channel/select arms are ready-path-only; parked/cancellation paths and fallbacks
+were not measured. The timer arm is on `Runtime.HarnessClock`/`Runtime.runVirtual`; no live timer
+wait is measured. Sampling uses raw `beginOp`/`endOp` clock reads and list append per operation, which
+is reported beside `nsPerOp` and not separated from it. No `perfstat` counters or callgrind profile
+were collected, and kernel/futex time is not separated. Timing values are printed records, never
+asserted thresholds; no automated benchmark cadence was added. §14.6 and §14.7 remain the
+fixed-worker and local paired parked/cancel/close public-versus-C-direct records and are cited, not
+rewritten.

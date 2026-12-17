@@ -43,7 +43,7 @@ Required fields, in order:
 | `protocol` | BENCH-RECORD protocol version | `1` |
 | `repeat` | 1-based repeat label supplied by `--repeat R` (default 1); the executable runs the scenario once and stamps the label | integer ≥ 1 |
 | `scenario` | selected scenario name | lowercase identifier from the scenario table |
-| `mode` | selected mode label | `async`, `cps`, or `vm` |
+| `mode` | selected mode label | `async`, `cps`, `vm`, or `direct` (`direct` only for `machine-fastpath`) |
 | `iterations` | selected operation/cycle count N (`--iterations N`, default 1000) | integer ≥ 1 |
 | `wallNs` | measured scenario-loop span from `IO.monoNanosNow`, in nanoseconds; setup lies outside the span | integer ≥ 0 |
 | `nsPerOp` | floor division `wallNs / iterations` | integer ≥ 0 |
@@ -346,15 +346,16 @@ the same required fields and key order.
 
 `perfDispatch` (`LeanIn/Exe/PerfDispatch.lean`) is a `BENCH-RECORD` (`protocol=1`) producer for a
 non-HTTP per-stream request/reply service, per-stream lifecycle microbenchmarks, indicative handoff
-dispatch/matrix shapes and native-sync contention/parked/cancel/close shapes. One invocation runs
-one scenario in mode `cps` (or `async`/`cps` for `native-sync`) and prints one `bench|...` line;
-`wallNs` covers the N exchanges, operations or rounds after setup (`nsPerOp = wallNs / iterations`),
-and every scenario collects one nanosecond sample per operation/round and reports nearest-rank
-`p50Ns`, `p99Ns` and `p999Ns`.
+dispatch/matrix shapes, native-sync contention/parked/cancel/close shapes and machine-fastpath
+machine-op cycles. One invocation runs one scenario in mode `cps` (or `async`/`cps` for `native-sync`,
+`async`/`cps`/`direct` for `machine-fastpath`) and prints one `bench|...` line; `wallNs` covers the N
+exchanges, operations or rounds after setup (`nsPerOp = wallNs / iterations`), and every scenario
+collects one nanosecond sample per operation/round and reports nearest-rank `p50Ns`, `p99Ns` and
+`p999Ns`.
 
 ```
-perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel|handoff-dispatch|handoff-matrix|native-sync>
-             --mode <async|cps> [--iterations N] [--repeat R] [--commit <sha>]
+perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel|handoff-dispatch|handoff-matrix|native-sync|machine-fastpath>
+             --mode <async|cps|direct> [--iterations N] [--repeat R] [--commit <sha>]
              [--workers N] [--streams C] [--variant inline|shared|mailbox]
              [--outcome-cell join|cell] [--arm spsc|mpsc|channel|home]
              [--path public|ffi] [--capacity C] [--burst B]
@@ -362,7 +363,7 @@ perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-out
              [--route pinned-to-shared|shared-to-pinned|external]
              [--handoff inline|shared|mailbox|spsc|mpsc] [--contention 0|1]
              [--family channel|mutex|semaphore] [--case contention|parked|cancel|close]
-             [--waiters N]
+             [--waiters N] [--operator spawn|select|channel|timer]
 perfDispatch --list-scenarios
 perfDispatch --help
 ```
@@ -379,6 +380,18 @@ Canonical scenario order is the order of `--list-scenarios` and `bench/dispatch.
 | `handoff-dispatch` | `cps` | Handoff dispatch across arms `spsc`, `mpsc`, `channel`, `home` and wake modes `scheduler`, `native-poll`, `external` on the public path plus single-thread `ffi` baselines for `spsc`/`mpsc`/`channel`; each burst operation offers and verifies `burst` items, with `none`, `close`, `drain` and `cancel` tails where supported. | N burst operations (`dispatched == completed == N * burst`) |
 | `handoff-matrix` | `cps` | Origin-to-destination handoff matrix on routes `pinned-to-shared` (`inline`, `shared`), `shared-to-pinned` (`mailbox`, `spsc`, `mpsc`) and `external` (`inline`, `spsc`, `mpsc`), with capacity/burst/contention/tail axes and verified values. | N burst operations (`dispatched == completed == N * burst`) |
 | `native-sync` | `async`, `cps` | Native sync core attribution shapes over families `channel`, `mutex`, `semaphore` and cases `contention`, `parked`, `cancel`, `close` with `waiters` competing/parked computations; public path only (`path=public`), compiled `async def` machines in `async` and hand-written `Task.EAsync` loops in `cps`. | N operations/rounds (`completed == samples == N`) |
+| `machine-fastpath` | `async`, `cps`, `direct` | N sequential machine-op cycles on one operator `spawn`, `select`, `channel` or `timer` with one single-carrier executor and a per-op nanosecond sample: `spawn` spawns and joins a child returning `i + 1` (compiled `async def` with `RawCell.await` in `async`, hand-written `Task.Async.spawn`/`await` in `cps`, compiled `spawnAwait` direct continuation with no cell in `direct`); `channel` performs capacity-one send/recv round trips with verified values (compiled `awaitOp` in `async`, `Task.Sync.Channel` steps in `cps`, hand-written direct ready path on public `Channel.trySend`/`tryRecv` with send/recv fallback for `.full`/`.empty` and error on `.closed` in `direct`); `select` repeatedly selects over two pre-resolved `Task.Join` cells holding 1 and 2 plus an unreached harness timer arm, requiring list-order value 1 (compiled `awaitOp` of `Runtime.select` in `async`, `Task.EAsync` `Runtime.select` in `cps`, hand-written ready-first `Task.Join.value?` order check in `direct`); `timer` performs N sequential 1 ms virtual waits on `Runtime.HarnessClock` under `Runtime.runVirtual` and verifies the virtual clock advanced exactly `N * 1_000_000` ns with no timer pending (compiled `Io.sleepRaw` in `async`, `Runtime.Time.sleep` in `cps`, a hand-written `clock.schedule` continuation loop with one `Task.Cancel` per loop in `direct`). | N machine-op cycles (`completed == samples == N`) |
+
+PerfDispatch scenario mode applicability (`yes` means reachable; unsupported pairs exit 2 with a
+stderr diagnostic and no record):
+
+| scenario | async | cps | direct |
+| --- | --- | --- | --- |
+| `dispatch` | N/A | yes | N/A |
+| `lifecycle-join`, `lifecycle-rawcell`, `lifecycle-outcome`, `lifecycle-spawn-cancel` | N/A | yes | N/A |
+| `handoff-dispatch`, `handoff-matrix` | N/A | yes | N/A |
+| `native-sync` | yes | yes | N/A |
+| `machine-fastpath` | yes | yes | yes |
 
 Each scenario verifies its `N` completions (`dispatched == completed == N` for `dispatch`,
 `completed == N` for lifecycle scenarios) and exits 1 on a shortfall or mismatch. Optional fields
@@ -393,8 +406,9 @@ the new scenario token fields listed below).
 | `handoff-dispatch` | `workers`, `streams`, `capacity`, `burst`, `arm`, `path`, `wakeMode`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
 | `handoff-matrix` | `workers`, `streams`, `capacity`, `burst`, `route`, `handoff`, `contention`, `tail`, `dispatched`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
 | `native-sync` | `family`, `path`, `case`, `waiters`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
+| `machine-fastpath` | `operator`, `completed`, `samples`, `p50Ns`, `p99Ns`, `p999Ns` |
 
-Token values: `variant` is `inline|shared|mailbox`; `outcomeCell` is `join|cell`; `arm` is
+Token values: `operator` is `spawn|select|channel|timer`; `variant` is `inline|shared|mailbox`; `outcomeCell` is `join|cell`; `arm` is
 `spsc|mpsc|channel|home`; `path` is `public|ffi|c-direct` (`public` from `perfDispatch`, `ffi` for the
 single-thread handoff baseline, `c-direct` from the helper); `wakeMode` is
 `scheduler|native-poll|external|none`; `tail` is `none|close|drain|cancel`; `route` is
@@ -402,22 +416,26 @@ single-thread handoff baseline, `c-direct` from the helper); `wakeMode` is
 `family` is `channel|mutex|semaphore`; `case` is `contention|parked|cancel|close`; `contention` is
 `0|1`. `dispatched == completed == N` for `dispatch`; `dispatched == completed == N * burst` for
 `handoff-dispatch` and `handoff-matrix`; `completed == N` for lifecycle scenarios; `completed == N`
-and `samples == N` for `native-sync`; `samples == N` and `p50Ns <= p99Ns <= p999Ns` use the same
-nearest-rank rule as `perfBench`.
+and `samples == N` for `native-sync` and `machine-fastpath` (whose `mode` is the requested
+`async|cps|direct`, and whose `operator` binds the requested token); `samples == N` and
+`p50Ns <= p99Ns <= p999Ns` use the same nearest-rank rule as `perfBench`.
 
 Defaults and validation: `iterations=1000`, `repeat=1`, `workers=1` (`1..64`; default 2 and
 `workers >= 2` required for `handoff-matrix`), `streams=1` (positive, `iterations >= streams`),
 `variant=inline`, `outcome-cell=join`, `arm=spsc`, `path=public`, `capacity=8` (`1..65536`; `spsc`
 requires a power of two), `burst=1` (`1..64`), `wake=scheduler`, `tail=none`, `route=pinned-to-shared`,
-`handoff=inline`, `contention=0`, `family=channel`, `case=parked`, `waiters=1` (`1..256`).
+`handoff=inline`, `contention=0`, `family=channel`, `case=parked`, `waiters=1` (`1..256`),
+`operator=spawn`.
 `--variant` and `--outcome-cell` are valid for `dispatch` only; `--arm`, `--path` and `--wake` for
 `handoff-dispatch`; `--route`, `--handoff` and `--contention` for `handoff-matrix`; `--capacity`,
 `--burst` and `--tail` for `handoff-dispatch` and `handoff-matrix`; `--family`, `--case` and
-`--waiters` for `native-sync`; explicit use elsewhere is exit 2. `--path ffi` fixes `workers=1`,
-`streams=1` and `wakeMode=none`, rejects explicit `--wake`, and rejects arm `home`. `native-sync`
-rejects explicit `--workers`/`--streams`; `--case close` is valid only for family `channel`. Handoff
-and native-sync applicability and refusal matrices are listed below. Only mode `cps` is supported for
-existing and handoff scenarios; `async` is accepted only for `native-sync`. `--list-scenarios`
+`--waiters` for `native-sync`; `--operator` for `machine-fastpath`; explicit use elsewhere is exit 2.
+`--path ffi` fixes `workers=1`, `streams=1` and `wakeMode=none`, rejects explicit `--wake`, and
+rejects arm `home`. `native-sync` and `machine-fastpath` reject explicit `--workers`/`--streams`;
+`--case close` is valid only for family `channel`. Handoff and native-sync applicability and refusal
+matrices are listed below. Only mode `cps` is supported for existing and handoff scenarios; `async` is
+accepted for `native-sync` and `machine-fastpath`, and `direct` for `machine-fastpath` only.
+`--list-scenarios`
 prints `scenario|<name>|modes=<csv>|description=<text>` lines in canonical order, and `--help` prints
 usage. Exit codes: `0` record printed; `1` scenario runtime/verification failure; `2` bad argument,
 invalid knob, unsupported mode/pair, unreadable host metadata or setup failure; no record is printed
@@ -555,6 +573,38 @@ cancels the spawned task machine (settled cancelled with exactly-once finalizer 
 per-round primitive; the native waiter retired with that primitive is not observed as a permit/value
 acquired after cancellation.
 
+### Machine-fastpath shapes and direct candidates
+
+`machine-fastpath` optional fields are `operator`, `completed`, `samples`, `p50Ns`, `p99Ns`,
+`p999Ns`, with `completed == samples == iterations`, `operator` in `spawn|select|channel|timer`,
+`mode` in `async|cps|direct`, and one single-carrier executor created fresh per invocation (setup
+outside the measured span; `Runtime.run` for `spawn`/`select`/`channel`, `Runtime.runVirtual` for
+`timer`). Every operation verifies its result and a mismatch exits 1; setup failures exit 2. Per-op
+sampling is a raw `IO.monoNanosNow` pair recorded by a local `OpSampler`; compiled `async def` loops
+call the raw `beginOp`/`endOp` actions as bare in-step statements, `cps` loops lift them through
+`Task.EAsync`, and `direct` loops call them raw. `spawn` cycles spawn and join a child returning
+`i + 1`: `async` uses compiled `.spawn` + `RawCell.await`, `cps` uses `Task.Async.spawn` of
+`Task.Async.ofIO (pure (i + 1))` + `Task.Async.await`, and `direct` uses the generated `.spawnAwait`
+direct continuation with no completion cell. `channel` cycles send `i` and receive on a capacity-one
+channel, asserting the received value: `async` awaits `Channel.send`/`recv` through
+`LeanIn.Async.awaitOp`, `cps` awaits `Task.Sync.Channel` steps in `Task.EAsync`, and `direct` runs a
+ready path on public `Channel.trySend`/`tryRecv` with no `Task.Async`/`Cancel`/`Ctx`/`awaitOp`
+wrapper per ready operation, falling back to the existing `Channel.send`/`recv` step on `.full`/
+`.empty`, reporting errors on `.closed`, and using an iterative ready loop so N=1000 does not
+overflow the stack. `select` repeatedly selects over the same two pre-resolved `Task.Join Nat` cells
+(1 and 2) plus an unreached `SelectArm.timer clock 60000 0` arm, requiring list-order value 1: `async`
+awaits `Runtime.select` through `awaitOp`, `cps` awaits it in `Task.EAsync`, and `direct` reads
+`Task.Join.value?` in arm order and returns the first ready value inline with no `Task.Async`, join
+result cell, mutex, cancel watch or arm-token allocation on the ready path, falling back to
+`Runtime.select` only if neither cell is ready. `timer` performs N sequential 1 ms virtual waits on a
+`Runtime.HarnessClock` clock composed with the executor wake (`HarnessClock.clockWithWake hc
+(Runtime.sharedPush e)`) under `Runtime.runVirtual`, and verifies `HarnessClock.now hc == N * 1_000_000`
+and `HarnessClock.pending hc == 0` after: `async` uses compiled `await (Io.sleepRaw clock.schedule 1)`,
+`cps` uses `Runtime.Time.sleep clock 1`, and `direct` arms `clock.schedule 1 cancel fire` with one
+`Task.Cancel` created per loop (not per operation), the fire continuation scheduling the next wait and
+completing the root continuation at the end. The `direct` mode labels these direct candidate machine
+operations only; it asserts no timing magnitude or cross-mode ratio.
+
 ### Driver `bench/dispatch.sh`
 
 From the repository root:
@@ -568,7 +618,7 @@ Options and environment equivalents (CLI overrides the environment):
 | option | env | default | meaning |
 | --- | --- | --- | --- |
 | `--scenario <name\|all>` | `BENCH_DISPATCH_SCENARIO` | `all` | scenario selection, run in canonical order |
-| `--mode <async\|cps>` | `BENCH_DISPATCH_MODE` | `cps` | mode passed to the executable; `async` applies to `native-sync` only |
+| `--mode <async\|cps\|direct>` | `BENCH_DISPATCH_MODE` | `cps` | mode passed to the executable; `async` applies to `native-sync` and `machine-fastpath`; `direct` applies to `machine-fastpath` only |
 | `--iterations <N>` | `BENCH_DISPATCH_ITERATIONS` | `1000` | iterations per invocation (positive) |
 | `--repeats <N>` | `BENCH_DISPATCH_REPEATS` | `1` | repeated invocations per selection, labelled `repeat=1..N` |
 | `--pin-cpus <csv\|first\|none>` | `BENCH_DISPATCH_PIN_CPUS` | `first` | CPU affinity for each invocation |
@@ -592,6 +642,7 @@ Options and environment equivalents (CLI overrides the environment):
 | `--case <csv\|all>` | `BENCH_DISPATCH_CASE` | `parked` | native-sync cases `contention,parked,cancel,close` |
 | `--waiters <csv>` | `BENCH_DISPATCH_WAITERS` | `1` | native-sync waiters `1..256` |
 | `--native-path <public\|c-direct\|both>` | `BENCH_DISPATCH_NATIVE_PATH` | `public` | native-sync rows: public executable, c-direct helper, or both (comma list `public,c-direct` accepted) |
+| `--operator <csv\|all>` | `BENCH_DISPATCH_OPERATOR` | `all` | machine-fastpath operators `spawn,select,channel,timer` (default all in that canonical order) |
 | `--perf-stat` | `BENCH_DISPATCH_PERF_STAT=1` | off | wrap each child in `perf stat` and emit `perfstat\|` sidecar lines |
 | `--perf-stat-out <path>` | `BENCH_DISPATCH_PERF_STAT_OUT` | none | append `perfstat\|` sidecar lines to path instead of stderr |
 | `--list` | — | — | print the scenario list (same lines as `perfDispatch --list-scenarios`) and exit 0 |
@@ -603,16 +654,18 @@ lifecycle scenarios, worker counts, stream counts, then repeats `1..N` inside; f
 arms, lane paths (public selections first, then ffi at 1/1/none), capacities, bursts, wake modes,
 tails, workers, streams, then repeats; for `handoff-matrix`, routes, handoffs, capacities, bursts,
 contention, tails, workers, streams, then repeats; for `native-sync`, families, cases, waiters,
-repeats with public then c-direct per selection. The driver validates every argument and knob before
+repeats with public then c-direct per selection; for `machine-fastpath`, operators (`spawn`,
+`select`, `channel`, `timer`, then repeats). The driver validates every argument and knob before
 running: `--workers` values in `1..64` (`handoff-matrix` default 2 and requires `>= 2`; explicit `<2`
 with `handoff-matrix` is exit 2; under `all` values below 2 are skipped for `handoff-matrix`, with a
 stderr note when none remains), `--streams` positive and `<= --iterations`, known scenario, `cps`
-mode except `async` for `native-sync` only, and scenario scoping for every new axis (explicit use
-with a non-supporting scenario is exit 2; under `--scenario all` the axis applies only to supporting
-scenarios and unsupported pairs/values are filtered with stderr notes, erroring only when nothing
-remains).
+mode except `async` for `native-sync` and `machine-fastpath` and `direct` for `machine-fastpath`
+only (other modes and `--scenario all` with `async`/`direct` exit 2), and scenario scoping for every
+new axis (`--operator` only when `machine-fastpath` is selected; explicit use with a non-supporting
+scenario is exit 2; under `--scenario all` the axis applies only to supporting scenarios and
+unsupported pairs/values are filtered with stderr notes, erroring only when nothing remains).
 `--lane-path ffi` requires selected workers/streams exactly 1 and rejects explicit `--wake`;
-`native-sync` rejects explicit `--workers`/`--streams`. With `--binary` missing or not executable, or
+`native-sync` and `machine-fastpath` reject explicit `--workers`/`--streams`. With `--binary` missing or not executable, or
 `--build` set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the
 binary must exist and be executable afterwards. For native-sync c-direct rows the driver builds
 `tests/lane-benchmark/native-sync-direct.lean` once into its temporary directory (`mktemp -d`, removed
@@ -638,7 +691,9 @@ ordered percentiles; for `handoff-dispatch`, `workers`, `streams`, `capacity`, `
 and ordered percentiles; for `handoff-matrix`, `workers`, `streams`, `capacity`, `burst`, `route`,
 `handoff`, `contention`, `tail`, `dispatched == completed == iterations * burst`, `samples ==
 iterations` and ordered percentiles; for `native-sync`, `family`, `path` (`public` or `c-direct`),
-`case`, `waiters`, `completed == iterations`, `samples == iterations` and ordered percentiles.
+`case`, `waiters`, `completed == iterations`, `samples == iterations` and ordered percentiles; for
+`machine-fastpath`, `operator` (`spawn|select|channel|timer`), `mode` (`async|cps|direct`),
+`completed == iterations`, `samples == iterations` and ordered percentiles.
 Every failure class (missing/extra/reordered/duplicate key, empty value, non-numeric numeric or
 percentile field, enum token mismatch, knob/count/percentile mismatch) exits 1 with a stderr
 diagnostic naming the scenario, mode, repeat and key defect; no validator checks duration

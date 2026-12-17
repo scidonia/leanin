@@ -84,6 +84,7 @@ REQ_KEYS=(protocol repeat scenario mode iterations wallNs nsPerOp processWallMs 
 HD_KEYS=(workers streams capacity burst arm path wakeMode tail dispatched completed samples p50Ns p99Ns p999Ns)
 HM_KEYS=(workers streams capacity burst route handoff contention tail dispatched completed samples p50Ns p99Ns p999Ns)
 NS_KEYS=(family path case waiters completed samples p50Ns p99Ns p999Ns)
+MF_KEYS=(operator completed samples p50Ns p99Ns p999Ns)
 DISPATCH_KEYS=(workers streams variant outcomeCell dispatched completed samples p50Ns p99Ns p999Ns)
 LIFECYCLE_KEYS=(workers streams completed samples p50Ns p99Ns p999Ns)
 
@@ -294,6 +295,26 @@ expect_ns() {
   return 0
 }
 
+expect_mf() {
+  local rec="$1" op="$2" iters="$3" mode="$4" repeat="${5:-1}" k
+  check_record_shape "$rec" machine-fastpath "$mode" "$iters" "$repeat" "${MF_KEYS[@]}" || return 1
+  case "$mode" in
+    async | cps | direct) ;;
+    *) _err "machine-fastpath mode must be async, cps or direct, got $mode"; return 1 ;;
+  esac
+  case "$op" in
+    spawn | select | channel | timer) ;;
+    *) _err "machine-fastpath operator must be spawn, select, channel or timer, got $op"; return 1 ;;
+  esac
+  for k in completed samples; do
+    check_numeric_field "$rec" "$k" || return 1
+  done
+  bind_field "$rec" operator "$op" || return 1
+  bind_field "$rec" completed "$iters" || return 1
+  bind_field "$rec" samples "$iters" || return 1
+  return 0
+}
+
 expect_dispatch() {
   local rec="$1" w="$2" s="$3" variant="$4" outcome="$5" iters="$6" repeat="${7:-1}" k
   check_record_shape "$rec" dispatch cps "$iters" "$repeat" "${DISPATCH_KEYS[@]}" || return 1
@@ -447,6 +468,12 @@ assert_ns_line() {
   local idx="$1" ctx="$2"
   shift 2
   expect_ns "${LINES[$idx]}" "$@" || then_failed "$ctx Then: record $idx contract violated" "$CHECK_ERR" "record=[${LINES[$idx]}]"
+}
+
+assert_mf_line() {
+  local idx="$1" ctx="$2"
+  shift 2
+  expect_mf "${LINES[$idx]}" "$@" || then_failed "$ctx Then: record $idx contract violated" "$CHECK_ERR" "record=[${LINES[$idx]}]"
 }
 
 assert_dispatch_line() {
@@ -838,8 +865,8 @@ EOF
 
   expect_driver_refusal "LB3 driver refusal mutex close" 'case close is only supported for family channel' --scenario native-sync --family mutex --case close --iterations "$iters"
   expect_driver_refusal "LB3 driver refusal semaphore close" 'case close is only supported for family channel' --scenario native-sync --family semaphore --case close --iterations "$iters"
-  expect_driver_refusal "LB3 driver refusal async dispatch" '--mode async applies to native-sync only' --scenario dispatch --mode async --iterations "$iters"
-  expect_driver_refusal "LB3 driver refusal async all" '--mode async applies to native-sync only' --scenario all --mode async --iterations "$iters"
+  expect_driver_refusal "LB3 driver refusal async dispatch" '--mode async applies to native-sync and machine-fastpath only' --scenario dispatch --mode async --iterations "$iters"
+  expect_driver_refusal "LB3 driver refusal async all" '--mode async applies to native-sync and machine-fastpath only' --scenario all --mode async --iterations "$iters"
 
   run_driver_sel --scenario native-sync --mode cps --family all --case all --waiters 1 --iterations "$iters"
   require_exit "LB3 driver all filter" 0
@@ -903,7 +930,7 @@ run_LB4() {
 
   run_driver_sel --scenario all --iterations 4
   require_exit "LB4 scenario all" 0
-  require_records "LB4 scenario all" 23
+  require_records "LB4 scenario all" 27
   local idx=0
   for i in 0 1 2 3 4 5; do
     assert_dispatch_line "$idx" "LB4 scenario all" 1 1 "${dv[$i]}" "${do_[$i]}" 4
@@ -926,6 +953,11 @@ run_LB4() {
   done
   assert_ns_line "$idx" "LB4 scenario all" channel public parked 1 4 cps
   idx=$((idx + 1))
+  local -a mfo=(spawn select channel timer)
+  for s in "${mfo[@]}"; do
+    assert_mf_line "$idx" "LB4 scenario all" "$s" 4 cps
+    idx=$((idx + 1))
+  done
 
   expect_driver_refusal "LB4 lifecycle variant refusal" 'variant/--outcome-cell' --scenario lifecycle-join --variant inline --iterations "$iters"
   expect_driver_refusal "LB4 lifecycle outcome refusal" 'variant/--outcome-cell' --scenario lifecycle-join --outcome-cell join --iterations "$iters"
@@ -953,10 +985,22 @@ run_LB4() {
   expect_driver_refusal "LB4 scope native-path dispatch" '--family, --case, --waiters and --native-path' --scenario dispatch --native-path public --iterations 4
   expect_driver_refusal "LB4 scope workers native" '--workers and --streams' --scenario native-sync --workers 1 --iterations 4
   expect_driver_refusal "LB4 scope streams native" '--workers and --streams' --scenario native-sync --streams 1 --iterations 4
+  expect_driver_refusal "LB4 scope operator dispatch" '--operator is valid for scenario machine-fastpath only' --scenario dispatch --operator spawn --iterations 4
+  expect_driver_refusal "LB4 scope workers machine-fastpath" '--workers and --streams are not supported for scenario machine-fastpath' --scenario machine-fastpath --workers 1 --iterations 4
+  expect_driver_refusal "LB4 scope streams machine-fastpath" '--workers and --streams are not supported for scenario machine-fastpath' --scenario machine-fastpath --streams 1 --iterations 4
+  expect_driver_refusal "LB4 scope operator bogus machine-fastpath" '--operator/BENCH_DISPATCH_OPERATOR' --scenario machine-fastpath --operator bogus --iterations 4
+  expect_driver_refusal "LB4 scope direct native" '--mode direct applies to machine-fastpath only' --scenario native-sync --mode direct --iterations 4
+  expect_driver_refusal "LB4 scope direct dispatch" '--mode direct applies to machine-fastpath only' --scenario dispatch --mode direct --iterations 4
+  expect_driver_refusal "LB4 scope direct all" '--mode direct applies to machine-fastpath only' --scenario all --mode direct --iterations 4
+  expect_driver_refusal "LB4 scope mode bogus machine-fastpath" 'must be async, cps or direct' --scenario machine-fastpath --mode bogus --iterations 4
   expect_driver_refusal "LB4 scope path dispatch unknown" 'unknown or incomplete argument' --scenario dispatch --path public --iterations 4
   expect_driver_refusal "LB4 scope path hd unknown" 'unknown or incomplete argument' --scenario handoff-dispatch --path public --iterations 4
-  expect_driver_refusal "LB4 scope async dispatch" '--mode async applies to native-sync only' --scenario dispatch --mode async --iterations 4
-  expect_driver_refusal "LB4 scope async all" '--mode async applies to native-sync only' --scenario all --mode async --iterations 4
+  expect_driver_refusal "LB4 scope async dispatch" '--mode async applies to native-sync and machine-fastpath only' --scenario dispatch --mode async --iterations 4
+  expect_driver_refusal "LB4 scope async all" '--mode async applies to native-sync and machine-fastpath only' --scenario all --mode async --iterations 4
+  expect_exec_refusal "LB4 exec scope workers machine-fastpath" '--workers and --streams are not supported for scenario machine-fastpath' --scenario machine-fastpath --mode cps --workers 1 --iterations 4
+  expect_exec_refusal "LB4 exec scope operator dispatch" '--operator is valid for scenario machine-fastpath only' --scenario dispatch --mode cps --operator spawn --iterations 4
+  expect_exec_refusal "LB4 exec scope operator bogus" '--operator must be spawn, select, channel or timer' --scenario machine-fastpath --mode cps --operator bogus --iterations 4
+  expect_exec_refusal "LB4 exec scope direct native" "mode 'direct'.*not supported" --scenario native-sync --mode direct --iterations 4
   expect_driver_refusal "LB4 scope ffi wake" '--wake is not valid with --lane-path ffi' --scenario handoff-dispatch --lane-path ffi --wake scheduler --iterations 4
   expect_driver_refusal "LB4 scope ffi workers" '--lane-path ffi requires --workers 1' --scenario handoff-dispatch --lane-path ffi --workers 2 --iterations 4
   expect_driver_refusal "LB4 scope ffi streams" '--lane-path ffi requires --streams 1' --scenario handoff-dispatch --lane-path ffi --streams 2 --iterations 4
@@ -1009,6 +1053,23 @@ run_LB4() {
   done
   assert_stderr_contains "LB4 route all rows" 'skipping handoff-matrix route=pinned-to-shared handoff=mailbox'
 
+  run_driver_sel --scenario machine-fastpath --mode direct --operator spawn,select --iterations 4
+  require_exit "LB4 driver machine-fastpath direct order" 0
+  require_records "LB4 driver machine-fastpath direct order" 2
+  assert_mf_line 0 "LB4 driver machine-fastpath direct order" spawn 4 direct
+  assert_mf_line 1 "LB4 driver machine-fastpath direct order" select 4 direct
+
+  run_driver_sel --scenario machine-fastpath --mode async --operator timer --iterations 4
+  require_exit "LB4 driver machine-fastpath async single" 0
+  require_records "LB4 driver machine-fastpath async single" 1
+  assert_mf_line 0 "LB4 driver machine-fastpath async single" timer 4 async
+
+  run_driver_sel --scenario machine-fastpath --operator channel,timer --iterations 4
+  require_exit "LB4 driver machine-fastpath cps order" 0
+  require_records "LB4 driver machine-fastpath cps order" 2
+  assert_mf_line 0 "LB4 driver machine-fastpath cps order" channel 4 cps
+  assert_mf_line 1 "LB4 driver machine-fastpath cps order" timer 4 cps
+
   run_exec --list-scenarios
   require_exit "LB4 executable list" 0
   cp "$LAST_OUT" "$tmp/lb4-exe-list.txt"
@@ -1020,14 +1081,14 @@ run_LB4() {
       "exe=[$(cat "$tmp/lb4-exe-list.txt")]" "driver=[$(cat "$tmp/lb4-drv-list.txt")]"
   fi
   mapfile -t LINES <"$tmp/lb4-exe-list.txt"
-  if [ "${#LINES[@]}" -ne 8 ]; then
-    then_failed "LB4 list agreement Then: expected eight canonical scenario lines" "lines=${#LINES[@]}" "output=[$(cat "$tmp/lb4-exe-list.txt")]"
+  if [ "${#LINES[@]}" -ne 9 ]; then
+    then_failed "LB4 list agreement Then: expected nine canonical scenario lines" "lines=${#LINES[@]}" "output=[$(cat "$tmp/lb4-exe-list.txt")]"
   fi
-  local -a ln=(dispatch lifecycle-join lifecycle-rawcell lifecycle-outcome lifecycle-spawn-cancel handoff-dispatch handoff-matrix native-sync)
-  local -a lm=(cps cps cps cps cps cps cps async,cps)
+  local -a ln=(dispatch lifecycle-join lifecycle-rawcell lifecycle-outcome lifecycle-spawn-cancel handoff-dispatch handoff-matrix native-sync machine-fastpath)
+  local -a lm=(cps cps cps cps cps cps cps async,cps async,cps,direct)
   local -a ltoks=()
   local line t1 t2 t3 t4
-  for i in 0 1 2 3 4 5 6 7; do
+  for i in 0 1 2 3 4 5 6 7 8; do
     line="${LINES[$i]}"
     mapfile -t ltoks < <(tokens "$line")
     if [ "${#ltoks[@]}" -ne 4 ]; then
