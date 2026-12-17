@@ -20,10 +20,13 @@ Cross-references: the machine spec and its spawn/select/timer forms are in
 [async workplan](../async-workplan.md); the runtime contract's Lean/native boundary is in
 [chapter 13](13-runtime-contract.md).
 
-## Current lowering inventory
+## Pre-implementation lowering inventory (evaluated at d4669d0)
 
-The current compiled forms already classify machine operations and lower them onto a small set of raw
-runtime leaves. What they do not yet remove is the per-operation task wrapper around those leaves.
+The compiled forms at the evaluation revision already classify machine operations and lower them onto
+a small set of raw runtime leaves. What they did not yet remove was the per-operation task wrapper
+around those leaves; the [Implemented lowering](#implemented-lowering-m227) below now removes it on
+the ready channel/sync/select paths and the immediate spawn+join collapse, while the fallback and CPS
+paths still pay the wrappers recorded here.
 
 ### Await and classifier/codegen
 
@@ -42,10 +45,12 @@ runtime leaves. What they do not yet remove is the per-operation task wrapper ar
   - `.spawnAwait` emits a direct child start through `withAbort` and the caller's done/fail
     continuations (non-pinned), with no cell in the resume path; a pinned body wraps both
     continuations in `PinnedConn.route.commitStart2`.
-  - `.awaitOp`/channel operations emit `Machine.awaitOp` (non-pinned) or
-    `PinnedConn.route.awaitOp` (pinned body).
+  - `.awaitOp`/channel operations emitted `Machine.awaitOp` (non-pinned) or
+    `PinnedConn.route.awaitOp` (pinned body); the implemented lowering keeps this wrapper on the
+    not-ready fallback, while a ready channel/sync/select outcome continues in-step.
   - `.spawn` emits the generated spawn call; the caller joins with `.join` (`RawCell.await`, or
-    `PinnedConn.route.commitStart` in a pinned body).
+    `PinnedConn.route.commitStart` in a pinned body). The implemented lowering collapses only the
+    immediate single-use bound pair to `spawnAwaitWithAbort`; every other spawn shape keeps this path.
   - `.select` emits `selectRaw h0 h1 k`; `.timerRaw` emits `timerRaw` and binds its retirement
     action; `.timeout` emits `deadlineCell` followed by `RawCell.await` on the race cell.
 - **Generated `spawn`/`spawnAwait`** ([`LeanIn/Async.lean:3333-3400`](../../LeanIn/Async.lean#L3333-L3400)):
@@ -105,9 +110,10 @@ runtime leaves. What they do not yet remove is the per-operation task wrapper ar
   stop capability and watch id. `recvStep` mirrors this for `.empty`. `Channel.trySend`/`tryRecv`,
   `Mutex.tryLock` and `Semaphore.tryAcquire` are synchronous IO over the same native core;
   `Mutex.lock` and `Semaphore.acquire` are `Task.Async` steps over `SemCore` that park on native
-  waiter nodes. A compiled `await` of these operations still pays the `awaitOp` `Task.Cancel` and
-  synthetic `Task.Ctx`, and a CPS caller pays the `Task.Async` closure/step and `Task.Async.await`
-  `Join` outcome cell.
+  waiter nodes. At the evaluation revision a compiled `await` of these operations paid the `awaitOp`
+  `Task.Cancel` and synthetic `Task.Ctx`, and a CPS caller still pays the `Task.Async` closure/step and
+  `Task.Async.await` `Join` outcome cell. The implemented lowering removes that wrapper on a ready
+  outcome and retains it on the `.full`/`.empty`/`false` fallback and parked path.
 - **Owner-lane route** ([`LeanIn/Runtime/Net.lean:2389-2620`](../../LeanIn/Runtime/Net.lean#L2389-L2620)):
   `PinnedConnRoute` carries the captured owner-lane verb set: `run`, `closedError`, `onStopItem`,
   `commitStop`, `commitStopOwner`, `cancelStop`, `admissionPush`, `pinnedPush`, `newOpCtx`, `opCtx`,
@@ -117,17 +123,17 @@ runtime leaves. What they do not yet remove is the per-operation task wrapper ar
   owner lane. A refused commit means the stop owns settlement and invokes no caller code. Strict owner
   routes have no shared fallback.
 
-### What each current compiled operation allocates or wraps
+### What each compiled operation allocated or wrapped at the evaluation revision
 
-| operation | current wrapper/allocation |
+| operation | wrapper/allocation at the evaluation revision (retained on the fallback path where noted) |
 | --- | --- |
-| `spawn` + `RawCell.await` | generated `RawCell` (one `Std.Mutex`, result slot, waiter list), `CompletionOf` closure record, `Task.Item.ofAction` start item, waiter list entry on join |
-| channel/mutex/semaphore in `async` | `awaitOp` `Task.Cancel` + synthetic `Task.Ctx` per await, `Task.Async` closure/step; on park an `Item.ofDeferred` retry, native node, `Cancel.watch` or stop registration and `ChanWaiter`/semaphore waiter descriptor |
+| `spawn` + `RawCell.await` | non-collapsed spawn+join: generated `RawCell` (one `Std.Mutex`, result slot, waiter list), `CompletionOf` closure record, `Task.Item.ofAction` start item, waiter list entry on join |
+| channel/mutex/semaphore in `async` | not-ready fallback/parked path: `awaitOp` `Task.Cancel` + synthetic `Task.Ctx` per await, `Task.Async` closure/step; on park an `Item.ofDeferred` retry, native node, `Cancel.watch` or stop registration and `ChanWaiter`/semaphore waiter descriptor |
 | channel/mutex/semaphore in `cps` | `Task.Async` closure/step and `Task.Async.await` `Join` outcome cell per awaited op |
 | `timerRaw` / `timeout` | `RawCell` per arm/race, `Task.Cancel`, wheel entry, `Task.Item.ofAction` fire/resolve hop; timeout also allocates the race `RawCell` and parks on it |
 | `sleepRaw` | `Task.Cancel` per wait; continuation is the clock schedule callback |
 | `selectRaw` | `Std.Mutex Bool` claim and two `RawCell.await` registrations; losing waiter stays registered as a no-op |
-| `Runtime.select` | result `Task.Join`, `SelectState` `Std.Mutex`, watch-id `Std.Mutex`, per-cell-arm `Task.Cancel` + wrapper `Task.Ctx`, per-timer-arm `Task.Cancel`, `Task.Join.onReady`, `Task.Cancel.watch`, withdrawal closures, `Task.Item.ofAction` fire push |
+| `Runtime.select` | no-ready fallback path: result `Task.Join`, `SelectState` `Std.Mutex`, watch-id `Std.Mutex`, per-cell-arm `Task.Cancel` + wrapper `Task.Ctx`, per-timer-arm `Task.Cancel`, `Task.Join.onReady`, `Task.Cancel.watch`, withdrawal closures, `Task.Item.ofAction` fire push |
 
 ## Candidate direct lowering
 
@@ -256,8 +262,8 @@ implementation, the VM interpreter, `LeanIn/Task/Sync.lean` and the native sync 
 
 ## Semantics
 
-The candidate preserves the existing public semantics of each form; the following sections state the
-cases that must remain true if the direct lowering is implemented.
+The implemented direct lowering preserves the existing public semantics of each form; the following
+sections state the cases that must remain true under it.
 
 ### Cancellation
 
@@ -352,8 +358,8 @@ shapes and fallbacks are the ones recorded in [`bench/PROTOCOL.md`](../../bench/
   compiled `Io.sleepRaw`; `cps` uses `Runtime.Time.sleep`; `direct` is a hand-written
   `clock.schedule` continuation loop with one `Task.Cancel` reused per loop.
 
-The `async` arm is the current compiled lowering; `cps` is the `EAsync`/awaitable reference baseline;
-`direct` is the candidate prototype described above. The direct prototypes call public API only and
+At the evaluation revision the `async` arm is the then-current compiled lowering; `cps` is the
+`EAsync`/awaitable reference baseline; `direct` is the candidate prototype described above. The direct prototypes call public API only and
 do not include compiler state-machine dispatch or native waiter integration; their channel and select
 arms measure the ready fast path (fallbacks keep the current path; parked and cancellation paths are
 not measured in this arm).

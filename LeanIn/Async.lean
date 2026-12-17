@@ -187,7 +187,11 @@ to the owner lane, and the explicit `spawnAwait` form uses `commitStart2` for it
 helper registers a closed settlement item under the connection owner's stop capability before starting,
 commits the caller's continuation through that registration onto the connection owner lane, and drops a
 refused commit so no caller code runs on the completing carrier; internal delivery work, child steps and child
-completion callbacks may run on the completing carrier. Non-pinned machines emit the base lowering unchanged.
+completion callbacks may run on the completing carrier. Non-pinned machines use the plain lowering without
+route helpers: ready channel/sync/select continuations run inline on the current step, a not-ready
+channel/sync/select falls back through `Machine.awaitOp` to the existing wrapper, an immediate single-use
+spawn+join collapses to `spawnAwaitWithAbort` with no completion cell, and every retained spawn+join keeps
+`spawnWithAbort` plus `RawCell.await` (resuming inline on the resolving thread).
 An awaited `LeanIn.Runtime.RawCell.await h` whose handle `h` is an in-scope typed spawn
 cell binds `Except ε R` from that spawn; any other join keeps the ascribe-or-fail path, and awaiting the
 machine entry name `Foo c args` remains unclassified. When an awaited `Foo.spawn` into a simple
