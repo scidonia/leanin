@@ -956,6 +956,21 @@ The external worker is a target-local Lean queue, not a nonblocking lock-free ad
 
 **Refusals and voices.** Adapter attaches and handoff mutations report typed constructors (`.refused reason`, `.wrongOwner`, `.alreadyAttached`, `.full`, `.closed`, `.ownerRefused`, `.noOwnerRoute`, `.wakeFailed`, `.blocked`, `.notSealed`, `.drain`, `.armed` and the rest of the result inductives above) rather than string-matching errors. Setup and misuse failures throw typed `IO.Error.userError` values naming the operation and the violated condition: `SharedWake.new`'s out-of-range worker, `ExternalWorker.spawn`'s closing/stopped worker, `Mpsc.new`'s invalid capacity, `Mpsc.attachOwner`'s missing owner route or duplicate attach, and `Mpsc.awaitOwner`'s missing attached route. These typed refusals and messages are not rows of the D35 stable refusal-message table in §9; no MT row is claimed for them here and no stable-voice contract pins them beyond the tests that exercise them.
 
+**Lower-layer runtime contract.** The backend-neutral contract beneath these primitives and the
+event-loop seam is [`docs/design/13-runtime-contract.md`](design/13-runtime-contract.md), paired
+with the pure protocol model and trusted-base/refinement-obligation register in
+[`LeanIn/Model/RuntimeContract.lean`](../LeanIn/Model/RuntimeContract.lean). It covers Lean
+object ownership/marking/refcounting/destroy, atomic publication/slot reuse, waiter park/unpark and
+targeted wake/no-lost-wake, bounded queue/mutex/semaphore/channel accounting, the close/drain/
+backpressure/refusal/result vocabulary, callback/threading and no-allocation fast paths, and a
+backend-neutral event-loop/I/O capability seam (readiness, cancellation/close, timers/clock,
+cross-thread wake, socket/stream connect/read/write/close) with no libuv types and no libuv
+replacement; libuv is recorded only as one adapter and future epoll/io_uring/kqueue backends
+remain possible. This is design documentation for the existing lower layer and a later cleanroom
+native implementation, not a new public API route or a change to the awaitability and refusal
+tables above; scheduler policy, cancellation claims, typed outcomes, route selection and
+lifecycle stay in Lean (D38).
+
 ______________________________________________________________________
 
 ## 5. Deliberately absent
