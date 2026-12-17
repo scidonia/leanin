@@ -343,6 +343,45 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
           ]
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "Include HCORE/H214/M215 reader-facing docs and trusted-base records in the handoff integration docs scope.",
+      "changes": [
+        {
+          "item": "I217",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/AtomicUInt64.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "docs/proof-strategy.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.21",
@@ -662,7 +701,11 @@ Benchmark and diagnostic records remain printed and compared, not asserted; ever
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
-        "docs/decisions.md"
+        "docs/decisions.md",
+        "docs/primitive-theory.md",
+        "docs/proof-strategy.md",
+        "README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 11,
