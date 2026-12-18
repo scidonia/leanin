@@ -87,19 +87,31 @@ classified **`new surface`** at that base: the boundary is genuinely absent unde
 pre-change assertion red to observe and no cut is manufactured.
 
 The base observation was made in an isolated extraction of `c4373a6` (the extraction has no `.git`; it carries
-the base source tree and a built `.lake/build/bin/controls`). Two separate roles
-were observed with two separately named controls:
+the base source tree and a built `.lake/build/bin/controls`). Each fenced base command block below begins with
+the literal extraction step, run from the repository root, before changing into the extracted tree. Two separate
+roles were observed with distinct role labels: absence evidence and detector-validity controls.
 
 1. **Absence evidence (role: absence).**
-   * Source/file search: `ls tests/lock-executor-hotpath-contract.md tests/lock-executor-hotpath-contract.sh`
-     exits nonzero (both absent); `grep -rn "lock-hotpath\|lockhotpath\|lock_hotpath\|lock hotpath" LeanIn tests`
-     finds zero matches. The base `LeanIn/Test/Control.lean` and `LeanIn/Exe/Controls.lean` SHA-256 values are
-     byte-identical to the repository's `c4373a6` blobs (`git diff --stat c4373a6 -- LeanIn/Test/Control.lean
+   * Source/file search: in the extracted base tree, the command
+
+     ```bash
+     base_dir="$(mktemp -d)"
+     git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C "$base_dir"
+     cd "$base_dir"
+     ls tests/lock-executor-hotpath-contract.md tests/lock-executor-hotpath-contract.sh
+     grep -rn "lock-hotpath\|lockhotpath\|lock_hotpath\|lock hotpath" LeanIn tests
+     ```
+
+     exits nonzero on `ls` (both files absent) and the `grep` exits `1` and prints zero lines. The base
+     `LeanIn/Test/Control.lean` and `LeanIn/Exe/Controls.lean` SHA-256 values are byte-identical to the
+     repository's `c4373a6` blobs (`git diff --stat c4373a6 -- LeanIn/Test/Control.lean
      LeanIn/Exe/Controls.lean` is empty).
    * Invocation detector: from the isolated extraction of `c4373a6`, the exact command
 
      ```bash
-     cd /tmp/l256-base-src
+     base_dir="$(mktemp -d)"
+     git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C "$base_dir"
+     cd "$base_dir"
      nix develop -c lake exe controls --lock-hotpath LH1
      ```
 
@@ -110,25 +122,50 @@ were observed with two separately named controls:
    * Equivalent-exposure check: the same search over `LeanIn/` and `tests/` finds no lock-hotpath mode, function,
      record prefix, or contract file under any other name. Existing `--public-wake` and `--join-set` modes cover
      public wake and join records but expose none of the lock/executor hot-path record surface.
-2. **Detector-validity control (role: detector-validity-control, separate from absence).**
-   The same invocation-detector and record-reader shape is shown green at the same base on the existing
-   public-wake record boundary:
+2. **Detector-validity controls (role: detector-validity-control, separate from absence).**
 
-   ```bash
-   cd /tmp/l256-base-src
-   nix develop -c lake exe controls --public-wake PWC4
-   ```
+   * **Source-search detector-validity control (role: detector-validity-control-source-search).**
+     The same source-search detector is shown green at the same base on a known-present term:
 
-   exits `0`, prints the baseline header and exactly one record
+     ```bash
+     base_dir="$(mktemp -d)"
+     git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C "$base_dir"
+     cd "$base_dir"
+     grep -rn "public-wake\|publicwake\|publicWake" LeanIn tests
+     ```
 
-   ```text
-   record:publicwake|case=PWC4|sharedParkReturned=1|sharedItem=11|localParkReturned=1|localItem=33|pinnedParkReturned=1|pinnedItem=22|pinnedBroadcastDelta=1|waitForWorkWoken=1
-   ```
+     exits `0` and prints `88` matching lines; the first four are
 
-   (`grep -c "record:publicwake|case=PWC4|"` returns `1`, status `0`). The shell's `parse_record_line` accepts
-   this existing record shape and binds its fields to these values in its PARSER control, while rejecting a
-   field-removed copy. This control proves the record detector and invocation boundary distinguish an emitting
-   public mode from a mode with no record; it is not absence evidence for `--lock-hotpath`.
+     ```text
+     LeanIn/Exe/Controls.lean:26:and every other invocation is the bridge-axiom controls, unchanged. `--public-wake <case>` runs one
+     LeanIn/Exe/Controls.lean:27:test-only public-wake contract control case (`PWC1`–`PWC8`; records `record:publicwake|case=<case>|...`). -/
+     LeanIn/Exe/Controls.lean:38:  | "--public-wake" :: rest => LeanIn.Test.main ("--public-wake" :: rest)
+     LeanIn/Test/Control.lean:21922:The test-only `--public-wake <case>` surface for `tests/public-wake-contract.md`. Each case prints one
+     ```
+
+     The same detector on the lock-hotpath terms exits `1` and prints `0` lines, so this control proves the
+     source-search detector finds a present term rather than matching nothing.
+   * **Invocation/record detector-validity control (role: detector-validity-control-invocation-record).**
+     The same invocation-detector and record-reader shape is shown green at the same base on the existing
+     public-wake record boundary:
+
+     ```bash
+     base_dir="$(mktemp -d)"
+     git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C "$base_dir"
+     cd "$base_dir"
+     nix develop -c lake exe controls --public-wake PWC4
+     ```
+
+     exits `0`, prints the baseline header and exactly one record
+
+     ```text
+     record:publicwake|case=PWC4|sharedParkReturned=1|sharedItem=11|localParkReturned=1|localItem=33|pinnedParkReturned=1|pinnedItem=22|pinnedBroadcastDelta=1|waitForWorkWoken=1
+     ```
+
+     (`grep -c "record:publicwake|case=PWC4|"` returns `1`, status `0`). The shell's `parse_record_line` accepts
+     this existing record shape and binds its fields to these values in its PARSER control, while rejecting a
+     field-removed copy. This control proves the record detector and invocation boundary distinguish an emitting
+     public mode from a mode with no record; it is not absence evidence for `--lock-hotpath`.
 
 The fixed implementation must provide the `--lock-hotpath` mode and the LH1–LH4 records; the same contract
 bytes then run green on the final bytes.
