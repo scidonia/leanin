@@ -3367,19 +3367,26 @@ run_md9() {
 # ---------------------------------------------------------------------------------------------------
 measure_usage() {
   cat <<'EOF'
-usage: tests/machine-direct-connection-contract.sh MEASURE --workload echo|h1|vm|paired
+usage: tests/machine-direct-connection-contract.sh MEASURE
+         --workload echo|h1|ordinary-echo|ordinary-h1|pinned-await|vm|paired|paired-ordinary
          --side base|head --tree <repo-root> --out <scratch-dir-outside-repo>
          [--commit <sha>] [--conns <n>] [--rounds <n>] [--payload <bytes>]
          [--iterations <n>] [--cycles <n>] [--base-tree <repo-root>]
 
-Single-side workloads (echo, h1, vm) build a temporary caller against --tree and print one or more
-`mdmeasure|...` records with callgrind Ir/lock/key-count evidence and host/load/commit metadata.
+Single-side workloads (echo, h1, ordinary-echo, ordinary-h1, pinned-await, vm) build a temporary
+caller against --tree and print one or more `mdmeasure|...` records with callgrind Ir/lock/key-count
+evidence and host/load/commit metadata. `echo`/`h1` serve base through `Runtime.serveShared` and
+head through `Runtime.serveSingleOwner`; `ordinary-echo`/`ordinary-h1` serve both sides through
+`Runtime.serveShared` with the same ordinary caller, so a base tree and the head tree run identical
+ordinary callers; `pinned-await` runs a compiled pinned-body echo handler over `PinnedConn` through
+`Runtime.serveGroupCarriers` on a one-worker executor with one carrier.
 `--side base` is for an isolated base archive tree; `--side head` is for the implementation tree.
 `paired` alternates fresh base/head echo servers for --cycles and records per-cycle order, rates and
-load; it takes the base tree from --base-tree (or --tree when --tree is a base tree) and the head tree
-from the invoking checkout or --tree. For paired, `--commit <sha>` supplies the base tree commit when
-the base tree is an isolated archive with no `.git`; the head commit is still read from the head tree.
-No field is compared against a timing threshold or ratio bound.
+load; `paired-ordinary` is the same loop with the ordinary `Runtime.serveShared` echo caller on both
+sides. They take the base tree from --base-tree (or --tree when --tree is a base tree) and the head
+tree from the invoking checkout or --tree. For paired or paired-ordinary, `--commit <sha>` supplies
+the base tree commit when the base tree is an isolated archive with no `.git`; the head commit is
+still read from the head tree. No field is compared against a timing threshold or ratio bound.
 EOF
 }
 
@@ -3500,7 +3507,7 @@ LEAN
 }
 
 measure_echo_source() {
-  local file="$1" side="$2"
+  local file="$1" side="$2" workload="${3:-echo}" ordinary="${4:-0}"
   measure_write_header "$file"
   cat >>"$file" <<'LEAN'
 
@@ -3527,7 +3534,7 @@ private def runServer (side announcePath : String) (conns rounds payload : Nat) 
   let serve ← Runtime.withCarrierLoop fun lp => do
     try
 LEAN
-  if [ "$side" = base ]; then
+  if [ "$ordinary" = 1 ] || [ "$side" = base ]; then
     cat >>"$file" <<'LEAN'
       match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
           (fun c => Runtime.Shared.ofEAsync (echoHandler c rounds payload)) with
@@ -3545,7 +3552,7 @@ LEAN
 LEAN
   fi
   cat >>"$file" <<'LEAN'
-  IO.println s!"measure|workload=echo|side={side}|serve={serve}|done=1"
+  IO.println s!"measure|workload=$workload|side={side}|serve={serve}|done=1"
   (← IO.getStdout).flush
   waitStop (announcePath ++ ".stop")
   Runtime.Io.stop
@@ -3563,7 +3570,7 @@ LEAN
 }
 
 measure_h1_source() {
-  local file="$1" side="$2"
+  local file="$1" side="$2" workload="${3:-h1}" ordinary="${4:-0}"
   measure_write_header "$file"
   cat >>"$file" <<'LEAN'
 
@@ -3601,7 +3608,7 @@ private def runServer (side announcePath : String) (conns rounds payload : Nat) 
     let clock : Runtime.Clock := { hcClock with swept := true }
     try
 LEAN
-  if [ "$side" = base ]; then
+  if [ "$ordinary" = 1 ] || [ "$side" = base ]; then
     cat >>"$file" <<'LEAN'
       match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
           (fun c => Runtime.Shared.ofEAsync
@@ -3621,7 +3628,7 @@ LEAN
 LEAN
   fi
   cat >>"$file" <<'LEAN'
-  IO.println s!"measure|workload=h1|side={side}|serve={serve}|done=1"
+  IO.println s!"measure|workload=$workload|side={side}|serve={serve}|done=1"
   (← IO.getStdout).flush
   waitStop (announcePath ++ ".stop")
   Runtime.Io.stop
@@ -3635,6 +3642,63 @@ public def main (args : List String) : IO UInt32 := do
       MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
         (MeasureContract.parseNat rounds 1000) (MeasureContract.parseNat payload 1024)
   | _ => IO.eprintln "usage: measure-h1 <announce> <conns> <rounds> <payload> <side>"; return 2
+LEAN
+}
+
+measure_pinned_await_source() {
+  local file="$1" side="$2"
+  measure_write_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MeasureContract
+
+async def pinnedEcho (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rounds : Nat) (payload : Nat) : Unit := do
+  for _i in Array.range rounds do
+    let r : Except LeanIn.Net.Error (Option ByteArray) :=
+      await (LeanIn.Async.awaitOp push
+        (Runtime.PinnedConn.recvAsync c (UInt64.ofNat payload)))
+    match r with
+    | .ok (some data) =>
+        let s : Except LeanIn.Net.Error Unit :=
+          await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.sendAsync c data))
+        match s with
+        | .ok () => pure ()
+        | .error _ => throw (IO.userError "measure pinned-await: send failed")
+    | .ok none => throw (IO.userError "measure pinned-await: eof")
+    | .error _ => throw (IO.userError "measure pinned-await: recv failed")
+  return ()
+
+private def runServer (side announcePath : String) (conns rounds payload : Nat) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+    IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => pinnedEcho pc' (Runtime.sharedPush e) rounds payload)
+    pure ()
+  let serve : String ← try
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0)
+        (some conns) true announce body
+      match outcome with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+  IO.println s!"measure|workload=pinned-await|side={side}|serve={serve}|done=1"
+  (← IO.getStdout).flush
+  waitStop (announcePath ++ ".stop")
+  Runtime.Io.stop
+  return 0
+
+end MeasureContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | announce :: conns :: rounds :: payload :: side :: _ =>
+      MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
+        (MeasureContract.parseNat rounds 100) (MeasureContract.parseNat payload 64)
+  | _ => IO.eprintln "usage: measure-pinned-await <announce> <conns> <rounds> <payload> <side>"; return 2
 LEAN
 }
 
@@ -3763,8 +3827,16 @@ measure_run_single() {
     measure_echo_source "$src" "$side"
   elif [ "$workload" = h1 ]; then
     measure_h1_source "$src" "$side"
-  else
+  elif [ "$workload" = ordinary-echo ]; then
+    measure_echo_source "$src" "$side" "$workload" 1
+  elif [ "$workload" = ordinary-h1 ]; then
+    measure_h1_source "$src" "$side" "$workload" 1
+  elif [ "$workload" = pinned-await ]; then
+    measure_pinned_await_source "$src" "$side"
+  elif [ "$workload" = vm ]; then
     measure_vm_source "$src"
+  else
+    setup_error "unknown MEASURE workload: $workload"
   fi
   measure_build_lean "$tree" "$src" "$exe"
   measure_host_fields
@@ -3818,7 +3890,12 @@ measure_run_single() {
   port="$addr_port"
   callgrind_control -i on "$vpid" >/dev/null 2>&1 ||
     setup_error "callgrind_control -i on failed for $workload $side"
-  timeout "$watchdog" python3 "$tmp/client.py" "$workload" "$port" "$conns" "$rounds" "$payload" \
+  local client_mode="$workload"
+  case "$workload" in
+    ordinary-echo | pinned-await) client_mode=echo ;;
+    ordinary-h1) client_mode=h1 ;;
+  esac
+  timeout "$watchdog" python3 "$tmp/client.py" "$client_mode" "$port" "$conns" "$rounds" "$payload" \
     "$watchdog" >"$outdir/$workload-$side.client.log" 2>&1 || client_status=$?
   if [ "$client_status" -ne 0 ]; then
     kill -TERM "$vpid" 2>/dev/null || true
@@ -3861,13 +3938,20 @@ measure_run_single() {
   [ -s "$cg.$side" ] || setup_error "callgrind dump file was not produced: $cg.$side"
   bounded_build callgrind_annotate --inclusive=no "$cg.$side" >"$annot" 2>"$outdir/$workload-$side.annotate.err" ||
     setup_error "callgrind_annotate failed for $workload $side"
-  parse="$(measure_extract "$annot" \
-    'Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_')"
+  local syms='Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_'
+  if [ "$workload" = pinned-await ]; then
+    syms='pinnedAwaitOp commitCallerItem OwnerStop_register OwnerStop_commit OwnerStop_identifies recvAsync sendAsyncCore'
+  fi
+  parse="$(measure_extract "$annot" "$syms")"
   IFS=$'\t' read -r ir locks keycounts_line <<<"$parse"
-  command="valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=$cg $exe $announce $conns $rounds $payload $side; python3 client.py $workload $port $conns $rounds $payload"
+  command="valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=$cg $exe $announce $conns $rounds $payload $side; python3 client.py $client_mode $port $conns $rounds $payload"
   dims="conns=$conns|rounds=$rounds|payload=$payload"
-  if [ "$workload" = h1 ]; then
+  if [ "$workload" = h1 ] || [ "$workload" = ordinary-h1 ]; then
     limits="local H1-shaped fixture, not the sc-http-lean codec (H1 codec cost remains #141/#142/#143); both base and head use the same deterministic HarnessClock swept=true setup with a long loop-armed timer before serving; loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  elif [ "$workload" = ordinary-echo ]; then
+    limits="ordinary serveShared caller on both base and head; local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  elif [ "$workload" = pinned-await ]; then
+    limits="compiled pinned-body echo over PinnedConn through serveGroupCarriers on a one-worker executor and one carrier; local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
   else
     limits="local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
   fi
@@ -3907,13 +3991,18 @@ measure_stop_plain_server() {
 
 measure_paired() {
   local tree="$1" base_tree="$2" outdir="$3" conns="$4" rounds="$5" payload="$6" cycles="$7"
-  local base_commit_arg="${8:-}"
+  local base_commit_arg="${8:-}" workload="${9:-paired}" ordinary="${10:-0}"
   local base_src="$tmp/measure-echo-base.lean" head_src="$tmp/measure-echo-head.lean"
   local base_exe="$tmp/measure-echo-base" head_exe="$tmp/measure-echo-head"
   local base_commit head_commit side order exe port start_ns end_ns elapsed ratio
   local load_before load_after dims keycounts
-  measure_echo_source "$base_src" base
-  measure_echo_source "$head_src" head
+  if [ "$ordinary" = 1 ]; then
+    measure_echo_source "$base_src" base ordinary-echo 1
+    measure_echo_source "$head_src" head ordinary-echo 1
+  else
+    measure_echo_source "$base_src" base
+    measure_echo_source "$head_src" head
+  fi
   measure_build_lean "$base_tree" "$base_src" "$base_exe"
   measure_build_lean "$tree" "$head_src" "$head_exe"
   if ! base_commit="$(git -C "$base_tree" rev-parse HEAD 2>/dev/null)"; then
@@ -3925,6 +4014,10 @@ measure_paired() {
   fi
   head_commit="$(git -C "$tree" rev-parse HEAD 2>/dev/null || printf unknown)"
   measure_host_fields
+  local paired_limits="local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+  if [ "$ordinary" = 1 ]; then
+    paired_limits="local loopback only; paired ordinary serveShared echo callers on both base and head; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+  fi
   declare -A rps_by_side=() side_load_before=() side_load_after=() side_port=()
   local cycle_index
   for cycle_index in $(seq 1 "$cycles"); do
@@ -3965,10 +4058,10 @@ measure_paired() {
       dims="conns=$conns|rounds=$rounds|payload=$payload|cycles=$cycles"
       local record_commit="$head_commit"
       if [ "$side" = base ]; then record_commit="$base_commit"; fi
-      measure_finish_record paired "$side" "$record_commit" "${record_commit:0:7}" \
+      measure_finish_record "$workload" "$side" "$record_commit" "${record_commit:0:7}" \
         "python3 client.py echo ${side_port[$side]} $conns $rounds $payload (base=$base_commit head=$head_commit order=$order cycle=$cycle_index)" \
         "$dims" "$outdir" "n/a" "n/a" "$keycounts" "inconclusive; no throughput claim" \
-        "local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+        "$paired_limits"
       measure_host_fields
     done
   done
@@ -4001,12 +4094,12 @@ measure_main() {
     esac
   done
   case "$workload" in
-    echo | h1 | vm | paired) ;;
-    *) setup_error "MEASURE requires --workload echo|h1|vm|paired" ;;
+    echo | h1 | ordinary-echo | ordinary-h1 | pinned-await | vm | paired | paired-ordinary) ;;
+    *) setup_error "MEASURE requires --workload echo|h1|ordinary-echo|ordinary-h1|pinned-await|vm|paired|paired-ordinary" ;;
   esac
-  if [ "$workload" = paired ]; then
+  if [ "$workload" = paired ] || [ "$workload" = paired-ordinary ]; then
     if [ -z "$tree" ] || [ -z "$out" ]; then
-      setup_error "MEASURE paired requires --tree and --out"
+      setup_error "MEASURE $workload requires --tree and --out"
     fi
   else
     if [ -z "$side" ] || { [ "$side" != base ] && [ "$side" != head ]; }; then
@@ -4035,7 +4128,7 @@ measure_main() {
     command -v "$tool" >/dev/null 2>&1 ||
       setup_error "MEASURE requires $tool on PATH"
   done
-  if [ "$workload" = paired ]; then
+  if [ "$workload" = paired ] || [ "$workload" = paired-ordinary ]; then
     if [ -z "$base_tree" ]; then
       if [ -f "$tree/LeanIn/Runtime/Net.lean" ] && \
         grep -q 'serveSingleOwner' "$tree/LeanIn/Runtime/Net.lean"; then
@@ -4046,9 +4139,12 @@ measure_main() {
       fi
     fi
     [ -n "$base_tree" ] ||
-      setup_error "MEASURE paired needs --base-tree <isolated base tree> when --tree is the head tree"
+      setup_error "MEASURE $workload needs --base-tree <isolated base tree> when --tree is the head tree"
     base_tree="$(cd "$base_tree" && pwd)"
-    measure_paired "$tree" "$base_tree" "$out" "$conns" "$rounds" "$payload" "$cycles" "$commit"
+    local ordinary=0
+    if [ "$workload" = paired-ordinary ]; then ordinary=1; fi
+    measure_paired "$tree" "$base_tree" "$out" "$conns" "$rounds" "$payload" "$cycles" "$commit" \
+      "$workload" "$ordinary"
     return 0
   fi
   if [ -z "$commit" ]; then
@@ -4110,6 +4206,21 @@ md7_compare_rows() { # label actual expected
   fi
 }
 
+md7_compare_rows18() { # label actual expected
+  local label="$1" actual="$2" expected="$3" diff_out="$tmp/md7.diff"
+  if ! diff -u "$expected" "$actual" >"$diff_out"; then
+    then_failed "MD7 Then: $label rows differ from the recorded §18 identity values" \
+      "$(head -n 20 "$diff_out")"
+  fi
+}
+
+md7_table_block() { # file header_exact out
+  local file="$1" header="$2" out="$3" block="$tmp/md7.table.block"
+  awk -v h="$header" '$0 == h { f = 1 } f && /^$/ { exit } f { print }' "$file" >"$block"
+  [ -s "$block" ] || then_failed "MD7 Then: anchored table is absent" "file: $file" "header: $header"
+  md7_table_rows "$block" "$out"
+}
+
 run_md7() {
   local interface="docs/interface.md" guide="docs/async-guide.md"
   local spec="docs/design/12-machine-spec.md" compiled="docs/design/07-compiled-machines.md"
@@ -4143,6 +4254,93 @@ run_md7() {
     END { exit !found }' "$md7dir/interface.table" ||
     then_failed "MD7 Then: interface awaitability table lacks the directOpCounts io row"
 
+  awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' \
+    "$interface" >"$md7dir/interface.table.region"
+  local if_sha if_headings if_rows
+  if_sha="$(sha256sum "$md7dir/interface.table.region" | awk '{print $1}')"
+  if_headings="$(grep -c '^#### ' "$md7dir/interface.table.region" || true)"
+  if_rows="$(grep -c '^| ' "$md7dir/interface.table.region" || true)"
+  [ "$if_sha" = 'ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f' ] ||
+    then_failed "MD7 Then: interface awaitability table class/row region changed" \
+      "sha256=$if_sha" "expected_sha256=ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f"
+  [ "$if_headings" -eq 10 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 10 class headings" \
+      "heading_count=$if_headings"
+  [ "$if_rows" -eq 590 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 590 table rows" \
+      "row_count=$if_rows"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    $0 == "#### machine-direct" { on = 1; next }
+    on && /^#### / { exit }
+    on && substr($0, 1, 1) == "|" {
+      line = $0
+      sub(/^[ \t]*\|/, "", line)
+      n = split(line, f, "|")
+      if (n >= 3) {
+        name = trim(f[1]); gsub(/`/, "", name); name = trim(name)
+        cls = trim(f[2])
+        if (name != "" && name != "Name" && name !~ /^-+$/) print name "|" cls
+      }
+    }
+  ' "$interface" >"$md7dir/interface.machine-direct"
+  local md_rows
+  md_rows="$(wc -l <"$md7dir/interface.machine-direct" | tr -d ' ')"
+  [ "$md_rows" -eq 21 ] ||
+    then_failed "MD7 Then: interface awaitability table must keep 21 machine-direct rows" \
+      "machine_direct_rows=$md_rows"
+  cat >"$md7dir/interface.machine-direct.expected" <<'EOF'
+LeanIn.Async.Machine.awaitOp|machine-direct
+LeanIn.Async.Op.close|machine-direct
+LeanIn.Async.Op.read|machine-direct
+LeanIn.Async.Op.send|machine-direct
+LeanIn.Async.Op.sendAll|machine-direct
+LeanIn.Async.awaitOp|machine-direct
+LeanIn.Runtime.Io.acceptRaw|machine-direct
+LeanIn.Runtime.Io.closeRaw|machine-direct
+LeanIn.Runtime.Io.recvRaw|machine-direct
+LeanIn.Runtime.Io.recvStallRaw|machine-direct
+LeanIn.Runtime.Io.recvTimeoutRaw|machine-direct
+LeanIn.Runtime.Io.sendAllRaw|machine-direct
+LeanIn.Runtime.Io.sendRaw|machine-direct
+LeanIn.Runtime.Io.sleepRaw|machine-direct
+LeanIn.Runtime.RawCell.await|machine-direct
+LeanIn.Runtime.RawCell.new|machine-direct
+LeanIn.Runtime.RawCell.resolve|machine-direct
+LeanIn.Runtime.VM.runAsync|machine-direct
+LeanIn.Runtime.selectRaw|machine-direct
+LeanIn.Runtime.timeoutRaw|machine-direct
+LeanIn.Runtime.timerRaw|machine-direct
+EOF
+  LC_ALL=C sort "$md7dir/interface.machine-direct" >"$md7dir/interface.machine-direct.sorted"
+  LC_ALL=C sort "$md7dir/interface.machine-direct.expected" >"$md7dir/interface.machine-direct.expected.sorted"
+  diff -u "$md7dir/interface.machine-direct.expected.sorted" "$md7dir/interface.machine-direct.sorted" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: interface awaitability table machine-direct row set changed" \
+      "$(head -n 20 "$tmp/md7.diff")"
+  awk '/^## 9\. Refusal messages/{f=1} f && /^\| MT/{print}' "$interface" >"$md7dir/interface.mt"
+  local mt_rows mt_sha
+  mt_rows="$(wc -l <"$md7dir/interface.mt" | tr -d ' ')"
+  mt_sha="$(sha256sum "$md7dir/interface.mt" | awk '{print $1}')"
+  [ "$mt_rows" -eq 82 ] ||
+    then_failed "MD7 Then: interface refusal table must keep 82 MT rows" "mt_rows=$mt_rows"
+  [ "$mt_sha" = '1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719' ] ||
+    then_failed "MD7 Then: interface refusal table MT rows changed" \
+      "sha256=$mt_sha" "expected_sha256=1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719"
+
+  md7_para_flat "$interface" '**The caller-owned serve route serves one listener on a loop the caller already owns.**' \
+    "$md7dir/interface-shared.txt"
+  for phrase in \
+    'On the qualified single-owner shape — the connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread'"'"'s current loop and is not stopping — an ordinary `Runtime.serveShared` body receives a direct-view `Conn` automatically, with no separate entry point' \
+    '`recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called from the loop owner thread take the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw-registry entry, `Task`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel' \
+    'the serving root'"'"'s delivery route is published internally on that direct view so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep routing through the existing machinery' \
+    'Unqualified shapes delegate unchanged to the general path' \
+    '`Conn.setDelivery` still refuses a direct view with the existing exact text' \
+    'all public signatures and the `Conn`/`Op.Interface` contracts are unchanged' \
+    'no timing or throughput promise is made'; do
+    md7_require_text "interface serveShared direct-delivery passage" "$md7dir/interface-shared.txt" "$phrase"
+  done
+
   md7_para "$interface" '**The single-owner direct serve route is opt-in and restricted.**' \
     "$md7dir/interface-serve.txt"
   local phrase
@@ -4156,7 +4354,7 @@ run_md7() {
     '`closeRaw` stays the unchanged synchronous close' \
     '`Conn` remains opaque and `Op.Interface`/`Op.leanIn` work unchanged over the direct view' \
     'default context (`ctx = 0`)' \
-    '`serveShared`/group/pinned connections' \
+    'non-qualifying `serveShared` shapes, group/pinned connections' \
     'cross-thread calls' \
     'an already-occupied same-direction direct slot' \
     'withdrawable/timeout/control raw forms' \
@@ -4188,6 +4386,10 @@ run_md7() {
   # docs/async-guide.md: direct serve section, Op.Interface/no-new-form, VM runner fast paths.
   md7_section "$guide" '### Serving one caller-owned loop directly' "$md7dir/guide-serve.txt"
   for phrase in \
+    'Ordinary `Runtime.serveShared` can select direct delivery automatically on the qualified single-owner shape, with no separate entry point' \
+    '-- inside Runtime.withCarrierLoop with Runtime.runOn lp e' \
+    'Runtime.serveShared lp e hooks addr count? announce fun c =>' \
+    'Runtime.Shared.ofEAsync (echo c)' \
     '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
     'Runtime.withCarrierLoop' \
     'Runtime.runOn lp e' \
@@ -4198,25 +4400,28 @@ run_md7() {
     'no new interface builder or classifier form' \
     'codec.run (LeanIn.Async.Op.leanIn c clock) completion' \
     '`ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop is the calling thread'"'"'s current loop and not stopping' \
+    'both an ordinary `Runtime.serveShared` body and a `Runtime.serveSingleOwner` body receive the direct-view `Conn`' \
     '`Io.recvRaw`, `Io.recvStallRaw`, `Io.sendRaw` and `Io.sendAllRaw`' \
     'owner-only direct slot table' \
     'no per-operation ticket, raw-registry entry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
     '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel and `closeRaw` is unchanged' \
+    'On the ordinary `serveShared` body the serving root'"'"'s delivery route is published internally on that direct view, so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep routing through the existing machinery' \
     '`Op.leanIn c clock` keeps the same `Op.Interface`' \
     'unswept deadlined read falls back to the general `recvTimeoutRaw` path' \
     'default context' \
-    '`serveShared`/group/pinned connections' \
+    'non-qualifying `serveShared` shapes, group/pinned connections' \
     'calls from another thread' \
     'an occupied same-direction direct slot' \
     'withdrawable/timeout/control raw forms' \
     'awaited `Conn.*`, `sleepRaw`/`acceptRaw`' \
     'whose deadline cannot be measured on the loop'"'"'s own wheel' \
     'Overlapping same-direction writes queue through the general fallback; overlapping reads on one connection are unsupported because the C shim has one native read slot' \
-    '`Conn.setDelivery` is refused on a direct view with a typed `IO.Error.userError`' \
+    '`Conn.setDelivery` is refused on a direct view with the existing exact text and `IO.Error.userError`' \
     '`Io.CarrierLoop.directOpCounts lp` reports `(directHits, fallbacks)` for raw leaves only' \
     '`closeRaw` is not counted; awaited `Conn.*` general-path operations do not increment the raw-leaf fallback counter' \
     'Per-connection accept, body-slot and owner-stop registration/commit remain on the general accounting path' \
     'the shape makes no timing or throughput promise' \
+    'ordinary `serveShared` single-owner direct delivery measurements are in `docs/PERFORMANCE.md` §18' \
     'local H1-shaped fixture records in `docs/PERFORMANCE.md` §17 are not `sc-http-lean` H1 codec cost (that remains separate, #141/#142/#143)'; do
     md7_require_text "async-guide direct-serve section" "$md7dir/guide-serve.txt" "$phrase"
   done
@@ -4304,25 +4509,32 @@ run_md7() {
     then_failed "MD7 Then: cancellation page carries no-scope/single-owner wording outside the two scoped paragraphs" \
       "matching_lines=$cancel_hits"
 
-  # docs/PERFORMANCE.md: §1-§17 structure, §17 metadata, exact tables and invocations, decision/limits.
+  # docs/PERFORMANCE.md: §1-§18 structure, §17 metadata, exact tables and invocations, decision/limits.
   local perf_heading='## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)'
+  local perf18_heading='## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 6c7d829)'
   grep -Fxq -- "$perf_heading" "$perf" ||
     then_failed "MD7 Then: PERFORMANCE lacks the §17 heading" "expected: $perf_heading"
+  grep -Fxq -- "$perf18_heading" "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE lacks the §18 heading" "expected: $perf18_heading"
   local heading_numbers
   heading_numbers="$(grep -cE '^## [0-9]+\. ' "$perf" || true)"
-  [ "$heading_numbers" -eq 17 ] ||
-    then_failed "MD7 Then: PERFORMANCE must have §1-§17 headings" "heading_count=$heading_numbers"
+  [ "$heading_numbers" -eq 18 ] ||
+    then_failed "MD7 Then: PERFORMANCE must have §1-§18 headings" "heading_count=$heading_numbers"
   awk '/^## [0-9]+\. / { n = $2; sub(/\./, "", n); want++; if (n + 0 != want) exit 1 }
-    END { if (want != 17) exit 1 }' "$perf" ||
-    then_failed "MD7 Then: PERFORMANCE §1-§17 headings are not in numeric order"
-  local line15 line16 line17
+    END { if (want != 18) exit 1 }' "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE §1-§18 headings are not in numeric order"
+  local line15 line16 line17 line18
   line15="$(grep -nE '^## 15\. Echo and await allocation, refcount and GC reductions \(measured on `bfe8522`\)' "$perf" | cut -d: -f1 || true)"
   line16="$(grep -nE '^## 16\. Echo-path mutex and waiter-registration reductions \(measured on `07e170e`\)' "$perf" | cut -d: -f1 || true)"
   line17="$(grep -nF -- "$perf_heading" "$perf" | cut -d: -f1 || true)"
+  line18="$(grep -nF -- "$perf18_heading" "$perf" | cut -d: -f1 || true)"
   [ -n "$line15" ] && [ -n "$line16" ] && [ -n "$line17" ] &&
     [ "$line15" -lt "$line16" ] && [ "$line16" -lt "$line17" ] ||
     then_failed "MD7 Then: PERFORMANCE §15/§16/§17 order changed" \
       "line15=${line15:-none}" "line16=${line16:-none}" "line17=${line17:-none}"
+  [ -n "$line18" ] && [ "$line17" -lt "$line18" ] ||
+    then_failed "MD7 Then: PERFORMANCE §17/§18 order changed" \
+      "line17=${line17:-none}" "line18=${line18:-none}"
 
   awk '/^## 17\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 17\. / { exit } f { print }' \
     "$perf" >"$md7dir/perf17.md"
@@ -4527,7 +4739,294 @@ EOF
   grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
     then_failed "MD7 Then: performance 17.5 paired invocation is absent or changed" "expected: $expected"
 
-  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §17 metadata/tables/invocations/decision/limits pinned by text identity\n'
+  # docs/PERFORMANCE.md: §18 ordinary serveShared direct delivery and pinned-body-await S2 profile.
+  awk '/^## 18\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 18\. / { exit } f { print }' \
+    "$perf" >"$md7dir/perf18.md"
+  local perf18="$md7dir/perf18.md"
+  for phrase in \
+    '### 18.1 Provenance, workloads and method' \
+    '### 18.2 Callgrind: ordinary serveShared echo and H1-shaped fixture' \
+    '### 18.3 Paired same-host throughput, decision, residual and limits' \
+    '### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)' \
+    '### 18.5 Pinned-body-await S2 profile, disposition and commands'; do
+    md7_require_text "performance §18 subsection" "$perf18" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'These rows were measured on' "$md7dir/p18-provenance.txt"
+  for phrase in \
+    'These rows were measured on 2026-12-18' \
+    'local host `guanyin`' \
+    'kernel `6.18.67`' \
+    'AMD Ryzen 9 7950X3D 16-Core Processor' \
+    '32 online logical CPUs' \
+    'The base is v0.25.0 commit `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`)' \
+    'unpacked as an isolated archive at `/tmp/d254-base-v025` outside the repository' \
+    'the head is runtime commit `6c7d829e14219c749daf77334a5a0bb6657abd63` (`6c7d829`)' \
+    'The measurement tree is test commit `f038581b1b3747c8018163b71229c20c368a8ed9` (`f038581`)' \
+    'whose runtime code is identical to `6c7d829`' \
+    'head rows are labeled with `--commit 6c7d829e14219c749daf77334a5a0bb6657abd63`' \
+    'Measurements are local loopback only, one server process and one deterministic client' \
+    'No cloud worker was created, reused or deleted'; do
+    md7_require_text "performance 18.1 provenance" "$md7dir/p18-provenance.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'The two connection workloads both serve through ordinary' "$md7dir/p18-workloads.txt"
+  for phrase in \
+    'ordinary `Runtime.serveShared` with a `Shared.ofEAsync` body on base and head' \
+    '1 connection × 1,000 rounds × 1,024-byte payload' \
+    '`ordinary-echo` is the raw loopback echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`) with a 60,000 ms `recvStallRaw` deadline on the loop'"'"'s normal wheel (no `HarnessClock`; the timeout never fires)' \
+    '`ordinary-h1` is an H1-shaped compiled `Op.Interface` body (a 1-byte read per round and a fixed 1,024-byte response) over `Op.leanIn c clock`' \
+    'both sides create a `HarnessClock` and arm a 60,000 ms harness timer on the loop before serving, using `{ hcClock with swept := true }` (virtual wheel 0, same deterministic setup on both sides)' \
+    'The fixture is not the `sc-http-lean` H1 codec; H1 codec/parser cost remains separate in `sc-http-lean` (#141/#142/#143)' \
+    'Base serves both workloads through the general ticketed route; head selects the direct view automatically on the qualified single-owner `serveShared` shape'; do
+    md7_require_text "performance 18.1 connection workloads" "$md7dir/p18-workloads.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'For the server workloads, callgrind is enabled only' "$md7dir/p18-method.txt"
+  for phrase in \
+    'callgrind is enabled only for the client exchange (`callgrind_control -i on` before the client, `callgrind_control -i off` after it, then `callgrind_control --dump`)' \
+    'the server only is measured' \
+    'The `locks` column is the sum of the `pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`' \
+    'callgrind Ir and lock counts are deterministic and are the primary evidence'; do
+    md7_require_text "performance 18.1 method" "$md7dir/p18-method.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'Primary load snapshots' "$md7dir/p18-loads.txt"
+  for phrase in \
+    'Primary load snapshots (1/5/15-minute, before/after): echo base `13.81,12.01,10.91` / `13.81,12.01,10.91` and head `13.18,11.91,10.88` / `13.41,11.98,10.91`' \
+    'h1 base `13.77,12.08,10.95` / `13.77,12.08,10.95` and head `14.03,12.16,10.98` / `13.79,12.14,10.98`'; do
+    md7_require_text "performance 18.1 load snapshots" "$md7dir/p18-loads.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.2 Callgrind: ordinary serveShared echo and H1-shaped fixture' "$md7dir/s18-2.md"
+  md7_table_block "$md7dir/s18-2.md" '| workload | side | commit | Ir | locks |' "$md7dir/s18-2.rows"
+  grep -Fxq 'workload|side|commit|Ir|locks' "$md7dir/s18-2.rows" ||
+    then_failed "MD7 Then: performance 18.2 callgrind table header changed"
+  tail -n +3 "$md7dir/s18-2.rows" >"$md7dir/s18-2.data"
+  cat >"$md7dir/s18-2.expected" <<'EOF'
+`ordinary-echo`|base|`b79cb0d`|54,117,817|4,158,154
+`ordinary-echo`|head|`6c7d829`|40,951,863|2,053,537
+`ordinary-h1`|base|`b79cb0d`|62,781,097|4,593,394
+`ordinary-h1`|head|`6c7d829`|49,837,504|2,548,324
+EOF
+  md7_compare_rows18 "performance 18.2 ordinary callgrind table" "$md7dir/s18-2.data" "$md7dir/s18-2.expected"
+
+  md7_table_block "$md7dir/s18-2.md" '| workload | side | `np_ctx_raw_register_t` | `np_ctx_raw_take_t` | `np_ctx_direct_` self Ir |' "$md7dir/s18-2-keys.rows"
+  grep -Fxq 'workload|side|`np_ctx_raw_register_t`|`np_ctx_raw_take_t`|`np_ctx_direct_` self Ir' "$md7dir/s18-2-keys.rows" ||
+    then_failed "MD7 Then: performance 18.2 key-count table header changed"
+  tail -n +3 "$md7dir/s18-2-keys.rows" >"$md7dir/s18-2-keys.data"
+  cat >"$md7dir/s18-2-keys.expected" <<'EOF'
+`ordinary-echo`|base|222,111|190,000|n/a
+`ordinary-echo`|head|n/a|n/a|702,579
+`ordinary-h1`|base|222,111|190,000|n/a
+`ordinary-h1`|head|n/a|n/a|702,004
+EOF
+  md7_compare_rows18 "performance 18.2 key-count table" "$md7dir/s18-2-keys.data" "$md7dir/s18-2-keys.expected"
+
+  md7_para_flat "$perf18" 'Head against base: `ordinary-echo` Ir' "$md7dir/p18-2-delta.txt"
+  for phrase in \
+    'Head against base: `ordinary-echo` Ir −13,165,954 (−24.3%) and locks −2,104,617 (−50.6%)' \
+    '`ordinary-h1` Ir −12,943,593 (−20.6%) and locks −2,045,070 (−44.5%)'; do
+    md7_require_text "performance 18.2 head-against-base" "$md7dir/p18-2-delta.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'The raw-registry entries report' "$md7dir/p18-2-keys-note.txt"
+  md7_require_text "performance 18.2 key-count note" "$md7dir/p18-2-keys-note.txt" \
+    'The raw-registry entries report `n/a` on head and the direct-leaf symbol-class sum is reported on head; these are different symbol classes, so the count is not a same-symbol delta'
+  md7_para_flat "$perf18" '**Decision:** keep automatic direct delivery' "$md7dir/p18-2-decision.txt"
+  for phrase in \
+    '**Decision:** keep automatic direct delivery for ordinary `Runtime.serveShared` on the qualified single-owner shape' \
+    'Callgrind shows the intended raw-registry and direct-wrapper work reduced and the direct slot table accounting for the raw leaves; no timing threshold or speedup ratio is asserted'; do
+    md7_require_text "performance 18.2 decision" "$md7dir/p18-2-decision.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.3 Paired same-host throughput, decision, residual and limits' "$md7dir/s18-3.md"
+  md7_table_block "$md7dir/s18-3.md" '| cycle | order | base rps | head rps | head/base |' "$md7dir/s18-3.rows"
+  grep -Fxq 'cycle|order|base rps|head rps|head/base' "$md7dir/s18-3.rows" ||
+    then_failed "MD7 Then: performance 18.3 paired table header changed"
+  tail -n +3 "$md7dir/s18-3.rows" >"$md7dir/s18-3.data"
+  cat >"$md7dir/s18-3.expected" <<'EOF'
+1|base head|42,018.57|45,168.75|1.0750
+2|head base|42,698.55|44,403.79|1.0399
+3|base head|42,442.66|44,851.90|1.0568
+4|head base|43,732.67|47,784.24|1.0926
+5|base head|44,833.00|47,208.56|1.0530
+6|head base|43,250.35|40,918.87|0.9461
+EOF
+  md7_compare_rows18 "performance 18.3 paired table" "$md7dir/s18-3.data" "$md7dir/s18-3.expected"
+  md7_para_flat "$perf18" 'Paired interleaved throughput is supporting evidence only:' "$md7dir/p18-3-paired.txt"
+  for phrase in \
+    'Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 5,000 rounds × 1,024 bytes' \
+    'ordinary `serveShared` echo' \
+    'base `b79cb0d` against head `6c7d829`' \
+    'order alternating `base,head` / `head,base`' \
+    'Load snapshot started at `13.41,12.09,10.97` and moved to `13.61,12.15,11.00`'; do
+    md7_require_text "performance 18.3 paired passage" "$md7dir/p18-3-paired.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'Head/base ratios are' "$md7dir/p18-3-ratios.txt"
+  for phrase in \
+    'Head/base ratios are 1.0750, 1.0399, 1.0568, 1.0926, 1.0530, 0.9461 (sorted 0.9461, 1.0399, 1.0530, 1.0568, 1.0750, 1.0926; median ~1.055; range 0.9461–1.0926)' \
+    'The paired head records name the measurement tree commit `f038581`, whose runtime code is identical to `6c7d829`' \
+    'the paired decision is `inconclusive; no throughput claim`; no timing threshold or ratio bound is asserted' \
+    'Callgrind instruction and lock counts are the primary evidence'; do
+    md7_require_text "performance 18.3 ratio/decision passage" "$md7dir/p18-3-ratios.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '**Limits and residuals.**' "$md7dir/p18-3-limits.txt"
+  for phrase in \
+    'The connection rows are local loopback only' \
+    'the H1-shaped fixture is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`, #141/#142/#143)' \
+    'Per-connection accept, `ServeBodySlot` and `OwnerStop` registration/commit remain on the general accounting path' \
+    'direct `recvStallRaw` deadline expiry is not exercised by the contract' \
+    '`Conn.setDelivery` is refused on a direct view' \
+    '`directOpCounts` counts raw leaves only (`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted)' \
+    'Raw callgrind files, annotate output and `records.txt` were kept as external scratch evidence and are not committed under `bench/results/`'; do
+    md7_require_text "performance 18.3 limits" "$md7dir/p18-3-limits.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)' "$md7dir/s18-4.md"
+  md7_para_flat "$perf18" 'Software-event profile of the server only' "$md7dir/p18-4-profile.txt"
+  for phrase in \
+    '`/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf` (perf 7.3.9)' \
+    '`perf record -e cpu-clock -F 999` under `perf_event_paranoid=2`' \
+    'user-space self-time symbols and no callgraph' \
+    '`ordinary-echo` ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024 bytes'; do
+    md7_require_text "performance 18.4 profile passage" "$md7dir/p18-4-profile.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'The server executables' "$md7dir/p18-4-servers.txt"
+  for phrase in \
+    '`/tmp/d254-echo-base`, `/tmp/d254-echo-head`, `/tmp/d254-h1-base` and `/tmp/d254-h1-head`' \
+    'compiled from the same ordinary `serveShared` echo/H1 bodies embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees'; do
+    md7_require_text "performance 18.4 server-source note" "$md7dir/p18-4-servers.txt" "$phrase"
+  done
+  awk 'index($0, "/bin/perf record -e cpu-clock -F 999 ") { print }' "$md7dir/s18-4.md" \
+    >"$md7dir/s18-4.commands"
+  local perf_cmd_count
+  perf_cmd_count="$(wc -l <"$md7dir/s18-4.commands" | tr -d ' ')"
+  [ "$perf_cmd_count" -eq 4 ] ||
+    then_failed "MD7 Then: performance 18.4 must record 4 exact perf invocations" \
+      "command_count=$perf_cmd_count"
+  cat >"$md7dir/s18-4.commands.expected" <<'EOF'
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-cpu-profile-final/echo-base.port 1 100000 1024 base
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-head.perf.data -- /tmp/d254-echo-head /tmp/d254-cpu-profile-final/echo-head.port 1 100000 1024 head
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-base.perf.data -- /tmp/d254-h1-base /tmp/d254-cpu-profile-final/h1-base.port 1 50000 1024 base
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-head.perf.data -- /tmp/d254-h1-head /tmp/d254-cpu-profile-final/h1-head.port 1 50000 1024 head
+EOF
+  diff -u "$md7dir/s18-4.commands.expected" "$md7dir/s18-4.commands" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: performance 18.4 perf invocations changed" "$(head -n 20 "$tmp/md7.diff")"
+  md7_table_block "$md7dir/s18-4.md" '| workload | side | samples | event count (approx., ns) | load before/after |' "$md7dir/s18-4.rows"
+  grep -Fxq 'workload|side|samples|event count (approx., ns)|load before/after' "$md7dir/s18-4.rows" ||
+    then_failed "MD7 Then: performance 18.4 perf table header changed"
+  tail -n +3 "$md7dir/s18-4.rows" >"$md7dir/s18-4.data"
+  cat >"$md7dir/s18-4.expected" <<'EOF'
+`ordinary-echo`|base|1,003 (header 1K)|1,004,004,003|`12.17,11.92,10.58` / `12.17,11.92,10.58`
+`ordinary-echo`|head|893|893,893,893|`12.39,11.98,10.62` / `12.39,11.98,10.62`
+`ordinary-h1`|base|603|603,603,603|`12.04,11.91,10.60` / `12.04,11.91,10.60`
+`ordinary-h1`|head|490|490,490,490|`12.92,12.09,10.67` / `12.92,12.09,10.67`
+EOF
+  md7_compare_rows18 "performance 18.4 perf table" "$md7dir/s18-4.data" "$md7dir/s18-4.expected"
+  md7_para_flat "$perf18" 'A `python3` echo-protocol client' "$md7dir/p18-4-client.txt"
+  for phrase in \
+    'A `python3` echo-protocol client ran against the announced port of each server' \
+    '`perf report -i <data> --stdio --no-children --percent-limit 0.5 --sort symbol`'; do
+    md7_require_text "performance 18.4 client report note" "$md7dir/p18-4-client.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '110,110,110' "$md7dir/p18-4-delta.txt"
+  md7_require_text "performance 18.4 head-against-base" "$md7dir/p18-4-delta.txt" \
+    '`ordinary-echo` −110,110,110 ns (−11.0%); `ordinary-h1` −113,113,113 ns (−18.7%)'
+  md7_para_flat "$perf18" 'Top user-space self-time symbol changes' "$md7dir/p18-4-symbols.txt"
+  for phrase in \
+    '`pthread_mutex_lock` 2.59% → head 1.23%' \
+    '4.79% → 5.04%' \
+    '2.39% → 1.57%' \
+    '4.19% → 3.58%' \
+    '1.33% and `__GI___pthread_mutex_unlock_usercnt` 1.49% → head `pthread_mutex_lock` 1.84%' \
+    '6.97% → 5.92%' \
+    '3.15% → 3.67%' \
+    '4.15% → 4.08%' \
+    'Perf samples are coarse, the host was loaded, and these single readings are not paired ratios; callgrind counts above are the primary evidence and no timing threshold is asserted'; do
+    md7_require_text "performance 18.4 symbol passage" "$md7dir/p18-4-symbols.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.5 Pinned-body-await S2 profile, disposition and commands' "$md7dir/s18-5.md"
+  md7_para_flat "$perf18" 'The pinned-body-await workload is on the head tree' "$md7dir/p18-5-profile.txt"
+  for phrase in \
+    'The pinned-body-await workload is on the head tree (`6c7d829`) only' \
+    '1 connection, 16-byte payload' \
+    'callgrind enabled for the client phase (server only)' \
+    '`PinnedConn.recvAsync`/`sendAsync` through `Async.awaitOp`' \
+    'Rounds 100 against rounds 200'; do
+    md7_require_text "performance 18.5 profile passage" "$md7dir/p18-5-profile.txt" "$phrase"
+  done
+  md7_table_block "$md7dir/s18-5.md" '| rounds | total Ir | pthread mutex lock-sum |' "$md7dir/s18-5.rows"
+  grep -Fxq 'rounds|total Ir|pthread mutex lock-sum' "$md7dir/s18-5.rows" ||
+    then_failed "MD7 Then: performance 18.5 rounds table header changed"
+  tail -n +3 "$md7dir/s18-5.rows" >"$md7dir/s18-5.data"
+  cat >"$md7dir/s18-5.expected" <<'EOF'
+100|21,729,750|783,060
+200|43,271,669|1,559,300
+EOF
+  md7_compare_rows18 "performance 18.5 rounds table" "$md7dir/s18-5.data" "$md7dir/s18-5.expected"
+  md7_para_flat "$perf18" 'Delta per 100 rounds:' "$md7dir/p18-5-delta.txt"
+  for phrase in \
+    'Delta per 100 rounds: 21,541,919 Ir / 776,240 lock-sum = 215,419.19 Ir/round' \
+    '2 awaits per round = 107,709.60 Ir/await' \
+    '7,762.4 lock-sum calls/round'; do
+    md7_require_text "performance 18.5 delta passage" "$md7dir/p18-5-delta.txt" "$phrase"
+  done
+  md7_table_block "$md7dir/s18-5.md" '| symbol | self Ir / 100 rounds | per round | per await |' "$md7dir/s18-5-symbols.rows"
+  grep -Fxq 'symbol|self Ir / 100 rounds|per round|per await' "$md7dir/s18-5-symbols.rows" ||
+    then_failed "MD7 Then: performance 18.5 symbol table header changed"
+  tail -n +3 "$md7dir/s18-5-symbols.rows" >"$md7dir/s18-5-symbols.data"
+  cat >"$md7dir/s18-5-symbols.expected" <<'EOF'
+`PinnedConn.pinnedAwaitOp`|38,400|384|192
+`PinnedConn.commitCallerItem`|13,400|134|67
+`OwnerStop.commit`|18,400|184|92
+`OwnerStop.register`|14,800|148|74
+`OwnerStop.identifies`|14,600|146|73
+EOF
+  md7_compare_rows18 "performance 18.5 symbol table" "$md7dir/s18-5-symbols.data" "$md7dir/s18-5-symbols.expected"
+  md7_para_flat "$perf18" 'Their sum is 99,600' "$md7dir/p18-5-sum.txt"
+  md7_require_text "performance 18.5 symbol sum" "$md7dir/p18-5-sum.txt" \
+    'Their sum is 99,600 self-Ir/100 rounds = 996/round = 498/await, approximately 0.46% of the per-await total Ir'
+  md7_para_flat "$perf18" '**Disposition:**' "$md7dir/p18-5-disposition.txt"
+  for phrase in \
+    '**Disposition:** non-material after the ordinary direct-path work' \
+    '#232 S2 remains deferred/closed as a separate implementation item' \
+    'no second await fast path was added' \
+    '`LeanIn/Async.lean` and `LeanIn/Exe/DefuncEcho.lean` are unchanged' \
+    '#232 remains the tracking issue and no separate implementation item is opened'; do
+    md7_require_text "performance 18.5 disposition" "$md7dir/p18-5-disposition.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '**Limits.** Local loopback only' "$md7dir/p18-5-limits.txt"
+  for phrase in \
+    'Local loopback only' \
+    'callgrind annotate labels are proxy labels for the owner-origin commit and owner-stop work' \
+    'no timing threshold or ratio bound is asserted'; do
+    md7_require_text "performance 18.5 limits" "$md7dir/p18-5-limits.txt" "$phrase"
+  done
+  awk '/^nix develop -c bash tests\/machine-direct-connection-contract\.sh MEASURE / { print }' \
+    "$perf18" >"$md7dir/commands18.txt"
+  local cmd18_count
+  cmd18_count="$(wc -l <"$md7dir/commands18.txt" | tr -d ' ')"
+  [ "$cmd18_count" -eq 7 ] ||
+    then_failed "MD7 Then: performance 18.5 must record 7 exact MEASURE invocations" \
+      "command_count=$cmd18_count"
+  cat >"$md7dir/commands18.expected" <<'EOF'
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 100 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 200 --payload 16
+EOF
+  diff -u "$md7dir/commands18.expected" "$md7dir/commands18.txt" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: performance 18.5 MEASURE invocations are absent or changed" \
+      "$(head -n 20 "$tmp/md7.diff")"
+  md7_para_flat "$perf18" 'The CPU-time profile is recorded in §18.4' "$md7dir/p18-5-profile-note.txt"
+  md7_require_text "performance 18.5 CPU-time profile note" "$md7dir/p18-5-profile-note.txt" \
+    '§18.4 as the software-event `perf record -e cpu-clock -F 999` instrument over the same server workloads for 100,000 (`ordinary-echo`) and 50,000 (`ordinary-h1`) rounds with a 1,024-byte payload'
+
+  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §17 and §18 metadata/tables/invocations/decision/limits pinned by text identity\n'
 }
 
 # ---------------------------------------------------------------------------------------------------

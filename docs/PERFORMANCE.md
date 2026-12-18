@@ -3964,3 +3964,206 @@ Raw records and profiles (external scratch, not committed):
 /tmp/f246-measure/vm-base-scoped.annotate.txt
 /tmp/f246-measure/vm-head-scoped.annotate.txt
 ```
+
+## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 6c7d829)
+
+### 18.1 Provenance, workloads and method
+
+These rows were measured on 2026-12-18 on local host `guanyin`, kernel `6.18.67`, AMD Ryzen 9
+7950X3D 16-Core Processor, 32 online logical CPUs. The base is v0.25.0 commit
+`b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`), unpacked as an isolated archive at
+`/tmp/d254-base-v025` outside the repository; the head is runtime commit
+`6c7d829e14219c749daf77334a5a0bb6657abd63` (`6c7d829`). The measurement tree is test commit
+`f038581b1b3747c8018163b71229c20c368a8ed9` (`f038581`), whose runtime code is identical to
+`6c7d829` (the fixture/test commit does not change runtime); head rows are labeled with
+`--commit 6c7d829e14219c749daf77334a5a0bb6657abd63`. Measurements are local loopback only, one
+server process and one deterministic client. No cloud worker was created, reused or deleted.
+
+The two connection workloads both serve through ordinary `Runtime.serveShared` with a
+`Shared.ofEAsync` body on base and head, 1 connection × 1,000 rounds × 1,024-byte payload.
+`ordinary-echo` is the raw loopback echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`) with a 60,000 ms
+`recvStallRaw` deadline on the loop's normal wheel (no `HarnessClock`; the timeout never fires).
+`ordinary-h1` is an H1-shaped compiled `Op.Interface` body (a 1-byte read per round and a fixed
+1,024-byte response) over `Op.leanIn c clock`; both sides create a `HarnessClock` and arm a
+60,000 ms harness timer on the loop before serving, using `{ hcClock with swept := true }`
+(virtual wheel 0, same deterministic setup on both sides). The fixture is not the `sc-http-lean`
+H1 codec; H1 codec/parser cost remains separate in `sc-http-lean` (#141/#142/#143). Base serves
+both workloads through the general ticketed route; head selects the direct view automatically on
+the qualified single-owner `serveShared` shape.
+
+For the server workloads, callgrind is enabled only for the client exchange
+(`callgrind_control -i on` before the client, `callgrind_control -i off` after it, then
+`callgrind_control --dump`), and the server only is measured. The `locks` column is the sum of the
+`pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`; callgrind Ir and lock
+counts are deterministic and are the primary evidence.
+
+Primary load snapshots (1/5/15-minute, before/after): echo base `13.81,12.01,10.91` /
+`13.81,12.01,10.91` and head `13.18,11.91,10.88` / `13.41,11.98,10.91`; h1 base
+`13.77,12.08,10.95` / `13.77,12.08,10.95` and head `14.03,12.16,10.98` / `13.79,12.14,10.98`.
+
+### 18.2 Callgrind: ordinary serveShared echo and H1-shaped fixture
+
+| workload | side | commit | Ir | locks |
+| --- | --- | --- | ---: | ---: |
+| `ordinary-echo` | base | `b79cb0d` | 54,117,817 | 4,158,154 |
+| `ordinary-echo` | head | `6c7d829` | 40,951,863 | 2,053,537 |
+| `ordinary-h1` | base | `b79cb0d` | 62,781,097 | 4,593,394 |
+| `ordinary-h1` | head | `6c7d829` | 49,837,504 | 2,548,324 |
+
+Head against base: `ordinary-echo` Ir −13,165,954 (−24.3%) and locks −2,104,617 (−50.6%);
+`ordinary-h1` Ir −12,943,593 (−20.6%) and locks −2,045,070 (−44.5%).
+
+Key symbol counts in those records:
+
+| workload | side | `np_ctx_raw_register_t` | `np_ctx_raw_take_t` | `np_ctx_direct_` self Ir |
+| --- | --- | ---: | ---: | ---: |
+| `ordinary-echo` | base | 222,111 | 190,000 | n/a |
+| `ordinary-echo` | head | n/a | n/a | 702,579 |
+| `ordinary-h1` | base | 222,111 | 190,000 | n/a |
+| `ordinary-h1` | head | n/a | n/a | 702,004 |
+
+The raw-registry entries report `n/a` on head and the direct-leaf symbol-class sum is
+reported on head; these are different symbol classes, so the count is not a same-symbol delta.
+
+**Decision:** keep automatic direct delivery for ordinary `Runtime.serveShared` on the qualified
+single-owner shape. Callgrind shows the intended raw-registry and direct-wrapper work reduced and
+the direct slot table accounting for the raw leaves; no timing threshold or speedup ratio is
+asserted.
+
+### 18.3 Paired same-host throughput, decision, residual and limits
+
+Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 5,000 rounds ×
+1,024 bytes, ordinary `serveShared` echo, base `b79cb0d` against head `6c7d829`, order alternating
+`base,head` / `head,base`. Load snapshot started at `13.41,12.09,10.97` and moved to
+`13.61,12.15,11.00`.
+
+| cycle | order | base rps | head rps | head/base |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | base head | 42,018.57 | 45,168.75 | 1.0750 |
+| 2 | head base | 42,698.55 | 44,403.79 | 1.0399 |
+| 3 | base head | 42,442.66 | 44,851.90 | 1.0568 |
+| 4 | head base | 43,732.67 | 47,784.24 | 1.0926 |
+| 5 | base head | 44,833.00 | 47,208.56 | 1.0530 |
+| 6 | head base | 43,250.35 | 40,918.87 | 0.9461 |
+
+Head/base ratios are 1.0750, 1.0399, 1.0568, 1.0926, 1.0530, 0.9461 (sorted 0.9461, 1.0399,
+1.0530, 1.0568, 1.0750, 1.0926; median ~1.055; range 0.9461–1.0926). The paired head records
+name the measurement tree commit `f038581`, whose runtime code is identical to `6c7d829`. With
+concurrent host work and run-to-run noise, the paired decision is
+`inconclusive; no throughput claim`; no timing threshold or ratio bound is asserted. Callgrind
+instruction and lock counts are the primary evidence.
+
+**Limits and residuals.** The connection rows are local loopback only, and the H1-shaped fixture
+is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`,
+#141/#142/#143). Per-connection accept, `ServeBodySlot` and `OwnerStop` registration/commit remain
+on the general accounting path; direct `recvStallRaw` deadline expiry is not exercised by the
+contract; `Conn.setDelivery` is refused on a direct view; and `directOpCounts` counts raw leaves
+only (`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted). Raw callgrind
+files, annotate output and `records.txt` were kept as external scratch evidence and are not
+committed under `bench/results/`.
+
+### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)
+
+Software-event profile of the server only with
+`/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf` (perf 7.3.9),
+`perf record -e cpu-clock -F 999` under `perf_event_paranoid=2`, user-space self-time symbols and
+no callgraph. `ordinary-echo` ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1
+connection × 50,000 rounds × 1,024 bytes.
+
+The server executables `/tmp/d254-echo-base`, `/tmp/d254-echo-head`, `/tmp/d254-h1-base` and
+`/tmp/d254-h1-head` were compiled from the same ordinary `serveShared` echo/H1 bodies embedded in
+the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees. The actual
+profiled invocations were:
+
+```text
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-cpu-profile-final/echo-base.port 1 100000 1024 base
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-head.perf.data -- /tmp/d254-echo-head /tmp/d254-cpu-profile-final/echo-head.port 1 100000 1024 head
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-base.perf.data -- /tmp/d254-h1-base /tmp/d254-cpu-profile-final/h1-base.port 1 50000 1024 base
+/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-head.perf.data -- /tmp/d254-h1-head /tmp/d254-cpu-profile-final/h1-head.port 1 50000 1024 head
+```
+
+A `python3` echo-protocol client ran against the announced port of each server. Each profile was
+reported with `perf report -i <data> --stdio --no-children --percent-limit 0.5 --sort symbol`.
+
+| workload | side | samples | event count (approx., ns) | load before/after |
+| --- | --- | ---: | ---: | --- |
+| `ordinary-echo` | base | 1,003 (header 1K) | 1,004,004,003 | `12.17,11.92,10.58` / `12.17,11.92,10.58` |
+| `ordinary-echo` | head | 893 | 893,893,893 | `12.39,11.98,10.62` / `12.39,11.98,10.62` |
+| `ordinary-h1` | base | 603 | 603,603,603 | `12.04,11.91,10.60` / `12.04,11.91,10.60` |
+| `ordinary-h1` | head | 490 | 490,490,490 | `12.92,12.09,10.67` / `12.92,12.09,10.67` |
+
+Head against base: `ordinary-echo` −110,110,110 ns (−11.0%); `ordinary-h1` −113,113,113 ns
+(−18.7%).
+
+Top user-space self-time symbol changes in the raw reports: `ordinary-echo` base
+`pthread_mutex_lock` 2.59% → head 1.23%, `lean_dec_ref_cold` 4.79% → 5.04%,
+`lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce` 2.39% → 1.57%,
+`lean_alloc_small_object_core` 4.19% → 3.58%; `ordinary-h1` base `pthread_mutex_lock` 1.33% and
+`__GI___pthread_mutex_unlock_usercnt` 1.49% → head `pthread_mutex_lock` 1.84% (the head top list
+prints no unlock row), `lean_dec_ref_cold` 6.97% → 5.92%, `driveOnce` 3.15% → 3.67%,
+`lean_alloc_small_object_core` 4.15% → 4.08%. Perf samples are coarse, the host was loaded, and
+these single readings are not paired ratios; callgrind counts above are the primary evidence and
+no timing threshold is asserted.
+
+### 18.5 Pinned-body-await S2 profile, disposition and commands
+
+The pinned-body-await workload is on the head tree (`6c7d829`) only: 1 connection, 16-byte payload,
+callgrind enabled for the client phase (server only), measuring a pinned-body await/owner-origin
+commit loop (`PinnedConn.recvAsync`/`sendAsync` through `Async.awaitOp`). Rounds 100 against
+rounds 200:
+
+| rounds | total Ir | pthread mutex lock-sum |
+| ---: | ---: | ---: |
+| 100 | 21,729,750 | 783,060 |
+| 200 | 43,271,669 | 1,559,300 |
+
+Delta per 100 rounds: 21,541,919 Ir / 776,240 lock-sum = 215,419.19 Ir/round, with 2 awaits per
+round = 107,709.60 Ir/await, and 7,762.4 lock-sum calls/round.
+
+Symbol self-Ir deltas per 100 rounds (from `callgrind_annotate` labels):
+
+| symbol | self Ir / 100 rounds | per round | per await |
+| --- | ---: | ---: | ---: |
+| `PinnedConn.pinnedAwaitOp` | 38,400 | 384 | 192 |
+| `PinnedConn.commitCallerItem` | 13,400 | 134 | 67 |
+| `OwnerStop.commit` | 18,400 | 184 | 92 |
+| `OwnerStop.register` | 14,800 | 148 | 74 |
+| `OwnerStop.identifies` | 14,600 | 146 | 73 |
+
+Their sum is 99,600 self-Ir/100 rounds = 996/round = 498/await, approximately 0.46% of the
+per-await total Ir.
+
+**Disposition:** non-material after the ordinary direct-path work. #232 S2 remains deferred/closed
+as a separate implementation item; no second await fast path was added, and `LeanIn/Async.lean`
+and `LeanIn/Exe/DefuncEcho.lean` are unchanged. #232 remains the tracking issue and no separate
+implementation item is opened.
+
+**Limits.** Local loopback only; the callgrind annotate labels are proxy labels for the
+owner-origin commit and owner-stop work; no timing threshold or ratio bound is asserted.
+
+Primary ordinary callgrind (from the worktree at `6c7d829`, all exit 0):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
+```
+
+Paired ordinary throughput (scratch output `/tmp/d254-final-paired`):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
+```
+
+Pinned-body-await S2 profile (head only):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 100 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 200 --payload 16
+```
+
+The CPU-time profile is recorded in §18.4 as the software-event `perf record -e cpu-clock -F 999`
+instrument over the same server workloads for 100,000 (`ordinary-echo`) and 50,000 (`ordinary-h1`)
+rounds with a 1,024-byte payload. Raw callgrind files, annotate output, perf data and
+`records.txt` were kept as external scratch evidence and are not committed under `bench/results/`.
