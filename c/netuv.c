@@ -1026,6 +1026,14 @@ struct loop_ctx {
   size_t raw_live_count;
   uv_mutex_t raw_lock;
   int raw_up;
+  /* Acquire-loaded mirrors of `raw_live_count != 0` and `raw_legacy_count != 0`, published under `raw_lock`
+     after every count change so `np_uv_ctx_poll_status` can read them without taking the lock. */
+  int raw_live_mirror;
+  int raw_legacy_mirror;
+  /* Set under `raw_lock` at every stop publication and cleared under `raw_lock` only when `destroy_loop`
+     closes the loop and resets `stopping`. Ticketed registration admission checks it under `raw_lock`, so a
+     registration admitted before stop is inserted and later drained while one that arrives after is refused. */
+  int raw_closed;
   /* The lazy owner-only direct slot table and its compact list of armed read slots. `direct_live_count` is
      maintained by every owner-thread insert/remove, and the two counters are relaxed atomics read only by the
      read-only per-loop observation. */
@@ -1090,6 +1098,8 @@ struct loop_ctx {
   uv_mutex_t res_lock;
   int res_lock_up;
   uint64_t res_started, res_live, res_late;
+  /* Acquire-loaded mirror of `res_live`, published under `res_lock` after every change. */
+  uint64_t res_live_mirror;
   uv_mutex_t resint_lock;
   int resint_up;
   uint32_t res_active[MAX_RESOLVE_REQ];
@@ -1191,6 +1201,65 @@ typedef struct ctx_entry {
   ctx_owner *owner;
 } ctx_entry;
 
+/* **Thread-local bound-owner cache.** A fixed-size per-thread map from a nonzero handle to the entry the
+   calling thread is the published owner of. It is populated only by the thread that successfully publishes or
+   already holds the context's owner record (`np_uv_ctx_bind_owner`) or by a locked admission whose owner check
+   named the calling thread, and a matching entry is removed only on the owning thread's complete teardown
+   before the entry and context storage are freed. Because only the owner thread can free a bound context (a
+   non-owner free refuses before sealing) and the owner thread is inside the call, a cache hit on that thread
+   proves the entry alive and the caller its owner without taking `g_ctx_lock`; a hit that observes `sealed`
+   still falls back to the locked path, and a miss is always resolved by the authoritative registry. Handle ids
+   are never reused, so a stale handle cannot alias a later context. */
+#define CTX_TLS_CACHE_SLOTS 8
+typedef struct ctx_tls_entry {
+  uint64_t handle;
+  ctx_entry *entry;
+} ctx_tls_entry;
+
+static _Thread_local ctx_tls_entry tls_ctx_cache[CTX_TLS_CACHE_SLOTS];
+
+static ctx_entry *ctx_tls_find(uint64_t handle) {
+  if (handle == 0) return NULL;
+  for (int i = 0; i < CTX_TLS_CACHE_SLOTS; i++)
+    if (tls_ctx_cache[i].handle == handle) return tls_ctx_cache[i].entry;
+  return NULL;
+}
+
+/* Whether `ref` is in this thread's cache. An entry here was placed only by this thread after it was proven the
+   published owner of the context, so membership itself is the ownership proof. */
+static int ctx_tls_contains(ctx_entry *ref) {
+  if (ref == NULL) return 0;
+  for (int i = 0; i < CTX_TLS_CACHE_SLOTS; i++)
+    if (tls_ctx_cache[i].entry == ref && tls_ctx_cache[i].handle == ref->id) return 1;
+  return 0;
+}
+
+static void ctx_tls_put(uint64_t handle, ctx_entry *e) {
+  if (handle == 0 || e == NULL) return;
+  for (int i = 0; i < CTX_TLS_CACHE_SLOTS; i++)
+    if (tls_ctx_cache[i].handle == handle && tls_ctx_cache[i].entry == e) return;
+  for (int i = 0; i < CTX_TLS_CACHE_SLOTS; i++) {
+    if (tls_ctx_cache[i].entry == NULL) {
+      tls_ctx_cache[i].handle = handle;
+      tls_ctx_cache[i].entry = e;
+      return;
+    }
+  }
+  /* Full: evict one slot. A later hit on the evicted context simply misses and takes the authoritative path. */
+  tls_ctx_cache[0].handle = handle;
+  tls_ctx_cache[0].entry = e;
+}
+
+static void ctx_tls_remove(ctx_entry *e) {
+  if (e == NULL) return;
+  for (int i = 0; i < CTX_TLS_CACHE_SLOTS; i++) {
+    if (tls_ctx_cache[i].entry == e) {
+      tls_ctx_cache[i].handle = 0;
+      tls_ctx_cache[i].entry = NULL;
+    }
+  }
+}
+
 /* Stable heap entries, because `loop_ctx` keeps a back-pointer to its own entry while the pointer array may be
    reallocated. An entry is freed only after the context storage it names has been released. */
 static ctx_entry **g_ctx_entries;
@@ -1216,6 +1285,8 @@ static ctx_entry *ctx_entry_find(uint64_t id) {
   return NULL;
 }
 
+static int ctx_owner_check(ctx_entry *ref);
+
 /* Admit one handle-taking call. Handle 0 names the static default context, which keeps its existing behavior
    and is never registered, sealed or reference counted. For a nonzero handle the identity is resolved and its
    live-use reference taken in one critical section, so the returned storage cannot be released before the
@@ -1223,6 +1294,17 @@ static ctx_entry *ctx_entry_find(uint64_t id) {
    touch context storage then. */
 static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
   if (handle == 0) { *out = &g_default_ctx; *ref = NULL; return 1; }
+  /* Owner-thread fast path: a cache hit proves this thread is the context's bound owner, so no other thread can
+     seal or free it while this call runs. The acquire load of `sealed` rejects a partial teardown (which keeps
+     the entry and cache); the relaxed increment is safe because the free that could race a use count can only
+     run on this same thread, which is inside this call. */
+  ctx_entry *cached = ctx_tls_find(handle);
+  if (cached != NULL && !__atomic_load_n(&cached->sealed, __ATOMIC_ACQUIRE)) {
+    __atomic_fetch_add(&cached->uses, 1, __ATOMIC_RELAXED);
+    *out = cached->ctx;
+    *ref = cached;
+    return 1;
+  }
   uv_once(&g_ctx_lock_once, init_ctx_registry);
   if (!g_ctx_lock_up) return 0;
   uv_mutex_lock(&g_ctx_lock);
@@ -1235,6 +1317,9 @@ static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
   *out = e->ctx;
   *ref = e;
   uv_mutex_unlock(&g_ctx_lock);
+  /* Cache the entry only when the locked path proved this thread the published owner; foreign and unbound
+     callers keep taking the locked path. */
+  if (ctx_owner_check(e)) ctx_tls_put(handle, e);
   return 1;
 }
 
@@ -1244,6 +1329,10 @@ static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
    owner or one complete record. A NULL entry is the static default context, which is never owned. */
 static int ctx_owner_check(ctx_entry *ref) {
   if (ref == NULL) return 1;
+  /* A cache entry is placed only by the thread its context is bound to, so finding `ref` in this thread's
+     cache proves ownership without touching the owner record. Foreign threads hold no entry and compare the
+     published record below. */
+  if (ctx_tls_contains(ref)) return 1;
   ctx_owner *owner = __atomic_load_n(&ref->owner, __ATOMIC_ACQUIRE);
   if (owner == NULL) return 0;
   uv_thread_t self = uv_thread_self();
@@ -1290,6 +1379,16 @@ static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, in
   *out = NULL;
   *ref = NULL;
   if (handle == 0) { *out = &g_default_ctx; return 1; }
+  /* Owner-thread fast path: the cache holds only contexts bound to the calling thread, so the hit both proves
+     ownership (skipping `ctx_owner_check`) and guarantees no other thread can seal/free the entry while this
+     call runs. A sealed hit falls back to the locked refusal path. */
+  ctx_entry *cached = ctx_tls_find(handle);
+  if (cached != NULL && !__atomic_load_n(&cached->sealed, __ATOMIC_ACQUIRE)) {
+    __atomic_fetch_add(&cached->uses, 1, __ATOMIC_RELAXED);
+    *out = cached->ctx;
+    *ref = cached;
+    return 1;
+  }
   uv_once(&g_ctx_lock_once, init_ctx_registry);
   if (!g_ctx_lock_up) return 0;
   uv_mutex_lock(&g_ctx_lock);
@@ -1305,6 +1404,8 @@ static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, in
     *owner_refused = 1;
     return 0;
   }
+  /* The locked path proved this thread the owner; cache it for later owner-thread admissions. */
+  ctx_tls_put(handle, e);
   *out = e->ctx;
   *ref = e;
   return 1;
@@ -1501,6 +1602,12 @@ static int raw_index(uint32_t idx, uint32_t op, size_t *out) {
   return 1;
 }
 
+/* Publish the raw registry's lock-free liveness mirrors after any count change. The caller holds `raw_lock`. */
+static void raw_publish_locked(loop_ctx *ctx) {
+  __atomic_store_n(&ctx->raw_live_mirror, ctx->raw_live_count != 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->raw_legacy_mirror, ctx->raw_legacy_count != 0, __ATOMIC_RELEASE);
+}
+
 /* Contract: `k` is an owned Lean reference (extern arguments are owned; the compiler inserts an increment when a
    value is used again), so this function either stores it or decrements it -- never both, never neither. A
    refusal is reported as 0 so the Lean caller fails loudly rather than leaving the operation stranded.
@@ -1527,45 +1634,37 @@ LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, u
   if (ctx->raw_check) {
     if (lean_is_scalar(k)) { lean_dec(k); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   }
-  /* A ticketed registration belongs to one loop incarnation. Admission holds the lifecycle lock across the
-     stop check and the registry insert, so the stop either publishes first (this registration is refused) or
-     finds the registration when its teardown drains the registry. A continuation is therefore never admitted
-     after the drain that would have settled it. */
-  int sub_held = 0;
-  if (ctx->mutex_up) {
-    uv_mutex_lock(&ctx->sub_lock);
-    sub_held = 1;
-    if (ctx->stopping) {
-      uv_mutex_unlock(&ctx->sub_lock);
-      lean_dec(k);
-      CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
-    }
-  }
+  /* A ticketed registration belongs to one loop incarnation. `raw_lock` is the admission linearization point
+     with stop publication: `raw_closed` is set under `raw_lock` inside the stop-publication section, so a
+     registration that wins the lock before stop is inserted and later drained by `raw_drain`, while one that
+     arrives after observes `raw_closed` and is refused. A continuation is therefore never admitted after the
+     drain that would have settled it. */
   int placed = 0;
   uv_mutex_lock(&ctx->raw_lock);
-  raw_entry_t *entry = &ctx->raw[i];
-  if (entry->k == NULL) {
-    entry->k = k;
-    entry->ticket = ticket;
-    entry->id = conn;
-    placed = 1;
-  } else if (entry->ticket != ticket || entry->id != conn) {
-    for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
-      raw_extra_t *extra = &ctx->raw_extra[j];
-      if (extra->k == NULL) {
-        extra->k = k;
-        extra->ticket = ticket;
-        extra->id = conn;
-        extra->idx = idx;
-        extra->op = op;
-        placed = 1;
-        break;
+  if (!ctx->raw_closed) {
+    raw_entry_t *entry = &ctx->raw[i];
+    if (entry->k == NULL) {
+      entry->k = k;
+      entry->ticket = ticket;
+      entry->id = conn;
+      placed = 1;
+    } else if (entry->ticket != ticket || entry->id != conn) {
+      for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
+        raw_extra_t *extra = &ctx->raw_extra[j];
+        if (extra->k == NULL) {
+          extra->k = k;
+          extra->ticket = ticket;
+          extra->id = conn;
+          extra->idx = idx;
+          extra->op = op;
+          placed = 1;
+          break;
+        }
       }
     }
   }
-  if (placed) ctx->raw_live_count++;
+  if (placed) { ctx->raw_live_count++; raw_publish_locked(ctx); }
   uv_mutex_unlock(&ctx->raw_lock);
-  if (sub_held) uv_mutex_unlock(&ctx->sub_lock);
   if (!placed) {
     /* A duplicate key/ticket or a full registry is a loud refusal; no live continuation is dropped. */
     lean_dec(k);
@@ -1592,7 +1691,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_register(uint64_t handle, uint32_t idx, uint
   }
   uv_mutex_lock(&ctx->raw_lock);
   lean_object *old = ctx->raw_legacy[i];
-  if (old == NULL) ctx->raw_legacy_count++;
+  if (old == NULL) { ctx->raw_legacy_count++; raw_publish_locked(ctx); }
   ctx->raw_legacy[i] = k;
   uv_mutex_unlock(&ctx->raw_lock);
   if (old) lean_dec(old);
@@ -1609,6 +1708,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_take(uint64_t handle, uint32_t idx, uint32_t
     if (k != NULL) {
       ctx->raw_legacy[i] = NULL;
       ctx->raw_legacy_count--;
+      raw_publish_locked(ctx);
     }
     uv_mutex_unlock(&ctx->raw_lock);
   }
@@ -1639,6 +1739,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_take0(uint64_t handle, uint32_t full_id, uin
     if (k != NULL) {
       ctx->raw_legacy[i] = NULL;
       ctx->raw_legacy_count--;
+      raw_publish_locked(ctx);
     }
     uv_mutex_unlock(&ctx->raw_lock);
   }
@@ -1660,6 +1761,9 @@ LEAN_EXPORT lean_object *np_ctx_raw_count(uint64_t handle) {
 static void raw_drain(loop_ctx *ctx) {
   if (!ctx->raw_up) return;
   uv_mutex_lock(&ctx->raw_lock);
+  /* Teardown closes admission for the raw registry; only a complete `destroy_loop` that resets `stopping`
+     clears this again, so a partial teardown keeps registrations refused. */
+  ctx->raw_closed = 1;
   for (size_t i = 0; i < MAX_RAW; i++) {
     if (ctx->raw_legacy[i] != NULL) {
       lean_dec(ctx->raw_legacy[i]);
@@ -1686,6 +1790,7 @@ static void raw_drain(loop_ctx *ctx) {
     }
   }
   ctx->raw_live_count = 0;
+  raw_publish_locked(ctx);
   uv_mutex_unlock(&ctx->raw_lock);
 }
 
@@ -1724,6 +1829,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_t(uint64_t handle, uint32_t conn, uint3
         }
       }
     }
+    if (k != NULL) raw_publish_locked(ctx);
     uv_mutex_unlock(&ctx->raw_lock);
   }
   lean_object *r;
@@ -1766,6 +1872,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_all(uint64_t handle) {
       }
     }
     ctx->raw_live_count = 0;
+    raw_publish_locked(ctx);
     uv_mutex_unlock(&ctx->raw_lock);
   }
   lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
@@ -3896,12 +4003,18 @@ static void res_started_inc(loop_ctx *ctx) {
 
 static void res_live_inc(loop_ctx *ctx) {
   if (!ctx->res_lock_up) return;
-  uv_mutex_lock(&ctx->res_lock); ctx->res_live++; uv_mutex_unlock(&ctx->res_lock);
+  uv_mutex_lock(&ctx->res_lock);
+  ctx->res_live++;
+  __atomic_store_n(&ctx->res_live_mirror, ctx->res_live, __ATOMIC_RELEASE);
+  uv_mutex_unlock(&ctx->res_lock);
 }
 
 static void res_live_dec(loop_ctx *ctx) {
   if (!ctx->res_lock_up) return;
-  uv_mutex_lock(&ctx->res_lock); if (ctx->res_live > 0) ctx->res_live--; uv_mutex_unlock(&ctx->res_lock);
+  uv_mutex_lock(&ctx->res_lock);
+  if (ctx->res_live > 0) ctx->res_live--;
+  __atomic_store_n(&ctx->res_live_mirror, ctx->res_live, __ATOMIC_RELEASE);
+  uv_mutex_unlock(&ctx->res_lock);
 }
 
 static void res_late_inc(loop_ctx *ctx) {
@@ -5495,6 +5608,11 @@ static int destroy_loop(loop_ctx *ctx) {
     free(ctx->loop);
     ctx->loop = NULL;
     stopping_set_locked(ctx, 0);
+    if (ctx->raw_up) {
+      uv_mutex_lock(&ctx->raw_lock);
+      ctx->raw_closed = 0;
+      uv_mutex_unlock(&ctx->raw_lock);
+    }
     /* A closed loop has no live request, so every callback that could consume a cancel intent has run;
        anything left belongs to the destroyed loop. */
     if (ctx->resint_up) {
@@ -5509,6 +5627,11 @@ static int destroy_loop(loop_ctx *ctx) {
   }
   ctx->loop = NULL;
   stopping_set_locked(ctx, 0);
+  if (ctx->raw_up) {
+    uv_mutex_lock(&ctx->raw_lock);
+    ctx->raw_closed = 0;
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
   return 1;
 }
 
@@ -5541,6 +5664,11 @@ static int start_listener(loop_ctx *ctx, const struct sockaddr *sa, int flags) {
     ctx->listening = 1;
     uv_mutex_lock(&ctx->sub_lock);
     stopping_set_locked(ctx, 1);
+    if (ctx->raw_up) {
+      uv_mutex_lock(&ctx->raw_lock);
+      ctx->raw_closed = 1;
+      uv_mutex_unlock(&ctx->raw_lock);
+    }
     uv_mutex_unlock(&ctx->sub_lock);
     close_all(ctx);
     while (uv_run(ctx->loop, UV_RUN_NOWAIT) != 0) { }
@@ -6832,6 +6960,11 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
     uv_mutex_lock(&ctx->sub_lock);
     if (ctx->loop != NULL) {
       stopping_set_locked(ctx, 1);
+      if (ctx->raw_up) {
+        uv_mutex_lock(&ctx->raw_lock);
+        ctx->raw_closed = 1;
+        uv_mutex_unlock(&ctx->raw_lock);
+      }
       if (ctx->async_up) uv_async_send(&ctx->async);   /* end the poll the loop thread is parked in */
     }
     uv_mutex_unlock(&ctx->sub_lock);
@@ -6933,15 +7066,11 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_live(uint64_t handle) {
    callers. */
 LEAN_EXPORT lean_object *np_uv_ctx_poll_status(uint64_t handle) {
   CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint64(0));
-  uint64_t started, live, late;
-  res_counts_read(ctx, &started, &live, &late);
-  uint64_t ticketed = 0, legacy = 0;
-  if (ctx->raw_up) {
-    uv_mutex_lock(&ctx->raw_lock);
-    ticketed = ctx->raw_live_count != 0 ? 1 : 0;
-    legacy = ctx->raw_legacy_count != 0 ? 1 : 0;
-    uv_mutex_unlock(&ctx->raw_lock);
-  }
+  /* Read the acquire-published mirrors without taking either lock: a stale nonzero only makes the driver take
+     its normal work path, while a zero is published under the authoritative lock after the count became zero. */
+  uint64_t live = __atomic_load_n(&ctx->res_live_mirror, __ATOMIC_ACQUIRE);
+  uint64_t ticketed = __atomic_load_n(&ctx->raw_live_mirror, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+  uint64_t legacy = __atomic_load_n(&ctx->raw_legacy_mirror, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
   uint64_t packed = ((uint64_t)(uint32_t)live) | (ticketed << 32) | (legacy << 33);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(packed)));
 }
@@ -7106,6 +7235,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
   ctx_owner *cur = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
   if (cur != NULL) {
     int same = uv_thread_equal(&cur->tid, &self) != 0;
+    if (same) ctx_tls_put(handle, e);
     uv_mutex_unlock(&g_ctx_lock);
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)same));
   }
@@ -7140,6 +7270,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
   }
   uv_mutex_unlock(&g_ctx_lock);
   if (!published) free(record);
+  if (ok) ctx_tls_put(handle, e);
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)ok));
 }
 
@@ -7208,6 +7339,11 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
     if (ctx->mutex_up) {
       uv_mutex_lock(&ctx->sub_lock);
       stopping_set_locked(ctx, 1);
+      if (ctx->raw_up) {
+        uv_mutex_lock(&ctx->raw_lock);
+        ctx->raw_closed = 1;
+        uv_mutex_unlock(&ctx->raw_lock);
+      }
       if (ctx->async_up) uv_async_send(&ctx->async);
       uv_mutex_unlock(&ctx->sub_lock);
     }
@@ -7248,6 +7384,9 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
   }
   uv_mutex_unlock(&g_ctx_lock);
   if (removed == NULL) return 0;
+  /* Complete teardown: drop this thread's cache entries for the retiring entry before its storage is freed. A
+     partial teardown returns above and keeps both the entry and the cache entry. */
+  ctx_tls_remove(removed);
 
   /* Every close callback the teardown owned has run, and the owner discipline admits no new resolver call, so
      the counts read now are the context's final ones. Read them before the lock that guards them is destroyed. */
