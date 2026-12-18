@@ -4,6 +4,7 @@ public import Std
 public import LeanIn.Net.Error
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
+public import LeanIn.Async.Machine
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.LaneHandoff.Core
 public import LeanIn.Runtime.LaneHandoff.Spsc
@@ -5480,9 +5481,9 @@ The returned list is the admitted bodies' slots, newest first, for the program's
 before the program joins it: its slot holds the outcome, so the drain reads it from there instead of losing it,
 and a body that finishes after the close publishes reaches it through the owner poll under this serving
 session's key. -/
-private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
+private partial def serveAcceptLoop (e : Executor cap) (hooks : Hooks) (l : Listener)
     (count? : Option Nat) (served : Nat) (group : GroupListeners)
-    (body : Conn → Shared (Except IO.Error Unit))
+    (launch : Conn → Nat → ServeBodySlot → Task.Ctx → IO (Except IO.Error Unit))
     (cap : Sched.Executor.OwnerStop Task.Item) (session : Nat)
     (bodies : List ServeBodySlot) : Task.EAsync IO.Error (List ServeBodySlot) := do
   let finished : Bool := match count? with
@@ -5521,20 +5522,13 @@ private partial def serveSharedAcceptLoop (e : Executor cap) (hooks : Hooks) (l 
             serveSharedRefusedConn e group c serveBodyUnregisteredError
             pure bodies
         | some id =>
-            let launched : Except IO.Error (Task.Task (Except IO.Error Unit)) ←
-              monadLift (show IO (Except IO.Error (Task.Task (Except IO.Error Unit))) from
-                try
-                  pure (.ok (← Spawn.spawnCallerLaneOn e (some session)
-                    (serveSharedBodyLaunched e session cap id slot
-                      (serveSharedBody (fun c' => groupReportShared e group none (body c')) c))))
-                catch spawnError =>
-                  -- The root was refused, so no body will commit this registration: retire it here rather
-                  -- than leave a stop hook for a body that never started.
-                  Sched.Executor.OwnerStop.cancel cap id
-                  pure (.error spawnError))
+            let stepCtx : Task.Ctx ←
+              (show Task.EAsync IO.Error Task.Ctx from ⟨fun k ctx => k (.ok ctx) ctx⟩)
+            let launched : Except IO.Error Unit ←
+              (monadLift (launch c id slot stepCtx) : Task.EAsync IO.Error (Except IO.Error Unit))
             match launched with
-            | .ok _ =>
-                serveSharedAcceptLoop e hooks l count? (served + 1) group body cap session (slot :: bodies)
+            | .ok () =>
+                serveAcceptLoop e hooks l count? (served + 1) group launch cap session (slot :: bodies)
             | .error spawnError =>
                 serveSharedRefusedConn e group c spawnError
                 pure bodies
@@ -5548,9 +5542,11 @@ selected, so the driver's
 final loop pass applies it, and its failure is captured rather than thrown: a serving failure already observed
 stays the result, with the close failure appended to it, and the close failure is the result only when none was
 observed. -/
-private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
-    (closeAttempt : IO.Ref Bool)
-    (count? : Option Nat) (body : Conn → Shared (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+private def serveProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool) (count? : Option Nat)
+    (mkLaunch : GroupListeners → Sched.Executor.OwnerStop Task.Item → Nat →
+      Conn → Nat → ServeBodySlot → Task.Ctx → IO (Except IO.Error Unit))
+    : Task.EAsync IO.Error Unit := do
   let group ← monadLift (GroupListeners.new : IO GroupListeners)
   monadLift (group.add l)
   -- The serving owner's lane is worker `0`'s, the lane the calling driver drains; every admitted body's
@@ -5559,9 +5555,10 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
   -- The session opens before the accept loop, so a post-stop body outcome offered while the loop is still
   -- accepting finds an owner that is polling; it closes after the drain, which is what lets a stop drain leave.
   let session ← monadLift (Sched.Executor.beginOwnerPoll e)
+  let launch := mkLaunch group cap session
   let bodyError? ←
     try
-      let bodies ← serveSharedAcceptLoop e hooks l count? 0 group body cap session []
+      let bodies ← serveAcceptLoop e hooks l count? 0 group launch cap session []
       let bodyError? ← drainServeBodies bodies
       closeOwnerPollSession e session
       pure bodyError?
@@ -5593,6 +5590,123 @@ private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
   | some servingError, none => throw servingError
   | none, some closeError => throw closeError
   | none, none => pure ()
+
+/-- The shared route's body launch on worker `0`'s pinned lane, exactly as `serveShared` has always launched
+it: a refused root cancels the settlement registration and reports the spawn refusal to the accept loop. -/
+private def serveSharedLaunch (e : Executor cap) (session : Nat)
+    (cap : Sched.Executor.OwnerStop Task.Item) (id : Nat) (slot : ServeBodySlot)
+    (group : GroupListeners) (body : Conn → Shared (Except IO.Error Unit))
+    (c : Conn) : IO (Except IO.Error Unit) := do
+  try
+    let _ ← Spawn.spawnCallerLaneOn e (some session)
+      (serveSharedBodyLaunched e session cap id slot
+        (serveSharedBody (fun c' => groupReportShared e group none (body c')) c))
+    pure (.ok ())
+  catch spawnError =>
+    -- The root was refused, so no body will commit this registration: retire it here rather than leave a stop
+    -- hook for a body that never started.
+    Sched.Executor.OwnerStop.cancel cap id
+    pure (.error spawnError)
+
+/-- `serveShared`'s program on the caller's loop, built on the shared serving machinery. -/
+private def serveSharedProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool)
+    (count? : Option Nat) (body : Conn → Shared (Except IO.Error Unit)) : Task.EAsync IO.Error Unit :=
+  serveProgram e hooks l closeAttempt count?
+    (fun group cap session =>
+      fun c id slot _stepCtx => serveSharedLaunch e session cap id slot group body c)
+
+/-- One admitted single-owner body's settlement state: the shared private body slot and its serving owner
+registration, the connection to close on exit, the group that records a failure before that close, and the
+first-wins terminal mark. `started` is also the pre/post-terminal throw split: a raw throw while it is false is
+the body's error terminal, while a throw after it is true is rethrown unchanged. -/
+private structure SingleOwnerBody (cap : Nat) where
+  e : Executor cap
+  session : Nat
+  stopCap : Sched.Executor.OwnerStop Task.Item
+  ctx : Task.Ctx
+  id : Nat
+  slot : ServeBodySlot
+  group : GroupListeners
+  conn : Conn
+  started : Std.Mutex Bool
+
+/-- Claim the body's one terminal. The first completion or pre-terminal throw wins; a later completion or a
+throw after the terminal leaves the mark set and takes the rethrow/ignore path. -/
+private def SingleOwnerBody.claim {cap : Nat} (b : SingleOwnerBody cap) : IO Bool :=
+  b.started.atomically do
+    if ← get then return false
+    set true
+    return true
+
+/-- The single-owner body's terminal sequence, run once: a failing body first records the group terminal error
+and stops its listener's accept side (the same `groupReportFailure` order), then `Io.close` closes the
+connection with the same close-on-exit precedence as `Conn.serve` (a close refusal is the body outcome), and the
+resulting outcome is committed through the shared `serveBodyCommit`. -/
+private def singleOwnerTerminal {cap : Nat} (b : SingleOwnerBody cap)
+    (r : Except IO.Error Unit) : IO Unit := do
+  match r with
+  | .error err =>
+      b.group.recordTerminalError err
+      b.group.abortAccepts b.e none
+  | .ok () => pure ()
+  let outcome : Except IO.Error Unit ←
+    try
+      Io.close b.conn
+      pure r
+    catch closeError => pure (.error closeError)
+  serveBodyCommit b.e b.session b.stopCap b.ctx b.id b.slot outcome
+
+/-- Launch one admitted single-owner body inline on the accept loop's step (on the loop owner thread). It asks
+the internal `directViewPlan` thunk to compute qualification privately and returns a direct view only when it
+qualifies (`none` keeps the ordinary connection with no refusal), hands the body a `CompletionOf` whose
+`done`/`fail` invoke the terminal sequence once, and wraps both the initial body call and every direct callback
+in the pre-terminal and post-terminal throw guard. The launch always answers `.ok ()` unless a post-terminal
+throw is rethrown unchanged; the body's actual outcome travels through the shared `ServeBodySlot` commit. -/
+private def serveSingleOwnerLaunch (e : Executor cap) (group : GroupListeners)
+    (stopCap : Sched.Executor.OwnerStop Task.Item) (session : Nat) (id : Nat)
+    (slot : ServeBodySlot)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit)
+    (c : Conn) (stepCtx : Task.Ctx) : IO (Except IO.Error Unit) := do
+  let started ← Std.Mutex.new (false : Bool)
+  let b : SingleOwnerBody cap :=
+    { e := e, session := session, stopCap := stopCap, ctx := stepCtx, id := id, slot := slot,
+      group := group, conn := c, started := started }
+  let handleThrow : IO.Error → IO Unit := fun err => do
+    let first ← b.claim
+    if first then
+      singleOwnerTerminal b (.error err)
+    else
+      throw err
+  let completion : LeanIn.Async.CompletionOf IO.Error Unit :=
+    { done := fun () => do
+        let first ← b.claim
+        if first then singleOwnerTerminal b (.ok ()) else pure ()
+      fail := fun err => do
+        let first ← b.claim
+        if first then singleOwnerTerminal b (.error err) else pure () }
+  let plan := Io.directViewPlan c handleThrow
+  let c' ← match ← plan.run with
+    | some direct => pure direct
+    | none => pure c
+  try
+    body c' completion
+    pure (.ok ())
+  catch err =>
+    -- A raw throw before the terminal becomes the body's `.error` terminal through the same commit/close path;
+    -- after the terminal it is rethrown unchanged. A failure of the terminal sequence itself propagates.
+    handleThrow err
+    pure (.ok ())
+
+/-- `serveSingleOwner`'s program on the caller's loop: the same accept loop, private body slots, owner-poll
+session, drain and close/result selection as `serveShared`, with the inline single-owner body launcher. -/
+private def serveSingleOwnerProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
+    (closeAttempt : IO.Ref Bool) (count? : Option Nat)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit) : Task.EAsync IO.Error Unit :=
+  serveProgram e hooks l closeAttempt count?
+    (fun group stopCap session =>
+      fun c id slot stepCtx =>
+        serveSingleOwnerLaunch e group stopCap session id slot body c stepCtx)
 
 /-- **Serve one listener on the caller's own carrier loop.** The caller creates, registers and owns `lp` through
 `Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the bound address and its route,
@@ -5683,6 +5797,77 @@ def serveShared (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
     let route ← Listener.routeOf l
     announce boundAddr route
     runOn lp e (serveSharedProgram e hooks l closeAttempt count? body)
+  catch err =>
+    let closeFailure? : Option IO.Error ←
+      try
+        closeListenerOnce closeAttempt l
+        pure none
+      catch closeError => pure (some closeError)
+    -- A close can queue part of its work and then fail, and a program that already attempted the close can
+    -- still leave submissions behind when the driver fails. Apply the queue twice, as `runOn` does on finish.
+    let pumpOnce : IO (Option IO.Error) :=
+      try
+        let _ ← Io.npUvRunNowait
+        pure none
+      catch pumpError => pure (some pumpError)
+    let firstPump ← pumpOnce
+    let secondPump ← pumpOnce
+    let cleanupFailure? :=
+      (closeFailure?.orElse (fun _ => firstPump)).orElse (fun _ => secondPump)
+    match cleanupFailure? with
+    | none => throw err
+    | some cleanupError =>
+        throw (.userError
+          s!"{err}; the post-bind listener rollback also failed: {cleanupError}")
+
+/-- **Serve one listener on the caller's own carrier loop with a single-owner direct connection path.** The
+calling shape matches `Runtime.serveShared`: the caller owns `lp` through `Runtime.withCarrierLoop`, this route
+checks `Io.ownsCarrierLoop`, binds `addr` on that loop, announces the bound address and route, and accepts on it
+while `Runtime.runOn lp e` drives the calling thread. It creates, registers, stops and frees no loop and starts no
+carrier. Startup and `announce` failures are IO exceptions with the same at-most-once listener close and
+post-bind rollback as `serveShared`; after bind, the result/error precedence is `serveShared`'s: the first
+handler/accept failure is primary, a refused accept stop is appended context, then a drained body error, and a
+listener close failure is appended to a serving failure or is the error when serving succeeded.
+
+Each admitted connection gets the same private `ServeBodySlot`, stop-mark registration and owner-poll session
+accounting as `serveShared`, but its body is `body c' completion` — an `IO` action taking a `Conn` and a
+`LeanIn.Async.CompletionOf IO.Error Unit` whose `done`/`fail` invoke the body's terminal once. The body's initial
+call runs inline on the accept loop's owner-thread step (no per-body `Spawn.spawnCallerLaneOn` launch); its direct
+raw callbacks run inline on that same loop owner thread. The body's terminal sequence runs once: a failing body
+first records the group terminal error and stops its listener's accept side, then `Io.close` closes the connection
+with `Conn.serve`'s close-on-exit precedence, and the resulting outcome commits through `serveBodyCommit`. A body
+that never invokes `completion` stays unsettled like a parked `serveShared` body; a raw `IO.Error` thrown before
+the terminal becomes the body's `.error` terminal, and one thrown after the terminal is rethrown unchanged.
+
+**Supported direct shape and limits.** The connection is a direct view of the accepted `Conn` when it was accepted
+on a carrier-owned context, is not pinned and has no owner lane, its delivery route cell is empty, and it belongs
+to the calling thread's current loop and that loop is not stopping (this route binds only the ordinary exclusive
+listener `Listener.bind` creates). On that view, `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called on the
+owning loop thread take the owner-only native direct slot table (no general ticket, raw registry, `Task`/`Join`,
+delivery route or `OwnerStop` per operation); `recvStallRaw` deadlines are swept by the loop owner with the loop's
+own wheel clock. Every other shape falls back to the unchanged general path: default context,
+`serveShared`/group/pinned connections, cross-thread calls, an already-occupied same-direction direct slot, the
+withdrawable/timeout/control raw forms, awaited `Conn.recv`/`send`/`sendAll`/`shutdown`/`closeWait`, and
+`sleepRaw`/`acceptRaw`. A `Conn` obtained from this route refuses `Conn.setDelivery` before installing a route.
+`Io.CarrierLoop.directOpCounts` reports direct registrations and fallbacks for the loop. `closeRaw` is already
+synchronous and unchanged. Per-connection accept, `ServeBodySlot`, `OwnerStop` registration/commit and the accept
+loop itself remain on the general accounting path; this route does not promise a timing or throughput bound.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def serveSingleOwner (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks)
+    (addr : Std.Net.SocketAddress) (count? : Option Nat)
+    (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit)
+    (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit) :
+    IO (Except IO.Error Unit) := do
+  unless ← Io.ownsCarrierLoop do
+    throw (.userError
+      "Runtime.serveSingleOwner: the calling thread owns no carrier loop; serve on the loop Runtime.withCarrierLoop provides")
+  let l ← Listener.bind addr
+  let closeAttempt ← newServeCloseAttempt
+  try
+    let boundAddr ← Listener.sockName l
+    let route ← Listener.routeOf l
+    announce boundAddr route
+    runOn lp e (serveSingleOwnerProgram e hooks l closeAttempt count? body)
   catch err =>
     let closeFailure? : Option IO.Error ←
       try

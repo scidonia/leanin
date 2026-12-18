@@ -3791,3 +3791,176 @@ pre-existing base failures (`#247` stop-drain SD18T/SD18TN/SD24/SD11 and `#248`
 native-registration NR8-timeout/NR9/NR13/NR24-NR26) were reproduced on base and left tracked,
 not attributed to this change. S2 owner-origin await fast path was evaluated and left deferred:
 the focused evidence did not show it as the dominant remaining cost.
+
+## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)
+
+### 17.1 Provenance, workloads and method
+
+These rows were measured on 2026-12-18 (primary records 17:55:52Z–17:57:19Z, repeat echo/H1
+records 17:57:49Z–17:58:09Z) on local host `guanyin`, kernel `6.18.67`, AMD Ryzen 9 7950X3D
+16-Core Processor, 32 online logical CPUs. The measured tree is head commit
+`ec36dfca916b078aa665c71fa188296276a4e02e` (`ec36dfc`; runtime includes `a7db89f`, `9e74ee3`,
+`39c9f16`, `444ee15`, and the contract at `ec36dfc`) against base commit
+`86ff04b280e12ec58fec810054a1bd214aacf4ec` (`86ff04b`), unpacked as an isolated archive outside
+the repository. No cloud worker was created, reused or deleted.
+
+The two connection workloads are local loopback only, one server process and one deterministic
+client, 1 connection × 1,000 rounds × 1,024-byte payload. `echo` is the old-style raw loopback
+echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`): base serves it through `Runtime.serveShared` with a
+general raw-resume body, head through `Runtime.serveSingleOwner` with the direct body. Both echo
+sides use the loop's normal wheel reading with a 60,000 ms `recvStallRaw` deadline (no
+`HarnessClock`; the 60 s timeout never fires on either side). `h1` is an H1-shaped compiled
+`Op.Interface` body (a 1-byte read per round and a fixed 1,024-byte response), base through
+`Runtime.serveShared` with the general route and head through `Runtime.serveSingleOwner` with
+`Op.leanIn c clock`. Both H1 sides create a `HarnessClock` and arm a 60,000 ms harness timer on the
+loop before serving, using `{ hcClock with swept := true }` (virtual wheel 0, same deterministic
+setup on both sides). The fixture is not the `sc-http-lean` H1 codec; H1 codec/parser cost remains
+separate in `sc-http-lean` (#141/#142/#143).
+
+The VM rows use whole-process callgrind (instrumentation on from process start, 1,000 iterations):
+`runK` is a no-scope `recvE`/`sendE` loop over a pipe pair, `runAsync` runs a leaf machine,
+`pure-attempt` runs `VM.runAsync (VM.attempt (pure (1 : Nat)))`, and `scoped` is a
+`VM.withScope`/`runAsyncScoped` control. Whole-process Ir includes startup, executor and loop
+scaffolding common to both sides; the deltas, lock counts and symbol counts are the evidence, not
+an absolute per-iteration cost.
+
+For the server workloads, callgrind is enabled only for the client exchange
+(`callgrind_control -i on` before the client, `callgrind_control -i off` after it, then
+`callgrind_control --dump`), and the server only is measured. The `locks` column is the sum of the
+`pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`.
+
+Primary load snapshots (1/5/15-minute, before/after): echo base `3.53,5.04,7.89` /
+`3.41,4.99,7.86` and head `3.41,4.99,7.86` / `3.45,4.97,7.83`; h1 base `4.94,5.26,7.91` /
+`5.35,5.33,7.92` and head `5.35,5.33,7.92` / `5.56,5.38,7.92`; VM base `5.44–5.68 / 5.36–5.41 /
+7.87–7.92` and head `5.28–5.51 / 5.34–5.38 / 7.76–7.84`. Repeat echo/H1 snapshots ranged across
+`4.86–6.16 / 5.22–5.50 / 7.62–7.66`.
+
+### 17.2 Callgrind: echo and H1-shaped fixture
+
+| workload | side | commit | Ir (primary) | locks (primary) | Ir (repeat) | locks (repeat) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `echo` | base | `86ff04b` | 53,502,425 | 4,159,332 | 53,519,958 | 4,159,332 |
+| `echo` | head | `ec36dfc` | 40,878,202 | 2,048,790 | 40,907,575 | 2,051,704 |
+| `h1` | base | `86ff04b` | 62,095,412 | 4,595,998 | 62,062,890 | 4,593,553 |
+| `h1` | head | `ec36dfc` | 49,794,961 | 2,545,472 | 49,786,744 | 2,545,472 |
+
+Primary deltas head against base: echo Ir −12,624,223 (−23.6%), locks −2,110,542 (−50.7%); h1 Ir
+−12,300,451 (−19.8%), locks −2,050,526 (−44.6%). In the echo primary record, base shows
+`np_ctx_raw_register_t=222,111` and `np_ctx_raw_take_t=190,000` with no `np_ctx_direct_` row; head
+shows `np_ctx_raw_register_t=n/a`, `np_ctx_raw_take_t=n/a` and a `np_ctx_direct_` symbol-class sum
+of `702,004` self Ir (the symbol classes differ, so this is not a same-symbol delta).
+
+### 17.3 Callgrind: VM `runK`, `runAsync`, `pure-attempt` and scoped control (whole-process)
+
+| arm | side | commit | Ir | locks | RawCell Ir | VmCell/`vm_cell` Ir |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `runK` (no scope, recv/send loop) | base | `86ff04b` | 216,444,456 | 2,808,048 | 268,131 | n/a |
+| `runK` | head | `ec36dfc` | 207,757,441 | 2,560,048 | n/a | n/a |
+| `runAsync` (leaf machine) | base | `86ff04b` | 184,911,068 | 320,918 | 658,931 | n/a |
+| `runAsync` | head | `ec36dfc` | 178,956,663 | 0 | n/a | 123,000 |
+| `pure-attempt` (`attempt (pure 1)`) | base | `86ff04b` | 182,545,742 | 128,384 | 486,921 | n/a |
+| `pure-attempt` | head | `ec36dfc` | 175,168,725 | 0 | n/a | n/a |
+| `scoped` (`withScope` `runK`) | base | `86ff04b` | 222,731,669 | 3,304,110 | 512,131 | n/a |
+| `scoped` | head | `ec36dfc` | 223,303,007 | 3,304,110 | 512,000 | n/a |
+
+- `runK`: Ir −8,687,015 (−4.0%), locks −248,000 (−8.8%). The head still uses the raw registry
+  (`np_ctx_raw_register_t=222,000`, `np_ctx_raw_take_t=190,000`, unchanged from base); the
+  reduction is the per-leaf `Std.Mutex` delivery-vs-cancellation gate and retirement locks removed
+  only for `scope = none`.
+- `runAsync`: Ir −5,954,405 (−3.2%), locks −320,918 to 0 (all pthread mutex rows gone); base
+  `RawCell` 658,931 → head `np_vm_cell_*` self Ir 123,000 (42,000 new + 31,000 await + 21,000
+  resolve + other matching symbol rows; the annotate output is the source of truth).
+- `pure-attempt`: Ir −7,377,017 (−4.0%), locks −128,384 to 0; no cell allocation on head. The
+  earlier scratch single-process microbenchmark of `attempt (pure 1)` (10,542,688 base vs
+  10,770,681 head before pure-body normalization) used a different instrument and is not an
+  official row here; the official MEASURE whole-process row is 182,545,742 → 175,168,725 Ir.
+- `scoped` control: locks `3,304,110` and `RawCell` `~512,000` identical base/head; head Ir
+  +571,338 (+0.3%, within host/noise). The guarded scoped path is retained unchanged.
+
+### 17.4 Paired same-host throughput, decision, residual and limits
+
+Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 1,000 rounds ×
+1,024 bytes, base `86ff04b` against head `ec36dfc`, order alternating `base,head` / `head,base`,
+load snapshot `5.42,5.37,7.76` constant.
+
+| cycle | order | base rps | head rps | head/base |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | base head | 19,996.80 | 24,322.02 | 1.2163 |
+| 2 | head base | 25,409.09 | 26,828.35 | 1.0559 |
+| 3 | base head | 25,744.00 | 25,374.91 | 0.9857 |
+| 4 | head base | 26,204.76 | 26,607.77 | 1.0154 |
+| 5 | base head | 26,567.48 | 26,082.42 | 0.9817 |
+| 6 | head base | 25,324.79 | 25,658.13 | 1.0132 |
+
+Head/base ratios are 1.2163, 1.0559, 0.9857, 1.0154, 0.9817, 1.0132 (median ~1.0143; range
+0.9817–1.2163). With concurrent host work and first-cycle warmup/noise, the paired decision is
+`inconclusive; no throughput claim`; callgrind instruction/lock counts are the primary evidence
+and no timing threshold or guaranteed speedup ratio is asserted. The measured `ec36dfc` fixture
+printed a stale prior-cycle `baseRps`/`ratio` on head-first per-side records; the table derives
+each ratio from the same-cycle recorded base and head rps rows, and the accompanying
+`measure_paired` repair resets per-cycle rate state for future runs.
+
+**Decision:** keep the opt-in single-owner direct serving path and the VM no-scope/pure-body/
+lock-free `runAsync` paths: callgrind shows the intended raw-registry/direct-wrapper lock and
+symbol work reduced or removed, while default `serveShared`/group/pinned/`Conn`/`Op.Interface`/
+public `RawCell` and scoped paths remain unchanged.
+
+**Limits and residuals.** The connection rows are local loopback only, and the H1-shaped fixture
+is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`,
+#141/#142/#143). The direct route is opt-in only and falls back to the general ticketed path for
+default context, `serveShared`/group/pinned connections, cross-thread calls, an occupied
+same-direction slot, withdrawable/timeout/control forms, unswept deadlined reads, awaited
+`Conn.*` and `sleepRaw`/`acceptRaw`; overlapping reads on one connection are unsupported (the C
+shim has one native read slot), overlapping same-direction writes queue through the fallback,
+`Conn.setDelivery` is refused on a direct view, and `directOpCounts` counts raw leaves only
+(`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted). Per-connection
+accept, `ServeBodySlot` and `OwnerStop` registration/commit remain on the `serveSingleOwner`
+path and are not eliminated by the raw fast path; direct `recvStallRaw` deadline expiry is not
+exercised by the contract. VM numbers are whole-process counts, not per-operation costs; the
+lock-free cell still allocates one native cell per non-pure machine that reaches `runAsync`, and
+`pureBody?` covers `.pure`, `.tryE` and `.tryAbortE` over a pure body only. Raw callgrind files,
+annotate output and `records.txt` were kept as external scratch evidence and are not committed
+under `bench/results/`.
+
+### 17.5 Exact invocations and raw records
+
+Primary (from the worktree at `ec36dfc`, all exit 0):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side head --tree . --out /tmp/f246-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side head --tree . --out /tmp/f246-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --iterations 1000
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side head --tree . --out /tmp/f246-measure --iterations 1000
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired --tree . --base-tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024 --cycles 6
+```
+
+Repeat echo/H1 in a second scratch output directory (same arguments, with the base-side commit
+named in the commands below):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side base --tree /tmp/f246-base --out /tmp/f246-measure-rep --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side head --tree . --out /tmp/f246-measure-rep --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side base --tree /tmp/f246-base --out /tmp/f246-measure-rep --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side head --tree . --out /tmp/f246-measure-rep --conns 1 --rounds 1000 --payload 1024
+```
+
+Raw records and profiles (external scratch, not committed):
+
+```text
+/tmp/f246-measure/records.txt
+/tmp/f246-measure-rep/records.txt
+/tmp/f246-measure/echo-base.annotate.txt
+/tmp/f246-measure/echo-head.annotate.txt
+/tmp/f246-measure/h1-base.annotate.txt
+/tmp/f246-measure/h1-head.annotate.txt
+/tmp/f246-measure/vm-base-runK.annotate.txt
+/tmp/f246-measure/vm-head-runK.annotate.txt
+/tmp/f246-measure/vm-base-runAsync.annotate.txt
+/tmp/f246-measure/vm-head-runAsync.annotate.txt
+/tmp/f246-measure/vm-base-pure-attempt.annotate.txt
+/tmp/f246-measure/vm-head-pure-attempt.annotate.txt
+/tmp/f246-measure/vm-base-scoped.annotate.txt
+/tmp/f246-measure/vm-head-scoped.annotate.txt
+```

@@ -641,6 +641,85 @@ private def drainRawOn (ctx : UInt64) : IO Unit := do
   for resume in ← npRawCtxTakeAll ctx do
     resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding"))
 
+/-! ### Direct single-owner slot table
+
+The native owner-only table used by a direct-view `Conn`: high-bit stamps are minted per loop, slots are keyed
+by `(connection, direction)` (0 read, 1 write), and no lock or raw-registry registration is taken for an owner
+operation. The exports are private: only this module's raw leaves and dispatch use them. -/
+
+/-- High bit of a direct stamp; general registration tickets stay in the low half. -/
+private def directStampMask : UInt64 := 0x8000000000000000
+
+/-- The direct deadline sentinel: an unbounded direct read. -/
+private def directNoDeadline : UInt64 := 0xFFFFFFFFFFFFFFFF
+
+/-- Whether `ticket` belongs to the direct stamp namespace. -/
+private def isDirectTicket (ticket : UInt64) : Bool := (ticket &&& directStampMask) != 0
+
+/-- Direction keys of the native direct slot table: 0 for read, 1 for write. -/
+private def directOpRead : UInt32 := 0
+private def directOpWrite : UInt32 := 1
+
+@[extern "np_ctx_direct_stamp"] private opaque npCtxDirectStamp (ctx : UInt64) : IO UInt64
+
+@[extern "np_ctx_direct_register"] private opaque npCtxDirectRegister (ctx : UInt64) (id : UInt32)
+  (op : UInt32) (stamp : UInt64) (deadline : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
+
+@[extern "np_ctx_direct_take"] private opaque npCtxDirectTake (ctx : UInt64) (id : UInt32) (op : UInt32)
+  (stamp : UInt64) : IO (Option (Except IO.Error Result → IO Unit))
+
+@[extern "np_ctx_direct_clear"] private opaque npCtxDirectClear (ctx : UInt64) (id : UInt32) (op : UInt32)
+  (stamp : UInt64) : IO Bool
+
+@[extern "np_ctx_direct_take_all"] private opaque npCtxDirectTakeAll (ctx : UInt64) :
+  IO (Array (Except IO.Error Result → IO Unit))
+
+@[extern "np_ctx_direct_live"] private opaque npCtxDirectLive (ctx : UInt64) : IO Bool
+
+@[extern "np_ctx_direct_next_deadline"] private opaque npCtxDirectNextDeadline (ctx : UInt64) : IO UInt64
+
+@[extern "np_ctx_direct_sweep"] private opaque npCtxDirectSweep (ctx : UInt64) (now : UInt64) :
+  IO (Array (Except IO.Error Result → IO Unit))
+
+@[extern "np_ctx_direct_counts"] private opaque npCtxDirectCounts (ctx : UInt64) : IO ByteArray
+
+@[extern "np_ctx_direct_note_fallback"] private opaque npCtxDirectNoteFallback (ctx : UInt64) : IO Unit
+
+/-- **One combined direct poll result**: the due callbacks removed by the sweep as an optional array (absent
+without allocation on a quiet poll), the earliest remaining deadline and whether any direct slot is live. -/
+private structure DirectPoll where
+  due : Option (Array (Except IO.Error Result → IO Unit))
+  nextDeadline : UInt64
+  live : Bool
+
+/-- Combined direct read: mint stamp, register the read slot and submit the native read under one context
+admission. Status 1 admitted; 0 occupied (fallback); 2 registration refused; 3 submission refused. The native
+side owns the callback on every path. -/
+@[extern "np_ctx_direct_read"] private opaque npCtxDirectRead (ctx : UInt64) (id : UInt32)
+  (size : UInt64) (deadline : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
+
+/-- Combined direct write for one buffer under one context admission; same status contract as
+`npCtxDirectRead`. -/
+@[extern "np_ctx_direct_write"] private opaque npCtxDirectWrite (ctx : UInt64) (id : UInt32)
+  (bytes : @& ByteArray) (k : Except IO.Error Result → IO Unit) : IO UInt32
+
+/-- Combined direct vectored write under one context admission; same status contract as
+`npCtxDirectRead`. -/
+@[extern "np_ctx_direct_writev"] private opaque npCtxDirectWritev (ctx : UInt64) (id : UInt32)
+  (chunks : @& Array ByteArray) (k : Except IO.Error Result → IO Unit) : IO UInt32
+
+/-- Combined direct poll under one context admission: `none` without allocation when the context has no live
+direct slot; otherwise sweep due direct read deadlines and report due callbacks, earliest remaining deadline and
+direct liveness. -/
+@[extern "np_ctx_direct_poll"] private opaque npCtxDirectPoll (ctx : UInt64) (now : UInt64) :
+  IO (Option DirectPoll)
+
+/-- Take every direct callback a context still holds and settle it with the same teardown error the raw
+registry's drain uses, so a pending direct read or write settles instead of stranding. Teardown only. -/
+private def drainDirectOn (ctx : UInt64) : IO Unit := do
+  for resume in ← npCtxDirectTakeAll ctx do
+    resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding"))
+
 /-- One operation parked for the loop to complete: the connection it is on, what it is, the private
 registration ticket that owns it, the cell its result lands in, and the route the loop thread delivers on —
 the submitting step's own shared route. A completion claims an entry only when its ticket is exactly this one. -/
@@ -1124,6 +1203,21 @@ private structure ConnImpl where
   only by the pinned spawn path on the three stdio ends; `none` for every other connection, whose behavior is
   unchanged. -/
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
+  /-- Whether this connection is a direct single-owner view: its raw reads and writes on the owning loop thread
+  use the owner-only native direct slot table instead of ticketed general registrations. Private to the view
+  `Runtime.serveSingleOwner` hands its body; `connOfRehomed` never copies it. -/
+  direct : Bool := false
+  /-- The owning loop thread's id captured when the direct view was admitted; a raw operation re-checks this
+  thread id (together with the loop's own owner tid) before taking the direct path. -/
+  directOwnerTid : Option Nat := none
+  /-- The body's pre/post-terminal throw hook for a direct callback: a raw `IO.Error` thrown by the body's
+  resume before its terminal becomes the body's `.error` terminal, and one thrown after the terminal is
+  rethrown unchanged. -/
+  directOnThrow : Option (IO.Error → IO Unit) := none
+  /-- The owner-only action that arms the owning loop's direct-slot poll after a successful direct
+  registration/submission. Set only on a qualified direct view; every other connection leaves the loop unarmed
+  so `driveOnce` skips the direct poll entirely. -/
+  directArm : Option (BaseIO Unit) := none
 
 /-- The route an awaited connection completion uses to resume its waiter. On a born-pinned connection with a
 published route cell carrying a stop capability, the connection route's owner push is used when the step's
@@ -1316,7 +1410,8 @@ private def connOf (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) (pinned : Bool := false)
     (owner : Option (Sched.Executor.OwnerToken × Nat) := none) : IO Conn := do
   let route ← routeCellNew
-  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner⟩
+  return Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, route, acceptedLoop, pinned, owner,
+    false, none, none, none⟩
 
 /-- Build a stdio slot's connection from its spawn result word. `0` is the shim's no-connection sentinel for a
 caller-owned inherited descriptor, so no `Conn` is built for that slot. -/
@@ -1330,7 +1425,17 @@ become the target's. Sharing the route cell is the point: `Conn.deliverOnOwner` 
 still reach the owner that registered the route, not the retargeted loop. -/
 private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
     (ctx : UInt64) (acceptedLoop : Option Nat) : Conn :=
-  Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner⟩
+  -- A moved connection is never a direct view: it carries the source's published route and pinned marker only,
+  -- while the new slot gets a plain non-direct connection for the general path.
+  Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner,
+    false, none, none, none⟩
+
+/-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
+connection's slot, identity, loop, context and (still empty) route cell, and adds the loop owner's thread id and
+the body's throw hook. Only `Runtime.serveSingleOwner` reaches this through `directViewPlan`. -/
+private def connDirectView (source : ConnImpl) (ownerTid : Option Nat)
+    (onThrow : IO.Error → IO Unit) (arm : BaseIO Unit) : Conn :=
+  Conn.ofImpl { source with direct := true, directOwnerTid := ownerTid, directOnThrow := some onThrow, directArm := some arm }
 
 /-- **Deliver an asynchronous completion to the connection.** When a route is installed, the continuation is
 enqueued through it; otherwise it runs inline on the delivering thread.
@@ -1396,13 +1501,23 @@ in both pushes, and a capability-less awaited completion takes the foreign push.
 A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
 carrier.
+
+On a direct single-owner view (`Runtime.serveSingleOwner`'s connection) this call is refused before publishing:
+its completions run inline on the owning loop thread through the owner-only direct slot table and it has no
+installable delivery route. The refusal is the `userError`
+`Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop
+thread and it has no installable delivery route`.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Conn.setDelivery (c : Conn)
     (ownerPush foreignPush : Task.Item → BaseIO Unit)
     (admissionPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
     (stopPush : Option (Task.Item → BaseIO Sched.Executor.PinnedAdmission) := none)
-    (stopCap : Option (Sched.Executor.OwnerStop Task.Item) := none) : IO Unit :=
-  routeCellPublish (c.toImpl).route
+    (stopCap : Option (Sched.Executor.OwnerStop Task.Item) := none) : IO Unit := do
+  let ci := c.toImpl
+  if ci.direct then
+    throw (.userError
+      "Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop thread and it has no installable delivery route")
+  routeCellPublish ci.route
     { ownerPush := ownerPush, foreignPush := foreignPush,
       admissionPush := admissionPush, stopPush := stopPush, stopCap := stopCap }
 
@@ -2304,6 +2419,10 @@ structure CarrierLoop where
   private timerPendingArmed : LeanIn.Runtime.AtomicUInt64
   private wheelArmed        : LeanIn.Runtime.AtomicUInt64
   private signalWaiterArmed : LeanIn.Runtime.AtomicUInt64
+  /-- Whether a direct-view connection has ever armed the native direct slot table on this loop. `driveOnce`
+  skips the direct poll admission entirely while this is zero; an owner direct registration stores one release,
+  and the poll clears it before invoking due callbacks when no direct slot remains live. -/
+  private directArmed       : LeanIn.Runtime.AtomicUInt64
 
 /-- Build a loop record around a native context handle, owned by `owner`. -/
 private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO CarrierLoop := do
@@ -2334,6 +2453,7 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
   let timerPendingArmed ← LeanIn.Runtime.AtomicUInt64.new 0
   let wheelArmed ← LeanIn.Runtime.AtomicUInt64.new 0
   let signalWaiterArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  let directArmed ← LeanIn.Runtime.AtomicUInt64.new 0
   return { handle := handle, owner := ownerRef, tableRef := tableRef, stallRef := stallRef
            timerPending := timerPending, wheel := wheel, timerNextId := timerNextId
            signalWaiter := signalWaiter, signalWaiterOutcome := signalWaiterOutcome
@@ -2343,7 +2463,8 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
            rehomeDeliveryGate := rehomeDeliveryGate, rehomeDeliveryCv := rehomeDeliveryCv
            boundOwner := boundOwner, acceptPending := acceptPending, stallArmed := stallArmed
            harnessArmed := harnessArmed, timerPendingArmed := timerPendingArmed
-           wheelArmed := wheelArmed, signalWaiterArmed := signalWaiterArmed }
+           wheelArmed := wheelArmed, signalWaiterArmed := signalWaiterArmed
+           directArmed := directArmed }
 
 /-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
 carrier thread runs; that thread runs its start hook, records its own id, and only then records itself with
@@ -2390,6 +2511,27 @@ def CarrierLoop.nativeHandle (l : CarrierLoop) : UInt64 := l.handle
 /-- The carrier thread that owns this loop, when it has one.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def CarrierLoop.ownerTid? (l : CarrierLoop) : IO (Option Nat) := l.owner.atomically do pure (← get)
+
+/-- **Read-only observation of this loop's direct single-owner raw path.** Returns `(directHits, fallbacks)`.
+`directHits` counts each raw operation that registered in the loop's owner-only direct slot table: a call to
+`recvRaw`, `recvStallRaw`, `sendRaw` or `sendAllRaw` on a direct-view `Conn` from its owning loop thread with a
+free direction slot whose direct registration was accepted. `fallbacks` counts each raw leaf invocation on a
+direct-view `Conn` that instead took the general ticketed path: a cross-thread call, an occupied direction slot,
+a withdrawable or timeout/control form kept on the general path, or a call that could not resolve the owning
+loop (a call whose loop native context is already gone has no counter left to update). A direct registration or
+submission refusal handled inline is not a fallback. Both counters are per-loop relaxed atomics, never change a
+decision, and are read-only; `closeRaw` is already synchronous and does not register or count.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def CarrierLoop.directOpCounts (l : CarrierLoop) : IO (Nat × Nat) := do
+  let payload ← npCtxDirectCounts l.handle
+  if payload.size != 16 then
+    throw (IO.userError
+      s!"Io.CarrierLoop.directOpCounts: the shim returned {payload.size} bytes, expected 16")
+  let word (off : Nat) : UInt64 :=
+    let b (i : Nat) : UInt64 := (payload[off + i]!).toNat.toUInt64
+    b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
+      (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
+  return ((word 0).toNat, (word 8).toNat)
 
 /-- The reading this loop's wheel compares deadlines against: the harness clock's virtual instant when one
 has been installed here, and the live monotone reading otherwise. -/
@@ -2588,6 +2730,46 @@ for one that has already been released. -/
 private def carrierLoopForCtx? (ctx : UInt64) : IO (Option CarrierLoop) := do
   let reg ← carrierLoops.atomically do pure (← get)
   return (reg.byHandle.find? (fun p => p.1 == ctx)).map (fun p => p.2)
+
+/-- **Internal plan bridge for the direct-view construction.** Internal runtime plumbing, not consumer API: a
+pure thunk whose `run` privately computes every qualification from the connection's implementation and the
+current loop state, returning `some` direct view only when the connection is carrier-context-bound, not pinned,
+has no owner lane, has an empty delivery route, belongs to the calling thread's current loop, and that loop is
+not stopping. -/
+structure DirectViewPlan where
+  /-- Execute the qualification check and build the direct view, or `none` to keep an ordinary connection. -/
+  run : IO (Option Conn)
+
+/-- Build the qualification-and-view thunk for the connection `c`. Internal plumbing for
+`Runtime.serveSingleOwner`; not a consumer effect verb, and callers cannot supply qualification or obtain a
+direct `Conn` unchecked. -/
+def directViewPlan (c : Conn) (onThrow : IO.Error → IO Unit) : DirectViewPlan :=
+  ⟨do
+    let ci := c.toImpl
+    if ci.ctx == 0 || ci.pinned || ci.owner.isSome then
+      pure none
+    else
+      match ← routeCellAcquire ci.route with
+      | some _ => pure none
+      | none =>
+          match ← currentCarrierLoop? with
+          | none => pure none
+          | some l =>
+              if l.nativeHandle != ci.ctx then
+                pure none
+              else
+                match ← l.ownerTid? with
+                | none => pure none
+                | some tid =>
+                    let here := (← IO.getTID).toNat
+                    if here != tid then
+                      pure none
+                    else
+                      if ← l.readGate.atomically do pure (← get) then
+                        let arm : BaseIO Unit := LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 1
+                        pure (some (connDirectView ci (some tid) onThrow arm))
+                      else
+                        pure none⟩
 
 /-- Whether a loop is still the current loop of some carrier thread's registry entry - the entry that names the
 owner which would drive it. A loop displaced from the thread registry (a second loop registered from the same
@@ -3522,12 +3704,14 @@ it. -/
 
 /-- The private per-registration ticket source. Tickets are unique, nonzero and monotone, are never exposed by
 an API, and are never reused: a completion or withdrawal therefore matches only the registration it was issued
-for. The counter is a 64-bit cell advanced by the checked atomic increment in `c/netuv.c`: each success returns
-the prior value and stores prior + 1, so two carriers can never obtain the same ticket. `UInt64 max` is the
-exhaustion sentinel and is never issued; the last ticket handed out is `UInt64 max - 1`, and once the word
-reaches the sentinel every later call refuses instead of wrapping. The increment is relaxed: tickets are
-prior-value counters only and publish no data. -/
-private def ticketExhausted : UInt64 := 0xFFFFFFFFFFFFFFFF
+for. General tickets occupy only the low half of the 64-bit word (`0x0000000000000001` through
+`0x7FFFFFFFFFFFFFFF`); the high bit belongs to the direct single-owner stamps minted per loop, so an event in
+one namespace can never match a registration in the other. The counter is a 64-bit cell advanced by the checked
+atomic increment in `c/netuv.c`: each success returns the prior value and stores prior + 1, so two carriers can
+never obtain the same ticket. `ticketExhausted` is the low-half cap and is never issued past: once the prior
+value reaches it every later call refuses instead of wrapping, with the same exhaustion voices as before. The
+increment is relaxed: tickets are prior-value counters only and publish no data. -/
+private def ticketExhausted : UInt64 := 0x7FFFFFFFFFFFFFFF
 
 /-- The Lean-owned ticket cell, created once during module initialization. The `Option` wrapper supplies the
 `Inhabited` instance `initialize` needs for an opaque cell type; the initializer fills it before any ticket can
@@ -3540,14 +3724,15 @@ private initialize ticketCell : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← 
 @[extern "np_atomic_u64_increment_checked"]
 private opaque ticketIncrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
 
-/-- A fresh registration ticket, or `none` once the 64-bit space is exhausted. Nothing is published or
-submitted when this returns `none`. The word holds the last ticket issued, so the prior value for the next
-ticket is refused when adding one would reach the `UInt64 max` sentinel. -/
+/-- A fresh registration ticket, or `none` once the low half's ticket space is exhausted. Nothing is published
+or submitted when this returns `none`. The word holds the last ticket issued, so the prior value for the next
+ticket is refused once it reaches the low-half cap `0x7FFFFFFFFFFFFFFF`; the high bit is reserved for the
+direct stamps. -/
 private def freshTicket : IO (Option UInt64) := do
   let some cell ← ticketCell.get
     | throw (IO.userError "Io: the registration-ticket allocator was initialized without a cell")
   let prior ← ticketIncrementChecked cell
-  if prior >= ticketExhausted - 1 then
+  if prior >= ticketExhausted then
     pure none
   else
     pure (some (prior + 1))
@@ -3649,6 +3834,52 @@ def rawRegistrySelfTest : IO Unit := do
   let n ← npRawCtxCountT 0
   unless n == 0 do
     throw (IO.userError s!"raw registry: {n} entries survive the protocol")
+  -- Direct table protocol: high-bit stamp, exact take-once, occupied refusal, stale-stamp drop, clear,
+  -- deadline next/sweep, and drain to empty.
+  let dk : Except IO.Error Result → IO Unit := fun _ => pure ()
+  let ds1 ← npCtxDirectStamp 0
+  unless isDirectTicket ds1 do
+    throw (IO.userError "raw registry: direct stamp did not set the high bit")
+  unless (← npCtxDirectRegister 0 4002 directOpRead ds1 directNoDeadline dk) == 1 do
+    throw (IO.userError "raw registry: direct register was refused")
+  let ds2 ← npCtxDirectStamp 0
+  unless (← npCtxDirectRegister 0 4002 directOpRead ds2 directNoDeadline dk) == 0 do
+    throw (IO.userError "raw registry: occupied direct direction was not reported as occupied")
+  unless (← npCtxDirectTake 0 4002 directOpRead ds2).isNone do
+    throw (IO.userError "raw registry: a direct slot matched a different stamp")
+  unless (← npCtxDirectTake 0 4002 directOpRead ds1).isSome do
+    throw (IO.userError "raw registry: direct take after register returned none")
+  unless (← npCtxDirectTake 0 4002 directOpRead ds1).isNone do
+    throw (IO.userError "raw registry: a direct entry was taken twice")
+  let ds3 ← npCtxDirectStamp 0
+  unless (← npCtxDirectRegister 0 4003 directOpWrite ds3 directNoDeadline dk) == 1 do
+    throw (IO.userError "raw registry: direct write register was refused")
+  unless (← npCtxDirectClear 0 4003 directOpWrite ds3) do
+    throw (IO.userError "raw registry: direct clear did not clear the entry")
+  unless !(← npCtxDirectClear 0 4003 directOpWrite ds3) do
+    throw (IO.userError "raw registry: direct clear cleared an absent entry")
+  let ds4 ← npCtxDirectStamp 0
+  unless (← npCtxDirectRegister 0 4004 directOpRead ds4 42 dk) == 1 do
+    throw (IO.userError "raw registry: direct deadline register was refused")
+  unless (← npCtxDirectNextDeadline 0) == 42 do
+    throw (IO.userError "raw registry: direct next deadline did not report the armed deadline")
+  unless (← npCtxDirectSweep 0 41).isEmpty do
+    throw (IO.userError "raw registry: direct sweep fired a future deadline")
+  unless (← npCtxDirectSweep 0 42).size == 1 do
+    throw (IO.userError "raw registry: direct sweep did not fire the due deadline")
+  unless (← npCtxDirectTake 0 4004 directOpRead ds4).isNone do
+    throw (IO.userError "raw registry: a swept direct entry survived")
+  let ds5 ← npCtxDirectStamp 0
+  unless (← npCtxDirectRegister 0 4005 directOpRead ds5 directNoDeadline dk) == 1 do
+    throw (IO.userError "raw registry: direct drain register was refused")
+  let drained ← npCtxDirectTakeAll 0
+  unless drained.size == 1 do
+    throw (IO.userError s!"raw registry: direct drain took {drained.size} entries, expected 1")
+  unless !(← npCtxDirectLive 0) do
+    throw (IO.userError "raw registry: direct table still live after drain")
+  let counts ← npCtxDirectCounts 0
+  unless counts.size == 16 do
+    throw (IO.userError s!"raw registry: direct counts payload had {counts.size} bytes, expected 16")
   npUvStop
 
 /-- Hand an accepted connection to the oldest parked accept, or hold it until one registers. -/
@@ -3942,6 +4173,49 @@ private def CarrierLoop.drainAcceptRegs (l : CarrierLoop) : IO Unit := do
     | .ok (some id) => Task.Join.resolve reg.cell reg.push (.ok (.accepted id))
     | .ok none      => pure ()
 
+/-- **A direct read completed.** The high-bit stamp never enters the general raw registry: the exact direct slot
+is taken here, its bytes are taken with the same read ticket, and the callback runs inline on the loop owner
+thread. A failed read closes the connection exactly as the general path does; a stale completion with no matching
+slot is dropped, leaving any bytes in the shim buffer for the next read. -/
+private def directReadDone (ctx : UInt64) (id : UInt32) (stamp : UInt64) (n : Int) : IO Unit := do
+  let callback? ← npCtxDirectTake ctx id directOpRead stamp
+  if n < 0 then
+    let e ← libuvError "a socket read failed" n
+    match callback? with
+    | some k => k (.error e)
+    | none   => pure ()
+    if (← npUvCtxCloseT ctx id 0) == 0 then
+      throw (IO.userError "Io: the shim refused to close a read-broken connection")
+  else
+    match callback? with
+    | none => pure ()
+    | some k =>
+        if n == 0 then
+          k (.ok (.read none))
+        else
+          let bytes ← npUvCtxTakeT ctx id (UInt64.ofNat n.toNat) stamp
+          if bytes.size != n.toNat then
+            k (.error (.userError
+              "Io: a read completion's bytes were not available for its registration ticket"))
+          else
+            k (.ok (.read (some bytes)))
+
+/-- **A direct write completed.** Exact high-bit stamp take, inline callback on the loop owner thread; a failed
+write closes the connection exactly as the general write completion does. -/
+private def directWriteDone (ctx : UInt64) (id : UInt32) (stamp : UInt64) (status : Int) : IO Unit := do
+  let callback? ← npCtxDirectTake ctx id directOpWrite stamp
+  if status == 0 then
+    match callback? with
+    | some k => k (.ok .done)
+    | none   => pure ()
+  else
+    let e ← libuvError "a socket write failed" status
+    match callback? with
+    | some k => k (.error e)
+    | none   => pure ()
+    unless (← npUvCtxCloseT ctx id 0) == 1 do
+      throw (IO.userError "Io: the shim refused to close a write-broken connection")
+
 /-- **A read completed.** The bytes are taken here, on the loop thread, so they are still this connection's; a
 failed read closes the connection, because a socket that reported one is not coming back and its slot must be
 retired.
@@ -3954,6 +4228,9 @@ submission, as the base read-ahead behavior did. End of stream carries no bytes 
 instead, so leaving it is the same state a parked read would have found. -/
 private def readDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (n : Int) : IO Unit := do
+  if isDirectTicket ticket then
+    directReadDone ctx id ticket n
+    return
   let taken? ←
     if !(← TableRef.hasReadParked loop) then
       pure none
@@ -4494,6 +4771,11 @@ does; a failed shutdown does not, because a shutdown's completion leaves the han
 owns its release. -/
 private def opDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (status : Int) (op : Op) : IO Unit := do
+  if isDirectTicket ticket then
+    -- Direct stamps are used only for writes; a high-bit shutdown completion has no direct slot and is dropped
+    -- rather than consulted against the general raw registry.
+    if op == .write then directWriteDone ctx id ticket status
+    return
   let taken? ←
     if (op == .write || op == .shutdown) && !(← TableRef.hasWriteOrShutdownParked loop) then
       pure none
@@ -5037,7 +5319,29 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   -- whose async wake ends any poll using this reading, so the fresh deadline is seen on the next drive; an
   -- erase can only make the cached deadline earlier, which just shortens the poll.
   let (stallDueNow, stallDue) ← l.sweepDue now
-  if stallDueNow then return true
+  -- Direct read deadlines use the same owner reading as the loop's wheel; one combined native poll returns
+  -- `none` without allocating when no direct slot is live, otherwise sweeps due callbacks and reports the
+  -- earliest remaining deadline and direct liveness. A due callback is invoked with the timeout result on this
+  -- owner thread, and its own mutations are seen on the next drive.
+  let directArmed ← LeanIn.Runtime.AtomicUInt64.loadAcquire l.directArmed
+  let directPoll? ← if directArmed == 0 then pure none else npCtxDirectPoll l.handle now.toUInt64
+  match directPoll? with
+  | some p =>
+      if !p.live then
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
+      match p.due with
+      | some arr =>
+          for k in arr do
+            k (.ok .timedOut)
+      | none => pure ()
+      let hasDue := match p.due with
+        | some arr => !arr.isEmpty
+        | none => false
+      if stallDueNow || hasDue then return true
+  | none =>
+      if directArmed != 0 then
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
+      if stallDueNow then return true
   -- The hand-off from `timerPending` into the wheel is one critical section, in the same lock order a
   -- retirement takes (`timerPending` then `wheel`), so every timer sits in one of the two halves while a
   -- cancellation scans them.
@@ -5051,10 +5355,21 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
     | none => pure ()
     l.notePoll
     return active != 2
+  let directNextRaw : UInt64 := match directPoll? with
+    | some p => p.nextDeadline
+    | none => 0
+  let directDue : Option Nat := if directNextRaw == 0 then none else some directNextRaw.toNat
   let nextDue := match wheelDue, stallDue with
     | none, x => x
     | x, none => x
     | some a, some b => some (if a ≤ b then a else b)
+  let nextDue := match nextDue, directDue with
+    | none, x => x
+    | x, none => x
+    | some a, some b => some (if a ≤ b then a else b)
+  let directLive := match directPoll? with
+    | some p => p.live
+    | none => false
   let signalArmed := (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.signalWaiterArmed) != 0
   let watchersArmed ← signalWatcherArmed l.handle
   let table? ← l.tableRef.get
@@ -5075,7 +5390,7 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   let status ← npUvCtxPollStatus l.handle
   let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
   let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
-  let nothing := nothingOne && !rawLive && resolveLive == 0
+  let nothing := nothingOne && !rawLive && resolveLive == 0 && !directLive
   if nothing && nextDue.isNone then
     return false
   let capMs : Nat := if ownedWorkOnly then 100 else 60000
@@ -5136,6 +5451,7 @@ private def CarrierLoop.stopAfterGuard (l : CarrierLoop) (nativeStopFirst : Bool
     recordTeardownFailure failures (l.abortAllAfterGuard table?)
     recordTeardownFailure failures (npUvCtxStop l.handle)
   recordTeardownFailure failures (drainRawOn l.handle)
+  recordTeardownFailure failures (drainDirectOn l.handle)
   npUvCtxWheelWake l.handle
   recordTeardownFailure failures
     (l.stallRef.atomically do
@@ -8156,6 +8472,143 @@ private def closeOnRefusal (c : ConnImpl) (what : String) : IO Unit := do
   unless (← npUvCtxCloseT c.ctx c.id 0) == 1 do
     throw (IO.userError s!"Io: the shim refused the cleanup close of connection {c.idx} after {what}")
 
+/-- The outcome of attempting a raw leaf on a direct-view connection. `.taken` means the operation registered
+on the direct path; `.fallback` means the caller should note a fallback and run the unchanged general path;
+`.refused e` means the direct registration or submission was refused, the connection was closed by
+`closeOnRefusal`, and `e` is the refused-submission error to deliver to the inline resume. -/
+private inductive DirectAttempt where
+  | taken
+  | fallback
+  | refused (e : IO.Error)
+
+/-- Cheap owner-thread check for a direct-view raw leaf: direct view, carrier context, not pinned, no owner lane,
+and the captured owner tid equals the calling thread's. Off-owner calls fall back to the general path; the
+native export's owner check remains the live safety check for the context. -/
+private def directOwnerOk (ci : ConnImpl) : IO Bool := do
+  if !ci.direct || ci.ctx == 0 || ci.pinned || ci.owner.isSome then
+    pure false
+  else
+    match ci.directOwnerTid with
+    | none => pure false
+    | some tid => pure ((← IO.getTID).toNat == tid)
+
+/-- Arm the owning loop's direct poll after a direct registration/submission was accepted (status 1). A
+fallback, occupied slot or inline refusal never arms. -/
+private def armDirect (ci : ConnImpl) : IO Unit := do
+  match ci.directArm with
+  | some arm => arm
+  | none => pure ()
+
+/-- Note one raw-leaf fallback on this connection's loop, when the connection is a direct view and its context
+is still a handle the native table can admit. This is the only counter update on the general-path side and takes
+no loop lock. -/
+private def noteDirectFallback (ci : ConnImpl) : IO Unit := do
+  if ci.direct && ci.ctx != 0 then
+    npCtxDirectNoteFallback ci.ctx
+
+/-- Wake a direct-view connection's loop after a raw leaf took the general fallback path. A non-owner caller's
+general registration and submission reach the native loop's wake, but a driver parked on its executor's
+condition variable is reached only by the loop's installed owner wake; waking after the submission closes that
+window without changing any non-direct connection's path. -/
+private def wakeDirectLoop (ci : ConnImpl) : IO Unit := do
+  if ci.direct && ci.ctx != 0 then
+    let owner? := ci.directOwnerTid
+    let here := (← IO.getTID).toNat
+    let offOwner := match owner? with
+      | some tid => here != tid
+      | none => true
+    if offOwner then
+      match ← carrierLoopForCtx? ci.ctx with
+      | some l => wakeCarrierLoop l
+      | none => pure ()
+
+/-- Wrap a direct callback in the body's pre/post-terminal throw guard: a raw `IO.Error` thrown while the
+callback runs goes to `directOnThrow`, which either turns it into the body's error terminal or rethrows it
+unchanged after the terminal. -/
+private def guardDirectCallback (ci : ConnImpl)
+    (complete : Except IO.Error Result → IO Unit) : Except IO.Error Result → IO Unit :=
+  fun r =>
+    try
+      complete r
+    catch e =>
+      match ci.directOnThrow with
+      | some onThrow => onThrow e
+      | none => throw e
+
+/-- How a direct read admission ended. `.occupied` is the overlapping same-direction case, which falls back to
+the general path; `.refused e` already closed the connection (or the loop's read gate was closed) and `e` is the
+refused-submission error to deliver on the owner thread. -/
+private inductive DirectReadAdmit where
+  | admitted
+  | occupied
+  | refused (e : IO.Error)
+
+/-- Admit a direct read under the loop's read gate: register the direct slot, submit the native read with the
+high-bit stamp, and on a refused registration or submission clear the slot and close the connection with the
+same cleanup as the general path. The registration and submission are one critical section of the gate, so a
+stop cannot leave a direct slot registered without its native read or vice versa. -/
+private def CarrierLoop.admitDirectRead (l : CarrierLoop) (ci : ConnImpl) (size : UInt64)
+    (deadline : UInt64) (k : Except IO.Error Result → IO Unit)
+    (refused : IO.Error) : IO DirectReadAdmit := do
+  l.readGate.atomically do
+    if !(← get) then
+      return .refused (.userError "Io: the carrier loop is stopping; a read cannot be admitted")
+    match ← npCtxDirectRead ci.ctx ci.id size deadline k with
+    | 1 => return .admitted
+    | 0 => return .occupied
+    | 3 =>
+        closeOnRefusal ci "a refused read submission"
+        return .refused refused
+    | _ =>
+        closeOnRefusal ci "a refused read registration"
+        return .refused refused
+
+/-- Attempt one direct read (`recvRaw` with no deadline, `recvStallRaw` with a loop-wheel deadline). The
+deadline is measured on the loop's own `wheelNow` when a stall offset is supplied. -/
+private def directReadAttempt (ci : ConnImpl) (size : UInt64)
+    (stallOffsetNanos? : Option Nat) (complete : Except IO.Error Result → IO Unit)
+    (refused : IO.Error) : IO DirectAttempt := do
+  if !(← directOwnerOk ci) then
+    pure .fallback
+  else
+    match ← carrierLoopForCtx? ci.ctx with
+    | none => pure .fallback
+    | some l =>
+        let deadline ← match stallOffsetNanos? with
+          | none => pure directNoDeadline
+          | some offsetNanos => do
+              let now ← l.wheelNow
+              pure (now + offsetNanos).toUInt64
+        let guarded := guardDirectCallback ci complete
+        match ← l.admitDirectRead ci size deadline guarded refused with
+          | .admitted =>
+              armDirect ci
+              pure .taken
+          | .occupied => pure .fallback
+          | .refused e => pure (.refused e)
+
+/-- Attempt one direct write (`sendRaw`/`sendAllRaw`). No read gate is involved; registration and native
+submission refusal clear the slot, close the connection with the same cleanup as the general path, and return
+the verb's refused-submission error. -/
+private def directWriteAttempt (ci : ConnImpl)
+    (submit : (Except IO.Error Result → IO Unit) → IO UInt32)
+    (complete : Except IO.Error Result → IO Unit) (refused : IO.Error) : IO DirectAttempt := do
+  if !(← directOwnerOk ci) then
+    pure .fallback
+  else
+    let guarded := guardDirectCallback ci complete
+    match ← submit guarded with
+    | 1 =>
+        armDirect ci
+        pure .taken
+    | 0 => pure .fallback
+    | 3 =>
+        closeOnRefusal ci "a refused write submission"
+        pure (.refused refused)
+    | _ =>
+        closeOnRefusal ci "a refused write registration"
+        pure (.refused refused)
+
 /-- **Receive, raw**: like `recv`, but no `Join` cell. The connection's recorded shared route, when it has one,
 enqueues the resume for a carrier; a connection without one resumes inline on the loop thread (the legacy and
 client shape). The bytes arrive by the same `read`/`readDone` shim path; only the delivery differs. -/
@@ -8186,12 +8639,33 @@ private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
         | .error e => c.deliverForeign (resume (.error e))
         | .ok () => pure ()
 
-/-- **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
-def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
+/-- The unchanged general ticketed receive body, used by a non-direct connection and by a direct-view fallback. -/
+private def recvRawGeneral (c : Conn) (size : UInt64)
+    (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
   match ← freshTicket with
   | some ticket => recvRawTicket c size ticket resume
   | none =>
       c.deliverForeign (resume (.error (.userError "Io.recvRaw: the registration-ticket space is exhausted")))
+
+/-- **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
+def recvRaw (c : Conn) (size : UInt64) (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO Unit := do
+  let ci := c.toImpl
+  if ci.direct then
+    let complete : Except IO.Error Result → IO Unit := fun r =>
+      resume (match r with
+        | .ok (.read d) => .ok d
+        | .ok _         => .error (.userError "Io.recvRaw: the loop delivered a mismatched completion")
+        | .error e      => .error e)
+    match ← directReadAttempt ci size none complete
+        (.userError "Io: the carrier loop refused a read submission") with
+    | .taken => pure ()
+    | .fallback =>
+        noteDirectFallback ci
+        recvRawGeneral c size resume
+        wakeDirectLoop ci
+    | .refused e => resume (.error e)
+  else
+    recvRawGeneral c size resume
 
 /-- **Receive, raw, with withdrawal**: like `recvRaw`, but returns the action that drops this operation's exact
 ticketed registration without completing it. The action is idempotent and never invokes `resume`; a native
@@ -8201,9 +8675,11 @@ with cancellation), and a late completion after withdrawal finds no registration
 def recvWithdrawable (c : Conn) (size : UInt64)
     (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO (IO Unit) := do
   let ci := c.toImpl
+  noteDirectFallback ci
   match ← freshTicket with
   | some ticket =>
       recvRawTicket c size ticket resume (what := "Io.recvWithdrawable")
+      if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
         if ci.ctx == 0 then withdrawRawTicket ci.id .read ticket
         else withdrawRawCtx ci.ctx ci.id .read ticket
@@ -8228,12 +8704,6 @@ The default context keeps the file's singleton slot, measured on the live clock 
 def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
   let ci := c.toImpl
-  let ticket ← match ← freshTicket with
-    | some t => pure t
-    | none =>
-        c.deliverForeign (resume (some (.error
-          (.userError "Io.recvStallRaw: the registration-ticket space is exhausted"))))
-        return
   let offsetNanos := d.toInt.toNat * 1000000
   let finish : Except IO.Error Result → IO Unit := fun r => do
     match r with
@@ -8241,6 +8711,20 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     | .ok (.read data) => resume (some (Except.ok data))
     | .ok _            => resume (some (Except.error (.userError "Io.recvStallRaw: the loop delivered a mismatched completion")))
     | .error e         => resume (some (Except.error e))
+  if ci.direct then
+    match ← directReadAttempt ci size (some offsetNanos) finish
+        (.userError "Io: the carrier loop refused a read submission") with
+    | .taken => return
+    | .fallback => noteDirectFallback ci
+    | .refused e =>
+        resume (some (.error e))
+        return
+  let ticket ← match ← freshTicket with
+    | some t => pure t
+    | none =>
+        c.deliverForeign (resume (some (.error
+          (.userError "Io.recvStallRaw: the registration-ticket space is exhausted"))))
+        return
   match ← (if ci.ctx == 0 then pure none else carrierLoopForCtx? ci.ctx) with
   | some l =>
       -- Registered directly rather than through `recvRaw`, whose wrapper maps any non-`read` result to an
@@ -8285,6 +8769,7 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
         -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the
         -- context is not admitting reads, so report the refusal without a native submission.
         c.deliverForeign (resume (some (Except.error loopGoneError)))
+  if ci.direct then wakeDirectLoop ci
 
 /-- **Read with a swept stall bound, with withdrawal**: like `recvStallRaw`, but returns the action that erases
 this operation's exact stall slot and drops this operation's exact ticketed registration without completing it.
@@ -8295,6 +8780,7 @@ withdrawal finds no registration and is ignored.
 def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO (IO Unit) := do
   let ci := c.toImpl
+  noteDirectFallback ci
   let ticket ← match ← freshTicket with
     | some t => pure t
     | none =>
@@ -8337,6 +8823,7 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
           c.deliverForeign (resume (some (.error e)))
           return (do pure ())
       | .ok () =>
+          if ci.direct then wakeDirectLoop ci
           return (do
             let _ ← claim
             l.eraseStallSlot ticket
@@ -8410,6 +8897,17 @@ completion.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
   let ci := c.toImpl
+  if ci.direct then
+    let complete : Except IO.Error Result → IO Unit := fun r => resume (match r with
+      | .ok _    => .ok ()
+      | .error e => .error e)
+    match ← directWriteAttempt ci (fun k => npCtxDirectWrite ci.ctx ci.id data k) complete
+        (.userError "Io.sendRaw: the loop refused a write submission") with
+    | .taken => return
+    | .fallback => noteDirectFallback ci
+    | .refused e =>
+        resume (.error e)
+        return
   let ticket ← match ← freshTicket with
     | some t => pure t
     | none =>
@@ -8422,6 +8920,7 @@ def sendRaw (c : Conn) (data : ByteArray) (resume : Except IO.Error Unit → IO 
     withdrawRawCtx ci.ctx ci.id .write ticket
     closeOnRefusal ci "a refused write submission"
     c.deliverForeign (resume (.error (.userError "Io.sendRaw: the loop refused a write submission")))
+  if ci.direct then wakeDirectLoop ci
 
 /-- **Send, raw, with withdrawal**: like `sendRaw`, but returns the action that drops this operation's exact
 ticketed write registration without completing it. The action is idempotent and never invokes `resume`.
@@ -8429,6 +8928,7 @@ ticketed write registration without completing it. The action is idempotent and 
 def sendWithdrawable (c : Conn) (data : ByteArray)
     (resume : Except IO.Error Unit → IO Unit) : IO (IO Unit) := do
   let ci := c.toImpl
+  noteDirectFallback ci
   match ← freshTicket with
   | some ticket =>
       registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (resume (match r with
@@ -8439,6 +8939,7 @@ def sendWithdrawable (c : Conn) (data : ByteArray)
         closeOnRefusal ci "a refused write submission"
         c.deliverForeign (resume (.error
           (.userError "Io.sendWithdrawable: the loop refused a write submission")))
+      if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := withdrawRawCtx ci.ctx ci.id .write ticket
       return withdraw
   | none =>
@@ -8488,6 +8989,7 @@ def recvTimeoutRaw (c : Conn)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
   let ci := c.toImpl
+  noteDirectFallback ci
   let ticket ← match ← freshTicket with
     | some t => pure t
     | none =>
@@ -8507,6 +9009,7 @@ def recvTimeoutRaw (c : Conn)
     let first ← won.atomically do
       if ← get then pure false else do set true; pure true
     if first then resume (some r))
+  if ci.direct then wakeDirectLoop ci
 
 /-- **Receive with a deadline, raw, with withdrawal**: like `recvTimeoutRaw`, but returns an action that removes
 this operation's exact ticketed read, sets the timer's cancellation token, and runs the timer retirement the
@@ -8520,6 +9023,7 @@ def recvTimeoutWithdrawable (c : Conn)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO (IO Unit) := do
   let ci := c.toImpl
+  noteDirectFallback ci
   match ← freshTicket with
   | none =>
       c.deliverForeign (resume (some (.error
@@ -8555,6 +9059,7 @@ def recvTimeoutWithdrawable (c : Conn)
         Task.Cancel.set timerCancel
         retireTimer
         throw e
+      if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
         let _ ← claim
         Task.Cancel.set timerCancel
@@ -8621,6 +9126,7 @@ def recvTimeoutAfterSubmitWithCompletion (c : Conn)
     (d : Std.Time.Millisecond.Offset) (size : UInt64)
     (resume : Option (Except IO.Error (Option ByteArray)) → IO Unit) : IO Unit := do
   let ci := c.toImpl
+  noteDirectFallback ci
   let ticket ← match ← freshTicket with
     | some t => pure t
     | none =>
@@ -8647,6 +9153,7 @@ def recvTimeoutAfterSubmitWithCompletion (c : Conn)
         if first then do
           withdrawRawCtx ci.ctx ci.id .read ticket
           c.deliverForeign (resume none))
+  if ci.direct then wakeDirectLoop ci
 
 /-- **Send all chunks, raw**: a vectored write without the `Join` cell. The completion follows the connection's
 recorded shared route when it has one; otherwise it runs inline on the loop thread. A refused submission resumes
@@ -8654,6 +9161,17 @@ an error rather than dropping the continuation, exactly as `sendRaw`.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error Unit → IO Unit) : IO Unit := do
   let ci := c.toImpl
+  if ci.direct then
+    let complete : Except IO.Error Result → IO Unit := fun r => resume (match r with
+      | .ok _    => .ok ()
+      | .error e => .error e)
+    match ← directWriteAttempt ci (fun k => npCtxDirectWritev ci.ctx ci.id chunks k) complete
+        (.userError "Io.sendAllRaw: the loop refused a write submission") with
+    | .taken => return
+    | .fallback => noteDirectFallback ci
+    | .refused e =>
+        resume (.error e)
+        return
   let ticket ← match ← freshTicket with
     | some t => pure t
     | none =>
@@ -8666,6 +9184,7 @@ def sendAllRaw (c : Conn) (chunks : Array ByteArray) (resume : Except IO.Error U
     withdrawRawCtx ci.ctx ci.id .write ticket
     closeOnRefusal ci "a refused write submission"
     c.deliverForeign (resume (.error (.userError "Io.sendAllRaw: the loop refused a write submission")))
+  if ci.direct then wakeDirectLoop ci
 
 /-- **Send all chunks, raw, with withdrawal**: like `sendAllRaw`, but returns the action that drops this
 operation's exact ticketed vectored-write registration without completing it. The action is idempotent and
@@ -8674,6 +9193,7 @@ never invokes `resume`.
 def sendAllWithdrawable (c : Conn) (chunks : Array ByteArray)
     (resume : Except IO.Error Unit → IO Unit) : IO (IO Unit) := do
   let ci := c.toImpl
+  noteDirectFallback ci
   match ← freshTicket with
   | some ticket =>
       registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (resume (match r with
@@ -8684,6 +9204,7 @@ def sendAllWithdrawable (c : Conn) (chunks : Array ByteArray)
         closeOnRefusal ci "a refused write submission"
         c.deliverForeign (resume (.error
           (.userError "Io.sendAllWithdrawable: the loop refused a write submission")))
+      if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := withdrawRawCtx ci.ctx ci.id .write ticket
       return withdraw
   | none =>
@@ -9704,7 +10225,7 @@ unsupported.
 def Conn.serveBody (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : Task.EAsync IO.Error Unit :=
   ⟨fun k ctx => do
     let ci := c.toImpl
-    if ci.ctx != 0 && !ci.pinned then
+    if ci.ctx != 0 && !ci.pinned && !ci.direct then
       routeCellPublish ci.route
         { ownerPush := ctx.resumeShared, foreignPush := ctx.resumeShared }
     (Conn.serve body c).step k ctx⟩
