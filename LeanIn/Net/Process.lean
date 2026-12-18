@@ -71,7 +71,7 @@ cleanup through `LeanIn.Task.Async.finallyWith`; user-visible behavior is unchan
 delivered as the typed `SpawnError` value on the success channel, and a kill refusal carrying the documented
 already-terminated ESRCH render is tolerated while the reap still completes through the retained termination
 result. `Runtime.Scope.cancelNow` and a VM abort on their own dispatch no teardown; a raw IO-lift step-`throw`
-in the body is outside the guarantee. -/
+in the hand-written body is outside the guarantee (`Async.finallyWith` runs `body.step` unguarded), and the compiled awaited-item guard for non-pinned compiled machines does not change this bracket guarantee; pinned `PinnedConnRoute.awaitOp`, direct public `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn` (no failure-valued result) and foreign-context inline-callback limits remain unchanged. -/
 
 namespace LeanIn.Net.Process
 
@@ -354,8 +354,8 @@ succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly onc
 protocol and the cell settles with the cancellation value only after the teardown is accounted. A failed
 launch is delivered as the typed `SpawnError` value on the success channel: `withSpawn` returns `EAsync IO.Error (Except SpawnError α)`. The
 covered failure shapes are `EAsync` channel-value errors and task cancellation; a raw IO-lift step-`throw` in
-the body is outside the guarantee because `LeanIn.Task.Async.finallyWith` runs `body.step` with no exception
-handler, so the finalizer would not run.
+the hand-written body is outside the guarantee because `LeanIn.Task.Async.finallyWith` runs `body.step` with no
+exception handler, so the finalizer would not run. The compiled awaited-item guard for non-pinned compiled machines does not change this hand-written bracket guarantee; pinned `PinnedConnRoute.awaitOp` raw-throw propagation, direct public `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn` (no failure-valued result, no fabricated default or handle representation) and foreign-context inline-callback limits remain unchanged.
 
 The teardown kills with signal 9 and awaits the reap; a kill refusal carrying the documented already-terminated
 render (`signalling a child process failed: ESRCH`) is tolerated and the reap still completes through the
@@ -389,7 +389,7 @@ is drained there. `kill` takes the shared route, so the finalizer can tear the c
 dispatch; a born-pinned wait wakes through the owner lane's pinned route recorded at launch when it parks, and
 an already-retained terminal result resumes the waiter inline, so the teardown wait's wake lane is
 scheduler-dependent. The same exit-path guarantees, typed launch failure, already-terminated tolerance, and
-covered-failure boundaries as `withSpawn` apply; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
+covered-failure boundaries as `withSpawn` apply, including the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw` boundary that the compiled awaited-item guard does not change; pinned `PinnedConnRoute.awaitOp`, direct public `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn` (no failure-valued result) and foreign-context inline-callback limits remain unchanged; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
 no finalizer.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")

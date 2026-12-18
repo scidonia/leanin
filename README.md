@@ -90,6 +90,7 @@ nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture
 nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)
 
 nix develop -c bash tests/machine-bracket-contract.sh MB1   # finalizer brackets and compiled finalizers (MB1–MB17)
+nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
 nix develop -c bash tests/public-wake-contract.sh PWC1      # public wake/waiter contract and controls --public-wake (PARSER, PWC1–PWC8)
 nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff common core (C1–C5)
@@ -212,6 +213,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/design/06-io-and-timers.md`](docs/design/06-io-and-timers.md) | I/O, timers, child processes, deadlines, loop release and delivery invariants                                                     |
 | [`docs/design/13-runtime-contract.md`](docs/design/13-runtime-contract.md) | The backend-neutral lower-layer runtime contract, pure Lean protocol model and trusted-base/refinement-obligation register   |
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL5 and the base-absence observation)                                           |
+| [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |

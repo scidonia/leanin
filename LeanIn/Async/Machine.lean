@@ -25,11 +25,17 @@ surface is the `CompletionOf` and `AbortDestination` pair passed to the generate
 
 A compiled body can also await a pending computation. `Machine.awaitOp` is that awaiting form stated
 neutrally: the route and the pending computation are the backend's, selected by an `Awaitable` instance, so
-the same body can be driven by the LeanIn executor or by `Std.Async`. The LeanIn instance is the existing
-`LeanIn.Async.awaitOp`; `LeanIn.Async.StdAsync` supplies the stock-runtime instance.
+the same body can be driven by the LeanIn executor or by `Std.Async`. The LeanIn instance is the guarded
+`Task.Async` runner in `LeanIn.Async`; `LeanIn.Async.StdAsync` supplies the stock-runtime instance.
 
 The LeanIn adapter stays where it was: `LeanIn.Async.Op.leanIn` builds the interface over a
-`LeanIn.Runtime.Conn`, and `LeanIn.Async.awaitOp` starts a LeanIn `Task.Async` from the executor's inject.
+`LeanIn.Runtime.Conn`, and `LeanIn.Async.awaitOp` starts a LeanIn `Task.Async` from the executor's inject. The
+LeanIn `Awaitable` instance routes a raw `IO.Error` thrown by the awaited computation's synchronous step, by an
+item under the await context token, or by any item pushed through the awaited context routes (`resume`,
+`routeAt`, `resumeShared`) into the machine's failure channel once. A raw throw raised inline inside a callback
+invoked by an item whose route or token belongs to another context and which was not pushed through those
+awaited context routes remains outside; so do the direct public `LeanIn.Async.awaitOp` and hand-written
+`Task.Async.spawn`/`Async.finallyWith` raw throws (the direct-caller limits).
 -/
 
 namespace LeanIn.Async
@@ -75,15 +81,26 @@ computation chooses the backend, so the compiled body names neither the LeanIn e
 class Awaitable (ρ : Type) (op : Type) (α : outParam Type) where
   /-- Start `op` under the route, deliver its result to `resume`, and deliver a failure that has no result value
   to `fail` — the machine's failure channel. A backend whose computation carries its failure in the value
-  (`Task.EAsync`, `Std.Async.Async`) resumes with that value; `fail` is for a continuation that throws, and a
-  backend may keep its own propagation instead (the LeanIn instance does). -/
+  (`Task.EAsync`, `Std.Async.Async`) resumes with that value; `fail` receives a raw `IO.Error` thrown by the
+  computation's step or by a resumed item (`Std.Async` forwards a throw from its continuation there too). The
+  LeanIn instance guards the awaited item: a synchronous `op.step` throw, a throw from an item scheduled under
+  the await context token, and a throw from any item pushed through the awaited context routes (`resume`,
+  `routeAt`, `resumeShared`) all set that token and reach `fail` once, while normal completion, typed failure
+  values, transport aborts and cancellation resume unchanged. A raw throw raised inline inside a callback invoked
+  by an item whose route or token belongs to another context and was not pushed through those awaited context
+  routes remains outside the guard, as does a raw throw from the direct public `LeanIn.Async.awaitOp` or a
+  hand-written `Task.Async.spawn`/`Async.finallyWith` body. -/
   await : ρ → op → (α → IO Unit) → (IO.Error → IO Unit) → IO Unit
 
 /-- **The backend-neutral awaiting form.** A compiled body writes
 `await (LeanIn.Async.Machine.awaitOp push op)`; the generator appends the machine's continuation and its
 failure channel, and the `Awaitable` instance for the route and computation starts it. The continuation
 receives the computation's own result type unchanged — an `EAsync`'s `Except` stays in the value, and
-`Std.Async.Async`'s failure, which is its value's `Except`, does too.
+`Std.Async.Async`'s failure, which is its value's `Except`, does too. The failure channel receives a raw
+`IO.Error` thrown by the awaited computation's step, by an item under the await context token, or by an item
+pushed through the awaited context routes; the LeanIn instance sets the await context token and delivers `fail`
+once for such a throw, leaving raw throws from items outside those routes, the direct public await form, the
+pinned route helper and hand-written `Task.Async.spawn`/`Async.finallyWith` bodies outside its guard.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {ρ op α : Type} [Awaitable ρ op α] (push : ρ) (op : op) (resume : α → IO Unit)
     (fail : IO.Error → IO Unit) : IO Unit :=

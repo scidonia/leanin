@@ -251,11 +251,17 @@ registration and wake path unchanged but delivers its continuation to the servic
 `op` is any `Task.Async α`, including a `Task.EAsync ε α` (which is `Task.Async (Except ε α)`), and
 `resume` receives its result unchanged.
 
-Both awaiting spellings — `LeanIn.Async.awaitOp push op` and the backend-neutral
-`LeanIn.Async.Machine.awaitOp push op` — lower to the neutral call with the machine's continuation and failure
-channel. Its `LeanIn.Async.Machine.Awaitable` instance for the route and computation chooses the backend: this
-function is LeanIn's instance (the executor inject and a `Task.Async`), and `LeanIn.Async.StdAsync` supplies the
-instance whose route is `Unit` and whose computation is a `Std.Async.Async`. The resume value is `op`'s
+This direct-caller form carries no failure channel: a raw `IO.Error` thrown by `op.step` or by an item pushed
+through its context routes keeps propagating to the carrier that ran it (the direct-caller limit). The
+compiled lowering of both awaiting spellings — `LeanIn.Async.awaitOp push op` and the backend-neutral
+`LeanIn.Async.Machine.awaitOp push op` — emits `LeanIn.Async.Machine.awaitOp push op resume fail` for a
+non-pinned body. Its `LeanIn.Async.Machine.Awaitable` instance for the executor inject and a `Task.Async` is the
+guarded instance below, which routes a synchronous `op.step` throw, a throw from an item under the awaited
+context token, and a throw from any item pushed through the awaited context routes (`resume`, `routeAt`,
+`resumeShared`) once into the machine's failure channel `fail`. A pinned-body machine lowers its op-route awaits
+through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
+owner-lane context and keeps raw-throw propagation (the pinned-route limit). `LeanIn.Async.StdAsync` supplies
+the instance whose route is `Unit` and whose computation is a `Std.Async.Async`. The resume value is `op`'s
 result type. The compiler knows it for two channel operations spelled as `op`: a send
 (`LeanIn.Task.Sync.Channel.send ch v`, qualified or with the namespace open) yields `SendResult`, and a
 receive (`Channel.recv ch`) yields `RecvResult α` when `ch` is a threaded parameter whose declared type is
@@ -279,36 +285,86 @@ The computation runs with an **empty ambient `Local`**. A machine body has no fi
 request id, deadline or trace a caller installed on the computation that started the machine is not visible
 inside the operation. An operation that needs one takes it as a parameter, which is also how the transport
 operations take their stop handle. A compiled pinned-body machine — its carried connection parameter's declared
-type resolving to `LeanIn.Runtime.PinnedConn` — does not lower to this function: its op-route awaits lower
-through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
+type resolving to `LeanIn.Runtime.PinnedConn` — does not lower through this direct form: its op-route awaits
+lower through `(LeanIn.Runtime.PinnedConn.route c).awaitOp`, which builds the operation context from the bound
 owner-lane context and commits the caller's continuation onto the connection owner lane. Non-pinned compiled
-machines and direct callers keep this function's context: ownerless, empty `Local`, and the source push.
+machines run under an ownerless context with empty `Local`, `ownerWake := none`, `executorToken := none`, and
+routes that wrap every item pushed through `resume`, `routeAt` and `resumeShared` with the awaited-item guard;
+direct callers of this function use `Ctx.unbound` with the source push and keep raw-throw propagation.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
   let cancel ← LeanIn.Task.Cancel.new
-  -- The machine body has no firing worker, so no route can be local: the inject is the one queue that accepts
-  -- a push from whatever thread delivers a continuation. `routeAt` answers the same function for the same
-  -- reason — nothing here reads a worker index — and there is no owner to wake: `ownerWake` is `none`, so a
-  -- waiter registered here keeps the caller/shared fallback. It belongs to no executor, so `executorToken` is
-  -- `none` and an owner-only operation refuses rather than trusting the default index.
-  let ctx : LeanIn.Task.Ctx :=
-    { cancel := cancel
-      resume := push
-      routeAt := fun _ => push
-      resumeShared := push
-      ownerWake := none
-      executorToken := none
-      «local» := {} }
-  op.step (fun v _ => resume v) ctx
+  op.step (fun v _ => resume v) (LeanIn.Task.Ctx.unbound cancel push)
 
 /-- The LeanIn backend of the neutral awaiting form: the route is the executor's inject and the pending
-computation a `Task.Async`, resumed through `LeanIn.Async.awaitOp` exactly as before. The continuation receives
-the computation's own result (a `Task.EAsync`'s `Except` stays in the value), and the failure channel is
-unused: a throw from the continuation keeps the LeanIn runtime's existing propagation. -/
+computation a `Task.Async`, started under an ownerless operation context whose `resume`, `routeAt` and
+`resumeShared` routes wrap every item they push. The continuation receives the computation's own result (a
+`Task.EAsync`'s `Except` stays in the value). A raw `IO.Error` thrown by the computation's synchronous step, by
+an item scheduled under the await context token, or by any item pushed through those awaited context routes is
+routed once to the machine's failure channel `fail`: the operation's token is minted through
+`Cancel.freshCleanup` with a step-failure handler (`Item.fireWith` sets that token first, so later queued steps
+of the awaited item set are skipped), a synchronous `op.step` throw is caught, sets the token, and invokes
+`fail` once, and each wrapped item action catches a raw throw at the route boundary before `Item.fireWith`'s
+token-handler catch, sets the awaited token, and enters the same arbitration. The wrapped item keeps its own
+`cancel` field, so `Item.fireWith` skips a cancelled item before the wrapped action runs. The first terminal
+outcome — result or failure — wins, so a throw after the result was delivered, or after failure was already
+delivered, is rethrown rather than delivering `fail` twice, and a result arriving after failure is dropped.
+Normal completion, typed failure, transport abort and cancellation all resume through the continuation
+unchanged, and a throw from `resume` itself is rethrown to the caller rather than converted to `fail`.
+
+Explicit limits remain outside this guard: a raw throw raised inline inside a callback invoked by an item whose
+route or token belongs to another context and which was not pushed through these awaited context routes; direct
+public `LeanIn.Async.awaitOp`; the pinned `PinnedConnRoute.awaitOp`; and hand-written `Task.Async.spawn`,
+`Async.finallyWith` and `Process.withSpawn` bodies. -/
 instance {α : Type} :
     Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
-  await := fun push op resume _ => LeanIn.Async.awaitOp push op resume
+  await := fun push op resume fail => do
+    -- The delivery state: `none` pending, `some true` resumed, `some false` raw failure delivered. The first
+    -- terminal outcome wins between the result, the token's step-failure handler, the route-item guard and the
+    -- synchronous catch.
+    let delivery ← Std.Mutex.new (none : Option Bool)
+    let claim (outcome : Bool) : IO Bool :=
+      delivery.atomically do
+        match ← get with
+        | none => set (some outcome); return true
+        | some _ => return false
+    let claimResume := claim true
+    let claimFailure := claim false
+    let onFailure : IO.Error → IO Unit := fun e => do
+      if ← claimFailure then fail e
+      else throw e
+    let cancel ← LeanIn.Task.Cancel.freshCleanup onFailure
+    -- Wrap every item pushed through the awaited context's routes, keeping the item's own `cancel` field so
+    -- `Item.fireWith` still skips a cancelled item before the action runs. The action catches a raw throw before
+    -- `Item.fireWith`'s token-handler catch, sets the awaited token, and enters the same single-terminal
+    -- arbitration: an already-delivered result or failure is not overwritten and the raw error rethrows.
+    let wrapItem (it : LeanIn.Task.Item) : LeanIn.Task.Item :=
+      { it with act := fun i => do
+          try
+            it.act i
+          catch e =>
+            if ← claimFailure then
+              LeanIn.Task.Cancel.set cancel
+              fail e
+            else
+              throw e }
+    let route : LeanIn.Task.Item → BaseIO Unit := fun it => push (wrapItem it)
+    let ctx : LeanIn.Task.Ctx :=
+      { (LeanIn.Task.Ctx.unbound cancel push) with
+        resume := route
+        routeAt := fun _ it => route it
+        resumeShared := route }
+    let resumeOnce : α → IO Unit := fun v => do
+      if ← claimResume then resume v
+    try
+      op.step (fun v _ => resumeOnce v) ctx
+    catch e =>
+      if ← claimFailure then
+        LeanIn.Task.Cancel.set cancel
+        fail e
+      else
+        throw e
 
 /-- A compiled machine body's terminal outcome as observed by `finallyDirect`/`finallyEntry`: a value, a typed
 failure in the family's raise type, or a transport abort. -/
@@ -2413,9 +2469,12 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
   | .awaitOp push op =>
     -- No cell and no carrier hop of the generator's own: the backend's `Awaitable` instance starts the
     -- computation as one step and resumes this machine's continuation with its result, or the machine's
-    -- failure channel for a step that throws. A pinned-body machine uses the pinned route helper instead,
-    -- which builds the operation context from its bound owner-lane context and commits the continuation onto
-    -- the connection owner lane.
+    -- failure channel for a step that throws. The LeanIn instance catches a raw `IO.Error` thrown by the
+    -- computation's synchronous step, by an item under the await context token, or by an item pushed through
+    -- the awaited context routes and delivers `fail` once. A pinned-body machine uses the pinned route helper
+    -- instead, which builds the operation context from its bound owner-lane context and commits the
+    -- continuation onto the connection owner lane; that helper keeps raw-throw propagation (the pinned-route
+    -- limit).
     let bv := bnd.getD `v
     let k ← annot bv
     let fail ← ioFailTerm ctx
