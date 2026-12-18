@@ -10712,18 +10712,6 @@ private theorem retireDetachedEntries_disposed {dws : List DetachedWaiter}
       | some _ => simp
     simp [h, hsome]
 
-private theorem noticeEntriesDisposed_append {l : List ChannelNotice} {n : ChannelNotice}
-    (h : ∀ m ∈ l, m.status ≠ .detached →
-      ∀ dw ∈ m.captured, dw.resolution.isSome = true ∨ dw.retired = true)
-    (hnd : n.status = .detached) :
-    ∀ m ∈ l ++ [n], m.status ≠ .detached →
-      ∀ dw ∈ m.captured, dw.resolution.isSome = true ∨ dw.retired = true := by
-  intro m hm hmn dw hdw
-  rcases List.mem_append.mp hm with hml | hmn'
-  · exact h m hml hmn dw hdw
-  · simp at hmn'
-    subst hmn'
-    exact absurd hnd hmn
 
 private theorem noticeEntriesDisposed_of_notices_eq {s t : ChannelState}
     (h : s.noticeEntriesDisposed) (hn : t.notices = s.notices) :
@@ -14188,9 +14176,10 @@ deriving DecidableEq, Repr
 refuses; `invalid` requires unsupported input; `closed` requires the target handle (at the given
 generation, or any generation for `handle`) to be closed or closing; `wouldBlock` and
 `backpressure` require a bounded-I/O method and an open target handle at the key's generation;
-`busy` requires the target handle to be open or absent at the target generation (or a
-timer-cancel/wake target); `attemptFailed` and `unrecoverable` require a claimed external
-failure. -/
+`busy` rejects a closed or closing target handle at the target generation (accepting an open or
+absent `.handleGen` target), accepts a `.handle` target when no closed or closing handle with that
+id exists, and accepts a timer-cancel/wake target; `attemptFailed` and `unrecoverable` require a
+claimed external failure. -/
 @[expose] def RefusalCauseValid (st : IoSeamState) (method : CapabilityKind)
     (target : RefusalTarget) (inputSupported : Bool) (externalFailure : Bool)
     (r : RefusalClass) : Bool :=
@@ -18772,13 +18761,75 @@ def concreteRefusalEffectFree (calls : List ConcreteCall) : Bool :=
 def concreteCallIdsOK (calls : List ConcreteCall) : Bool :=
   decide ((calls.map ConcreteCall.id).Nodup)
 
+/-- A concrete completion transfer at time `t` is backed by a call observed no later than `t`:
+a consumed credit requires a prior call carrying `creditCreated` for that credit, and a taken
+payload requires a prior call carrying `payloadCommitted` for that payload; creation/commit
+transfers carry their own backing. -/
+def concreteTransferBacked (calls : List ConcreteCall) (t : Nat)
+    (tr : IdentityTransfer) : Bool :=
+  match tr with
+  | .creditCreated _ _ => true
+  | .creditConsumed c =>
+      calls.any fun call =>
+        decide (call.observedEnd ≤ t) &&
+          call.transfers.any fun e =>
+            match e with
+            | .creditCreated c' _ => decide (c' = c)
+            | _ => false
+  | .payloadCommitted _ _ => true
+  | .payloadTaken p _ =>
+      calls.any fun call =>
+        decide (call.observedEnd ≤ t) &&
+          call.transfers.any fun e =>
+            match e with
+            | .payloadCommitted p' _ => decide (p' = p)
+            | _ => false
+
+/-- A completion is authorized by a matching submitted call observed no later than completion, or
+by a completed call with the same identity, time and transfers. -/
+def concreteCompletionAuthority (calls : List ConcreteCall)
+    (comp : ConcreteCompletion) : Bool :=
+  calls.any fun call =>
+    (decide (call.id = comp.callId) && decide (call.result = .submitted comp.key) &&
+      decide (call.observedEnd ≤ comp.completedAt)) ||
+    (decide (call.id = comp.callId) && decide (call.result = .completed comp.key) &&
+      decide (call.observedEnd = comp.completedAt) &&
+      decide (call.transfers = comp.transfers))
+
+/-- Credits consumed across call and completion transfers. -/
+def concreteCreditConsumptions (calls : List ConcreteCall)
+    (comps : List ConcreteCompletion) : List CreditId :=
+  (calls.flatMap (fun call => call.transfers) ++
+    comps.flatMap (fun comp => comp.transfers)).filterMap fun tr =>
+    match tr with
+    | .creditConsumed c => some c
+    | _ => none
+
+/-- Payloads taken across call and completion transfers. -/
+def concretePayloadTakens (calls : List ConcreteCall)
+    (comps : List ConcreteCompletion) : List PayloadId :=
+  (calls.flatMap (fun call => call.transfers) ++
+    comps.flatMap (fun comp => comp.transfers)).filterMap fun tr =>
+    match tr with
+    | .payloadTaken p _ => some p
+    | _ => none
+
+/-- Each credit is consumed at most once and each payload is taken at most once across calls and
+completion events. -/
+def concreteConsumptionUnique (calls : List ConcreteCall)
+    (comps : List ConcreteCompletion) : Bool :=
+  decide ((concreteCreditConsumptions calls comps).Nodup) &&
+    decide ((concretePayloadTakens calls comps).Nodup)
+
 def concreteCompletionChecks (calls : List ConcreteCall)
     (comps : List ConcreteCompletion) : Bool :=
   decide ((comps.map fun c => c.key).Nodup) &&
-  comps.all fun comp =>
+  (comps.all fun comp =>
     decide (comp.result = .completed comp.key) &&
-    comp.transfers.all fun tr =>
-      decide (tr ∈ calls.flatMap (fun call => call.transfers))
+    concreteCompletionAuthority calls comp &&
+    comp.transfers.all (fun tr => concreteTransferBacked calls comp.completedAt tr)) &&
+  concreteConsumptionUnique calls comps
+
 
 def concreteHistoryOK (h : ConcreteHistory) : Bool :=
   concreteCallIdsOK h.calls &&
@@ -19279,8 +19330,9 @@ def historyFifoHeadSkipped : ConcreteHistory :=
           transfers := [.creditConsumed (CreditId.mk 2),
                         .payloadTaken (PayloadId.mk 2) (OwnerId.mk 1)] } ] }
 
-/-- A refused send of payload A with credit c2, followed by a take of A/c2 whose credit was
-never committed by an accepted send. -/
+/-- A refused input-invalid send of payload A with credit c2 (`validInput = false`, so the
+refusal is justified), followed by a take of A/c2 whose credit was never committed or bound by
+an accepted send: the backing/credit-binding relation is the only fault. -/
 def historyRefusedSendBacking : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
@@ -19295,12 +19347,13 @@ def historyRefusedSendBacking : ConcreteHistory :=
                         .payloadCommitted (PayloadId.mk 2) (OwnerId.mk 1)] },
         { id := CallId.mk 2, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
           actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5,
-          result := .refused .invalid, effects := [], transfers := [] },
+          result := .refused .invalid, effects := [], transfers := [], validInput := false },
         { id := CallId.mk 3, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
           actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7,
           result := .accepted, effects := [.delivered (PayloadId.mk 1)],
           transfers := [.creditConsumed (CreditId.mk 2),
                         .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } ] }
+
 
 /-- A submit call, a separate completed call, and a completion event for the submit call:
 two distinct terminal views of the same key. -/
@@ -19316,7 +19369,40 @@ def historyDuplicateTerminalAcrossForms : ConcreteHistory :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
           result := .completed (RequestId.mk 1), transfers := [] } ] }
 
-/-- Completion event consuming credit c1 at time 2 while the send creating c1 linearizes later. -/
+/-- Accepted submit, accepted send creating credit c1, and a completion event at time 4
+consuming c1 once: completion identity, timing, transfer backing and consumption uniqueness all
+hold. -/
+def historyCompletionTransferAccepted : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1) },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } ],
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+def historyCompletionTransferAcceptedAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1), linAt := 1 },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)], linAt := 3 } ],
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+/-- Completion event consuming credit c1 at time 2 while the send creating c1 is observed later
+at time 4: the timing-backing relation is the only fault (no other call consumes c1). -/
 def historyCompletionFutureTransfer : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
@@ -19326,25 +19412,22 @@ def historyCompletionFutureTransfer : ConcreteHistory :=
           actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4,
           result := .accepted, effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
-        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 5, returnedAt := 6,
-          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
-          transfers := [.creditConsumed (CreditId.mk 1),
-                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } ],
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } ],
     completions :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
           result := .completed (RequestId.mk 1),
           transfers := [.creditConsumed (CreditId.mk 1)] } ] }
 
-/-- Completion event consuming credit c1 twice in one transfer list. -/
+/-- Completion event consuming credit c1 twice in one transfer list on the otherwise valid
+completion-transfer history: consumption multiplicity is the only fault. -/
 def historyCompletionDoubleConsume : ConcreteHistory :=
-  { historyCompletionFutureTransfer with
+  { historyCompletionTransferAccepted with
     completions :=
-      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
           result := .completed (RequestId.mk 1),
           transfers := [.creditConsumed (CreditId.mk 1),
                         .creditConsumed (CreditId.mk 1)] } ] }
+
 
 /-- A close call reporting a completion result instead of `.closed`. -/
 def historyCloseCompletedResult : ConcreteHistory :=
@@ -20028,6 +20111,124 @@ theorem history_agreeing_terminal_forms_witness :
   ⟨historyAgreeingTerminalFormsAbstract, by decide,
     history_agreeing_terminal_forms_legal, history_agreeing_terminal_forms_matches⟩
 
+private theorem history_completion_transfer_accepted_legal :
+    AbstractLegal historyCompletionTransferAcceptedAbstract := by
+  let s1 : HistoryState := { historyInitial with submittedKeys := [RequestId.mk 1] }
+  let s2 : HistoryState :=
+    { historyInitial with
+      committed := [PayloadId.mk 1],
+      owners := [(PayloadId.mk 1, OwnerId.mk 1)],
+      pendingCredits := [CreditId.mk 1],
+      submittedKeys := [RequestId.mk 1],
+      queues := [(OwnerId.mk 1, [PayloadId.mk 1])],
+      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 1)] }
+  let aSubmit : AbstractCall := historyCompletionTransferAcceptedAbstract.calls[0]' (by decide)
+  let aSend : AbstractCall := historyCompletionTransferAcceptedAbstract.calls[1]' (by decide)
+  have hSubmit : HistoryStep aSubmit historyInitial s1 := by
+    refine HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+  have hSend : HistoryStep aSend s1 s2 := by
+    refine HistoryStep.send (s := s1) (p := PayloadId.mk 1) (c := CreditId.mk 1)
+      ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hTrace : AbstractTrace historyInitial
+      historyCompletionTransferAcceptedAbstract.calls s2 := by
+    have htr : AbstractTrace historyInitial [aSubmit, aSend] s2 :=
+      AbstractTrace.cons hSubmit (AbstractTrace.cons hSend (AbstractTrace.nil s2))
+    simpa [historyCompletionTransferAcceptedAbstract, aSubmit, aSend] using htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s2, hTrace⟩
+  · decide
+  · decide
+  · intro comp hc
+    have hcomp : comp =
+        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } := by
+      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    subst hcomp
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · refine ⟨aSubmit, ?_, ?_⟩
+      · simp [historyCompletionTransferAcceptedAbstract, aSubmit]
+      · exact Or.inl ⟨rfl, rfl, by decide⟩
+    · intro a ha hres
+      simp only [historyCompletionTransferAcceptedAbstract, List.mem_cons,
+        List.not_mem_nil, or_false] at ha
+      rcases ha with rfl | rfl
+      · simp [aSubmit] at hres
+      · simp [aSend] at hres
+    · intro a1 ha1 a2 ha2 hres1 hres2
+      simp only [historyCompletionTransferAcceptedAbstract, List.mem_cons,
+        List.not_mem_nil, or_false] at ha1 ha2
+      rcases ha1 with rfl | rfl <;> rcases ha2 with rfl | rfl <;>
+        simp_all [aSubmit, aSend]
+    · intro comp2 hp hc2
+      have hEq : comp2 =
+          { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+            result := .completed (RequestId.mk 1),
+            transfers := [.creditConsumed (CreditId.mk 1)] } := by
+        simpa [historyCompletionTransferAcceptedAbstract] using hp
+      subst hEq
+      rfl
+  · decide
+  · intro comp hc
+    have hcomp : comp =
+        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } := by
+      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    subst hcomp
+    rfl
+  · intro comp hc tr htr
+    have hcomp : comp =
+        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } := by
+      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    subst hcomp
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at htr
+    subst htr
+    refine ⟨aSubmit, ?_, rfl, rfl, by decide, ?_⟩
+    · simp [historyCompletionTransferAcceptedAbstract, aSubmit]
+    · unfold TransferBackedAt
+      refine ⟨aSend, ?_, ?_, .creditCreated (CreditId.mk 1) (OwnerId.mk 1), ?_,
+        OwnerId.mk 1, rfl⟩
+      · simp [historyCompletionTransferAcceptedAbstract, aSend]
+      · simp [historyCompletionTransferAcceptedAbstract, aSend]
+      · simp [historyCompletionTransferAcceptedAbstract, aSend]
+  · refine ⟨?_, ?_⟩
+    · intro c
+      by_cases hc : c = CreditId.mk 1
+      · subst hc
+        decide
+      · have hc' : ¬ (CreditId.mk 1 = c) := fun h => hc h.symm
+        have hne : decide (CreditId.mk 1 = c) = false := by simp [hc']
+        simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
+          List.flatMap_cons, List.flatMap_nil, List.countP_cons, hne]
+    · intro p
+      simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+
+private theorem history_completion_transfer_accepted_matches :
+    HistoryMatches historyCompletionTransferAccepted
+      historyCompletionTransferAcceptedAbstract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem history_completion_transfer_accepted_witness :
+    ∃ abs, HistoryAccepted historyCompletionTransferAccepted abs :=
+  ⟨historyCompletionTransferAcceptedAbstract, by decide,
+    history_completion_transfer_accepted_legal,
+    history_completion_transfer_accepted_matches⟩
+
 theorem history_completion_transfers_prior_and_unique {h : ConcreteHistory}
     {abs : AbstractExecution} (hacc : HistoryAccepted h abs)
     {comp : AbstractCompletion} (hmem : comp ∈ abs.completions)
@@ -20079,29 +20280,22 @@ theorem history_completion_transfer_future_rejected :
            actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4,
            result := .accepted, effects := [.retained (PayloadId.mk 1)],
            transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                         .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } : ConcreteCall),
-        ({ id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-           actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 5, returnedAt := 6,
-           result := .accepted, effects := [.delivered (PayloadId.mk 1)],
-           transfers := [.creditConsumed (CreditId.mk 1),
-                         .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } : ConcreteCall)] := by
+                         .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } : ConcreteCall)] := by
     simpa [historyCompletionFutureTransfer] using hc'
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hc'list
-  rcases hc'list with h0 | h1 | h2
+  rcases hc'list with h0 | h1
   · rw [h0] at hmem
     simp at hmem
   · rw [h1] at hinvLe'
     simp at hinvLe'
     omega
-  · rw [h2] at hmem
-    simp at hmem
 
 theorem history_completion_double_consume_rejected :
     ∀ abs, ¬ HistoryAccepted historyCompletionDoubleConsume abs := by
   intro abs hacc
   rcases hacc with ⟨_, hlegal, hmatch⟩
   let cc : ConcreteCompletion :=
-    { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
+    { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
       result := .completed (RequestId.mk 1),
       transfers := [.creditConsumed (CreditId.mk 1),
                     .creditConsumed (CreditId.mk 1)] }
@@ -20113,7 +20307,7 @@ theorem history_completion_double_consume_rejected :
     simpa [cc] using hcompTr
   have hlen : abs.completions.length = 1 := by
     have hp := hmatch.completions_perm.length_eq
-    simp [historyCompletionDoubleConsume, historyCompletionFutureTransfer] at hp
+    simp [historyCompletionDoubleConsume] at hp
     omega
   have hcomps : abs.completions = [comp] := by
     rcases List.length_eq_one_iff.mp hlen with ⟨x, hx⟩
@@ -20811,6 +21005,63 @@ private theorem concreteCommittedConsistentOK_perm {l l' : List ConcreteCall}
   unfold concreteCommittedConsistentOK
   exact all_perm hc
 
+private theorem concreteTransferBacked_perm {l l' : List ConcreteCall} (hc : l'.Perm l)
+    (t : Nat) (tr : IdentityTransfer) :
+    concreteTransferBacked l' t tr = concreteTransferBacked l t tr := by
+  cases tr with
+  | creditCreated _ _ => rfl
+  | creditConsumed c => exact any_perm hc
+  | payloadCommitted _ _ => rfl
+  | payloadTaken p _ => exact any_perm hc
+
+private theorem concreteCompletionAuthority_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) (comp : ConcreteCompletion) :
+    concreteCompletionAuthority l' comp = concreteCompletionAuthority l comp :=
+  any_perm hc
+
+private theorem concreteTransfersAppend_perm {l l' : List ConcreteCall}
+    {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
+    (l'.flatMap (fun call : ConcreteCall => call.transfers) ++
+      c'.flatMap (fun comp : ConcreteCompletion => comp.transfers)).Perm
+    (l.flatMap (fun call : ConcreteCall => call.transfers) ++
+      c.flatMap (fun comp : ConcreteCompletion => comp.transfers)) :=
+  List.Perm.append
+    (List.Perm.flatMap_right (fun call : ConcreteCall => call.transfers) hc)
+    (List.Perm.flatMap_right (fun comp : ConcreteCompletion => comp.transfers) hcomp)
+
+private theorem concreteCreditConsumptions_perm {l l' : List ConcreteCall}
+    {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
+    (concreteCreditConsumptions l' c').Perm (concreteCreditConsumptions l c) := by
+  unfold concreteCreditConsumptions
+  exact List.Perm.filterMap _ (concreteTransfersAppend_perm hc hcomp)
+
+private theorem concretePayloadTakens_perm {l l' : List ConcreteCall}
+    {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
+    (concretePayloadTakens l' c').Perm (concretePayloadTakens l c) := by
+  unfold concretePayloadTakens
+  exact List.Perm.filterMap _ (concreteTransfersAppend_perm hc hcomp)
+
+private theorem concreteConsumptionUnique_perm {l l' : List ConcreteCall}
+    {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
+    concreteConsumptionUnique l' c' = concreteConsumptionUnique l c := by
+  unfold concreteConsumptionUnique
+  rw [decide_iff_eq_of_iff (concreteCreditConsumptions_perm hc hcomp).nodup_iff,
+    decide_iff_eq_of_iff (concretePayloadTakens_perm hc hcomp).nodup_iff]
+
+private theorem concreteCompletionPred_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) (comp : ConcreteCompletion) :
+    (decide (comp.result = .completed comp.key) &&
+      concreteCompletionAuthority l' comp &&
+      comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr)) =
+    (decide (comp.result = .completed comp.key) &&
+      concreteCompletionAuthority l comp &&
+      comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) := by
+  have hauth := concreteCompletionAuthority_perm hc comp
+  have hall : comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr) =
+      comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr) :=
+    all_congr_bool (fun tr _ => concreteTransferBacked_perm hc comp.completedAt tr)
+  simp only [hauth, hall]
+
 private theorem concreteCompletionChecks_perm {l l' : List ConcreteCall}
     {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
     concreteCompletionChecks l' c' = concreteCompletionChecks l c := by
@@ -20819,41 +21070,26 @@ private theorem concreteCompletionChecks_perm {l l' : List ConcreteCall}
       decide ((c.map (fun c => c.key)).Nodup) := by
     apply decide_iff_eq_of_iff
     exact (hcomp.map (fun comp : ConcreteCompletion => comp.key)).nodup_iff
-  have hflatMem : ∀ tr : IdentityTransfer,
-      decide (tr ∈ l'.flatMap (fun call => call.transfers)) =
-        decide (tr ∈ l.flatMap (fun call => call.transfers)) := by
-    intro tr
-    apply decide_iff_eq_of_iff
-    exact (List.Perm.flatMap_right (fun call : ConcreteCall => call.transfers) hc).mem_iff
-  have hcompPred : ∀ comp : ConcreteCompletion,
-      (decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l'.flatMap (fun call => call.transfers)))) =
-      (decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l.flatMap (fun call => call.transfers)))) := by
-    intro comp
-    have htrAll := all_congr_bool (l := comp.transfers) (fun tr _ => hflatMem tr)
-    rw [htrAll]
-  have hall : c'.all (fun comp =>
+  have hpredAll : c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l'.flatMap (fun call => call.transfers)))) =
+        concreteCompletionAuthority l' comp &&
+        comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr)) =
       c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l.flatMap (fun call => call.transfers)))) :=
-    all_congr_bool (fun comp _ => hcompPred comp)
+        concreteCompletionAuthority l comp &&
+        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) :=
+    all_congr_bool (fun comp _ => concreteCompletionPred_perm hc comp)
   have hpermAll : c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l.flatMap (fun call => call.transfers)))) =
+        concreteCompletionAuthority l comp &&
+        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) =
       c.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
-        comp.transfers.all (fun tr =>
-          decide (tr ∈ l.flatMap (fun call => call.transfers)))) :=
+        concreteCompletionAuthority l comp &&
+        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) :=
     all_perm hcomp
-  rw [hkeys, hall, hpermAll]
+  have huniq := concreteConsumptionUnique_perm hc hcomp
+  rw [hkeys, hpredAll, hpermAll, huniq]
 
 private theorem concreteHistoryOK_perm {h h' : ConcreteHistory}
     (hc : h'.calls.Perm h.calls) (hcomp : h'.completions.Perm h.completions) :
@@ -24082,24 +24318,28 @@ theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
                                         .creditCreated readCredit readActor] }
       else c }
 
+/-- A history whose only fault is consuming a buffer credit before any submit or credit creation:
+`bufferReleased` is rejected by the replay while `bufferCredit = none`, and every call/event
+structural and matching check passes vacuously. -/
 @[expose] def readFutureCreditHistory : ReadHistory :=
-  { readCancelWinHistory with
-    calls := readCancelWinHistory.calls.map fun c =>
-      if c.id = CallId.mk 0 then
-        { c with transfers := [.creditConsumed readCredit],
-                 committedTransfers := [.creditConsumed readCredit] }
-      else c }
+  { calls := [],
+    events :=
+      [ readHandleRegistered,
+        { time := 2, event := .bufferReleased readKey } ] }
 
+/-- One submit-read call after `handleRegistered` and `handleClosed` events; the call profile,
+credit shape, event matching and prefix up to invocation are valid, and the replay fails only at
+the submit commitment on the closed handle. -/
 @[expose] def readPostCloseSubmitHistory : ReadHistory :=
-  { readCompletionWinHistory with
-    calls := readCompletionWinHistory.calls ++
-      [ { id := CallId.mk 3,
-          op := .submitRead readSecondReqKey 4,
-          actor := readActor, invokedAt := 20, committedAt := some 21,
-          returnedAt := 22, returned := true,
-          result := .submittedRead readSecondReqKey 4,
-          transfers := [.creditCreated readSecondCredit readActor],
-          committedTransfers := [.creditCreated readSecondCredit readActor] } ] }
+  { calls :=
+      [ { id := CallId.mk 0, op := .submitRead readKey 4, actor := readActor,
+          invokedAt := 5, committedAt := some 6, returnedAt := 7, returned := true,
+          result := .submittedRead readKey 4,
+          transfers := [.creditCreated readCredit readActor],
+          committedTransfers := [.creditCreated readCredit readActor] } ],
+    events :=
+      [ readHandleRegistered,
+        { time := 4, event := .handleClosed readHandle readGen } ] }
 
 @[expose] def readActionEmits? : ReadReplayAction → Option SeamEvent
   | .callInvoked _ => none

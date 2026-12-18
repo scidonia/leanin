@@ -911,8 +911,10 @@ not a tag filter: `.invalid` only applies to an input outside the supported doma
 requires a closed or closing target handle (at the named generation for `.handleGen`, or any
 generation for `.handle`); `.wouldBlock` and `.backpressure` apply only to bounded I/O methods
 (`streamRead`, `streamWrite`, `listenerAccept`) on an open target at the key's generation and
-`.backpressure` never applies to timers; `.busy` accepts an open or absent `.handleGen` target
-(or the timer-cancel/wake `.none` target) while rejecting closed/closing targets; and
+`.backpressure` never applies to timers; `.busy` rejects a closed or closing `.handleGen` target
+and accepts any other `.handleGen` phase (including open or absent), accepts a `.handle` target
+when no closed or closing handle with that id exists, and accepts the timer-cancel/wake `.none`
+target; and
 `.attemptFailed`/`.unrecoverable` require claimed `externalFailure`. `.clockNow` never refuses, so
 constant-clock and always-refusing records are not lawful seams, and adapters returning unrelated
 readiness, wrong typed events or impossible refusal causes are rejected
@@ -1170,15 +1172,26 @@ checks unique call ids, ordered linearization, one-shot completion keys whose re
 `history_duplicate_terminal_across_forms_rejected`), and completion-transfer timing and
 multiplicity (`TransferBackedAt`, `transferOccurrences`, `TransferConsumptionUnique`,
 `completion_transfers_backed`, `completion_transfers_unique`;
-`history_completion_transfers_prior_and_unique`, `history_completion_transfer_future_rejected`,
-`history_completion_double_consume_rejected`).
+`historyCompletionTransferAccepted` and `history_completion_transfer_accepted_witness` accept a
+completion consuming a credit created by an earlier accepted send, while
+`history_completion_transfers_prior_and_unique`, `history_completion_transfer_future_rejected`
+and `history_completion_double_consume_rejected` record the prior-timing and at-most-once
+conditions). The negative completion and read-replay fixtures are isolated to one fault each: the
+future-transfer history has no other call consuming the credit and fails only because the send is
+observed after completion, the double-consume history is based on the accepted completion-transfer
+history and duplicates only its consumption, the refused-send-backing history sets
+`validInput = false` so its send refusal is justified and only take backing/credit binding fails,
+the future-credit read history has no call and fails only on replaying `bufferReleased` with no
+buffer credit, and the post-close-submit read history has one submit call and fails only at the
+commit replay step on the closed handle.
 `HistoryMatches` checks matching invocation ids, arguments, outcomes, effects and identity
 transfers through `CallSignature` bijections, linearization inside call intervals bounded by
 `ConcreteCall.observedEnd`, real-time order for nonoverlapping concrete calls, submit/completion
 form agreement (`submitCompletion`), and pending-credit/committed-prefix preservation at every
 event boundary including `committedAt`. Concrete history checks (`concreteHistoryOK`) require
-unique call ids (`concreteCallIdsOK`), one-shot keyed completions with validated result and
-transfers (`concreteCompletionChecks`), accepted-only credit-payload backing for takes
+unique call ids (`concreteCallIdsOK`), one-shot keyed completions with validated result, call
+authority, prior-observation transfer backing and cross-form consumption uniqueness
+(`concreteCompletionChecks`), accepted-only credit-payload backing for takes
 (`concreteTakesBacked`) and excluded refused sends, per-recipient FIFO head order (`concreteFifoOK`;
 `history_take_requires_fifo_head`, `history_fifo_take_skipping_head_rejected`,
 `history_refused_send_not_backing_rejected`), close `.closed` result with empty effects/transfers
@@ -1188,7 +1201,11 @@ and post-close cutoff only on successful close (`concreteCloseOK`, `concreteSubm
 `history_refused_close_no_cutoff_witness`, `history_submit_after_close_refused_witness`,
 `history_submit_after_close_rejected`), effect-free state/input-justified refusals
 (`concreteRefusalEffectFree`, `history_refusal_state_justified`), and committed
-effect/transfer consistency on return (`concreteCommittedConsistentOK`). Free effect evidence is
+effect/transfer consistency on return (`concreteCommittedConsistentOK`). The common-history state
+records `bufferFull` and `failureEvidence`, but no `HistoryStep` transition sets either field from
+`historyInitial`; `.backpressure`, `.attemptFailed` and `.unrecoverable` refusal justifications are
+therefore unreachable in this model and are a recorded limitation rather than a proved refusal
+path. Free effect evidence is
 restricted to `HistoryEffect.freeAllowed` and must satisfy `HistoryEffect.actorMatches`
 (`history_free_effect_restricted`, `history_free_delivery_refused`,
 `history_wrong_allocator_rejected`), while ownership/state effects come from their transitions.

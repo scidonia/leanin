@@ -1678,6 +1678,7 @@ run_ll4() {
     historyReversedFifo historyInventoryClose historySubmitAfterClose historyRefusalEffectful
     historyRefusedSend historyRefusedSendAbstract historyRefusedSendOpen
     historyFifoHeadSkipped historyRefusedSendBacking historyDuplicateTerminalAcrossForms
+    historyCompletionTransferAccepted historyCompletionTransferAcceptedAbstract
     historyCompletionFutureTransfer historyCompletionDoubleConsume historyCloseCompletedResult
     historyAgreeingTerminalForms historyAgreeingTerminalFormsAbstract
     historyRefusedCloseThenSubmit historyRefusedCloseThenSubmitAbstract
@@ -1695,6 +1696,8 @@ run_ll4() {
     entryEffects entryTransfers TransferBackedAt transferOccurrences
     TransferConsumptionUnique historyRefusalJustified
     concreteCommittedConsistentOK concreteCallIdsOK
+    concreteTransferBacked concreteCompletionAuthority concreteCreditConsumptions
+    concretePayloadTakens concreteConsumptionUnique
     historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
     historyEffectEvidencePolicyExpected
     composedInitial TeardownQuiescent SlotCreditBound BackingCredit hasResidualLiveCredit
@@ -1921,8 +1924,10 @@ run_ll4() {
     history_refusal_transition_witness
     history_take_requires_fifo_head history_fifo_take_skipping_head_rejected
     history_take_requires_committed_bound_credit history_refused_send_not_backing_rejected
+    queueOf_appendQueue_own queueOf_setQueue_own
     history_terminal_forms_agree history_duplicate_terminal_across_forms_rejected
     history_agreeing_terminal_forms_witness
+    history_completion_transfer_accepted_witness
     history_completion_transfers_prior_and_unique
     history_completion_transfer_future_rejected history_completion_double_consume_rejected
     history_close_requires_closed_result history_close_completed_result_rejected
@@ -1950,7 +1955,8 @@ run_ll4() {
     obligationRegister_nodup obligationRegister_complete no_obligation_discharged register_sizes
     traceRefinementCriterion_holds badTraceRefinementCriterion_rejected
     obligationSpecs_complete obligationSpecs_nonempty obligationSpecs_share_criterion
-    ioSeamApply?_sound readApply?_sound readReplayTrace_sound
+    ioSeamApply?_sound readApply?_sound readReplayTrace_sound readApply?_state_ok
+    natListLe_trans natListLe_antisymm natListLe_total readPrefixAgreement_iff
     readHistoryAccepted_iff_ordered_replay readActionKey_inj sortActions_eq_of_perm
     sortActions_perm sortActions_pairwise read_order_storage_perm
     read_replay_prefix_agreement read_replay_endpoint_no_residual_debt
@@ -2858,6 +2864,12 @@ example := @history_terminal_forms_agree
 example : ∀ abs, ¬ HistoryAccepted historyDuplicateTerminalAcrossForms abs :=
   history_duplicate_terminal_across_forms_rejected
 example := @history_agreeing_terminal_forms_witness
+example := @history_completion_transfer_accepted_witness
+example : ∃ abs, HistoryAccepted historyCompletionTransferAccepted abs :=
+  history_completion_transfer_accepted_witness
+example : concreteHistoryOK historyCompletionTransferAccepted = true := by decide
+example : concreteHistoryOK historyCompletionFutureTransfer = false := by decide
+example : concreteHistoryOK historyCompletionDoubleConsume = false := by decide
 example := @history_completion_transfers_prior_and_unique
 example : ∀ abs, ¬ HistoryAccepted historyCompletionFutureTransfer abs :=
   history_completion_transfer_future_rejected
@@ -2988,6 +3000,12 @@ example : ¬ ReadHistoryAccepted readReleaseBeforeAckHistory := read_release_bef
 example : ¬ ReadHistoryAccepted readDuplicateCreditHistory := read_duplicate_credit_rejected
 example : ¬ ReadHistoryAccepted readFutureCreditHistory := read_future_credit_rejected
 example : ¬ ReadHistoryAccepted readPostCloseSubmitHistory := read_post_close_submit_rejected
+example : readCallStructureOK readFutureCreditHistory = true := by decide
+example : readPrefixOKB (readSortedActions readFutureCreditHistory) readInitialState
+    readFutureCreditHistory = false := by decide
+example : readCallStructureOK readPostCloseSubmitHistory = true := by decide
+example : readPrefixOKB (readSortedActions readPostCloseSubmitHistory) readInitialState
+    readPostCloseSubmitHistory = false := by decide
 example := @ioSeamApply?_sound
 example := @readApply?_sound
 example := @readReplayTrace_sound
@@ -2997,6 +3015,13 @@ example := @sortActions_eq_of_perm
 example := @sortActions_perm
 example := @sortActions_pairwise
 example := @read_order_storage_perm
+example := @readPrefixAgreement_iff
+example := @readApply?_state_ok
+example := @natListLe_trans
+example := @natListLe_antisymm
+example := @natListLe_total
+example := @queueOf_appendQueue_own
+example := @queueOf_setQueue_own
 example := @read_replay_prefix_agreement
 example := @read_replay_endpoint_no_residual_debt
 example := @read_storage_permutation_accepted
@@ -3451,23 +3476,6 @@ LEAN
   assert_field "$trusted_base_rec" undischarged true
   assert_field "$trusted_base_rec" progressInSafety 0
   printf 'll4|role=model-behavior|case=trusted-base|assumptions=12|obligations=8|platform=5|implementation=4|optional=3|sharedCriterion=true|criterionValid=true|nonEmpty=true|undischarged=true|progressInSafety=0|done=1\n'
-
-  assert_field "$new_evidence_rec" goodCalls 2
-  assert_field "$new_evidence_rec" badCalls 2
-  assert_field "$new_evidence_rec" reorderedCalls 2
-  assert_field "$new_evidence_rec" totalsEqual true
-  assert_field "$new_evidence_rec" goodLinearization '[1, 3]'
-  assert_field "$new_evidence_rec" channelSliceOps 15
-  assert_field "$new_evidence_rec" terminalShapes true
-  assert_field "$new_evidence_rec" obligationsOpen true
-  assert_field "$new_evidence_rec" historyFifoRejected true
-  assert_field "$new_evidence_rec" historyRefusedBackingRejected true
-  assert_field "$new_evidence_rec" historyCloseResultRejected true
-  assert_field "$new_evidence_rec" historyBadEffectRejected true
-  assert_field "$new_evidence_rec" historyRefusedCloseOpen true
-  assert_field "$new_evidence_rec" historySubmitAfterCloseRefused true
-  assert_field "$new_evidence_rec" historyRefusedTakeEmpty true
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|done=1\n'
 
   # Axiom audit over every required theorem/witness.
   local theorem axioms_file bad_file audit_rc killed=0

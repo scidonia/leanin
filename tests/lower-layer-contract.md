@@ -84,6 +84,9 @@ failure (exit `2`).
   projections) and the axiom dependency sets of the required theorems/witnesses. It does not prove
   the existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
   property; those remain the recorded refinement obligations.
+- In the common-history model the `HistoryState.bufferFull` and `failureEvidence` fields are never
+  set from `historyInitial`, so `.backpressure`, `.attemptFailed` and `.unrecoverable` refusal
+  justifications are unreachable there; this is a recorded limitation, not a proved refusal path.
 - The issue #241 residuals remain explicit and are not proved: specific backing-credit identity and
   storage-generation binding (weaker interchangeable-reference backing with residual-credit object
   agreement and payload object-lifetime join only), full common-history keyed cancellation (common
@@ -379,8 +382,9 @@ source/axiom controls.
 **Then.** The module builds with no errors or `sorry`; the stripped-source detector finds zero
 `sorry`, zero `axiom` declarations, zero `@[extern]`/FFI, zero `IO` tokens and zero `libuv`/`uv_`
 identifiers in `RuntimeContract.lean`, with affirmative controls finding `@[extern]` in
-`LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms all required
-vocabulary and every named theorem/witness/invariant for object ownership, slots, wake routing,
+`LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms the declarations
+listed in the fixture's `vocab` and `theorems` arrays (not every theorem or definition in the
+module) and the required witness/invariant names for object ownership, slots, wake routing,
 bounded primitives, refusal/close, threading/fast path, capability/I/O seam and the registers,
 including the borrowed/owned handoff vocabulary `HandoffOutcome`, `HandoffResult`, `HandoffStep`,
 `HandoffInv` and `badBorrowedRefusalDrop`/`badOwnedAcceptDoubleStore`, and every handoff theorem
@@ -388,6 +392,9 @@ and witness: `handoff_step_inv`, `borrowed_publish_retains_once_witness`,
 `borrowed_refusal_keeps_reference_witness`, `owned_publish_stores_once_witness`,
 `owned_refusal_returns_reference_witness`, `handoff_unmarked_publish_refused`,
 `borrowed_refusal_drop_breaks_invariant` and `owned_accept_double_store_breaks_invariant`.
+The `theorems` array and axiom audit also cover the public helper theorems
+`readPrefixAgreement_iff`, `natListLe_antisymm`, `natListLe_total`, `natListLe_trans`,
+`queueOf_appendQueue_own`, `queueOf_setQueue_own` and `readApply?_state_ok`.
 Evaluated/checked behavior shows: `SemState.initial 1` then unmatched release yields available
 `permits = 2` (released count 1, no refusal), two acquires yield `permits = 0` with both accepted,
 and the third acquire is refused/blocked with `blocked = 1`; a closing mailbox with a buffered item
@@ -557,7 +564,7 @@ vs mutations `[2, 1]` and `[1, 1]` with equal totals and false history detector)
 (net-count old counterexample versus matched refusal/exclusion), and `refusal-sticky` (closed
 offer/take/retry outcomes, same-generation preservation, new-generation success and all recovery
 classes). The quantified checks are compiled examples rather than self-reported `checked` marker
-fields. The axiom audit confirms every required theorem/witness depends only on a subset of
+fields. The axiom audit confirms every theorem/witness in the `theorems` array depends only on a subset of
 `{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Same-run controls: a
 synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
 `sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
@@ -636,9 +643,12 @@ channel vocabulary and theorems include `ChannelState.noticeEntriesDisposed`,
 `channel_stopped_cleanup_fresh_receive_refused`, `channel_slice_accepted_entries_disposed`,
 `channel_slice_mixed_bulk_rejected`, `channel_slice_mixed_cancel_retire_accepted`,
 `channel_fresh_receive_slice_accepted` and
-`channel_fresh_receive_after_unparked_send_witness`; evaluated channel records confirm the
-mixed-bulk trace is rejected, the mixed cancel-retire counterpart and fresh-receive trace are
-accepted, and the good, live-owner and stop-before-commit schedules remain accepted. Required
+`channel_fresh_receive_after_unparked_send_witness`. The mixed-bulk rejection, mixed
+cancel-retire acceptance, fresh-receive acceptance and the good, live-owner and
+stop-before-commit schedule acceptances are compiled Lean examples and are axiom-audited; the
+evaluated `channel-slice` record only reports the good terminal fields plus `entriesDisposed` and
+the operation-list lengths `mixedBulkOps`, `mixedCancelRetireOps` and `freshReceiveOps`, not the
+acceptance or rejection outcomes of those traces. Required
 capability-law vocabulary and theorems include `SeamOutcome.externalFailure`, `RefusalTarget`,
 `RefusalCauseValid`, `IoSeamState.hasDuplicateHandleId`, `IoSeamState.handlePhaseAtGen`,
 `IoSeamState.handleClosedOrClosingAnyGen`, `IoSeamState.reservedChildren`,
@@ -679,6 +689,8 @@ step-indexed prefix projection. Required common-history vocabulary and theorems 
 `ioLifecycle`, `history_take_requires_fifo_head`, `history_fifo_take_skipping_head_rejected`,
 `history_take_requires_committed_bound_credit`, `history_refused_send_not_backing_rejected`,
 `history_terminal_forms_agree`, `history_duplicate_terminal_across_forms_rejected`,
+`historyCompletionTransferAccepted`, `historyCompletionTransferAcceptedAbstract`,
+`history_completion_transfer_accepted_witness`,
 `history_completion_transfers_prior_and_unique`,
 `history_completion_transfer_future_rejected`, `history_completion_double_consume_rejected`,
 `history_close_requires_closed_result` (the disjunction `a.result = .closed ∨ ∃ r,
@@ -693,19 +705,35 @@ a.result = .refused r`), `history_close_completed_result_rejected`,
 `history_projection_retains_completions_and_io_lifecycle` and the updated
 `history_accepted_projects_domains`; the checker models completion authority through
 `AbstractLegal.completions_legal`/`completions_nodup`/`completion_results_valid` and
-`HistoryMatches.submitCompletion` (no separate structure is claimed). Ownership and teardown
-vocabulary/theorems include `ComposedInv.residual_credit_objects_agree`,
+`HistoryMatches.submitCompletion` (no separate structure is claimed). Completion-transfer
+acceptance is checked by `history_completion_transfer_accepted_witness` over
+`historyCompletionTransferAccepted`, and its negative fixtures are single-fault: future-transfer
+timing without another consumer (`historyCompletionFutureTransfer`), duplicate consumption rebased
+on the accepted history (`historyCompletionDoubleConsume`), justified `validInput = false`
+refused-send backing (`historyRefusedSendBacking`), call-free pre-credit buffer release
+(`readFutureCreditHistory`) and one post-close submit (`readPostCloseSubmitHistory`); compiled
+examples confirm `concreteHistoryOK` and `readCallStructureOK` hold for the positive cases while
+the future/double-consume concretions and read prefix replays fail. `concreteCompletionChecks`
+checks call authority, prior-observation transfer backing and cross-form consumption uniqueness.
+The common-history state's `bufferFull` and `failureEvidence` fields are never set by a
+`HistoryStep` from `historyInitial`, so `.backpressure`, `.attemptFailed` and `.unrecoverable`
+refusal justifications are unreachable there; that limitation is recorded, not proved. Ownership
+and teardown vocabulary/theorems include `ComposedInv.residual_credit_objects_agree`,
 `ComposedInv.payload_object_live_for_residual_credit`, `ComposedStep.teardownFinish`,
 `TeardownQuiescent`, `composed_backing_continuous`,
 `composed_live_credit_keeps_payload_obj_live`, `composed_interchangeable_backing_witness`,
 `composed_specific_credit_identity_not_bound`, `composed_teardown_finish_step_inv`,
 `composed_teardown_finish_requires_quiescent` and
-`composed_raw_teardown_claim_not_legal_step`; evaluated records confirm continuous interchangeable
-backing, payload object-lifetime join, and guarded legal teardown distinct from the total helper.
-Behavior records are model-derived (channel slice cases, capability-law refusal/due/reachable/child
-fields, io-seam handle uniqueness and reserved children, read-replay cancel-win/completion-win/
-prefix-projection/negative cases, history FIFO/close/refusal/prefix/projection cases, and
-ownership/teardown cases) rather than self-fulfilling literal markers; the axiom audit remains
+`composed_raw_teardown_claim_not_legal_step`; these backing, object-lifetime and legal-teardown
+facts are compiled examples and axiom-audited, not behavior-record fields (the `credit-teardown`
+record reports credit identity and teardown fields only). Behavior records are model-derived
+(`sem`, `mailbox-closing`, `wake-breaking`, `obj-handoff`, `ring-ab`, `wake-protocol`, `spsc-arm`,
+`slot-reuse`, `regression-guards`, `credit-teardown`, `effects-fastpath`, `channel-slice`,
+`io-seam`, `read-replay`, `mailbox-public`, `queue-identity`, `mutex-matched`, `refusal-sticky`,
+`trusted-base`, `post-r228-evidence`) rather than self-fulfilling literal markers; channel
+mixed-bulk/cancel-retire/fresh-receive outcomes, capability-law refusal/due/reachable/child facts,
+ownership/backing/teardown laws and the history rejection theorems are compiled examples and
+axiom-audited, not behavior-record fields; the axiom audit remains
 `{propext, Classical.choice, Quot.sound}` with no `sorryAx`, and the existing custom-axiom, sorry,
 nonexistent-theorem and source-forbidden-token controls remain. H9b full ordered `DomainReplay`, full
 common-history keyed cancellation, specific backing-credit identity/storage generation and native
