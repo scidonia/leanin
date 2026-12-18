@@ -12426,9 +12426,28 @@ structure IoSeamState where
   loopWakePending : Bool := false
   loopWakeCoalesced : Nat := 0
   terminalEvents : List (RequestKey × IoTerminalKind) := []
+  /-- Child handle identities reserved for a future accepted completion; registering a reserved
+  identity directly is refused and acceptance consumes the reservation. -/
+  reservedChildren : List HandleId := []
 deriving DecidableEq, Repr
 
 def ioSeamInitial : IoSeamState := {}
+
+@[expose] def IoSeamState.hasDuplicateHandleId (s : IoSeamState) : Bool :=
+  s.handles.any fun h1 => s.handles.any fun h2 =>
+    decide (h1.id = h2.id ∧ h1 ≠ h2)
+
+@[expose] def IoSeamState.ChildFreshOrReserved (s : IoSeamState) (child : HandleId) : Prop :=
+  (∀ h ∈ s.handles, h.id ≠ child) ∨ child ∈ s.reservedChildren
+
+@[expose] def IoSeamState.handlePhaseAtGen (s : IoSeamState) (hid : HandleId)
+    (gen : Generation) : Option IoPhase :=
+  match s.handles.find? (fun h => decide (h.id = hid ∧ h.generation = gen)) with
+  | some h => some h.phase
+  | none => none
+
+@[expose] def IoSeamState.handleClosedOrClosingAnyGen (s : IoSeamState) (hid : HandleId) : Bool :=
+  s.handles.any fun h => decide (h.id = hid ∧ (h.phase = .closed ∨ h.phase = .closing))
 
 def IoSeamState.requestStatusOf (s : IoSeamState) (key : RequestKey) :
     Option IoRequestStatus :=
@@ -12549,6 +12568,7 @@ inductive SeamEvent where
   | backendRetired (key : RequestKey)
   | backendAcknowledged (key : RequestKey)
   | clockAdvanced (n : Nat)
+  | childReserved (child : HandleId)
 deriving DecidableEq, Repr
 
 @[expose] def SeamEvent.isSubmitAccepted : SeamEvent → Bool
@@ -12564,6 +12584,16 @@ structure SeamOutcome where
   state : IoSeamState
   event : SeamEvent
   admitted : Bool := true
+  /-- Whether the operation reports an external failure; only failure-bearing refusal causes
+  (`attemptFailed`/`unrecoverable`) require this. -/
+  externalFailure : Bool := false
+deriving DecidableEq, Repr
+
+/-- Target handle instance a refusal refers to, for state-justified refusal causes. -/
+inductive RefusalTarget where
+  | none
+  | handle (hid : HandleId)
+  | handleGen (hid : HandleId) (gen : Generation)
 deriving DecidableEq, Repr
 
 /-- Guarded identity-keyed I/O seam transitions. Submission requires an open handle at the
@@ -12573,11 +12603,17 @@ non-consuming; buffer release follows terminal status and backend retirement fol
 release; clock advance is an explicit event. -/
 inductive IoSeamStep : SeamEvent → IoSeamState → IoSeamState → Prop where
   | registerHandle {s : IoSeamState} {hid : HandleId} {gen : Generation}
-      (fresh : ∀ h ∈ s.handles, h.id ≠ hid) :
+      (fresh : ∀ h ∈ s.handles, h.id ≠ hid)
+      (notReserved : hid ∉ s.reservedChildren) :
       IoSeamStep (.handleRegistered hid gen) s
         { s with handles := s.handles ++
             [{ id := hid, generation := gen, phase := .open, isListener := false,
                isStream := false, bound := false }] }
+  | reserveChild {s : IoSeamState} {child : HandleId}
+      (fresh : ∀ h ∈ s.handles, h.id ≠ child)
+      (notReserved : child ∉ s.reservedChildren) :
+      IoSeamStep (.childReserved child) s
+        { s with reservedChildren := s.reservedChildren ++ [child] }
   | reuseHandle {s : IoSeamState} {hid : HandleId} {newGen : Generation}
       (present : ∃ h ∈ s.handles, h.id = hid ∧ h.phase = .closed ∧ h.generation.val < newGen.val) :
       IoSeamStep (.handleReused hid newGen) s
@@ -12644,9 +12680,15 @@ inductive IoSeamStep : SeamEvent → IoSeamState → IoSeamState → Prop where
       (handleCurrent : HandlePresent s key.handleId key.generation)
       (freshTerminal : ∀ p ∈ s.terminalEvents, p.1 ≠ key)
       (shapeOk : ∀ e ∈ s.requests, e.key = key →
-        e.kind.acceptsTerminal kind e.bound = true) :
+        e.kind.acceptsTerminal kind e.bound = true)
+      (childOk : ∀ child, kind = .acceptCompleted child → s.ChildFreshOrReserved child) :
       IoSeamStep (.terminal key kind) s
         { (s.setRequestTerminal key kind true) with
+          reservedChildren :=
+            (match kind with
+             | .acceptCompleted child =>
+                 s.reservedChildren.filter (fun c => decide (c ≠ child))
+             | _ => s.reservedChildren)
           terminalEvents := s.terminalEvents ++ [(key, kind)] }
   | closeHandlePending {s : IoSeamState} {hid : HandleId} {gen : Generation}
       (openPhase : HandleOpenPhase s hid gen)
@@ -12733,9 +12775,10 @@ structure IoSeamInv (s : IoSeamState) : Prop where
   retired_terminal : ∀ e ∈ s.requests, e.backendRetired = true → e.status.isTerminal = true
   retired_buffer_released : ∀ e ∈ s.requests,
     e.backendRetired = true → e.bufferReleased = true
+  handles_id_unique : (s.handles.map IoHandleEntry.id).Nodup
 
 theorem ioSeamInitial_inv : IoSeamInv ioSeamInitial := by
-  refine ⟨by decide, by decide, by decide, by decide, by decide⟩
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 private theorem io_nodup_append_single {α : Type} [DecidableEq α] {l : List α} {x : α}
     (h : l.Nodup) (fresh : x ∉ l) : (l ++ [x]).Nodup := by
@@ -12796,26 +12839,90 @@ private theorem map_setBackendRetired_keys (l : List IoRequestEntry) (key : Requ
       by_cases h : e.key = key ∧ e.status.isTerminal = true ∧ e.bufferReleased = true <;>
         simp [h, ih]
 
-private theorem io_inv_preserve {s t : IoSeamState} (h : IoSeamInv s)
-    (hreq : t.requests = s.requests) (htev : t.terminalEvents = s.terminalEvents) :
+private theorem map_handles_id_of_id_preserving {l : List IoHandleEntry}
+    {f : IoHandleEntry → IoHandleEntry} (hf : ∀ h, (f h).id = h.id) :
+    (l.map f).map IoHandleEntry.id = l.map IoHandleEntry.id := by
+  induction l with
+  | nil => rfl
+  | cons h hs ih => simp [List.map, hf h, ih]
+
+private theorem nodup_map_eq {α : Type} {β : Type} {f : α → β} {l : List α}
+    (h : (l.map f).Nodup) {a b : α} (ha : a ∈ l) (hb : b ∈ l) (hf : f a = f b) : a = b := by
+  induction l with
+  | nil => cases ha
+  | cons x xs ih =>
+      simp only [List.map_cons, List.nodup_cons] at h
+      rcases h with ⟨hnot, hnd⟩
+      simp only [List.mem_cons] at ha hb
+      rcases ha with rfl | ha
+      · rcases hb with rfl | hb
+        · rfl
+        · exfalso
+          apply hnot
+          rw [hf]
+          exact List.mem_map.mpr ⟨b, hb, rfl⟩
+      · rcases hb with rfl | hb
+        · exfalso
+          apply hnot
+          rw [← hf]
+          exact List.mem_map.mpr ⟨a, ha, rfl⟩
+        · exact ih hnd ha hb
+
+private theorem hasDuplicateHandleId_false_of_nodup {s : IoSeamState}
+    (h : (s.handles.map IoHandleEntry.id).Nodup) : s.hasDuplicateHandleId = false := by
+  cases hd : s.hasDuplicateHandleId with
+  | false => rfl
+  | true =>
+      exfalso
+      unfold IoSeamState.hasDuplicateHandleId at hd
+      rcases (List.any_eq_true.mp hd) with ⟨h1, hm1, hinner⟩
+      rcases (List.any_eq_true.mp hinner) with ⟨h2, hm2, hp⟩
+      rcases of_decide_eq_true hp with ⟨hidEq, hne⟩
+      exact hne (nodup_map_eq h hm1 hm2 hidEq)
+
+private theorem io_inv_preserve_nodup {s t : IoSeamState} (h : IoSeamInv s)
+    (hreq : t.requests = s.requests) (htev : t.terminalEvents = s.terminalEvents)
+    (hhid : (t.handles.map IoHandleEntry.id).Nodup) :
     IoSeamInv t := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [hreq]; exact h.requests_nodup
   · rw [htev]; exact h.terminals_nodup
   · intro e he hflag; rw [hreq] at he; exact h.buffer_release_terminal e he hflag
   · intro e he hflag; rw [hreq] at he; exact h.retired_terminal e he hflag
   · intro e he hflag; rw [hreq] at he; exact h.retired_buffer_released e he hflag
+  · exact hhid
+
+private theorem io_inv_preserve {s t : IoSeamState} (h : IoSeamInv s)
+    (hreq : t.requests = s.requests) (htev : t.terminalEvents = s.terminalEvents)
+    (hids : t.handles.map IoHandleEntry.id = s.handles.map IoHandleEntry.id) :
+    IoSeamInv t :=
+  io_inv_preserve_nodup h hreq htev (by rw [hids]; exact h.handles_id_unique)
 
 private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSeamStep ev s t)
     (h : IoSeamInv s) : IoSeamInv t := by
   cases st with
-  | registerHandle fresh => exact io_inv_preserve h rfl rfl
-  | reuseHandle present => exact io_inv_preserve h rfl rfl
-  | registerReadiness openHandle fresh => exact io_inv_preserve h rfl rfl
-  | cancelReadiness active => exact io_inv_preserve h rfl rfl
-  | observeReadiness active present => exact io_inv_preserve h rfl rfl
+  | @registerHandle _ hid gen fresh notReserved =>
+      refine io_inv_preserve_nodup h rfl rfl ?_
+      have hmap : (({ s with handles := s.handles ++
+          [{ id := hid, generation := gen, phase := .open, isListener := false,
+             isStream := false, bound := false }] } : IoSeamState).handles.map
+            IoHandleEntry.id) = s.handles.map IoHandleEntry.id ++ [hid] := by simp
+      rw [hmap]
+      exact io_nodup_append_single h.handles_id_unique (by
+        intro hm
+        rcases List.mem_map.mp hm with ⟨hh, hhMem, hhid⟩
+        exact fresh hh hhMem hhid)
+  | reserveChild fresh notReserved => exact io_inv_preserve h rfl rfl rfl
+  | @reuseHandle _ hid _newGen present =>
+      refine io_inv_preserve h rfl rfl ?_
+      apply map_handles_id_of_id_preserving
+      intro hh
+      by_cases hc : hh.id = hid <;> simp [hc]
+  | registerReadiness openHandle fresh => exact io_inv_preserve h rfl rfl rfl
+  | cancelReadiness active => exact io_inv_preserve h rfl rfl rfl
+  | observeReadiness active present => exact io_inv_preserve h rfl rfl rfl
   | submit openHandle fresh notClosed bounded =>
-      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_⟩
+      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · simp only [List.map_append, List.map_cons, List.map_nil]
         exact io_nodup_append_single h.requests_nodup
           (by intro hm; rcases List.mem_map.mp hm with ⟨e, he, hk⟩;
@@ -12841,7 +12948,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
           then { e with status := .cancelRequested } else e)).map (fun e => e.key)).Nodup
         rw [map_setRequestStatus_keys s.requests key .cancelRequested]
         exact h.requests_nodup,
-        h.terminals_nodup, ?_, ?_, ?_⟩
+        h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · intro e he hflag
         simp only [IoSeamState.setRequestStatus, List.mem_map] at he
         rcases he with ⟨e0, he0, rfl⟩
@@ -12874,7 +12981,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
   | submitTyped openHandle fresh notClosed bounded =>
-      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_⟩
+      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · simp only [List.map_append, List.map_cons, List.map_nil]
         exact io_nodup_append_single h.requests_nodup
           (by intro hm; rcases List.mem_map.mp hm with ⟨e, he, hk⟩;
@@ -12895,7 +13002,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         · exact h.retired_buffer_released e he hflag
         · cases hflag
   | winCancel key live handleCurrent freshTerminal =>
-      refine ⟨?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, h.handles_id_unique⟩
       · change ((s.requests.map (fun e => if e.key = key ∧ e.status.isTerminal = false
           then { e with status := .terminal .cancelled, physicalAck := false }
           else e)).map (fun e => e.key)).Nodup
@@ -12930,8 +13037,8 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
           exact h.retired_buffer_released e0 he0 hflag
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
-  | complete key kind live handleCurrent freshTerminal shapeOk =>
-      refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  | complete key kind live handleCurrent freshTerminal shapeOk childOk =>
+      refine ⟨?_, ?_, ?_, ?_, ?_, h.handles_id_unique⟩
       · change ((s.requests.map (fun e => if e.key = key ∧ e.status.isTerminal = false
           then { e with status := .terminal kind, physicalAck := true }
           else e)).map (fun e => e.key)).Nodup
@@ -12966,21 +13073,33 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
           exact h.retired_buffer_released e0 he0 hflag
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
-  | closeHandlePending openPhase live noReadiness => exact io_inv_preserve h rfl rfl
-  | closeHandleEmpty openPhase empty noReadiness => exact io_inv_preserve h rfl rfl
-  | settleHandle closingPhase empty noReadiness => exact io_inv_preserve h rfl rfl
-  | armTimer freshGen => exact io_inv_preserve h rfl rfl
-  | fireTimer armed => exact io_inv_preserve h rfl rfl
-  | cancelTimer armed => exact io_inv_preserve h rfl rfl
-  | wakeCrossThread s => exact io_inv_preserve h rfl rfl
-  | drainLoopWake pending => exact io_inv_preserve h rfl rfl
+  | @closeHandlePending _ hid gen openPhase live noReadiness =>
+      refine io_inv_preserve h rfl rfl ?_
+      apply map_handles_id_of_id_preserving
+      intro hh
+      by_cases hc : hh.id = hid ∧ hh.generation = gen <;> simp [hc]
+  | @closeHandleEmpty _ hid gen openPhase empty noReadiness =>
+      refine io_inv_preserve h rfl rfl ?_
+      apply map_handles_id_of_id_preserving
+      intro hh
+      by_cases hc : hh.id = hid ∧ hh.generation = gen <;> simp [hc]
+  | @settleHandle _ hid gen closingPhase empty noReadiness =>
+      refine io_inv_preserve h rfl rfl ?_
+      apply map_handles_id_of_id_preserving
+      intro hh
+      by_cases hc : hh.id = hid ∧ hh.generation = gen <;> simp [hc]
+  | armTimer freshGen => exact io_inv_preserve h rfl rfl rfl
+  | fireTimer armed => exact io_inv_preserve h rfl rfl rfl
+  | cancelTimer armed => exact io_inv_preserve h rfl rfl rfl
+  | wakeCrossThread s => exact io_inv_preserve h rfl rfl rfl
+  | drainLoopWake pending => exact io_inv_preserve h rfl rfl rfl
   | ackBackendCompletion key terminal =>
       refine ⟨by
         change ((s.requests.map (fun e => if e.key = key ∧ e.status.isTerminal = true ∧
           e.physicalAck = false then { e with physicalAck := true } else e)).map
             (fun e => e.key)).Nodup
         rw [map_setPhysicalAck_keys]; exact h.requests_nodup,
-        h.terminals_nodup, ?_, ?_, ?_⟩
+        h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · intro e he hflag
         simp only [IoSeamState.setPhysicalAck, List.mem_map] at he
         rcases he with ⟨e0, he0, rfl⟩
@@ -13006,7 +13125,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
   | releaseBuffer key terminal =>
-      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_⟩
+      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · change ((s.requests.map (fun e => if e.key = key ∧ e.status.isTerminal = true
           then { e with bufferReleased := true } else e)).map (fun e => e.key)).Nodup
         rw [map_setBufferReleased_keys]; exact h.requests_nodup
@@ -13038,7 +13157,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
   | retireBackend key released =>
-      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_⟩
+      refine ⟨?_, h.terminals_nodup, ?_, ?_, ?_, h.handles_id_unique⟩
       · change ((s.requests.map (fun e => if e.key = key ∧ e.status.isTerminal = true ∧
           e.bufferReleased = true then { e with backendRetired := true } else e)).map
             (fun e => e.key)).Nodup
@@ -13067,7 +13186,7 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         · simp [hcond]
         · simp only [hcond, ite_false] at hflag ⊢
           exact h.retired_buffer_released e0 he0 hflag
-  | advanceClock s n => exact io_inv_preserve h rfl rfl
+  | advanceClock s n => exact io_inv_preserve h rfl rfl rfl
 
 inductive IoSeamReachable : IoSeamState → Prop where
   | init : IoSeamReachable ioSeamInitial
@@ -13078,6 +13197,14 @@ theorem ioSeam_reachable_inv {s : IoSeamState} (h : IoSeamReachable s) : IoSeamI
   induction h with
   | init => exact ioSeamInitial_inv
   | step _ st ih => exact ioSeam_step_inv st ih
+
+theorem ioSeam_handles_id_unique {s : IoSeamState} (h : IoSeamReachable s) :
+    (s.handles.map IoHandleEntry.id).Nodup :=
+  (ioSeam_reachable_inv h).handles_id_unique
+
+theorem ioSeam_no_duplicate_handle_id {s : IoSeamState} (h : IoSeamReachable s) :
+    s.hasDuplicateHandleId = false :=
+  hasDuplicateHandleId_false_of_nodup (ioSeam_handles_id_unique h)
 
 private theorem hasLiveRequests_true_iff {s : IoSeamState} {hid : HandleId} :
     s.hasLiveRequests hid = true ↔
@@ -13141,12 +13268,14 @@ private theorem ioSeam_closed_step_inv {ev : SeamEvent} {s t : IoSeamState}
   have hbase := ioSeam_step_inv st h.seam
   refine ⟨hbase, ?_⟩
   cases st with
-  | registerHandle fresh =>
+  | registerHandle fresh notReserved =>
       intro hh hmem hclosed
       simp only [List.mem_append, List.mem_singleton] at hmem
       rcases hmem with hmem | rfl
       · exact h.closed_no_live hh hmem hclosed
       · cases hclosed
+  | reserveChild fresh notReserved =>
+      intro hh hmem hclosed; exact h.closed_no_live hh hmem hclosed
   | @reuseHandle s0 hid newGen present =>
       intro hh hmem hclosed
       simp only [List.mem_map] at hmem
@@ -13217,11 +13346,11 @@ private theorem ioSeam_closed_step_inv {ev : SeamEvent} {s t : IoSeamState}
             by_cases hcond : e.key = key ∧ e.status.isTerminal = false
             · simp [hcond, IoRequestStatus.isPending] at hp
             · simpa [hcond] using hp
-  | complete key kind live handleCurrent freshTerminal shapeOk =>
+  | complete key kind live handleCurrent freshTerminal shapeOk childOk =>
       intro hh hmem hclosed
       have hf := h.closed_no_live hh hmem hclosed
-      cases hv : ({ (s.setRequestTerminal key kind true) with
-          terminalEvents := s.terminalEvents ++ [(key, kind)] } : IoSeamState).hasLiveRequests hh.id with
+      change ((s.setRequestTerminal key kind true).hasLiveRequests hh.id) = false
+      cases hv : ((s.setRequestTerminal key kind true).hasLiveRequests hh.id) with
       | false => rfl
       | true =>
           have hs := hasLiveRequests_of_map (s := s) (hid := hh.id)
@@ -13427,10 +13556,10 @@ theorem io_duplicate_terminal_refused {s t : IoSeamState} {key : RequestKey}
     ¬ (∃ t', IoSeamStep (.terminal key kind') t t') := by
   intro h2
   cases h with
-  | complete key kind live handleCurrent freshTerminal shapeOk =>
+  | complete key kind live handleCurrent freshTerminal shapeOk childOk =>
       rcases h2 with ⟨t', step'⟩
       cases step' with
-      | complete key' kind' live' handleCurrent' freshTerminal' shapeOk' =>
+      | complete key' kind' live' handleCurrent' freshTerminal' shapeOk' childOk' =>
           rcases live' with ⟨e, he, hkey, hpending⟩
           simp only [IoSeamState.setRequestTerminal, List.mem_map] at he
           rcases he with ⟨e0, he0, rfl⟩
@@ -13453,7 +13582,7 @@ theorem io_stale_identity_completion_refused (s : IoSeamState) (key : RequestKey
       ¬ (∃ u, IoSeamStep (.cancelWon key) s u) := by
   constructor
   · intro h; rcases h with ⟨u, st⟩; cases st with
-    | complete _ _ live handleCurrent freshTerminal shapeOk =>
+    | complete _ _ live handleCurrent freshTerminal shapeOk childOk =>
         rcases live with ⟨e, he, hkey, hp⟩
         have := absent e he hkey
         rw [hp] at this; cases this
@@ -13502,7 +13631,8 @@ theorem io_clock_advances_only_by_event {ev : SeamEvent} {s t : IoSeamState}
     t.clock = s.clock ∨ ∃ n, ev = .clockAdvanced n ∧ t.clock = s.clock + n := by
   cases h with
   | advanceClock s n => exact Or.inr ⟨n, rfl, rfl⟩
-  | registerHandle fresh => exact Or.inl rfl
+  | registerHandle fresh notReserved => exact Or.inl rfl
+  | reserveChild fresh notReserved => exact Or.inl rfl
   | reuseHandle present => exact Or.inl rfl
   | registerReadiness openHandle fresh => exact Or.inl rfl
   | cancelReadiness active => exact Or.inl rfl
@@ -13511,7 +13641,7 @@ theorem io_clock_advances_only_by_event {ev : SeamEvent} {s t : IoSeamState}
   | submitTyped openHandle fresh notClosed bounded => exact Or.inl rfl
   | requestCancel key live handleCurrent => exact Or.inl rfl
   | winCancel key live handleCurrent freshTerminal => exact Or.inl rfl
-  | complete key kind live handleCurrent freshTerminal shapeOk => exact Or.inl rfl
+  | complete key kind live handleCurrent freshTerminal shapeOk childOk => exact Or.inl rfl
   | closeHandlePending openPhase live noReadiness => exact Or.inl rfl
   | closeHandleEmpty openPhase empty noReadiness => exact Or.inl rfl
   | settleHandle closingPhase empty noReadiness => exact Or.inl rfl
@@ -13528,7 +13658,7 @@ theorem io_write_prefix_bounds {s t : IoSeamState} {key : RequestKey} {written t
     (h : IoSeamStep (.terminal key (.writeCompleted written total)) s t) :
     written ≤ total ∧ ∃ e ∈ s.requests, e.key = key ∧ written ≤ e.bound := by
   cases h with
-  | complete _k _kind live handleCurrent freshTerminal shapeOk =>
+  | complete _k _kind live handleCurrent freshTerminal shapeOk childOk =>
       rcases live with ⟨e, he, hkey, hp⟩
       have hb := shapeOk e he hkey
       cases hk : e.kind with
@@ -13583,19 +13713,49 @@ structure TimerKey where
   tokenId : TokenId
 deriving DecidableEq, Repr
 
-/-- State-aware refusal cause validity: backpressure is never legal for timers or the clock,
-and closed/would-block causes are limited to open-capable I/O methods. -/
-@[expose] def RefusalCauseValid (method : CapabilityKind) (r : RefusalClass) : Bool :=
+/-- State-, target-, input- and failure-justified refusal cause validity. `clockNow` never
+refuses; `invalid` requires unsupported input; `closed` requires the target handle (at the given
+generation, or any generation for `handle`) to be closed or closing; `wouldBlock` and
+`backpressure` require a bounded-I/O method and an open target handle at the key's generation;
+`busy` requires the target handle to be open or absent at the target generation (or a
+timer-cancel/wake target); `attemptFailed` and `unrecoverable` require a claimed external
+failure. -/
+@[expose] def RefusalCauseValid (st : IoSeamState) (method : CapabilityKind)
+    (target : RefusalTarget) (inputSupported : Bool) (externalFailure : Bool)
+    (r : RefusalClass) : Bool :=
   match method, r with
   | .clockNow, _ => false
-  | .timerArm, .backpressure | .timerArm, .wouldBlock => false
-  | .timerCancel, .backpressure | .timerCancel, .wouldBlock => false
-  | .wakeCrossThread, .wouldBlock => false
-  | _, .backpressure =>
-      method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept
+  | _, .invalid => !inputSupported
+  | _, .closed =>
+      match target with
+      | .handleGen h g =>
+          match st.handlePhaseAtGen h g with
+          | some .closing => true
+          | some .closed => true
+          | _ => false
+      | .handle h => st.handleClosedOrClosingAnyGen h
+      | .none => false
   | _, .wouldBlock =>
-      method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept
-  | _, .closed | _, .invalid | _, .busy | _, .attemptFailed | _, .unrecoverable => true
+      (method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept) &&
+      (match target with
+       | .handleGen h g => decide (st.handlePhaseAtGen h g = some .open)
+       | _ => false)
+  | _, .backpressure =>
+      (method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept) &&
+      (match target with
+       | .handleGen h g => decide (st.handlePhaseAtGen h g = some .open)
+       | _ => false)
+  | _, .busy =>
+      (match target with
+       | .handleGen h g =>
+           match st.handlePhaseAtGen h g with
+           | some .closed => false
+           | some .closing => false
+           | _ => true
+       | .handle h => !(st.handleClosedOrClosingAnyGen h)
+       | .none => method = .timerCancel ∨ method = .wakeCrossThread)
+  | _, .attemptFailed => externalFailure
+  | _, .unrecoverable => externalFailure
 
 structure CapabilitySeam
     (Loop Handle Token Listener Stream Bytes : Type) where
@@ -13645,29 +13805,34 @@ def SeamOutcome.WellFormedRefusal (before : IoSeamState) (o : SeamOutcome) : Pro
   o.admitted = false ∧ o.state = before ∧ ∃ r : RefusalClass, o.event = .refused r
 
 /-- Method-indexed outcome agreement: an admitted result must be an actual seam transition whose
-event agrees with the method's input; a refusal must leave state unchanged with a legal refusal
-reason for that method. -/
+event agrees with the method's input and authoritative handle/token arguments; a refusal must
+leave state unchanged with a legal refusal reason for that method and a state-, target-, input-
+and external-failure-justified cause. -/
 structure OutcomeAgrees (before : IoSeamState) (o : SeamOutcome)
-    (method : CapabilityKind) (acceptEvent : SeamEvent -> Prop) : Prop where
+    (method : CapabilityKind) (target : RefusalTarget) (inputSupported : Bool)
+    (acceptEvent : SeamEvent -> Prop) : Prop where
   wellFormed : o.WellFormed before
   admitted_event : o.admitted = true -> acceptEvent o.event
   refusal_legal : o.admitted = false ->
     ∃ r : RefusalClass, o.event = .refused r ∧ legalRefusalFor method r = true
   refusal_cause_valid : o.admitted = false ->
-    ∃ r : RefusalClass, o.event = .refused r ∧ RefusalCauseValid method r = true
+    ∃ r : RefusalClass, o.event = .refused r ∧
+      RefusalCauseValid before method target inputSupported o.externalFailure r = true
 
 /-- Law restricting a lawful capability seam: every capability outcome is either an immediate
-refusal leaving state unchanged with a legal refusal reason or an identity-keyed transition whose
-event agrees with the method inputs; `clockNow` returns the explicit clock field (so identical
-state/input readings coincide and clock movement comes from a stated event); submit-style
-capabilities produce token-keyed accepted submissions when admitted, and each has at least one
-accepted input so an always-refusing record is not a lawful seam. -/
+refusal leaving state unchanged with a legal, state/target/input/external-failure-justified
+refusal reason or an identity-keyed transition whose event agrees with the method inputs and
+authoritative explicit handle/token arguments; `clockNow` returns the explicit clock field;
+timer due times equal `st.clock + duration`; submit-style capabilities produce token-keyed
+accepted submissions when admitted; and every advertised capability has at least one reachable
+accepted input. -/
 structure CapabilityLaw {Loop Handle Token Listener Stream Bytes : Type}
     (seam : CapabilitySeam Loop Handle Token Listener Stream Bytes)
     (loop : Loop) (handle : Handle) (token : Token) (listener : Listener)
     (stream : Stream) (bytes : Bytes)
     (handleOf : Handle → HandleId) (listenerOf : Listener → HandleId)
-    (streamOf : Stream → HandleId) (bytesLength : Bytes → Nat) : Prop where
+    (streamOf : Stream → HandleId) (tokenOf : Token → TokenId)
+    (bytesLength : Bytes → Nat) (reachable : IoSeamState → Prop) : Prop where
   clock_determined : ∀ st, seam.clockNow loop st = st.clock
   readinessRegister_valid : ∀ st h key,
     (seam.readinessRegister loop st h key).WellFormed st
@@ -13710,70 +13875,109 @@ structure CapabilityLaw {Loop Handle Token Listener Stream Bytes : Type}
   streamWrite_submit_shape : ∀ st str hid bytes bound key,
     (seam.streamWrite loop st str hid bytes bound key).admitted = true →
       (seam.streamWrite loop st str hid bytes bound key).event.isSubmitAccepted = true
-  readiness_accepts : ∃ st h key,
+  readinessRegister_accepts : ∃ st h key, reachable st ∧
     (seam.readinessRegister loop st h key).admitted = true
-  listenerAccept_accepts : ∃ st hid key,
-    (seam.listenerAccept loop st listener hid key).admitted = true
-  streamConnect_accepts : ∃ st hid key,
-    (seam.streamConnect loop st stream hid key).admitted = true
-  streamRead_accepts : ∃ st hid bound key,
-    (seam.streamRead loop st stream hid bound key).admitted = true
-  streamWrite_accepts : ∃ st hid bound key,
-    (seam.streamWrite loop st stream hid bytes bound key).admitted = true
+  readinessCancel_accepts : ∃ st h key, reachable st ∧
+    (seam.readinessCancel loop st h key).admitted = true
+  cancel_accepts : ∃ st tok key, reachable st ∧
+    (seam.cancel loop st tok key).admitted = true
+  closeHandle_accepts : ∃ st h hid, reachable st ∧
+    (seam.closeHandle loop st h hid).admitted = true
+  timerArm_accepts : ∃ st dur tid tok, reachable st ∧
+    (seam.timerArm loop st dur tid tok).admitted = true
+  timerCancel_accepts : ∃ st key, reachable st ∧
+    (seam.timerCancel loop st key).admitted = true
+  wakeCrossThread_accepts : ∃ st tok, reachable st ∧
+    (seam.wakeCrossThread loop st tok).admitted = true
+  listenerBind_accepts : ∃ st l hid, reachable st ∧
+    (seam.listenerBind loop st l hid).admitted = true
+  listenerAccept_accepts : ∃ st l hid key, reachable st ∧
+    (seam.listenerAccept loop st l hid key).admitted = true
+  streamConnect_accepts : ∃ st str hid key, reachable st ∧
+    (seam.streamConnect loop st str hid key).admitted = true
+  streamRead_accepts : ∃ st str hid bound key, reachable st ∧
+    (seam.streamRead loop st str hid bound key).admitted = true
+  streamWrite_accepts : ∃ st str hid bytes bound key, reachable st ∧
+    (seam.streamWrite loop st str hid bytes bound key).admitted = true
+  streamClose_accepts : ∃ st str hid, reachable st ∧
+    (seam.streamClose loop st str hid).admitted = true
   readinessRegister_agrees : ∀ st h key,
     OutcomeAgrees st (seam.readinessRegister loop st h key) .readinessRegister
-      (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId)
-  listenerAccept_agrees : ∀ st l hid key,
-    OutcomeAgrees st (seam.listenerAccept loop st l hid key) .listenerAccept
-      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
-        key.handleId = listenerOf l)
-  streamConnect_agrees : ∀ st str hid key,
-    OutcomeAgrees st (seam.streamConnect loop st str hid key) .streamConnect
-      (fun ev => ∃ bound, ev = .submittedTyped key .streamConnect bound ∧
-        key.handleId = streamOf str)
-  streamRead_agrees : ∀ st str hid bound key,
-    OutcomeAgrees st (seam.streamRead loop st str hid bound key) .streamRead
-      (fun ev => (ev = .submitted key bound ∨
-        ev = .submittedTyped key .streamRead bound) ∧ key.handleId = streamOf str)
-  streamWrite_agrees : ∀ st str hid bytes bound key,
-    OutcomeAgrees st (seam.streamWrite loop st str hid bytes bound key) .streamWrite
-      (fun ev => ev = .submittedTyped key (.streamWrite (bytesLength bytes)) bound ∧
-        key.handleId = streamOf str)
+      (.handleGen key.handleId key.generation) (decide (key.handleId = handleOf h))
+      (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId ∧
+        key.handleId = handleOf h)
   readinessCancel_agrees : ∀ st h key,
     OutcomeAgrees st (seam.readinessCancel loop st h key) .readinessCancel
-      (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId)
+      (.handleGen key.handleId key.generation) (decide (key.handleId = handleOf h))
+      (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId ∧
+        key.handleId = handleOf h)
   cancel_agrees : ∀ st tok key,
     OutcomeAgrees st (seam.cancel loop st tok key) .cancel
-      (fun ev => ev = .cancelRequested key ∨ ev = .cancelWon key)
+      (.handleGen key.handleId key.generation) (decide (tokenOf tok = key.tokenId))
+      (fun ev => (ev = .cancelRequested key ∨ ev = .cancelWon key) ∧
+        tokenOf tok = key.tokenId)
   closeHandle_agrees : ∀ st h hid,
     OutcomeAgrees st (seam.closeHandle loop st h hid) .closeHandle
-      (fun ev => (∃ gen, ev = .handleClosing hid gen) ∨ (∃ gen, ev = .handleClosed hid gen))
-  timerArm_agrees : ∀ st dur tid tok,
-    OutcomeAgrees st (seam.timerArm loop st dur tid tok) .timerArm
-      (fun ev => ∃ gen due, ev = .timerArmed tid gen tok due)
-  timerCancel_agrees : ∀ st key,
-    OutcomeAgrees st (seam.timerCancel loop st key) .timerCancel
-      (fun ev => ev = .timerCancelled key.timerId key.generation key.tokenId)
-  wakeCrossThread_agrees : ∀ st tok,
-    OutcomeAgrees st (seam.wakeCrossThread loop st tok) .wakeCrossThread
-      (fun ev => ev = .loopWakeQueued)
+      (.handle hid) (decide (handleOf h = hid))
+      (fun ev => ((∃ gen, ev = .handleClosing hid gen) ∨
+        (∃ gen, ev = .handleClosed hid gen)) ∧ handleOf h = hid)
   listenerBind_agrees : ∀ st l hid,
     OutcomeAgrees st (seam.listenerBind loop st l hid) .listenerBind
-      (fun ev => ∃ gen, ev = .handleRegistered hid gen)
+      (.handle hid) (decide (listenerOf l = hid))
+      (fun ev => ∃ gen, ev = .handleRegistered hid gen ∧ listenerOf l = hid)
+  listenerAccept_agrees : ∀ st l hid key,
+    OutcomeAgrees st (seam.listenerAccept loop st l hid key) .listenerAccept
+      (.handleGen key.handleId key.generation)
+      (decide (listenerOf l = hid) && decide (key.handleId = hid))
+      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
+        key.handleId = hid ∧ listenerOf l = hid)
+  streamConnect_agrees : ∀ st str hid key,
+    OutcomeAgrees st (seam.streamConnect loop st str hid key) .streamConnect
+      (.handleGen key.handleId key.generation)
+      (decide (streamOf str = hid) && decide (key.handleId = hid))
+      (fun ev => ∃ bound, ev = .submittedTyped key .streamConnect bound ∧
+        key.handleId = hid ∧ streamOf str = hid)
+  streamRead_agrees : ∀ st str hid bound key,
+    OutcomeAgrees st (seam.streamRead loop st str hid bound key) .streamRead
+      (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (streamOf str = hid) && decide (key.handleId = hid))
+      (fun ev => (ev = .submitted key bound ∨
+        ev = .submittedTyped key .streamRead bound) ∧
+        key.handleId = hid ∧ streamOf str = hid)
+  streamWrite_agrees : ∀ st str hid bytes bound key,
+    OutcomeAgrees st (seam.streamWrite loop st str hid bytes bound key) .streamWrite
+      (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (streamOf str = hid) && decide (key.handleId = hid))
+      (fun ev => ev = .submittedTyped key (.streamWrite (bytesLength bytes)) bound ∧
+        key.handleId = hid ∧ streamOf str = hid)
   streamClose_agrees : ∀ st str hid,
     OutcomeAgrees st (seam.streamClose loop st str hid) .streamClose
-      (fun ev => ∃ gen, ev = .handleClosed hid gen)
+      (.handle hid) (decide (streamOf str = hid))
+      (fun ev => (∃ gen, ev = .handleClosed hid gen) ∧ streamOf str = hid)
+  timerArm_agrees : ∀ st dur tid tok,
+    OutcomeAgrees st (seam.timerArm loop st dur tid tok) .timerArm .none true
+      (fun ev => ∃ gen, ev = .timerArmed tid gen tok (st.clock + dur))
+  timerCancel_agrees : ∀ st key,
+    OutcomeAgrees st (seam.timerCancel loop st key) .timerCancel .none true
+      (fun ev => ev = .timerCancelled key.timerId key.generation key.tokenId)
+  wakeCrossThread_agrees : ∀ st tok,
+    OutcomeAgrees st (seam.wakeCrossThread loop st tok) .wakeCrossThread .none true
+      (fun ev => ev = .loopWakeQueued)
   refusal_cause_legal : ∀ (st : IoSeamState) (method : CapabilityKind)
-      (o : SeamOutcome) (r : RefusalClass) (acceptEvent : SeamEvent → Prop),
-    OutcomeAgrees st o method acceptEvent →
-      o.event = .refused r → RefusalCauseValid method r = true
+      (target : RefusalTarget) (o : SeamOutcome) (r : RefusalClass)
+      (inputSupported : Bool) (acceptEvent : SeamEvent → Prop),
+    OutcomeAgrees st o method target inputSupported acceptEvent →
+      o.event = .refused r →
+        RefusalCauseValid st method target inputSupported o.externalFailure r = true
 
-/-- An agreeing outcome that carries a refusal must have a valid refusal cause for its method. -/
+/-- An agreeing outcome that carries a refusal must have a valid state-, target-, input- and
+external-failure-justified refusal cause. -/
 private theorem refusalCauseValid_of_outcomeAgrees {st : IoSeamState}
-    {method : CapabilityKind} {o : SeamOutcome} {r : RefusalClass}
-    {acceptEvent : SeamEvent → Prop}
-    (h : OutcomeAgrees st o method acceptEvent) (hev : o.event = .refused r) :
-    RefusalCauseValid method r = true := by
+    {method : CapabilityKind} {target : RefusalTarget} {inputSupported : Bool}
+    {o : SeamOutcome} {r : RefusalClass} {acceptEvent : SeamEvent → Prop}
+    (h : OutcomeAgrees st o method target inputSupported acceptEvent)
+    (hev : o.event = .refused r) :
+    RefusalCauseValid st method target inputSupported o.externalFailure r = true := by
   cases hadm : o.admitted with
   | false =>
       rcases h.refusal_cause_valid hadm with ⟨r', hr', hv⟩
@@ -13790,6 +13994,23 @@ private theorem refusalCauseValid_of_outcomeAgrees {st : IoSeamState}
       · rw [hev] at step
         cases step
 
+theorem capability_refusal_state_justified {Loop Handle Token Listener Stream Bytes : Type}
+    {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
+    {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
+    {stream : Stream} {bytes : Bytes}
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
+    (_law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf tokenOf bytesLength reachable)
+    {st : IoSeamState} {o : SeamOutcome} {method : CapabilityKind}
+    {target : RefusalTarget} {inputSupported : Bool}
+    {acceptEvent : SeamEvent → Prop} {r : RefusalClass}
+    (h : OutcomeAgrees st o method target inputSupported acceptEvent) :
+    o.event = .refused r →
+      RefusalCauseValid st method target inputSupported o.externalFailure r = true :=
+  refusalCauseValid_of_outcomeAgrees h
+
 /-- A lawful seam's clock is exactly the explicit state clock: identical state and loop input
 yield the same reading, and movement is through clock events only. -/
 theorem capability_clock_determined {Loop Handle Token Listener Stream Bytes : Type}
@@ -13797,9 +14018,10 @@ theorem capability_clock_determined {Loop Handle Token Listener Stream Bytes : T
     {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
     {stream : Stream} {bytes : Bytes}
     {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
-    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
     (law : CapabilityLaw seam loop handle token listener stream bytes
-      handleOf listenerOf streamOf bytesLength) (st : IoSeamState) :
+      handleOf listenerOf streamOf tokenOf bytesLength reachable) (st : IoSeamState) :
     seam.clockNow loop st = st.clock :=
   law.clock_determined st
 
@@ -13831,7 +14053,8 @@ def unrelatedReadinessAdapter : CapabilitySeam Unit Unit Unit Unit Unit Unit whe
 theorem capability_unrelated_readiness_adapter_rejected :
     ¬ CapabilityLaw unrelatedReadinessAdapter () () () () () ()
       (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
-      (fun _ => HandleId.mk 0) (fun _ => 0) := by
+      (fun _ => HandleId.mk 0) (fun _ => TokenId.mk 0)
+      (fun _ => 0) (fun _ => True) := by
   intro law
   have h := law.streamRead_agrees ioSeamInitial () (HandleId.mk 0) 4
     { handleId := HandleId.mk 0, generation := Generation.mk 0,
@@ -13839,7 +14062,7 @@ theorem capability_unrelated_readiness_adapter_rejected :
   rcases h with ⟨_, hadmit, _, _⟩
   have heq := hadmit rfl
   dsimp [unrelatedReadinessAdapter] at heq
-  rcases heq with ⟨h1, _⟩
+  rcases heq with ⟨h1, _, _⟩
   rcases h1 with hsub | htyped
   · cases hsub
   · cases htyped
@@ -14171,7 +14394,7 @@ theorem io_two_token_cancel_close_witness :
         if h.id = hid ∧ h.generation = Generation.mk 0 then { h with phase := .closed }
           else h) }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k1 8) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k1) (bound := 8) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.submitted k2 8) s2 s3 :=
@@ -14185,7 +14408,7 @@ theorem io_two_token_cancel_close_witness :
     IoSeamStep.winCancel (s := s5) k1 (by decide) (by decide) (by decide)
   have h7 : IoSeamStep (.terminal k2 (.readCompleted 4 false)) s6 s7 :=
     IoSeamStep.complete (s := s6) k2 (.readCompleted 4 false) (by decide) (by decide)
-      (by decide) (by decide)
+      (by decide) (by decide) (by intro c hc; cases hc)
   have h8 : IoSeamStep (.handleClosed hid (Generation.mk 0)) s7 s8 :=
     IoSeamStep.settleHandle (s := s7) (hid := hid) (gen := Generation.mk 0)
       (by decide) (by decide) (by decide)
@@ -14229,7 +14452,7 @@ theorem io_readiness_interest_witness :
   let s3 : IoSeamState :=
     { s2 with readinessObservations := s2.readinessObservations + 1 }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
   have h2 : IoSeamStep (.readinessRegistered hid (Generation.mk 0) (TokenId.mk 1)) s1 s2 :=
     IoSeamStep.registerReadiness (s := s1) (key := key) (by decide) (by decide)
   have h3 : IoSeamStep (.readinessObserved hid (Generation.mk 0) (TokenId.mk 1)) s2 s3 :=
@@ -14271,12 +14494,12 @@ theorem io_bounded_read_eof_and_would_block_witness :
     { (s2.setRequestTerminal k (.readCompleted 0 true) true) with
       terminalEvents := s2.terminalEvents ++ [(k, .readCompleted 0 true)] }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k 4) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k) (bound := 4) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.terminal k (.readCompleted 0 true)) s2 s3 :=
     IoSeamStep.complete (s := s2) k (.readCompleted 0 true) (by decide) (by decide)
-      (by decide) (by decide)
+      (by decide) (by decide) (by intro c hc; cases hc)
   have hr2 : IoSeamReachable s2 :=
     IoSeamReachable.step (IoSeamReachable.step IoSeamReachable.init h1) h2
   have hr3 : IoSeamReachable s3 := IoSeamReachable.step hr2 h3
@@ -14406,7 +14629,7 @@ theorem io_logical_cancel_retire_witness :
   let s6 : IoSeamState := s5.setBufferReleased k
   let s7 : IoSeamState := s6.setBackendRetired k
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k 4) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k) (bound := 4) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.cancelRequested k) s2 s3 :=
@@ -14469,7 +14692,7 @@ theorem io_handle_reuse_generation_witness :
         [{ key := kNew, bound := 4, status := .pending, bufferReleased := false,
            backendRetired := false }] }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
   have h2 : IoSeamStep (.handleClosed hid (Generation.mk 0)) s1 s2 :=
     IoSeamStep.closeHandleEmpty (s := s1) (hid := hid) (gen := Generation.mk 0)
       (by decide) (by decide) (by decide)
@@ -14492,7 +14715,7 @@ theorem io_terminal_shape_required {s t : IoSeamState} {key : RequestKey}
     {kind : IoTerminalKind} (h : IoSeamStep (.terminal key kind) s t) :
     ∀ e ∈ s.requests, e.key = key -> e.kind.acceptsTerminal kind e.bound = true := by
   cases h with
-  | complete _ _ _ _ _ shapeOk => exact shapeOk
+  | complete _ _ _ _ _ shapeOk _ => exact shapeOk
 
 theorem io_wrong_terminal_kind_refused {s : IoSeamState} {key : RequestKey}
     {e : IoRequestEntry} (he : e ∈ s.requests) (hkey : e.key = key)
@@ -14516,6 +14739,72 @@ theorem io_accept_connect_terminal_shapes (allowed : HandleId) (bound : Nat) :
     IoRequestKind.listenerAccept.acceptsTerminal (.acceptCompleted allowed) bound = true ∧
       IoRequestKind.streamConnect.acceptsTerminal .connectCompleted bound = true := by
   constructor <;> rfl
+
+theorem io_accept_completed_requires_fresh_or_reserved {s t : IoSeamState}
+    {key : RequestKey} {child : HandleId}
+    (h : IoSeamStep (.terminal key (.acceptCompleted child)) s t) :
+    s.ChildFreshOrReserved child := by
+  cases h with
+  | complete _ _ _ _ _ _ childOk => exact childOk child rfl
+
+theorem io_accept_completed_listener_self_refused {s t : IoSeamState}
+    {key : RequestKey} {child : HandleId}
+    (present : ∃ h ∈ s.handles, h.id = child)
+    (notReserved : child ∉ s.reservedChildren) :
+    ¬ IoSeamStep (.terminal key (.acceptCompleted child)) s t := by
+  intro h
+  have hok := io_accept_completed_requires_fresh_or_reserved h
+  rcases hok with hall | hmem
+  · rcases present with ⟨hh, hhMem, hhid⟩
+    exact hall hh hhMem hhid
+  · exact notReserved hmem
+
+theorem io_accept_reserved_child_witness :
+    ∃ (s t : IoSeamState) (key : RequestKey) (child : HandleId),
+      IoSeamReachable s ∧ child ∈ s.reservedChildren ∧
+        IoSeamStep (.terminal key (.acceptCompleted child)) s t := by
+  let child : HandleId := HandleId.mk 21
+  let listenerHid : HandleId := HandleId.mk 20
+  let key : RequestKey :=
+    { handleId := listenerHid, generation := Generation.mk 0,
+      requestId := RequestId.mk 1, tokenId := TokenId.mk 0 }
+  let s0 := ioSeamInitial
+  let s1 : IoSeamState := { s0 with reservedChildren := s0.reservedChildren ++ [child] }
+  let s2 : IoSeamState :=
+    { s1 with handles := s1.handles ++
+        [{ id := listenerHid, generation := Generation.mk 0, phase := .open,
+           isListener := false, isStream := false, bound := false }] }
+  let s3 : IoSeamState :=
+    { s2 with requests := s2.requests ++
+        [{ key := key, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let s4 : IoSeamState :=
+    { (s3.setRequestTerminal key (.acceptCompleted child) true) with
+      reservedChildren := s3.reservedChildren.filter (fun c => decide (c ≠ child))
+      terminalEvents := s3.terminalEvents ++ [(key, .acceptCompleted child)] }
+  have h1 : IoSeamStep (.childReserved child) s0 s1 :=
+    IoSeamStep.reserveChild (s := s0) (child := child) (by decide) (by decide)
+  have h2 : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0)) s1 s2 :=
+    IoSeamStep.registerHandle (s := s1) (hid := listenerHid)
+      (gen := Generation.mk 0) (by decide) (by decide)
+  have h3 : IoSeamStep (.submittedTyped key .listenerAccept 1) s2 s3 :=
+    IoSeamStep.submitTyped (s := s2) (key := key) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have h4 : IoSeamStep (.terminal key (.acceptCompleted child)) s3 s4 :=
+    IoSeamStep.complete (s := s3) key (.acceptCompleted child)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        cases hc
+        right
+        decide)
+  have hr1 : IoSeamReachable s1 :=
+    IoSeamReachable.step (ev := .childReserved child) IoSeamReachable.init h1
+  have hr2 : IoSeamReachable s2 :=
+    IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0)) hr1 h2
+  have hr3 : IoSeamReachable s3 :=
+    IoSeamReachable.step (ev := .submittedTyped key .listenerAccept 1) hr2 h3
+  refine ⟨s3, s4, key, child, hr3, ?_, h4⟩
+  decide
 
 theorem io_terminal_failure_reason_legal (r : RefusalClass) :
     legalTerminalFailure r = true -> r ≠ .wouldBlock ∧ r ≠ .backpressure ∧ r ≠ .busy := by
@@ -14793,7 +15082,7 @@ theorem io_reachable_positive_sample :
       ioReachableSample.terminalEvents.map Prod.fst = [ioKey1] := by
   have h1 : IoSeamStep (.handleRegistered ioSampleHandle ioSampleGen) ioSeamInitial ioS1 :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
-      (gen := ioSampleGen) (by decide)
+      (gen := ioSampleGen) (by decide) (by decide)
   have h2 : IoSeamStep (.readinessRegistered ioSampleHandle ioSampleGen ioSampleTok) ioS1 ioS2 :=
     IoSeamStep.registerReadiness (s := ioS1) (key := ioKey1) (by decide) (by decide)
   have h3 : IoSeamStep (.readinessObserved ioSampleHandle ioSampleGen ioSampleTok) ioS2 ioS3 :=
@@ -14837,8 +15126,22 @@ theorem io_reachable_positive_sample :
     by decide, by decide, by decide⟩
 
 /-- Pure reference capability seam used for constructive realizable I/O paths. -/
-def refRefuse (st : IoSeamState) : SeamOutcome :=
-  { state := st, event := .refused .invalid, admitted := false }
+private def refRefusalClass (st : IoSeamState) (target : RefusalTarget)
+    (inputSupported : Bool) : RefusalClass :=
+  if !inputSupported then .invalid
+  else match target with
+    | .none => .busy
+    | .handle h => if st.handleClosedOrClosingAnyGen h then .closed else .busy
+    | .handleGen h g =>
+        match st.handlePhaseAtGen h g with
+        | some .closing => .closed
+        | some .closed => .closed
+        | _ => .busy
+
+private def refRefuseFor (st : IoSeamState) (target : RefusalTarget)
+    (inputSupported : Bool) : SeamOutcome :=
+  { state := st, event := .refused (refRefusalClass st target inputSupported),
+    admitted := false }
 
 def refRegState (st : IoSeamState) (key : RequestKey) : IoSeamState :=
   { st with readiness := st.readiness ++
@@ -14926,37 +15229,44 @@ def refHandleGen (st : IoSeamState) (hid : HandleId) : Generation :=
   | some h => h.generation | none => Generation.mk 0
 
 def referenceSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat where
-  readinessRegister := fun _ st _ key =>
-    if st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation ∧ h.phase = .open)) &&
+  readinessRegister := fun _ st h key =>
+    if decide (key.handleId = HandleId.mk h) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation ∧ hh.phase = .open)) &&
         !(st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
           r.generation = key.generation ∧ r.tokenId = key.tokenId))) then
       { state := refRegState st key,
         event := .readinessRegistered key.handleId key.generation key.tokenId,
         admitted := true }
-    else refRefuse st
-  readinessCancel := fun _ st _ key =>
-    if st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
-        r.generation = key.generation ∧ r.tokenId = key.tokenId ∧ r.active = true)) then
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (key.handleId = HandleId.mk h))
+  readinessCancel := fun _ st h key =>
+    if decide (key.handleId = HandleId.mk h) &&
+        st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
+          r.generation = key.generation ∧ r.tokenId = key.tokenId ∧ r.active = true)) then
       { state := refWithdrawState st key,
         event := .readinessWithdrawn key.handleId key.generation key.tokenId,
         admitted := true }
-    else refRefuse st
-  cancel := fun _ st _ key =>
-    if st.requests.any (fun e => decide (e.key = key ∧ e.status = .pending)) &&
-        st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation)) then
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (key.handleId = HandleId.mk h))
+  cancel := fun _ st tok key =>
+    if decide (TokenId.mk tok = key.tokenId) &&
+        st.requests.any (fun e => decide (e.key = key ∧ e.status = .pending)) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation)) then
       { state := st.setRequestStatus key .cancelRequested,
         event := .cancelRequested key, admitted := true }
-    else refRefuse st
-  closeHandle := fun _ st _ hid =>
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (TokenId.mk tok = key.tokenId))
+  closeHandle := fun _ st h hid =>
     match refFindOpenHandle? st hid with
-    | some h =>
-        if !st.hasLiveRequests hid && refNoActiveReadiness st hid h.generation then
-          { state := refCloseHandleState st hid h.generation,
-            event := .handleClosed hid h.generation, admitted := true }
-        else refRefuse st
-    | none => refRefuse st
+    | some hh =>
+        if decide (HandleId.mk h = hid) &&
+            !st.hasLiveRequests hid && refNoActiveReadiness st hid hh.generation then
+          { state := refCloseHandleState st hid hh.generation,
+            event := .handleClosed hid hh.generation, admitted := true }
+        else refRefuseFor st (.handle hid) (decide (HandleId.mk h = hid))
+    | none => refRefuseFor st (.handle hid) (decide (HandleId.mk h = hid))
   timerArm := fun _ st dur tid tok =>
     let gen := refNextTimerGen st
     { state := refTimerArmState st dur tid tok,
@@ -14966,61 +15276,70 @@ def referenceSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat where
         t.generation = key.generation ∧ t.tokenId = key.tokenId ∧ t.armed = true)) then
       { state := refTimerCancelState st key,
         event := .timerCancelled key.timerId key.generation key.tokenId, admitted := true }
-    else refRefuse st
+    else refRefuseFor st .none true
   clockNow := fun _ st => st.clock
   wakeCrossThread := fun _ st _ =>
     { state := refWakeState st, event := .loopWakeQueued, admitted := true }
-  listenerBind := fun _ st _ hid =>
-    if !(st.handles.any (fun h => decide (h.id = hid))) then
+  listenerBind := fun _ st l hid =>
+    if decide (HandleId.mk l = hid) &&
+        !(st.handles.any (fun hh => decide (hh.id = hid))) &&
+        !(st.reservedChildren.any (fun c => decide (c = hid))) then
       { state := refBindState st hid,
         event := .handleRegistered hid (Generation.mk 0), admitted := true }
-    else refRefuse st
-  listenerAccept := fun _ st listener _ key =>
-    if st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation ∧ h.phase = .open)) &&
-        key.handleId = HandleId.mk listener &&
-        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+    else refRefuseFor st (.handle hid) (decide (HandleId.mk l = hid))
+  listenerAccept := fun _ st listener hid key =>
+    if decide (HandleId.mk listener = hid) && decide (key.handleId = hid) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation ∧ hh.phase = .open)) &&
+        !(st.handles.any (fun hh => decide (hh.id = key.handleId ∧ hh.phase = .closed))) &&
         !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
       { state := refSubmitState st key 1 .listenerAccept,
         event := .submittedTyped key .listenerAccept 1, admitted := true }
-    else refRefuse st
-  streamConnect := fun _ st stream _ key =>
-    if st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation ∧ h.phase = .open)) &&
-        key.handleId = HandleId.mk stream &&
-        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (HandleId.mk listener = hid) && decide (key.handleId = hid))
+  streamConnect := fun _ st stream hid key =>
+    if decide (HandleId.mk stream = hid) && decide (key.handleId = hid) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation ∧ hh.phase = .open)) &&
+        !(st.handles.any (fun hh => decide (hh.id = key.handleId ∧ hh.phase = .closed))) &&
         !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
       { state := refSubmitState st key 1 .streamConnect,
         event := .submittedTyped key .streamConnect 1, admitted := true }
-    else refRefuse st
-  streamRead := fun _ st stream _ bound key =>
-    if st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation ∧ h.phase = .open)) &&
-        key.handleId = HandleId.mk stream &&
-        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
-        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) &&
-        0 < bound then
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (HandleId.mk stream = hid) && decide (key.handleId = hid))
+  streamRead := fun _ st stream hid bound key =>
+    if decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation ∧ hh.phase = .open)) &&
+        !(st.handles.any (fun hh => decide (hh.id = key.handleId ∧ hh.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
       { state := refSubmitState st key bound .streamRead,
         event := .submittedTyped key .streamRead bound, admitted := true }
-    else refRefuse st
-  streamWrite := fun _ st stream _ bytes bound key =>
-    if st.handles.any (fun h => decide (h.id = key.handleId ∧
-          h.generation = key.generation ∧ h.phase = .open)) &&
-        key.handleId = HandleId.mk stream &&
-        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
-        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) &&
-        0 < bound then
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid))
+  streamWrite := fun _ st stream hid bytes bound key =>
+    if decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid) &&
+        st.handles.any (fun hh => decide (hh.id = key.handleId ∧
+          hh.generation = key.generation ∧ hh.phase = .open)) &&
+        !(st.handles.any (fun hh => decide (hh.id = key.handleId ∧ hh.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
       { state := refSubmitState st key bound (.streamWrite bytes),
         event := .submittedTyped key (.streamWrite bytes) bound, admitted := true }
-    else refRefuse st
-  streamClose := fun _ st _ hid =>
+    else refRefuseFor st (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid))
+  streamClose := fun _ st str hid =>
     match refFindOpenHandle? st hid with
-    | some h =>
-        if !st.hasLiveRequests hid && refNoActiveReadiness st hid h.generation then
-          { state := refCloseHandleState st hid h.generation,
-            event := .handleClosed hid h.generation, admitted := true }
-        else refRefuse st
-    | none => refRefuse st
+    | some hh =>
+        if decide (HandleId.mk str = hid) &&
+            !st.hasLiveRequests hid && refNoActiveReadiness st hid hh.generation then
+          { state := refCloseHandleState st hid hh.generation,
+            event := .handleClosed hid hh.generation, admitted := true }
+        else refRefuseFor st (.handle hid) (decide (HandleId.mk str = hid))
+    | none => refRefuseFor st (.handle hid) (decide (HandleId.mk str = hid))
 
 private theorem any_true_imp {α : Type} {p : α → Bool} {l : List α}
     (h : l.any p = true) : ∃ x ∈ l, p x = true := by
@@ -15135,26 +15454,93 @@ private theorem findOpen_some_props {st : IoSeamState} {hid : HandleId}
   rcases of_decide_eq_true hp with ⟨hidEq, hphase⟩
   exact ⟨hmem, hidEq, hphase⟩
 
-private theorem refusalCauseValid_invalid_of_legal {method : CapabilityKind}
-    (h : legalRefusalFor method .invalid = true) :
-    RefusalCauseValid method .invalid = true := by
-  cases method <;> simp [legalRefusalFor, RefusalCauseValid] at h ⊢
+private theorem no_reserved_of_notAny {st : IoSeamState} {hid : HandleId}
+    (h : (!(st.reservedChildren.any (fun c => decide (c = hid)))) = true) :
+    hid ∉ st.reservedChildren := by
+  intro hmem
+  have hfalse := not_any_false h hid hmem
+  have htrue : decide (hid = hid) = true := by simp
+  rw [htrue] at hfalse
+  cases hfalse
 
-private theorem outcomeAgrees_refuse (st : IoSeamState) (method : CapabilityKind)
-    (acceptEvent : SeamEvent → Prop)
-    (hlegal : legalRefusalFor method .invalid = true) :
-    OutcomeAgrees st (refRefuse st) method acceptEvent := by
+private theorem legal_of_invalid_closed_busy {method : CapabilityKind} {r : RefusalClass}
+    (hm : method ≠ .clockNow)
+    (hr : r = .invalid ∨ r = .closed ∨ r = .busy) :
+    legalRefusalFor method r = true := by
+  rcases hr with rfl | rfl | rfl <;>
+    cases method <;> first | exact absurd rfl hm | simp [legalRefusalFor]
+
+private theorem refRefusalClass_mem (st : IoSeamState) (target : RefusalTarget)
+    (input : Bool) :
+    refRefusalClass st target input = .invalid ∨
+      refRefusalClass st target input = .closed ∨
+      refRefusalClass st target input = .busy := by
+  unfold refRefusalClass
+  split
+  · exact Or.inl rfl
+  · cases target with
+    | none =>
+        dsimp only
+        exact Or.inr (Or.inr rfl)
+    | handle h =>
+        dsimp only
+        by_cases hb : st.handleClosedOrClosingAnyGen h = true
+        · rw [if_pos hb]; exact Or.inr (Or.inl rfl)
+        · rw [if_neg hb]; exact Or.inr (Or.inr rfl)
+    | handleGen h g =>
+        dsimp only
+        cases st.handlePhaseAtGen h g with
+        | none =>
+            dsimp only
+            exact Or.inr (Or.inr rfl)
+        | some ph =>
+            cases ph <;> dsimp only <;>
+              first | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl)
+
+private theorem refRefusalClass_causeValid {st : IoSeamState} {method : CapabilityKind}
+    {target : RefusalTarget} {input : Bool}
+    (hm : method ≠ .clockNow)
+    (hnone : target = .none → method = .timerCancel ∨ method = .wakeCrossThread) :
+    RefusalCauseValid st method target input false
+      (refRefusalClass st target input) = true := by
+  unfold refRefusalClass
+  cases input with
+  | false =>
+      simp only [Bool.not_false, ite_true]
+      cases method <;> first | exact absurd rfl hm | simp [RefusalCauseValid]
+  | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+      cases target with
+      | none =>
+          rcases hnone rfl with h | h <;> simp [RefusalCauseValid, h]
+      | handle hid =>
+          cases hb : st.handleClosedOrClosingAnyGen hid <;>
+            simp [RefusalCauseValid, hb]
+      | handleGen hid gen =>
+          cases hph : st.handlePhaseAtGen hid gen with
+          | none => simp [RefusalCauseValid, hph]
+          | some ph => cases ph <;> simp [RefusalCauseValid, hph]
+
+private theorem outcomeAgrees_refuseFor {st : IoSeamState} {method : CapabilityKind}
+    {target : RefusalTarget} {input : Bool}
+    (hm : method ≠ .clockNow)
+    (hnone : target = .none → method = .timerCancel ∨ method = .wakeCrossThread)
+    (acceptEvent : SeamEvent → Prop) :
+    OutcomeAgrees st (refRefuseFor st target input) method target input acceptEvent := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · unfold SeamOutcome.WellFormed refRefuse
-    exact Or.inl ⟨rfl, rfl, .invalid, rfl⟩
+  · unfold SeamOutcome.WellFormed refRefuseFor
+    exact Or.inl ⟨rfl, rfl, refRefusalClass st target input, rfl⟩
   · intro h; cases h
-  · intro _; exact ⟨.invalid, rfl, hlegal⟩
-  · intro _; exact ⟨.invalid, rfl, refusalCauseValid_invalid_of_legal hlegal⟩
+  · intro _; exact ⟨_, rfl, legal_of_invalid_closed_busy hm
+      (refRefusalClass_mem st target input)⟩
+  · intro _; exact ⟨_, rfl, refRefusalClass_causeValid hm hnone⟩
 
 private theorem outcomeAgrees_accept {st state : IoSeamState} {event : SeamEvent}
-    {method : CapabilityKind} {acceptEvent : SeamEvent → Prop}
+    {method : CapabilityKind} {target : RefusalTarget} {inputSupported : Bool}
+    {acceptEvent : SeamEvent → Prop}
     (h : IoSeamStep event st state) (hevent : acceptEvent event) :
-    OutcomeAgrees st { state := state, event := event, admitted := true } method acceptEvent := by
+    OutcomeAgrees st { state := state, event := event, admitted := true }
+      method target inputSupported acceptEvent := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · unfold SeamOutcome.WellFormed
     exact Or.inr ⟨rfl, h⟩
@@ -15165,63 +15551,76 @@ private theorem outcomeAgrees_accept {st state : IoSeamState} {event : SeamEvent
 private theorem refSeam_readinessRegister_agrees (st : IoSeamState) (h : Nat)
     (key : RequestKey) :
     OutcomeAgrees st (referenceSeam.readinessRegister 0 st h key) .readinessRegister
-      (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId) := by
+      (.handleGen key.handleId key.generation)
+      (decide (key.handleId = HandleId.mk h))
+      (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId ∧
+        key.handleId = HandleId.mk h) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨hopenAny, hfreshAny⟩
+    rcases hcond with ⟨⟨halias, hopenAny⟩, hfreshAny⟩
     have hopen := handleOpen_of_any hopenAny
     have hfresh := readiness_fresh_of_notAny hfreshAny
     exact outcomeAgrees_accept
-      (IoSeamStep.registerReadiness (s := st) (key := key) hopen hfresh) rfl
-  · exact outcomeAgrees_refuse st .readinessRegister _ (by decide)
+      (IoSeamStep.registerReadiness (s := st) (key := key) hopen hfresh)
+      ⟨rfl, halias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 private theorem refSeam_readinessCancel_agrees (st : IoSeamState) (h : Nat)
     (key : RequestKey) :
     OutcomeAgrees st (referenceSeam.readinessCancel 0 st h key) .readinessCancel
-      (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId) := by
-  unfold referenceSeam
-  dsimp only
-  split
-  · rename_i hcond
-    have hactive := readinessActive_of_any hcond
-    exact outcomeAgrees_accept
-      (IoSeamStep.cancelReadiness (s := st) (hid := key.handleId)
-        (gen := key.generation) (tok := key.tokenId) hactive) rfl
-  · exact outcomeAgrees_refuse st .readinessCancel _ (by decide)
-
-private theorem refSeam_cancel_agrees (st : IoSeamState) (tok : Nat)
-    (key : RequestKey) :
-    OutcomeAgrees st (referenceSeam.cancel 0 st tok key) .cancel
-      (fun ev => ev = .cancelRequested key ∨ ev = .cancelWon key) := by
+      (.handleGen key.handleId key.generation)
+      (decide (key.handleId = HandleId.mk h))
+      (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId ∧
+        key.handleId = HandleId.mk h) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨hpendingAny, hpresentAny⟩
+    rcases hcond with ⟨halias, hactiveAny⟩
+    have hactive := readinessActive_of_any hactiveAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.cancelReadiness (s := st) (hid := key.handleId)
+        (gen := key.generation) (tok := key.tokenId) hactive)
+      ⟨rfl, halias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+
+private theorem refSeam_cancel_agrees (st : IoSeamState) (tok : Nat)
+    (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.cancel 0 st tok key) .cancel
+      (.handleGen key.handleId key.generation)
+      (decide (TokenId.mk tok = key.tokenId))
+      (fun ev => (ev = .cancelRequested key ∨ ev = .cancelWon key) ∧
+        TokenId.mk tok = key.tokenId) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨halias, hpendingAny⟩, hpresentAny⟩
     have hpending := requestPending_of_any hpendingAny
     have hpresent := handlePresent_of_any hpresentAny
     exact outcomeAgrees_accept
       (IoSeamStep.requestCancel (s := st) (key := key) hpending hpresent)
-      (Or.inl rfl)
-  · exact outcomeAgrees_refuse st .cancel _ (by decide)
+      ⟨Or.inl rfl, halias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 private theorem refSeam_timerArm_agrees (st : IoSeamState) (dur : Nat)
     (tid : TimerId) (tok : TokenId) :
-    OutcomeAgrees st (referenceSeam.timerArm 0 st dur tid tok) .timerArm
-      (fun ev => ∃ gen due, ev = .timerArmed tid gen tok due) := by
+    OutcomeAgrees st (referenceSeam.timerArm 0 st dur tid tok) .timerArm .none true
+      (fun ev => ∃ gen, ev = .timerArmed tid gen tok (st.clock + dur)) := by
   unfold referenceSeam
   dsimp only
   exact outcomeAgrees_accept
     (IoSeamStep.armTimer (s := st) (tid := tid) (gen := refNextTimerGen st)
       (tok := tok) (duration := dur) (refNextTimerGen_fresh st tid))
-    ⟨refNextTimerGen st, st.clock + dur, rfl⟩
+    ⟨refNextTimerGen st, rfl⟩
 
 private theorem refSeam_timerCancel_agrees (st : IoSeamState) (key : TimerKey) :
-    OutcomeAgrees st (referenceSeam.timerCancel 0 st key) .timerCancel
+    OutcomeAgrees st (referenceSeam.timerCancel 0 st key) .timerCancel .none true
       (fun ev => ev = .timerCancelled key.timerId key.generation key.tokenId) := by
   unfold referenceSeam
   dsimp only
@@ -15231,10 +15630,10 @@ private theorem refSeam_timerCancel_agrees (st : IoSeamState) (key : TimerKey) :
     exact outcomeAgrees_accept
       (IoSeamStep.cancelTimer (s := st) (tid := key.timerId)
         (gen := key.generation) (tok := key.tokenId) harmed) rfl
-  · exact outcomeAgrees_refuse st .timerCancel _ (by decide)
+  · exact outcomeAgrees_refuseFor (by decide) (by intro _; exact Or.inl rfl) _
 
 private theorem refSeam_wakeCrossThread_agrees (st : IoSeamState) (tok : Nat) :
-    OutcomeAgrees st (referenceSeam.wakeCrossThread 0 st tok) .wakeCrossThread
+    OutcomeAgrees st (referenceSeam.wakeCrossThread 0 st tok) .wakeCrossThread .none true
       (fun ev => ev = .loopWakeQueued) := by
   unfold referenceSeam
   dsimp only
@@ -15243,179 +15642,198 @@ private theorem refSeam_wakeCrossThread_agrees (st : IoSeamState) (tok : Nat) :
 private theorem refSeam_listenerBind_agrees (st : IoSeamState) (l : Nat)
     (hid : HandleId) :
     OutcomeAgrees st (referenceSeam.listenerBind 0 st l hid) .listenerBind
-      (fun ev => ∃ gen, ev = .handleRegistered hid gen) := by
-  unfold referenceSeam
-  dsimp only
-  split
-  · rename_i hcond
-    have hfresh := no_handle_of_notAny hcond
-    exact outcomeAgrees_accept
-      (IoSeamStep.registerHandle (s := st) (hid := hid) (gen := Generation.mk 0) hfresh)
-      ⟨Generation.mk 0, rfl⟩
-  · exact outcomeAgrees_refuse st .listenerBind _ (by decide)
-
-private theorem refSeam_closeHandle_agrees (st : IoSeamState) (h : Nat)
-    (hid : HandleId) :
-    OutcomeAgrees st (referenceSeam.closeHandle 0 st h hid) .closeHandle
-      (fun ev => (∃ gen, ev = .handleClosing hid gen) ∨
-        (∃ gen, ev = .handleClosed hid gen)) := by
-  unfold referenceSeam
-  dsimp only
-  generalize hfind : refFindOpenHandle? st hid = f
-  cases f with
-  | none =>
-      simp [hfind]
-      exact outcomeAgrees_refuse st .closeHandle _ (by decide)
-  | some h0 =>
-      simp only [hfind]
-      split
-      · rename_i hcond
-        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-        rcases hcond with ⟨hliveAny, hnoReadAny⟩
-        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
-        have hopenPhase : HandleOpenPhase st hid h0.generation :=
-          ⟨h0, hmem, h0id, rfl, h0phase⟩
-        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
-        have hnoRead := noActiveReadiness_of_true hnoReadAny
-        exact outcomeAgrees_accept
-          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
-            (gen := h0.generation) hopenPhase hlive hnoRead)
-          (Or.inr ⟨h0.generation, rfl⟩)
-      · exact outcomeAgrees_refuse st .closeHandle _ (by decide)
-
-private theorem refSeam_streamClose_agrees (st : IoSeamState) (str : Nat)
-    (hid : HandleId) :
-    OutcomeAgrees st (referenceSeam.streamClose 0 st str hid) .streamClose
-      (fun ev => ∃ gen, ev = .handleClosed hid gen) := by
-  unfold referenceSeam
-  dsimp only
-  generalize hfind : refFindOpenHandle? st hid = f
-  cases f with
-  | none =>
-      simp [hfind]
-      exact outcomeAgrees_refuse st .streamClose _ (by decide)
-  | some h0 =>
-      simp only [hfind]
-      split
-      · rename_i hcond
-        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-        rcases hcond with ⟨hliveAny, hnoReadAny⟩
-        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
-        have hopenPhase : HandleOpenPhase st hid h0.generation :=
-          ⟨h0, hmem, h0id, rfl, h0phase⟩
-        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
-        have hnoRead := noActiveReadiness_of_true hnoReadAny
-        exact outcomeAgrees_accept
-          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
-            (gen := h0.generation) hopenPhase hlive hnoRead)
-          ⟨h0.generation, rfl⟩
-      · exact outcomeAgrees_refuse st .streamClose _ (by decide)
-
-private theorem refSeam_listenerAccept_agrees (st : IoSeamState) (listener : Nat)
-    (hid : HandleId) (key : RequestKey) :
-    OutcomeAgrees st (referenceSeam.listenerAccept 0 st listener hid key) .listenerAccept
-      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
-        key.handleId = HandleId.mk listener) := by
+      (.handle hid) (decide (HandleId.mk l = hid))
+      (fun ev => ∃ gen, ev = .handleRegistered hid gen ∧ HandleId.mk l = hid) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩
+    rcases hcond with ⟨⟨halias, hnoHandleAny⟩, hnoReservedAny⟩
+    have hfresh := no_handle_of_notAny hnoHandleAny
+    have hnotReserved := no_reserved_of_notAny hnoReservedAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.registerHandle (s := st) (hid := hid) (gen := Generation.mk 0)
+        hfresh hnotReserved)
+      ⟨Generation.mk 0, rfl, halias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+
+private theorem refSeam_closeHandle_agrees (st : IoSeamState) (h : Nat)
+    (hid : HandleId) :
+    OutcomeAgrees st (referenceSeam.closeHandle 0 st h hid) .closeHandle
+      (.handle hid) (decide (HandleId.mk h = hid))
+      (fun ev => ((∃ gen, ev = .handleClosing hid gen) ∨
+        (∃ gen, ev = .handleClosed hid gen)) ∧ HandleId.mk h = hid) := by
+  unfold referenceSeam
+  dsimp only
+  generalize hfind : refFindOpenHandle? st hid = f
+  cases f with
+  | none =>
+      simp [hfind]
+      exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+  | some h0 =>
+      simp only [hfind]
+      split
+      · rename_i hcond
+        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨⟨halias, hliveAny⟩, hnoReadAny⟩
+        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
+        have hopenPhase : HandleOpenPhase st hid h0.generation :=
+          ⟨h0, hmem, h0id, rfl, h0phase⟩
+        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
+        have hnoRead := noActiveReadiness_of_true hnoReadAny
+        exact outcomeAgrees_accept
+          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
+            (gen := h0.generation) hopenPhase hlive hnoRead)
+          ⟨Or.inr ⟨h0.generation, rfl⟩, halias⟩
+      · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+
+private theorem refSeam_streamClose_agrees (st : IoSeamState) (str : Nat)
+    (hid : HandleId) :
+    OutcomeAgrees st (referenceSeam.streamClose 0 st str hid) .streamClose
+      (.handle hid) (decide (HandleId.mk str = hid))
+      (fun ev => (∃ gen, ev = .handleClosed hid gen) ∧ HandleId.mk str = hid) := by
+  unfold referenceSeam
+  dsimp only
+  generalize hfind : refFindOpenHandle? st hid = f
+  cases f with
+  | none =>
+      simp [hfind]
+      exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+  | some h0 =>
+      simp only [hfind]
+      split
+      · rename_i hcond
+        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨⟨halias, hliveAny⟩, hnoReadAny⟩
+        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
+        have hopenPhase : HandleOpenPhase st hid h0.generation :=
+          ⟨h0, hmem, h0id, rfl, h0phase⟩
+        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
+        have hnoRead := noActiveReadiness_of_true hnoReadAny
+        exact outcomeAgrees_accept
+          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
+            (gen := h0.generation) hopenPhase hlive hnoRead)
+          ⟨⟨h0.generation, rfl⟩, halias⟩
+      · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
+
+private theorem refSeam_listenerAccept_agrees (st : IoSeamState) (listener : Nat)
+    (hid : HandleId) (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.listenerAccept 0 st listener hid key) .listenerAccept
+      (.handleGen key.handleId key.generation)
+      (decide (HandleId.mk listener = hid) && decide (key.handleId = hid))
+      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
+        key.handleId = hid ∧ HandleId.mk listener = hid) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨⟨halias1, halias2⟩, hopenAny⟩, hnoClosedAny⟩, hfreshAny⟩
     have hopen := handleOpen_of_any hopenAny
     have hfresh := canonical_fresh_of_notAny hfreshAny
     have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
     exact outcomeAgrees_accept
       (IoSeamStep.submitTyped (s := st) (key := key) (kind := .listenerAccept)
         (bound := 1) hopen hfresh hnotClosed (by decide))
-      ⟨1, rfl, hkeyEq⟩
-  · exact outcomeAgrees_refuse st .listenerAccept _ (by decide)
+      ⟨1, rfl, halias2, halias1⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 private theorem refSeam_streamConnect_agrees (st : IoSeamState) (stream : Nat)
     (hid : HandleId) (key : RequestKey) :
     OutcomeAgrees st (referenceSeam.streamConnect 0 st stream hid key) .streamConnect
+      (.handleGen key.handleId key.generation)
+      (decide (HandleId.mk stream = hid) && decide (key.handleId = hid))
       (fun ev => ∃ bound, ev = .submittedTyped key .streamConnect bound ∧
-        key.handleId = HandleId.mk stream) := by
+        key.handleId = hid ∧ HandleId.mk stream = hid) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩
+    rcases hcond with ⟨⟨⟨⟨halias1, halias2⟩, hopenAny⟩, hnoClosedAny⟩, hfreshAny⟩
     have hopen := handleOpen_of_any hopenAny
     have hfresh := canonical_fresh_of_notAny hfreshAny
     have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
     exact outcomeAgrees_accept
       (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamConnect)
         (bound := 1) hopen hfresh hnotClosed (by decide))
-      ⟨1, rfl, hkeyEq⟩
-  · exact outcomeAgrees_refuse st .streamConnect _ (by decide)
+      ⟨1, rfl, halias2, halias1⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 private theorem refSeam_streamRead_agrees (st : IoSeamState) (stream : Nat)
     (hid : HandleId) (bound : Nat) (key : RequestKey) :
     OutcomeAgrees st (referenceSeam.streamRead 0 st stream hid bound key) .streamRead
+      (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid))
       (fun ev => (ev = .submitted key bound ∨
         ev = .submittedTyped key .streamRead bound) ∧
-        key.handleId = HandleId.mk stream) := by
+        key.handleId = hid ∧ HandleId.mk stream = hid) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩, hbounded⟩
+    rcases hcond with ⟨⟨⟨⟨⟨hbounded, hstreamAlias⟩, hkeyAlias⟩, hopenAny⟩,
+      hnoClosedAny⟩, hfreshAny⟩
     have hopen := handleOpen_of_any hopenAny
     have hfresh := canonical_fresh_of_notAny hfreshAny
     have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
     exact outcomeAgrees_accept
       (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamRead)
         (bound := bound) hopen hfresh hnotClosed hbounded)
-      ⟨Or.inr rfl, hkeyEq⟩
-  · exact outcomeAgrees_refuse st .streamRead _ (by decide)
+      ⟨Or.inr rfl, hkeyAlias, hstreamAlias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 private theorem refSeam_streamWrite_agrees (st : IoSeamState) (stream : Nat)
     (hid : HandleId) (bytes : Nat) (bound : Nat) (key : RequestKey) :
     OutcomeAgrees st (referenceSeam.streamWrite 0 st stream hid bytes bound key) .streamWrite
+      (.handleGen key.handleId key.generation)
+      (decide (0 < bound) && decide (HandleId.mk stream = hid) &&
+        decide (key.handleId = hid))
       (fun ev => ev = .submittedTyped key (.streamWrite bytes) bound ∧
-        key.handleId = HandleId.mk stream) := by
+        key.handleId = hid ∧ HandleId.mk stream = hid) := by
   unfold referenceSeam
   dsimp only
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩, hbounded⟩
+    rcases hcond with ⟨⟨⟨⟨⟨hbounded, hstreamAlias⟩, hkeyAlias⟩, hopenAny⟩,
+      hnoClosedAny⟩, hfreshAny⟩
     have hopen := handleOpen_of_any hopenAny
     have hfresh := canonical_fresh_of_notAny hfreshAny
     have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
     exact outcomeAgrees_accept
       (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamWrite bytes)
         (bound := bound) hopen hfresh hnotClosed hbounded)
-      ⟨rfl, hkeyEq⟩
-  · exact outcomeAgrees_refuse st .streamWrite _ (by decide)
+      ⟨rfl, hkeyAlias, hstreamAlias⟩
+  · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
 theorem referenceSeam_accepts_each_method :
     (∃ s : IoSeamState, IoSeamReachable s ∧
-      (referenceSeam.readinessRegister 0 s 0 ioKey1).admitted = true ∧
-      (referenceSeam.readinessRegister 0 s 0 ioKey1).event =
+      (referenceSeam.readinessRegister 0 s 1 ioKey1).admitted = true ∧
+      (referenceSeam.readinessRegister 0 s 1 ioKey1).event =
         .readinessRegistered ioSampleHandle ioSampleGen ioSampleTok ∧
       IoSeamStep (.readinessRegistered ioSampleHandle ioSampleGen ioSampleTok) s
-        (referenceSeam.readinessRegister 0 s 0 ioKey1).state) ∧
+        (referenceSeam.readinessRegister 0 s 1 ioKey1).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
-      (referenceSeam.readinessCancel 0 s 0 ioKey1).admitted = true ∧
-      (referenceSeam.readinessCancel 0 s 0 ioKey1).event =
+      (referenceSeam.readinessCancel 0 s 1 ioKey1).admitted = true ∧
+      (referenceSeam.readinessCancel 0 s 1 ioKey1).event =
         .readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok ∧
       IoSeamStep (.readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok) s
-        (referenceSeam.readinessCancel 0 s 0 ioKey1).state) ∧
+        (referenceSeam.readinessCancel 0 s 1 ioKey1).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
       (referenceSeam.cancel 0 s 0 ioKey1).admitted = true ∧
       (referenceSeam.cancel 0 s 0 ioKey1).event = .cancelRequested ioKey1 ∧
       IoSeamStep (.cancelRequested ioKey1) s
         (referenceSeam.cancel 0 s 0 ioKey1).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
-      (referenceSeam.closeHandle 0 s 0 ioSampleHandle).admitted = true ∧
-      (referenceSeam.closeHandle 0 s 0 ioSampleHandle).event =
+      (referenceSeam.closeHandle 0 s 1 ioSampleHandle).admitted = true ∧
+      (referenceSeam.closeHandle 0 s 1 ioSampleHandle).event =
         .handleClosed ioSampleHandle ioSampleGen ∧
       IoSeamStep (.handleClosed ioSampleHandle ioSampleGen) s
-        (referenceSeam.closeHandle 0 s 0 ioSampleHandle).state) ∧
+        (referenceSeam.closeHandle 0 s 1 ioSampleHandle).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
       (referenceSeam.timerArm 0 s 5 (TimerId.mk 0) (TokenId.mk 0)).admitted = true ∧
       (referenceSeam.timerArm 0 s 5 (TimerId.mk 0) (TokenId.mk 0)).event =
@@ -15444,11 +15862,11 @@ theorem referenceSeam_accepts_each_method :
       IoSeamStep .loopWakeQueued s
         (referenceSeam.wakeCrossThread 0 s 0).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
-      (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).admitted = true ∧
-      (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).event =
+      (referenceSeam.listenerBind 0 s 9 (HandleId.mk 9)).admitted = true ∧
+      (referenceSeam.listenerBind 0 s 9 (HandleId.mk 9)).event =
         .handleRegistered (HandleId.mk 9) (Generation.mk 0) ∧
       IoSeamStep (.handleRegistered (HandleId.mk 9) (Generation.mk 0)) s
-        (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).state) ∧
+        (referenceSeam.listenerBind 0 s 9 (HandleId.mk 9)).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
       (referenceSeam.listenerAccept 0 s 1 ioSampleHandle ioKey1).admitted = true ∧
       (referenceSeam.listenerAccept 0 s 1 ioSampleHandle ioKey1).event =
@@ -15474,11 +15892,11 @@ theorem referenceSeam_accepts_each_method :
       IoSeamStep (.submittedTyped ioKey1 (.streamWrite 4) 4) s
         (referenceSeam.streamWrite 0 s 1 ioSampleHandle 4 4 ioKey1).state) ∧
     (∃ s : IoSeamState, IoSeamReachable s ∧
-      (referenceSeam.streamClose 0 s 0 ioSampleHandle).admitted = true ∧
-      (referenceSeam.streamClose 0 s 0 ioSampleHandle).event =
+      (referenceSeam.streamClose 0 s 1 ioSampleHandle).admitted = true ∧
+      (referenceSeam.streamClose 0 s 1 ioSampleHandle).event =
         .handleClosed ioSampleHandle ioSampleGen ∧
       IoSeamStep (.handleClosed ioSampleHandle ioSampleGen) s
-        (referenceSeam.streamClose 0 s 0 ioSampleHandle).state) := by
+        (referenceSeam.streamClose 0 s 1 ioSampleHandle).state) := by
   let hid : HandleId := ioSampleHandle
   let gen : Generation := ioSampleGen
   let tok : TokenId := ioSampleTok
@@ -15494,7 +15912,8 @@ theorem referenceSeam_accepts_each_method :
   let sClosed : IoSeamState := refCloseHandleState sOpen hid gen
   have hOpen : IoSeamReachable sOpen :=
     IoSeamReachable.step (ev := .handleRegistered hid gen) IoSeamReachable.init
-      (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := hid) (gen := gen) (by decide))
+      (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := hid) (gen := gen)
+        (by decide) (by decide))
   have hReg : IoSeamReachable sReg :=
     IoSeamReachable.step (ev := .readinessRegistered hid gen tok) hOpen
       (IoSeamStep.registerReadiness (s := sOpen) (key := ioKey1) (by decide) (by decide))
@@ -15514,7 +15933,7 @@ theorem referenceSeam_accepts_each_method :
     IoSeamReachable.step (ev := .handleRegistered (HandleId.mk 9) (Generation.mk 0))
       IoSeamReachable.init
       (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
-        (gen := Generation.mk 0) (by decide))
+        (gen := Generation.mk 0) (by decide) (by decide))
   have hAccept : IoSeamReachable sAccept :=
     IoSeamReachable.step (ev := .submittedTyped ioKey1 .listenerAccept 1) hOpen
       (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
@@ -15553,7 +15972,7 @@ theorem referenceSeam_accepts_each_method :
     exact IoSeamStep.wakeCrossThread ioSeamInitial
   · refine ⟨ioSeamInitial, IoSeamReachable.init, rfl, rfl, ?_⟩
     exact IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
-      (gen := Generation.mk 0) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide)
   · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
     exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
       (bound := 1) (by decide) (by decide) (by decide) (by decide)
@@ -15570,10 +15989,48 @@ theorem referenceSeam_accepts_each_method :
     exact IoSeamStep.closeHandleEmpty (s := sOpen) (hid := hid) (gen := gen)
       (by decide) (by decide) (by decide)
 
+private theorem ioSampleReachable : IoSeamReachable ioS1 :=
+  IoSeamReachable.step (ev := .handleRegistered ioSampleHandle ioSampleGen)
+    IoSeamReachable.init
+    (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (by decide) (by decide))
+
+private theorem ioS2Reachable : IoSeamReachable ioS2 :=
+  IoSeamReachable.step (ev := .readinessRegistered ioSampleHandle ioSampleGen ioSampleTok)
+    ioSampleReachable
+    (IoSeamStep.registerReadiness (s := ioS1) (key := ioKey1) (by decide) (by decide))
+
+private theorem ioS3Reachable : IoSeamReachable ioS3 :=
+  IoSeamReachable.step (ev := .readinessObserved ioSampleHandle ioSampleGen ioSampleTok)
+    ioS2Reachable
+    (IoSeamStep.observeReadiness (s := ioS2) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (tok := ioSampleTok) (by decide) (by decide))
+
+private theorem ioS4Reachable : IoSeamReachable ioS4 :=
+  IoSeamReachable.step (ev := .readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok)
+    ioS3Reachable
+    (IoSeamStep.cancelReadiness (s := ioS3) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (tok := ioSampleTok) (by decide))
+
+private theorem ioS5Reachable : IoSeamReachable ioS5 :=
+  IoSeamReachable.step (ev := .submittedTyped ioKey1 .streamRead 4)
+    ioS4Reachable
+    (IoSeamStep.submitTyped (s := ioS4) (key := ioKey1) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide))
+
+private theorem refTimerArmInitialReachable :
+    IoSeamReachable (refTimerArmState ioSeamInitial 5 (TimerId.mk 0) ioSampleTok) :=
+  IoSeamReachable.step
+    (ev := .timerArmed (TimerId.mk 0) (refNextTimerGen ioSeamInitial) ioSampleTok 5)
+    IoSeamReachable.init
+    (IoSeamStep.armTimer (s := ioSeamInitial) (tid := TimerId.mk 0)
+      (gen := refNextTimerGen ioSeamInitial) (tok := ioSampleTok) (duration := 5)
+      (by decide))
+
 theorem referenceSeam_lawful :
     CapabilityLaw referenceSeam 0 0 0 1 1 0
       (fun n => HandleId.mk n) (fun n => HandleId.mk n) (fun n => HandleId.mk n)
-      (fun n => n) := by
+      (fun n => TokenId.mk n) (fun n => n) IoSeamReachable := by
   refine {
     clock_determined := fun _ => rfl
     readinessRegister_valid := fun st h key =>
@@ -15603,17 +16060,18 @@ theorem referenceSeam_lawful :
     streamClose_valid := fun st str hid =>
       (refSeam_streamClose_agrees st str hid).wellFormed
     readiness_submit_shape := fun st h key hadmit => by
-      have hev := (refSeam_readinessRegister_agrees st h key).admitted_event hadmit
+      rcases (refSeam_readinessRegister_agrees st h key).admitted_event hadmit with
+        ⟨hev, _⟩
       rw [hev]
       rfl
     listenerAccept_submit_shape := fun st l hid key hadmit => by
       rcases (refSeam_listenerAccept_agrees st l hid key).admitted_event hadmit with
-        ⟨b, hev, _⟩
+        ⟨b, hev, _, _⟩
       rw [hev]
       rfl
     streamConnect_submit_shape := fun st str hid key hadmit => by
       rcases (refSeam_streamConnect_agrees st str hid key).admitted_event hadmit with
-        ⟨b, hev, _⟩
+        ⟨b, hev, _, _⟩
       rw [hev]
       rfl
     streamRead_submit_shape := fun st str hid bound key hadmit => by
@@ -15627,11 +16085,30 @@ theorem referenceSeam_lawful :
         ⟨hev, _⟩
       rw [hev]
       rfl
-    readiness_accepts := ⟨ioS1, 0, ioKey1, by decide⟩
-    listenerAccept_accepts := ⟨ioS1, ioSampleHandle, ioKey1, by decide⟩
-    streamConnect_accepts := ⟨ioS1, ioSampleHandle, ioKey1, by decide⟩
-    streamRead_accepts := ⟨ioS1, ioSampleHandle, 4, ioKey1, by decide⟩
-    streamWrite_accepts := ⟨ioS1, ioSampleHandle, 4, ioKey1, by decide⟩
+    readinessRegister_accepts := ⟨ioS1, 1, ioKey1, ioSampleReachable, by decide⟩
+    readinessCancel_accepts := ⟨ioS2, 1, ioKey1, ioS2Reachable, by decide⟩
+    cancel_accepts := ⟨ioS5, 0, ioKey1, ioS5Reachable, by decide⟩
+    closeHandle_accepts := ⟨ioS1, 1, ioSampleHandle, ioSampleReachable, by decide⟩
+    timerArm_accepts :=
+      ⟨ioSeamInitial, 5, TimerId.mk 0, ioSampleTok, IoSeamReachable.init, by decide⟩
+    timerCancel_accepts :=
+      ⟨refTimerArmState ioSeamInitial 5 (TimerId.mk 0) ioSampleTok,
+        { timerId := TimerId.mk 0, generation := refNextTimerGen ioSeamInitial,
+          tokenId := ioSampleTok },
+        refTimerArmInitialReachable, by decide⟩
+    wakeCrossThread_accepts := ⟨ioSeamInitial, 0, IoSeamReachable.init, by decide⟩
+    listenerBind_accepts :=
+      ⟨ioSeamInitial, 9, HandleId.mk 9, IoSeamReachable.init, by decide⟩
+    listenerAccept_accepts :=
+      ⟨ioS1, 1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩
+    streamConnect_accepts :=
+      ⟨ioS1, 1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩
+    streamRead_accepts :=
+      ⟨ioS1, 1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩
+    streamWrite_accepts :=
+      ⟨ioS1, 1, ioSampleHandle, 0, 4, ioKey1, ioSampleReachable, by decide⟩
+    streamClose_accepts :=
+      ⟨ioS1, 1, ioSampleHandle, ioSampleReachable, by decide⟩
     readinessRegister_agrees := fun st h key =>
       refSeam_readinessRegister_agrees st h key
     listenerAccept_agrees := fun st l hid key =>
@@ -15658,15 +16135,10 @@ theorem referenceSeam_lawful :
       refSeam_listenerBind_agrees st l hid
     streamClose_agrees := fun st str hid =>
       refSeam_streamClose_agrees st str hid
-    refusal_cause_legal := fun st method o r acceptEvent hagrees hev =>
+    refusal_cause_legal := fun st method target o r inputSupported acceptEvent
+        hagrees hev =>
       refusalCauseValid_of_outcomeAgrees hagrees hev
   }
-
-private theorem ioSampleReachable : IoSeamReachable ioS1 :=
-  IoSeamReachable.step (ev := .handleRegistered ioSampleHandle ioSampleGen)
-    IoSeamReachable.init
-    (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
-      (gen := ioSampleGen) (by decide))
 
 /-- An admitted write submission carries a typed write event whose total is the input byte
 length, keyed by the stream handle. -/
@@ -15676,16 +16148,19 @@ theorem capability_write_submission_event
     {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
     {stream : Stream} {bytes : Bytes}
     {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
-    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
     (law : CapabilityLaw seam loop handle token listener stream bytes
-      handleOf listenerOf streamOf bytesLength)
+      handleOf listenerOf streamOf tokenOf bytesLength reachable)
     (st : IoSeamState) (str : Stream) (hid : HandleId) (bs : Bytes)
     (bound : Nat) (key : RequestKey)
     (h : (seam.streamWrite loop st str hid bs bound key).admitted = true) :
     (seam.streamWrite loop st str hid bs bound key).event =
         .submittedTyped key (.streamWrite (bytesLength bs)) bound ∧
-      key.handleId = streamOf str :=
-  (law.streamWrite_agrees st str hid bs bound key).admitted_event h
+      key.handleId = streamOf str := by
+  rcases (law.streamWrite_agrees st str hid bs bound key).admitted_event h with
+    ⟨hev, hkeyHid, hstreamHid⟩
+  exact ⟨hev, hkeyHid.trans hstreamHid.symm⟩
 
 /-- Admitted listener-accept and stream-connect submissions carry typed events of their own kind
 keyed by the handler's handle. -/
@@ -15695,19 +16170,24 @@ theorem capability_accept_connect_submission_event
     {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
     {stream : Stream} {bytes : Bytes}
     {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
-    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
     (law : CapabilityLaw seam loop handle token listener stream bytes
-      handleOf listenerOf streamOf bytesLength) :
+      handleOf listenerOf streamOf tokenOf bytesLength reachable) :
     (∀ st l hid key, (seam.listenerAccept loop st l hid key).admitted = true →
       ∃ bound, (seam.listenerAccept loop st l hid key).event =
         .submittedTyped key .listenerAccept bound ∧ key.handleId = listenerOf l) ∧
     (∀ st str hid key, (seam.streamConnect loop st str hid key).admitted = true →
       ∃ bound, (seam.streamConnect loop st str hid key).event =
         .submittedTyped key .streamConnect bound ∧ key.handleId = streamOf str) :=
-  ⟨fun st l hid key h =>
-      (law.listenerAccept_agrees st l hid key).admitted_event h,
-    fun st str hid key h =>
-      (law.streamConnect_agrees st str hid key).admitted_event h⟩
+  ⟨fun st l hid key h => by
+      rcases (law.listenerAccept_agrees st l hid key).admitted_event h with
+        ⟨b, hev, hkeyHid, hlistenerHid⟩
+      exact ⟨b, hev, hkeyHid.trans hlistenerHid.symm⟩,
+    fun st str hid key h => by
+      rcases (law.streamConnect_agrees st str hid key).admitted_event h with
+        ⟨b, hev, hkeyHid, hstreamHid⟩
+      exact ⟨b, hev, hkeyHid.trans hstreamHid.symm⟩⟩
 
 /-- A write terminal event is shape-locked to the submitted write total and bound. -/
 theorem capability_write_terminal_shape_locked {s t : IoSeamState} {key : RequestKey}
@@ -15730,14 +16210,17 @@ theorem capability_every_outcome_method_agrees {Loop Handle Token Listener Strea
     {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
     {stream : Stream} {bytes : Bytes}
     {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
-    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
     (_law : CapabilityLaw seam loop handle token listener stream bytes
-      handleOf listenerOf streamOf bytesLength)
-    (st : IoSeamState) (method : CapabilityKind) (o : SeamOutcome)
-    (acceptEvent : SeamEvent → Prop) (h : OutcomeAgrees st o method acceptEvent) :
+      handleOf listenerOf streamOf tokenOf bytesLength reachable)
+    (st : IoSeamState) (method : CapabilityKind) (target : RefusalTarget)
+    (o : SeamOutcome) (inputSupported : Bool) (acceptEvent : SeamEvent → Prop)
+    (h : OutcomeAgrees st o method target inputSupported acceptEvent) :
     o.WellFormed st ∧ (o.admitted = true → acceptEvent o.event) ∧
       (o.admitted = false → ∃ r : RefusalClass, o.event = .refused r ∧
-        legalRefusalFor method r = true ∧ RefusalCauseValid method r = true) := by
+        legalRefusalFor method r = true ∧
+        RefusalCauseValid st method target inputSupported o.externalFailure r = true) := by
   rcases h with ⟨hw, he, hl, hc⟩
   refine ⟨hw, he, ?_⟩
   intro hf
@@ -15748,24 +16231,186 @@ theorem capability_every_outcome_method_agrees {Loop Handle Token Listener Strea
   subst heq
   exact ⟨r1, he1, hleg, hvalid⟩
 
-/-- For the pure `referenceSeam` instance, the law's abstract success existentials have reachable
-witnesses (`IoSeamReachable`); the law itself requires only an accepted input, not reachability. -/
+/-- For the pure `referenceSeam` instance, every advertised non-clock capability has a reachable
+(`IoSeamReachable`) accepted input, matching the reachability witnesses the law requires. -/
 theorem capability_success_existentials_reachable :
     (∃ st h key, IoSeamReachable st ∧
       (referenceSeam.readinessRegister 0 st h key).admitted = true) ∧
-    (∃ st hid key, IoSeamReachable st ∧
-      (referenceSeam.listenerAccept 0 st 1 hid key).admitted = true) ∧
-    (∃ st hid key, IoSeamReachable st ∧
-      (referenceSeam.streamConnect 0 st 1 hid key).admitted = true) ∧
-    (∃ st hid bound key, IoSeamReachable st ∧
-      (referenceSeam.streamRead 0 st 1 hid bound key).admitted = true) ∧
-    (∃ st hid bound key, IoSeamReachable st ∧
-      (referenceSeam.streamWrite 0 st 1 hid 0 bound key).admitted = true) := by
-  refine ⟨⟨ioS1, 0, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
-  refine ⟨⟨ioS1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
-  refine ⟨⟨ioS1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
-  refine ⟨⟨ioS1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
-  exact ⟨ioS1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩
+    (∃ st h key, IoSeamReachable st ∧
+      (referenceSeam.readinessCancel 0 st h key).admitted = true) ∧
+    (∃ st tok key, IoSeamReachable st ∧
+      (referenceSeam.cancel 0 st tok key).admitted = true) ∧
+    (∃ st h hid, IoSeamReachable st ∧
+      (referenceSeam.closeHandle 0 st h hid).admitted = true) ∧
+    (∃ st dur tid tok, IoSeamReachable st ∧
+      (referenceSeam.timerArm 0 st dur tid tok).admitted = true) ∧
+    (∃ st key, IoSeamReachable st ∧
+      (referenceSeam.timerCancel 0 st key).admitted = true) ∧
+    (∃ st tok, IoSeamReachable st ∧
+      (referenceSeam.wakeCrossThread 0 st tok).admitted = true) ∧
+    (∃ st l hid, IoSeamReachable st ∧
+      (referenceSeam.listenerBind 0 st l hid).admitted = true) ∧
+    (∃ st l hid key, IoSeamReachable st ∧
+      (referenceSeam.listenerAccept 0 st l hid key).admitted = true) ∧
+    (∃ st str hid key, IoSeamReachable st ∧
+      (referenceSeam.streamConnect 0 st str hid key).admitted = true) ∧
+    (∃ st str hid bound key, IoSeamReachable st ∧
+      (referenceSeam.streamRead 0 st str hid bound key).admitted = true) ∧
+    (∃ st str hid bytes bound key, IoSeamReachable st ∧
+      (referenceSeam.streamWrite 0 st str hid bytes bound key).admitted = true) ∧
+    (∃ st str hid, IoSeamReachable st ∧
+      (referenceSeam.streamClose 0 st str hid).admitted = true) := by
+  refine ⟨⟨ioS1, 1, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS2, 1, ioKey1, ioS2Reachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS5, 0, ioKey1, ioS5Reachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, 1, ioSampleHandle, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioSeamInitial, 5, TimerId.mk 0, ioSampleTok, IoSeamReachable.init, by decide⟩, ?_⟩
+  refine ⟨⟨refTimerArmState ioSeamInitial 5 (TimerId.mk 0) ioSampleTok,
+    { timerId := TimerId.mk 0, generation := refNextTimerGen ioSeamInitial,
+      tokenId := ioSampleTok }, refTimerArmInitialReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioSeamInitial, 0, IoSeamReachable.init, by decide⟩, ?_⟩
+  refine ⟨⟨ioSeamInitial, 9, HandleId.mk 9, IoSeamReachable.init, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, 1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, 1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, 1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, 1, ioSampleHandle, 0, 4, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  exact ⟨ioS1, 1, ioSampleHandle, ioSampleReachable, by decide⟩
+
+/-- An admitted timer arm's due time is exactly the state clock plus the requested duration. -/
+theorem capability_timer_arm_due
+    {Loop Handle Token Listener Stream Bytes : Type}
+    {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
+    {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
+    {stream : Stream} {bytes : Bytes}
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {tokenOf : Token → TokenId}
+    {bytesLength : Bytes → Nat} {reachable : IoSeamState → Prop}
+    (law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf tokenOf bytesLength reachable)
+    (st : IoSeamState) (dur : Nat) (tid : TimerId) (tok : TokenId)
+    (hadmit : (seam.timerArm loop st dur tid tok).admitted = true) :
+    ∃ gen, (seam.timerArm loop st dur tid tok).event =
+      .timerArmed tid gen tok (st.clock + dur) :=
+  (law.timerArm_agrees st dur tid tok).admitted_event hadmit
+
+/-- Counterexample adapter: timer arm ignores the duration and always reports due `clock + 0`. -/
+def zeroDurationTimerSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat :=
+  { referenceSeam with
+    timerArm := fun _ st _ tid tok => referenceSeam.timerArm 0 st 0 tid tok }
+
+theorem capability_zero_duration_timer_seam_rejected :
+    ¬ CapabilityLaw zeroDurationTimerSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => HandleId.mk n) (fun n => TokenId.mk n)
+      (fun n => n) IoSeamReachable := by
+  intro law
+  have hdue := capability_timer_arm_due law ioSeamInitial 1 (TimerId.mk 0) ioSampleTok
+    (by decide)
+  rcases hdue with ⟨gen, hev⟩
+  have h0 : zeroDurationTimerSeam.timerArm 0 ioSeamInitial 1 (TimerId.mk 0) ioSampleTok =
+      { state := refTimerArmState ioSeamInitial 0 (TimerId.mk 0) ioSampleTok,
+        event := .timerArmed (TimerId.mk 0) (refNextTimerGen ioSeamInitial) ioSampleTok 0,
+        admitted := true } := by
+    decide
+  rw [h0] at hev
+  injection hev with _ _ _ hdueEq
+  omega
+
+/-- Counterexample adapter: cancel on an open target always refuses with `.closed`. -/
+def alwaysClosedCancelSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat :=
+  { referenceSeam with
+    cancel := fun _ st _ _ =>
+      { state := st, event := .refused .closed, admitted := false } }
+
+theorem capability_always_closed_cancel_seam_rejected :
+    ¬ CapabilityLaw alwaysClosedCancelSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => HandleId.mk n) (fun n => TokenId.mk n)
+      (fun n => n) IoSeamReachable := by
+  intro law
+  have h := (law.cancel_agrees ioS1 0 ioKey1).refusal_cause_valid rfl
+  rcases h with ⟨r, hev, hv⟩
+  dsimp [alwaysClosedCancelSeam] at hev
+  injection hev with heq
+  subst heq
+  have hext : (alwaysClosedCancelSeam.cancel 0 ioS1 0 ioKey1).externalFailure = false := by
+    decide
+  rw [hext] at hv
+  have hbad : RefusalCauseValid ioS1 .cancel
+      (.handleGen ioKey1.handleId ioKey1.generation)
+      (decide (TokenId.mk 0 = ioKey1.tokenId)) false .closed = false := by decide
+  rw [hbad] at hv
+  cases hv
+
+/-- Counterexample adapter: stream read only succeeds in a duplicate-handle-id state, which no
+reachable state offers. -/
+def unreachableSuccessSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat :=
+  { referenceSeam with
+    streamRead := fun loop st str hid bound key =>
+      if st.hasDuplicateHandleId then
+        referenceSeam.streamRead loop st str hid bound key
+      else
+        { state := st, event := .refused .invalid, admitted := false } }
+
+theorem capability_unreachable_success_seam_rejected :
+    ¬ CapabilityLaw unreachableSuccessSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => HandleId.mk n) (fun n => TokenId.mk n)
+      (fun n => n) IoSeamReachable := by
+  intro law
+  rcases law.streamRead_accepts with ⟨st, str, hid, bound, key, hreach, hadmit⟩
+  have hdup := ioSeam_no_duplicate_handle_id hreach
+  have hfalse : (unreachableSuccessSeam.streamRead 0 st str hid bound key).admitted = false := by
+    simp [unreachableSuccessSeam, hdup]
+  rw [hfalse] at hadmit
+  cases hadmit
+
+/-- Counterexample adapter: stream read ignores its explicit handle argument and derives the
+handle only from the stream projection. -/
+def ignoredReadHandleSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat :=
+  { referenceSeam with
+    streamRead := fun loop st str _hid bound key =>
+      referenceSeam.streamRead loop st str (HandleId.mk str) bound key }
+
+theorem capability_ignored_read_handle_argument_rejected :
+    ¬ CapabilityLaw ignoredReadHandleSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => HandleId.mk n) (fun n => TokenId.mk n)
+      (fun n => n) IoSeamReachable := by
+  intro law
+  have h := law.streamRead_agrees ioS1 1 (HandleId.mk 0) 4 ioKey1
+  rcases h with ⟨_, hadmit_ev, _, _⟩
+  have hout : ignoredReadHandleSeam.streamRead 0 ioS1 1 (HandleId.mk 0) 4 ioKey1 =
+      { state := refSubmitState ioS1 ioKey1 4 .streamRead,
+        event := .submittedTyped ioKey1 .streamRead 4, admitted := true } := by
+    decide
+  have hadm : (ignoredReadHandleSeam.streamRead 0 ioS1 1 (HandleId.mk 0) 4 ioKey1).admitted = true := by
+    rw [hout]
+  rcases hadmit_ev hadm with ⟨_, hkeyHid, _⟩
+  exact absurd hkeyHid (by decide)
+
+/-- Counterexample adapter: cancel ignores its token argument and uses the key's token. -/
+def ignoredCancelTokenSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat :=
+  { referenceSeam with
+    cancel := fun loop st _tok key =>
+      referenceSeam.cancel loop st (key.tokenId.val) key }
+
+theorem capability_ignored_cancel_token_argument_rejected :
+    ¬ CapabilityLaw ignoredCancelTokenSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => HandleId.mk n) (fun n => TokenId.mk n)
+      (fun n => n) IoSeamReachable := by
+  intro law
+  have h := law.cancel_agrees ioS6 0 ioKey2
+  rcases h with ⟨_, hadmit_ev, _, _⟩
+  have hout : ignoredCancelTokenSeam.cancel 0 ioS6 0 ioKey2 =
+      { state := ioS6.setRequestStatus ioKey2 .cancelRequested,
+        event := .cancelRequested ioKey2, admitted := true } := by
+    decide
+  have hadm : (ignoredCancelTokenSeam.cancel 0 ioS6 0 ioKey2).admitted = true := by
+    rw [hout]
+  rcases hadmit_ev hadm with ⟨_, htokEq⟩
+  exact absurd htokEq (by decide)
 
 /-- Counterexample: an adapter whose timer refusal uses `backpressure` violates the
 state-dependent refusal-cause law even though the tag is a legal refusal class. -/
@@ -15789,7 +16434,8 @@ def wrongRefusalAdapter : CapabilitySeam Unit Unit Unit Unit Unit Unit where
 theorem capability_wrong_refusal_adapter_rejected :
     ¬ CapabilityLaw wrongRefusalAdapter () () () () () ()
       (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
-      (fun _ => HandleId.mk 0) (fun _ => 0) := by
+      (fun _ => HandleId.mk 0) (fun _ => TokenId.mk 0)
+      (fun _ => 0) (fun _ => True) := by
   intro law
   have h := (law.timerArm_agrees ioSeamInitial 0 (TimerId.mk 0) (TokenId.mk 0)).refusal_cause_valid
     rfl
@@ -15802,7 +16448,8 @@ theorem capability_wrong_refusal_adapter_rejected :
 theorem capability_wrong_event_adapter_rejected :
     ¬ CapabilityLaw unrelatedReadinessAdapter () () () () () ()
       (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
-      (fun _ => HandleId.mk 0) (fun _ => 0) :=
+      (fun _ => HandleId.mk 0) (fun _ => TokenId.mk 0)
+      (fun _ => 0) (fun _ => True) :=
   capability_unrelated_readiness_adapter_rejected
 
 /-- A timer cancel for a stale generation/token (no matching armed timer remains) has no
@@ -15857,9 +16504,9 @@ theorem reference_listener_accept_child_path :
     ∃ (listenerHid childHid : HandleId) (key : RequestKey)
       (sBind sAccept sAccepted sChild : IoSeamState),
       IoSeamReachable sChild ∧
-        sBind = (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state ∧
-        (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).admitted = true ∧
-        (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).event =
+        sBind = (referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid).state ∧
+        (referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid).admitted = true ∧
+        (referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid).event =
           .handleRegistered listenerHid (Generation.mk 0) ∧
         IoSeamStep (.handleRegistered listenerHid (Generation.mk 0)) ioSeamInitial sBind ∧
         key.handleId = listenerHid ∧ key.generation = Generation.mk 0 ∧
@@ -15882,21 +16529,36 @@ theorem reference_listener_accept_child_path :
     { handleId := listenerHid, generation := Generation.mk 0,
       requestId := RequestId.mk 1, tokenId := TokenId.mk 0 }
   let sBind : IoSeamState :=
-    (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state
+    (referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid).state
   let sAccept : IoSeamState :=
     (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state
   let sAccepted : IoSeamState :=
     { (sAccept.setRequestTerminal key (.acceptCompleted childHid) true) with
+      reservedChildren := sAccept.reservedChildren.filter (fun c => decide (c ≠ childHid))
       terminalEvents := sAccept.terminalEvents ++ [(key, .acceptCompleted childHid)] }
   let sChild : IoSeamState :=
     { sAccepted with
       handles := sAccepted.handles ++
         [{ id := childHid, generation := Generation.mk 0, phase := .open,
            isListener := false, isStream := false, bound := false }] }
+  have hBindOut : referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid =
+      { state := refBindState ioSeamInitial listenerHid,
+        event := .handleRegistered listenerHid (Generation.mk 0), admitted := true } := by
+    decide
+  have hsBind : sBind = refBindState ioSeamInitial listenerHid := by
+    change (referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid).state = _
+    rw [hBindOut]
+  have hAcceptOut : referenceSeam.listenerAccept 0 sBind 20 listenerHid key =
+      { state := refSubmitState sBind key 1 .listenerAccept,
+        event := .submittedTyped key .listenerAccept 1, admitted := true } := by
+    decide
+  have hsAccept : sAccept = refSubmitState sBind key 1 .listenerAccept := by
+    change (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state = _
+    rw [hAcceptOut]
   have hBindStep : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0))
       ioSeamInitial sBind :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid)
-      (gen := Generation.mk 0) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide)
   have hBindReach : IoSeamReachable sBind :=
     IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0))
       IoSeamReachable.init hBindStep
@@ -15908,43 +16570,25 @@ theorem reference_listener_accept_child_path :
       hBindReach hAcceptStep
   have hComplete : IoSeamStep (.terminal key (.acceptCompleted childHid)) sAccept sAccepted :=
     IoSeamStep.complete (s := sAccept) key (.acceptCompleted childHid)
-      (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        cases hc
+        left
+        intro h hmem hhid
+        rw [hsAccept, hsBind] at hmem
+        simp [refSubmitState, refBindState, ioSeamInitial] at hmem
+        subst hmem
+        exact absurd hhid (by decide))
   have hAcceptedReach : IoSeamReachable sAccepted :=
     IoSeamReachable.step (ev := .terminal key (.acceptCompleted childHid))
       hAcceptReach hComplete
   have hChildStep : IoSeamStep (.handleRegistered childHid (Generation.mk 0))
       sAccepted sChild :=
     IoSeamStep.registerHandle (s := sAccepted) (hid := childHid)
-      (gen := Generation.mk 0) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide)
   have hChildReach : IoSeamReachable sChild :=
     IoSeamReachable.step (ev := .handleRegistered childHid (Generation.mk 0))
       hAcceptedReach hChildStep
-  have hBindOut : referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid =
-      { state := refBindState ioSeamInitial listenerHid,
-        event := .handleRegistered listenerHid (Generation.mk 0), admitted := true } := by
-    unfold referenceSeam
-    dsimp only
-    split
-    · rfl
-    · rename_i hcond
-      exfalso
-      exact hcond (by decide)
-  have hAcceptOut : referenceSeam.listenerAccept 0 sBind 20 listenerHid key =
-      { state := refSubmitState sBind key 1 .listenerAccept,
-        event := .submittedTyped key .listenerAccept 1, admitted := true } := by
-    unfold referenceSeam
-    dsimp only
-    split
-    · rfl
-    · rename_i hcond
-      exfalso
-      exact hcond (by decide)
-  have hsBind : sBind = refBindState ioSeamInitial listenerHid := by
-    change (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state = _
-    rw [hBindOut]
-  have hsAccept : sAccept = refSubmitState sBind key 1 .listenerAccept := by
-    change (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state = _
-    rw [hAcceptOut]
   refine ⟨listenerHid, childHid, key, sBind, sAccept, sAccepted, sChild,
     hChildReach, rfl, rfl, rfl, hBindStep, rfl, rfl, rfl, rfl, rfl, hAcceptStep,
     hComplete, ?_, ?_, by decide, by decide, hChildStep, ?_, ?_⟩
@@ -15987,7 +16631,7 @@ theorem reference_stream_connect_completed_path :
   have hReg : IoSeamStep (.handleRegistered streamHid (Generation.mk 0))
       ioSeamInitial sH :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := streamHid)
-      (gen := Generation.mk 0) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide)
   have hrH : IoSeamReachable sH :=
     IoSeamReachable.step (ev := .handleRegistered streamHid (Generation.mk 0))
       IoSeamReachable.init hReg
@@ -15998,19 +16642,13 @@ theorem reference_stream_connect_completed_path :
     IoSeamReachable.step (ev := .submittedTyped key .streamConnect 1) hrH hSub
   have hDone : IoSeamStep (.terminal key .connectCompleted) sSubmit sDone :=
     IoSeamStep.complete (s := sSubmit) key .connectCompleted
-      (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by intro c hc; cases hc)
   have hrDone : IoSeamReachable sDone :=
     IoSeamReachable.step (ev := .terminal key .connectCompleted) hrSub hDone
   have hSubOut : referenceSeam.streamConnect 0 sH 30 streamHid key =
       { state := refSubmitState sH key 1 .streamConnect,
         event := .submittedTyped key .streamConnect 1, admitted := true } := by
-    unfold referenceSeam
-    dsimp only
-    split
-    · rfl
-    · rename_i hcond
-      exfalso
-      exact hcond (by decide)
+    decide
   have hsSubmit : sSubmit = refSubmitState sH key 1 .streamConnect := by
     change (referenceSeam.streamConnect 0 sH 30 streamHid key).state = _
     rw [hSubOut]
@@ -16069,33 +16707,21 @@ theorem reference_write_suffix_path :
       hrRead hWriteStep
   have hComplete : IoSeamStep (.terminal keyW (.writeCompleted 2 4)) sBoth sWriteDone :=
     IoSeamStep.complete (s := sBoth) keyW (.writeCompleted 2 4)
-      (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by intro c hc; cases hc)
   have hrDone : IoSeamReachable sWriteDone :=
     IoSeamReachable.step (ev := .terminal keyW (.writeCompleted 2 4))
       hrBoth hComplete
   have hReadOut : referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR =
       { state := refSubmitState ioS1 keyR 4 .streamRead,
         event := .submittedTyped keyR .streamRead 4, admitted := true } := by
-    unfold referenceSeam
-    dsimp only
-    split
-    · rfl
-    · rename_i hcond
-      exfalso
-      exact hcond (by decide)
+    decide
   have hsRead : sRead = refSubmitState ioS1 keyR 4 .streamRead := by
     change (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).state = _
     rw [hReadOut]
   have hWriteOut : referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW =
       { state := refSubmitState sRead keyW 4 (.streamWrite 4),
         event := .submittedTyped keyW (.streamWrite 4) 4, admitted := true } := by
-    unfold referenceSeam
-    dsimp only
-    split
-    · rfl
-    · rename_i hcond
-      exfalso
-      exact hcond (by decide)
+    decide
   have hsBoth : sBoth = refSubmitState sRead keyW 4 (.streamWrite 4) := by
     change (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).state = _
     rw [hWriteOut]
@@ -16208,7 +16834,7 @@ theorem reference_cancel_lifecycle_path :
   have hCompleteWin : IoSeamStep (.terminal key (.readCompleted 1 false))
       sCancelReq sCompleteWins :=
     IoSeamStep.complete (s := sCancelReq) key (.readCompleted 1 false)
-      (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by intro c hc; cases hc)
   have hrCompleteWin : IoSeamReachable sCompleteWins :=
     IoSeamReachable.step (ev := .terminal key (.readCompleted 1 false))
       hrCancelReq hCompleteWin
@@ -16238,31 +16864,31 @@ readiness and refuses a stale observation. -/
 theorem reference_readiness_reuse_path :
     ∃ (hid : HandleId) (sReg sObs sWithdraw sClosed sReused : IoSeamState),
       IoSeamReachable sReused ∧
-        sReg = (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).state ∧
-        (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).admitted = true ∧
-        (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).event =
+        sReg = (referenceSeam.readinessRegister 0 ioS1 1 ioKey1).state ∧
+        (referenceSeam.readinessRegister 0 ioS1 1 ioKey1).admitted = true ∧
+        (referenceSeam.readinessRegister 0 ioS1 1 ioKey1).event =
           .readinessRegistered hid ioSampleGen ioSampleTok ∧
         IoSeamStep (.readinessRegistered hid ioSampleGen ioSampleTok) ioS1 sReg ∧
         sObs = { sReg with readinessObservations := sReg.readinessObservations + 1 } ∧
         IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) sReg sObs ∧
         sObs.readiness = sReg.readiness ∧
         ReadinessActive sObs hid ioSampleGen ioSampleTok ∧
-        sWithdraw = (referenceSeam.readinessCancel 0 sObs 0 ioKey1).state ∧
-        (referenceSeam.readinessCancel 0 sObs 0 ioKey1).admitted = true ∧
-        (referenceSeam.readinessCancel 0 sObs 0 ioKey1).event =
+        sWithdraw = (referenceSeam.readinessCancel 0 sObs 1 ioKey1).state ∧
+        (referenceSeam.readinessCancel 0 sObs 1 ioKey1).admitted = true ∧
+        (referenceSeam.readinessCancel 0 sObs 1 ioKey1).event =
           .readinessWithdrawn hid ioSampleGen ioSampleTok ∧
         IoSeamStep (.readinessWithdrawn hid ioSampleGen ioSampleTok) sObs sWithdraw ∧
-        sClosed = (referenceSeam.closeHandle 0 sWithdraw 0 hid).state ∧
-        (referenceSeam.closeHandle 0 sWithdraw 0 hid).admitted = true ∧
-        (referenceSeam.closeHandle 0 sWithdraw 0 hid).event =
+        sClosed = (referenceSeam.closeHandle 0 sWithdraw 1 hid).state ∧
+        (referenceSeam.closeHandle 0 sWithdraw 1 hid).admitted = true ∧
+        (referenceSeam.closeHandle 0 sWithdraw 1 hid).event =
           .handleClosed hid ioSampleGen ∧
         IoSeamStep (.handleClosed hid ioSampleGen) sWithdraw sClosed ∧
         IoSeamStep (.handleReused hid (Generation.mk 1)) sClosed sReused ∧
         (∀ r ∈ sReused.readiness, r.handleId = hid → r.active = false) ∧
         ¬ ReadinessActive sReused hid ioSampleGen ioSampleTok ∧
         ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) sReused u) ∧
-        (referenceSeam.readinessCancel 0 sReused 0 ioKey1).admitted = false ∧
-        (referenceSeam.readinessCancel 0 sReused 0 ioKey1).event = .refused .invalid := by
+        (referenceSeam.readinessCancel 0 sReused 1 ioKey1).admitted = false ∧
+        (referenceSeam.readinessCancel 0 sReused 1 ioKey1).event = .refused .busy := by
   let hid : HandleId := ioSampleHandle
   let sOpen : IoSeamState := ioS1
   let sReg : IoSeamState := refRegState sOpen ioKey1
@@ -16274,7 +16900,7 @@ theorem reference_readiness_reuse_path :
       handles := sClosed.handles.map (fun h =>
         if h.id = hid then { h with generation := Generation.mk 1, phase := .open } else h)
       readiness := (sClosed.invalidateReadinessForHandle hid).readiness }
-  have hRegOut : referenceSeam.readinessRegister 0 sOpen 0 ioKey1 =
+  have hRegOut : referenceSeam.readinessRegister 0 sOpen 1 ioKey1 =
       { state := sReg,
         event := .readinessRegistered hid ioSampleGen ioSampleTok, admitted := true } := by
     decide
@@ -16290,7 +16916,7 @@ theorem reference_readiness_reuse_path :
   have hrObs : IoSeamReachable sObs :=
     IoSeamReachable.step (ev := .readinessObserved hid ioSampleGen ioSampleTok)
       hrReg hObsStep
-  have hWithdrawOut : referenceSeam.readinessCancel 0 sObs 0 ioKey1 =
+  have hWithdrawOut : referenceSeam.readinessCancel 0 sObs 1 ioKey1 =
       { state := sWithdraw,
         event := .readinessWithdrawn hid ioSampleGen ioSampleTok, admitted := true } := by
     decide
@@ -16301,7 +16927,7 @@ theorem reference_readiness_reuse_path :
   have hrWithdraw : IoSeamReachable sWithdraw :=
     IoSeamReachable.step (ev := .readinessWithdrawn hid ioSampleGen ioSampleTok)
       hrObs hWithdrawStep
-  have hCloseOut : referenceSeam.closeHandle 0 sWithdraw 0 hid =
+  have hCloseOut : referenceSeam.closeHandle 0 sWithdraw 1 hid =
       { state := sClosed, event := .handleClosed hid ioSampleGen, admitted := true } := by
     decide
   have hCloseStep : IoSeamStep (.handleClosed hid ioSampleGen) sWithdraw sClosed :=
@@ -16327,8 +16953,8 @@ theorem reference_readiness_reuse_path :
   have hStaleObs : ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok)
       sReused u) :=
     io_stale_readiness_unobservable_after_reuse hReuseStep ioSampleGen ioSampleTok
-  have hStaleCancelOut : referenceSeam.readinessCancel 0 sReused 0 ioKey1 =
-      { state := sReused, event := .refused .invalid, admitted := false } := by
+  have hStaleCancelOut : referenceSeam.readinessCancel 0 sReused 1 ioKey1 =
+      { state := sReused, event := .refused .busy, admitted := false } := by
     decide
   refine ⟨hid, sReg, sObs, sWithdraw, sClosed, sReused, hrReused, rfl, rfl, rfl,
     hRegStep, rfl, hObsStep, rfl, hActiveObs, rfl, rfl, rfl, hWithdrawStep, rfl, rfl,
@@ -16402,7 +17028,7 @@ theorem reference_timer_rearm_path :
         exact hGenNe hgen
   have hStaleCancelOut : referenceSeam.timerCancel 0 sArm1
       { timerId := tid, generation := gen1, tokenId := tokOld } =
-      { state := sArm1, event := .refused .invalid, admitted := false } := by
+      { state := sArm1, event := .refused .busy, admitted := false } := by
     decide
   have hStaleCancel : ¬ (∃ u, IoSeamStep (.timerCancelled tid gen1 tokOld) sArm1 u) := by
     rintro ⟨u, step⟩

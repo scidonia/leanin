@@ -1370,6 +1370,11 @@ run_ll4() {
     writeSuffix referenceSeam wrongRefusalAdapter ioSampleHandle ioSampleGen
     ioSampleTok ioKey1 ioKey2 ioReachableSample ioS1 ioS2 ioS3 ioS4 ioS5 ioS6 ioS7 ioS8 ioS9
     ioS10 ioS11 ioS12 referenceSeam_lawful
+    RefusalTarget RefusalCauseValid IoSeamState.handlePhaseAtGen
+    IoSeamState.handleClosedOrClosingAnyGen IoSeamState.hasDuplicateHandleId
+    IoSeamState.reservedChildren IoSeamState.ChildFreshOrReserved
+    zeroDurationTimerSeam alwaysClosedCancelSeam unreachableSuccessSeam
+    ignoredReadHandleSeam ignoredCancelTokenSeam
     ChannelTrace ChannelSliceAccepted ChannelInv ChannelState.RunnableAttempt channelRun? channelRunStop
     channelSliceGoodOps channelSliceSwappedOps channelSliceStaleNoticeOps
     channelSlicePreunlockOps channelSliceRepeatedBulkOps channelSliceLiveOwnerOps
@@ -1554,7 +1559,17 @@ run_ll4() {
     capability_write_submission_event capability_accept_connect_submission_event
     capability_write_terminal_shape_locked capability_every_outcome_method_agrees
     capability_success_existentials_reachable capability_wrong_refusal_adapter_rejected
-    capability_wrong_event_adapter_rejected io_timer_stale_cancel_refused
+    capability_wrong_event_adapter_rejected
+    capability_timer_arm_due capability_refusal_state_justified
+    capability_zero_duration_timer_seam_rejected
+    capability_always_closed_cancel_seam_rejected
+    capability_unreachable_success_seam_rejected
+    capability_ignored_read_handle_argument_rejected
+    capability_ignored_cancel_token_argument_rejected
+    ioSeam_handles_id_unique ioSeam_no_duplicate_handle_id
+    io_accept_completed_requires_fresh_or_reserved
+    io_accept_completed_listener_self_refused io_accept_reserved_child_witness
+    io_timer_stale_cancel_refused
     io_timer_current_cancel_witness reference_listener_accept_child_path
     reference_stream_connect_completed_path reference_write_suffix_path
     reference_cancel_lifecycle_path reference_readiness_reuse_path
@@ -2180,6 +2195,18 @@ example := @capability_success_existentials_reachable
 example := @capability_wrong_refusal_adapter_rejected
 example := @capability_wrong_event_adapter_rejected
 example := @capability_unrelated_readiness_adapter_rejected
+example := @capability_timer_arm_due
+example := @capability_refusal_state_justified
+example := @capability_zero_duration_timer_seam_rejected
+example := @capability_always_closed_cancel_seam_rejected
+example := @capability_unreachable_success_seam_rejected
+example := @capability_ignored_read_handle_argument_rejected
+example := @capability_ignored_cancel_token_argument_rejected
+example := @ioSeam_handles_id_unique
+example := @ioSeam_no_duplicate_handle_id
+example := @io_accept_completed_requires_fresh_or_reserved
+example := @io_accept_completed_listener_self_refused
+example := @io_accept_reserved_child_witness
 example := @reference_listener_accept_child_path
 example := @reference_stream_connect_completed_path
 example := @reference_write_suffix_path
@@ -2207,7 +2234,7 @@ def rcIoSeamRecord : String :=
   let ack := match s.requests.find? (fun e => e.key = ioKey1) with
     | some e => e.physicalAck
     | none => false
-  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}"
+  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}|duplicateHandleId={s.hasDuplicateHandleId}|reservedChildren={s.reservedChildren.length}"
 
 -- C11 quantified transition properties with positive reachability of their premises.
 example : ClosePhase.rank mailboxInitial.phase ≤ ClosePhase.rank mailboxInitial.close.phase :=
@@ -2775,6 +2802,8 @@ LEAN
   assert_field "$io_seam_rec" readinessActive false
   assert_field "$io_seam_rec" terminalEvents 1
   assert_field "$io_seam_rec" terminalKeysUnique true
+  assert_field "$io_seam_rec" duplicateHandleId false
+  assert_field "$io_seam_rec" reservedChildren 0
   assert_field "$new_evidence_rec" goodCalls 2
   assert_field "$new_evidence_rec" badCalls 2
   assert_field "$new_evidence_rec" reorderedCalls 2
@@ -2784,7 +2813,7 @@ LEAN
   assert_field "$new_evidence_rec" terminalShapes true
   assert_field "$new_evidence_rec" obligationsOpen true
   printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
-  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|done=1\n'
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
 
 
