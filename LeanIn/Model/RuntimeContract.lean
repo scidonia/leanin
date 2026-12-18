@@ -9405,6 +9405,22 @@ def ChannelState.RunnableAttempt (s : ChannelState) (wid : WaiterId) : Prop :=
   | none => true
   | some o => !(s.stoppedOwners.map Prod.fst).contains o
 
+/-- Whether every captured entry of a notice is resolved or retired. A notice that leaves
+`detached` must have every captured attempt discharged individually. -/
+@[expose, reducible] def ChannelState.noticeEntriesDisposed (s : ChannelState) : Prop :=
+  ∀ n ∈ s.notices, n.status ≠ .detached →
+    ∀ dw ∈ n.captured, dw.resolution.isSome = true ∨ dw.retired = true
+
+/-- A live preparing receiver on a non-stopped owner route: freshness authority to receive a
+buffered payload that was published without a parked wait target. -/
+@[expose] def ChannelState.freshAccessBool (s : ChannelState) (wid : WaiterId) : Bool :=
+  s.waiters.any fun w =>
+    decide (w.id = wid ∧ w.phase = .preparing ∧ s.ownerLiveBool w.owner = true)
+
+/-- Single authority predicate for a fresh live receive. -/
+def ChannelState.FreshAccess (s : ChannelState) (wid : WaiterId) : Prop :=
+  s.freshAccessBool wid = true
+
 /-- Captured entries of all currently parked channel receivers. -/
 def capturedOfParkedChannel (ws : List ChannelWaiter) : List DetachedWaiter :=
   ws.filterMap fun w =>
@@ -9432,6 +9448,50 @@ channel's stopped-owner/cleanup records. -/
 @[expose] def ChannelState.entryOutstandingAllows (s : ChannelState) (dw : DetachedWaiter)
     (outcome : ResolutionOutcome) : Bool :=
   (dw.resolution.isNone && !dw.retired) && s.entryAllowsBool dw outcome
+
+/-- Boolean form: every captured entry in the batch is resolved or retired. -/
+def ChannelState.noticeAllDisposed (dws : List DetachedWaiter) : Bool :=
+  dws.all (fun dw => dw.resolution.isSome || dw.retired)
+
+/-- Apply a whole-notice outcome to each still-outstanding captured entry that allows it,
+recording the named cleanup owner; already disposed or disallowed entries stay unchanged. -/
+def ChannelState.resolveNoticeEntries (s : ChannelState) (dws : List DetachedWaiter)
+    (outcome : ResolutionOutcome) (cleanup : Option OwnerId) : List DetachedWaiter :=
+  dws.map fun dw =>
+    if s.entryOutstandingAllows dw outcome then
+      { dw with resolution := some outcome, cleanupOwner := cleanup }
+    else dw
+
+/-- Cleanup precondition for a whole-notice resolution: a strict refusal names the stopped
+owner/cleanup pair for every captured entry the refusal applies to; no other outcome takes a
+cleanup owner. -/
+def ChannelState.resolveNoticeCleanupOk (s : ChannelState) (nid : NoticeId)
+    (outcome : ResolutionOutcome) (cleanup : Option OwnerId) : Prop :=
+  match outcome, cleanup with
+  | .strictRefused, some c =>
+      ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
+        ∀ dw ∈ n.captured,
+          s.entryOutstandingAllows dw .strictRefused = true →
+            ∃ owner, dw.owner = some owner ∧ (owner, c) ∈ s.stoppedOwners
+  | .strictRefused, none => False
+  | _, some _ => False
+  | _, none => True
+
+/-- Decidable mirror of `resolveNoticeCleanupOk` used by the computable transition. -/
+@[expose] def ChannelState.resolveNoticeCleanupBool (s : ChannelState) (nid : NoticeId)
+    (outcome : ResolutionOutcome) (cleanup : Option OwnerId) : Bool :=
+  match outcome, cleanup with
+  | .strictRefused, some c =>
+      s.notices.any fun n =>
+        decide (n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached) &&
+        n.captured.all fun dw =>
+          (!s.entryOutstandingAllows dw .strictRefused ||
+            (match dw.owner with
+             | none => false
+             | some owner => decide ((owner, c) ∈ s.stoppedOwners)))
+  | .strictRefused, none => false
+  | _, some _ => false
+  | _, none => true
 
 @[expose] def ChannelState.resolveEntryFoundBool (s : ChannelState) (nid : NoticeId)
     (wid : WaiterId) (gen : Generation) : Bool :=
@@ -9483,12 +9543,6 @@ channel's stopped-owner/cleanup records. -/
     (match w.owner with
      | none => true
      | some o => decide (o ∉ s.stoppedOwners.map Prod.fst))
-
-/-- Whether every capture of a wake notice with the given identity is resolved or retired. -/
-def resolveOutstandingChannel (s : ChannelState) (dws : List DetachedWaiter)
-    (outcome : ResolutionOutcome) : List DetachedWaiter :=
-  dws.map fun dw =>
-    if s.entryOutstandingAllows dw outcome then { dw with resolution := some outcome } else dw
 
 @[expose] def ChannelState.retireReadyBool (s : ChannelState) (nid : NoticeId) : Bool :=
   s.notices.all fun n =>
@@ -9551,16 +9605,20 @@ inductive ChannelOp where
   detaching a wake notice. -/
   | commitSendNoParked (producer : WaiterId) (pid : PayloadId) (credit : CreditId)
   | resolveNotice (noticeId : NoticeId) (outcome : ResolutionOutcome)
+      (cleanup : Option OwnerId)
   | resolveEntry (noticeId : NoticeId) (wid : WaiterId) (gen : Generation)
       (outcome : ResolutionOutcome) (cleanup : Option OwnerId)
   | retireNotice (noticeId : NoticeId)
   | wakeWaiter (wid : WaiterId)
   | cancelWaiter (wid : WaiterId)
+  | cancelRetireEntry (noticeId : NoticeId) (wid : WaiterId) (gen : Generation)
   | recheckAndRepark (wid : WaiterId) (gen : Generation)
   | settleWaiter (noticeId : NoticeId) (wid : WaiterId) (gen : Generation)
   | closeChannel (noticeId : NoticeId)
   | deliverCloseNotice (noticeId : NoticeId)
+  | registerFreshConsumer (wid : WaiterId) (owner : Option OwnerId) (gen : Generation)
   | takePayload (pid : PayloadId) (wid : WaiterId)
+  | takeFreshPayload (pid : PayloadId) (wid : WaiterId)
   | settleClose
 deriving DecidableEq, Repr
 
@@ -9632,18 +9690,23 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
           retainedCount := s.retainedCount + 1
           pendingCredits := s.pendingCredits ++ [credit] }
   | resolveNotice {s : ChannelState} {nid : NoticeId} {outcome : ResolutionOutcome}
+      {cleanup : Option OwnerId}
       (free : s.thread.holdingNativeLock = false)
       (present : ∃ n ∈ s.notices,
         n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached)
       (allowed : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
         n.status = .detached ∧
-        ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true) :
-      ChannelStep (.resolveNotice nid outcome) s
+        ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true)
+      (cleanupOk : s.resolveNoticeCleanupOk nid outcome cleanup) :
+      ChannelStep (.resolveNotice nid outcome cleanup) s
         { s with
-          notices := s.notices.map
-            (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
-              then { n with status := .delivered outcome, captured := resolveOutstandingChannel s n.captured outcome }
-              else n)
+          notices := s.notices.map fun n =>
+            if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+              let captured' := s.resolveNoticeEntries n.captured outcome cleanup
+              { n with captured := captured',
+                       status := if ChannelState.noticeAllDisposed captured'
+                         then .delivered outcome else .detached }
+            else n
           refusedOwnerWakes :=
             s.refusedOwnerWakes + (match outcome with | .strictRefused => 1 | _ => 0)
           resolutionRoute := s.resolutionRoute ++
@@ -9724,6 +9787,24 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
       (active : ∃ w ∈ s.waiters,
         w.id = wid ∧ (w.phase = .parked ∨ w.phase = .preparing ∨ w.phase = .taken)) :
       ChannelStep (.cancelWaiter wid) s (s.setWaiterPhase wid .cancelled)
+  | cancelRetireEntry {s : ChannelState} {nid : NoticeId} {wid : WaiterId} {gen : Generation}
+      (free : s.thread.holdingNativeLock = false)
+      (found : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
+        ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+          dw.resolution.isNone ∧ dw.retired = false)
+      (cancelled : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled)
+      (uniqueCapture : ∀ n ∈ s.notices, ∀ dw ∈ n.captured,
+        dw.waiterId = wid → dw.generation = gen → dw.resolution.isNone → dw.retired = false →
+          n.noticeId = nid) :
+      ChannelStep (.cancelRetireEntry nid wid gen) s
+        { s with notices := s.notices.map fun n =>
+            if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+              { n with captured := n.captured.map fun dw =>
+                  if dw.waiterId = wid ∧ dw.generation = gen ∧
+                      dw.resolution.isNone ∧ dw.retired = false
+                  then { dw with retired := true, retireCause := some .cancelled }
+                  else dw }
+            else n }
   | recheckAndRepark {s : ChannelState} {wid : WaiterId} {gen : Generation}
       (free : s.thread.holdingNativeLock = false)
       (openPhase : s.phase = .open) (emptyBuffer : s.buffer = [])
@@ -9758,6 +9839,15 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
                waiterIds := s.parkedWaiterIds,
                captured := capturedOfParkedChannel s.waiters,
                status := .detached }] }
+  | registerFreshConsumer {s : ChannelState} {wid : WaiterId} {owner : Option OwnerId}
+      {gen : Generation}
+      (free : s.thread.holdingNativeLock = false) (openPhase : s.phase = .open)
+      (fresh : ∀ w ∈ s.waiters, w.id ≠ wid)
+      (ownerLive : s.ownerLiveBool owner = true) :
+      ChannelStep (.registerFreshConsumer wid owner gen) s
+        { s with waiters := s.waiters ++
+            [{ id := wid, owner := owner, generation := gen, phase := .preparing,
+               policy := .strict }] }
   | deliverCloseNotice {s : ChannelState} {nid : NoticeId}
       (free : s.thread.holdingNativeLock = false)
       (present : ∃ n ∈ s.notices,
@@ -9798,10 +9888,25 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
           consumedCredits := s.consumedCredits ++ s.pendingCredits
           waiters := s.waiters.map
             (fun w => if w.id = wid then { w with phase := .done } else w) }
+  | takeFreshPayload {s : ChannelState} {pid : PayloadId} {wid : WaiterId}
+      (free : s.thread.holdingNativeLock = false)
+      (openOrClosing : s.phase = .open ∨ s.phase = .closing)
+      (inBuffer : pid ∈ s.buffer) (bufferSingleton : s.buffer.length = 1)
+      (creditPending : s.pendingCredits ≠ []) (creditSingleton : s.pendingCredits.length = 1)
+      (freshAuth : s.FreshAccess wid) :
+      ChannelStep (.takeFreshPayload pid wid) s
+        { s with
+          buffer := s.buffer.filter (fun p => decide (p ≠ pid))
+          deliveredPayloads := s.deliveredPayloads ++ [(pid, wid)]
+          pendingCredits := []
+          consumedCredits := s.consumedCredits ++ s.pendingCredits
+          waiters := s.waiters.map fun w =>
+            if w.id = wid then { w with phase := .done } else w }
   | settleClose {s : ChannelState}
       (closing : s.phase = .closing) (empty : s.buffer = [])
       (noPendingCredits : s.pendingCredits = [])
       (noDetached : ∀ n ∈ s.notices, n.status ≠ .detached)
+      (entriesDisposed : s.noticeEntriesDisposed)
       (noPendingWaiter : ∀ w ∈ s.waiters,
         w.phase ≠ .parked ∧ w.phase ≠ .preparing ∧ w.phase ≠ .taken) :
       ChannelStep .settleClose s { s with phase := .closed, closed := true }
@@ -9866,16 +9971,20 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
           retainedCount := s.retainedCount + 1
           pendingCredits := s.pendingCredits ++ [credit] }
       else none
-  | .resolveNotice nid outcome =>
+  | .resolveNotice nid outcome cleanup =>
       if _ : s.thread.holdingNativeLock = false ∧
           (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached) ∧
           (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
-            ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true) then
+            ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true) ∧
+          s.resolveNoticeCleanupBool nid outcome cleanup = true then
         some { s with
-          notices := s.notices.map
-            (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
-              then { n with status := .delivered outcome, captured := resolveOutstandingChannel s n.captured outcome }
-              else n)
+          notices := s.notices.map fun n =>
+            if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+              let captured' := s.resolveNoticeEntries n.captured outcome cleanup
+              { n with captured := captured',
+                       status := if ChannelState.noticeAllDisposed captured'
+                         then .delivered outcome else .detached }
+            else n
           refusedOwnerWakes :=
             s.refusedOwnerWakes + (match outcome with | .strictRefused => 1 | _ => 0)
           resolutionRoute := s.resolutionRoute ++
@@ -9941,6 +10050,24 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
             w.id = wid ∧ (w.phase = .parked ∨ w.phase = .preparing ∨ w.phase = .taken)) then
         some (s.setWaiterPhase wid .cancelled)
       else none
+  | .cancelRetireEntry nid wid gen =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
+            ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+              dw.resolution.isNone ∧ dw.retired = false) ∧
+          (∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled) ∧
+          (∀ n ∈ s.notices, ∀ dw ∈ n.captured,
+            dw.waiterId = wid → dw.generation = gen → dw.resolution.isNone →
+              dw.retired = false → n.noticeId = nid) then
+        some { s with notices := s.notices.map fun n =>
+            if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+              { n with captured := n.captured.map fun dw =>
+                  if dw.waiterId = wid ∧ dw.generation = gen ∧
+                      dw.resolution.isNone ∧ dw.retired = false
+                  then { dw with retired := true, retireCause := some .cancelled }
+                  else dw }
+            else n }
+      else none
   | .recheckAndRepark wid gen =>
       if _ : s.thread.holdingNativeLock = false ∧ s.phase = .open ∧ s.buffer = [] ∧
           s.recheckFoundBool wid gen = true then
@@ -9969,6 +10096,13 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
                waiterIds := s.parkedWaiterIds,
                captured := capturedOfParkedChannel s.waiters,
                status := .detached }] }
+      else none
+  | .registerFreshConsumer wid owner gen =>
+      if _ : s.thread.holdingNativeLock = false ∧ s.phase = .open ∧
+          (∀ w ∈ s.waiters, w.id ≠ wid) ∧ s.ownerLiveBool owner = true then
+        some { s with waiters := s.waiters ++
+            [{ id := wid, owner := owner, generation := gen, phase := .preparing,
+               policy := .strict }] }
       else none
   | .deliverCloseNotice nid =>
       if _ : s.thread.holdingNativeLock = false ∧
@@ -10007,13 +10141,153 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
           waiters := s.waiters.map
             (fun w => if w.id = wid then { w with phase := .done } else w) }
       else none
+  | .takeFreshPayload pid wid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (s.phase = .open ∨ s.phase = .closing) ∧
+          pid ∈ s.buffer ∧ s.buffer.length = 1 ∧
+          s.pendingCredits ≠ [] ∧ s.pendingCredits.length = 1 ∧
+          s.freshAccessBool wid = true then
+        some { s with
+          buffer := s.buffer.filter (fun p => decide (p ≠ pid))
+          deliveredPayloads := s.deliveredPayloads ++ [(pid, wid)]
+          pendingCredits := []
+          consumedCredits := s.consumedCredits ++ s.pendingCredits
+          waiters := s.waiters.map fun w =>
+            if w.id = wid then { w with phase := .done } else w }
+      else none
   | .settleClose =>
       if _ : s.phase = .closing ∧ s.buffer = [] ∧ s.pendingCredits = [] ∧
-          (∀ n ∈ s.notices, n.status ≠ .detached) ∧
+          (∀ n ∈ s.notices, n.status ≠ .detached) ∧ s.noticeEntriesDisposed ∧
           (∀ w ∈ s.waiters,
             w.phase ≠ .parked ∧ w.phase ≠ .preparing ∧ w.phase ≠ .taken) then
         some { s with phase := .closed, closed := true }
       else none
+
+private theorem strictCleanupEntry_iff (allows : Bool) (o : Option OwnerId)
+    (c : OwnerId) (stopped : List (OwnerId × OwnerId)) :
+    (!allows || (match o with
+                 | none => false
+                 | some owner => decide ((owner, c) ∈ stopped))) = true ↔
+      (allows = true → ∃ owner, o = some owner ∧ (owner, c) ∈ stopped) := by
+  cases allows with
+  | false => simp
+  | true =>
+      cases o with
+      | none => simp
+      | some owner => simp [decide_eq_true_eq]
+
+private theorem resolveNoticeCleanupBool_iff {s : ChannelState} {nid : NoticeId}
+    {outcome : ResolutionOutcome} {cleanup : Option OwnerId} :
+    s.resolveNoticeCleanupBool nid outcome cleanup = true ↔
+      s.resolveNoticeCleanupOk nid outcome cleanup := by
+  cases outcome with
+  | accepted =>
+      cases cleanup with
+      | none => simp [ChannelState.resolveNoticeCleanupBool, ChannelState.resolveNoticeCleanupOk]
+      | some c => simp [ChannelState.resolveNoticeCleanupBool, ChannelState.resolveNoticeCleanupOk]
+  | fallback =>
+      cases cleanup with
+      | none => simp [ChannelState.resolveNoticeCleanupBool, ChannelState.resolveNoticeCleanupOk]
+      | some c => simp [ChannelState.resolveNoticeCleanupBool, ChannelState.resolveNoticeCleanupOk]
+  | strictRefused =>
+      cases cleanup with
+      | none => simp [ChannelState.resolveNoticeCleanupBool, ChannelState.resolveNoticeCleanupOk]
+      | some c =>
+          unfold ChannelState.resolveNoticeCleanupBool ChannelState.resolveNoticeCleanupOk
+          rw [List.any_eq_true]
+          constructor
+          · rintro ⟨n, hn, hb⟩
+            rw [Bool.and_eq_true] at hb
+            rcases hb with ⟨hdec, hall⟩
+            have hP : n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached := by
+              simpa using hdec
+            refine ⟨n, hn, hP.1, hP.2.1, hP.2.2, ?_⟩
+            intro dw hdw
+            have hb2 := List.all_eq_true.mp hall dw hdw
+            exact (strictCleanupEntry_iff (s.entryOutstandingAllows dw .strictRefused)
+              dw.owner c s.stoppedOwners).mp hb2
+          · rintro ⟨n, hn, hnt, hnk, hns, hall⟩
+            refine ⟨n, hn, ?_⟩
+            rw [Bool.and_eq_true]
+            refine ⟨?_, ?_⟩
+            · simp [hnt, hnk, hns]
+            · exact List.all_eq_true.mpr (fun dw hdw =>
+                (strictCleanupEntry_iff (s.entryOutstandingAllows dw .strictRefused)
+                  dw.owner c s.stoppedOwners).mpr (hall dw hdw))
+
+private theorem captured_all_disposed_iff {dws : List DetachedWaiter} :
+    dws.all (fun dw => dw.resolution.isSome || dw.retired) = true ↔
+      ∀ dw ∈ dws, dw.resolution.isSome = true ∨ dw.retired = true := by
+  rw [List.all_eq_true]
+  constructor
+  · intro h dw hdw
+    simpa [Bool.or_eq_true] using h dw hdw
+  · intro h dw hdw
+    simpa [Bool.or_eq_true] using h dw hdw
+
+private theorem retireDetachedEntries_disposed {dws : List DetachedWaiter}
+    {cause : RetireCause} :
+    ∀ dw ∈ retireDetachedEntries dws cause,
+      dw.resolution.isSome = true ∨ dw.retired = true := by
+  intro dw hdw
+  unfold retireDetachedEntries at hdw
+  rw [List.mem_map] at hdw
+  rcases hdw with ⟨dw0, hdw0, rfl⟩
+  by_cases h : dw0.resolution.isNone
+  · simp [h]
+  · have hsome : dw0.resolution.isSome = true := by
+      cases hres : dw0.resolution with
+      | none => exact absurd (by rw [hres]; rfl) h
+      | some _ => simp
+    simp [h, hsome]
+
+private theorem noticeEntriesDisposed_append {l : List ChannelNotice} {n : ChannelNotice}
+    (h : ∀ m ∈ l, m.status ≠ .detached →
+      ∀ dw ∈ m.captured, dw.resolution.isSome = true ∨ dw.retired = true)
+    (hnd : n.status = .detached) :
+    ∀ m ∈ l ++ [n], m.status ≠ .detached →
+      ∀ dw ∈ m.captured, dw.resolution.isSome = true ∨ dw.retired = true := by
+  intro m hm hmn dw hdw
+  rcases List.mem_append.mp hm with hml | hmn'
+  · exact h m hml hmn dw hdw
+  · simp at hmn'
+    subst hmn'
+    exact absurd hnd hmn
+
+private theorem noticeEntriesDisposed_of_notices_eq {s t : ChannelState}
+    (h : s.noticeEntriesDisposed) (hn : t.notices = s.notices) :
+    t.noticeEntriesDisposed := by
+  intro n hm hnd
+  rw [hn] at hm
+  exact h n hm hnd
+
+private theorem find?_map_of_nodup_ids (f : ChannelNotice → ChannelNotice)
+    (hf : ∀ n, (f n).noticeId = n.noticeId)
+    {l : List ChannelNotice} (hnd : (l.map ChannelNotice.noticeId).Nodup)
+    {n : ChannelNotice} (hn : n ∈ l) :
+    (l.map f).find? (fun m => m.noticeId = n.noticeId) = some (f n) := by
+  induction l with
+  | nil => cases hn
+  | cons x xs ih =>
+      rw [List.map_cons, List.nodup_cons] at hnd
+      rcases hnd with ⟨hnot, hrest⟩
+      rw [List.mem_cons] at hn
+      simp only [List.map_cons]
+      rw [List.find?_cons]
+      rcases hn with rfl | hx
+      · have hdec : decide ((f n).noticeId = n.noticeId) = true := by
+          rw [hf n]
+          simp
+        rw [hdec]
+      · have hxne : (f x).noticeId ≠ n.noticeId := by
+          intro heq
+          rw [hf x] at heq
+          apply hnot
+          exact List.mem_map.mpr ⟨n, hx, heq.symm⟩
+        have hdec : decide ((f x).noticeId = n.noticeId) = false := by
+          simp [hxne]
+        rw [hdec]
+        exact ih hrest hx
 
 theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
     (h : channelApply? op s = some t) : ChannelStep op s t := by
@@ -10068,19 +10342,21 @@ theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
         exact ChannelStep.commitSendNoParked hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
           hg.2.2.2.2.1 hg.2.2.2.2.2.1 hg.2.2.2.2.2.2
       · cases h
-  | resolveNotice nid outcome =>
+  | resolveNotice nid outcome cleanup =>
       simp only [channelApply?] at h
       split at h
       · rename_i hg
         injection h with ht
         subst ht
+        have hcleanup : s.resolveNoticeCleanupOk nid outcome cleanup :=
+          resolveNoticeCleanupBool_iff.mp hg.2.2.2
         cases outcome with
         | strictRefused =>
-            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2.1 hcleanup
         | accepted =>
-            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2.1 hcleanup
         | fallback =>
-            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2.1 hcleanup
       · cases h
   | resolveEntry nid wid gen outcome cleanup =>
       simp only [channelApply?] at h
@@ -10172,6 +10448,14 @@ theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
         subst ht
         exact ChannelStep.cancelWaiter hg.1 hg.2
       · cases h
+  | cancelRetireEntry nid wid gen =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.cancelRetireEntry hg.1 hg.2.1 hg.2.2.1 hg.2.2.2
+      · cases h
   | recheckAndRepark wid gen =>
       simp only [channelApply?] at h
       split at h
@@ -10214,6 +10498,14 @@ theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
         subst ht
         exact ChannelStep.deliverCloseNotice hg.1 hg.2
       · cases h
+  | registerFreshConsumer wid owner gen =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.registerFreshConsumer hg.1 hg.2.1 hg.2.2.1 hg.2.2.2
+      · cases h
   | takePayload pid wid =>
       simp only [channelApply?] at h
       split at h
@@ -10223,13 +10515,23 @@ theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
         exact ChannelStep.takePayload hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
           hg.2.2.2.2.1 hg.2.2.2.2.2.1 hg.2.2.2.2.2.2.1 hg.2.2.2.2.2.2.2
       · cases h
+  | takeFreshPayload pid wid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.takeFreshPayload hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
+          hg.2.2.2.2.1 hg.2.2.2.2.2.1 hg.2.2.2.2.2.2
+      · cases h
   | settleClose =>
       simp only [channelApply?] at h
       split at h
       · rename_i hg
         injection h with ht
         subst ht
-        exact ChannelStep.settleClose hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1 hg.2.2.2.2
+        exact ChannelStep.settleClose hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
+          hg.2.2.2.2.1 hg.2.2.2.2.2
       · cases h
 
 theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
@@ -10257,9 +10559,11 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
       simp only [channelApply?]
       rw [dif_pos ⟨openPhase, capacityOne, space, locked, freshPayload, freshCredit,
         noneParked⟩] <;> rfl <;> rfl
-  | @resolveNotice s nid outcome free present allowed =>
+  | @resolveNotice s nid outcome cleanup free present allowed cleanupOk =>
       simp only [channelApply?]
-      rw [dif_pos ⟨free, present, allowed⟩]
+      have hcb : s.resolveNoticeCleanupBool nid outcome cleanup = true :=
+        resolveNoticeCleanupBool_iff.mpr cleanupOk
+      rw [dif_pos ⟨free, present, allowed, hcb⟩]
       cases outcome <;> rfl
   | @resolveEntry s nid wid gen outcome cleanup free found allowed cleanupOk =>
       simp only [channelApply?]
@@ -10321,6 +10625,9 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
   | @cancelWaiter s wid free active =>
       simp only [channelApply?]
       rw [dif_pos ⟨free, active⟩] <;> rfl
+  | @cancelRetireEntry s nid wid gen free found cancelled uniqueCapture =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, found, cancelled, uniqueCapture⟩] <;> rfl
   | @recheckAndRepark s wid gen free openPhase emptyBuffer found =>
       simp only [channelApply?]
       have hf : s.recheckFoundBool wid gen = true := by
@@ -10340,6 +10647,9 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
   | @closeChannel s nid openPhase free freshNotice =>
       simp only [channelApply?]
       rw [dif_pos ⟨openPhase, free, freshNotice⟩] <;> rfl
+  | @registerFreshConsumer s wid owner gen free openPhase fresh ownerLive =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, openPhase, fresh, ownerLive⟩] <;> rfl
   | @deliverCloseNotice s nid free present =>
       simp only [channelApply?]
       rw [dif_pos ⟨free, present⟩] <;> rfl
@@ -10348,9 +10658,15 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
       simp only [channelApply?]
       rw [dif_pos ⟨free, openOrClosing, inBuffer, bufferSingleton, takenWaiter,
         creditPending, creditSingleton, authority⟩] <;> rfl <;> rfl
-  | @settleClose s closing empty noPendingCredits noDetached noPendingWaiter =>
+  | @takeFreshPayload s pid wid free openOrClosing inBuffer bufferSingleton creditPending
+      creditSingleton freshAuth =>
       simp only [channelApply?]
-      rw [dif_pos ⟨closing, empty, noPendingCredits, noDetached, noPendingWaiter⟩] <;> rfl
+      rw [dif_pos ⟨free, openOrClosing, inBuffer, bufferSingleton, creditPending,
+        creditSingleton, freshAuth⟩] <;> rfl
+  | @settleClose s closing empty noPendingCredits noDetached entriesDisposed noPendingWaiter =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨closing, empty, noPendingCredits, noDetached, entriesDisposed,
+        noPendingWaiter⟩] <;> rfl
 
 inductive ChannelReachable : ChannelState → Prop where
   | init : ChannelReachable channelInitial
@@ -10370,21 +10686,25 @@ structure ChannelInv (s : ChannelState) : Prop where
   retained_count_eq : s.retainedCount = s.committedPayloads.length
   credit_conservation :
     s.pendingCredits.length + s.consumedCredits.length = s.committedPayloads.length
+  notice_entries_disposed : s.noticeEntriesDisposed
 
 theorem channelInitial_inv : ChannelInv channelInitial := by
-  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, ?_⟩
+  intro n hn
+  simp [channelInitial] at hn
 
-private theorem channel_unchanged_lists_inv {s t : ChannelState} (h : ChannelInv s)
+private theorem channel_lists_inv_of_notice {s t : ChannelState} (h : ChannelInv s)
     (hc : t.committedPayloads = s.committedPayloads)
     (hp : t.pendingCredits = s.pendingCredits)
     (hu : t.consumedCredits = s.consumedCredits)
     (hb : t.buffer = s.buffer)
     (hd : t.deliveredPayloads = s.deliveredPayloads)
-    (hr : t.retainedCount = s.retainedCount) : ChannelInv t := by
+    (hr : t.retainedCount = s.retainedCount)
+    (hnotice : t.noticeEntriesDisposed) : ChannelInv t := by
   have hc' : t.committedPayloads.Nodup := hc ▸ h.committed_nodup
   have hp' : t.pendingCredits.Nodup := hp ▸ h.pending_nodup
   have hu' : t.consumedCredits.Nodup := hu ▸ h.consumed_nodup
-  refine ⟨hc', hp', hu', ?_, ?_, ?_, ?_⟩
+  refine ⟨hc', hp', hu', ?_, ?_, ?_, ?_, hnotice⟩
   · intro c hcm
     rw [hp] at hcm
     rw [hu]
@@ -10396,15 +10716,26 @@ private theorem channel_unchanged_lists_inv {s t : ChannelState} (h : ChannelInv
   · rw [hp, hu, hc]
     exact h.credit_conservation
 
+private theorem channel_unchanged_lists_inv {s t : ChannelState} (h : ChannelInv s)
+    (hc : t.committedPayloads = s.committedPayloads)
+    (hp : t.pendingCredits = s.pendingCredits)
+    (hu : t.consumedCredits = s.consumedCredits)
+    (hb : t.buffer = s.buffer)
+    (hd : t.deliveredPayloads = s.deliveredPayloads)
+    (hr : t.retainedCount = s.retainedCount)
+    (hn : t.notices = s.notices) : ChannelInv t :=
+  channel_lists_inv_of_notice h hc hp hu hb hd hr
+    (noticeEntriesDisposed_of_notices_eq h.notice_entries_disposed hn)
+
 theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
     (st : ChannelStep op s t) (hinv : ChannelInv s) : ChannelInv t := by
   cases st with
-  | registerReceiver _ _ _ _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | stopOwner _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | enterLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | exitLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | registerReceiver _ _ _ _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
+  | stopOwner _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
+  | enterLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
+  | exitLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
   | @commitSend _ _ pid credit _ _ _ _ _ _ _ freshPayload freshCredit _ _ =>
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · have hnd : (s.committedPayloads ++ [pid]).Nodup := by
           rw [List.nodup_append]
           refine ⟨hinv.committed_nodup, by simp, ?_⟩
@@ -10440,8 +10771,15 @@ theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
       · have hc := hinv.credit_conservation
         simp only [List.length_append, List.length_singleton]
         omega
+      · unfold ChannelState.noticeEntriesDisposed
+        intro m hm hmn dw hdw
+        rcases List.mem_append.mp hm with hml | hmn'
+        · exact hinv.notice_entries_disposed m hml hmn dw hdw
+        · simp at hmn'
+          subst hmn'
+          exact absurd rfl hmn
   | @commitSendNoParked _ _ pid credit _ _ _ _ freshPayload freshCredit _ =>
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · have hnd : (s.committedPayloads ++ [pid]).Nodup := by
           rw [List.nodup_append]
           refine ⟨hinv.committed_nodup, by simp, ?_⟩
@@ -10477,24 +10815,101 @@ theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
       · have hc := hinv.credit_conservation
         simp only [List.length_append, List.length_singleton]
         omega
-  | resolveNotice _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | resolveEntry _ _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | retireNotice _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      · unfold ChannelState.noticeEntriesDisposed
+        intro m hm hmn dw hdw
+        exact hinv.notice_entries_disposed m hm hmn dw hdw
+  | @resolveNotice s nid outcome cleanup free present allowed cleanupOk =>
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro n' hn' hnd
+      rw [List.mem_map] at hn'
+      rcases hn' with ⟨n0, hn0, rfl⟩
+      by_cases hcond : n0.noticeId = nid ∧ n0.kind = .wake ∧ n0.status = .detached
+      · rcases hcond with ⟨hnt, hnk, hns⟩
+        rw [if_pos ⟨hnt, hnk, hns⟩] at hnd ⊢
+        intro dw hdw
+        have hdisp : ChannelState.noticeAllDisposed
+              (s.resolveNoticeEntries n0.captured outcome cleanup) = true := by
+          by_cases hb : ChannelState.noticeAllDisposed
+              (s.resolveNoticeEntries n0.captured outcome cleanup) = true
+          · exact hb
+          · exfalso
+            apply hnd
+            simp [hb]
+        exact captured_all_disposed_iff.mp hdisp dw hdw
+      · rw [if_neg hcond] at hnd ⊢
+        exact hinv.notice_entries_disposed n0 hn0 hnd
+  | @resolveEntry s nid wid gen outcome cleanup free found allowed cleanupOk =>
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro n' hn' hnd
+      rw [List.mem_map] at hn'
+      rcases hn' with ⟨n0, hn0, rfl⟩
+      by_cases hcond : n0.noticeId = nid ∧ n0.kind = .wake ∧ n0.status = .detached
+      · rcases hcond with ⟨hnt, hnk, hns⟩
+        rw [if_pos ⟨hnt, hnk, hns⟩] at hnd ⊢
+        exact absurd hns (by simpa using hnd)
+      · rw [if_neg hcond] at hnd ⊢
+        exact hinv.notice_entries_disposed n0 hn0 hnd
+  | @retireNotice s nid free present resolved =>
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro n' hn' hnd
+      rw [List.mem_map] at hn'
+      rcases hn' with ⟨n0, hn0, rfl⟩
+      by_cases hcond : n0.noticeId = nid ∧ n0.kind = .wake ∧ n0.status = .detached
+      · rcases hcond with ⟨hnt, hnk, hns⟩
+        rw [if_pos ⟨hnt, hnk, hns⟩] at hnd ⊢
+        intro dw hdw
+        have hall := List.all_eq_true.mp resolved n0 hn0
+        simp [hnt, hnk, hns] at hall
+        exact hall dw hdw
+      · rw [if_neg hcond] at hnd ⊢
+        exact hinv.notice_entries_disposed n0 hn0 hnd
   | wakeWaiter _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
   | cancelWaiter _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
+  | @cancelRetireEntry s nid wid gen free found cancelled uniqueCapture =>
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro n' hn' hnd
+      rw [List.mem_map] at hn'
+      rcases hn' with ⟨n0, hn0, rfl⟩
+      by_cases hcond : n0.noticeId = nid ∧ n0.kind = .wake ∧ n0.status = .detached
+      · rcases hcond with ⟨hnt, hnk, hns⟩
+        rw [if_pos ⟨hnt, hnk, hns⟩] at hnd ⊢
+        exact absurd hns (by simpa using hnd)
+      · rw [if_neg hcond] at hnd ⊢
+        exact hinv.notice_entries_disposed n0 hn0 hnd
   | recheckAndRepark _ _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
   | settleWaiter _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
   | closeChannel _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
-  | deliverCloseNotice _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro m hm hmn dw hdw
+      rcases List.mem_append.mp hm with hml | hmn'
+      · exact hinv.notice_entries_disposed m hml hmn dw hdw
+      · simp at hmn'
+        subst hmn'
+        exact absurd rfl hmn
+  | @registerFreshConsumer s wid owner gen free openPhase fresh ownerLive =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
+  | @deliverCloseNotice s nid free present =>
+      refine channel_lists_inv_of_notice hinv rfl rfl rfl rfl rfl rfl ?_
+      unfold ChannelState.noticeEntriesDisposed
+      intro n' hn' hnd
+      rw [List.mem_map] at hn'
+      rcases hn' with ⟨n0, hn0, rfl⟩
+      by_cases hcond : n0.noticeId = nid ∧ n0.kind = .close ∧ n0.status = .detached
+      · rcases hcond with ⟨hnt, hnk, hns⟩
+        rw [if_pos ⟨hnt, hnk, hns⟩] at hnd ⊢
+        intro dw hdw
+        exact retireDetachedEntries_disposed dw hdw
+      · rw [if_neg hcond] at hnd ⊢
+        exact hinv.notice_entries_disposed n0 hn0 hnd
   | @takePayload _ pid wid _ _ inBuffer bufferSingleton _ _ creditSingleton _ =>
       have hbuf : s.buffer = [pid] := by
         cases hb : s.buffer with
@@ -10506,7 +10921,7 @@ theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
                 have hx : x = pid := inBuffer.symm
                 simp [hb, hx]
             | cons y ys => simp [hb] at bufferSingleton
-      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · simpa using hinv.committed_nodup
       · simp
       · have hnd : (s.consumedCredits ++ s.pendingCredits).Nodup := by
@@ -10531,8 +10946,50 @@ theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
         have hp1 : s.pendingCredits.length = 1 := creditSingleton
         simp only [List.length_append, List.length_nil, hp1]
         omega
-  | settleClose _ _ _ _ _ =>
-      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+      · unfold ChannelState.noticeEntriesDisposed
+        intro m hm hmn dw hdw
+        exact hinv.notice_entries_disposed m hm hmn dw hdw
+  | @takeFreshPayload _ pid wid _ _ inBuffer bufferSingleton _ creditSingleton _ =>
+      have hbuf : s.buffer = [pid] := by
+        cases hb : s.buffer with
+        | nil => simp [hb] at inBuffer
+        | cons x rest =>
+            cases rest with
+            | nil =>
+                simp [hb] at inBuffer
+                have hx : x = pid := inBuffer.symm
+                simp [hb, hx]
+            | cons y ys => simp [hb] at bufferSingleton
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · simpa using hinv.committed_nodup
+      · simp
+      · have hnd : (s.consumedCredits ++ s.pendingCredits).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.consumed_nodup, hinv.pending_nodup, ?_⟩
+          intro x hx y hy
+          intro hxy
+          subst hxy
+          exact hinv.pending_consumed_disjoint x hy hx
+        simpa using hnd
+      · simp
+      · have hperm := hinv.buffer_delivered_partition
+        rw [hbuf] at hperm
+        have hstep : s.committedPayloads.Perm
+            (s.deliveredPayloads.map Prod.fst ++ [pid]) := by
+          refine List.Perm.trans hperm ?_
+          exact List.perm_append_comm (l₁ := [pid])
+            (l₂ := s.deliveredPayloads.map Prod.fst)
+        simpa [hbuf] using hstep
+      · simpa using hinv.retained_count_eq
+      · have hlen := hinv.credit_conservation
+        have hp1 : s.pendingCredits.length = 1 := creditSingleton
+        simp only [List.length_append, List.length_nil, hp1]
+        omega
+      · unfold ChannelState.noticeEntriesDisposed
+        intro m hm hmn dw hdw
+        exact hinv.notice_entries_disposed m hm hmn dw hdw
+  | settleClose _ _ _ _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl rfl
 
 theorem channel_reachable_inv {s : ChannelState} (h : ChannelReachable s) : ChannelInv s := by
   induction h with
@@ -10606,8 +11063,8 @@ theorem channel_commit_then_register_refused {s t : ChannelState} {producer : Wa
           simp at bufferEmpty
 
 theorem channel_resolve_notice_records_newly_resolved_once {s t : ChannelState}
-    {nid : NoticeId} {outcome : ResolutionOutcome}
-    (h : ChannelStep (.resolveNotice nid outcome) s t) :
+    {nid : NoticeId} {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
+    (h : ChannelStep (.resolveNotice nid outcome cleanup) s t) :
     ∀ n ∈ s.notices, n.noticeId = nid → n.kind = .wake → n.status = .detached →
       ∀ dw ∈ n.captured,
         s.entryOutstandingAllows dw outcome = true →
@@ -10616,7 +11073,7 @@ theorem channel_resolve_notice_records_newly_resolved_once {s t : ChannelState}
               (dw.owner, outcome) ∈ suffix := by
   intro n hn hnt hkind hstat dw hdw hallow
   cases h with
-  | resolveNotice _ present allowed =>
+  | resolveNotice _ present allowed _ =>
       refine ⟨s.notices.flatMap (fun m =>
         if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
           m.captured.filterMap (fun d =>
@@ -10704,12 +11161,12 @@ theorem channel_commit_under_lock_no_resolution {s t : ChannelState} {producer :
 
 /-- Resolving a detached notice requires the native lock to be released. -/
 theorem channel_resolve_requires_unlock {s t : ChannelState} {nid : NoticeId}
-    {outcome : ResolutionOutcome}
+    {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
     (held : s.thread.holdingNativeLock = true) :
-    ¬ ChannelStep (.resolveNotice nid outcome) s t := by
+    ¬ ChannelStep (.resolveNotice nid outcome cleanup) s t := by
   intro h
   cases h with
-  | resolveNotice free _ _ => rw [held] at free; cases free
+  | resolveNotice free _ _ _ => rw [held] at free; cases free
 
 /-- Waiter wake, entry resolution, notice retirement, close delivery and settle also require
 the native lock released. -/
@@ -10731,12 +11188,13 @@ theorem channel_resolutions_require_unlock {s : ChannelState}
 /-- A strict-refused owner notice resolution never rolls back the committed send: buffer,
 committed payloads and delivered payloads are unchanged, while the refusal is recorded once. -/
 theorem channel_refusal_preserves_commit {s t : ChannelState} {nid : NoticeId}
-    (h : ChannelStep (.resolveNotice nid .strictRefused) s t) :
+    {cleanup : Option OwnerId}
+    (h : ChannelStep (.resolveNotice nid .strictRefused cleanup) s t) :
     t.buffer = s.buffer ∧ t.committedPayloads = s.committedPayloads ∧
       t.deliveredPayloads = s.deliveredPayloads ∧
       t.refusedOwnerWakes = s.refusedOwnerWakes + 1 := by
   cases h with
-  | resolveNotice _ _ _ => exact ⟨rfl, rfl, rfl, rfl⟩
+  | resolveNotice _ _ _ _ => exact ⟨rfl, rfl, rfl, rfl⟩
 
 /-- Close preserves committed, delivered and pending-credit state; it only closes admission,
 detaches parked receivers in a close notice and marks the phase closing. -/
@@ -10831,23 +11289,23 @@ theorem channel_repark_requires_empty_recheck {s t : ChannelState} {wid : Waiter
 /-- A notice resolves its captured entries individually, so a batch with a stopped strict owner
 and a live owner can record distinct outcomes; the whole-notice single outcome is refused. -/
 theorem channel_notice_requires_outstanding_allowed {s t : ChannelState} {nid : NoticeId}
-    {outcome : ResolutionOutcome}
-    (h : ChannelStep (.resolveNotice nid outcome) s t) :
+    {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
+    (h : ChannelStep (.resolveNotice nid outcome cleanup) s t) :
     ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
       ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true := by
   cases h with
-  | resolveNotice _ _ allowed => exact allowed
+  | resolveNotice _ _ allowed _ => exact allowed
 
 /-- Terminal settlement requires no buffered payload or pending credit, no unresolved notice and
 no pending waiter. -/
 theorem channel_settle_close_clean {s t : ChannelState} (h : ChannelStep .settleClose s t) :
-    s.buffer = [] ∧ s.pendingCredits = [] ∧
+    s.buffer = [] ∧ s.pendingCredits = [] ∧ s.noticeEntriesDisposed ∧
       (∀ n ∈ s.notices, n.status ≠ .detached) ∧
       (∀ w ∈ s.waiters, w.phase = .done ∨ w.phase = .cancelled ∨ w.phase = .closed) ∧
       t.phase = .closed ∧ t.closed = true := by
   cases h with
-  | settleClose closing empty noCredits noDetached noPendingWaiter =>
-      refine ⟨empty, noCredits, ?_, ?_, rfl, rfl⟩
+  | settleClose closing empty noCredits noDetached entriesDisposed noPendingWaiter =>
+      refine ⟨empty, noCredits, entriesDisposed, ?_, ?_, rfl, rfl⟩
       · intro n hn hdet
         have := noDetached n hn
         exact this hdet
@@ -10860,6 +11318,192 @@ theorem channel_settle_close_clean {s t : ChannelState} (h : ChannelStep .settle
         | cancelled => exact Or.inr (Or.inl rfl)
         | closed => exact Or.inr (Or.inr rfl)
         | done => exact Or.inl rfl
+
+/-- Any notice that is no longer detached has every captured attempt resolved or retired. -/
+theorem channel_notice_non_detached_disposition {s : ChannelState}
+    (h : ChannelInv s) {n : ChannelNotice} (hn : n ∈ s.notices)
+    (hnd : n.status ≠ .detached) :
+    ∀ dw ∈ n.captured, dw.resolution.isSome = true ∨ dw.retired = true :=
+  h.notice_entries_disposed n hn hnd
+
+/-- Resolving a detached notice applies the outcome to every outstanding captured entry and
+only leaves `detached` when every captured entry is resolved or retired; a partially resolved
+notice stays detached. -/
+theorem channel_resolve_notice_partial_stays_detached {s t : ChannelState}
+    {nid : NoticeId} {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
+    (h : ChannelStep (.resolveNotice nid outcome cleanup) s t)
+    (huniq : (s.notices.map ChannelNotice.noticeId).Nodup) :
+    ∀ n ∈ s.notices, n.noticeId = nid → n.kind = .wake → n.status = .detached →
+      let n' := (t.notices.find? (fun m => m.noticeId = nid)).getD n
+      (n'.captured.all (fun dw => dw.resolution.isSome || dw.retired) = false →
+        n'.status = .detached) ∧
+      (n'.captured.all (fun dw => dw.resolution.isSome || dw.retired) = true →
+        n'.status = .delivered outcome) := by
+  cases h with
+  | @resolveNotice s nid outcome cleanup free present allowed cleanupOk =>
+      intro n hn hnt hkind hstat
+      let f : ChannelNotice → ChannelNotice := fun m =>
+        if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+          let captured' := s.resolveNoticeEntries m.captured outcome cleanup
+          { m with captured := captured',
+                   status := if ChannelState.noticeAllDisposed captured'
+                     then .delivered outcome else .detached }
+        else m
+      have hf : ∀ m, (f m).noticeId = m.noticeId := by
+        intro m
+        unfold f
+        by_cases hm : m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached
+        · rw [if_pos hm]
+        · rw [if_neg hm]
+      have hfind2 : (s.notices.map fun m =>
+            if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+              let captured' := s.resolveNoticeEntries m.captured outcome cleanup
+              { m with captured := captured',
+                       status := if ChannelState.noticeAllDisposed captured'
+                         then .delivered outcome else .detached }
+            else m).find? (fun m => m.noticeId = nid) = some (f n) := by
+        have hmap : (fun m : ChannelNotice =>
+            if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+              let captured' := s.resolveNoticeEntries m.captured outcome cleanup
+              { m with captured := captured',
+                       status := if ChannelState.noticeAllDisposed captured'
+                         then .delivered outcome else .detached }
+            else m) = f := rfl
+        rw [hmap]
+        simpa [hnt] using find?_map_of_nodup_ids f hf huniq hn
+      have hprop : ((f n).captured.all (fun dw => dw.resolution.isSome || dw.retired) = false →
+          (f n).status = .detached) ∧
+          ((f n).captured.all (fun dw => dw.resolution.isSome || dw.retired) = true →
+          (f n).status = .delivered outcome) := by
+        unfold f
+        rw [if_pos ⟨hnt, hkind, hstat⟩]
+        dsimp only
+        by_cases hb : (s.resolveNoticeEntries n.captured outcome cleanup).all
+            (fun dw => dw.resolution.isSome || dw.retired) = true
+        · simp [ChannelState.noticeAllDisposed, hb]
+        · have hbf : (s.resolveNoticeEntries n.captured outcome cleanup).all
+              (fun dw => dw.resolution.isSome || dw.retired) = false := by
+            cases hv : (s.resolveNoticeEntries n.captured outcome cleanup).all
+                (fun dw => dw.resolution.isSome || dw.retired) <;> simp_all
+          simp [ChannelState.noticeAllDisposed, hbf]
+      dsimp only
+      rw [hfind2]
+      exact hprop
+
+/-- A whole-notice resolution carries its cleanup precondition. -/
+theorem channel_resolve_notice_requires_cleanup {s t : ChannelState}
+    {nid : NoticeId} {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
+    (h : ChannelStep (.resolveNotice nid outcome cleanup) s t) :
+    s.resolveNoticeCleanupOk nid outcome cleanup := by
+  cases h with
+  | resolveNotice _ _ _ cleanupOk => exact cleanupOk
+
+/-- Explicit cancellation retirement retires the exact captured entry, recording the
+cancelled cause and keeping its resolution absent. -/
+theorem channel_cancel_retire_exact_entry {s t : ChannelState}
+    {nid : NoticeId} {wid : WaiterId} {gen : Generation}
+    (h : ChannelStep (.cancelRetireEntry nid wid gen) s t)
+    (huniq : (s.notices.map ChannelNotice.noticeId).Nodup) :
+    ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
+      ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+        dw.resolution.isNone ∧ dw.retired = false ∧
+        ∃ dw' ∈ (match t.notices.find? (fun m => m.noticeId = nid) with
+                 | some m => m.captured | none => []),
+          dw'.waiterId = wid ∧ dw'.generation = gen ∧ dw'.retired = true ∧
+            dw'.resolution = none ∧ dw'.retireCause = some .cancelled := by
+  cases h with
+  | @cancelRetireEntry s nid wid gen free found cancelled uniqueCapture =>
+      rcases found with ⟨n, hn, hnt, hnk, hns, dw, hdw, hwid, hgen, hnone, hret⟩
+      refine ⟨n, hn, hnt, hnk, hns, dw, hdw, hwid, hgen, hnone, hret, ?_⟩
+      let f : ChannelNotice → ChannelNotice := fun m =>
+        if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+          { m with captured := m.captured.map fun dw =>
+              if dw.waiterId = wid ∧ dw.generation = gen ∧
+                  dw.resolution.isNone ∧ dw.retired = false
+              then { dw with retired := true, retireCause := some .cancelled }
+              else dw }
+        else m
+      have hf : ∀ m, (f m).noticeId = m.noticeId := by
+        intro m
+        unfold f
+        by_cases hm : m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached
+        · rw [if_pos hm]
+        · rw [if_neg hm]
+      have hfind2 : (s.notices.map fun m =>
+            if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+              { m with captured := m.captured.map fun dw =>
+                  if dw.waiterId = wid ∧ dw.generation = gen ∧
+                      dw.resolution.isNone ∧ dw.retired = false
+                  then { dw with retired := true, retireCause := some .cancelled }
+                  else dw }
+            else m).find? (fun m => m.noticeId = nid) = some (f n) := by
+        have hmap : (fun m : ChannelNotice =>
+            if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+              { m with captured := m.captured.map fun dw =>
+                  if dw.waiterId = wid ∧ dw.generation = gen ∧
+                      dw.resolution.isNone ∧ dw.retired = false
+                  then { dw with retired := true, retireCause := some .cancelled }
+                  else dw }
+            else m) = f := rfl
+        rw [hmap]
+        simpa [hnt] using find?_map_of_nodup_ids f hf huniq hn
+      have hresnone : dw.resolution = none := by
+        cases hr : dw.resolution with
+        | none => rfl
+        | some out =>
+            rw [hr] at hnone
+            simp [Option.isNone] at hnone
+      dsimp only
+      rw [hfind2]
+      refine ⟨{ dw with retired := true, retireCause := some .cancelled },
+        ?_, hwid, hgen, rfl, hresnone, rfl⟩
+      unfold f
+      rw [if_pos ⟨hnt, hnk, hns⟩]
+      dsimp only
+      exact List.mem_map.mpr ⟨dw, hdw, by rw [if_pos ⟨hwid, hgen, hnone, hret⟩]⟩
+
+/-- Cancelling a waiter changes only its phase; every notice capture is preserved with its
+resolution, retirement and cause unchanged. -/
+theorem channel_cancel_waiter_preserves_notice_captures {s t : ChannelState}
+    {wid : WaiterId}
+    (h : ChannelStep (.cancelWaiter wid) s t) :
+    t.notices = s.notices ∧
+      ∀ n ∈ t.notices, n ∈ s.notices ∧
+        ∀ dw ∈ n.captured,
+          ∃ dw' ∈ n.captured,
+            dw'.waiterId = dw.waiterId ∧ dw'.generation = dw.generation ∧
+              dw'.resolution = dw.resolution ∧ dw'.retired = dw.retired ∧
+              dw'.retireCause = dw.retireCause := by
+  cases h with
+  | cancelWaiter _ _ =>
+      refine ⟨rfl, ?_⟩
+      intro n hn
+      exact ⟨hn, fun dw hdw => ⟨dw, hdw, rfl, rfl, rfl, rfl, rfl⟩⟩
+
+/-- Fresh receive authority names a live preparing consumer on a non-stopped owner route. -/
+theorem channel_fresh_access_requires_live_preparing {s : ChannelState} {wid : WaiterId}
+    (h : s.FreshAccess wid) :
+    ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .preparing ∧ s.ownerLiveBool w.owner = true := by
+  unfold ChannelState.FreshAccess ChannelState.freshAccessBool at h
+  rw [List.any_eq_true] at h
+  rcases h with ⟨w, hw, hcond⟩
+  simp only [decide_eq_true_eq] at hcond
+  exact ⟨w, hw, hcond.1, hcond.2.1, hcond.2.2⟩
+
+/-- A fresh live receive requires fresh access authority. -/
+theorem channel_fresh_receive_requires_access {s t : ChannelState} {pid : PayloadId}
+    {wid : WaiterId} (h : ChannelStep (.takeFreshPayload pid wid) s t) : s.FreshAccess wid := by
+  cases h with
+  | takeFreshPayload _ _ _ _ _ _ freshAuth => exact freshAuth
+
+/-- Without live fresh access authority no fresh receive transition exists; a stopped cleanup
+record alone cannot authorize a receive. -/
+theorem channel_stopped_cleanup_fresh_receive_refused {s : ChannelState}
+    {pid : PayloadId} {wid : WaiterId} (hno : ¬ s.FreshAccess wid) :
+    ∀ t, ¬ ChannelStep (.takeFreshPayload pid wid) s t := by
+  intro t hstep
+  cases hstep with
+  | takeFreshPayload _ _ _ _ _ _ freshAuth => exact hno freshAuth
 
 /-- A linear trace of channel operations from the initial state. -/
 inductive ChannelTrace : ChannelState -> List ChannelOp -> ChannelState -> Prop where
@@ -10874,8 +11518,15 @@ def ChannelSliceAccepted (ops : List ChannelOp) : Prop :=
   ∃ s : ChannelState,
     ChannelTrace channelInitial ops s ∧ s.phase = .closed ∧ s.closed = true ∧
       s.buffer = [] ∧ s.pendingCredits = [] ∧
-      (∀ n ∈ s.notices, n.status ≠ .detached) ∧
+      (∀ n ∈ s.notices, n.status ≠ .detached) ∧ s.noticeEntriesDisposed ∧
       (∀ w ∈ s.waiters, w.phase = .done ∨ w.phase = .cancelled ∨ w.phase = .closed)
+
+theorem channel_slice_accepted_entries_disposed {ops : List ChannelOp}
+    (h : ChannelSliceAccepted ops) :
+    ∃ s : ChannelState, ChannelTrace channelInitial ops s ∧ s.noticeEntriesDisposed ∧
+      (∀ w ∈ s.waiters, w.phase = .done ∨ w.phase = .cancelled ∨ w.phase = .closed) := by
+  rcases h with ⟨s, tr, hphase, hclosed, hbuf, hpend, hnoDet, hdisp, hwait⟩
+  exact ⟨s, tr, hdisp, hwait⟩
 
 def channelSliceGoodOps : List ChannelOp :=
   [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
@@ -10975,7 +11626,7 @@ def channelSliceRepeatedBulkOps : List ChannelOp :=
       .strictRefused (some (OwnerId.mk 9)),
     .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
       .accepted none,
-    .resolveNotice (NoticeId.mk 10) .accepted,
+    .resolveNotice (NoticeId.mk 10) .accepted none,
     .settleWaiter (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
     .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
     .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
@@ -10992,7 +11643,7 @@ def channelSliceLiveOwnerOps : List ChannelOp :=
       (NoticeId.mk 10) (WaiterId.mk 0),
     .exitLock,
     .stopOwner (OwnerId.mk 99) (OwnerId.mk 100),
-    .resolveNotice (NoticeId.mk 10) .accepted,
+    .resolveNotice (NoticeId.mk 10) .accepted none,
     .cancelWaiter (WaiterId.mk 1),
     .takePayload (PayloadId.mk 1) (WaiterId.mk 0),
     .closeChannel (NoticeId.mk 11),
@@ -11019,6 +11670,49 @@ def channelSliceStopBeforeCommitOps : List ChannelOp :=
     .closeChannel (NoticeId.mk 11),
     .deliverCloseNotice (NoticeId.mk 11),
     .settleClose ]
+
+/-- The S236 first regression trace: a bulk accepted resolution over a mixed batch with one
+stopped strict capture, then cancel-only and take. Under per-entry disposition the notice stays
+detached and the close cannot settle. -/
+def channelSliceMixedBulkOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveNotice (NoticeId.mk 10) .accepted none,
+    .cancelWaiter (WaiterId.mk 0),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11), .settleClose ]
+
+/-- Repaired counterpart: cancel the waiter, explicitly retire the exact captured entry by
+notice/waiter/generation, then retire the notice and finish cleanly. -/
+def channelSliceMixedCancelRetireOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveNotice (NoticeId.mk 10) .accepted none,
+    .cancelWaiter (WaiterId.mk 0),
+    .cancelRetireEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
+    .retireNotice (NoticeId.mk 10),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11), .settleClose ]
+
+/-- Live fresh receive after an unparked send: the send buffers a payload with no wake notice,
+a live preparing consumer registers, receives the payload under fresh authority, and the
+channel closes and settles cleanly. -/
+def channelSliceFreshReceiveOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11), .settleClose ]
 
 def channelRun? (s : ChannelState) : List ChannelOp → Option ChannelState
   | [] => some s
@@ -11268,7 +11962,7 @@ theorem capacity_one_channel_two_receivers_witness :
   have h14 : ChannelStep (.deliverCloseNotice nClose) s13 s14 :=
     ChannelStep.deliverCloseNotice (by decide) (by decide)
   have h15 : ChannelStep .settleClose s14 s15 :=
-    ChannelStep.settleClose (by decide) (by decide) (by decide) (by decide) (by decide)
+    ChannelStep.settleClose (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
   have hr1 : ChannelReachable s1 := ChannelReachable.step ChannelReachable.init h1
   have hr2 : ChannelReachable s2 := ChannelReachable.step hr1 h2
   have hr3 : ChannelReachable s3 := ChannelReachable.step hr2 h3
@@ -11301,7 +11995,7 @@ theorem capacity_one_channel_two_receivers_witness :
     refine ChannelTrace.cons h14 ?_
     exact ChannelTrace.cons h15 (ChannelTrace.nil s15)
   have haccepted : ChannelSliceAccepted channelSliceGoodOps := by
-    refine ⟨s15, tr, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    refine ⟨s15, tr, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
   have hrun : channelRun? channelInitial channelSliceGoodOps = some s15 := channelTrace_run tr
   have hgt : s15 = channelSliceGoodTerminal := by
     unfold channelSliceGoodTerminal
@@ -11337,6 +12031,40 @@ theorem channel_slice_repeated_bulk_rejected :
     ¬ ChannelSliceAccepted channelSliceRepeatedBulkOps :=
   channel_run_none_rejects (by decide)
 
+theorem channel_slice_mixed_bulk_rejected :
+    ¬ ChannelSliceAccepted channelSliceMixedBulkOps :=
+  channel_run_none_rejects (by decide)
+
+theorem channel_slice_mixed_cancel_retire_accepted :
+    ChannelSliceAccepted channelSliceMixedCancelRetireOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceMixedCancelRetireOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceMixedCancelRetireOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceMixedCancelRetireOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_fresh_receive_slice_accepted :
+    ChannelSliceAccepted channelSliceFreshReceiveOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceFreshReceiveOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceFreshReceiveOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceFreshReceiveOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_fresh_receive_after_unparked_send_witness :
+    ∃ s : ChannelState, ChannelTrace channelInitial channelSliceFreshReceiveOps s ∧
+      s.phase = .closed ∧ s.closed = true ∧
+      s.deliveredPayloads = [(PayloadId.mk 1, WaiterId.mk 0)] ∧
+      s.consumedCredits = [CreditId.mk 1] := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceFreshReceiveOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceFreshReceiveOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceFreshReceiveOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, by decide, by decide, by decide, by decide⟩
+
 theorem channelTrace_reachable {s : ChannelState} {ops : List ChannelOp} {t : ChannelState}
     (h : ChannelTrace s ops t) (hs : ChannelReachable s) : ChannelReachable t := by
   induction h with
@@ -11364,7 +12092,8 @@ theorem channel_slice_live_owner_terminal_witness :
   have hrch : ChannelReachable channelSliceLiveTerminal :=
     channelTrace_reachable htr ChannelReachable.init
   have hacc : ChannelSliceAccepted channelSliceLiveOwnerOps :=
-    ⟨channelSliceLiveTerminal, htr, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    ⟨channelSliceLiveTerminal, htr, by decide, by decide, by decide, by decide, by decide, by decide,
+      by decide⟩
   exact ⟨a, c, oR, oS, wR, wS, nWake, channelSliceLiveOwnerOps, channelSliceLiveTerminal,
     htr, hacc, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
@@ -11393,7 +12122,7 @@ theorem capacity_one_channel_stop_before_commit_complete :
       channelSliceStopBeforeCommitTerminal := channelRun_sound hrun
   have hacc : ChannelSliceAccepted channelSliceStopBeforeCommitOps :=
     ⟨channelSliceStopBeforeCommitTerminal, htr, by decide, by decide, by decide,
-      by decide, by decide, by decide⟩
+      by decide, by decide, by decide, by decide⟩
   exact ⟨a, c, oR, oS, oC, wR, wS, nWake, nClose,
     channelSliceStopBeforeCommitOps, channelSliceStopBeforeCommitTerminal,
     htr, hacc, by decide, by decide, by decide, by decide, by decide, by decide,

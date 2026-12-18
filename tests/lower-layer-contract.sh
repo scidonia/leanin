@@ -1375,6 +1375,10 @@ run_ll4() {
     channelSlicePreunlockOps channelSliceRepeatedBulkOps channelSliceLiveOwnerOps
     channelSliceStopBeforeCommitOps channelSliceGoodTerminal channelSliceSwappedTerminal
     channelSliceLiveTerminal channelSliceStopBeforeCommitTerminal
+    ChannelState.noticeEntriesDisposed ChannelState.noticeAllDisposed
+    ChannelState.resolveNoticeEntries ChannelState.resolveNoticeCleanupOk
+    ChannelState.freshAccessBool ChannelState.FreshAccess
+    channelSliceFreshReceiveOps channelSliceMixedBulkOps channelSliceMixedCancelRetireOps
     ringABStart ringABEnd
     historyGood historyGoodAbstract historyWrongRecipient historyReorderedNonoverlap
     historyDuplicateCompletion historyMismatchedCompletion historyWrongCredit
@@ -1525,6 +1529,19 @@ run_ll4() {
     channel_slice_swapped_terminal_state channel_good_trace_credit_prefix
     capacity_one_channel_stop_before_commit_witness
     channel_refused_entry_never_authorizes_take
+    channel_notice_non_detached_disposition
+    channel_resolve_notice_partial_stays_detached
+    channel_resolve_notice_requires_cleanup
+    channel_cancel_retire_exact_entry
+    channel_cancel_waiter_preserves_notice_captures
+    channel_fresh_access_requires_live_preparing
+    channel_fresh_receive_requires_access
+    channel_stopped_cleanup_fresh_receive_refused
+    channel_fresh_receive_slice_accepted
+    channel_fresh_receive_after_unparked_send_witness
+    channel_slice_mixed_bulk_rejected
+    channel_slice_mixed_cancel_retire_accepted
+    channel_slice_accepted_entries_disposed
     io_terminal_shape_required io_wrong_terminal_kind_refused
     io_failed_wouldblock_terminal_refused io_accept_connect_terminal_shapes
     io_release_requires_physical_ack io_cancel_won_requires_backend_ack
@@ -2046,6 +2063,20 @@ example : ¬ ChannelSliceAccepted channelSlicePreunlockOps :=
   channel_slice_preunlock_rejected
 example : ¬ ChannelSliceAccepted channelSliceRepeatedBulkOps :=
   channel_slice_repeated_bulk_rejected
+example : ¬ ChannelSliceAccepted channelSliceMixedBulkOps :=
+  channel_slice_mixed_bulk_rejected
+example := @channel_slice_mixed_cancel_retire_accepted
+example := @channel_fresh_receive_slice_accepted
+example := @channel_fresh_receive_after_unparked_send_witness
+example := @channel_slice_accepted_entries_disposed
+example := @channel_notice_non_detached_disposition
+example := @channel_resolve_notice_partial_stays_detached
+example := @channel_resolve_notice_requires_cleanup
+example := @channel_cancel_retire_exact_entry
+example := @channel_cancel_waiter_preserves_notice_captures
+example := @channel_fresh_access_requires_live_preparing
+example := @channel_fresh_receive_requires_access
+example := @channel_stopped_cleanup_fresh_receive_refused
 example := @capacity_one_channel_two_receivers_witness
 example := @capacity_one_channel_stop_before_commit_complete
 example := @channel_slice_live_owner_terminal_witness
@@ -2103,7 +2134,7 @@ def rcChannelRecord : String :=
     | .open => "open"
     | .closing => "closing"
     | .closed => "closed"
-  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
+  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|entriesDisposed={s.notices.all (fun n => decide (n.status = .detached) || n.captured.all (fun dw => dw.resolution.isSome || dw.retired))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|mixedBulkOps={channelSliceMixedBulkOps.length}|mixedCancelRetireOps={channelSliceMixedCancelRetireOps.length}|freshReceiveOps={channelSliceFreshReceiveOps.length}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
 
 -- C7 identity-keyed I/O histories: the record and compiled checks read the model's reachable
 -- positive sample and the pure reference capability instance.
@@ -2710,6 +2741,10 @@ LEAN
   assert_field "$channel_rec" stoppedOwners '[7:9]'
   assert_field "$channel_rec" refusedOwnerWakes 1
   assert_field "$channel_rec" noDetached true
+  assert_field "$channel_rec" entriesDisposed true
+  assert_field "$channel_rec" mixedBulkOps 12
+  assert_field "$channel_rec" mixedCancelRetireOps 14
+  assert_field "$channel_rec" freshReceiveOps 8
   assert_field "$channel_rec" wakeNotice retired
   assert_field "$channel_rec" closeNotice retired
   assert_field "$channel_rec" resolutionRoute '[strictRefused:7, accepted:8]'
@@ -2719,7 +2754,7 @@ LEAN
   assert_field "$channel_rec" swappedBuffer '[1]'
   assert_field "$channel_rec" swappedPending '[1]'
   assert_field "$channel_rec" swappedDelivered 0
-  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
+  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|entriesDisposed=true|mixedBulkOps=12|mixedCancelRetireOps=14|freshReceiveOps=8|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
 
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
