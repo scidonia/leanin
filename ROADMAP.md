@@ -512,6 +512,54 @@ and no automated benchmark cadence is introduced.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#proposal",
+      "reason": "C223 updates the LeanIn Awaitable instance and adds compiled-item-guard-contract; authorize design-14 stale sentence and AGENTS/README contract-index updates",
+      "changes": [
+        {
+          "item": "C223",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-bracket-contract.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/machine-bracket-contract.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/14-direct-machine-fast-path.md",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -814,7 +862,10 @@ and no automated benchmark cadence is introduced.
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
-        "docs/design/07-compiled-machines.md"
+        "docs/design/07-compiled-machines.md",
+        "docs/design/14-direct-machine-fast-path.md",
+        "AGENTS.md",
+        "README.md"
       ],
       "overlap": "serialize",
       "order": 8,
