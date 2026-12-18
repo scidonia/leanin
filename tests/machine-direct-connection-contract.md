@@ -422,9 +422,11 @@ inside the repository, or a missing expected record exits `2`.
   (`pthread_mutex_lock` + `pthread_mutex_unlock` sum, recorded symbol), and `keyCounts` for the
   wrapper/registry/direct/VM symbols present (`n/a` when folded or hidden) plus `arm=<arm>`.
 - `paired`: one invocation alternates fresh base/head echo servers with the same compiled client for
-  `cycles` (odd `base,head`, even `head,base`), recording each cycle's order, raw rates, ratio,
-  host/load/commit/command; `decision=inconclusive; no throughput claim` and no ratio/duration bound
-  is asserted. Raw logs go only to `--out`.
+  `cycles` (odd `base,head`, even `head,base`). Each cycle's rate state is reset and both per-side
+  records are emitted after both sides of that cycle complete, so every record carries that cycle's
+  `baseRps`, `headRps`, `ratio` (`headRps / baseRps`), order, host/load/commit/command;
+  `decision=inconclusive; no throughput claim` and no ratio/duration bound is asserted. Raw logs go
+  only to `--out`.
 
 `ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
 function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.

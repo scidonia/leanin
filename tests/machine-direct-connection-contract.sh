@@ -3024,9 +3024,10 @@ measure_paired() {
   fi
   head_commit="$(git -C "$tree" rev-parse HEAD 2>/dev/null || printf unknown)"
   measure_host_fields
-  declare -A rps_by_side=()
+  declare -A rps_by_side=() side_load_before=() side_load_after=() side_port=()
   local cycle_index
   for cycle_index in $(seq 1 "$cycles"); do
+    unset 'rps_by_side[*]' 'side_load_before[*]' 'side_load_after[*]' 'side_port[*]'
     if [ $((cycle_index % 2)) -eq 1 ]; then order="base,head"; else order="head,base"; fi
     local -a sides=()
     if [ "$order" = "base,head" ]; then sides=(base head); else sides=(head base); fi
@@ -3046,17 +3047,25 @@ measure_paired() {
       elapsed="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN { d = (b - a) / 1000000000.0; if (d <= 0) d = 0.000000001; printf "%.6f", d }')"
       rps="$(awk -v r="$rounds" -v c="$conns" -v t="$elapsed" 'BEGIN { printf "%.2f", (r * c) / t }')"
       rps_by_side[$side]="$rps"
-      keycounts="cycle=$cycle_index;order=$order;side=$side;baseRps=${rps_by_side[base]:-n/a};headRps=${rps_by_side[head]:-n/a};loadBefore=$load_before;loadAfter=$load_after"
-      ratio="n/a"
-      if [ -n "${rps_by_side[base]:-}" ] && [ -n "${rps_by_side[head]:-}" ]; then
-        ratio="$(awk -v b="${rps_by_side[base]}" -v h="${rps_by_side[head]}" 'BEGIN { if (b > 0) printf "%.4f", h / b; else printf "n/a" }')"
+      side_load_before[$side]="$load_before"
+      side_load_after[$side]="$load_after"
+      side_port[$side]="$port"
+    done
+    local base_rps="${rps_by_side[base]:-n/a}" head_rps="${rps_by_side[head]:-n/a}" ratio="n/a"
+    if [ -n "${rps_by_side[base]:-}" ] && [ -n "${rps_by_side[head]:-}" ]; then
+      ratio="$(awk -v b="${rps_by_side[base]}" -v h="${rps_by_side[head]}" 'BEGIN { if (b > 0) printf "%.4f", h / b; else printf "n/a" }')"
+    fi
+    for side in "${sides[@]}"; do
+      keycounts="cycle=$cycle_index;order=$order;side=$side;baseRps=$base_rps;headRps=$head_rps"
+      if [ "$ratio" != "n/a" ]; then
         keycounts="$keycounts;ratio=$ratio"
       fi
+      keycounts="$keycounts;loadBefore=${side_load_before[$side]};loadAfter=${side_load_after[$side]}"
       dims="conns=$conns|rounds=$rounds|payload=$payload|cycles=$cycles"
       local record_commit="$head_commit"
       if [ "$side" = base ]; then record_commit="$base_commit"; fi
       measure_finish_record paired "$side" "$record_commit" "${record_commit:0:7}" \
-        "python3 client.py echo $port $conns $rounds $payload (base=$base_commit head=$head_commit order=$order cycle=$cycle_index)" \
+        "python3 client.py echo ${side_port[$side]} $conns $rounds $payload (base=$base_commit head=$head_commit order=$order cycle=$cycle_index)" \
         "$dims" "$outdir" "n/a" "n/a" "$keycounts" "inconclusive; no throughput claim" \
         "local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
       measure_host_fields
