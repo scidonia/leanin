@@ -3422,3 +3422,123 @@ and §13 and §14.1–§14.10 remain byte-unchanged; no runtime, driver, test or
 change was made beyond the slice-1 perfstat mode in `c5c452f`; no automated benchmark cadence was
 added; workers were not created, stopped or deleted, and no firewall rule was changed during the
 recorded campaign.
+
+### 14.12 True VPC-internal separate-host echo (measured on 6936d5a)
+
+This subsection records a true VPC-internal two-worker echo measurement with the server process
+on `bench-b213g-server-01a27fa0` (`10.164.16.40`) and the client load-generator process on
+`bench-b213g-client-01a27fa0` (`10.164.16.41`), both in project `agentic-resources`, network
+`agentic-workers` (subnet `agentic-workers-europe-west4`) and zone `europe-west4-a`, measured on
+2026-12-18 on commit `6936d5ab8acc90e71f6daf75169c6920aeffe2fa` (`6936d5a`); the raw stream,
+sidecar and this subsection were recorded in a later documentation/records-only commit, so the
+measured code commit remains `6936d5ab8acc90e71f6daf75169c6920aeffe2fa`. Both workers are GCE
+`n4d-standard-8` (8 vCPU / 32 GB, on-demand `STANDARD`, preemptible false, lease `2h`) built from
+image-family `nixos-x86-64` in image-project `agentic-resources`, with AMD EPYC 9B45, kernel
+`6.18.64`, NixOS 26.05 (Yarara), online CPUs `0-7` (`nproc` 8), Nix 2.34.9, no external IPv4,
+tag `bench-b213g-echo`, `peer-ip` metadata set to the other worker, and service account
+`agentic-worker-metrics@agentic-resources.iam.gserviceaccount.com`. The raw stream is
+[`b213g-echo-vpc-internal-6936d5a.txt`](../bench/results/b213g-echo-vpc-internal-6936d5a.txt);
+full provenance, setup notes, exact commands, load ranges, coverage, observed rows and
+limitations are in [`campaign-b213g-6936d5a.md`](../bench/results/campaign-b213g-6936d5a.md).
+Record grammar and driver options are in [`bench/PROTOCOL.md`](../bench/PROTOCOL.md).
+
+**Transport, topology and connectivity stated up front.** The server process ran on
+`bench-b213g-server-01a27fa0` (`10.164.16.40`) and the client process ran on
+`bench-b213g-client-01a27fa0` (`10.164.16.41`) over direct VPC-internal connectivity; no IAP
+tunnel and no SSH `-L`/`-R` forwarding was used. The server ran `bench/run.sh --serve
+--bind-host 0.0.0.0 --lean-workers 2 --tokio-workers 2` (started `2026-12-18T10:25:17Z`), and
+the client ran `bench/run.sh --server-host 10.164.16.40 --client compiled --lean-workers 2
+--tokio-flavor multi_thread --tokio-workers 2` from `2026-12-18T10:25:23Z` to
+`2026-12-18T10:25:32Z`. The client metadata `summary|` line records `serverHost=10.164.16.40`;
+the `serve|` line records `bindHost=0.0.0.0`. `bindHost=127.0.0.1` in the client
+`session|`/`summary|` rows is the driver's default metadata, not the connection target. A direct
+connectivity probe from the client at `2026-12-18T10:25:42Z` to `10.164.16.40` opened all six
+ports 8391–8396. The stock `gce-worker-base` NixOS firewall accepted only tcp 22; a
+benchmark-specific boot startup-script inserted only the peer `/32` rule on tcp 8391:8396 into
+`nixos-fw` (the first script attempt failed because `google-startup-scripts` lacked `curl` in
+`PATH` and the backend is iptables, not nft; the corrected script was applied via
+`metadata-from-file` and instances reset, producing the server/client markers). A temporary
+source-restricted GCE ingress rule `bench-b213g-echo` (tcp 8391–8396 from `10.164.16.40/32` and
+`10.164.16.41/32`, target tag `bench-b213g-echo`, priority 1000) was created for the workers
+and deleted after the measurement; the GCE rule and both workers were deleted
+with exit 0 and an absence check at `2026-12-18T10:26:57Z` showed empty instance and firewall
+lists. The host firewall rule existed only on the ephemeral workers' boot disks and was removed
+with them. Details, commands and verbatim cleanup output are in the sidecar.
+
+**Devices, provenance and load.** Both worker clones were detached at
+`6936d5ab8acc90e71f6daf75169c6920aeffe2fa` with empty `git status --porcelain` and clean diff
+checks in preflight and postflight; `.git/info/exclude` recorded `bench/echo-client` and
+`bench/echo-tokio/target/`. The client metadata records `node=unobserved`, `tokio=1.54.2`,
+`cores=8`, `pinning=0-7` and `cpuPlatform=AMD EPYC 9B45`; the server fetched/built Node
+`24.22.3` on its first serve start (setup stderr 6612 bytes) and was restarted after caching so
+the final serve stderr was 0 bytes. No CPU affinity was applied and `bench/run.sh` has no
+`--pin-cpus` knob. Preflight/postflight load (1/5/15-minute) was server `1.56/0.83/0.33` at
+`2026-12-18T10:24:46Z` to `0.49/0.66/0.30` at `2026-12-18T10:25:59Z`, and client
+`0.75/0.69/0.30` at `2026-12-18T10:24:56Z` to `0.41/0.60/0.29` at `2026-12-18T10:25:53Z`.
+Client session `loadBefore`/`loadAfter` ranged `0.49–0.57 / 0.63–0.65 / 0.29–0.30`; per-mode
+client session loads were `async` `0.49–0.53/0.63–0.64/0.29–0.30`, `cps` `0.53/0.64/0.30`, and
+`vm` `0.53–0.57/0.64–0.65/0.30`. Loads include residual setup-build load and are recorded as
+observed, not asserted idle-zero.
+
+**Exact commands.** Full staging, build, interpreter-patch, preflight, firewall, cleanup and
+postflight commands are in
+[`campaign-b213g-6936d5a.md`](../bench/results/campaign-b213g-6936d5a.md). The measurement
+commands ran from the worker repository roots with `LD_LIBRARY_PATH` prefixed by
+`$PWD/.lake/build/lib`:
+
+```bash
+# server (bench-b213g-server-01a27fa0)
+bash bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2 --tokio-workers 2
+
+# client (bench-b213g-client-01a27fa0)
+ROUNDS=3 CONNS=8 REQS=10000 PAYLOAD=1024 CLIENT_TIMEOUT=300 bash bench/run.sh \
+  --server-host 10.164.16.40 --client compiled --lean-workers 2 \
+  --tokio-flavor multi_thread --tokio-workers 2
+```
+
+**Two-worker echo over direct VPC-internal connectivity (`b213g-echo-vpc-internal-6936d5a.txt`).**
+The server emitted exactly one `serve|` line:
+`serve|host=0.0.0.0|ports=8391,8395,8396,8392,8393,8394|commit=6936d5a|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=0.0.0.0|topology=two-worker`.
+`ROUNDS=3` gave one paired cycle per mode (`pairs=1`); every session reports `rounds=80000`
+(`CONNS` 8 × `REQS` 10000), `client=compiled`, `bindHost=127.0.0.1` and `topology=two-worker`.
+The metadata `summary|` line records `commit=6936d5a`, `node=unobserved`, `kernel=6.18.64`,
+`tokio=1.54.2`, `client=compiled`, `serverHost=10.164.16.40`, `leanWorkers=2`, `leanCarriers=2`,
+`tokioFlavor=multi_thread`, `tokioWorkers=2`, `nodeWorkers=1`, `bindHost=127.0.0.1`,
+`topology=two-worker`, `cores=8`, `pinning=0-7` and `cpuPlatform=AMD EPYC 9B45`. Minima are the
+mode's single paired session values; ratios are the same-invocation `pair|` ratios (peer rps ÷
+LeanIn rps, as printed), never cross-invocation, cross-host or cross-campaign ratios. Load is
+the client host load (1/5/15-minute) from the mode's session load fields; server host load is in
+the sidecar preflight/postflight captures.
+
+| transport | mode | pairs | LeanIn min rps (2/2) | Node min rps (1/1) / ratio | Tokio min rps (2/2) / ratio | ceiling min rps (1/1) / ratio | load (1/5/15) client | measured on | device (server + client) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct VPC-internal (`serverHost=10.164.16.40`; no tunnel) | `async` | 1 | 80514.6 | 135032.2 / 1.677 | 142815.9 / 1.774 | 176013.2 / 2.186 | 0.49–0.53/0.63–0.64/0.29–0.30 | `6936d5a` | bench-b213g-server-01a27fa0 + bench-b213g-client-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| direct VPC-internal (`serverHost=10.164.16.40`; no tunnel) | `cps` | 1 | 61962.4 | 158958.7 / 2.565 | 136350.8 / 2.201 | 164351.2 / 2.652 | 0.53/0.64/0.30 | `6936d5a` | bench-b213g-server-01a27fa0 + bench-b213g-client-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| direct VPC-internal (`serverHost=10.164.16.40`; no tunnel) | `vm` | 1 | 81119.9 | 135695.9 / 1.673 | 142983.2 / 1.763 | 147975.7 / 1.824 | 0.53–0.57/0.64–0.65/0.30 | `6936d5a` | bench-b213g-server-01a27fa0 + bench-b213g-client-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Coverage, skip notes and file index.** `b213g-echo-vpc-internal-6936d5a.txt` has 34 lines:
+1 `serve|`, 1 `order|`, 12 `session|`, 9 `pair|` and 11 `summary|`; one paired cycle per mode
+(`pairs=1`), every session `rounds=80000`, client session load
+`0.49–0.57 / 0.63–0.65 / 0.29–0.30`. No `setup-error|`, `exec-failure|`, `contract-failure|`,
+`status=incomplete`, `forced-kill|` or `blocked|` line appears in any stdout or stderr; final
+serve and client stderr captures are 0 bytes. Worker-side captures stay outside the repository.
+Details are in [`campaign-b213g-6936d5a.md`](../bench/results/campaign-b213g-6936d5a.md).
+
+| file | producer | contents |
+| --- | --- | --- |
+| [`b213g-echo-vpc-internal-6936d5a.txt`](../bench/results/b213g-echo-vpc-internal-6936d5a.txt) | server `bench/run.sh --serve --bind-host 0.0.0.0` + client `bench/run.sh --server-host 10.164.16.40` over direct VPC-internal connectivity | 34 lines: 1 `serve\|`, 1 `order\|`, 12 `session\|`, 9 `pair\|`, 11 `summary\|`; commit `6936d5a`, `serverHost=10.164.16.40`, `cores=8`, `pinning=0-7`, `cpuPlatform=AMD EPYC 9B45`; client load `0.49–0.57/0.63–0.65/0.29–0.30`; `ROUNDS=3`, `CONNS=8`, `REQS=10000`, `PAYLOAD=1024`, `CLIENT_TIMEOUT=300` |
+| [`campaign-b213g-6936d5a.md`](../bench/results/campaign-b213g-6936d5a.md) | campaign sidecar | provenance, transport and topology, boot firewall and GCE rule setup, cleanup verification, exact commands, load ranges, coverage, observed rows, limits and file index; worker-side captures stay outside the repository |
+
+**Limits and decision.** These are printed records for commit
+`6936d5ab8acc90e71f6daf75169c6920aeffe2fa` on `bench-b213g-server-01a27fa0` (server) and
+`bench-b213g-client-01a27fa0` (client), both `n4d-standard-8 / EPYC 9B45`; timing rows are
+printed records, not asserted thresholds. Only this cycle's same-invocation `pair|` ratios are
+recorded; no cross-machine, cross-host or cross-campaign ratio is claimed against B213, B219,
+B222, B230, B213F or any other record. No perfstat or PMU claim is made. No CPU affinity was
+applied (`cores=8`, `pinning=0-7`; `bench/run.sh` has no `--pin-cpus` knob). Historical raw
+records under `bench/results` and `docs/PERFORMANCE.md` §13 and §14.1–§14.11 remain
+byte-unchanged; no runtime, driver, test or threshold change was made by this campaign, and no
+automated benchmark cadence was added. Workers and the temporary GCE rule were deleted and
+cleanup was verified (absence check at `2026-12-18T10:26:57Z`); the host firewall rule existed
+only on the ephemeral workers' boot disks and was removed with them; worker-side captures stay
+outside the repository.
