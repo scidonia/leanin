@@ -236,6 +236,7 @@ remain out of this line until a concrete need or prerequisite lands.
         "c/netuv.c",
         "tests/machine-direct-connection-contract.md",
         "tests/machine-direct-connection-contract.sh",
+        "tests/vm-errors-contract.sh",
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
