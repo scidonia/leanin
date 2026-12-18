@@ -542,17 +542,17 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table keeps the same classes and row set (the parsed class
-    and row region hashes to
-    `92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f` and the same 10 class
-    headings and 573 table lines), including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    the machine-direct rows are exactly the 21 existing rows
-    (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 574 table rows, including
+    C224's `LeanIn.Runtime.PinnedConn.recvAsync` `machine-op` row alongside the retained classes
+    and rows (the parsed class and row region hashes to
+    `8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`), including `machine-op`,
+    `machine-direct`, `cps-only` and `io`; the machine-direct rows are exactly the same 21 existing
+    rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
     `LeanIn.Async.awaitOp`,
     `LeanIn.Runtime.Io.acceptRaw/closeRaw/recvRaw/recvStallRaw/recvTimeoutRaw/sendAllRaw/sendRaw/sleepRaw`,
     `LeanIn.Runtime.RawCell.await/new/resolve`, `LeanIn.Runtime.VM.runAsync`,
     `LeanIn.Runtime.selectRaw`, `LeanIn.Runtime.timeoutRaw`, `LeanIn.Runtime.timerRaw`) with no
-    class change and no added row. §9 still lists the existing 82 `MT01`-`MT48` refusal rows whose
+    class change for those rows. §9 still lists the existing 82 `MT01`-`MT48` refusal rows whose
     parsed table hashes to
     `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719` with no added or modified
     row. The compiled-machine paragraphs state the ready channel/sync path and fallback, ready-first
