@@ -708,6 +708,148 @@ LEAN_EXPORT lean_object *np_join_value_acquire(b_lean_obj_arg cell_arg) {
   return lean_io_result_mk_ok(r);
 }
 
+/* **A VM runAsync single-shot completion cell.** One machine completion meets one awaited continuation across
+   threads, with no mutex. The cell holds two atomic slots:
+
+   - `result`: NULL while unresolved, then the published value, owned by the cell. A compare-exchange from NULL
+     is the first-wins resolution; a losing or duplicate resolve drops its own reference and reports no waiter.
+   - `waiter`: NULL while no continuation is parked, then the awaited resume closure, owned by the cell until
+     claimed by the resolver or withdrawn by the awaiter. Every claim and every withdrawal is an atomic
+     exchange with NULL, so exactly one side moves the closure out.
+
+   The logical states are: empty (both NULL before a park), awaiting (`result` NULL, `waiter` set), and
+   resolved (`result` non-NULL, `waiter` NULL or a transient parking/withdrawal overlap). The cell is a Lean
+   external object: its finalizer drops both retained references if still present and frees the cell;
+   `foreach` reports both so a traversal that marks the cell's graph multi-threaded reaches them. It is marked
+   multi-threaded at creation because the completing and awaiting threads differ.
+
+   Order. The resolution CAS, the waiter store, the result loads and the two waiter exchanges are all
+   `memory_order_seq_cst`. N1570 7.17.3p5-6 gives all sequentially consistent operations a single total order
+   consistent with each operation's modification order, which is what makes the two-slot handshake sound: if
+   the awaiter's final result load reads NULL it precedes the resolver's CAS in the total order, so the
+   resolver's later waiter exchange follows the awaiter's waiter store and must observe and claim it; if the
+   load reads the result, the awaiter tries to withdraw its waiter and the single exchange on `waiter` lets
+   exactly one side win. Acquire/release alone (N1570 7.17.3p2-p4, 5.1.2.4p10-p11) does not rule out both
+   sides missing the other on the two different slots. Publication still marks a non-scalar value or closure
+   multi-threaded before making it reachable through either slot.
+
+   Invariants: `result` never changes after its first CAS; `waiter` is written by at most one await and moved
+   out by exactly one exchange (or left for the finalizer if the cell dies unresolved); a resolve claims at
+   most one waiter and returns it once. */
+typedef struct {
+  lean_object *result;
+  lean_object *waiter;
+} vm_cell_t;
+
+static void vm_cell_finalize(void *data);
+static void vm_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_vm_cell_class;
+static uv_once_t g_vm_cell_once = UV_ONCE_INIT;
+
+static void init_vm_cell_class(void) {
+  g_vm_cell_class = lean_register_external_class(vm_cell_finalize, vm_cell_foreach);
+}
+
+/* Drop the cell's retained result and any unclaimed waiter, then release the cell. Both were marked
+   multi-threaded before publication, so these releases may run on any thread. */
+static void vm_cell_finalize(void *data) {
+  vm_cell_t *cell = (vm_cell_t *)data;
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_ACQUIRE);
+  if (r != NULL) lean_dec(r);
+  lean_object *w = __atomic_load_n(&cell->waiter, __ATOMIC_ACQUIRE);
+  if (w != NULL) lean_dec(w);
+  free(cell);
+}
+
+/* Report the cell's retained result and waiter as Lean objects the cell keeps alive, so a traversal that
+   marks the cell's graph multi-threaded reaches them too. The callback consumes the reference it is handed
+   and the runtime keeps its own reference to the callback, so both are incremented here and the cell's own
+   references are not moved. */
+static void vm_cell_foreach(void *data, b_lean_obj_arg fn) {
+  vm_cell_t *cell = (vm_cell_t *)data;
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_ACQUIRE);
+  if (r != NULL) {
+    lean_inc(r);
+    lean_inc(fn);
+    lean_apply_1(fn, r);
+  }
+  lean_object *w = __atomic_load_n(&cell->waiter, __ATOMIC_ACQUIRE);
+  if (w != NULL) {
+    lean_inc(w);
+    lean_inc(fn);
+    lean_apply_1(fn, w);
+  }
+}
+
+/* An empty cell, marked multi-threaded at creation because the completing and awaiting threads differ. */
+LEAN_EXPORT lean_object *np_vm_cell_new(void) {
+  uv_once(&g_vm_cell_once, init_vm_cell_class);
+  vm_cell_t *cell = (vm_cell_t *)malloc(sizeof(vm_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "VM.runAsync: the completion cell could not be allocated")));
+  cell->result = NULL;
+  cell->waiter = NULL;
+  lean_object *o = lean_alloc_external(g_vm_cell_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Resolve first-wins, taking ownership of `v`. A successful CAS publishes `v` as the cell's result and
+   reports `none` unless a waiter was already parked; then the single exchange moves that waiter out and
+   returns it as `some waiter`, so the caller invokes it on the resolving thread exactly once. A duplicate
+   resolution loses the CAS, drops `v`, and reports `none`. The published result is marked multi-threaded
+   before the exchange, so the resolving thread and any later reader share it safely. */
+LEAN_EXPORT lean_object *np_vm_cell_resolve(b_lean_obj_arg cell_arg, lean_object *v) {
+  vm_cell_t *cell = (vm_cell_t *)lean_get_external_data(cell_arg);
+  if (!lean_is_scalar(v)) lean_mark_mt(v);
+  lean_object *expected = NULL;
+  if (!__atomic_compare_exchange_n(&cell->result, &expected, v, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    lean_dec(v);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  lean_object *w = __atomic_exchange_n(&cell->waiter, NULL, __ATOMIC_SEQ_CST);
+  if (w == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_object *r = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(r, 0, w);
+  return lean_io_result_mk_ok(r);
+}
+
+/* Park `resume`, taking ownership of it, or return the already-published result as `some result` (owning a
+   reference and dropping the unused resume). The first load takes the fast path of an already-resolved cell;
+   otherwise the resume is stored in `waiter` and the result is loaded again. A second NULL load means the
+   waiter is parked and the resolver's later exchange will claim it. A non-NULL second load races with the
+   resolver: the single exchange on `waiter` decides whether this call withdraws its own resume and runs it
+   with the result, or the resolver already claimed it and will run it. The resume is marked multi-threaded
+   before it becomes reachable through `waiter`. */
+LEAN_EXPORT lean_object *np_vm_cell_await(b_lean_obj_arg cell_arg, lean_object *resume) {
+  vm_cell_t *cell = (vm_cell_t *)lean_get_external_data(cell_arg);
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_SEQ_CST);
+  if (r != NULL) {
+    lean_dec(resume);
+    lean_inc(r);
+    lean_object *some = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(some, 0, r);
+    return lean_io_result_mk_ok(some);
+  }
+  if (!lean_is_scalar(resume)) lean_mark_mt(resume);
+  __atomic_store_n(&cell->waiter, resume, __ATOMIC_SEQ_CST);
+  r = __atomic_load_n(&cell->result, __ATOMIC_SEQ_CST);
+  if (r == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_object *w = __atomic_exchange_n(&cell->waiter, NULL, __ATOMIC_SEQ_CST);
+  if (w == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_dec(w);
+  lean_inc(r);
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, r);
+  return lean_io_result_mk_ok(some);
+}
+
 /* **A 64-bit atomic cell shared by Lean threads.** The scheduler's per-worker readiness bits are written by a
    pusher on whatever thread delivers work and read by a parking carrier under the shared cell's lock, so the
    word itself must be atomic rather than a `List Bool` in a mutex-guarded structure. This cell is that word: an

@@ -453,9 +453,10 @@ inductive VMOf (ε : Type) (α : Type) where
   `bind` at another type could not rebuild it, whereas here the type appears only in continuation positions,
   exactly as it does for the other effects. The raise continuation is `ε`-typed, so it lets a `bind` thread a
   `tryE`'s catch through the leaf, and the abort continuation is what lets an abort raised in the leaf's
-  continuation stay an abort instead of being caught as a raise. A public leaf is wrapped by the interpreter
-  with a delivery-vs-cancellation first-wins guard and one scope wait; a leaf that suspends may register its
-  own idempotent withdrawal with `Scope.addWait`. -/
+  continuation stay an abort instead of being caught as a raise. Under a scope, a public leaf is wrapped by the
+  interpreter with a delivery-vs-cancellation first-wins guard and one scope wait; a leaf that suspends may
+  register its own idempotent withdrawal with `Scope.addWait`. With no scope there is no cancellation to race,
+  so the interpreter runs the leaf directly. -/
   | ioLeaf (act : Option Scope → (α → IO Unit) → (ε → IO Unit) → (IO.Error → IO Unit) → IO Unit)
   /-- An internal structural node emitted by `VMOf.bind` for the `tryE`/`tryAbortE`/`scopeE` wrapper encodings,
   with the same stored-action shape as `ioLeaf`. It is not a client effect: the interpreter runs it without an
@@ -541,6 +542,13 @@ continuation too — so a raise is caught *wherever* it happens: synchronously, 
 top-level entries throw for both — an uncaught raise through `OutOfRaise.toIOError`, an uncaught abort as its
 `IO.Error` — so a machine nobody scopes fails loudly where it resumes. Raw effect failures are mapped into the
 raise channel here through `IntoRaise.ofIOError`. `partial` because a connection loop has no bound.
+
+**No-scope fast path.** With `scope = none` no cancellation can race a parking effect, so `recvE`, `sendE`,
+`sendAllE`, `recvTimeoutE`, and `ioLeaf` submit their raw operation and continuation directly, with no
+per-leaf `Std.Mutex` delivery-vs-cancellation gate, registration cell, or withdrawable wrapper. A `scopeE`
+node still creates a scope and runs its body with `scope = some`, which takes the guarded path below:
+top-of-step `cancelled?` check, per-leaf `won`/`unreg` mutexes, withdrawable raw operations, and the
+leaf's guarded continuations and scope wait, all unchanged.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : α → IO Unit)
     (kerr : ε → IO Unit) (kab : IO.Error → IO Unit) : IO Unit := do
@@ -553,55 +561,80 @@ partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : �
   | none => (Pure.pure () : IO Unit)
   match m with
   | .pure v => kok v
-  | .recvE c kk => do
-      let won ← Std.Mutex.new false
-      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
-      let onResult : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          match r with
-          | .ok d    => runK scope (kk d) kok kerr kab
-          | .error e => kerr (IntoRaise.ofIOError e)
-      let withdraw ← Io.recvWithdrawable c 65536 onResult
-      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
-  | .sendE c bs kk => do
-      let won ← Std.Mutex.new false
-      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
-      let onResult : Except IO.Error Unit → IO Unit := fun r => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          match r with
-          | .ok _    => runK scope kk kok kerr kab
-          | .error e => kerr (IntoRaise.ofIOError e)
-      let withdraw ← Io.sendWithdrawable c bs onResult
-      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
-  | .sendAllE c cs kk => do
-      let won ← Std.Mutex.new false
-      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
-      let onResult : Except IO.Error Unit → IO Unit := fun r => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          match r with
-          | .ok _    => runK scope kk kok kerr kab
-          | .error e => kerr (IntoRaise.ofIOError e)
-      let withdraw ← Io.sendAllWithdrawable c cs onResult
-      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
-  | .recvTimeoutE c cl d kk => do
-      let won ← Std.Mutex.new false
-      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
-      let onResult : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun r => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          match r with
-          | none            => runK scope (kk none) kok kerr kab
-          | some (.ok d)    => runK scope (kk (some d)) kok kerr kab
-          | some (.error e) => kerr (IntoRaise.ofIOError e)
-      let withdraw ← Io.recvTimeoutWithdrawable c cl.scheduleCancel d 65536 onResult
-      installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .recvE c kk =>
+      match scope with
+      | none =>
+          Io.recvRaw c 65536 (fun r => match r with
+            | .ok d    => runK none (kk d) kok kerr kab
+            | .error e => kerr (IntoRaise.ofIOError e))
+      | some _ => do
+          let won ← Std.Mutex.new false
+          let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+          let onResult : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              match r with
+              | .ok d    => runK scope (kk d) kok kerr kab
+              | .error e => kerr (IntoRaise.ofIOError e)
+          let withdraw ← Io.recvWithdrawable c 65536 onResult
+          installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .sendE c bs kk =>
+      match scope with
+      | none =>
+          Io.sendRaw c bs (fun r => match r with
+            | .ok _    => runK none kk kok kerr kab
+            | .error e => kerr (IntoRaise.ofIOError e))
+      | some _ => do
+          let won ← Std.Mutex.new false
+          let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+          let onResult : Except IO.Error Unit → IO Unit := fun r => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              match r with
+              | .ok _    => runK scope kk kok kerr kab
+              | .error e => kerr (IntoRaise.ofIOError e)
+          let withdraw ← Io.sendWithdrawable c bs onResult
+          installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .sendAllE c cs kk =>
+      match scope with
+      | none =>
+          Io.sendAllRaw c cs (fun r => match r with
+            | .ok _    => runK none kk kok kerr kab
+            | .error e => kerr (IntoRaise.ofIOError e))
+      | some _ => do
+          let won ← Std.Mutex.new false
+          let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+          let onResult : Except IO.Error Unit → IO Unit := fun r => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              match r with
+              | .ok _    => runK scope kk kok kerr kab
+              | .error e => kerr (IntoRaise.ofIOError e)
+          let withdraw ← Io.sendAllWithdrawable c cs onResult
+          installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
+  | .recvTimeoutE c cl d kk =>
+      match scope with
+      | none =>
+          Io.recvTimeoutRaw c cl.schedule d 65536 (fun r => match r with
+            | none            => runK none (kk none) kok kerr kab
+            | some (.ok d)    => runK none (kk (some d)) kok kerr kab
+            | some (.error e) => kerr (IntoRaise.ofIOError e))
+      | some _ => do
+          let won ← Std.Mutex.new false
+          let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+          let onResult : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun r => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              match r with
+              | none            => runK scope (kk none) kok kerr kab
+              | some (.ok d)    => runK scope (kk (some d)) kok kerr kab
+              | some (.error e) => kerr (IntoRaise.ofIOError e)
+          let withdraw ← Io.recvTimeoutWithdrawable c cl.scheduleCancel d 65536 onResult
+          installGateWait scope won unreg withdraw (.userError "VM: the scope was cancelled") kab
   | .sleepE cl d kk =>
     match scope with
     | some s =>
@@ -624,34 +657,37 @@ partial def runK [IntoRaise ε] (scope : Option Scope) (m : VMOf ε α) (kok : �
       runK scope kk kok kerr kab
     else
       kerr (IntoRaise.ofIOError (.userError "Io.closeRaw: the loop refused a close submission"))
-  | .ioLeaf act => do
-      let won ← Std.Mutex.new false
-      let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
-      let guardedKok : α → IO Unit := fun v => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          kok v
-      let guardedKerr : ε → IO Unit := fun e => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          kerr e
-      let guardedKab : IO.Error → IO Unit := fun r => do
-        if ← claimGate won then
-          let remove ← readRetire unreg
-          remove
-          kab r
-      installGateWait scope won unreg (Pure.pure ()) (.userError "VM: the scope was cancelled") kab
-      if ← gateTaken won then
-        (Pure.pure () : IO Unit)
-      else
-        try
-          act scope guardedKok guardedKerr guardedKab
-        catch e =>
-          let remove ← readRetire unreg
-          remove
-          throw e
+  | .ioLeaf act =>
+      match scope with
+      | none => act none kok kerr kab
+      | some _ => do
+          let won ← Std.Mutex.new false
+          let unreg ← Std.Mutex.new ((Pure.pure () : IO Unit))
+          let guardedKok : α → IO Unit := fun v => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              kok v
+          let guardedKerr : ε → IO Unit := fun e => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              kerr e
+          let guardedKab : IO.Error → IO Unit := fun r => do
+            if ← claimGate won then
+              let remove ← readRetire unreg
+              remove
+              kab r
+          installGateWait scope won unreg (Pure.pure ()) (.userError "VM: the scope was cancelled") kab
+          if ← gateTaken won then
+            (Pure.pure () : IO Unit)
+          else
+            try
+              act scope guardedKok guardedKerr guardedKab
+            catch e =>
+              let remove ← readRetire unreg
+              remove
+              throw e
   | .leafBlock act => act scope kok kerr kab
   | .throwE e => kerr e
   | .tryE b h => runK scope b kok (fun e => runK scope (h e) kok kerr kab) kab
@@ -862,20 +898,59 @@ def runToCell [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (cell : RawCell α
   VMOf.runK none m (fun v => RawCell.resolve cell v)
     (fun e => throw (OutOfRaise.toIOError e)) (fun r => throw r)
 
-/-- **Spawn a machine and await its result** (run it to a fresh cell, park `resume` on it). This is the effect
-an `async` uses to await a sub-computation — a handler that itself suspends: `runToCell` starts the
-machine (its effects resume on the loop thread) and `RawCell.await` parks the caller's continuation, which the
-machine's final `resolve` fires. A machine wrapped in `requestScope` resolves the cell on success, ordinary error and
-abort alike, because all three are values it produced; an unscoped abort has no value to resolve and fails
-loudly where the machine resumes.
+/-- **The private single-shot cell behind `VM.runAsync`.** A native Lean external object with two atomic slots
+— an owned result published by a first-wins compare-exchange, and an owned awaited resume closure claimed or
+withdrawn by one atomic exchange — so a machine completion and its awaiting continuation coordinate across
+threads without a `Std.Mutex`. `vmCellResolve` returns the claimed waiter so the resolver invokes it on the
+resolving thread; `vmCellAwait` returns an already-published result so the awaiter resumes inline. Marked
+multi-threaded at creation, reports both retained slots to `foreach`, and drops both in its finalizer. -/
+private opaque VmCell (α : Type) : Type
+
+/-- **A fresh empty completion cell**, marked multi-threaded at creation.
+**Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
+@[extern "np_vm_cell_new"] private opaque vmCellNew : IO (VmCell α)
+
+/-- **Publish `v` first-wins**, taking ownership of the reference, and report a parked waiter to invoke with
+`v` on the resolving thread or `none` when no waiter was parked. A duplicate resolution drops `v` and reports
+`none`. The value is marked multi-threaded before publication. -/
+@[extern "np_vm_cell_resolve"] private opaque vmCellResolve (cell : @& VmCell α) (v : α) :
+  IO (Option (α → IO Unit))
+
+/-- **Park `resume`**, taking ownership of it, or return an already-published result as `some result` (owning
+a reference and dropping the unused resume). Crosses the resolver's publication with an atomic exchange
+handshake, so exactly one side runs `resume`. The closure is marked multi-threaded before it becomes reachable
+from another thread. -/
+@[extern "np_vm_cell_await"] private opaque vmCellAwait (cell : @& VmCell α) (resume : α → IO Unit) :
+  IO (Option α)
+
+/-- **Spawn a machine and await its result** (run it to a fresh single-shot cell, park `resume` on it). This is
+the effect an `async` uses to await a sub-computation — a handler that itself suspends: the machine is driven
+with no scope and resolves a private lock-free cell when it finishes, and the caller's continuation is parked on
+that cell, which the machine's final resolution fires. A machine wrapped in `requestScope` resolves the cell on
+success, ordinary error and abort alike, because all three are values it produced; an unscoped abort has no
+value to resolve and fails loudly where the machine resumes.
+
+A pure machine resumes inline with no cell. Any other machine uses the private lock-free cell above (one
+native allocation, no `Std.Mutex`): a synchronous completion resolves before the await and resumes inline, a
+later completion (including on another thread) claims the parked continuation and runs it on the resolving
+thread once, and a duplicate resolution is ignored. The public mutex-guarded `RawCell` API, `runToCell`,
+`runAsyncScoped`, and the scoped `runK` path stay unchanged and guarded.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def runAsync [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (resume : α → IO Unit) : IO Unit :=
   match m with
   | .pure v => resume v      -- nothing to suspend on: no cell, no park
   | _ => do
-    let cell ← RawCell.new
-    runToCell m cell
-    RawCell.await cell resume
+    let cell ← vmCellNew
+    VMOf.runK none m
+      (fun v => do
+        match ← vmCellResolve cell v with
+        | none   => pure ()
+        | some w => w v)
+      (fun e => throw (OutOfRaise.toIOError e))
+      (fun r => throw r)
+    match ← vmCellAwait cell resume with
+    | some v => resume v
+    | none   => pure ()
 
 /-- **Run a machine under a cancellation scope.** The scope's token is read at every interpreter step and its
 registered timer retirements are run by `cancelNow`; the terminal continuation — value, raise or abort — runs

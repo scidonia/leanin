@@ -679,7 +679,11 @@ build_loader() {
   local leanin_lib="$repo_root/.lake/build/lib/libleanin_LeanIn.a"
   local netuv_lib="$repo_root/.lake/build/lib/libnetuv.a"
   local pinned_lib="$repo_root/.lake/build/lib/libpinned_cell.a"
-  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell \
+  local lane_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_common.a"
+  local spsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_spsc.a"
+  local sync_core_lib="$repo_root/.lake/build/lib/libsync_core.a"
+  local mpsc_handoff_lib="$repo_root/.lake/build/lib/liblane_handoff_mpsc.a"
+  timeout "$build_watchdog_seconds" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_spsc sync_core lane_handoff_mpsc \
     >"$tmp/loader-build.log" 2>&1 || status=$?
   if [ "$status" -eq 124 ]; then
     setup_error "$label: the loader's native dependencies did not finish within ${build_watchdog_seconds}s"
@@ -694,10 +698,18 @@ build_loader() {
     setup_error "$label: missing socket shim archive: $netuv_lib" "run: lake build netuv"
   [ -f "$pinned_lib" ] ||
     setup_error "$label: missing pinned-cell shim archive: $pinned_lib" "run: lake build pinned_cell"
+  [ -f "$lane_handoff_lib" ] ||
+    setup_error "$label: missing lane-handoff shim archive: $lane_handoff_lib" "run: lake build lane_handoff_common"
+  [ -f "$spsc_handoff_lib" ] ||
+    setup_error "$label: missing SPSC handoff shim archive: $spsc_handoff_lib" "run: lake build lane_handoff_spsc"
+  [ -f "$sync_core_lib" ] ||
+    setup_error "$label: missing native sync core archive: $sync_core_lib" "run: lake build sync_core"
+  [ -f "$mpsc_handoff_lib" ] ||
+    setup_error "$label: missing MPSC handoff shim archive: $mpsc_handoff_lib" "run: lake build lane_handoff_mpsc"
   loader_so="$tmp/lp-loader.so"
   status=0
   timeout 300 "${CC:-cc}" -shared -fPIC -o "$loader_so" \
-    -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" -luv \
+    -Wl,--whole-archive "$leanin_lib" -Wl,--no-whole-archive "$netuv_lib" "$pinned_lib" "$lane_handoff_lib" "$spsc_handoff_lib" "$sync_core_lib" "$mpsc_handoff_lib" -luv -pthread \
     >"$tmp/loader-cc.log" 2>&1 || status=$?
   if [ "$status" -ne 0 ]; then
     setup_error "$label: the interpreter loader did not build" \
