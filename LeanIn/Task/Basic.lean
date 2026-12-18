@@ -1092,15 +1092,6 @@ def Item.cancelled (it : Item) : IO Bool :=
   | some c => c.isSet
   | none   => return false
 
-/-- **Whether this step's token carries an admitted completion.** A commit point reserved `.completed` for an
-irreversible operation, so a cancellation flag no longer owns the outcome: the steps still needed to reach
-`Task.settleCompleted` and its `Join.resolveFirst?` publication must run. A token without that reservation —
-every token of an ordinary cancellation — answers `false` and keeps the ordinary skip. -/
-private def Item.completionCommitted (it : Item) : IO Bool :=
-  match it.cancel with
-  | some c => Cancel.completedCommitment c
-  | none   => return false
-
 /-- **Run a step on a carrier with index `i`.** The check is here, at the one place every carrier runs a
 step through, so a cancelled computation's steps are skipped whether they were enqueued before the
 cancellation or after it — the difference between this and a flag the computation itself has to poll.
@@ -1113,9 +1104,12 @@ while a token with no such reservation keeps the ordinary skip. The index is the
 what an `ofIndexed` root reads its route from.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
-  if ← it.cancelled then
-    unless ← it.completionCommitted do
-      return
+  match it.cancel with
+  | none => pure ()
+  | some c =>
+      if ← c.isSet then
+        unless ← Cancel.completedCommitment c do
+          return
   -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
   -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
   -- step. A guarded token — a finalizer's cleanup token or an awaited operation's context token — carries one,
@@ -1877,13 +1871,11 @@ That is the site the per-worker wake flag used to stand in for: the continuation
 *awaiting* step's route and be run on the *resolver's* thread, which is a push into a queue whose owner may be
 parked. Delivering an item on the resolver's own queue makes the push owner-made and the wake unnecessary.
 
-Reading then registering is not a race: if the value arrives between the two, `onReady` runs the continuation
-immediately, which is the case it exists for.
+`Join.onReady` carries the single read-and-register rule: its acquire load runs `k` inline when the value is
+already published, and a value that arrives after that read is seen by the lock-section recheck during
+registration, which runs `k` there and inserts no waiter.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
-def Async.await (t : Task α) : Async α := ⟨fun k ctx => do
-  match ← t.cell.value? with
-  | some v => k v ctx
-  | none   => Join.onReady t.cell ctx k⟩
+def Async.await (t : Task α) : Async α := ⟨fun k ctx => Join.onReady t.cell ctx k⟩
 
 namespace Cancel
 
