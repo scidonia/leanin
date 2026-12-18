@@ -11,6 +11,40 @@ remain out of this line until a concrete need or prerequisite lands.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "L244 found pre-existing fixture setup gaps: stop-drain rewrite_link keep list omits LaneHandoff/Net Capability exports, and pinned-conn requires .lake/packages which an empty manifest checkout does not create",
+      "changes": [
+        {
+          "item": "L244",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/stop-drain-contract.sh",
+            "tests/pinned-conn-contract.sh"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.25",
   "base": "1377b35441dbb020835323edc4eae4dd91176d16",
   "merge": "merge",
@@ -55,7 +89,9 @@ remain out of this line until a concrete need or prerequisite lands.
         "LeanIn/Runtime/Basic.lean",
         "c/netuv.c",
         "LeanIn/Test/Control.lean",
-        "LeanIn/Exe/Controls.lean"
+        "LeanIn/Exe/Controls.lean",
+        "tests/stop-drain-contract.sh",
+        "tests/pinned-conn-contract.sh"
       ],
       "overlap": "advisory",
       "order": 2,
@@ -73,7 +109,10 @@ remain out of this line until a concrete need or prerequisite lands.
       "id": "F246",
       "title": "Single-owner machine-direct connection fast path (#246)",
       "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, while preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
-      "dependsOn": ["A243", "L244"],
+      "dependsOn": [
+        "A243",
+        "L244"
+      ],
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
