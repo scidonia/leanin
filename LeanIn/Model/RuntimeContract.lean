@@ -2309,6 +2309,11 @@ def composedInitial : ComposedOwnership := {}
 def BackingCredit (l : CreditLedger) (p : PayloadId) : Prop :=
   ∃ c ∈ l.credits, c.objectId = p ∧ c.consumed = false ∧ c.target ≠ .callerOwned
 
+/-- A live credit that still belongs to the component domain (not caller-owned and not consumed).
+Interchangeable-reference backing may move between such credits for the one payload object. -/
+@[expose] def hasResidualLiveCredit (l : CreditLedger) : Prop :=
+  ∃ c ∈ l.credits, c.consumed = false ∧ c.target.isResidual = true
+
 /-- Boolean form of `BackingCredit` used by executable guards. -/
 @[expose] def liveBackingCreditFor (l : CreditLedger) (p : PayloadId) : Bool :=
   l.credits.any (fun x => decide
@@ -2505,9 +2510,61 @@ private theorem giveCreditToCaller_inv {l : CreditLedger} (h : CreditLedgerInv l
     · simp only [hcond, ite_false] at hcons ⊢
       exact h.consumed_target c0 hc0 hcons
 
+private theorem giveToCaller_live_residual_preimage {l : CreditLedger} {creditId : CreditId}
+    {owner : OwnerId} {x : Credit}
+    (hx : x ∈ (giveCreditToCaller l creditId owner).credits)
+    (hlive : x.consumed = false) (hres : x.target.isResidual = true) :
+    ∃ x0 ∈ l.credits, x0.consumed = false ∧ x0.target.isResidual = true ∧
+      x0.objectId = x.objectId := by
+  unfold giveCreditToCaller at hx
+  simp only [List.mem_map] at hx
+  rcases hx with ⟨x0, hx0, hxeq⟩
+  rw [← hxeq] at hlive hres
+  by_cases hcond : x0.id = creditId ∧ x0.consumed = false
+  · rw [if_pos hcond] at hres
+    simp [CreditTarget.isResidual] at hres
+  · rw [if_neg hcond] at hlive hres
+    have hcx : (if x0.id = creditId ∧ x0.consumed = false then
+        ({ x0 with target := .callerOwned, owner := some owner } : Credit) else x0) = x0 := by
+      rw [if_neg hcond]
+    refine ⟨x0, hx0, hlive, hres, ?_⟩
+    rw [← hxeq, hcx]
+
+private theorem hasResidualLiveCredit_giveToCaller_imp {l : CreditLedger}
+    {creditId : CreditId} {owner : OwnerId}
+    (h : hasResidualLiveCredit (giveCreditToCaller l creditId owner)) :
+    hasResidualLiveCredit l := by
+  rcases h with ⟨x, hx, hlive, hres⟩
+  rcases giveToCaller_live_residual_preimage hx hlive hres with ⟨x0, hx0, hl0, hr0, _⟩
+  exact ⟨x0, hx0, hl0, hr0⟩
+
+private theorem consumeCredit_live_residual_preimage {l : CreditLedger} {cid : CreditId}
+    {x : Credit}
+    (hx : x ∈ l.credits.map (fun c => consumeCredit c cid))
+    (hlive : x.consumed = false) (hres : x.target.isResidual = true) :
+    ∃ x0 ∈ l.credits, x0 = x ∧ x0.consumed = false ∧ x0.target.isResidual = true ∧
+      x0.id ≠ cid := by
+  simp only [List.mem_map] at hx
+  rcases hx with ⟨x0, hx0, hxeq⟩
+  rw [← hxeq] at hlive hres
+  unfold consumeCredit at hlive hres
+  by_cases hcond : x0.id = cid ∧ x0.consumed = false
+  · rw [if_pos hcond] at hlive
+    simp at hlive
+  · rw [if_neg hcond] at hlive hres
+    have hcx : consumeCredit x0 cid = x0 := by
+      unfold consumeCredit
+      rw [if_neg hcond]
+    refine ⟨x0, hx0, ?_, hlive, hres, ?_⟩
+    · rw [← hxeq, hcx]
+    · intro hid
+      exact hcond ⟨hid, hlive⟩
+
 /-- Composed ownership invariant: each component invariant, unique batch notices, a live
 non-caller-owned credit backing any slot payload or unretired detached batch payload, the slot
-payload only in a live slot state, and a live shell while the slot holds a payload. -/
+payload only in a live slot state, a live shell while the slot holds a payload, all live residual
+credits identifying the one payload object, and that payload object live while any residual live
+credit exists. -/
 structure ComposedInv (c : ComposedOwnership) : Prop where
   shell_inv : ObjInv c.shell
   payload_inv : ObjInv c.payloadObj
@@ -2523,11 +2580,43 @@ structure ComposedInv (c : ComposedOwnership) : Prop where
       c.slot.state = .extracting
   slot_live_shell : c.slot.payloadId.isSome = true → c.shell.destroyed = false
   claimed_live_shell : c.slot.state = .claimed → c.shell.destroyed = false
+  residual_credit_objects_agree :
+    ∀ x ∈ c.ledger.credits, ∀ y ∈ c.ledger.credits,
+      x.consumed = false → y.consumed = false →
+      x.target.isResidual = true → y.target.isResidual = true →
+        x.objectId = y.objectId
+  payload_object_live_for_residual_credit :
+    hasResidualLiveCredit c.ledger →
+      c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false
 
 /-- Explicit quiescence condition for completing composed teardown: no claimed or extracting
 writer/reader remains in the slot. -/
 def TeardownQuiescent (c : ComposedOwnership) : Prop :=
   c.slot.state ≠ .claimed ∧ c.slot.state ≠ .extracting ∧ c.slot.claimant = none
+
+/-- Completed teardown: destroy the shell and payload objects (finalizing each only when shell
+references and named pin authorities are both quiescent), consume every residual credit once,
+destruct the slot once and retire every detached batch once. -/
+def ComposedOwnership.teardown (c : ComposedOwnership) : ComposedOwnership :=
+  { shell := if c.shell.refs = 0 ∧ c.shell.pins = 0 then c.shell.destroy.finalize
+      else c.shell.destroy
+    payloadObj := if c.payloadObj.refs = 0 ∧ c.payloadObj.pins = 0 then
+        c.payloadObj.destroy.finalize
+      else c.payloadObj.destroy
+    ledger := c.ledger.teardownResidual
+    slot := c.slot.destroy
+    batches := c.batches.map (fun b => { b with retired := true }) }
+
+/-- First teardown phase: tombstone the slot while leaving shell, payload object, credit ledger and
+detached batches untouched. A claimed slot becomes destroy-pending with storage not safe-free and
+the payload still private; an extracting slot remains extracting until the reader releases it. -/
+def teardownBegin (c : ComposedOwnership) : ComposedOwnership :=
+  { c with slot := c.slot.destroy }
+
+/-- Guarded teardown phase: the residual-consuming body of `ComposedOwnership.teardown`, used
+only after `TeardownQuiescent` has been established. -/
+def teardownFinish (c : ComposedOwnership) : ComposedOwnership :=
+  c.teardown
 
 inductive ComposedOp where
   | shell (op : ObjOp)
@@ -2537,6 +2626,8 @@ inductive ComposedOp where
   | giveToCaller (creditId : CreditId) (owner : OwnerId)
   | detach (noticeId : NoticeId) (payload : Option PayloadId)
   | retire (noticeId : NoticeId)
+  | teardownBegin
+  | teardownFinish
 deriving DecidableEq, Repr
 
 def retireBatch (b : DetachedBatch) (nid : NoticeId) : DetachedBatch :=
@@ -2576,13 +2667,24 @@ inductive ComposedStep : ComposedOp → ComposedOwnership → ComposedOwnership 
         s'.destroyed = false) :
       ComposedStep (.shell op) c { c with shell := s' }
   | payload {c : ComposedOwnership} {op : ObjOp} {s' : ObjState}
-      (h : ObjStep op c.payloadObj s') :
+      (h : ObjStep op c.payloadObj s')
+      (creditKeepsPayload :
+        hasResidualLiveCredit c.ledger →
+          s'.destroyed = false ∧ s'.finalized = false) :
       ComposedStep (.payload op) c { c with payloadObj := s' }
   | credit {c : ComposedOwnership} {op : CreditOp} {l' : CreditLedger}
       (h : CreditStep op c.ledger l')
       (slotCreditOk : ∀ p, c.slot.payloadId = some p → SlotCreditBound l' c.slot)
       (batchCreditOk : ∀ b ∈ c.batches, b.retired = false → ∀ p,
-        b.payload = some p → BackingCredit l' p) :
+        b.payload = some p → BackingCredit l' p)
+      (objectAgreeOk :
+        ∀ x ∈ l'.credits, ∀ y ∈ l'.credits,
+          x.consumed = false → y.consumed = false →
+          x.target.isResidual = true → y.target.isResidual = true →
+            x.objectId = y.objectId)
+      (payloadLiveOk :
+        hasResidualLiveCredit l' →
+          c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false) :
       ComposedStep (.credit op) c { c with ledger := l' }
   | slot {c : ComposedOwnership} {op : SlotOp} {t' : SlotTable}
       (h : SlotStep op c.slot t')
@@ -2610,6 +2712,13 @@ inductive ComposedStep : ComposedOp → ComposedOwnership → ComposedOwnership 
       (live : ∃ b ∈ c.batches, b.noticeId = nid ∧ b.retired = false) :
       ComposedStep (.retire nid) c
         { c with batches := c.batches.map (fun b => retireBatch b nid) }
+  | teardownBegin {c : ComposedOwnership} :
+      ComposedStep .teardownBegin c (teardownBegin c)
+  | teardownFinish {c : ComposedOwnership}
+      (q : TeardownQuiescent c)
+      (writerRelinquished : c.slot.claimant = none)
+      (extractionReleased : c.slot.state ≠ .extracting) :
+      ComposedStep .teardownFinish c (teardownFinish c)
 
 private theorem nodup_append_single_notice {l : List NoticeId} {x : NoticeId}
     (h : l.Nodup) (fresh : x ∉ l) : (l ++ [x]).Nodup := by
@@ -2620,101 +2729,6 @@ private theorem nodup_append_single_notice {l : List NoticeId} {x : NoticeId}
   subst hb
   intro heq
   exact fresh (heq ▸ ha)
-
-theorem composedInitial_inv : ComposedInv composedInitial := by
-  refine ⟨objInitial_inv, objInitial_inv, creditLedgerInitial_inv, slotInitial_inv, by decide,
-    ?_, ?_, ?_, ?_, ?_⟩
-  · intro p hp; cases hp
-  · intro b hb; cases hb
-  · intro h; cases h
-  · intro h; cases h
-  · intro h; cases h
-
-theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
-    (st : ComposedStep op c d) (h : ComposedInv c) : ComposedInv d := by
-  cases st with
-  | shell hs slotLiveOk =>
-      refine ⟨obj_step_inv hs h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv,
-        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
-        h.slot_payload_state, ?_, ?_⟩
-      · intro hl; exact slotLiveOk (Or.inl hl)
-      · intro hc; exact slotLiveOk (Or.inr hc)
-  | payload hs =>
-      exact ⟨h.shell_inv, obj_step_inv hs h.payload_inv, h.ledger_inv, h.slot_inv,
-        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
-        h.slot_payload_state, h.slot_live_shell, h.claimed_live_shell⟩
-  | credit hc slotCreditOk batchCreditOk =>
-      exact ⟨h.shell_inv, h.payload_inv, credit_step_inv hc h.ledger_inv, h.slot_inv,
-        h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
-        h.slot_live_shell, h.claimed_live_shell⟩
-  | slot hs payloadCreditOk shellLiveOk =>
-      exact ⟨h.shell_inv, h.payload_inv, h.ledger_inv, slot_step_inv hs h.slot_inv,
-        h.batches_unique, payloadCreditOk, h.batch_payload_live_credit,
-        slot_payload_state_after_step hs h.slot_payload_state,
-        fun hl => shellLiveOk (Or.inl hl), fun hc => shellLiveOk (Or.inr hc)⟩
-  | @giveToCaller c creditId owner live slotStateOk slotCreditOk batchCreditOk =>
-      exact ⟨h.shell_inv, h.payload_inv, giveCreditToCaller_inv h.ledger_inv creditId owner,
-        h.slot_inv, h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
-        h.slot_live_shell, h.claimed_live_shell⟩
-  | detach fresh creditOk =>
-      refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
-        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
-        h.claimed_live_shell⟩
-      · simp only [List.map_append, List.map_cons, List.map_nil]
-        exact nodup_append_single_notice h.batches_unique (by simpa using fresh)
-      · intro b hb hret p hp
-        simp only [List.mem_append, List.mem_singleton] at hb
-        rcases hb with hbold | rfl
-        · exact h.batch_payload_live_credit b hbold hret p hp
-        · simpa using creditOk p hp
-  | retire live =>
-      refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
-        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
-        h.claimed_live_shell⟩
-      · rw [map_retireBatch_ids]; exact h.batches_unique
-      · intro b hb hret p hp
-        simp only [List.mem_map] at hb
-        rcases hb with ⟨b0, hb0, rfl⟩
-        have hb0ret : b0.retired = false := retireBatch_retired_false hret
-        have hp0 : b0.payload = some p := by
-          rw [← retireBatch_payload b0 _]
-          exact hp
-        exact h.batch_payload_live_credit b0 hb0 hb0ret p hp0
-
-inductive ComposedReachable : ComposedOwnership → Prop where
-  | init : ComposedReachable composedInitial
-  | step {op : ComposedOp} {c d : ComposedOwnership} :
-      ComposedReachable c → ComposedStep op c d → ComposedReachable d
-
-theorem composed_reachable_inv {c : ComposedOwnership} (h : ComposedReachable c) :
-    ComposedInv c := by
-  induction h with
-  | init => exact composedInitial_inv
-  | step _ st ih => exact composed_step_inv st ih
-
-/-- Completed teardown: destroy the shell and payload objects (finalizing each only when shell
-references and named pin authorities are both quiescent), consume every residual credit once,
-destruct the slot once and retire every detached batch once. -/
-def ComposedOwnership.teardown (c : ComposedOwnership) : ComposedOwnership :=
-  { shell := if c.shell.refs = 0 ∧ c.shell.pins = 0 then c.shell.destroy.finalize
-      else c.shell.destroy
-    payloadObj := if c.payloadObj.refs = 0 ∧ c.payloadObj.pins = 0 then
-        c.payloadObj.destroy.finalize
-      else c.payloadObj.destroy
-    ledger := c.ledger.teardownResidual
-    slot := c.slot.destroy
-    batches := c.batches.map (fun b => { b with retired := true }) }
-
-/-- First teardown phase: tombstone the slot while leaving shell, payload object, credit ledger and
-detached batches untouched. A claimed slot becomes destroy-pending with storage not safe-free and
-the payload still private; an extracting slot remains extracting until the reader releases it. -/
-def teardownBegin (c : ComposedOwnership) : ComposedOwnership :=
-  { c with slot := c.slot.destroy }
-
-/-- Guarded teardown phase: the residual-consuming body of `ComposedOwnership.teardown`, used
-only after `TeardownQuiescent` has been established. -/
-def teardownFinish (c : ComposedOwnership) : ComposedOwnership :=
-  c.teardown
 
 private theorem obj_destroy_refs (s : ObjState) : s.destroy.refs = s.refs := by
   unfold ObjState.destroy
@@ -2941,19 +2955,91 @@ private theorem slot_destroy_state_not_claimed_of_quiescent {c : ComposedOwnersh
     | ready => simp
     | extracting => simp
 
-/-- Guarded teardown preserves the full composed ownership invariant once the slot is quiescent
-(claimed writers have relinquished and extracting readers have released storage). -/
-theorem composed_teardown_finish_inv {c : ComposedOwnership}
-    (h : ComposedReachable c) (q : TeardownQuiescent c) :
+private theorem slot_destroy_payload_eq_or_none (t : SlotTable) :
+    (t.destroy).payloadId = none ∨ (t.destroy).payloadId = t.payloadId := by
+  unfold SlotTable.destroy
+  by_cases hd : t.destroyed = true
+  · rw [ite_eq_left hd]; exact Or.inr rfl
+  · rw [ite_eq_right hd]
+    cases hs : t.state with
+    | empty => simp [hs]
+    | closed => simp [hs]
+    | claimed => simp [hs]
+    | ready => simp [hs]
+    | extracting => simp [hs]
+
+private theorem slot_destroy_state_claimed_imp (t : SlotTable)
+    (hc : (t.destroy).state = .claimed) : t.state = .claimed := by
+  unfold SlotTable.destroy at hc
+  by_cases hd : t.destroyed = true
+  · rw [ite_eq_left hd] at hc; exact hc
+  · rw [ite_eq_right hd] at hc
+    cases hs : t.state with
+    | empty => simp [hs] at hc
+    | closed => simp [hs] at hc
+    | claimed => rfl
+    | ready => simp [hs] at hc
+    | extracting => simp [hs] at hc
+
+private theorem teardownResidualCredit_no_residual_live (c : Credit) :
+    (teardownResidualCredit c).consumed = false →
+    (teardownResidualCredit c).target.isResidual = true → False := by
+  unfold teardownResidualCredit
+  intro hc hr
+  by_cases h : c.consumed = false ∧ c.target.isResidual = true
+  · rw [if_pos h] at hc
+    simp at hc
+  · rw [if_neg h] at hc hr
+    exact h ⟨hc, hr⟩
+
+private theorem hasResidualLiveCredit_teardownResidual_false {l : CreditLedger} :
+    ¬ hasResidualLiveCredit l.teardownResidual := by
+  rintro ⟨x, hx, hcons, hres⟩
+  unfold CreditLedger.teardownResidual at hx
+  simp only [List.mem_map] at hx
+  rcases hx with ⟨c0, _, rfl⟩
+  exact teardownResidualCredit_no_residual_live c0 hcons hres
+
+private theorem composed_teardownBegin_inv {c : ComposedOwnership}
+    (h : ComposedInv c) : ComposedInv (teardownBegin c) := by
+  have hslot : SlotInv (teardownBegin c).slot :=
+    slot_step_inv (SlotStep.destroy (t := c.slot)) h.slot_inv
+  refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, hslot, h.batches_unique, ?_, ?_, ?_,
+    ?_, ?_, h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit⟩
+  · intro p hp
+    change c.slot.destroy.payloadId = some p at hp
+    rcases slot_destroy_payload_eq_or_none c.slot with hnone | heq
+    · rw [hnone] at hp; cases hp
+    · have hpOld : c.slot.payloadId = some p := by rw [heq] at hp; exact hp
+      exact slot_credit_bound_payload_eq (h.slot_payload_live_credit p hpOld) heq
+  · intro b hb hret p hp
+    exact h.batch_payload_live_credit b hb hret p hp
+  · exact slot_payload_state_after_step (SlotStep.destroy (t := c.slot)) h.slot_payload_state
+  · intro hl
+    change c.slot.destroy.payloadId.isSome = true at hl
+    rcases slot_destroy_payload_eq_or_none c.slot with hnone | heq
+    · rw [hnone] at hl; cases hl
+    · have hpOld : c.slot.payloadId.isSome = true := by
+        rw [heq] at hl
+        exact hl
+      exact h.slot_live_shell hpOld
+  · intro hc
+    change (c.slot.destroy).state = .claimed at hc
+    exact h.claimed_live_shell (slot_destroy_state_claimed_imp c.slot hc)
+
+private theorem composed_teardown_finish_inv_of_inv {c : ComposedOwnership}
+    (hinv : ComposedInv c) (q : TeardownQuiescent c) :
     ComposedInv (teardownFinish c) := by
-  have hinv := composed_reachable_inv h
   have hledger := creditLedgerInv_teardownResidual hinv.ledger_inv
   have hshell := teardown_obj_inv hinv.shell_inv
   have hpayload := teardown_obj_inv hinv.payload_inv
   have hslot := slot_step_inv (SlotStep.destroy (t := c.slot)) hinv.slot_inv
   have hpayloadNone := slot_destroy_payload_none_of_quiescent hinv q
   have hslotNotClaimed := slot_destroy_state_not_claimed_of_quiescent q
-  refine ⟨hshell, hpayload, hledger, hslot, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have hnoResidual : ¬ hasResidualLiveCredit (teardownFinish c).ledger := by
+    change ¬ hasResidualLiveCredit c.ledger.teardownResidual
+    exact hasResidualLiveCredit_teardownResidual_false
+  refine ⟨hshell, hpayload, hledger, hslot, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp only [teardownFinish, ComposedOwnership.teardown]
     rw [teardown_batches_notice_ids c.batches]
     exact hinv.batches_unique
@@ -2969,6 +3055,138 @@ theorem composed_teardown_finish_inv {c : ComposedOwnership}
     simp [teardownFinish, ComposedOwnership.teardown, hpayloadNone] at hl
   · intro hc
     exact absurd hc (by simpa [teardownFinish, ComposedOwnership.teardown] using hslotNotClaimed)
+  · intro x hx y hy hlive _ hres _
+    exact absurd ⟨x, hx, hlive, hres⟩ hnoResidual
+  · intro hres
+    exact absurd hres hnoResidual
+
+theorem composedInitial_inv : ComposedInv composedInitial := by
+  refine ⟨objInitial_inv, objInitial_inv, creditLedgerInitial_inv, slotInitial_inv, by decide,
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro p hp; cases hp
+  · intro b hb; cases hb
+  · intro h; cases h
+  · intro h; cases h
+  · intro h; cases h
+  · intro x hx; cases hx
+  · intro h; rcases h with ⟨x, hx, _⟩; cases hx
+
+theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
+    (st : ComposedStep op c d) (h : ComposedInv c) : ComposedInv d := by
+  cases st with
+  | shell hs slotLiveOk =>
+      refine ⟨obj_step_inv hs h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv,
+        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
+        h.slot_payload_state, ?_, ?_, h.residual_credit_objects_agree,
+        h.payload_object_live_for_residual_credit⟩
+      · intro hl; exact slotLiveOk (Or.inl hl)
+      · intro hc; exact slotLiveOk (Or.inr hc)
+  | payload hs creditKeepsPayload =>
+      refine ⟨h.shell_inv, obj_step_inv hs h.payload_inv, h.ledger_inv, h.slot_inv,
+        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
+        h.slot_payload_state, h.slot_live_shell, h.claimed_live_shell,
+        h.residual_credit_objects_agree, ?_⟩
+      · intro hres; exact creditKeepsPayload hres
+  | credit hc slotCreditOk batchCreditOk objectAgreeOk payloadLiveOk =>
+      exact ⟨h.shell_inv, h.payload_inv, credit_step_inv hc h.ledger_inv, h.slot_inv,
+        h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
+        h.slot_live_shell, h.claimed_live_shell, objectAgreeOk, payloadLiveOk⟩
+  | slot hs payloadCreditOk shellLiveOk =>
+      exact ⟨h.shell_inv, h.payload_inv, h.ledger_inv, slot_step_inv hs h.slot_inv,
+        h.batches_unique, payloadCreditOk, h.batch_payload_live_credit,
+        slot_payload_state_after_step hs h.slot_payload_state,
+        fun hl => shellLiveOk (Or.inl hl), fun hc => shellLiveOk (Or.inr hc),
+        h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit⟩
+  | @giveToCaller c creditId owner live slotStateOk slotCreditOk batchCreditOk =>
+      refine ⟨h.shell_inv, h.payload_inv, giveCreditToCaller_inv h.ledger_inv creditId owner,
+        h.slot_inv, h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
+        h.slot_live_shell, h.claimed_live_shell, ?_, ?_⟩
+      · intro x hx y hy hxl hyl hxr hyr
+        rcases giveToCaller_live_residual_preimage hx hxl hxr with
+          ⟨x0, hx0, hxl0, hxr0, hxo⟩
+        rcases giveToCaller_live_residual_preimage hy hyl hyr with
+          ⟨y0, hy0, hyl0, hyr0, hyo⟩
+        have heq := h.residual_credit_objects_agree x0 hx0 y0 hy0 hxl0 hyl0 hxr0 hyr0
+        rw [← hxo, ← hyo, heq]
+      · intro hl
+        exact h.payload_object_live_for_residual_credit
+          (hasResidualLiveCredit_giveToCaller_imp hl)
+  | detach fresh creditOk =>
+      refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
+        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
+        h.claimed_live_shell, h.residual_credit_objects_agree,
+        h.payload_object_live_for_residual_credit⟩
+      · simp only [List.map_append, List.map_cons, List.map_nil]
+        exact nodup_append_single_notice h.batches_unique (by simpa using fresh)
+      · intro b hb hret p hp
+        simp only [List.mem_append, List.mem_singleton] at hb
+        rcases hb with hbold | rfl
+        · exact h.batch_payload_live_credit b hbold hret p hp
+        · simpa using creditOk p hp
+  | retire live =>
+      refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
+        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
+        h.claimed_live_shell, h.residual_credit_objects_agree,
+        h.payload_object_live_for_residual_credit⟩
+      · rw [map_retireBatch_ids]; exact h.batches_unique
+      · intro b hb hret p hp
+        simp only [List.mem_map] at hb
+        rcases hb with ⟨b0, hb0, rfl⟩
+        have hb0ret : b0.retired = false := retireBatch_retired_false hret
+        have hp0 : b0.payload = some p := by
+          rw [← retireBatch_payload b0 _]
+          exact hp
+        exact h.batch_payload_live_credit b0 hb0 hb0ret p hp0
+  | teardownBegin =>
+      exact composed_teardownBegin_inv h
+  | teardownFinish q _ _ =>
+      exact composed_teardown_finish_inv_of_inv h q
+
+inductive ComposedReachable : ComposedOwnership → Prop where
+  | init : ComposedReachable composedInitial
+  | step {op : ComposedOp} {c d : ComposedOwnership} :
+      ComposedReachable c → ComposedStep op c d → ComposedReachable d
+
+theorem composed_reachable_inv {c : ComposedOwnership} (h : ComposedReachable c) :
+    ComposedInv c := by
+  induction h with
+  | init => exact composedInitial_inv
+  | step _ st ih => exact composed_step_inv st ih
+
+/-- Continuous backing: a slot carrying a payload or an unretired detached batch with a payload is
+backed by a live non-caller-owned credit, and a residual live credit keeps the payload object
+non-destroyed and non-finalized. Interchangeable credits may take over while this holds. -/
+theorem composed_backing_continuous {c : ComposedOwnership}
+    (h : ComposedReachable c) :
+    (∀ p, c.slot.payloadId = some p → SlotCreditBound c.ledger c.slot) ∧
+      (∀ b ∈ c.batches, b.retired = false → ∀ p, b.payload = some p →
+        BackingCredit c.ledger p) ∧
+      (hasResidualLiveCredit c.ledger →
+        c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false) := by
+  have hinv := composed_reachable_inv h
+  exact ⟨hinv.slot_payload_live_credit, hinv.batch_payload_live_credit,
+    hinv.payload_object_live_for_residual_credit⟩
+
+theorem composed_live_credit_keeps_payload_obj_live {c : ComposedOwnership}
+    (h : ComposedReachable c) {x : Credit} (hx : x ∈ c.ledger.credits)
+    (hlive : x.consumed = false) (hres : x.target.isResidual = true) :
+    c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false :=
+  (composed_reachable_inv h).payload_object_live_for_residual_credit
+    ⟨x, hx, hlive, hres⟩
+
+/-- Guarded teardown preserves the full composed ownership invariant once the slot is quiescent
+(claimed writers have relinquished and extracting readers have released storage). -/
+theorem composed_teardown_finish_inv {c : ComposedOwnership}
+    (h : ComposedReachable c) (q : TeardownQuiescent c) :
+    ComposedInv (teardownFinish c) :=
+  composed_teardown_finish_inv_of_inv (composed_reachable_inv h) q
+
+theorem composed_teardown_finish_step_inv {c d : ComposedOwnership}
+    (st : ComposedStep .teardownFinish c d) (hinv : ComposedInv c) :
+    ComposedInv d := by
+  cases st with
+  | teardownFinish q _ _ =>
+      exact composed_teardown_finish_inv_of_inv hinv q
 
 /-- Theorem: completed teardown disposes every live residual credit exactly once (id-preserving),
 leaves caller-owned credits untouched, destroys/finalizes each shell/payload object with one
@@ -3097,9 +3315,19 @@ theorem composed_duplicate_object_teardown_witness :
   have h1 : ComposedStep (.credit (.create c1 a .storedForPublication o1)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.credit (.create c2 a .slotPublication o2)) c1s c2s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c2s, c1s, c0, composedInitial, c1, c2, a] at hx hy
+        rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h3 : ComposedStep (.detach nid (some a)) c2s c3s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3178,9 +3406,19 @@ theorem composed_caller_credit_survives_teardown :
   have h1 : ComposedStep (.credit (.create residual obj .storedForPublication owner2)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.credit (.create caller obj .slotPublication owner2)) c1s c2s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c2s, c1s, c0, composedInitial, residual, caller] at hx hy
+        rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h3 : ComposedStep (.giveToCaller caller owner) c2s c3s :=
     ComposedStep.giveToCaller (by decide) (by decide)
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3234,6 +3472,11 @@ theorem composed_shell_destroy_then_claim_refused :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.shell .destroy) c1s c2s :=
     ComposedStep.shell (ObjStep.destroy c1s.shell)
       (by intro h; cases h with | inl hl => cases hl | inr hc => cases hc)
@@ -3277,6 +3520,11 @@ theorem caller_credit_cannot_back_slot :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner2)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.giveToCaller cid owner) c1s c2s :=
     ComposedStep.giveToCaller (by decide) (by decide)
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3373,6 +3621,11 @@ theorem slot_claim_with_backing_credit_witness :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 cInitial :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [cInitial, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound1) (by intro _; exact hshell)
@@ -3425,6 +3678,11 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
   have h1 : ComposedStep (.credit (.create cid a .detachedBatch owner)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.detach nid (some a)) c1s c2s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3448,7 +3706,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
   have hno : ¬ (∃ t, ComposedStep (.credit (.consume cid)) c2s t) := by
     rintro ⟨t, step⟩
     cases step with
-    | credit hc slotOk batchOk =>
+    | credit hc slotOk batchOk _ _ =>
         have hb : BackingCredit _ a :=
           batchOk { noticeId := nid, payload := some a, retired := false }
             (by simp [c2s, c1s, c0, composedInitial, nid, a]) rfl a rfl
@@ -3458,7 +3716,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
     let lFinal : CreditLedger :=
       { cRet.ledger with credits := cRet.ledger.credits.map (fun c => consumeCredit c cid) }
     let d : ComposedOwnership := { cRet with ledger := lFinal }
-    refine ⟨d, ComposedStep.credit ?_ ?_ ?_⟩
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_⟩
     · exact CreditStep.consume (by
         refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
         simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a])
@@ -3469,6 +3727,23 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
       simp [cRet, c2s, c1s, c0, composedInitial, retireBatch, nid, a] at hb
       rcases hb with rfl
       simp at hret
+    · intro x hx y hy hxl hyl hxr hyr
+      rcases consumeCredit_live_residual_preimage hx hxl hxr with ⟨x0, hx0, hxe, _, _, _⟩
+      rcases consumeCredit_live_residual_preimage hy hyl hyr with ⟨y0, hy0, hye, _, _, _⟩
+      have hxeq : x = x0 := hxe.symm
+      have hyeq : y = y0 := hye.symm
+      rw [hxeq, hyeq]
+      simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a] at hx0 hy0
+      rcases hx0 with rfl
+      rcases hy0 with rfl
+      rfl
+    · intro hres
+      rcases hres with ⟨x, hx, hcons, hresT⟩
+      rcases consumeCredit_live_residual_preimage hx hcons hresT with
+        ⟨x0, hx0, _, _, _, hne⟩
+      simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a] at hx0
+      rcases hx0 with rfl
+      exact absurd rfl hne
   refine ⟨c2s, cRet, cid, a, nid, hr, hrRet, by decide, by decide, ?_, hcred, hno, ?_, hconsume⟩
   · intro b hb; simp [c2s, c1s, c0, composedInitial] at hb; rcases hb with rfl; rfl
   · intro b hb
@@ -3512,6 +3787,11 @@ theorem batch_shared_credit_consumption_refused :
   have h1 : ComposedStep (.credit (.create cid a .detachedBatch owner)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.detach n1 (some a)) c1s c2s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3546,7 +3826,7 @@ theorem batch_shared_credit_consumption_refused :
     intro s hbatch hcred hstep
     rcases hstep with ⟨t, step⟩
     cases step with
-    | credit hc slotOk batchOk =>
+    | credit hc slotOk batchOk _ _ =>
         rcases hbatch with ⟨b, hbmem, hbret, hbpay⟩
         have hb : BackingCredit _ a := batchOk b hbmem hbret a hbpay
         rcases backingCredit_of_consume hc hb with ⟨x, hxmem, _, _, _, hne⟩
@@ -3577,7 +3857,7 @@ theorem batch_shared_credit_consumption_refused :
     let lFinal : CreditLedger :=
       { cBothR.ledger with credits := cBothR.ledger.credits.map (fun c => consumeCredit c cid) }
     let d : ComposedOwnership := { cBothR with ledger := lFinal }
-    refine ⟨d, ComposedStep.credit ?_ ?_ ?_⟩
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_⟩
     · exact CreditStep.consume (by
         refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
         simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a])
@@ -3587,6 +3867,23 @@ theorem batch_shared_credit_consumption_refused :
     · intro b hb hret p hp
       simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2, a] at hb
       rcases hb with hb | hb <;> rw [hb] at hret <;> simp at hret
+    · intro x hx y hy hxl hyl hxr hyr
+      rcases consumeCredit_live_residual_preimage hx hxl hxr with ⟨x0, hx0, hxe, _, _, _⟩
+      rcases consumeCredit_live_residual_preimage hy hyl hyr with ⟨y0, hy0, hye, _, _, _⟩
+      have hxeq : x = x0 := hxe.symm
+      have hyeq : y = y0 := hye.symm
+      rw [hxeq, hyeq]
+      simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a] at hx0 hy0
+      rcases hx0 with rfl
+      rcases hy0 with rfl
+      rfl
+    · intro hres
+      rcases hres with ⟨x, hx, hcons, hresT⟩
+      rcases consumeCredit_live_residual_preimage hx hcons hresT with
+        ⟨x0, hx0, _, _, _, hne⟩
+      simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a] at hx0
+      rcases hx0 with rfl
+      exact absurd rfl hne
   refine ⟨c3s, cOne, cBothR, cid, a, n1, n2, hr3, hrOne, hrBothR, by decide, by decide,
     ?_, hno3, ?_, hnoOne, ?_, hconsume⟩
   · intro b hb
@@ -3607,16 +3904,16 @@ theorem batch_shared_credit_refused :
     ⟨cBoth, _, _, cid, a, _, _, hreach, _, _, hlen, hcredLen, _, hno, _⟩
   exact ⟨cBoth, cid, a, hreach, hlen, hcredLen, hno⟩
 
-/-- Positive witness: two detachments with distinct payloads are backed by distinct live credits. -/
+/-- Positive witness: two detachments sharing one payload object are backed by distinct live
+credits; a composed state keeps one payload object across its live residual credits. -/
 theorem two_batches_distinct_credits_witness :
-    ∃ (c : ComposedOwnership) (a1 a2 : PayloadId) (c1 c2 : CreditId) (n1 n2 : NoticeId),
-      c1 ≠ c2 ∧ a1 ≠ a2 ∧ n1 ≠ n2 ∧ ComposedReachable c ∧
+    ∃ (c : ComposedOwnership) (a : PayloadId) (c1 c2 : CreditId) (n1 n2 : NoticeId),
+      c1 ≠ c2 ∧ n1 ≠ n2 ∧ ComposedReachable c ∧
         c.ledger.credits.map Credit.id = [c1, c2] ∧
         c.batches.map (fun b => b.noticeId) = [n1, n2] ∧
-        (∃ x ∈ c.ledger.credits, x.id = c1 ∧ x.objectId = a1 ∧ x.consumed = false) ∧
-        (∃ y ∈ c.ledger.credits, y.id = c2 ∧ y.objectId = a2 ∧ y.consumed = false) := by
-  let a1 : PayloadId := PayloadId.mk 1
-  let a2 : PayloadId := PayloadId.mk 2
+        (∃ x ∈ c.ledger.credits, x.id = c1 ∧ x.objectId = a ∧ x.consumed = false) ∧
+        (∃ y ∈ c.ledger.credits, y.id = c2 ∧ y.objectId = a ∧ y.consumed = false) := by
+  let a : PayloadId := PayloadId.mk 1
   let c1 : CreditId := CreditId.mk 11
   let c2 : CreditId := CreditId.mk 22
   let n1 : NoticeId := NoticeId.mk 3
@@ -3625,53 +3922,63 @@ theorem two_batches_distinct_credits_witness :
   let c0 := composedInitial
   let s1 : ComposedOwnership :=
     { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
-        [Credit.mk c1 a1 .detachedBatch (some owner) false] } }
+        [Credit.mk c1 a .detachedBatch (some owner) false] } }
   let s2 : ComposedOwnership :=
     { s1 with batches := s1.batches ++
-        [{ noticeId := n1, payload := some a1, retired := false }] }
+        [{ noticeId := n1, payload := some a, retired := false }] }
   let s3 : ComposedOwnership :=
     { s2 with ledger := { s2.ledger with credits := s2.ledger.credits ++
-        [Credit.mk c2 a2 .detachedBatch (some owner) false] } }
+        [Credit.mk c2 a .detachedBatch (some owner) false] } }
   let s4 : ComposedOwnership :=
     { s3 with batches := s3.batches ++
-        [{ noticeId := n2, payload := some a2, retired := false }] }
-  have h1 : ComposedStep (.credit (.create c1 a1 .detachedBatch owner)) c0 s1 :=
+        [{ noticeId := n2, payload := some a, retired := false }] }
+  have h1 : ComposedStep (.credit (.create c1 a .detachedBatch owner)) c0 s1 :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
-  have h2 : ComposedStep (.detach n1 (some a1)) s1 s2 :=
+      (by
+        intro x hx y hy _ _ _ _
+        simp [s1, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+  have h2 : ComposedStep (.detach n1 (some a)) s1 s2 :=
     ComposedStep.detach (by decide) (by
       intro p hp
       injection hp with hp'
       subst hp'
-      exact ⟨Credit.mk c1 a1 .detachedBatch (some owner) false,
-        by simp [s1, c0, composedInitial, c1, a1], rfl, rfl, by decide⟩)
-  have h3 : ComposedStep (.credit (.create c2 a2 .detachedBatch owner)) s2 s3 :=
+      exact ⟨Credit.mk c1 a .detachedBatch (some owner) false,
+        by simp [s1, c0, composedInitial, c1, a], rfl, rfl, by decide⟩)
+  have h3 : ComposedStep (.credit (.create c2 a .detachedBatch owner)) s2 s3 :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp)
       (by
         intro b hb hret p hp
-        simp [s2, s1, c0, composedInitial, n1, a1] at hb
+        simp [s2, s1, c0, composedInitial, n1, a] at hb
         rcases hb with rfl
         injection hp with hp'
         subst hp'
-        exact ⟨Credit.mk c1 a1 .detachedBatch (some owner) false,
-          by simp [s2, s1, c0, composedInitial, c1, a1], rfl, rfl, by decide⟩)
-  have h4 : ComposedStep (.detach n2 (some a2)) s3 s4 :=
+        exact ⟨Credit.mk c1 a .detachedBatch (some owner) false,
+          by simp [s2, s1, c0, composedInitial, c1, a], rfl, rfl, by decide⟩)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [s3, s2, s1, c0, composedInitial, c1, c2, a] at hx hy
+        rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+  have h4 : ComposedStep (.detach n2 (some a)) s3 s4 :=
     ComposedStep.detach (by decide) (by
       intro p hp
       injection hp with hp'
       subst hp'
-      exact ⟨Credit.mk c2 a2 .detachedBatch (some owner) false,
-        by simp [s3, s2, s1, c0, composedInitial, c1, c2, a1, a2], rfl, rfl, by decide⟩)
+      exact ⟨Credit.mk c2 a .detachedBatch (some owner) false,
+        by simp [s3, s2, s1, c0, composedInitial, c1, c2, a], rfl, rfl, by decide⟩)
   have hr : ComposedReachable s4 :=
     ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
       (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4
-  refine ⟨s4, a1, a2, c1, c2, n1, n2, by decide, by decide, by decide, hr, by decide,
+  refine ⟨s4, a, c1, c2, n1, n2, by decide, by decide, hr, by decide,
     by decide, ?_, ?_⟩
-  · refine ⟨Credit.mk c1 a1 .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
-    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a1, a2]
-  · refine ⟨Credit.mk c2 a2 .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
-    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a1, a2]
+  · refine ⟨Credit.mk c1 a .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
+    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a]
+  · refine ⟨Credit.mk c2 a .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
+    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a]
 
 /-- A shell destroy composed step is blocked while the slot holds a payload. -/
 theorem shell_destroy_blocked_while_slot_holds_payload
@@ -3756,6 +4063,11 @@ theorem composed_teardown_writer_handoff_witness :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound) (by intro _; exact hshell)
@@ -3763,12 +4075,8 @@ theorem composed_teardown_writer_handoff_witness :
     ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
   have hboundB : SlotCreditBound c.ledger cB.slot := by
     exact slot_credit_bound_payload_eq (l := c.ledger) hbound (by rfl)
-  have hDestroy : SlotStep .destroy c.slot cB.slot := SlotStep.destroy c.slot
-  have h3 : ComposedStep (.slot .destroy) c cB :=
-    ComposedStep.slot hDestroy
-      (by intro p hp; exact slot_credit_bound_payload_eq (l := c.ledger) hbound (by
-        cases hp; rfl))
-      (by intro _; exact hshell)
+  have h3 : ComposedStep .teardownBegin c cB :=
+    ComposedStep.teardownBegin (c := c)
   have hrB : ComposedReachable cB := ComposedReachable.step hr h3
   have hRel : SlotStep (.relinquishClaim writer gen owner) cB.slot sQ := by
     refine SlotStep.relinquishClaim (by decide) (by decide) (by decide) (by decide) (by decide)
@@ -3781,7 +4089,9 @@ theorem composed_teardown_writer_handoff_witness :
     refine ⟨?_, ?_, rfl⟩
     · intro h; cases h
     · intro h; cases h
-  have hFin := composed_teardown_finish_inv hrQ hQ
+  have hFinStep : ComposedStep .teardownFinish cQ (teardownFinish cQ) :=
+    ComposedStep.teardownFinish (c := cQ) hQ rfl (by intro h; cases h)
+  have hFin := composed_teardown_finish_step_inv hFinStep (composed_reachable_inv hrQ)
   have hSafe : (teardownFinish cQ).slot.safeFree = true := by
     simp [teardownFinish, ComposedOwnership.teardown, cQ, sQ, cB, teardownBegin, c, c1s,
       c0, composedInitial, s1, slotInitial, SlotTable.destroy]
@@ -3881,6 +4191,11 @@ theorem composed_teardown_extraction_finish_witness :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 cInitial :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [cInitial, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound1) (by intro _; exact hshell)
@@ -3901,12 +4216,8 @@ theorem composed_teardown_extraction_finish_witness :
     ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
       (ComposedReachable.step (ComposedReachable.step
         (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4) h5) h6
-  have hDestroy : SlotStep .destroy c.slot cB.slot := SlotStep.destroy c.slot
-  have h7 : ComposedStep (.slot .destroy) c cB :=
-    ComposedStep.slot hDestroy
-      (by intro p hp; exact slot_credit_bound_payload_eq (l := c.ledger) hbound5 (by
-        cases hp; rfl))
-      (by intro _; exact hshell)
+  have h7 : ComposedStep .teardownBegin c cB :=
+    ComposedStep.teardownBegin (c := c)
   have hrB : ComposedReachable cB := ComposedReachable.step hr h7
   have hRel : SlotStep (.releaseStorage reader gen) cB.slot sQ := by
     refine SlotStep.releaseStorage (by decide) (by decide) (by decide)
@@ -3919,7 +4230,9 @@ theorem composed_teardown_extraction_finish_witness :
     refine ⟨?_, ?_, rfl⟩
     · intro h; cases h
     · intro h; cases h
-  have hFin := composed_teardown_finish_inv hrQ hQ
+  have hFinStep : ComposedStep .teardownFinish cQ (teardownFinish cQ) :=
+    ComposedStep.teardownFinish (c := cQ) hQ rfl (by intro h; cases h)
+  have hFin := composed_teardown_finish_step_inv hFinStep (composed_reachable_inv hrQ)
   have hSafe : (teardownFinish cQ).slot.safeFree = true := by
     simp [teardownFinish, ComposedOwnership.teardown, cQ, sQ, cB, teardownBegin, c,
       cReady, cMarked, cInit, cClaimed, cInitial, c0, composedInitial, s1, s2, s3, s4,
@@ -3968,6 +4281,11 @@ theorem composed_raw_teardown_claimed_breaks_inv :
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
   have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound) (by intro _; exact hshell)
@@ -3990,6 +4308,159 @@ theorem composed_raw_teardown_claimed_breaks_inv :
     rw [hdead] at hslive
     cases hslive
   exact ⟨c, a, cid, writer, hr, rfl, rfl, hnotQ, hnotInv⟩
+
+/-- Positive witness for interchangeable-reference backing: credit `c1` detaches notices `n1`
+and `n2` for payload `a`, credit `c2` is created for the same payload and slot publication target,
+and `c1` is consumed; the reachable result keeps `c2` live and backing both unretired batches and
+the payload. Specific credit identity and storage generation are not bound from the slot or batch. -/
+theorem composed_interchangeable_backing_witness :
+    ∃ (c : ComposedOwnership) (a : PayloadId) (c1 c2 : CreditId)
+      (n1 n2 : NoticeId),
+      c1 ≠ c2 ∧ ComposedReachable c ∧
+        c.batches.length = 2 ∧
+        c.batches.map (fun b => b.noticeId) = [n1, n2] ∧
+        (∀ b ∈ c.batches, b.retired = false ∧ b.payload = some a) ∧
+        (∃ x ∈ c.ledger.credits, x.id = c2 ∧ x.objectId = a ∧
+          x.consumed = false ∧ x.target.isResidual = true) ∧
+        (∃ y ∈ c.ledger.credits, y.id = c1 ∧ y.consumed = true) ∧
+        (∀ b ∈ c.batches, b.retired = false → ∀ p, b.payload = some p →
+          BackingCredit c.ledger p) ∧
+        BackingCredit c.ledger a ∧
+        (∀ p, c.slot.payloadId = some p → SlotCreditBound c.ledger c.slot) := by
+  let a : PayloadId := PayloadId.mk 1
+  let c1 : CreditId := CreditId.mk 11
+  let c2 : CreditId := CreditId.mk 22
+  let o1 : OwnerId := OwnerId.mk 1
+  let o2 : OwnerId := OwnerId.mk 2
+  let n1 : NoticeId := NoticeId.mk 3
+  let n2 : NoticeId := NoticeId.mk 4
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk c1 a .detachedBatch (some o1) false] } }
+  let c2s : ComposedOwnership :=
+    { c1s with batches := c1s.batches ++
+        [{ noticeId := n1, payload := some a, retired := false }] }
+  let c3s : ComposedOwnership :=
+    { c2s with batches := c2s.batches ++
+        [{ noticeId := n2, payload := some a, retired := false }] }
+  let c4s : ComposedOwnership :=
+    { c3s with ledger := { c3s.ledger with credits := c3s.ledger.credits ++
+        [Credit.mk c2 a .slotPublication (some o2) false] } }
+  let l5 : CreditLedger :=
+    { c4s.ledger with credits := List.map (fun c => consumeCredit c c1) c4s.ledger.credits }
+  let c5s : ComposedOwnership := { c4s with ledger := l5 }
+  have h1 : ComposedStep (.credit (.create c1 a .detachedBatch o1)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+  have h2 : ComposedStep (.detach n1 (some a)) c1s c2s :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk c1 a .detachedBatch (some o1) false,
+        by simp [c1s, c0, composedInitial, c1, a], rfl, rfl, by decide⟩)
+  have h3 : ComposedStep (.detach n2 (some a)) c2s c3s :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk c1 a .detachedBatch (some o1) false,
+        by simp [c2s, c1s, c0, composedInitial, c1, a], rfl, rfl, by decide⟩)
+  have h4 : ComposedStep (.credit (.create c2 a .slotPublication o2)) c3s c4s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp)
+      (by
+        intro b hb hret p hp
+        simp [c3s, c2s, c1s, c0, composedInitial, n1, n2, a] at hb
+        rcases hb with rfl | rfl
+        · injection hp with hp'
+          subst hp'
+          exact ⟨Credit.mk c1 a .detachedBatch (some o1) false,
+            by simp [c3s, c2s, c1s, c0, composedInitial, c1, a], rfl, rfl, by decide⟩
+        · injection hp with hp'
+          subst hp'
+          exact ⟨Credit.mk c1 a .detachedBatch (some o1) false,
+            by simp [c3s, c2s, c1s, c0, composedInitial, c1, a], rfl, rfl, by decide⟩)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, a] at hx hy
+        rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+  have hmem_c2 : Credit.mk c2 a .slotPublication (some o2) false ∈ c5s.ledger.credits := by
+    simp [c5s, l5, c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, consumeCredit, a]
+  have hback_c2 : BackingCredit c5s.ledger a :=
+    ⟨Credit.mk c2 a .slotPublication (some o2) false, hmem_c2, rfl, rfl, by decide⟩
+  have h5 : ComposedStep (.credit (.consume c1)) c4s c5s :=
+    ComposedStep.credit (CreditStep.consume (by
+        refine ⟨Credit.mk c1 a .detachedBatch (some o1) false, ?_, rfl, rfl⟩
+        simp [c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, a]))
+      (by intro p hp; cases hp)
+      (by
+        intro b hb hret p hp
+        simp [c4s, c3s, c2s, c1s, c0, composedInitial, n1, n2, a] at hb
+        rcases hb with rfl | rfl <;>
+          (injection hp with hp'
+           subst hp'
+           exact ⟨Credit.mk c2 a .slotPublication (some o2) false, hmem_c2, rfl, rfl,
+             by decide⟩))
+      (by
+        intro x hx y hy hxl hyl hxr hyr
+        rcases consumeCredit_live_residual_preimage hx hxl hxr with ⟨x0, hx0, hxe, _, _, _⟩
+        rcases consumeCredit_live_residual_preimage hy hyl hyr with ⟨y0, hy0, hye, _, _, _⟩
+        have hxeq : x = x0 := hxe.symm
+        have hyeq : y = y0 := hye.symm
+        rw [hxeq, hyeq]
+        simp [c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, a] at hx0 hy0
+        rcases hx0 with rfl | rfl <;> rcases hy0 with rfl | rfl <;> rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+  have hr : ComposedReachable c5s :=
+    ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
+      (ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4) h5
+  refine ⟨c5s, a, c1, c2, n1, n2, by decide, hr, by decide, by decide, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro b hb
+    simp [c5s, c4s, c3s, c2s, c1s, c0, composedInitial, n1, n2, a] at hb
+    rcases hb with rfl | rfl <;> exact ⟨rfl, rfl⟩
+  · refine ⟨Credit.mk c2 a .slotPublication (some o2) false, hmem_c2, rfl, rfl, rfl, rfl⟩
+  · refine ⟨{ id := c1, objectId := a, target := .consumed, owner := none,
+               consumed := true }, ?_, rfl, rfl⟩
+    simp [c5s, l5, c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, consumeCredit, a]
+  · intro b hb hret p hp
+    simp [c5s, c4s, c3s, c2s, c1s, c0, composedInitial, n1, n2, a] at hb
+    rcases hb with rfl | rfl
+    · injection hp with hp'; subst hp'; exact hback_c2
+    · injection hp with hp'; subst hp'; exact hback_c2
+  · exact hback_c2
+  · intro p hp
+    simp [c5s, c4s, c3s, c2s, c1s, c0, composedInitial, slotInitial] at hp
+
+/-- Specific backing-credit identity and storage generation are not bound: the same payload can
+be backed by a different live credit after the earlier credit is consumed. -/
+theorem composed_specific_credit_identity_not_bound :
+    ∃ (c1 c2 : CreditId) (a : PayloadId) (c : ComposedOwnership),
+      c1 ≠ c2 ∧ ComposedReachable c ∧ BackingCredit c.ledger a := by
+  rcases composed_interchangeable_backing_witness with
+    ⟨c, a, c1, c2, n1, n2, hne, hreach, _, _, _, _, _, _, hback, _⟩
+  exact ⟨c1, c2, a, c, hne, hreach, hback⟩
+
+theorem composed_teardown_finish_requires_quiescent {c d : ComposedOwnership}
+    (h : ComposedStep .teardownFinish c d) :
+    TeardownQuiescent c ∧ c.slot.claimant = none ∧ c.slot.state ≠ .extracting := by
+  cases h with
+  | teardownFinish q writerRelinquished extractionReleased =>
+      exact ⟨q, writerRelinquished, extractionReleased⟩
+
+theorem composed_raw_teardown_claim_not_legal_step {c : ComposedOwnership}
+    (hnot : ¬ TeardownQuiescent c) :
+    ¬ ∃ d : ComposedOwnership, ComposedStep .teardownFinish c d := by
+  rintro ⟨d, h⟩
+  cases h with
+  | teardownFinish q _ _ => exact hnot q
 
 theorem unpin_allowed_after_destroy {s : ObjState} {id : PinId}
     (notFinal : s.finalized = false)

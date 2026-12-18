@@ -1409,7 +1409,9 @@ run_ll4() {
     concreteCommittedConsistentOK concreteCallIdsOK
     historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
     historyEffectEvidencePolicyExpected
-    composedInitial TeardownQuiescent SlotCreditBound BackingCredit teardownBegin teardownFinish
+    composedInitial TeardownQuiescent SlotCreditBound BackingCredit hasResidualLiveCredit
+    ComposedOp.teardownBegin ComposedOp.teardownFinish
+    ComposedStep.teardownBegin ComposedStep.teardownFinish teardownBegin teardownFinish
     ReadTarget ReadOp ReadCallResult ReadCall ReadExternalEvent ReadHistory ReadSnapshot
     ReadReplayAction ReadReplayState readInitialState ReadReplayStep ReadReplayTrace
     ReadPrefixAgreement ReadHistoryAccepted ReadOrderOK readActions readSortedActions
@@ -1612,7 +1614,11 @@ run_ll4() {
     credit_cannot_be_consumed_while_batch_outstanding
     batch_shared_credit_consumption_refused batch_shared_credit_refused
     two_batches_distinct_credits_witness shell_destroy_blocked_while_slot_holds_payload
-    composed_teardown_finish_inv composed_teardown_writer_handoff_witness
+    composed_backing_continuous composed_live_credit_keeps_payload_obj_live
+    composed_interchangeable_backing_witness composed_specific_credit_identity_not_bound
+    composed_teardown_finish_inv composed_teardown_finish_step_inv
+    composed_teardown_finish_requires_quiescent composed_raw_teardown_claim_not_legal_step
+    composed_teardown_writer_handoff_witness
     composed_teardown_extraction_finish_witness composed_raw_teardown_claimed_breaks_inv
     composed_shell_destroy_then_claim_refused unpin_allowed_after_destroy
     pin_return_after_destroy_witness zero_ref_access_refused
@@ -2628,7 +2634,20 @@ example := @batch_shared_credit_consumption_refused
 example := @batch_shared_credit_refused
 example := @two_batches_distinct_credits_witness
 example := @shell_destroy_blocked_while_slot_holds_payload
+example := @composed_backing_continuous
+example := @composed_live_credit_keeps_payload_obj_live
+example := @composed_interchangeable_backing_witness
+example := @composed_specific_credit_identity_not_bound
 example := @composed_teardown_finish_inv
+example := @composed_teardown_finish_step_inv
+example := @composed_teardown_finish_requires_quiescent
+example := @composed_raw_teardown_claim_not_legal_step
+example {c d : ComposedOwnership} (st : ComposedStep .teardownFinish c d)
+    (hinv : ComposedInv c) : ComposedInv d :=
+  composed_teardown_finish_step_inv st hinv
+example {c : ComposedOwnership} (hnot : ¬ TeardownQuiescent c) :
+    ¬ ∃ d : ComposedOwnership, ComposedStep .teardownFinish c d :=
+  composed_raw_teardown_claim_not_legal_step hnot
 example := @composed_teardown_writer_handoff_witness
 example := @composed_teardown_extraction_finish_witness
 example := @composed_raw_teardown_claimed_breaks_inv
