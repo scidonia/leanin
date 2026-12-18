@@ -1433,8 +1433,8 @@ private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
 
 /-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
 connection's slot, identity, loop, context and route cell, and adds the loop owner's thread id and the body's
-throw hook. `Runtime.serveSingleOwner` reaches this through `directViewPlan`; `Runtime.serveShared`'s ordinary
-qualified body reaches it through `directViewPlanServing`. -/
+throw hook. Both `Runtime.serveSingleOwner` and `Runtime.serveShared`'s qualified ordinary body reach this
+through `directViewPlan`. -/
 private def connDirectView (source : ConnImpl) (ownerTid : Option Nat)
     (onThrow : IO.Error → IO Unit) (arm : BaseIO Unit) : Conn :=
   Conn.ofImpl { source with direct := true, directOwnerTid := ownerTid, directOnThrow := some onThrow, directArm := some arm }
@@ -1504,11 +1504,12 @@ A connection installs its route exactly once: a second call is an invariant fail
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
 carrier.
 
-On a direct single-owner view (the view `Runtime.serveSingleOwner` hands its body, and `Runtime.serveShared`'s
-qualified ordinary body's view) this call is refused before publishing: its completions run inline on the owning
-loop thread through the owner-only direct slot table and it has no installable delivery route (the ordinary
-`serveShared` launch publishes its serving route privately when it builds the view). The refusal is the
-`userError`
+On a direct single-owner view (the view `Runtime.serveSingleOwner` hands its body, and the view
+`Runtime.serveShared`'s qualified ordinary body receives) this call is refused before publishing: its raw
+completions on the owning loop thread run inline through the owner-only direct slot table, and it has no
+installable delivery route (the direct view shares the accepted connection's route cell, whose serving-root route
+the ordinary `serveShared` launch publishes on the accepted connection before handing out the view). The refusal
+is the `userError`
 `Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop
 thread and it has no installable delivery route`.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
@@ -2770,42 +2771,6 @@ def directViewPlan (c : Conn) (onThrow : IO.Error → IO Unit) : DirectViewPlan 
                       pure none
                     else
                       if ← l.readGate.atomically do pure (← get) then
-                        let arm : BaseIO Unit := LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 1
-                        pure (some (connDirectView ci (some tid) onThrow arm))
-                      else
-                        pure none⟩
-
-/-- Build the qualification-and-view thunk for a connection served through the ordinary shared route. Internal
-plumbing for `Runtime.serveShared`; it applies `directViewPlan`'s qualification and, on success, installs the
-serving root's delivery route on the direct view's route cell before returning it, with the ordinary
-capability-less shape `Conn.serveBody` publishes (`ownerPush` and `foreignPush` only). Any failed qualification
-returns `none` with no state changed. -/
-def directViewPlanServing (c : Conn) (onThrow : IO.Error → IO Unit)
-    (ownerPush foreignPush : Task.Item → BaseIO Unit) : DirectViewPlan :=
-  ⟨do
-    let ci := c.toImpl
-    if ci.ctx == 0 || ci.pinned || ci.owner.isSome then
-      pure none
-    else
-      match ← routeCellAcquire ci.route with
-      | some _ => pure none
-      | none =>
-          match ← currentCarrierLoop? with
-          | none => pure none
-          | some l =>
-              if l.nativeHandle != ci.ctx then
-                pure none
-              else
-                match ← l.ownerTid? with
-                | none => pure none
-                | some tid =>
-                    let here := (← IO.getTID).toNat
-                    if here != tid then
-                      pure none
-                    else
-                      if ← l.readGate.atomically do pure (← get) then
-                        routeCellPublish ci.route
-                          { ownerPush := ownerPush, foreignPush := foreignPush }
                         let arm : BaseIO Unit := LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 1
                         pure (some (connDirectView ci (some tid) onThrow arm))
                       else
