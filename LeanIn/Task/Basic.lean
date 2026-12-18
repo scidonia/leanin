@@ -215,7 +215,7 @@ private structure WaitState where
   deriving Inhabited
 
 /-- The representation behind a `Cancel`: one monotone atomic cancellation flag, the token's id, whether it is a
-direct root's, the settlement cell, the step-failure handler a finalizer's own token carries, and the per-token
+direct root's, the settlement cell, the step-failure handler a guarded token carries, and the per-token
 cancellation wait registration. Private: the public `Cancel` below is the only type a caller sees. -/
 private structure CancelImpl where
   /-- The cancellation flag: `0` until cancellation, `1` after. `set` is a release store and `isSet` an acquire
@@ -228,12 +228,14 @@ private structure CancelImpl where
   /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
   waiting for it. -/
   settlement : Std.Mutex CancelSettlement
-  /-- The step-failure handler a finalizer's own token carries, or `none` for every ordinary token. Determined
-  when the token is minted — `Async.«finally»` mints its cleanup token with the handler already in place and reads
-  it at `Item.fireWith`: a finalizer step that throws — on its first firing or on the firing that resumes it after
-  a suspension — reports that failure to the counted slot it was started for instead of escaping to whichever
-  carrier ran it. An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps
-  travelling to its carrier as before. -/
+  /-- The step-failure handler a guarded token carries, or `none` for every ordinary token. Determined when the
+  token is minted — a finalizer's cleanup token (`Async.«finally»`, `Async.finallyWith`, `Task.onCancel`,
+  `Pinned.finally`) and an awaited operation's context token (`LeanIn.Async`'s guarded `Awaitable` instance)
+  carry the handler already in place and read it at `Item.fireWith`: a step that throws — on its first firing
+  or on a later firing that resumes it after a suspension — reports that failure to its handler (the
+  finalizer's counted slot or the machine's failure channel) instead of escaping to whichever carrier ran it.
+  An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps travelling to
+  its carrier as before. -/
   stepFailure : Option (IO.Error → IO Unit)
   /-- One-shot cancellation waits registered on this token, drained once when cancellation is requested. -/
   waits : Std.Mutex WaitState
@@ -342,11 +344,11 @@ def new : IO Cancel := mint false none
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def newRoot : IO Cancel := mint true none
 
-/-- **The step-failure-aware mint the finally combinators use for a finalizer's own token.** It carries the
-handler that reports a failing finalizer step to the counted slot it was started for. `Async.«finally»` and the
-runtime's `Pinned.«finally»` mint one before scheduling the finalizer's first item: the handler is fixed at that
-point, so a token that carries none allocates no handler state and its steps rethrow to their carrier as
-before.
+/-- **The step-failure-aware mint used for guarded tokens.** It carries the handler that a failing step reports
+to: the finally combinators and `Task.onCancel` mint a finalizer's cleanup token to report to its counted slot,
+and the guarded `Awaitable` instance in `LeanIn.Async` mints an awaited operation's context token to report a
+raw throw to the machine's failure channel. The handler is fixed at that point, so a token that carries none
+allocates no handler state and its steps rethrow to their carrier as before.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
 
@@ -1116,9 +1118,10 @@ def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
       return
   -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
   -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
-  -- step. A finalizer's own token carries one, and then the token's cancellation flag is set first — marking it
-  -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
-  -- cleanup that already failed — and the handler runs after that release store.
+  -- step. A guarded token — a finalizer's cleanup token or an awaited operation's context token — carries one,
+  -- and then the token's cancellation flag is set first — marking it cancelled so the token's steps still
+  -- queued behind the failing one are skipped instead of running further work after the failure — and the
+  -- handler runs after that release store.
   try it.act i
   catch e =>
     match it.cancel with
