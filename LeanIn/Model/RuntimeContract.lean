@@ -33681,12 +33681,771 @@ def ReadTerminalFormsMatched (h : ReadHistory)
 def ReadHistoryAccepted (h : ReadHistory) : Prop :=
   readHistoryAcceptedB h = true
 
+/-! ### Shared observation agreement: required views, read/common and channel/common projections -/
+
+/-- Whether the common history contains accepted submitted/completed call or completion activity
+that requires the read observation to be present. Derived only from successful common activity. -/
+@[expose] def commonRequiresRead (h : ConcreteHistory) : Bool :=
+  !h.completions.isEmpty ||
+    h.calls.any fun c =>
+      match c.op, c.result with
+      | .submit _, .submitted _ => true
+      | .complete _, .completed _ => true
+      | _, _ => false
+
+/-- Whether the common history contains accepted send/take or closed-close activity that requires
+the channel observation to be present. Derived only from successful common activity. -/
+@[expose] def commonRequiresChannel (h : ConcreteHistory) : Bool :=
+  h.calls.any fun c =>
+    match c.op, c.result with
+    | .send _ _ _, .accepted => true
+    | .take _ _ _, .accepted => true
+    | .close, .closed => true
+    | _, _ => false
+
+/-- Decidable membership over a list. -/
+@[expose] def memB {α : Type} [DecidableEq α] (xs : List α) (x : α) : Bool :=
+  xs.any fun y => decide (y = x)
+
+/-- Multiplicity of one element in a list. -/
+@[expose] def listCount {α : Type} [DecidableEq α] (xs : List α) (x : α) : Nat :=
+  xs.countP (fun y => decide (y = x))
+
+/-- Order-insensitive multiset equality of two lists, with decidable Bool form. -/
+@[expose] def listMultisetEqB {α : Type} [DecidableEq α] (xs ys : List α) : Bool :=
+  decide (xs.length = ys.length) &&
+    xs.all (fun x => decide (listCount xs x = listCount ys x)) &&
+    ys.all (fun y => decide (listCount ys y = listCount xs y))
+
+/-- One visible successful read submit with its full request key, credit holder and call data. -/
+structure ReadSubmitOccurrence where
+  callId : CallId
+  key : RequestKey
+  credit : CreditId
+  holder : OwnerId
+  actor : OwnerId
+  invokedAt : Nat
+  committedAt : Option Nat
+  returnedAt : Nat
+  returned : Bool
+  visibleTime : Option Nat
+deriving DecidableEq, Repr
+
+/-- One visible successful common submit carrying exactly one created credit. -/
+structure CommonSubmitOccurrence where
+  callId : CallId
+  requestId : RequestId
+  credit : CreditId
+  holder : OwnerId
+  actor : OwnerId
+  invokedAt : Nat
+  committedAt : Option Nat
+  returnedAt : Nat
+  returned : Bool
+  visibleTime : Option Nat
+deriving DecidableEq, Repr
+
+/-- Comparable fields of a read or common submit occurrence. -/
+structure SubmitMatchKey where
+  callId : CallId
+  requestId : RequestId
+  credit : CreditId
+  holder : OwnerId
+  actor : OwnerId
+  invokedAt : Nat
+  committedAt : Option Nat
+  returnedAt : Nat
+  returned : Bool
+  visibleTime : Option Nat
+deriving DecidableEq, Repr
+
+@[expose] def ReadSubmitOccurrence.matchKey (o : ReadSubmitOccurrence) : SubmitMatchKey :=
+  { callId := o.callId, requestId := o.key.requestId, credit := o.credit,
+    holder := o.holder, actor := o.actor, invokedAt := o.invokedAt,
+    committedAt := o.committedAt, returnedAt := o.returnedAt,
+    returned := o.returned, visibleTime := o.visibleTime }
+
+@[expose] def CommonSubmitOccurrence.matchKey (o : CommonSubmitOccurrence) : SubmitMatchKey :=
+  { callId := o.callId, requestId := o.requestId, credit := o.credit,
+    holder := o.holder, actor := o.actor, invokedAt := o.invokedAt,
+    committedAt := o.committedAt, returnedAt := o.returnedAt,
+    returned := o.returned, visibleTime := o.visibleTime }
+
+/-- Visible time of a common call: its commit point when committed, otherwise its return time
+only when returned. -/
+@[expose] def ConcreteCall.visibleTime? (c : ConcreteCall) : Option Nat :=
+  match c.committedAt with
+  | some t => some t
+  | none => if c.returned then some c.returnedAt else none
+
+/-- Effective transfers of a common call: committed transfers when committed early, otherwise
+the call's return-time transfers. -/
+@[expose] def ConcreteCall.effectiveTransfers (c : ConcreteCall) : List IdentityTransfer :=
+  match c.committedAt with
+  | some _ => c.committedTransfers
+  | none => c.transfers
+
+/-- The unique created credit of a common call's effective transfers, if exactly one exists. -/
+@[expose] def concreteCallCreditCreated? (c : ConcreteCall) :
+    Option (CreditId × OwnerId) :=
+  match (c.effectiveTransfers.filter fun tr =>
+      match tr with
+      | .creditCreated _ _ => true
+      | _ => false) with
+  | [.creditCreated cr o] => some (cr, o)
+  | _ => none
+
+@[expose] def readSubmitOccurrences (r : ReadHistory) : List ReadSubmitOccurrence :=
+  r.calls.filterMap fun c =>
+    match c.op, c.result with
+    | .submitRead key bound, .submittedRead key' bound' =>
+        if key = key' ∧ bound = bound' then
+          match c.submitCredit?, c.visibleTime? with
+          | some (credit, holder), some visibleTime =>
+              some { callId := c.id, key := key, credit := credit, holder := holder,
+                     actor := c.actor, invokedAt := c.invokedAt,
+                     committedAt := c.committedAt, returnedAt := c.returnedAt,
+                     returned := c.returned, visibleTime := visibleTime }
+          | _, _ => none
+        else none
+    | _, _ => none
+
+@[expose] def commonSubmitOccurrences (h : ConcreteHistory) :
+    List CommonSubmitOccurrence :=
+  h.calls.filterMap fun c =>
+    match c.op, c.result, c.visibleTime? with
+    | .submit reqId, .submitted reqId', some visibleTime =>
+        if reqId = reqId' then
+          match concreteCallCreditCreated? c with
+          | some (credit, holder) =>
+              some { callId := c.id, requestId := reqId, credit := credit,
+                     holder := holder, actor := c.actor, invokedAt := c.invokedAt,
+                     committedAt := c.committedAt, returnedAt := c.returnedAt,
+                     returned := c.returned, visibleTime := visibleTime }
+          | none => none
+        else none
+    | _, _, _ => none
+
+/-- Read buffer-release events with their times. -/
+@[expose] def readReleaseEvents (r : ReadHistory) : List (RequestKey × Nat) :=
+  r.events.filterMap fun e =>
+    match e.event with
+    | .bufferReleased key => some (key, e.time)
+    | _ => none
+
+/-- Request key carried by an external seam event, when any. -/
+@[expose] def SeamEvent.requestKey? : SeamEvent → Option RequestKey
+  | .submitted key _ => some key
+  | .submittedTyped key _ _ => some key
+  | .cancelRequested key => some key
+  | .cancelWon key => some key
+  | .terminal key _ => some key
+  | .bufferReleased key => some key
+  | .backendRetired key => some key
+  | .backendAcknowledged key => some key
+  | _ => none
+
+/-- Full request-key binding: every raw terminal observation and buffer-release key equals a
+mapped submit key, every event for a mapped request uses that exact full key, and a terminal
+observation precedes its release when both exist. -/
+@[expose] def readFullKeyBindingOK (r : ReadHistory) : Bool :=
+  let keys := (readSubmitOccurrences r).map fun o => o.key
+  let reqIds := keys.map fun k => k.requestId
+  let eventsConsistent := r.events.all fun e =>
+    match e.event.requestKey? with
+    | none => true
+    | some k => if memB reqIds k.requestId then memB keys k else true
+  let terminalsMapped := r.rawTerminalObservations.all fun obs => memB keys obs.key
+  let releasesMapped := (readReleaseEvents r).all fun rel => memB keys rel.1
+  let terminalBeforeRelease := r.rawTerminalObservations.all fun obs =>
+    (readReleaseEvents r).all fun rel =>
+      if rel.1 = obs.key then decide (obs.time ≤ rel.2) else true
+  eventsConsistent && terminalsMapped && releasesMapped && terminalBeforeRelease
+
+@[expose] def findReadSubmitForKey (r : ReadHistory) (key : RequestKey) :
+    Option ReadSubmitOccurrence :=
+  (readSubmitOccurrences r).find? fun o => decide (o.key = key)
+
+@[expose] def findCommonSubmitForRead (h : ConcreteHistory)
+    (ro : ReadSubmitOccurrence) : Option CommonSubmitOccurrence :=
+  (commonSubmitOccurrences h).find? fun co => decide (co.matchKey = ro.matchKey)
+
+/-- The common completion expected for one read buffer-release event: the release time and the
+matched submit's call id and credit consumption. -/
+@[expose] def expectedCommonCompletion (h : ConcreteHistory) (r : ReadHistory)
+    (rel : RequestKey × Nat) : Option ConcreteCompletion :=
+  match findReadSubmitForKey r rel.1 with
+  | none => none
+  | some ro =>
+      match findCommonSubmitForRead h ro with
+      | none => none
+      | some co =>
+          some { callId := co.callId, key := rel.1.requestId,
+                 completedAt := rel.2, result := .completed rel.1.requestId,
+                 transfers := [.creditConsumed co.credit] }
+
+@[expose] def expectedCommonCompletions (h : ConcreteHistory) (r : ReadHistory) :
+    List ConcreteCompletion :=
+  (readReleaseEvents r).filterMap fun rel => expectedCommonCompletion h r rel
+
+@[expose] def readCompletionAgreementOK (h : ConcreteHistory) (r : ReadHistory) : Bool :=
+  let expected := expectedCommonCompletions h r
+  let allReleasesExpected := (readReleaseEvents r).all fun rel =>
+    (expectedCommonCompletion h r rel).isSome
+  let mappedReqs := (readSubmitOccurrences r).map fun o => o.key.requestId
+  let actual := h.completions.filter fun comp => memB mappedReqs comp.key
+  allReleasesExpected && listMultisetEqB actual expected
+
+/-- Fold pending credit-owner pairs over a transfer list: creation adds and consumption removes. -/
+@[expose] def pendingCreditPairsFold (acc : List (CreditId × OwnerId)) :
+    IdentityTransfer → List (CreditId × OwnerId)
+  | .creditCreated c o => acc ++ [(c, o)]
+  | .creditConsumed c => acc.filter fun p => decide (p.1 ≠ c)
+  | _ => acc
+
+@[expose] def pendingCreditPairs (ts : List IdentityTransfer) :
+    List (CreditId × OwnerId) :=
+  ts.foldl pendingCreditPairsFold []
+
+@[expose] def commonPendingCreditsUpTo (h : ConcreteHistory) (t : Nat) :
+    List (CreditId × OwnerId) :=
+  pendingCreditPairs (entryTransfers (concreteEntriesUpTo h t))
+
+/-- Read replay snapshot after applying the sorted read actions whose time is at most `t`. -/
+@[expose] def readSnapshotUpToTime (r : ReadHistory) (t : Nat) : ReadSnapshot :=
+  (readSortedActions r).foldl
+    (fun snap a => if decide (a.time ≤ t) then snap.applyAction a else snap) {}
+
+@[expose] def readActionMaxTime (r : ReadHistory) : Nat :=
+  (readSortedActions r).foldl (fun m a => max m a.time) 0
+
+@[expose] def commonHistoryMaxTime (h : ConcreteHistory) : Nat :=
+  let callMax := h.calls.foldl (fun m c =>
+    max m (match c.visibleTime? with | some t => t | none => 0)) 0
+  let compMax := h.completions.foldl (fun m c => max m c.completedAt) 0
+  max callMax compMax
+
+@[expose] def readCommonMaxTime (h : ConcreteHistory) (r : ReadHistory) : Nat :=
+  max (readActionMaxTime r) (commonHistoryMaxTime h) + 2
+
+/-- One cut comparison: the common pending credit-owner pair for the read's submitted credit
+equals the read snapshot's buffer credit and holder symbols. -/
+@[expose] def readSnapshotCutMatches (h : ConcreteHistory) (r : ReadHistory)
+    (t : Nat) : Bool :=
+  let snap := readSnapshotUpToTime r t
+  let readCredits := (readSubmitOccurrences r).map fun o => o.credit
+  let common := (commonPendingCreditsUpTo h t).filter fun p => memB readCredits p.1
+  match snap.bufferCredit, snap.bufferHolder with
+  | none, none => decide (common = [])
+  | some c, some o => memB readCredits c && decide (common = [(c, o)])
+  | _, _ => false
+
+@[expose] def readCommonCutsOK (h : ConcreteHistory) (r : ReadHistory) : Bool :=
+  (List.range (readCommonMaxTime h r + 1)).all fun t =>
+    readSnapshotCutMatches h r t
+
+/-- Read/common agreement: order-insensitive submit occurrence matching on call id, full request
+key, credit, holder, actor and times; full key binding; expected common completions at the read
+release events; and pending credit/holder agreement at every cut through the maximum action and
+visibility time plus two. -/
+@[expose] def readCommonAgreementB (h : ConcreteHistory) (r : ReadHistory) : Bool :=
+  let commonKeys := (commonSubmitOccurrences h).map CommonSubmitOccurrence.matchKey
+  let readKeys := (readSubmitOccurrences r).map ReadSubmitOccurrence.matchKey
+  listMultisetEqB commonKeys readKeys &&
+    readFullKeyBindingOK r &&
+    readCompletionAgreementOK h r &&
+    readCommonCutsOK h r
+
+def ReadCommonAgreement (h : ConcreteHistory) (r : ReadHistory) : Prop :=
+  readCommonAgreementB h r = true
+
+/-- Channel occurrence waiter identity: waiter, generation and optional owner binding. -/
+structure ChannelWaiterIdentity where
+  waiter : WaiterId
+  generation : Generation
+  owner : Option OwnerId
+deriving DecidableEq, Repr
+
+/-- Encoding of an optional value with an explicit presence tag and a fixed-width body: `0`
+followed by `fallback` when absent, or `1` followed by the encoded value when present. -/
+@[expose] def encodeChannelOption {α : Type} (encode : α → List Nat)
+    (fallback : List Nat) (o : Option α) : List Nat :=
+  match o with
+  | none => 0 :: fallback
+  | some value => 1 :: encode value
+
+/-- Encoding of an optional Nat-valued identity as two fixed slots: presence tag and value
+(0 when absent). -/
+@[expose] def encodeChannelNatOption {α : Type} (encode : α → Nat)
+    (o : Option α) : List Nat :=
+  encodeChannelOption (fun value => [encode value]) [0] o
+
+/-- Encoding of an optional owner with explicit presence: `[0, 0]` absent or `[1, owner]`. -/
+@[expose] def encodeChannelOwner (o : Option OwnerId) : List Nat :=
+  encodeChannelNatOption (fun owner => owner.val) o
+
+/-- Encoding of an optional notice with explicit presence: `[0, 0]` absent or `[1, notice]`. -/
+@[expose] def encodeChannelNotice (o : Option NoticeId) : List Nat :=
+  encodeChannelNatOption (fun notice => notice.val) o
+
+/-- Encoding of a waiter identity as four fixed Nat slots: waiter, generation, owner presence
+tag and owner value (0 when absent). -/
+@[expose] def ChannelWaiterIdentity.encodeArgs (w : ChannelWaiterIdentity) : List Nat :=
+  [w.waiter.val, w.generation.val] ++ encodeChannelOwner w.owner
+
+/-- Encoding of an optional waiter identity with explicit presence: five fixed slots with a
+leading presence tag and zero body when absent. -/
+@[expose] def encodeChannelWaiterOption (o : Option ChannelWaiterIdentity) : List Nat :=
+  encodeChannelOption ChannelWaiterIdentity.encodeArgs [0, 0, 0, 0] o
+
+/-- Projected channel send occurrence. -/
+structure ChannelSendOccurrence where
+  payload : PayloadId
+  credit : CreditId
+  producer : WaiterId
+  notice : Option NoticeId
+  target : Option WaiterId
+  consumer : Option ChannelWaiterIdentity := none
+  targetIdentity : Option ChannelWaiterIdentity := none
+deriving DecidableEq, Repr
+
+/-- Projected channel close occurrence. -/
+structure ChannelCloseOccurrence where
+  notice : NoticeId
+  captured : List ChannelWaiterIdentity := []
+deriving DecidableEq, Repr
+
+/-- Projected channel take occurrence. -/
+structure ChannelTakeOccurrence where
+  payload : PayloadId
+  credit : CreditId
+  consumer : ChannelWaiterIdentity
+  notice : Option NoticeId := none
+deriving DecidableEq, Repr
+
+structure ChannelSendMatch where
+  payload : PayloadId
+  credit : CreditId
+  receiver : Option OwnerId
+  args : List Nat
+deriving DecidableEq, Repr
+
+structure ChannelTakeMatch where
+  payload : PayloadId
+  credit : CreditId
+  receiver : Option OwnerId
+  actor : Option OwnerId
+  args : List Nat
+deriving DecidableEq, Repr
+
+/-- Projected channel occurrence key tagged by kind, so sends, takes and closes compare in one
+ordered sequence. -/
+inductive ChannelOccurrence where
+  | send (m : ChannelSendMatch)
+  | take (m : ChannelTakeMatch)
+  | close (args : List Nat)
+deriving DecidableEq, Repr
+
+/-- Occurrence kind tag used to state projection order across send, take and close. -/
+inductive ChannelOccurrenceKind where
+  | send
+  | take
+  | close
+deriving DecidableEq, Repr
+
+@[expose] def ChannelOccurrence.kind : ChannelOccurrence → ChannelOccurrenceKind
+  | .send _ => .send
+  | .take _ => .take
+  | .close _ => .close
+
+/-- Raw projected channel event retained in trace order while consumer attachment evolves. -/
+inductive ChannelEvent where
+  | send (s : ChannelSendOccurrence)
+  | take (t : ChannelTakeOccurrence)
+  | close (c : ChannelCloseOccurrence)
+deriving DecidableEq, Repr
+
+/-- Effective target waiter identity of a send: the bound registered identity when present,
+otherwise the raw target waiter at generation 0 with no owner. -/
+@[expose] def ChannelSendOccurrence.targetWaiterIdentity
+    (s : ChannelSendOccurrence) : Option ChannelWaiterIdentity :=
+  match s.targetIdentity with
+  | some identity => some identity
+  | none =>
+      match s.target with
+      | some waiter =>
+          some { waiter := waiter, generation := Generation.mk 0, owner := none }
+      | none => none
+
+/-- Encoding of a projected send as a fixed thirteen-slot schema: producer, tagged notice,
+tagged consumer identity and tagged target identity (binding target waiter, generation and
+owner). -/
+@[expose] def ChannelSendOccurrence.args (s : ChannelSendOccurrence) : List Nat :=
+  [s.producer.val] ++
+    encodeChannelNotice s.notice ++
+    encodeChannelWaiterOption s.consumer ++
+    encodeChannelWaiterOption s.targetWaiterIdentity
+
+@[expose] def ChannelSendOccurrence.consumerOwner (s : ChannelSendOccurrence) :
+    Option OwnerId :=
+  match s.consumer with
+  | some c => c.owner
+  | none =>
+      match s.targetIdentity with
+      | some t => t.owner
+      | none => none
+
+@[expose] def ChannelSendOccurrence.matchKey (s : ChannelSendOccurrence) :
+    ChannelSendMatch :=
+  { payload := s.payload, credit := s.credit, receiver := s.consumerOwner,
+    args := s.args }
+
+@[expose] def ChannelTakeOccurrence.matchKey (t : ChannelTakeOccurrence) :
+    ChannelTakeMatch :=
+  { payload := t.payload, credit := t.credit, receiver := t.consumer.owner,
+    actor := t.consumer.owner,
+    args := [t.consumer.waiter.val, t.consumer.generation.val] }
+
+@[expose] def ChannelCloseOccurrence.args (c : ChannelCloseOccurrence) : List Nat :=
+  c.notice.val :: c.captured.flatMap ChannelWaiterIdentity.encodeArgs
+
+@[expose] def ChannelEvent.key : ChannelEvent → ChannelOccurrence
+  | .send s => .send s.matchKey
+  | .take t => .take t.matchKey
+  | .close c => .close c.args
+
+/-- The channel projection: sends, closes, takes and the unified tagged occurrence sequence in
+trace order extracted from the actual operation trace. -/
+structure ChannelProjection where
+  sends : List ChannelSendOccurrence := []
+  closes : List ChannelCloseOccurrence := []
+  takes : List ChannelTakeOccurrence := []
+  occurrences : List ChannelOccurrence := []
+deriving DecidableEq, Repr
+
+/-- Projection-walk waiter entry: identity plus current phase, matching the channel state's
+parked/taken/done/cancelled transitions. -/
+structure ChannelProjectionWaiter where
+  identity : ChannelWaiterIdentity
+  phase : WaiterPhase := .parked
+deriving DecidableEq, Repr
+
+/-- Working state of the channel occurrence projection walk. -/
+structure ChannelProjectionState where
+  waiters : List ChannelProjectionWaiter := []
+  freshConsumers : List ChannelWaiterIdentity := []
+  pendingSends : List ChannelSendOccurrence := []
+  sends : List ChannelSendOccurrence := []
+  closes : List ChannelCloseOccurrence := []
+  takes : List ChannelTakeOccurrence := []
+  events : List ChannelEvent := []
+deriving DecidableEq, Repr
+
+@[expose] def channelProjectionFindWaiter (ws : List ChannelProjectionWaiter)
+    (wid : WaiterId) : Option ChannelProjectionWaiter :=
+  ws.find? fun w => decide (w.identity.waiter = wid)
+
+@[expose] def channelProjectionFindPendingSend (sends : List ChannelSendOccurrence)
+    (pid : PayloadId) : Option ChannelSendOccurrence :=
+  sends.find? fun s => decide (s.payload = pid)
+
+@[expose] def channelProjectionRemovePendingSend (sends : List ChannelSendOccurrence)
+    (pid : PayloadId) : List ChannelSendOccurrence :=
+  match sends with
+  | [] => []
+  | s :: rest =>
+      if s.payload = pid then rest
+      else s :: channelProjectionRemovePendingSend rest pid
+
+@[expose] def channelProjectionAttachConsumer (sends : List ChannelSendOccurrence)
+    (pid : PayloadId) (credit : CreditId) (w : ChannelWaiterIdentity) :
+    List ChannelSendOccurrence :=
+  match sends with
+  | [] => []
+  | s :: rest =>
+      if s.payload = pid ∧ s.credit = credit ∧ s.consumer = none then
+        { s with consumer := some w } :: rest
+      else s :: channelProjectionAttachConsumer rest pid credit w
+
+@[expose] def channelProjectionAttachFirstFresh
+    (sends : List ChannelSendOccurrence) (fresh : List ChannelWaiterIdentity) :
+    List ChannelSendOccurrence :=
+  match fresh with
+  | [] => sends
+  | w :: _ =>
+      sends.map fun s =>
+        match s.consumer with
+        | none => { s with consumer := some w }
+        | some _ => s
+
+@[expose] def channelProjectionAttachConsumerEvents (evs : List ChannelEvent)
+    (pid : PayloadId) (credit : CreditId) (w : ChannelWaiterIdentity) :
+    List ChannelEvent :=
+  evs.map fun ev =>
+    match ev with
+    | .send s =>
+        if s.payload = pid ∧ s.credit = credit ∧ s.consumer = none then
+          .send { s with consumer := some w }
+        else ev
+    | _ => ev
+
+@[expose] def channelProjectionAttachFirstFreshEvents (evs : List ChannelEvent)
+    (fresh : List ChannelWaiterIdentity) : List ChannelEvent :=
+  match fresh with
+  | [] => evs
+  | w :: _ =>
+      evs.map fun ev =>
+        match ev with
+        | .send s =>
+            .send (match s.consumer with
+              | none => { s with consumer := some w }
+              | some _ => s)
+        | _ => ev
+
+@[expose] def channelProjectionSetWaiterPhase (ws : List ChannelProjectionWaiter)
+    (wid : WaiterId) (phase : WaiterPhase) : List ChannelProjectionWaiter :=
+  ws.map fun w => if w.identity.waiter = wid then { w with phase := phase } else w
+
+@[expose] def channelProjectionParkedIdentities (ws : List ChannelProjectionWaiter) :
+    List ChannelWaiterIdentity :=
+  (ws.filter fun w => decide (w.phase = .parked)).map fun w => w.identity
+
+@[expose] def channelProjectionParkedToTaken (ws : List ChannelProjectionWaiter) :
+    List ChannelProjectionWaiter :=
+  ws.map fun w => if w.phase = .parked then { w with phase := .taken } else w
+
+@[expose] def channelProjectionTake (st : ChannelProjectionState)
+    (pid : PayloadId) (wid : WaiterId) : Option ChannelProjectionState :=
+  match channelProjectionFindWaiter st.waiters wid,
+      channelProjectionFindPendingSend st.pendingSends pid with
+  | some pw, some send =>
+      let w : ChannelWaiterIdentity := pw.identity
+      let tk : ChannelTakeOccurrence :=
+        { payload := pid, credit := send.credit, consumer := w, notice := send.notice }
+      some { st with
+        waiters := channelProjectionSetWaiterPhase st.waiters wid .done,
+        pendingSends := channelProjectionRemovePendingSend st.pendingSends pid,
+        sends := channelProjectionAttachConsumer st.sends pid send.credit w,
+        takes := st.takes ++ [tk],
+        events := channelProjectionAttachConsumerEvents st.events pid send.credit w ++
+          [.take tk] }
+  | _, _ => none
+
+@[expose] def channelProjectionStep (st : ChannelProjectionState)
+    (op : ChannelOp) : Option ChannelProjectionState :=
+  match op with
+  | .registerReceiver wid owner gen =>
+      some { st with waiters := st.waiters ++
+        [{ identity := { waiter := wid, generation := gen, owner := owner },
+           phase := .parked }] }
+  | .registerFreshConsumer wid owner gen =>
+      let w : ChannelWaiterIdentity :=
+        { waiter := wid, generation := gen, owner := owner }
+      some { st with waiters := st.waiters ++
+                        [{ identity := w, phase := .preparing }],
+                      freshConsumers := st.freshConsumers ++ [w] }
+  | .commitSend producer pid credit noticeId target =>
+      let targetIdentity :=
+        (channelProjectionFindWaiter st.waiters target).map fun w => w.identity
+      let s : ChannelSendOccurrence :=
+        { payload := pid, credit := credit, producer := producer,
+          notice := some noticeId, target := some target,
+          targetIdentity := targetIdentity }
+      some { st with
+        waiters := channelProjectionParkedToTaken st.waiters,
+        pendingSends := st.pendingSends ++ [s],
+        sends := st.sends ++ [s],
+        events := st.events ++ [.send s] }
+  | .commitSendNoParked producer pid credit =>
+      let s : ChannelSendOccurrence :=
+        { payload := pid, credit := credit, producer := producer,
+          notice := none, target := none, targetIdentity := none }
+      some { st with pendingSends := st.pendingSends ++ [s],
+                      sends := st.sends ++ [s],
+                      events := st.events ++ [.send s] }
+  | .takePayload pid wid => channelProjectionTake st pid wid
+  | .takeFreshPayload pid wid => channelProjectionTake st pid wid
+  | .closeChannel nid =>
+      let captured := channelProjectionParkedIdentities st.waiters
+      let c : ChannelCloseOccurrence := { notice := nid, captured := captured }
+      some { st with
+        waiters := channelProjectionParkedToTaken st.waiters,
+        closes := st.closes ++ [c],
+        events := st.events ++ [.close c] }
+  | .recheckAndRepark wid gen =>
+      some { st with waiters := st.waiters.map fun w =>
+        if w.identity.waiter = wid then
+          { w with identity := { w.identity with generation := gen }, phase := .parked }
+        else w }
+  | .wakeWaiter wid =>
+      some { st with waiters := channelProjectionSetWaiterPhase st.waiters wid .taken }
+  | .cancelWaiter wid =>
+      some { st with waiters := channelProjectionSetWaiterPhase st.waiters wid .cancelled }
+  | .settleWaiter _nid wid _gen =>
+      some { st with waiters := channelProjectionSetWaiterPhase st.waiters wid .done }
+  | .deliverCloseNotice nid =>
+      let capturedIds : List WaiterId :=
+        match st.closes.find? (fun c => decide (c.notice = nid)) with
+        | some c => c.captured.map fun w => w.waiter
+        | none => []
+      some { st with waiters := st.waiters.map fun (w : ChannelProjectionWaiter) =>
+        if capturedIds.any (fun id => decide (id = w.identity.waiter)) then
+          if w.phase = .taken ∨ w.phase = .parked then { w with phase := .closed } else w
+        else w }
+  | _ => some st
+
+@[expose] def channelProjectionWalk : ChannelProjectionState → List ChannelOp →
+    Option ChannelProjectionState
+  | st, [] => some st
+  | st, op :: rest =>
+      match channelProjectionStep st op with
+      | some st' => channelProjectionWalk st' rest
+      | none => none
+
+/-- Project channel send/take/close occurrences from the actual operation trace. Invalid traces
+yield none, as do takes without a registered waiter binding or matching pending send. -/
+@[expose] def channelProjection (ops : List ChannelOp) : Option ChannelProjection :=
+  if (channelRun? channelInitial ops).isNone then none
+  else
+    match channelProjectionWalk {} ops with
+    | none => none
+    | some st =>
+        let events := channelProjectionAttachFirstFreshEvents st.events st.freshConsumers
+        some { sends := channelProjectionAttachFirstFresh st.sends st.freshConsumers,
+               closes := st.closes, takes := st.takes,
+               occurrences := events.map ChannelEvent.key }
+
+/-- Canonical storage-independent visible-order key of a common call: its visible time when it
+has one, otherwise its invocation time, paired with its call id. -/
+@[expose] def concreteCallVisibleOrderKey (c : ConcreteCall) : Nat × Nat :=
+  ((c.visibleTime?).getD c.invokedAt, c.id.val)
+
+@[expose] def concreteCallVisibleOrderLT (a b : ConcreteCall) : Bool :=
+  let ka := concreteCallVisibleOrderKey a
+  let kb := concreteCallVisibleOrderKey b
+  decide (ka.1 < kb.1 || (ka.1 = kb.1 && ka.2 < kb.2))
+
+@[expose] def insertCanonicalCommonCall (c : ConcreteCall) (cs : List ConcreteCall) :
+    List ConcreteCall :=
+  match cs with
+  | [] => [c]
+  | d :: ds =>
+      if concreteCallVisibleOrderLT c d then
+        c :: cs
+      else d :: insertCanonicalCommonCall c ds
+
+/-- Common calls in canonical `(visibleTime, callId)` order, so common storage permutations do
+not affect ordered projection agreement. -/
+@[expose] def canonicalCommonCalls (h : ConcreteHistory) : List ConcreteCall :=
+  h.calls.foldr insertCanonicalCommonCall []
+
+@[expose] def commonSendMatches (h : ConcreteHistory) : List ChannelSendMatch :=
+  (canonicalCommonCalls h).filterMap fun c =>
+    match c.op, c.result with
+    | .send p cr r, .accepted =>
+        some { payload := p, credit := cr, receiver := some r, args := c.args }
+    | _, _ => none
+
+@[expose] def commonTakeMatches (h : ConcreteHistory) : List ChannelTakeMatch :=
+  (canonicalCommonCalls h).filterMap fun c =>
+    match c.op, c.result with
+    | .take p cr r, .accepted =>
+        some { payload := p, credit := cr, receiver := some r,
+               actor := some c.actor, args := c.args }
+    | _, _ => none
+
+@[expose] def commonCloseArgs (h : ConcreteHistory) : List (List Nat) :=
+  (canonicalCommonCalls h).filterMap fun c =>
+    match c.op, c.result with
+    | .close, .closed => some c.args
+    | _, _ => none
+
+@[expose] def channelSendMatches (p : ChannelProjection) : List ChannelSendMatch :=
+  p.sends.map ChannelSendOccurrence.matchKey
+
+@[expose] def channelTakeMatches (p : ChannelProjection) : List ChannelTakeMatch :=
+  p.takes.map ChannelTakeOccurrence.matchKey
+
+@[expose] def channelCloseArgs (p : ChannelProjection) : List (List Nat) :=
+  p.closes.map ChannelCloseOccurrence.args
+
+/-- Unified common channel occurrences in canonical `(visibleTime, callId)` order. -/
+@[expose] def commonChannelOccurrences (h : ConcreteHistory) : List ChannelOccurrence :=
+  (canonicalCommonCalls h).filterMap fun c =>
+    match c.op, c.result with
+    | .send p cr r, .accepted =>
+        some (.send { payload := p, credit := cr, receiver := some r, args := c.args })
+    | .take p cr r, .accepted =>
+        some (.take { payload := p, credit := cr, receiver := some r,
+                      actor := some c.actor, args := c.args })
+    | .close, .closed => some (.close c.args)
+    | _, _ => none
+
+@[expose] def channelProjectionOccurrences (p : ChannelProjection) : List ChannelOccurrence :=
+  p.occurrences
+
+/-- Order-preserving injection: every element of `xs` matches a distinct element of `ys` in
+order, preserving the sequence of `xs`. -/
+@[expose] def listInjectionB {α : Type} [DecidableEq α] : List α → List α → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys =>
+      if decide (x = y) then listInjectionB xs ys
+      else listInjectionB (x :: xs) ys
+
+/-- Whether the channel operation run ends in the closed phase (the terminal branch). -/
+@[expose] def channelRunClosedB (ops : List ChannelOp) : Bool :=
+  match channelRun? channelInitial ops with
+  | some s => decide (s.phase = .closed)
+  | none => false
+
+@[expose] def channelCommonAgreementCoreB (h : ConcreteHistory)
+    (ops : List ChannelOp) : Bool :=
+  match channelProjection ops with
+  | none => false
+  | some p =>
+      if channelRunClosedB ops then
+        listMultisetEqB (commonChannelOccurrences h) (channelProjectionOccurrences p)
+      else
+        listInjectionB (channelProjectionOccurrences p) (commonChannelOccurrences h)
+
+/-- Ongoing trace-prefix predicate: any legal linear trace from the initial channel state. -/
+def ChannelTracePrefix (ops : List ChannelOp) : Prop :=
+  ∃ s : ChannelState, ChannelTrace channelInitial ops s
+
+/-- Channel observation acceptance: an ongoing non-closed trace prefix, or a clean closed/drained
+terminal trace via `ChannelSliceAccepted`. -/
+def ChannelObservationAccepted (ops : List ChannelOp) : Prop :=
+  (∃ s : ChannelState, ChannelTrace channelInitial ops s ∧ s.phase ≠ .closed) ∨
+    ChannelSliceAccepted ops
+
+/-- Channel/common agreement: the projection is valid, the projected operations are an accepted
+channel observation, and send/take/close occurrences match by payload, credit, consumer route
+and exact attribution args, with send target identity, close captured identity and unified
+cross-kind occurrence order. A closed terminal trace requires full multiset correspondence; an
+ongoing non-closed prefix requires an ordered injection of its projected unified occurrence
+sequence into the common accepted occurrences in canonical visible order. -/
+def ChannelCommonAgreement (h : ConcreteHistory) (ops : List ChannelOp) : Prop :=
+  channelCommonAgreementCoreB h ops = true ∧ ChannelObservationAccepted ops
+
+def SharedDomainsActivityOK (obs : SharedObservation) : Prop :=
+  (commonRequiresRead obs.common = true → obs.read.isSome = true) ∧
+  (commonRequiresChannel obs.common = true → obs.channel.isSome = true) ∧
+  (∀ r : ReadHistory, obs.read = some r →
+    ReadHistoryAccepted r ∧ ReadCommonAgreement obs.common r) ∧
+  (∀ ops : List ChannelOp, obs.channel = some ops →
+    ChannelObservationAccepted ops ∧ ChannelCommonAgreement obs.common ops)
+
+/-- Shared domains agree: required views from common activity are present, present read/channel
+views are accepted and in event agreement with the common history, and the metadata summary
+matches (`SharedIdentityMatches`). -/
+def SharedDomainsAgree (obs : SharedObservation) : Prop :=
+  SharedDomainsActivityOK obs ∧ SharedIdentityMatches obs
+
 def ImplementationRefines (impl : Implementation) : Prop :=
   ∀ obs : SharedObservation, impl.admits obs →
     (∃ abs : AbstractExecution, HistoryAccepted obs.common abs) ∧
-    (∀ r : ReadHistory, obs.read = some r → ReadHistoryAccepted r) ∧
-    (∀ ops : List ChannelOp, obs.channel = some ops → ChannelSliceAccepted ops) ∧
-    SharedIdentityMatches obs
+      SharedDomainsAgree obs
 
 /-- The specification record for each of the eight obligations, sharing the trace-refinement
 criterion. -/
@@ -33705,27 +34464,22 @@ theorem obligationSpecs_share_history_relation (o : ObligationId) (impl : Implem
   Iff.rfl
 
 /-- Applicable-domain replay enforcement: an admitted shared observation carries common-history
-acceptance, applicable read and channel-slice replay acceptance, and shared identity agreement. -/
+acceptance, required-view checks from common activity, applicable read and channel replay and
+event agreement, and the shared identity summary check. -/
 theorem implementation_refines_applicable_domains {impl : Implementation}
     (h : ImplementationRefines impl) {obs : SharedObservation} (hadm : impl.admits obs)
     {r : ReadHistory} (hr : obs.read = some r) {ops : List ChannelOp}
     (ho : obs.channel = some ops) :
     (∃ abs : AbstractExecution, HistoryAccepted obs.common abs) ∧
-      ReadHistoryAccepted r ∧ ChannelSliceAccepted ops ∧ SharedIdentityMatches obs := by
-  rcases h obs hadm with ⟨hcommon, hread, hchan, hid⟩
-  exact ⟨hcommon, hread r hr, hchan ops ho, hid⟩
-
-/-- The common relation is falsifiable: it accepts a good shared observation while a
-wrong-recipient common history is rejected for every abstract execution. -/
-theorem implementation_relation_falsifiable :
-    (∃ (impl : Implementation) (obs : SharedObservation),
-      impl.admits obs ∧ ∃ abs : AbstractExecution, HistoryAccepted obs.common abs) ∧
-      (∃ h : ConcreteHistory,
-        ∀ abs : AbstractExecution, ¬ HistoryAccepted h abs) := by
-  refine ⟨?_, ?_⟩
-  · refine ⟨{ admits := fun o => o.common = historyGood }, { common := historyGood }, rfl,
-      ⟨historyGoodAbstract, history_relation_accepts_good⟩⟩
-  · exact ⟨historyWrongRecipient, history_rejects_wrong_recipient⟩
+      (commonRequiresRead obs.common = true → obs.read.isSome = true) ∧
+      (commonRequiresChannel obs.common = true → obs.channel.isSome = true) ∧
+      ReadHistoryAccepted r ∧ ReadCommonAgreement obs.common r ∧
+      ChannelObservationAccepted ops ∧ ChannelCommonAgreement obs.common ops ∧
+      SharedIdentityMatches obs := by
+  rcases h obs hadm with ⟨hcommon, hdom⟩
+  rcases hdom with ⟨⟨hreqR, hreqC, hread, hchan⟩, hid⟩
+  exact ⟨hcommon, hreqR, hreqC, (hread r hr).1, (hread r hr).2,
+    (hchan ops ho).1, (hchan ops ho).2, hid⟩
 
 /-- Every obligation id has a specification record in the register. -/
 theorem obligationSpecs_complete (o : ObligationId) :
@@ -37338,6 +38092,2423 @@ theorem read_unfinished_prefix_need_not_fully_retired :
         e.physicalAck && e.bufferReleased && e.backendRetired) = false := by decide
     rw [hfalse] at hreq
     cases hreq
+
+/-! ### Shared observation witnesses: joined read, joined channel and negative controls -/
+
+instance readCommonAgreement_decidable (h : ConcreteHistory) (r : ReadHistory) :
+    Decidable (ReadCommonAgreement h r) :=
+  inferInstanceAs (Decidable (readCommonAgreementB h r = true))
+
+instance sharedIdentityMatches_decidable (obs : SharedObservation) :
+    Decidable (SharedIdentityMatches obs) := by
+  dsimp only [SharedIdentityMatches]
+  infer_instance
+
+private theorem not_refines_singleton_of_activity_false {obs : SharedObservation}
+    (h : ¬ SharedDomainsActivityOK obs) :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines { admits := fun o => o = { obs with shared := s } } := by
+  intro s hRef
+  have hdom := (hRef { obs with shared := s } rfl).2
+  have hok : SharedDomainsActivityOK { obs with shared := s } := hdom.1
+  exact h (by simpa [SharedDomainsActivityOK] using hok)
+
+private theorem not_activity_missing_read {obs : SharedObservation}
+    (hreq : commonRequiresRead obs.common = true) (hnone : obs.read = none) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  have hsome := h.1 hreq
+  rw [hnone] at hsome
+  cases hsome
+
+private theorem not_activity_missing_channel {obs : SharedObservation}
+    (hreq : commonRequiresChannel obs.common = true) (hnone : obs.channel = none) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  have hsome := h.2.1 hreq
+  rw [hnone] at hsome
+  cases hsome
+
+private theorem not_activity_read_agreement_false {obs : SharedObservation}
+    {r : ReadHistory} (hread : obs.read = some r)
+    (hbad : readCommonAgreementB obs.common r = false) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  have hag := (h.2.2.1 r hread).2
+  unfold ReadCommonAgreement at hag
+  rw [hbad] at hag
+  cases hag
+
+private theorem not_activity_channel_core_false {obs : SharedObservation}
+    {ops : List ChannelOp} (hchan : obs.channel = some ops)
+    (hbad : channelCommonAgreementCoreB obs.common ops = false) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  have hag := (h.2.2.2 ops hchan).2
+  unfold ChannelCommonAgreement at hag
+  have hcore := hag.1
+  rw [hbad] at hcore
+  cases hcore
+
+private theorem not_activity_channel_not_accepted {obs : SharedObservation}
+    {ops : List ChannelOp} (hchan : obs.channel = some ops)
+    (hbad : ¬ ChannelObservationAccepted ops) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  exact hbad (h.2.2.2 ops hchan).1
+
+private theorem refines_singleton_of_components {obs : SharedObservation}
+    {abs : AbstractExecution} (hcommon : HistoryAccepted obs.common abs)
+    (hdom : SharedDomainsAgree obs) :
+    ImplementationRefines { admits := fun o => o = obs } := by
+  intro o ho
+  have hoEq : o = obs := ho
+  subst hoEq
+  exact ⟨⟨abs, hcommon⟩, hdom⟩
+
+@[expose] def readJoinedReadHistory : ReadHistory :=
+  { calls := [readSubmitCall (CallId.mk 0)],
+    events :=
+      [ readHandleRegistered,
+        { time := 8, event := .terminal readKey (.readCompleted 4 false) },
+        { time := 9, event := .bufferReleased readKey } ] }
+
+@[expose] def readJoinedCommonHistory : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 1, committedAt := some 2, returnedAt := 3,
+          returned := true, result := .submitted (RequestId.mk 1),
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)],
+          committedTransfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .effect (.lockScope (OwnerId.mk 1)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1,
+          invokedAt := 4, returnedAt := 5, returned := true, result := .accepted,
+          effects := [.lockScope (OwnerId.mk 1)], transfers := [] } ],
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 9,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+@[expose] def readJoinedAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1),
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)], linAt := 2 },
+        { id := CallId.mk 1, op := .effect (.lockScope (OwnerId.mk 1)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.lockScope (OwnerId.mk 1)], transfers := [], linAt := 5 } ],
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 9,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+private theorem read_joined_transfer_unique :
+    TransferConsumptionUnique readJoinedAbstract := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    by_cases hc : c = CreditId.mk 1
+    · subst hc
+      decide
+    · have hc' : ¬ (CreditId.mk 1 = c) := fun h => hc h.symm
+      have hf : decide (CreditId.mk 1 = c) = false := by simp [hc']
+      simp [transferOccurrences, readJoinedAbstract, List.flatMap_cons,
+        List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    simp [transferOccurrences, readJoinedAbstract, List.flatMap_cons,
+      List.flatMap_nil, List.countP_cons]
+  · intro p
+    simp [transferOccurrences, readJoinedAbstract, List.flatMap_cons,
+      List.flatMap_nil, List.countP_cons]
+
+private theorem read_joined_common_legal :
+    AbstractLegal readJoinedAbstract := by
+  let aSubmit : AbstractCall := readJoinedAbstract.calls[0]' (by decide)
+  let aEffect : AbstractCall := readJoinedAbstract.calls[1]' (by decide)
+  let comp0 : AbstractCompletion := readJoinedAbstract.completions[0]' (by decide)
+  let s1 : HistoryState :=
+    { historyInitial with
+        pendingCredits := [CreditId.mk 1],
+        submittedKeys := [RequestId.mk 1],
+        requestCredits := [(CreditId.mk 1, OwnerId.mk 1, RequestId.mk 1)] }
+  let s2 : HistoryState :=
+    { s1 with
+        pendingCredits := s1.pendingCredits.filter (fun x => decide (x ≠ CreditId.mk 1)),
+        consumedCredits := s1.consumedCredits ++ [CreditId.mk 1],
+        completedKeys := s1.completedKeys ++ [RequestId.mk 1] }
+  have hSubmit : HistoryStep aSubmit historyInitial s1 := by
+    refine HistoryStep.submitWithCredit (s := historyInitial) (key := RequestId.mk 1)
+      (c := CreditId.mk 1) (owner := OwnerId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+    · rfl
+  have hEffect : HistoryStep aEffect s1 s1 :=
+    HistoryStep.effect (s := s1) (a := aEffect)
+      (e := .lockScope (OwnerId.mk 1)) rfl rfl rfl rfl (by decide) (by decide)
+  have hComp : HistoryCompletionStep comp0 s1 s2 := by
+    refine HistoryCompletionStep.completeReadCredit (s := s1) (key := RequestId.mk 1)
+      (c := CreditId.mk 1) (owner := OwnerId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · decide
+    · decide
+    · decide
+  have hEv : canonicalAbstractEvents readJoinedAbstract.calls
+      readJoinedAbstract.completions =
+      [AbstractEvent.call aSubmit, AbstractEvent.call aEffect,
+        AbstractEvent.completion comp0] := by decide
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents readJoinedAbstract.calls readJoinedAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSubmit, AbstractEvent.call aEffect,
+          AbstractEvent.completion comp0] s2 :=
+      AbstractReplay.consCall hSubmit
+        (AbstractReplay.consCall hEffect
+          (AbstractReplay.consCompletion hComp (AbstractReplay.nil s2)))
+    rw [hEv]
+    exact htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s2, hReplay⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    have htr' : tr = .creditConsumed (CreditId.mk 1) := by
+      simpa [readJoinedAbstract, comp0] using htr
+    exact ⟨CreditId.mk 1, htr'⟩
+  · intro comp hc a ha hres
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl
+    · simp [readJoinedAbstract, aSubmit] at hres
+    · simp [readJoinedAbstract, aEffect] at hres
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · refine ⟨aSubmit, ?_, Or.inl ⟨rfl, rfl, by decide⟩⟩
+      simp [readJoinedAbstract, aSubmit]
+    · intro a ha hres
+      simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha
+      rcases ha with rfl | rfl
+      · simp [readJoinedAbstract, aSubmit] at hres
+      · simp [readJoinedAbstract, aEffect] at hres
+    · intro a1 ha1 a2 ha2 hr1 hr2
+      simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha1
+      rcases ha1 with rfl | rfl
+      · simp [readJoinedAbstract, aSubmit] at hr1
+      · simp [readJoinedAbstract, aEffect] at hr1
+    · intro comp2 hp hc2
+      have h1 : comp2 = comp0 := by simpa [readJoinedAbstract, comp0] using hp
+      subst h1
+      rfl
+  · decide
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    rfl
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    have htr' : tr = .creditConsumed (CreditId.mk 1) := by
+      simpa [readJoinedAbstract, comp0] using htr
+    refine ⟨aSubmit, ?_, rfl, rfl, by decide, ?_⟩
+    · simp [readJoinedAbstract, aSubmit]
+    · subst htr'
+      refine ⟨OwnerId.mk 1, ?_⟩
+      simp [readJoinedAbstract, aSubmit]
+  · exact read_joined_transfer_unique
+
+private theorem read_joined_common_matches :
+    HistoryMatches readJoinedCommonHistory readJoinedAbstract := by
+  let aSubmit : AbstractCall := readJoinedAbstract.calls[0]' (by decide)
+  let aEffect : AbstractCall := readJoinedAbstract.calls[1]' (by decide)
+  let cSubmit : ConcreteCall := readJoinedCommonHistory.calls[0]' (by decide)
+  let cEffect : ConcreteCall := readJoinedCommonHistory.calls[1]' (by decide)
+  let comp0 : AbstractCompletion := readJoinedAbstract.completions[0]' (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide
+  · intro c hc
+    simp only [readJoinedCommonHistory, List.mem_cons, List.not_mem_nil,
+      or_false] at hc
+    rcases hc with rfl | rfl
+    · refine ⟨aSubmit, ?_, rfl, ?_⟩
+      · simp [readJoinedAbstract, aSubmit]
+      · intro a' ha' hs'
+        simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨aEffect, ?_, rfl, ?_⟩
+      · simp [readJoinedAbstract, aEffect]
+      · intro a' ha' hs'
+        simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+  · intro a ha
+    simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha
+    rcases ha with rfl | rfl
+    · refine ⟨cSubmit, ?_, rfl, ?_⟩
+      · simp [readJoinedCommonHistory, cSubmit]
+      · intro c' hc' hs'
+        simp only [readJoinedCommonHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨cEffect, ?_, rfl, ?_⟩
+      · simp [readJoinedCommonHistory, cEffect]
+      · intro c' hc' hs'
+        simp only [readJoinedCommonHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+  · decide
+  · intro a ha
+    simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha
+    rcases ha with rfl | rfl
+    · refine ⟨cSubmit, ?_, rfl, ?_⟩
+      · simp [readJoinedCommonHistory, cSubmit]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSubmit,
+          readJoinedCommonHistory, aSubmit, readJoinedAbstract]
+    · refine ⟨cEffect, ?_, rfl, ?_⟩
+      · simp [readJoinedCommonHistory, cEffect]
+      · simp [ConcreteCall.keyAuthority, cEffect, readJoinedCommonHistory,
+          aEffect, readJoinedAbstract]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    simp only [readJoinedCommonHistory, List.mem_cons, List.not_mem_nil,
+      or_false] at hc1 hc2
+    simp only [readJoinedAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha1 ha2
+    rcases hc1 with rfl | rfl <;> rcases hc2 with rfl | rfl <;>
+      rcases ha1 with rfl | rfl <;> rcases ha2 with rfl | rfl
+    all_goals
+      simp [ConcreteCall.signature, AbstractCall.signature, CallSignature.mk.injEq] at *
+      try omega
+  · exact orderedPrefixes_of_entries_eq (h := readJoinedCommonHistory)
+      (abs := readJoinedAbstract)
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      read_joined_common_legal.replay
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readJoinedAbstract, comp0] using hc
+    subst hcomp
+    refine ⟨aSubmit, ?_, Or.inl ⟨rfl, rfl, by decide⟩⟩
+    simp [readJoinedAbstract, aSubmit]
+
+private theorem read_joined_common_accepted :
+    HistoryAccepted readJoinedCommonHistory readJoinedAbstract :=
+  ⟨by decide, read_joined_common_legal, read_joined_common_matches⟩
+
+@[expose] def sharedReadJoinedGood : SharedObservation :=
+  { common := readJoinedCommonHistory,
+    read := some readJoinedReadHistory,
+    channel := none,
+    shared :=
+      { requestIds := [RequestId.mk 1, RequestId.mk 1],
+        creditOwners :=
+          [(CreditId.mk 1, OwnerId.mk 1), (CreditId.mk 1, OwnerId.mk 1)],
+        notices := [],
+        waiterGenerations := [] } }
+
+theorem read_joined_read_accepted :
+    ReadHistoryAccepted readJoinedReadHistory := by decide
+
+theorem read_joined_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted readJoinedCommonHistory abs :=
+  ⟨readJoinedAbstract, read_joined_common_accepted⟩
+
+theorem read_joined_read_agreement :
+    ReadCommonAgreement readJoinedCommonHistory readJoinedReadHistory := by decide
+
+theorem read_joined_shared_identity :
+    SharedIdentityMatches sharedReadJoinedGood := by decide
+
+theorem read_joined_shared_domains :
+    SharedDomainsAgree sharedReadJoinedGood := by
+  refine ⟨?_, read_joined_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    have hrEq : r = readJoinedReadHistory := by
+      simpa [sharedReadJoinedGood] using hr.symm
+    subst hrEq
+    exact ⟨read_joined_read_accepted, read_joined_read_agreement⟩
+  · intro ops ho
+    simp [sharedReadJoinedGood] at ho
+
+@[expose] def readJoinedImpl : Implementation :=
+  { admits := fun o => o = sharedReadJoinedGood }
+
+theorem read_joined_impl_refines :
+    ImplementationRefines readJoinedImpl :=
+  refines_singleton_of_components read_joined_common_accepted read_joined_shared_domains
+
+theorem read_joined_cut_1 :
+    (readSnapshotUpToTime readJoinedReadHistory 1).bufferCredit = none ∧
+      (readSnapshotUpToTime readJoinedReadHistory 1).bufferHolder = none ∧
+      commonPendingCreditsUpTo readJoinedCommonHistory 1 = [] := by
+  decide
+
+theorem read_joined_cut_2 :
+    (readSnapshotUpToTime readJoinedReadHistory 2).bufferCredit =
+        some (CreditId.mk 1) ∧
+      (readSnapshotUpToTime readJoinedReadHistory 2).bufferHolder =
+        some (OwnerId.mk 1) ∧
+      (readSnapshotUpToTime readJoinedReadHistory 2).status = some .pending ∧
+      commonPendingCreditsUpTo readJoinedCommonHistory 2 =
+        [(CreditId.mk 1, OwnerId.mk 1)] := by
+  decide
+
+theorem read_joined_cut_8 :
+    (readSnapshotUpToTime readJoinedReadHistory 8).bufferCredit =
+        some (CreditId.mk 1) ∧
+      (readSnapshotUpToTime readJoinedReadHistory 8).bufferHolder =
+        some (OwnerId.mk 1) ∧
+      (readSnapshotUpToTime readJoinedReadHistory 8).status =
+        some (.terminal (.readCompleted 4 false)) ∧
+      (readSnapshotUpToTime readJoinedReadHistory 8).residualDebt = 1 ∧
+      commonPendingCreditsUpTo readJoinedCommonHistory 8 =
+        [(CreditId.mk 1, OwnerId.mk 1)] := by
+  decide
+
+theorem read_joined_cut_9 :
+    (readSnapshotUpToTime readJoinedReadHistory 9).bufferCredit = none ∧
+      (readSnapshotUpToTime readJoinedReadHistory 9).bufferHolder = none ∧
+      (readSnapshotUpToTime readJoinedReadHistory 9).bufferAuthority = false ∧
+      commonPendingCreditsUpTo readJoinedCommonHistory 9 = [] := by
+  decide
+
+@[expose] def sharedReadJoinedMissingRead : SharedObservation :=
+  { sharedReadJoinedGood with read := none }
+
+theorem read_joined_missing_read_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedMissingRead with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_missing_read (obs := sharedReadJoinedMissingRead)
+  · decide
+  · rfl
+
+@[expose] def readJoinedCommonEarlyCompletion : ConcreteHistory :=
+  { readJoinedCommonHistory with
+    completions := readJoinedCommonHistory.completions.map fun c =>
+      { c with completedAt := 4 } }
+
+@[expose] def sharedReadJoinedEarlyCompletion : SharedObservation :=
+  { sharedReadJoinedGood with common := readJoinedCommonEarlyCompletion }
+
+theorem read_joined_early_completion_agreement_false :
+    readCommonAgreementB readJoinedCommonEarlyCompletion readJoinedReadHistory = false := by
+  decide
+
+theorem read_joined_early_completion_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedEarlyCompletion with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadJoinedEarlyCompletion) (r := readJoinedReadHistory)
+  · rfl
+  · exact read_joined_early_completion_agreement_false
+
+@[expose] def readJoinedReadOwnerRenamed : ReadHistory :=
+  { readJoinedReadHistory with
+    calls := readJoinedReadHistory.calls.map fun c =>
+      { c with actor := OwnerId.mk 2,
+               transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 2)],
+               committedTransfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 2)] } }
+
+@[expose] def sharedReadJoinedOwnerRenamed : SharedObservation :=
+  { sharedReadJoinedGood with read := some readJoinedReadOwnerRenamed }
+
+theorem read_joined_owner_renamed_read_accepted :
+    ReadHistoryAccepted readJoinedReadOwnerRenamed := by decide
+
+theorem read_joined_owner_renamed_agreement_false :
+    readCommonAgreementB readJoinedCommonHistory readJoinedReadOwnerRenamed = false := by
+  decide
+
+theorem read_joined_owner_renamed_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedOwnerRenamed with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadJoinedOwnerRenamed) (r := readJoinedReadOwnerRenamed)
+  · rfl
+  · exact read_joined_owner_renamed_agreement_false
+
+@[expose] def readJoinedReadCreditRenamed : ReadHistory :=
+  { readJoinedReadHistory with
+    calls := readJoinedReadHistory.calls.map fun c =>
+      { c with transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1)],
+               committedTransfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1)] } }
+
+@[expose] def sharedReadJoinedCreditRenamed : SharedObservation :=
+  { sharedReadJoinedGood with read := some readJoinedReadCreditRenamed }
+
+theorem read_joined_credit_renamed_read_accepted :
+    ReadHistoryAccepted readJoinedReadCreditRenamed := by decide
+
+theorem read_joined_credit_renamed_agreement_false :
+    readCommonAgreementB readJoinedCommonHistory readJoinedReadCreditRenamed = false := by
+  decide
+
+theorem read_joined_credit_renamed_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedCreditRenamed with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadJoinedCreditRenamed) (r := readJoinedReadCreditRenamed)
+  · rfl
+  · exact read_joined_credit_renamed_agreement_false
+
+@[expose] def readJoinedCommonPermuted : ConcreteHistory :=
+  { readJoinedCommonHistory with calls := readJoinedCommonHistory.calls.reverse }
+
+@[expose] def readJoinedReadPermuted : ReadHistory :=
+  readStoragePermuted readJoinedReadHistory
+
+@[expose] def sharedReadJoinedPermuted : SharedObservation :=
+  { sharedReadJoinedGood with
+    common := readJoinedCommonPermuted,
+    read := some readJoinedReadPermuted }
+
+theorem read_joined_common_calls_two :
+    readJoinedCommonHistory.calls.length = 2 := by decide
+
+theorem read_joined_permuted_calls_swap :
+    readJoinedCommonPermuted.calls =
+      [readJoinedCommonHistory.calls[1]' (by decide),
+        readJoinedCommonHistory.calls[0]' (by decide)] ∧
+      readJoinedCommonPermuted.calls ≠ readJoinedCommonHistory.calls := by
+  constructor <;> decide
+
+theorem read_joined_permuted_read_accepted :
+    ReadHistoryAccepted readJoinedReadPermuted := by decide
+
+theorem read_joined_permuted_common_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted readJoinedCommonPermuted abs :=
+  ⟨readJoinedAbstract,
+    history_accepted_storage_permutation (h := readJoinedCommonHistory)
+      (h' := readJoinedCommonPermuted) (abs := readJoinedAbstract)
+      (by
+        let c0 : ConcreteCall := readJoinedCommonHistory.calls[0]' (by decide)
+        let c1 : ConcreteCall := readJoinedCommonHistory.calls[1]' (by decide)
+        simpa [readJoinedCommonPermuted, readJoinedCommonHistory, c0, c1] using
+          (List.Perm.swap c0 c1 []))
+      (List.Perm.refl _) read_joined_common_accepted⟩
+
+theorem read_joined_permuted_agreement :
+    ReadCommonAgreement readJoinedCommonPermuted readJoinedReadPermuted := by decide
+
+theorem read_joined_permuted_shared_domains :
+    SharedDomainsAgree sharedReadJoinedPermuted := by
+  refine ⟨?_, by decide⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    have hrEq : r = readJoinedReadPermuted := by
+      simpa [sharedReadJoinedPermuted] using hr.symm
+    subst hrEq
+    exact ⟨read_joined_permuted_read_accepted, read_joined_permuted_agreement⟩
+  · intro ops ho
+    simp [sharedReadJoinedPermuted, sharedReadJoinedGood] at ho
+
+theorem read_joined_permuted_refines :
+    ∃ abs : AbstractExecution, HistoryAccepted readJoinedCommonPermuted abs :=
+  read_joined_permuted_common_accepted
+
+@[expose] def readJoinedPermutedImpl : Implementation :=
+  { admits := fun o => o = sharedReadJoinedPermuted }
+
+theorem read_joined_permuted_impl_refines :
+    ImplementationRefines readJoinedPermutedImpl := by
+  obtain ⟨abs, hacc⟩ := read_joined_permuted_common_accepted
+  exact refines_singleton_of_components (obs := sharedReadJoinedPermuted) (abs := abs)
+    hacc read_joined_permuted_shared_domains
+
+@[expose] def sharedSpliceBad : SharedObservation :=
+  { common := historyCompletionTransferAccepted,
+    read := some readCancelWinHistory,
+    channel := some channelSliceGoodOps,
+    shared := {} }
+
+theorem splice_read_agreement_false :
+    readCommonAgreementB historyCompletionTransferAccepted readCancelWinHistory = false := by
+  decide
+
+theorem shared_splice_bad_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedSpliceBad with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedSpliceBad) (r := readCancelWinHistory)
+  · rfl
+  · exact splice_read_agreement_false
+
+@[expose] def sharedSpliceBadCompletionWin : SharedObservation :=
+  { sharedSpliceBad with read := some readCompletionWinHistory }
+
+theorem splice_completion_win_agreement_false :
+    readCommonAgreementB historyCompletionTransferAccepted readCompletionWinHistory = false := by
+  decide
+
+theorem shared_splice_bad_completion_win_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedSpliceBadCompletionWin with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedSpliceBadCompletionWin) (r := readCompletionWinHistory)
+  · rfl
+  · exact splice_completion_win_agreement_false
+
+@[expose] def renamedKey : RequestKey :=
+  { handleId := HandleId.mk 2, generation := Generation.mk 1,
+    requestId := RequestId.mk 4, tokenId := TokenId.mk 5 }
+@[expose] def renamedOwner : OwnerId := OwnerId.mk 3
+@[expose] def renamedCredit : CreditId := CreditId.mk 4
+@[expose] def renamedCallId : CallId := CallId.mk 6
+
+@[expose] def readRenamedJoinedReadHistory : ReadHistory :=
+  { calls :=
+      [ { id := renamedCallId, op := .submitRead renamedKey 4, actor := renamedOwner,
+          invokedAt := 1, committedAt := some 2, returnedAt := 3, returned := true,
+          result := .submittedRead renamedKey 4,
+          transfers := [.creditCreated renamedCredit renamedOwner],
+          committedTransfers := [.creditCreated renamedCredit renamedOwner] } ],
+    events :=
+      [ { time := 0, event := .handleRegistered renamedKey.handleId renamedKey.generation },
+        { time := 8, event := .terminal renamedKey (.readCompleted 4 false) },
+        { time := 9, event := .bufferReleased renamedKey } ] }
+
+@[expose] def readRenamedJoinedCommonHistory : ConcreteHistory :=
+  { calls :=
+      [ { id := renamedCallId, op := .submit renamedKey.requestId, actor := renamedOwner,
+          recipient := renamedOwner, invokedAt := 1, committedAt := some 2,
+          returnedAt := 3, returned := true,
+          result := .submitted renamedKey.requestId,
+          transfers := [.creditCreated renamedCredit renamedOwner],
+          committedTransfers := [.creditCreated renamedCredit renamedOwner] } ],
+    completions :=
+      [ { callId := renamedCallId, key := renamedKey.requestId, completedAt := 9,
+          result := .completed renamedKey.requestId,
+          transfers := [.creditConsumed renamedCredit] } ] }
+
+@[expose] def readRenamedJoinedAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := renamedCallId, op := .submit renamedKey.requestId, actor := renamedOwner,
+          recipient := renamedOwner, result := .submitted renamedKey.requestId,
+          transfers := [.creditCreated renamedCredit renamedOwner], linAt := 2 } ],
+    completions :=
+      [ { callId := renamedCallId, key := renamedKey.requestId, completedAt := 9,
+          result := .completed renamedKey.requestId,
+          transfers := [.creditConsumed renamedCredit] } ] }
+
+private theorem read_renamed_transfer_unique :
+    TransferConsumptionUnique readRenamedJoinedAbstract := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    by_cases hc : c = renamedCredit
+    · subst hc
+      decide
+    · have hc' : ¬ (renamedCredit = c) := fun h => hc h.symm
+      have hf : decide (renamedCredit = c) = false := by simp [hc']
+      simp [transferOccurrences, readRenamedJoinedAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    simp [transferOccurrences, readRenamedJoinedAbstract, List.flatMap_cons,
+      List.flatMap_nil]
+  · intro p
+    simp [transferOccurrences, readRenamedJoinedAbstract, List.flatMap_cons,
+      List.flatMap_nil]
+
+private theorem read_renamed_common_legal :
+    AbstractLegal readRenamedJoinedAbstract := by
+  let aSubmit : AbstractCall := readRenamedJoinedAbstract.calls[0]' (by decide)
+  let comp0 : AbstractCompletion := readRenamedJoinedAbstract.completions[0]' (by decide)
+  let s1 : HistoryState :=
+    { historyInitial with
+        pendingCredits := [renamedCredit],
+        submittedKeys := [renamedKey.requestId],
+        requestCredits := [(renamedCredit, renamedOwner, renamedKey.requestId)] }
+  let s2 : HistoryState :=
+    { s1 with
+        pendingCredits := s1.pendingCredits.filter (fun x => decide (x ≠ renamedCredit)),
+        consumedCredits := s1.consumedCredits ++ [renamedCredit],
+        completedKeys := s1.completedKeys ++ [renamedKey.requestId] }
+  have hSubmit : HistoryStep aSubmit historyInitial s1 := by
+    refine HistoryStep.submitWithCredit (s := historyInitial) (key := renamedKey.requestId)
+      (c := renamedCredit) (owner := renamedOwner) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+    · rfl
+  have hComp : HistoryCompletionStep comp0 s1 s2 := by
+    refine HistoryCompletionStep.completeReadCredit (s := s1) (key := renamedKey.requestId)
+      (c := renamedCredit) (owner := renamedOwner) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · decide
+    · decide
+    · decide
+  have hEv : canonicalAbstractEvents readRenamedJoinedAbstract.calls
+      readRenamedJoinedAbstract.completions =
+      [AbstractEvent.call aSubmit, AbstractEvent.completion comp0] := by decide
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents readRenamedJoinedAbstract.calls
+        readRenamedJoinedAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSubmit, AbstractEvent.completion comp0] s2 :=
+      AbstractReplay.consCall hSubmit
+        (AbstractReplay.consCompletion hComp (AbstractReplay.nil s2))
+    rw [hEv]
+    exact htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s2, hReplay⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    subst hcomp
+    have htr' : tr = .creditConsumed renamedCredit := by
+      simpa [readRenamedJoinedAbstract, comp0] using htr
+    exact ⟨renamedCredit, htr'⟩
+  · intro comp hc a ha hres
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    have hac : a = aSubmit := by simpa [readRenamedJoinedAbstract, aSubmit] using ha
+    subst hcomp
+    subst hac
+    simp [readRenamedJoinedAbstract, aSubmit] at hres
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    subst hcomp
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · refine ⟨aSubmit, ?_, Or.inl ⟨rfl, rfl, by decide⟩⟩
+      simp [readRenamedJoinedAbstract, aSubmit]
+    · intro a ha hres
+      have hac : a = aSubmit := by simpa [readRenamedJoinedAbstract, aSubmit] using ha
+      subst hac
+      simp [readRenamedJoinedAbstract, aSubmit] at hres
+    · intro a1 ha1 a2 ha2 hr1 hr2
+      have h1 : a1 = aSubmit := by simpa [readRenamedJoinedAbstract, aSubmit] using ha1
+      subst h1
+      simp [readRenamedJoinedAbstract, aSubmit] at hr1
+    · intro comp2 hp hc2
+      have h1 : comp2 = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hp
+      subst h1
+      rfl
+  · decide
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    subst hcomp
+    rfl
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    subst hcomp
+    have htr' : tr = .creditConsumed renamedCredit := by
+      simpa [readRenamedJoinedAbstract, comp0] using htr
+    refine ⟨aSubmit, ?_, rfl, rfl, by decide, ?_⟩
+    · simp [readRenamedJoinedAbstract, aSubmit]
+    · subst htr'
+      refine ⟨renamedOwner, ?_⟩
+      simp [readRenamedJoinedAbstract, aSubmit, renamedCredit, renamedOwner]
+  · exact read_renamed_transfer_unique
+
+private theorem read_renamed_common_matches :
+    HistoryMatches readRenamedJoinedCommonHistory readRenamedJoinedAbstract := by
+  let aSubmit : AbstractCall := readRenamedJoinedAbstract.calls[0]' (by decide)
+  let cSubmit : ConcreteCall := readRenamedJoinedCommonHistory.calls[0]' (by decide)
+  let comp0 : AbstractCompletion := readRenamedJoinedAbstract.completions[0]' (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide
+  · intro c hc
+    have hcEq : c = cSubmit := by
+      simpa [readRenamedJoinedCommonHistory, cSubmit] using hc
+    subst hcEq
+    refine ⟨aSubmit, ?_, rfl, ?_⟩
+    · simp [readRenamedJoinedAbstract, aSubmit]
+    · intro a' ha' hs'
+      have haEq : a' = aSubmit := by
+        simpa [readRenamedJoinedAbstract, aSubmit] using ha'
+      subst haEq
+      rfl
+  · intro a ha
+    have haEq : a = aSubmit := by simpa [readRenamedJoinedAbstract, aSubmit] using ha
+    subst haEq
+    refine ⟨cSubmit, ?_, rfl, ?_⟩
+    · simp [readRenamedJoinedCommonHistory, cSubmit]
+    · intro c' hc' hs'
+      have hcEq : c' = cSubmit := by
+        simpa [readRenamedJoinedCommonHistory, cSubmit] using hc'
+      subst hcEq
+      rfl
+  · decide
+  · intro a ha
+    have haEq : a = aSubmit := by simpa [readRenamedJoinedAbstract, aSubmit] using ha
+    subst haEq
+    refine ⟨cSubmit, ?_, rfl, ?_⟩
+    · simp [readRenamedJoinedCommonHistory, cSubmit]
+    · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSubmit,
+        readRenamedJoinedCommonHistory, aSubmit, readRenamedJoinedAbstract]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    have h1 : c1 = cSubmit := by
+      simpa [readRenamedJoinedCommonHistory, cSubmit] using hc1
+    have h2 : c2 = cSubmit := by
+      simpa [readRenamedJoinedCommonHistory, cSubmit] using hc2
+    subst h1
+    subst h2
+    simp [cSubmit, readRenamedJoinedCommonHistory] at hlt
+  · exact orderedPrefixes_of_entries_eq (h := readRenamedJoinedCommonHistory)
+      (abs := readRenamedJoinedAbstract)
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      read_renamed_common_legal.replay
+  · intro comp hc
+    have hcomp : comp = comp0 := by simpa [readRenamedJoinedAbstract, comp0] using hc
+    subst hcomp
+    refine ⟨aSubmit, ?_, Or.inl ⟨rfl, rfl, by decide⟩⟩
+    simp [readRenamedJoinedAbstract, aSubmit]
+
+private theorem read_renamed_common_accepted :
+    HistoryAccepted readRenamedJoinedCommonHistory readRenamedJoinedAbstract :=
+  ⟨by decide, read_renamed_common_legal, read_renamed_common_matches⟩
+
+@[expose] def sharedReadRenamedGood : SharedObservation :=
+  { common := readRenamedJoinedCommonHistory,
+    read := some readRenamedJoinedReadHistory,
+    channel := none,
+    shared :=
+      { requestIds := [RequestId.mk 4, RequestId.mk 4],
+        creditOwners :=
+          [(CreditId.mk 4, OwnerId.mk 3), (CreditId.mk 4, OwnerId.mk 3)],
+        notices := [],
+        waiterGenerations := [] } }
+
+theorem read_renamed_read_accepted :
+    ReadHistoryAccepted readRenamedJoinedReadHistory := by decide
+
+theorem read_renamed_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted readRenamedJoinedCommonHistory abs :=
+  ⟨readRenamedJoinedAbstract, read_renamed_common_accepted⟩
+
+theorem read_renamed_agreement :
+    ReadCommonAgreement readRenamedJoinedCommonHistory readRenamedJoinedReadHistory := by decide
+
+theorem read_renamed_shared_domains :
+    SharedDomainsAgree sharedReadRenamedGood := by
+  refine ⟨?_, by decide⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    have hrEq : r = readRenamedJoinedReadHistory := by
+      simpa [sharedReadRenamedGood] using hr.symm
+    subst hrEq
+    exact ⟨read_renamed_read_accepted, read_renamed_agreement⟩
+  · intro ops ho
+    simp [sharedReadRenamedGood] at ho
+
+@[expose] def readRenamedImpl : Implementation :=
+  { admits := fun o => o = sharedReadRenamedGood }
+
+theorem read_renamed_impl_refines :
+    ImplementationRefines readRenamedImpl :=
+  refines_singleton_of_components read_renamed_common_accepted read_renamed_shared_domains
+
+@[expose] def channelSliceClosingDrainPrefixOps : List ChannelOp :=
+  [ .enterLock,
+    .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0) ]
+
+@[expose] def channelJoinedCommonOpenHistory : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
+          effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)] },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 7,
+          recipient := OwnerId.mk 7, args := [11],
+          invokedAt := 2, returnedAt := 3, returned := true, result := .closed } ] }
+
+@[expose] def channelJoinedCommonEndpointHistory : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
+          effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)] },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 7,
+          recipient := OwnerId.mk 7, args := [11],
+          invokedAt := 2, returnedAt := 3, returned := true, result := .closed },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [0, 0],
+          invokedAt := 4, returnedAt := 5, returned := true, result := .accepted,
+          effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 1),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 7)] } ] }
+
+@[expose] def channelJoinedOpenAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 1 },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 7,
+          recipient := OwnerId.mk 7, args := [11],
+          result := .closed, linAt := 3 } ] }
+
+@[expose] def channelJoinedCommonEndpointAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 1 },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 7,
+          recipient := OwnerId.mk 7, args := [11],
+          result := .closed, linAt := 3 },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [0, 0],
+          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 1),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 5 } ] }
+
+private theorem channel_joined_open_transfer_unique :
+    TransferConsumptionUnique channelJoinedOpenAbstract := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    simp [transferOccurrences, channelJoinedOpenAbstract, List.flatMap_cons,
+      List.flatMap_nil, List.countP_cons]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      decide
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelJoinedOpenAbstract, List.flatMap_cons,
+        List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      decide
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelJoinedOpenAbstract, List.flatMap_cons,
+        List.flatMap_nil, List.countP_cons, hf]
+
+theorem channel_joined_open_legal :
+    AbstractLegal channelJoinedOpenAbstract := by
+  let aSend : AbstractCall := channelJoinedOpenAbstract.calls[0]' (by decide)
+  let aClose : AbstractCall := channelJoinedOpenAbstract.calls[1]' (by decide)
+  let s1 : HistoryState :=
+    { committed := [PayloadId.mk 1], owners := [(PayloadId.mk 1, OwnerId.mk 7)],
+      pendingCredits := [CreditId.mk 1], consumedCredits := [], submittedKeys := [],
+      completedKeys := [], closed := false,
+      queues := [(OwnerId.mk 7, [PayloadId.mk 1])],
+      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 7)] }
+  let s2 : HistoryState := { s1 with closed := true }
+  have hSend : HistoryStep aSend historyInitial s1 := by
+    refine HistoryStep.send (s := historyInitial) (p := PayloadId.mk 1)
+      (c := CreditId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hClose : HistoryStep aClose s1 s2 := by
+    refine HistoryStep.close (s := s1) ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+  have hEv : canonicalAbstractEvents channelJoinedOpenAbstract.calls
+      channelJoinedOpenAbstract.completions =
+      [AbstractEvent.call aSend, AbstractEvent.call aClose] := by decide
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents channelJoinedOpenAbstract.calls
+        channelJoinedOpenAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSend, AbstractEvent.call aClose] s2 :=
+      AbstractReplay.consCall hSend
+        (AbstractReplay.consCall hClose (AbstractReplay.nil s2))
+    rw [hEv]
+    exact htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s2, hReplay⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+  · decide
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+  · exact channel_joined_open_transfer_unique
+
+theorem channel_joined_open_matches :
+    HistoryMatches channelJoinedCommonOpenHistory channelJoinedOpenAbstract := by
+  let aSend : AbstractCall := channelJoinedOpenAbstract.calls[0]' (by decide)
+  let aClose : AbstractCall := channelJoinedOpenAbstract.calls[1]' (by decide)
+  let cSend : ConcreteCall := channelJoinedCommonOpenHistory.calls[0]' (by decide)
+  let cClose : ConcreteCall := channelJoinedCommonOpenHistory.calls[1]' (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide
+  · intro c hc
+    simp only [channelJoinedCommonOpenHistory, List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl
+    · refine ⟨aSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedOpenAbstract, aSend]
+      · intro a' ha' hs'
+        simp only [channelJoinedOpenAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨aClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedOpenAbstract, aClose]
+      · intro a' ha' hs'
+        simp only [channelJoinedOpenAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+  · intro a ha
+    simp only [channelJoinedOpenAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl
+    · refine ⟨cSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonOpenHistory, cSend]
+      · intro c' hc' hs'
+        simp only [channelJoinedCommonOpenHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨cClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonOpenHistory, cClose]
+      · intro c' hc' hs'
+        simp only [channelJoinedCommonOpenHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+  · decide
+  · intro a ha
+    simp only [channelJoinedOpenAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl
+    · refine ⟨cSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonOpenHistory, cSend]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSend,
+          channelJoinedCommonOpenHistory, aSend, channelJoinedOpenAbstract]
+    · refine ⟨cClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonOpenHistory, cClose]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cClose,
+          channelJoinedCommonOpenHistory, aClose, channelJoinedOpenAbstract]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    simp only [channelJoinedCommonOpenHistory, List.mem_cons, List.not_mem_nil,
+      or_false] at hc1 hc2
+    simp only [channelJoinedOpenAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha1 ha2
+    rcases hc1 with rfl | rfl <;> rcases hc2 with rfl | rfl <;>
+      rcases ha1 with rfl | rfl <;> rcases ha2 with rfl | rfl
+    all_goals
+      simp [ConcreteCall.signature, AbstractCall.signature, CallSignature.mk.injEq] at *
+      try omega
+  · exact orderedPrefixes_of_entries_eq (h := channelJoinedCommonOpenHistory)
+      (abs := channelJoinedOpenAbstract)
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      channel_joined_open_legal.replay
+  · intro comp hc
+    simp [channelJoinedOpenAbstract] at hc
+
+theorem channel_joined_open_common_accepted :
+    HistoryAccepted channelJoinedCommonOpenHistory channelJoinedOpenAbstract :=
+  ⟨by decide, channel_joined_open_legal, channel_joined_open_matches⟩
+
+theorem channel_joined_open_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelJoinedCommonOpenHistory abs :=
+  ⟨channelJoinedOpenAbstract, channel_joined_open_common_accepted⟩
+
+private theorem channel_joined_endpoint_transfer_unique :
+    TransferConsumptionUnique channelJoinedCommonEndpointAbstract := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    by_cases hc : c = CreditId.mk 1
+    · subst hc
+      decide
+    · have hc' : ¬ (CreditId.mk 1 = c) := fun h => hc h.symm
+      have hf : decide (CreditId.mk 1 = c) = false := by simp [hc']
+      simp [transferOccurrences, channelJoinedCommonEndpointAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      decide
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelJoinedCommonEndpointAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      decide
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelJoinedCommonEndpointAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+
+theorem channel_joined_endpoint_legal :
+    AbstractLegal channelJoinedCommonEndpointAbstract := by
+  let aSend : AbstractCall := channelJoinedCommonEndpointAbstract.calls[0]' (by decide)
+  let aClose : AbstractCall := channelJoinedCommonEndpointAbstract.calls[1]' (by decide)
+  let aTake : AbstractCall := channelJoinedCommonEndpointAbstract.calls[2]' (by decide)
+  let s1 : HistoryState :=
+    { committed := [PayloadId.mk 1], owners := [(PayloadId.mk 1, OwnerId.mk 7)],
+      pendingCredits := [CreditId.mk 1], consumedCredits := [], submittedKeys := [],
+      completedKeys := [], closed := false,
+      queues := [(OwnerId.mk 7, [PayloadId.mk 1])],
+      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 7)] }
+  let s2 : HistoryState := { s1 with closed := true }
+  let s3 : HistoryState :=
+    { s2 with committed := [], owners := [], pendingCredits := [],
+               consumedCredits := [CreditId.mk 1],
+               queues := (s2.setQueue (OwnerId.mk 7) []).queues,
+               creditBindings := [] }
+  have hSend : HistoryStep aSend historyInitial s1 := by
+    refine HistoryStep.send (s := historyInitial) (p := PayloadId.mk 1)
+      (c := CreditId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hClose : HistoryStep aClose s1 s2 := by
+    refine HistoryStep.close (s := s1) ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+  have hTake : HistoryStep aTake s2 s3 := by
+    refine HistoryStep.take (s := s2) (p := PayloadId.mk 1)
+      (c := CreditId.mk 1) (rest := []) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · decide
+    · rfl
+    · decide
+    · rfl
+    · rfl
+  have hEv : canonicalAbstractEvents channelJoinedCommonEndpointAbstract.calls
+      channelJoinedCommonEndpointAbstract.completions =
+      [AbstractEvent.call aSend, AbstractEvent.call aClose,
+        AbstractEvent.call aTake] := by decide
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents channelJoinedCommonEndpointAbstract.calls
+        channelJoinedCommonEndpointAbstract.completions) s3 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSend, AbstractEvent.call aClose,
+          AbstractEvent.call aTake] s3 :=
+      AbstractReplay.consCall hSend
+        (AbstractReplay.consCall hClose
+          (AbstractReplay.consCall hTake (AbstractReplay.nil s3)))
+    rw [hEv]
+    exact htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s3, hReplay⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+  · decide
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+  · exact channel_joined_endpoint_transfer_unique
+
+theorem channel_joined_endpoint_matches :
+    HistoryMatches channelJoinedCommonEndpointHistory channelJoinedCommonEndpointAbstract := by
+  let aSend : AbstractCall := channelJoinedCommonEndpointAbstract.calls[0]' (by decide)
+  let aClose : AbstractCall := channelJoinedCommonEndpointAbstract.calls[1]' (by decide)
+  let aTake : AbstractCall := channelJoinedCommonEndpointAbstract.calls[2]' (by decide)
+  let cSend : ConcreteCall := channelJoinedCommonEndpointHistory.calls[0]' (by decide)
+  let cClose : ConcreteCall := channelJoinedCommonEndpointHistory.calls[1]' (by decide)
+  let cTake : ConcreteCall := channelJoinedCommonEndpointHistory.calls[2]' (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide
+  · intro c hc
+    simp only [channelJoinedCommonEndpointHistory, List.mem_cons, List.not_mem_nil,
+      or_false] at hc
+    rcases hc with rfl | rfl | rfl
+    · refine ⟨aSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointAbstract, channelJoinedOpenAbstract, aSend]
+      · intro a' ha' hs'
+        simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+        · exact absurd hs' (by decide)
+    · refine ⟨aClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointAbstract, channelJoinedOpenAbstract, aClose]
+      · intro a' ha' hs'
+        simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨aTake, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointAbstract, aTake]
+      · intro a' ha' hs'
+        simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+          or_false] at ha'
+        rcases ha' with rfl | rfl | rfl
+        · exact absurd hs' (by decide)
+        · exact absurd hs' (by decide)
+        · rfl
+  · intro a ha
+    simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha
+    rcases ha with rfl | rfl | rfl
+    · refine ⟨cSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory, cSend]
+      · intro c' hc' hs'
+        simp only [channelJoinedCommonEndpointHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl | rfl
+        · rfl
+        · exact absurd hs' (by decide)
+        · exact absurd hs' (by decide)
+    · refine ⟨cClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory, cClose]
+      · intro c' hc' hs'
+        simp only [channelJoinedCommonEndpointHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl | rfl
+        · exact absurd hs' (by decide)
+        · rfl
+        · exact absurd hs' (by decide)
+    · refine ⟨cTake, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, cTake]
+      · intro c' hc' hs'
+        simp only [channelJoinedCommonEndpointHistory, List.mem_cons, List.not_mem_nil,
+          or_false] at hc'
+        rcases hc' with rfl | rfl | rfl
+        · exact absurd hs' (by decide)
+        · exact absurd hs' (by decide)
+        · rfl
+  · decide
+  · intro a ha
+    simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha
+    rcases ha with rfl | rfl | rfl
+    · refine ⟨cSend, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory, cSend]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSend,
+          channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory,
+          aSend, channelJoinedCommonEndpointAbstract, channelJoinedOpenAbstract]
+    · refine ⟨cClose, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory, cClose]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cClose,
+          channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory,
+          aClose, channelJoinedCommonEndpointAbstract, channelJoinedOpenAbstract]
+    · refine ⟨cTake, ?_, rfl, ?_⟩
+      · simp [channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory, cTake]
+      · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cTake,
+          channelJoinedCommonEndpointHistory, channelJoinedCommonOpenHistory,
+          aTake, channelJoinedCommonEndpointAbstract, channelJoinedOpenAbstract]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    simp only [channelJoinedCommonEndpointHistory, List.mem_cons, List.not_mem_nil,
+      or_false] at hc1 hc2
+    simp only [channelJoinedCommonEndpointAbstract, List.mem_cons, List.not_mem_nil,
+      or_false] at ha1 ha2
+    rcases hc1 with rfl | rfl | rfl <;> rcases hc2 with rfl | rfl | rfl <;>
+      rcases ha1 with rfl | rfl | rfl <;> rcases ha2 with rfl | rfl | rfl
+    all_goals
+      simp [ConcreteCall.signature, AbstractCall.signature, CallSignature.mk.injEq] at *
+      try omega
+  · exact orderedPrefixes_of_entries_eq (h := channelJoinedCommonEndpointHistory)
+      (abs := channelJoinedCommonEndpointAbstract)
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      channel_joined_endpoint_legal.replay
+  · intro comp hc
+    simp [channelJoinedCommonEndpointAbstract] at hc
+
+theorem channel_joined_endpoint_common_accepted :
+    HistoryAccepted channelJoinedCommonEndpointHistory
+      channelJoinedCommonEndpointAbstract :=
+  ⟨by decide, channel_joined_endpoint_legal, channel_joined_endpoint_matches⟩
+
+theorem channel_joined_endpoint_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelJoinedCommonEndpointHistory abs :=
+  ⟨channelJoinedCommonEndpointAbstract, channel_joined_endpoint_common_accepted⟩
+
+/-! ### Channel observation agreement witnesses and negative controls -/
+
+/-- Shared identity payload for a channel observation with no read view: common request/credit
+identity plus the channel slice's notice and waiter-generation projections. -/
+@[expose] def channelSharedIdentity (h : ConcreteHistory) (ops : List ChannelOp) :
+    DomainIdentity :=
+  let commonIds := h.domainIdentity
+  let chanIds := channelSliceIdentities ops
+  { requestIds := commonIds.requestIds,
+    creditOwners := commonIds.creditOwners,
+    notices := chanIds.notices,
+    waiterGenerations := chanIds.waiterGenerations }
+
+theorem channel_closing_drain_prefix_trace :
+    ChannelTracePrefix channelSliceClosingDrainPrefixOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceClosingDrainPrefixOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceClosingDrainPrefixOps = some s := by decide
+  exact ⟨s, channelRun_sound hrun⟩
+
+theorem channel_closing_drain_prefix_observation_accepted :
+    ChannelObservationAccepted channelSliceClosingDrainPrefixOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceClosingDrainPrefixOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceClosingDrainPrefixOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceClosingDrainPrefixOps s :=
+    channelRun_sound hrun
+  have hphase : s.phase = .closing := by decide
+  exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
+
+theorem channel_closing_drain_terminal_observation_accepted :
+    ChannelObservationAccepted channelSliceClosingDrainOps :=
+  Or.inr channel_closing_drain_slice_accepted
+
+theorem channel_closing_drain_no_take_not_observation_accepted :
+    ¬ ChannelObservationAccepted channelSliceClosingDrainNoTakeOps := by
+  intro h
+  rcases h with ⟨s, tr, _⟩ | hacc
+  · have hrun := channelTrace_run tr
+    have hnone :
+        channelRun? channelInitial channelSliceClosingDrainNoTakeOps = none := by decide
+    rw [hnone] at hrun
+    cases hrun
+  · exact channel_closing_drain_without_take_rejected hacc
+
+@[expose] def sharedChannelJoinedOpenGood : SharedObservation :=
+  { common := channelJoinedCommonOpenHistory,
+    read := none,
+    channel := some channelSliceClosingDrainPrefixOps,
+    shared := channelSharedIdentity channelJoinedCommonOpenHistory
+      channelSliceClosingDrainPrefixOps }
+
+theorem channel_joined_open_shared_identity :
+    SharedIdentityMatches sharedChannelJoinedOpenGood := by decide
+
+theorem channel_joined_open_shared_domains :
+    SharedDomainsAgree sharedChannelJoinedOpenGood := by
+  refine ⟨?_, channel_joined_open_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelJoinedOpenGood] at hr
+  · intro ops ho
+    have hoEq : ops = channelSliceClosingDrainPrefixOps := by
+      simpa [sharedChannelJoinedOpenGood] using ho.symm
+    subst hoEq
+    exact ⟨channel_closing_drain_prefix_observation_accepted,
+      ⟨by decide, channel_closing_drain_prefix_observation_accepted⟩⟩
+
+@[expose] def channelJoinedOpenImpl : Implementation :=
+  { admits := fun o => o = sharedChannelJoinedOpenGood }
+
+theorem channel_joined_open_impl_refines :
+    ImplementationRefines channelJoinedOpenImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelJoinedOpenGood)
+    (abs := channelJoinedOpenAbstract)
+    channel_joined_open_common_accepted
+    channel_joined_open_shared_domains
+
+@[expose] def sharedChannelJoinedGood : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceClosingDrainOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainOps }
+
+theorem channel_joined_endpoint_shared_identity :
+    SharedIdentityMatches sharedChannelJoinedGood := by decide
+
+theorem channel_joined_endpoint_shared_domains :
+    SharedDomainsAgree sharedChannelJoinedGood := by
+  refine ⟨?_, channel_joined_endpoint_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelJoinedGood] at hr
+  · intro ops ho
+    have hoEq : ops = channelSliceClosingDrainOps := by
+      simpa [sharedChannelJoinedGood] using ho.symm
+    subst hoEq
+    exact ⟨channel_closing_drain_terminal_observation_accepted,
+      ⟨by decide, channel_closing_drain_terminal_observation_accepted⟩⟩
+
+@[expose] def channelJoinedImpl : Implementation :=
+  { admits := fun o => o = sharedChannelJoinedGood }
+
+theorem channel_joined_impl_refines :
+    ImplementationRefines channelJoinedImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelJoinedGood)
+    (abs := channelJoinedCommonEndpointAbstract)
+    channel_joined_endpoint_common_accepted
+    channel_joined_endpoint_shared_domains
+
+@[expose] def sharedChannelPrefixAgainstEndpoint : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceClosingDrainPrefixOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainPrefixOps }
+
+theorem channel_prefix_against_endpoint_agreement :
+    ChannelCommonAgreement channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainPrefixOps :=
+  ⟨by decide, channel_closing_drain_prefix_observation_accepted⟩
+
+theorem channel_prefix_against_endpoint_shared_identity :
+    SharedIdentityMatches sharedChannelPrefixAgainstEndpoint := by decide
+
+theorem channel_prefix_against_endpoint_shared_domains :
+    SharedDomainsAgree sharedChannelPrefixAgainstEndpoint := by
+  refine ⟨?_, channel_prefix_against_endpoint_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelPrefixAgainstEndpoint] at hr
+  · intro ops ho
+    have hoEq : ops = channelSliceClosingDrainPrefixOps := by
+      simpa [sharedChannelPrefixAgainstEndpoint] using ho.symm
+    subst hoEq
+    exact ⟨channel_closing_drain_prefix_observation_accepted,
+      channel_prefix_against_endpoint_agreement⟩
+
+@[expose] def channelPrefixEndpointImpl : Implementation :=
+  { admits := fun o => o = sharedChannelPrefixAgainstEndpoint }
+
+theorem channel_prefix_against_endpoint_impl_refines :
+    ImplementationRefines channelPrefixEndpointImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelPrefixAgainstEndpoint)
+    (abs := channelJoinedCommonEndpointAbstract)
+    channel_joined_endpoint_common_accepted
+    channel_prefix_against_endpoint_shared_domains
+
+theorem channel_joined_common_requires_channel :
+    commonRequiresChannel channelJoinedCommonEndpointHistory = true := by decide
+
+@[expose] def sharedChannelMissingView : SharedObservation :=
+  { sharedChannelJoinedGood with channel := none }
+
+theorem channel_joined_missing_channel_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelMissingView with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_missing_channel (obs := sharedChannelMissingView)
+  · decide
+  · rfl
+
+@[expose] def channelJoinedCommonEndpointWrongCreditHistory : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
+          effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 7),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)] },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 7,
+          recipient := OwnerId.mk 7, args := [11],
+          invokedAt := 2, returnedAt := 3, returned := true, result := .closed },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 7),
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [0, 0],
+          invokedAt := 4, returnedAt := 5, returned := true, result := .accepted,
+          effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 7)] } ] }
+
+@[expose] def sharedChannelWrongCredit : SharedObservation :=
+  { common := channelJoinedCommonEndpointWrongCreditHistory,
+    read := none,
+    channel := some channelSliceClosingDrainOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointWrongCreditHistory
+      channelSliceClosingDrainOps }
+
+theorem channel_joined_wrong_credit_core_false :
+    channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory
+      channelSliceClosingDrainOps = false := by decide
+
+theorem channel_joined_wrong_credit_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelWrongCredit with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelWrongCredit)
+    (ops := channelSliceClosingDrainOps)
+  · rfl
+  · exact channel_joined_wrong_credit_core_false
+
+@[expose] def channelSliceClosingDrainConsumerSubstitutedOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .registerFreshConsumer (WaiterId.mk 1) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .settleClose ]
+
+@[expose] def sharedChannelConsumerSubstituted : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceClosingDrainConsumerSubstitutedOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainConsumerSubstitutedOps }
+
+theorem channel_joined_consumer_substituted_core_false :
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainConsumerSubstitutedOps = false := by decide
+
+theorem channel_joined_consumer_substituted_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelConsumerSubstituted with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelConsumerSubstituted)
+    (ops := channelSliceClosingDrainConsumerSubstitutedOps)
+  · rfl
+  · exact channel_joined_consumer_substituted_core_false
+
+@[expose] def channelSliceClosingDrainGenerationSubstitutedOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 1),
+    .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .settleClose ]
+
+@[expose] def sharedChannelGenerationSubstituted : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceClosingDrainGenerationSubstitutedOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainGenerationSubstitutedOps }
+
+theorem channel_joined_generation_substituted_core_false :
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainGenerationSubstitutedOps = false := by decide
+
+theorem channel_joined_generation_substituted_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelGenerationSubstituted with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelGenerationSubstituted)
+    (ops := channelSliceClosingDrainGenerationSubstitutedOps)
+  · rfl
+  · exact channel_joined_generation_substituted_core_false
+
+@[expose] def channelCloseOnlyConcreteCall (args : List Nat) : ConcreteCall :=
+  { id := CallId.mk 0, op := .close, actor := OwnerId.mk 7,
+    recipient := OwnerId.mk 7, args := args,
+    invokedAt := 0, returnedAt := 1, returned := true, result := .closed,
+    effects := [], transfers := [] }
+
+@[expose] def channelCloseOnlyAbstractCall (args : List Nat) : AbstractCall :=
+  { id := CallId.mk 0, op := .close, actor := OwnerId.mk 7,
+    recipient := OwnerId.mk 7, args := args,
+    result := .closed, effects := [], transfers := [], linAt := 1 }
+
+@[expose] def channelCloseOnlyHistory (args : List Nat) : ConcreteHistory :=
+  { calls := [channelCloseOnlyConcreteCall args] }
+
+@[expose] def channelCloseOnlyAbstract (args : List Nat) : AbstractExecution :=
+  { calls := [channelCloseOnlyAbstractCall args] }
+
+private theorem channel_close_only_transfer_unique (args : List Nat) :
+    TransferConsumptionUnique (channelCloseOnlyAbstract args) := by
+  refine ⟨?_, ?_, ?_⟩ <;>
+    intro x <;>
+    simp [transferOccurrences, channelCloseOnlyAbstract, channelCloseOnlyAbstractCall,
+      List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+
+private theorem channel_close_only_legal (args : List Nat) :
+    AbstractLegal (channelCloseOnlyAbstract args) := by
+  have hClose : HistoryStep (channelCloseOnlyAbstractCall args) historyInitial
+      { historyInitial with closed := true } := by
+    refine HistoryStep.close (s := historyInitial) ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+  have hEv : canonicalAbstractEvents (channelCloseOnlyAbstract args).calls
+      (channelCloseOnlyAbstract args).completions =
+      [AbstractEvent.call (channelCloseOnlyAbstractCall args)] := by
+    simp [channelCloseOnlyAbstract, channelCloseOnlyAbstractCall,
+      canonicalAbstractEvents, sortEvents, insertEvent]
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents (channelCloseOnlyAbstract args).calls
+        (channelCloseOnlyAbstract args).completions)
+      { historyInitial with closed := true } := by
+    rw [hEv]
+    exact AbstractReplay.consCall hClose (AbstractReplay.nil _)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨_, hReplay⟩
+  · simp [channelCloseOnlyAbstract, channelCloseOnlyAbstractCall]
+  · simp [channelCloseOnlyAbstract, channelCloseOnlyAbstractCall]
+  · simp [channelCloseOnlyAbstract]
+  · simp [channelCloseOnlyAbstract]
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+  · simp [channelCloseOnlyAbstract]
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+  · exact channel_close_only_transfer_unique args
+
+private theorem channel_close_only_matches (args : List Nat) :
+    HistoryMatches (channelCloseOnlyHistory args) (channelCloseOnlyAbstract args) := by
+  let aClose : AbstractCall := channelCloseOnlyAbstractCall args
+  let cClose : ConcreteCall := channelCloseOnlyConcreteCall args
+  have habsMem : ∀ a' ∈ (channelCloseOnlyAbstract args).calls, a' = aClose := by
+    intro a' ha'
+    simp [channelCloseOnlyAbstract, aClose, channelCloseOnlyAbstractCall] at ha'
+    exact ha'
+  have hconMem : ∀ c' ∈ (channelCloseOnlyHistory args).calls, c' = cClose := by
+    intro c' hc'
+    simp [channelCloseOnlyHistory, cClose, channelCloseOnlyConcreteCall] at hc'
+    exact hc'
+  have hsig : ConcreteCall.signature cClose = AbstractCall.signature aClose := by
+    simp [cClose, aClose, channelCloseOnlyConcreteCall, channelCloseOnlyAbstractCall,
+      ConcreteCall.signature, AbstractCall.signature]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have hmapC : ((channelCloseOnlyHistory args).calls.map ConcreteCall.signature) =
+        [ConcreteCall.signature cClose] := by
+      simp [channelCloseOnlyHistory, cClose, channelCloseOnlyConcreteCall]
+    have hmapA : ((channelCloseOnlyAbstract args).calls.map AbstractCall.signature) =
+        [AbstractCall.signature aClose] := by
+      simp [channelCloseOnlyAbstract, aClose, channelCloseOnlyAbstractCall]
+    rw [hmapC, hmapA, hsig]
+  · intro c hc
+    have hcEq : c = cClose := hconMem c hc
+    subst hcEq
+    refine ⟨aClose, ?_, hsig.symm, ?_⟩
+    · simp [channelCloseOnlyAbstract, aClose, channelCloseOnlyAbstractCall]
+    · intro a' ha' hs'
+      exact habsMem a' ha'
+  · intro a ha
+    have haEq : a = aClose := habsMem a ha
+    subst haEq
+    refine ⟨cClose, ?_, hsig, ?_⟩
+    · simp [channelCloseOnlyHistory, cClose, channelCloseOnlyConcreteCall]
+    · intro c' hc' hs'
+      exact hconMem c' hc'
+  · simp [channelCloseOnlyHistory, channelCloseOnlyAbstract]
+  · intro a ha
+    have haEq : a = aClose := habsMem a ha
+    subst haEq
+    refine ⟨cClose, ?_, hsig, ?_⟩
+    · simp [channelCloseOnlyHistory, cClose, channelCloseOnlyConcreteCall]
+    · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cClose,
+        channelCloseOnlyConcreteCall, aClose, channelCloseOnlyAbstractCall]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    have h1 : c1 = cClose := hconMem c1 hc1
+    have h2 : c2 = cClose := hconMem c2 hc2
+    subst h1
+    subst h2
+    have hbad : ¬ cClose.returnedAt < cClose.invokedAt := by
+      simp [cClose, channelCloseOnlyConcreteCall]
+    exact absurd hlt hbad
+  · refine orderedPrefixes_of_entries_eq (h := channelCloseOnlyHistory args)
+      (abs := channelCloseOnlyAbstract args) ?_ ?_ ?_ ?_ ?_ ?_
+      (channel_close_only_legal args).replay
+    all_goals
+      try unfold AbstractCall.keyAction?
+      try unfold AbstractCall.keyEntry?
+      try unfold AbstractEvent.keyEntry?
+      try dsimp only [AbstractEvent.keyEntry?, AbstractCall.keyEntry?, AbstractCall.keyAction?]
+      simp [channelCloseOnlyHistory, channelCloseOnlyAbstract,
+        channelCloseOnlyConcreteCall, channelCloseOnlyAbstractCall,
+        concreteOrderedEntries, concreteKeyEntries, concreteRawKeyEntries,
+        abstractKeyEntries, ConcreteCall.visibleEntries, ConcreteCall.visibleKeyEntries,
+        ConcreteCall.keyAction?, AbstractCall.keyEntry?, AbstractCall.keyAction?,
+        ConcreteCompletion.visibleKeyEntry, AbstractEvent.visibleEntry,
+        AbstractCall.visibleEntry, AbstractEvent.keyEntry?,
+        canonicalAbstractEvents, sortEvents, insertEvent,
+        sortTimed, insertTimed, sortKeyEntries, insertKeyEntry]
+  · intro comp hc
+    simp [channelCloseOnlyAbstract] at hc
+
+theorem channel_close_only_common_accepted (args : List Nat) :
+    HistoryAccepted (channelCloseOnlyHistory args) (channelCloseOnlyAbstract args) :=
+  ⟨by
+    simp [concreteHistoryOK, concreteCallIdsOK, concreteCompletionChecks,
+      concreteTakesBacked, concreteTakes, concreteSends, concreteFifoOK,
+      concreteCloseOK, concreteSubmitAfterCloseOK, submitAfterCloseInner,
+      concreteRefusalEffectFree, concreteCommittedConsistentOK,
+      concreteSuccessfulFieldsOKAll, concreteSuccessfulFieldsOK, concreteCallTimingOK,
+      concretePendingRecordOK, concreteCompleteNoOutstandingCredit,
+      concreteSettlementAuthorityOK, concreteConsumptionUnique,
+      concreteCreditConsumptions, concretePayloadTakens, concreteCommittedPayloads,
+      concreteKeyEntries, concreteRawKeyEntries, ConcreteCall.visibleKeyEntries,
+      ConcreteCall.keyAction?, sortKeyEntries, insertKeyEntry, settlementAuthorityWalk,
+      channelCloseOnlyHistory, channelCloseOnlyConcreteCall],
+    channel_close_only_legal args, channel_close_only_matches args⟩
+
+@[expose] def channelSendOnlyConcreteCall (args : List Nat) : ConcreteCall :=
+  { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+    actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := args,
+    invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
+    effects := [.retained (PayloadId.mk 1)],
+    transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                  .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)] }
+
+@[expose] def channelSendOnlyAbstractCall (args : List Nat) : AbstractCall :=
+  { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
+    actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := args,
+    result := .accepted, effects := [.retained (PayloadId.mk 1)],
+    transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
+                  .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 1 }
+
+@[expose] def channelSendOnlyHistory (args : List Nat) : ConcreteHistory :=
+  { calls := [channelSendOnlyConcreteCall args] }
+
+@[expose] def channelSendOnlyAbstract (args : List Nat) : AbstractExecution :=
+  { calls := [channelSendOnlyAbstractCall args] }
+
+private theorem channel_send_only_transfer_unique (args : List Nat) :
+    TransferConsumptionUnique (channelSendOnlyAbstract args) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    simp [transferOccurrences, channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+      List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      simp [transferOccurrences, channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      simp [transferOccurrences, channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons, hf]
+
+private theorem channel_send_only_legal (args : List Nat) :
+    AbstractLegal (channelSendOnlyAbstract args) := by
+  let s1 : HistoryState :=
+    { committed := [PayloadId.mk 1], owners := [(PayloadId.mk 1, OwnerId.mk 7)],
+      pendingCredits := [CreditId.mk 1], consumedCredits := [], submittedKeys := [],
+      completedKeys := [], closed := false,
+      queues := [(OwnerId.mk 7, [PayloadId.mk 1])],
+      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 7)] }
+  have hSend : HistoryStep (channelSendOnlyAbstractCall args) historyInitial s1 := by
+    refine HistoryStep.send (s := historyInitial) (p := PayloadId.mk 1)
+      (c := CreditId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hEv : canonicalAbstractEvents (channelSendOnlyAbstract args).calls
+      (channelSendOnlyAbstract args).completions =
+      [AbstractEvent.call (channelSendOnlyAbstractCall args)] := by
+    simp [channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+      canonicalAbstractEvents, sortEvents, insertEvent]
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents (channelSendOnlyAbstract args).calls
+        (channelSendOnlyAbstract args).completions) s1 := by
+    rw [hEv]
+    exact AbstractReplay.consCall hSend (AbstractReplay.nil s1)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s1, hReplay⟩
+  · simp [channelSendOnlyAbstract, channelSendOnlyAbstractCall]
+  · simp [channelSendOnlyAbstract, channelSendOnlyAbstractCall]
+  · simp [channelSendOnlyAbstract]
+  · simp [channelSendOnlyAbstract]
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+  · simp [channelSendOnlyAbstract]
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+  · exact channel_send_only_transfer_unique args
+
+private theorem channel_send_only_matches (args : List Nat) :
+    HistoryMatches (channelSendOnlyHistory args) (channelSendOnlyAbstract args) := by
+  let aSend : AbstractCall := channelSendOnlyAbstractCall args
+  let cSend : ConcreteCall := channelSendOnlyConcreteCall args
+  have habsMem : ∀ a' ∈ (channelSendOnlyAbstract args).calls, a' = aSend := by
+    intro a' ha'
+    simp [channelSendOnlyAbstract, aSend, channelSendOnlyAbstractCall] at ha'
+    exact ha'
+  have hconMem : ∀ c' ∈ (channelSendOnlyHistory args).calls, c' = cSend := by
+    intro c' hc'
+    simp [channelSendOnlyHistory, cSend, channelSendOnlyConcreteCall] at hc'
+    exact hc'
+  have hsig : ConcreteCall.signature cSend = AbstractCall.signature aSend := by
+    simp [cSend, aSend, channelSendOnlyConcreteCall, channelSendOnlyAbstractCall,
+      ConcreteCall.signature, AbstractCall.signature]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have hmapC : ((channelSendOnlyHistory args).calls.map ConcreteCall.signature) =
+        [ConcreteCall.signature cSend] := by
+      simp [channelSendOnlyHistory, cSend, channelSendOnlyConcreteCall]
+    have hmapA : ((channelSendOnlyAbstract args).calls.map AbstractCall.signature) =
+        [AbstractCall.signature aSend] := by
+      simp [channelSendOnlyAbstract, aSend, channelSendOnlyAbstractCall]
+    rw [hmapC, hmapA, hsig]
+  · intro c hc
+    have hcEq : c = cSend := hconMem c hc
+    subst hcEq
+    refine ⟨aSend, ?_, hsig.symm, ?_⟩
+    · simp [channelSendOnlyAbstract, aSend, channelSendOnlyAbstractCall]
+    · intro a' ha' hs'
+      exact habsMem a' ha'
+  · intro a ha
+    have haEq : a = aSend := habsMem a ha
+    subst haEq
+    refine ⟨cSend, ?_, hsig, ?_⟩
+    · simp [channelSendOnlyHistory, cSend, channelSendOnlyConcreteCall]
+    · intro c' hc' hs'
+      exact hconMem c' hc'
+  · simp [channelSendOnlyHistory, channelSendOnlyAbstract]
+  · intro a ha
+    have haEq : a = aSend := habsMem a ha
+    subst haEq
+    refine ⟨cSend, ?_, hsig, ?_⟩
+    · simp [channelSendOnlyHistory, cSend, channelSendOnlyConcreteCall]
+    · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSend,
+        channelSendOnlyConcreteCall, aSend, channelSendOnlyAbstractCall]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    have h1 : c1 = cSend := hconMem c1 hc1
+    have h2 : c2 = cSend := hconMem c2 hc2
+    subst h1
+    subst h2
+    have hbad : ¬ cSend.returnedAt < cSend.invokedAt := by
+      simp [cSend, channelSendOnlyConcreteCall]
+    exact absurd hlt hbad
+  · have hkeyC : concreteKeyEntries (channelSendOnlyHistory args) = [] := by rfl
+    have hkeyA : abstractKeyEntries (channelSendOnlyAbstract args) = [] := by rfl
+    refine orderedPrefixes_of_entries_eq (h := channelSendOnlyHistory args)
+      (abs := channelSendOnlyAbstract args) ?_ ?_ ?_ ?_ ?_ ?_
+      (channel_send_only_legal args).replay
+    · simp [channelSendOnlyHistory, channelSendOnlyAbstract,
+        channelSendOnlyConcreteCall, channelSendOnlyAbstractCall,
+        concreteOrderedEntries, ConcreteCall.visibleEntries,
+        ConcreteCompletion.visibleEntry, AbstractEvent.visibleEntry,
+        AbstractCall.visibleEntry, canonicalAbstractEvents, sortEvents,
+        insertEvent, sortTimed, insertTimed]
+    · simp [channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        canonicalAbstractEvents, sortEvents, insertEvent, AbstractEvent.visibleEntry,
+        AbstractCall.visibleEntry]
+    · simp [channelSendOnlyAbstract, channelSendOnlyAbstractCall,
+        canonicalAbstractEvents, sortEvents, insertEvent, AbstractEvent.visibleEntry,
+        AbstractCall.visibleEntry]
+    · simp [hkeyC, hkeyA]
+    · simp [hkeyA]
+    · simp [hkeyA]
+  · intro comp hc
+    simp [channelSendOnlyAbstract] at hc
+
+theorem channel_send_only_common_accepted (args : List Nat) :
+    HistoryAccepted (channelSendOnlyHistory args) (channelSendOnlyAbstract args) :=
+  ⟨by
+    simp [concreteHistoryOK, concreteCallIdsOK, concreteCompletionChecks,
+      concreteTakesBacked, concreteTakes, concreteSends, concreteFifoOK,
+      concreteCloseOK, concreteSubmitAfterCloseOK, submitAfterCloseInner,
+      concreteRefusalEffectFree, concreteCommittedConsistentOK,
+      concreteSuccessfulFieldsOKAll, concreteSuccessfulFieldsOK, concreteCallTimingOK,
+      concretePendingRecordOK, concreteCompleteNoOutstandingCredit,
+      concreteSettlementAuthorityOK, concreteConsumptionUnique,
+      concreteCreditConsumptions, concretePayloadTakens, concreteCommittedPayloads,
+      concreteKeyEntries, concreteRawKeyEntries, ConcreteCall.visibleKeyEntries,
+      ConcreteCall.keyAction?, sortKeyEntries, insertKeyEntry, settlementAuthorityWalk,
+      channelSendOnlyHistory, channelSendOnlyConcreteCall],
+    channel_send_only_legal args, channel_send_only_matches args⟩
+
+@[expose] def channelSliceCrossKindReorderedOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11) ]
+
+theorem channel_slice_cross_kind_reordered_trace :
+    ChannelTracePrefix channelSliceCrossKindReorderedOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceCrossKindReorderedOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceCrossKindReorderedOps = some s := by decide
+  exact ⟨s, channelRun_sound hrun⟩
+
+theorem channel_slice_cross_kind_reordered_observation_accepted :
+    ChannelObservationAccepted channelSliceCrossKindReorderedOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceCrossKindReorderedOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceCrossKindReorderedOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceCrossKindReorderedOps s :=
+    channelRun_sound hrun
+  have hphase : s.phase = .closing := by decide
+  exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
+
+theorem channel_slice_cross_kind_reordered_projection_order :
+    (channelProjection channelSliceCrossKindReorderedOps).map
+      (fun p => p.occurrences.map ChannelOccurrence.kind) =
+        some [.send, .take, .close] := by decide
+
+theorem channel_endpoint_common_occurrence_order :
+    (commonChannelOccurrences channelJoinedCommonEndpointHistory).map
+      ChannelOccurrence.kind = [.send, .close, .take] := by decide
+
+theorem channel_cross_kind_reordered_core_false :
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceCrossKindReorderedOps = false := by decide
+
+@[expose] def sharedChannelCrossKindReordered : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceCrossKindReorderedOps,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceCrossKindReorderedOps }
+
+theorem channel_cross_kind_reordered_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelCrossKindReordered with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelCrossKindReordered)
+    (ops := channelSliceCrossKindReorderedOps)
+  · rfl
+  · exact channel_cross_kind_reordered_core_false
+
+@[expose] def channelSliceCloseCaptureOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+theorem channel_close_capture_slice_accepted :
+    ChannelSliceAccepted channelSliceCloseCaptureOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceCloseCaptureOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceCloseCaptureOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceCloseCaptureOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_close_capture_observation_accepted :
+    ChannelObservationAccepted channelSliceCloseCaptureOps :=
+  Or.inr channel_close_capture_slice_accepted
+
+theorem channel_close_capture_projection_captured :
+    (channelProjection channelSliceCloseCaptureOps).map
+      (fun p => p.closes.map ChannelCloseOccurrence.args) =
+        some [[11, 0, 0, 1, 7]] := by decide
+
+@[expose] def channelCloseCaptureCommonHistory : ConcreteHistory :=
+  channelCloseOnlyHistory [11, 0, 0, 1, 7]
+
+@[expose] def channelCloseCaptureCommonAbstract : AbstractExecution :=
+  channelCloseOnlyAbstract [11, 0, 0, 1, 7]
+
+theorem channel_close_capture_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelCloseCaptureCommonHistory abs :=
+  ⟨channelCloseCaptureCommonAbstract, channel_close_only_common_accepted [11, 0, 0, 1, 7]⟩
+
+theorem channel_close_capture_core_true :
+    channelCommonAgreementCoreB channelCloseCaptureCommonHistory
+      channelSliceCloseCaptureOps = true := by decide
+
+theorem channel_close_capture_agreement :
+    ChannelCommonAgreement channelCloseCaptureCommonHistory channelSliceCloseCaptureOps :=
+  ⟨channel_close_capture_core_true, channel_close_capture_observation_accepted⟩
+
+@[expose] def sharedChannelCloseCaptureGood : SharedObservation :=
+  { common := channelCloseCaptureCommonHistory,
+    read := none,
+    channel := some channelSliceCloseCaptureOps,
+    shared := channelSharedIdentity channelCloseCaptureCommonHistory
+      channelSliceCloseCaptureOps }
+
+theorem channel_close_capture_shared_identity :
+    SharedIdentityMatches sharedChannelCloseCaptureGood := by decide
+
+theorem channel_close_capture_shared_domains :
+    SharedDomainsAgree sharedChannelCloseCaptureGood := by
+  refine ⟨?_, channel_close_capture_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelCloseCaptureGood] at hr
+  · intro ops ho
+    have hoEq : ops = channelSliceCloseCaptureOps := by
+      simpa [sharedChannelCloseCaptureGood] using ho.symm
+    subst hoEq
+    exact ⟨channel_close_capture_observation_accepted,
+      channel_close_capture_agreement⟩
+
+@[expose] def channelCloseCaptureImpl : Implementation :=
+  { admits := fun o => o = sharedChannelCloseCaptureGood }
+
+theorem channel_close_capture_impl_refines :
+    ImplementationRefines channelCloseCaptureImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelCloseCaptureGood)
+    (abs := channelCloseCaptureCommonAbstract)
+    (channel_close_only_common_accepted [11, 0, 0, 1, 7])
+    channel_close_capture_shared_domains
+
+theorem channel_close_capture_requires_channel :
+    commonRequiresChannel channelCloseCaptureCommonHistory = true := by decide
+
+@[expose] def sharedChannelCloseOnlyMissingView : SharedObservation :=
+  { sharedChannelCloseCaptureGood with channel := none }
+
+theorem channel_close_only_missing_channel_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelCloseOnlyMissingView with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_missing_channel (obs := sharedChannelCloseOnlyMissingView)
+  · decide
+  · rfl
+
+@[expose] def channelSliceCloseNoCaptureOps : List ChannelOp :=
+  [ .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .cancelWaiter (WaiterId.mk 0),
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+theorem channel_close_no_capture_slice_accepted :
+    ChannelSliceAccepted channelSliceCloseNoCaptureOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceCloseNoCaptureOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceCloseNoCaptureOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceCloseNoCaptureOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_close_no_capture_observation_accepted :
+    ChannelObservationAccepted channelSliceCloseNoCaptureOps :=
+  Or.inr channel_close_no_capture_slice_accepted
+
+theorem channel_close_no_capture_projection_captured :
+    (channelProjection channelSliceCloseNoCaptureOps).map
+      (fun p => p.closes.map ChannelCloseOccurrence.args) =
+        some [[11]] := by decide
+
+@[expose] def channelCloseNoCaptureCommonHistory : ConcreteHistory :=
+  channelCloseOnlyHistory [11]
+
+@[expose] def channelCloseNoCaptureCommonAbstract : AbstractExecution :=
+  channelCloseOnlyAbstract [11]
+
+theorem channel_close_no_capture_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelCloseNoCaptureCommonHistory abs :=
+  ⟨channelCloseNoCaptureCommonAbstract, channel_close_only_common_accepted [11]⟩
+
+theorem channel_close_no_capture_core_true :
+    channelCommonAgreementCoreB channelCloseNoCaptureCommonHistory
+      channelSliceCloseNoCaptureOps = true := by decide
+
+theorem channel_close_no_capture_agreement :
+    ChannelCommonAgreement channelCloseNoCaptureCommonHistory channelSliceCloseNoCaptureOps :=
+  ⟨channel_close_no_capture_core_true, channel_close_no_capture_observation_accepted⟩
+
+@[expose] def sharedChannelCloseNoCaptureGood : SharedObservation :=
+  { common := channelCloseNoCaptureCommonHistory,
+    read := none,
+    channel := some channelSliceCloseNoCaptureOps,
+    shared := channelSharedIdentity channelCloseNoCaptureCommonHistory
+      channelSliceCloseNoCaptureOps }
+
+theorem channel_close_no_capture_shared_identity :
+    SharedIdentityMatches sharedChannelCloseNoCaptureGood := by decide
+
+theorem channel_close_no_capture_shared_domains :
+    SharedDomainsAgree sharedChannelCloseNoCaptureGood := by
+  refine ⟨?_, channel_close_no_capture_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelCloseNoCaptureGood] at hr
+  · intro ops ho
+    have hoEq : ops = channelSliceCloseNoCaptureOps := by
+      simpa [sharedChannelCloseNoCaptureGood] using ho.symm
+    subst hoEq
+    exact ⟨channel_close_no_capture_observation_accepted,
+      channel_close_no_capture_agreement⟩
+
+@[expose] def channelCloseNoCaptureImpl : Implementation :=
+  { admits := fun o => o = sharedChannelCloseNoCaptureGood }
+
+theorem channel_close_no_capture_impl_refines :
+    ImplementationRefines channelCloseNoCaptureImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelCloseNoCaptureGood)
+    (abs := channelCloseNoCaptureCommonAbstract)
+    (channel_close_only_common_accepted [11])
+    channel_close_no_capture_shared_domains
+
+@[expose] def channelCloseCaptureSubstitutedHistory : ConcreteHistory :=
+  channelCloseOnlyHistory [11, 1, 0, 1, 9]
+
+@[expose] def sharedChannelCloseCaptureSubstituted : SharedObservation :=
+  { common := channelCloseCaptureSubstitutedHistory,
+    read := none,
+    channel := some channelSliceCloseCaptureOps,
+    shared := channelSharedIdentity channelCloseCaptureSubstitutedHistory
+      channelSliceCloseCaptureOps }
+
+theorem channel_close_capture_substituted_core_false :
+    channelCommonAgreementCoreB channelCloseCaptureSubstitutedHistory
+      channelSliceCloseCaptureOps = false := by decide
+
+theorem channel_close_capture_substituted_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelCloseCaptureSubstituted with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelCloseCaptureSubstituted)
+    (ops := channelSliceCloseCaptureOps)
+  · rfl
+  · exact channel_close_capture_substituted_core_false
+
+@[expose] def channelSendTargetPrefixOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock ]
+
+theorem channel_send_target_trace :
+    ChannelTracePrefix channelSendTargetPrefixOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSendTargetPrefixOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSendTargetPrefixOps = some s := by decide
+  exact ⟨s, channelRun_sound hrun⟩
+
+theorem channel_send_target_observation_accepted :
+    ChannelObservationAccepted channelSendTargetPrefixOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSendTargetPrefixOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSendTargetPrefixOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSendTargetPrefixOps s :=
+    channelRun_sound hrun
+  have hphase : s.phase = .open := by decide
+  exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
+
+theorem channel_send_target_projection_send_args :
+    (channelProjection channelSendTargetPrefixOps).map
+      (fun p => p.sends.map ChannelSendOccurrence.args) =
+        some [[5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]] := by decide
+
+@[expose] def channelSendTargetCommonHistory : ConcreteHistory :=
+  channelSendOnlyHistory [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]
+
+@[expose] def channelSendTargetCommonAbstract : AbstractExecution :=
+  channelSendOnlyAbstract [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]
+
+theorem channel_send_target_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelSendTargetCommonHistory abs :=
+  ⟨channelSendTargetCommonAbstract, channel_send_only_common_accepted [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]⟩
+
+theorem channel_send_target_core_true :
+    channelCommonAgreementCoreB channelSendTargetCommonHistory
+      channelSendTargetPrefixOps = true := by decide
+
+theorem channel_send_target_agreement :
+    ChannelCommonAgreement channelSendTargetCommonHistory channelSendTargetPrefixOps :=
+  ⟨channel_send_target_core_true, channel_send_target_observation_accepted⟩
+
+@[expose] def sharedChannelSendTargetGood : SharedObservation :=
+  { common := channelSendTargetCommonHistory,
+    read := none,
+    channel := some channelSendTargetPrefixOps,
+    shared := channelSharedIdentity channelSendTargetCommonHistory
+      channelSendTargetPrefixOps }
+
+theorem channel_send_target_shared_identity :
+    SharedIdentityMatches sharedChannelSendTargetGood := by decide
+
+theorem channel_send_target_shared_domains :
+    SharedDomainsAgree sharedChannelSendTargetGood := by
+  refine ⟨?_, channel_send_target_shared_identity⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelSendTargetGood] at hr
+  · intro ops ho
+    have hoEq : ops = channelSendTargetPrefixOps := by
+      simpa [sharedChannelSendTargetGood] using ho.symm
+    subst hoEq
+    exact ⟨channel_send_target_observation_accepted, channel_send_target_agreement⟩
+
+@[expose] def channelSendTargetImpl : Implementation :=
+  { admits := fun o => o = sharedChannelSendTargetGood }
+
+theorem channel_send_target_impl_refines :
+    ImplementationRefines channelSendTargetImpl :=
+  refines_singleton_of_components
+    (obs := sharedChannelSendTargetGood)
+    (abs := channelSendTargetCommonAbstract)
+    (channel_send_only_common_accepted [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7])
+    channel_send_target_shared_domains
+
+@[expose] def channelSendTargetCommonSubstitutedHistory : ConcreteHistory :=
+  channelSendOnlyHistory [5, 1, 10, 0, 0, 0, 0, 0, 1, 1, 0, 1, 7]
+
+@[expose] def sharedChannelSendTargetCommonSubstituted : SharedObservation :=
+  { common := channelSendTargetCommonSubstitutedHistory,
+    read := none,
+    channel := some channelSendTargetPrefixOps,
+    shared := channelSharedIdentity channelSendTargetCommonSubstitutedHistory
+      channelSendTargetPrefixOps }
+
+theorem channel_send_target_common_substituted_core_false :
+    channelCommonAgreementCoreB channelSendTargetCommonSubstitutedHistory
+      channelSendTargetPrefixOps = false := by decide
+
+theorem channel_send_target_common_substituted_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelSendTargetCommonSubstituted with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelSendTargetCommonSubstituted)
+    (ops := channelSendTargetPrefixOps)
+  · rfl
+  · exact channel_send_target_common_substituted_core_false
+
+@[expose] def channelSendTargetTraceSubstitutedOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 1),
+    .exitLock ]
+
+@[expose] def sharedChannelSendTargetTraceSubstituted : SharedObservation :=
+  { common := channelSendTargetCommonHistory,
+    read := none,
+    channel := some channelSendTargetTraceSubstitutedOps,
+    shared := channelSharedIdentity channelSendTargetCommonHistory
+      channelSendTargetTraceSubstitutedOps }
+
+theorem channel_send_target_trace_substituted_core_false :
+    channelCommonAgreementCoreB channelSendTargetCommonHistory
+      channelSendTargetTraceSubstitutedOps = false := by decide
+
+theorem channel_send_target_trace_substituted_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelSendTargetTraceSubstituted with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelSendTargetTraceSubstituted)
+    (ops := channelSendTargetTraceSubstitutedOps)
+  · rfl
+  · exact channel_send_target_trace_substituted_core_false
+
+@[expose] def channelZeroTargetPresentOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) none (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 0) (WaiterId.mk 0),
+    .exitLock,
+    .registerFreshConsumer (WaiterId.mk 1) (some (OwnerId.mk 7)) (Generation.mk 0) ]
+
+@[expose] def channelZeroTargetAbsentOps : List ChannelOp :=
+  [ .enterLock,
+    .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .registerFreshConsumer (WaiterId.mk 1) (some (OwnerId.mk 7)) (Generation.mk 0) ]
+
+theorem channel_zero_target_present_trace :
+    ChannelTracePrefix channelZeroTargetPresentOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelZeroTargetPresentOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelZeroTargetPresentOps = some s := by decide
+  exact ⟨s, channelRun_sound hrun⟩
+
+theorem channel_zero_target_present_observation_accepted :
+    ChannelObservationAccepted channelZeroTargetPresentOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelZeroTargetPresentOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelZeroTargetPresentOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelZeroTargetPresentOps s :=
+    channelRun_sound hrun
+  have hphase : s.phase = .open := by decide
+  exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
+
+theorem channel_zero_target_absent_trace :
+    ChannelTracePrefix channelZeroTargetAbsentOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelZeroTargetAbsentOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelZeroTargetAbsentOps = some s := by decide
+  exact ⟨s, channelRun_sound hrun⟩
+
+theorem channel_zero_target_absent_observation_accepted :
+    ChannelObservationAccepted channelZeroTargetAbsentOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelZeroTargetAbsentOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelZeroTargetAbsentOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelZeroTargetAbsentOps s :=
+    channelRun_sound hrun
+  have hphase : s.phase = .open := by decide
+  exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
+
+theorem channel_zero_target_present_projection_send_args :
+    (channelProjection channelZeroTargetPresentOps).map
+      (fun p => p.sends.map ChannelSendOccurrence.args) =
+        some [[5, 1, 0, 1, 1, 0, 1, 7, 1, 0, 0, 0, 0]] := by decide
+
+theorem channel_zero_target_absent_projection_send_args :
+    (channelProjection channelZeroTargetAbsentOps).map
+      (fun p => p.sends.map ChannelSendOccurrence.args) =
+        some [[5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]] := by decide
+
+theorem channel_zero_target_projection_occurrences_differ :
+    (channelProjection channelZeroTargetPresentOps).map (fun p => p.occurrences) ≠
+      (channelProjection channelZeroTargetAbsentOps).map (fun p => p.occurrences) := by decide
+
+theorem channel_zero_target_send_matches_differ :
+    (channelProjection channelZeroTargetPresentOps).map channelSendMatches ≠
+      (channelProjection channelZeroTargetAbsentOps).map channelSendMatches := by decide
+
+@[expose] def channelZeroTargetAbsentCommonHistory : ConcreteHistory :=
+  channelSendOnlyHistory [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]
+
+@[expose] def channelZeroTargetAbsentCommonAbstract : AbstractExecution :=
+  channelSendOnlyAbstract [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]
+
+theorem channel_zero_target_absent_common_history_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelZeroTargetAbsentCommonHistory abs :=
+  ⟨channelZeroTargetAbsentCommonAbstract,
+    channel_send_only_common_accepted [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]⟩
+
+theorem channel_zero_target_absent_core_true :
+    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+      channelZeroTargetAbsentOps = true := by decide
+
+theorem channel_zero_target_mismatch_core_false :
+    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+      channelZeroTargetPresentOps = false := by decide
+
+theorem channel_zero_target_common_send_agrees_only_absent :
+    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+        channelZeroTargetAbsentOps = true ∧
+      channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+        channelZeroTargetPresentOps = false :=
+  ⟨channel_zero_target_absent_core_true,
+    channel_zero_target_mismatch_core_false⟩
+
+@[expose] def sharedChannelZeroTargetMismatch : SharedObservation :=
+  { common := channelZeroTargetAbsentCommonHistory,
+    read := none,
+    channel := some channelZeroTargetPresentOps,
+    shared := channelSharedIdentity channelZeroTargetAbsentCommonHistory
+      channelZeroTargetPresentOps }
+
+theorem channel_zero_target_mismatch_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelZeroTargetMismatch with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelZeroTargetMismatch)
+    (ops := channelZeroTargetPresentOps)
+  · rfl
+  · exact channel_zero_target_mismatch_core_false
+
+/-- The shared implementation relation is falsifiable in both directions: the joined read and
+channel witnesses refine, a splice mismatch is rejected for every shared identity, and a
+wrong-recipient common history is rejected for every abstract execution. -/
+theorem implementation_relation_falsifiable :
+    (∃ (impl : Implementation) (obs : SharedObservation),
+      impl.admits obs ∧ ImplementationRefines impl) ∧
+    (∃ (impl : Implementation) (obs : SharedObservation),
+      impl.admits obs ∧ ImplementationRefines impl) ∧
+    (∃ obsBase : SharedObservation,
+      ∀ s : DomainIdentity,
+        ¬ ImplementationRefines { admits := fun o => o = { obsBase with shared := s } }) ∧
+    (∃ h : ConcreteHistory, ∀ abs : AbstractExecution, ¬ HistoryAccepted h abs) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · exact ⟨readJoinedImpl, sharedReadJoinedGood, rfl, read_joined_impl_refines⟩
+  · exact ⟨channelJoinedImpl, sharedChannelJoinedGood, rfl, channel_joined_impl_refines⟩
+  · exact ⟨sharedSpliceBad, shared_splice_bad_not_refines⟩
+  · exact ⟨historyWrongRecipient, history_rejects_wrong_recipient⟩
 
 end LeanIn.Model.RuntimeContract
 
