@@ -135,8 +135,9 @@ borrowed/owned refusal rule below.
   destroyed or finalized implies the residual was dropped exactly once (`drops = 1`), a live object
   implies zero drops, and `drops ≤ 1` alone is not the no-leak claim. `HandoffStep` remains separate
   from `ObjReachable`, and `HandoffInv` carries credit identity, owner and no-residual-leak facts
-  over the local handoff deltas. A live credit has one target/owner location keyed by `CreditId` and
-  storage generation; `SlotCreditBound` requires a slot payload's backing credit to be unconsumed
+  over the local handoff deltas. A live credit has one target/owner location keyed by `CreditId`;
+  no storage generation is recorded or bound in a credit. `SlotCreditBound` requires a slot
+  payload's backing credit to be unconsumed
   with target `.slotPublication`, `.publishedPayload` or `.readerExtraction`, so a `callerOwned`
   credit cannot back a slot even for the same object. `ComposedInv` requires that bound live credit
   for any slot payload and a live shell while a claimed, ready or extracting slot holds the
