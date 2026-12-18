@@ -591,14 +591,19 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 207`, `M2 = 190`, `M3a = 672`, `M3b = 402`, the page's pinned table and sum carry the
-    same four values and sum `1471` (189 scope files), the live `## DC1` Then states the same four
+    `M1 = 207`, `M2 = 190`, `M3a = 672`, `M3b = 410`, the page's pinned table and sum carry the
+    same four values and sum `1479` (189 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for
-    `tests/direct-machine-fast-path-contract.sh` (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`)
-    and records the 2026-12-18 U238 controlled UDP receive re-pin (`tests/udp-contract.sh`
-    `3/2/7/0` -> `8/6/34/0`; totals `196/172/643/371` -> `201/176/670/371`, sum `1382` -> `1418`)
-    and the pinned-lane placement entry re-pin (new `tests/pinned-placement-entry-contract.sh`
-    `3/2/2/18`; totals `204/188/670/384` -> `207/190/672/402`, sum `1446` -> `1471`). The `LeanIn/Async.lean` module docstring
+    `tests/direct-machine-fast-path-contract.sh` (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`),
+    the 2026-12-18 U238 controlled UDP receive re-pin (`tests/udp-contract.sh`
+    `3/2/7/0` -> `8/6/34/0`; totals `196/172/643/371` -> `201/176/670/371`, sum `1382` -> `1418`),
+    the pinned-lane placement entry re-pin (new `tests/pinned-placement-entry-contract.sh`
+    `3/2/2/18`; totals `204/188/670/384` -> `207/190/672/402`, sum `1446` -> `1471`), and the
+    2026-12-18 D254 MD8/MD9 re-pin (`tests/machine-direct-connection-contract.sh` moved
+    `0/0/0/0` -> `0/0/0/8` with eight typed `LeanIn.Task.Async Unit` `runOn` annotations in the
+    embedded MD8/MD9 Lean fixtures; totals `207/190/672/402` -> `207/190/672/410`, sum
+    `1471` -> `1479`), with the historical values retained and the detector, affirmative needles,
+    ported files and migrated-surface arms unchanged. The `LeanIn/Async.lean` module docstring
     states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the
     spawn+join collapse value/ascription/pinned rules. The implemented/measurement prose in design
     chapter 14, the design chapter 12 additions, the design chapter 07, async-guide and interface
