@@ -415,3 +415,109 @@ Exit 2 is never a check result: the run did not reach the assertion.
 - **Route completion under executor stop.** MA8, MA10 and MA11 stop the executor that owns the serving route's carriers while that route is live; the route task completes once and the handler's `placeOn` settlement is recorded closed, but a clean `ma|group0=ok` line is not required for those stop cases (MA9, which cancels a scope without stopping the executor, requires `ma|group0=ok`). `routeSettledCount = 1` records the single route completion.
 - **No external system or live clock.** The loopback clients are same-host raw TCP peers that only connect and read to close; no byte assertion involves them. No scenario reaches a network service, a language model or a live clock, and no scenario reads private queue state, a waiter record or a private machine state field.
 - **Base-existing boundary names and second-executor staging.** All MA8–MA11 caller code uses base-existing public names so the same fixture bytes run at the base revision and on the tree under test; the second executor's carrier is started through the public `Runtime.startCarriers` operation and stopped and joined after the late child completion is observed.
+
+# Spawned bracket-task settlement awaited by a compiled machine (MA12–MA13)
+
+MA12 and MA13 pin the machine-awaitable settlement of a spawned scripted bracket task built with the public optional ordinary-completion failure sink on `LeanIn.Task.Async.finallyWith`. A compiled `async def` parent awaits the spawned handle through the existing public await route: on a fresh executor in MA12 through `LeanIn.Async.Machine.awaitOp push (LeanIn.Task.Async.await h)`, and in a `PinnedConn`-carried pinned body in MA13 through the compiler's existing `(PinnedConn.route c).awaitOp` lowering. The scripted bracket is over `Task.Async (Except IO.Error Unit)` and calls `LeanIn.Task.Async.finallyWith body fin (some (fun _ e => .error e))`; its body, finalizer, parking cell and counters are in-process public `Task.Async`/`Task.Join` values, and its cancellation or observation uses public `Task.Task.cancel`, `Task.Task.awaitCleanup`, one-shot gates and public executor pushes.
+
+The actor in MA12 is a compiled `async def` parent machine on a fresh two-worker metered executor, a scripted bracket task spawned with `Task.Async.spawn`, and an off-carrier driver/canceller using public gates, counters and the recording cell. The actor in MA13 is a served pinned handler (`PinnedConn → Pinned Unit`) on worker 0 of a two-worker metered executor that places the `PinnedConn`-carried parent machine with `Pinned.placeOn 0 .strict`; the bracket task is spawned with a test-owned pinned push on worker 1, with an off-carrier coordinator and one same-host raw loopback client. No scenario reaches a network service, model or live clock.
+
+## Records for MA12–MA13
+
+Each arm prints one `ma|actors|arm=<arm>|worker0Tid=<tid>|worker1Tid=<tid>|callerTid=<tid>` actors row and one scenario row (`ma12|arm=<arm>|…` or `ma13|arm=<arm>|…`). MA13 also publishes `ma|ready<arm>=127.0.0.1:<port>` and `ma|group<arm>=ok` for each arm. Numeric fields are decimal; thread-id fields are a recorded carrier thread id or `none`. Sequence fields come from one shared per-arm sequence counter.
+
+```
+ma|actors|arm=<arm>|worker0Tid=<tid>|worker1Tid=<tid>|callerTid=<tid>
+ma12|arm=<success|bodyError|finOverValue|finOverBodyError|cancelClean|cancelFail>|bodyCount=<n>|bodyTid=<tid|none>|bodySeq=<n>|lateBodyActionCount=<n>|lateBodyTid=<tid|none>|lateReleaseCount=<n>|lateDeliveryAttemptCount=<n>|finalizerCount=<n>|finalizerTid=<tid|none>|finalizerSeq=<n>|finalizerHandoff=<ok|error|none>|resumeCount=<n>|resumeTid=<tid|none>|resumeSeq=<n>|bracketChannel=<ok|exceptValue|none>|bracketErrorKind=<userError|other|none>|bracketValue=<text|none>|cleanupChannel=<ok|exceptValue|none>|cleanupErrorKind=<userError|other|none>|cleanupError=<text>|bodyValue=<text|none>
+ma13|arm=<success|finFail|cancel>|bodyCount=<n>|bodyTid=<tid|none>|bodySeq=<n>|lateBodyActionCount=<n>|lateBodyTid=<tid|none>|lateReleaseCount=<n>|lateDeliveryAttemptCount=<n>|finalizerCount=<n>|finalizerTid=<tid|none>|finalizerSeq=<n>|finalizerHandoff=<ok|error|none>|resumeCount=<n>|resumeTid=<tid|none>|resumeSeq=<n>|cleanupRegisterCount=<n>|cleanupRegisterTid=<tid|none>|cleanupRunCount=<n>|cleanupRunTid=<tid|none>|cleanupSeq=<n>|ownerActionCount=<n>|nonOwnerActionCount=<n>|bracketChannel=<ok|exceptValue|none>|bracketErrorKind=<userError|other|none>|bracketValue=<text|none>|resultChannel=<ok|thrown|exceptValue|none>|resultValue=<text|none>|bodyValue=<text|none>|error=<userError|other|none>|errorMessage=<text>|closed=<none|yes>
+```
+
+In MA12 `bracketChannel`/`bracketErrorKind`/`bracketValue` record the awaited `Except IO.Error Unit` handle settlement and `cleanupChannel`/`cleanupErrorKind`/`cleanupError` record the same handle's `Task.Task.awaitCleanup` result. In MA13 `bracket*` record that handle settlement while `resultChannel`/`resultValue`/`bodyValue` record the `Pinned.placeOn` placement of the compiled parent machine. `lateDeliveryAttemptCount` counts public push deliveries attempted when the parked body's cell is released after cancellation; `lateBodyActionCount` counts the body's post-park continuation if it runs.
+
+## Reachability / Base observation — `new surface`
+
+At base `ffc2a8fe23ce0617be5e2d01702b6e7532be5236` MA12 and MA13 are `new surface` for the optional ordinary-completion failure-sink form. The base observation is made on an isolated copy of that base revision (`git archive ffc2a8fe23ce0617be5e2d01702b6e7532be5236 | tar -x -C <fresh temporary directory outside the repository>`), with separately named roles on the same compile probe and import path:
+
+- **Absence evidence.** The probe applying three arguments `LeanIn.Task.Async.finallyWith probeBody probeFin (some sink)` fails elaboration (exit 1): `Function expected at probeBody.finallyWith probeFin`, because the base `finallyWith` has no optional sink parameter (`LeanIn/Task/Basic.lean:2029` has only `body` and `fin`).
+- **Detector-validity control.** The same import and probe with the base 2-argument `LeanIn.Task.Async.finallyWith probeBody probeFin` elaborates green (exit 0), so the probe and import path are sound.
+- **Equivalent-exposure check.** A base scripted run with 2-argument `finallyWith` over `Task.Async (Except IO.Error Unit)` whose finalizer hands off `.error (IO.userError "fin-fail")` raw-throws out of `Runtime.run` as `uncaught exception: fin-fail` (exit 1); the caught variant records `handle=unsettled` and `resumed=false`, so no base API produces the asserted settled error value or finalizer-before-resume outcome. The base source has no `onOrdinaryFailure` or `Option (α → IO.Error → α)` sink under another name.
+
+No reconstructed cut is staged. The success, body-error and cancellation arms (MA12 success, bodyError, cancelClean, cancelFail; MA13 success, cancel) are same-run preservation controls; the ordinary-completion failure-sink arms (MA12 finOverValue, finOverBodyError; MA13 finFail) carry the absence proof. Cancellation never reaches the ordinary-completion failure sink. On the final tree the same contract bytes run green.
+
+### MA12
+
+**A compiled machine awaits a spawned scripted bracket task built with the optional failure sink, observing success, body-channel failure, ordinary finalizer-failure precedence and cancellation settlement with cleanup ordering.**
+
+**Actor.** A compiled `async def` parent machine on a fresh two-worker metered executor, a scripted bracket task spawned with public `Task.Async.spawn`, and an off-carrier driver/canceller with one-shot gates, public counters and a recording cell.
+
+**Boundary.** Public `LeanIn.Task.Async.finallyWith` with its optional `onOrdinaryFailure` sink (`some (fun _ e => .error e)`) over `Task.Async (Except IO.Error Unit)`, the spawned handle settlement, and compiled `await (LeanIn.Async.Machine.awaitOp push (LeanIn.Task.Async.await h))` plus `Task.Task.awaitCleanup`, with public `Task.Task.cancel`.
+
+**Given.** Six independent arms run on fresh two-worker executors: `success`, `bodyError`, `finOverValue`, `finOverBodyError`, `cancelClean` and `cancelFail`. The scripted body records its start sequence/count and returns `.ok ()` or, in the body-error arms, `.error (IO.userError "ma12-body-error")`. The scripted finalizer records its run sequence/count and calls `handoff (.ok ())` or, in the failing-finalizer arms, `handoff (.error (IO.userError "ma12-finalizer-error"))`. In the two cancellation arms the body parks on a public `Task.Join` cell and signals a parked gate; the off-carrier coordinator waits for the spawned handle and parked gate, calls `Task.Task.cancel h push (.error (IO.userError "ma12-cancel-sentinel"))`, releases the parked cell through a counting push and records the release.
+
+**When.** The compiled parent machine receives the spawned handle and awaits it through `Machine.awaitOp push (Task.Async.await h)`, then awaits `Task.Task.awaitCleanup h`; it records the settlement channel/value, cleanup channel/error, resume sequence and count, and returns its fixed value.
+
+**Then.** Each arm prints exactly one `ma12` row and one actors row; its scripted body ran once before its finalizer, the finalizer ran once before the resumed parent action (`bodySeq < finalizerSeq < resumeSeq`), and the late body action and late delivery attempt counts are zero. The arm relations hold:
+
+- `success`: `finalizerHandoff = ok`, `bracketChannel = ok`, `bracketErrorKind = none`, `bracketValue = ok`, `cleanupChannel = ok`, `cleanupErrorKind = none`.
+- `bodyError`: `finalizerHandoff = ok`, `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma12-body-error`, `cleanupChannel = ok`.
+- `finOverValue` and `finOverBodyError`: `finalizerHandoff = error`, `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma12-finalizer-error` (the failure wins over the body's value and over its channel error), `cleanupChannel = ok`.
+- `cancelClean`: `finalizerHandoff = ok`, `lateReleaseCount = 1`, `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma12-cancel-sentinel`, `cleanupChannel = ok`, `cleanupErrorKind = none`.
+- `cancelFail`: `finalizerHandoff = error`, `lateReleaseCount = 1`, `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma12-cancel-sentinel` (the cancellation sentinel is preserved on the handle), `cleanupChannel = exceptValue`, `cleanupErrorKind = userError`, `cleanupError = ma12-finalizer-error` (the finalizer failure is carried on `awaitCleanup`).
+
+**Why.** A spawned bracket task whose ordinary finalizer fails must settle its handle with a typed error value that a compiled machine can await, rather than raw-throwing and leaving the handle unsettled, while success, body failure and cancellation settlement keep their existing values and ordering.
+
+### MA13
+
+**A `PinnedConn`-carried compiled machine awaits a spawned scripted bracket task through the owner-lane await route, settling its failure-sink finalizer-failure arm and preserving owner-lane resume/cleanup and cancellation delivery.**
+
+**Actor.** A served pinned handler (`PinnedConn → Pinned Unit`) on the accepted connection's owner lane (worker 0) of a two-worker metered executor, the off-carrier coordinator, a scripted bracket task spawned with a test-owned pinned push on worker 1, and one same-host raw loopback client.
+
+**Boundary.** `Runtime.serveGroupCarriers` with a `PinnedConn → Pinned Unit` handler, `Pinned.placeOn 0 .strict` placing the `PinnedConn`-carried compiled parent machine, the compiler's existing `(PinnedConn.route c).awaitOp` lowering, public `Task.Async.spawn` with a worker-1 pinned push, public `Task.Async.finallyWith` with the optional sink, public `Runtime.Scope.onExit`/`exit`, public `Task.Task.cancel`, public `IO.getTID` and the recording cell.
+
+**Given.** Three independent arms run on fresh two-worker executors with the group route on worker 0: `success`, `finFail` and `cancel`. The parent machine spawns the scripted bracket through a first owner-lane await using the test-owned worker-1 push, stores the handle and signals a spawned gate, then awaits the handle through the pinned route `awaitOp`. The bracket body records its worker-1 firing sequence/count and returns `.ok ()`; in `cancel` it parks on a public `Task.Join` cell and signals a parked gate, and the off-carrier coordinator cancels the handle with sentinel `.error (IO.userError "ma13-cancel-sentinel")` and releases the parked cell through a counting push. The finalizer records its sequence/count and hands off `.ok ()`, or `.error (IO.userError "ma13-finalizer-error")` in `finFail`.
+
+**When.** After the awaited handle settles, the resumed pinned parent records its resume thread/sequence/count, records the bracket settlement, registers `Scope.onExit` cleanup recording its thread/count, calls `Scope.exit`, records its value and returns it.
+
+**Then.** Each arm prints exactly one `ma13` row, one actors row and one clean `ma|group<arm>=ok`. The bracket body ran once on worker 1; the finalizer ran once on a carrier thread before the resumed parent action (`bodySeq < finalizerSeq < resumeSeq`); the resumed action, cleanup registration and cleanup execution all ran once on the connection owner lane (`resumeTid = cleanupRegisterTid = cleanupRunTid = worker0Tid`, `resumeSeq < cleanupSeq`, `ownerActionCount = 3`, `nonOwnerActionCount = 0`); the placed parent arrived as `resultChannel = ok` with `resultValue = bodyValue`, `error = none`, `closed = none`; and the late body action and late delivery attempt counts are zero. The arm relations hold:
+
+- `success`: `bracketChannel = ok`, `bracketErrorKind = none`, `bracketValue = ok`, `finalizerHandoff = ok`, `lateReleaseCount = 0`.
+- `finFail`: `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma13-finalizer-error` on the resumed owner lane after finalizer completion, `finalizerHandoff = error`, `lateReleaseCount = 0`.
+- `cancel`: `bracketChannel = exceptValue`, `bracketErrorKind = userError`, `bracketValue = ma13-cancel-sentinel` (cancellation value preserved after the finalizer runs once), `finalizerHandoff = ok`, `lateReleaseCount = 1`.
+
+**Why.** A pinned compiled body awaiting a spawned bracket task must deliver the settled result, its failure-sink finalizer-failure value, and its cancellation sentinel onto the connection owner lane so caller-visible actions and scope cleanup register and run on the owner while child and finalizer work runs on worker 1.
+
+## Commands for MA12–MA13
+
+In a clean checkout, run the setup step once:
+
+```bash
+nix develop -c lake build controls
+```
+
+Then run one scenario:
+
+```bash
+nix develop -c bash tests/machine-await-contract.sh MA12
+nix develop -c bash tests/machine-await-contract.sh MA13
+```
+
+Each invocation builds `controls` once, copies its link response, appends the runtime, task, executor and scope objects the caller needs, compiles the temporary caller against the tree it sits in, links it with the socket shim and drives the loopback client for MA13. MA12 prints its six arm rows without a loopback client; MA13 drives one loopback client per arm through the served group route.
+
+## Exit codes for MA12–MA13
+
+| status | meaning |
+| --- | --- |
+| 0 | every arm's own assertions and same-run controls hold |
+| 1 | the selected scenario's own Then failed: a body/finalizer/resume run or sequence order, finalizer handoff, bracket settlement channel/kind/value, cleanup result, late body action or late delivery attempt, actor thread identity, owner-action count, or placed-result relation differed |
+| 2 | setup failure: the target did not build, the caller did not compile or link, the caller exited nonzero, a record is missing, repeated or malformed, a gate or route did not arrive, the peer did not run, a detector self-control did not reject its near miss, or the watchdog expired |
+
+Exit 2 is never a check result: the run did not reach the assertion.
+
+## Limits for MA12–MA13
+
+- **Worker identity is equality against worker-ordered records.** Each arm's actors row names the executor's worker-0 and worker-1 carrier threads and the off-carrier caller thread, all distinct. MA13 compares firing thread ids by equality to those recorded threads; no thread id is treated as a worker index.
+- **Failure text is a bound relation, not a token search.** Error message fields are assigned by the scenario's scripted body/finalizer/cancellation sentinel and compared as exact field-equality relations in the arm's settlement and cleanup channels; no generated text is scanned for token presence.
+- **Ordering is gate- and sequence-based, never timing-based.** The scripted body parks on a public `Task.Join` cell and signals a gate before cancellation; the off-carrier coordinator releases that cell only after `Task.Task.cancel` returns, through a counting push whose delivery count and the body's late action count are both asserted zero. Finalizer-before-resume and resume-before-cleanup relations use one per-arm sequence counter. No scenario asserts elapsed time or depends on which carrier wins a race.
+- **A strand is a watchdog setup error.** A failed gate, parked release, fence or route join leaves a gate or route task unset; the shell's watchdog bounds the run and reports exit 2, not the scenario's own assertion.
+- **No external system or live clock.** The MA13 loopback client is a same-host raw TCP peer that only connects and reads to close; no byte assertion involves it. No scenario reaches a network service, a language model or a live clock, and no scenario reads private queue state, a waiter record or a private machine state field.
+- **Public APIs only.** The scenario fixtures use public `Task.Async.finallyWith`/`Task.Async.spawn`/`Task.Async.await`, public `Task.Task.cancel`/`Task.Task.awaitCleanup`, public `Task.Join` cells, public executor pushes, public `Runtime.Scope`, public `Pinned.placeOn`/`PinnedConn.route` lowering, public `IO.getTID` and public metered-executor carrier thread records. No production seam is added for the tests.

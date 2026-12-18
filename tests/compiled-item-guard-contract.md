@@ -214,8 +214,11 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
   `DM6`) has exactly `574` table rows and sha256
-  `8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`; its refusal table has exactly `82`
-  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`.
+  `f471734b1dc6eaaf763416d99e976142486544d33ce822dc29ebd01303873196`; its refusal table has exactly `82`
+  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. C225 updates only
+  the existing `LeanIn.Task.Async.finallyWith` row note to record the optional ordinary-completion
+  finalizer-failure sink and spawned bracket-task settlement, while the 574-row count, 10 class headings,
+  21 machine-direct rows and 82-row refusal table/hash are unchanged.
 - Same-invocation detector self-controls accept the canonical text set (all claims, the exact row prefix and
   the exact table rows/hashes) and reject one mutant per category: removed guard-scope heading/phrase; removed
   route/cancel-less coverage; removed awaited-token `Task.Item.ofDeferred` coverage; removed
@@ -275,7 +278,7 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-current 574-row table (`8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`), while that
+current 574-row table (`f471734b1dc6eaaf763416d99e976142486544d33ce822dc29ebd01303873196`), while that
 pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
 The scenario's own Then fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less

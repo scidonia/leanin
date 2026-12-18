@@ -1989,8 +1989,12 @@ def Task.onCancel {α : Type} (t : Task α) (cleanup : Async Unit) : Async Bool 
     | none   => k false ctx
     | some _ => k true ctx⟩
 
+/-- Run `body` under a registered cleanup `start`, awaiting the counted slot on ordinary completion. On that
+path a cleanup `.error e` is delivered through `onOrdinaryFailure` as `f r e` when supplied and rethrown when
+`none`; the cancellation path settles through the token's counted protocol and does not reach this delivery. -/
 private def finallyCore {α : Type} (body : Async α)
-    (start : (Except IO.Error Unit → IO Unit) → IO Unit) : Async α :=
+    (start : (Except IO.Error Unit → IO Unit) → IO Unit)
+    (onOrdinaryFailure : Option (α → IO.Error → α) := none) : Async α :=
   ⟨fun k ctx => do
     -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
     -- that owns no queue, so its first item must not take this step's owner-only route.
@@ -2007,7 +2011,10 @@ private def finallyCore {α : Type} (body : Async α)
                 (fun cleanup ctx'' =>
                   match cleanup with
                   | .ok ()   => k r ctx''
-                  | .error e => throw e) ctx'
+                  | .error e =>
+                      match onOrdinaryFailure with
+                      | some f => k (f r e) ctx''
+                      | none   => throw e) ctx'
           | none => k r ctx') ctx⟩
 
 /-- **Run a body under a counted-cleanup finalizer described as an explicit dispatch thunk.**
@@ -2022,12 +2029,16 @@ failure.
 
 Registration happens before the body's first step, so cancellation before registration runs no finalizer; from
 then on the token's counted-cleanup protocol owns it and runs it exactly once. Ordinary completion claims the
-slot with `Cancel.beginOrdinaryCleanup` and awaits its cell; a finalizer failure is rethrown after the await
-rather than hidden by the body's value. A refused registration starts the finalizer with no settlement to report
-to and runs the body directly, matching the `none` branch of `Async.«finally»`.
+slot with `Cancel.beginOrdinaryCleanup` and awaits its cell; on a finalizer failure that path calls
+`onOrdinaryFailure` with the body's value and the failure (`f r e`) when a sink is supplied, and rethrows the
+failure when it is `none` rather than hiding it by the body's value. The sink applies only to ordinary-completion
+cleanup: cancellation keeps its counted-cleanup settlement, with a finalizer failure published on the
+cleanup-result channel while the cancellation value is preserved. A refused registration starts the finalizer
+with no settlement to report to and runs the body directly, matching the `none` branch of `Async.«finally»`.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.finallyWith {α : Type} (body : Async α)
-    (fin : (handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit) : Async α :=
+    (fin : (handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit)
+    (onOrdinaryFailure : Option (α → IO.Error → α) := none) : Async α :=
   ⟨fun k ctx => do
     let push := ctx.resumeShared
     let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
@@ -2054,7 +2065,7 @@ def Async.finallyWith {α : Type} (body : Async α)
       let ctx' := { ctx with cancel := fresh }
       let item := Item.ofDeferred ctx' (fun c' => fin handoff c' fresh)
       push item
-    (finallyCore body start).step k ctx⟩
+    (finallyCore body start onOrdinaryFailure).step k ctx⟩
 
 /-- **Run a finalizer when the body finishes, on either settlement route, and hand the body's outcome on.**
 
@@ -2070,9 +2081,11 @@ Both routes go through that protocol, so neither can skip the finalizer or settl
   participant of `Runtime.Leaf.race` still returns the winner while its own cleanup runs on.
 * **Ordinary completion** claims the slot with `Cancel.beginOrdinaryCleanup` and awaits the finalizer's cell
   cooperatively, so the wrapper's continuation — and with it a spawned task's settlement — runs only after the
-  slot is accounted. A finalizer that failed is rethrown from that continuation, after the await, rather than
-  replaced by the body's value: this result type carries no error, and a success that hides a failed finalizer
-  must not be observable.
+  slot is accounted. A finalizer that failed on that path is either mapped by `onOrdinaryFailure` — supplied with
+  the body's value and the failure as `f r e` — or, when no sink is supplied, rethrown from that continuation
+  after the await rather than replaced by the body's value, so a success that hides a failed finalizer is not
+  observable without an explicit sink. The sink does not alter cancellation: a finalizer failure during
+  cancellation is published on the cleanup-result channel while the cancellation value is preserved.
 
 The dispatch is **not** owner-local. The finalizer's first item goes out on the shared route captured here
 (`ctx.resumeShared`), because a cancellation starts it from whichever thread runs the cancel, which need not be
