@@ -106,12 +106,40 @@ remain out of this line until a concrete need or prerequisite lands.
       "commit": "perf: reduce echo-path mutex and waiter-registration cost"
     },
     {
+      "id": "O249",
+      "title": "Add public machine-awaitable Async.currentOwnerLane? and Async.worker? observations (#249)",
+      "outcome": "Expose public task operations to read the current firing worker/owner-lane observation without changing Ctx opacity or owner-lane authorization: Async.currentOwnerLane? returns the opaque executor token plus normalized worker, Async.worker? returns the scheduling worker observation, both answer none on synthetic/unbound contexts and work monadically and from compiled async def via task-op await; documented as observations, not capabilities.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Machine.lean",
+        "tests/worker-observation-contract.md",
+        "tests/worker-observation-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Small public observation accessor pair; overlaps F246's Task/Async surface, so land before F246. No per-worker ambient environment slot and no change to owner-lane capabilities.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contract: live carrier currentOwnerLane? names executor token and normalized worker; worker? agrees; synthetic/unbound context answers none; rebound continuation reads the new firing worker; monadic and compiled machine-awaitable forms agree",
+        "existing owner-lane/pinned-connection/await contracts remain green; docs and awaitability entries updated; no new capability or per-worker slot"
+      ],
+      "commit": "task: expose worker and owner-lane observations"
+    },
+    {
       "id": "F246",
       "title": "Single-owner machine-direct connection fast path (#246)",
       "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, while preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
       "dependsOn": [
         "A243",
-        "L244"
+        "L244",
+        "O249"
       ],
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
@@ -134,8 +162,8 @@ remain out of this line until a concrete need or prerequisite lands.
         "bench/results"
       ],
       "overlap": "serialize",
-      "order": 3,
-      "overlapNote": "Depends on A243 and L244 so the allocation/GC and lock/registration baseline lands first; touches the same runtime/async hot files and must start from the merged 0.25 tree. H1 codec work remains in sc-http-lean (#141/#142/#143); only the LeanIn single-owner delivery path is in scope.",
+      "order": 4,
+      "overlapNote": "Depends on A243, L244 and O249 so the allocation/GC, lock/registration and worker-observation baseline lands first; touches the same runtime/async hot files and must start from the merged 0.25 tree. H1 codec work remains in sc-http-lean (#141/#142/#143); only the LeanIn single-owner delivery path is in scope.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
