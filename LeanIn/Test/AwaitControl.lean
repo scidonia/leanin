@@ -138,8 +138,8 @@ async def ajChild (c : Unit) (payload : Nat) : Nat := do
 async def ajChildFail (c : Unit) (payload : Nat) : Nat := do
   throw (IO.userError s!"aj1-callee-failed-{payload}")
 
-/-- The un-ascribed spawn-and-join: the spawned cell and the joined result are both typed by the compiler,
-and the joined `Except IO.Error Nat` is live across the second suspension. -/
+/-- The un-ascribed spawn-and-join: the source writes an adjacent single-use spawn followed by `RawCell.await`; the compiler lowers the pair to the `spawnAwaitWithAbort` direct continuation with
+no completion cell, keeps the joined `Except IO.Error Nat` result type live across the second suspension, and still checks any cell ascription at elaboration. -/
 async def ajJoinUnasc (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
     (clock : LeanIn.Runtime.Clock) : Except IO.Error Nat := do
   let cell := await (ajChild.spawn push () probePayload)

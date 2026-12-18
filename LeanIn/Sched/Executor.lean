@@ -29,14 +29,19 @@ the carrier count and the stopping
 flag. The parked count lives with the inject's contents because a push that must unpark and a park that must
 re-check the inject are then the *same* critical section: that is what makes a cross-carrier wake impossible
 to lose between the check and the wait. A carrier's pinned lane is a native cell (`LeanIn.Runtime.PinnedCell`):
-its queued payloads live in C memory outside Lean's marking traversal, its owner append takes no mutex, and its
-foreign submission path takes one cell-local submission mutex across admission, marking, append and the
-readiness release-store. The readiness word therefore lives in the cell, not in the shared cell: a park loads it
-there, and the pusher stores it under the submission mutex, so a foreign enqueue no longer enters the shared cell
-merely to publish readiness. `stop` closes every cell's admission before it publishes the stopping flag, so the
-close and an admitted append are decided by that same submission mutex without the push entering the shared
-cell. The push reports which happened (`Executor.PinnedAdmission`), so a producer whose delivery needs an
-outcome can tell an accepted item from one the close left out.
+its queued payloads live in C memory outside Lean's marking traversal, its owner append and its owner-only
+foreign backlog take no mutex, and its foreign submission path takes one cell-local submission mutex across
+admission, marking, append and the readiness release-store. The owner's take pops its owner FIFO and its
+owner-only backlog without the mutex, and only when the readiness word reports published inbound work does it
+acquire the submission mutex, detach the whole inbound foreign list into the backlog in O(1), clear readiness in
+the same section and release the mutex to pop one backlog item. A producer's unlock therefore synchronizes with
+the owner's detach lock acquisition, so the marked append is visible to the owner, and the clear under that mutex
+cannot race a producer between detach and clear. The readiness word lives in the cell, not in the shared cell: a
+park loads it there, and the pusher stores it under the submission mutex, so a foreign enqueue no longer enters
+the shared cell merely to publish readiness. `stop` closes every cell's admission before it publishes the
+stopping flag, so the close and an admitted append are decided by that same submission mutex without the push
+entering the shared cell. The push reports which happened (`Executor.PinnedAdmission`), so a producer whose
+delivery needs an outcome can tell an accepted item from one the close left out.
 
 ## The critical sections, per queue
 
@@ -439,9 +444,9 @@ def Snapshot.toModel (s : Snapshot α cap) : Option (Model.Multi α cap) :=
     taken    := s.taken }
 
 /-! The owner-only pinned lane itself is `LeanIn.Runtime.PinnedCell`: a native cell holding the payload references
-in C memory, with an owner-only FIFO, a submission-mutex-protected foreign queue and its readiness word. Its
-payloads never enter the ring, the LIFO slot, the shared inject, a flush, or a thief's reach, so the only way one
-leaves is the owner taking it. -/
+in C memory, with an owner-only FIFO, a submission-mutex-protected inbound foreign queue, an owner-only foreign
+backlog filled by an O(1) detach of that inbound list, and its readiness word. Its payloads never enter the ring,
+the LIFO slot, the shared inject, a flush, or a thief's reach, so the only way one leaves is the owner taking it. -/
 
 /-- An executor: one `OwnerCell` per worker's pool, one native pinned cell per worker, one mutex over the shared
 cell, and one condvar every park waits on. -/
@@ -453,8 +458,9 @@ structure Executor (α : Type) (cap : Nat) where
   cap-sized copy. -/
   private workers           : Array (OwnerCell (Pool α cap))
   /-- **One native pinned cell per carrier.** The queue lives in C memory, outside Lean's marking traversal, and
-  only its owner takes from it. A foreign submission takes the cell's submission mutex across admission,
-  append and readiness; the owner's private append and its empty-foreign-queue take take no mutex. -/
+  only its owner takes from it. A foreign submission takes the cell's submission mutex across admission, mark,
+  append and readiness; the owner's private append, its backlog drain and its readiness read take no mutex, and
+  it takes the submission mutex only to detach a published inbound foreign list in O(1). -/
   private pinned            : Array LeanIn.Runtime.PinnedCell
   /-- **One local-ready word per carrier**, published with a release store by a foreign maker that appends to
   that worker's pool and read with an acquire load by the worker's park predicate under the inject mutex. It is
@@ -691,10 +697,16 @@ parker's section runs first its wait is recorded and this section's broadcast re
 one-wake, because the waiter that must wake is the one whose word this store set and a single notification can be
 taken by another parked waiter whose own word is clear. -/
 private def Executor.signalLocalReady (e : Executor α cap) (i : Nat) : BaseIO Unit := do
-  LeanIn.Runtime.AtomicUInt64.storeRelease (e.localReadyWord i) 1
-  e.inject.atomically do
-    let st ← get
-    if 0 < st.parked then e.cv.notifyAll
+  let word := e.localReadyWord i
+  -- Fast path: a word already set means an earlier publisher has sequenced its store before the shared
+  -- section (or a parked owner is about to consume it), so this append needs no store and no second notify.
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire word) != 0 then
+    pure ()
+  else
+    LeanIn.Runtime.AtomicUInt64.storeRelease word 1
+    e.inject.atomically do
+      let st ← get
+      if 0 < st.parked then e.cv.notifyAll
 
 /-- **Push one item into the shared list across a carrier boundary, reporting whether the executor admitted it.**
 
@@ -863,9 +875,13 @@ def Executor.takeOwnerPoll (e : Executor α cap) (i : Nat) : IO (Option α) :=
 
 A pinned entry belongs to one worker and leaves only when that worker takes it. It is not a placement the
 ring's rule can move, not a slot a spawn can displace, and not a shared item a thief or another carrier can
-take. A foreign enqueue takes the worker's own lane and then the shared cell, in the composition's order; a
-take takes only its own lane and stores the readiness word inside that section; and a park's predicate reads
-only the parker's own word, under the shared cell's lock.
+take. A foreign enqueue marks and appends under the cell's submission mutex and publishes the cell's readiness
+word there, then enters the shared cell only for the broadcast and installed wake; the owner take pops its own
+FIFO and owner-only foreign backlog with no mutex, and takes the submission mutex only to detach the inbound
+foreign list into that backlog, clearing readiness in the same section; and a park's predicate reads only the
+parker's own word, under the shared cell's lock. The backlog is owner-only state and is included in the cell's
+depth; a take consults it before the readiness read, so a park is reached only after the owner FIFO and backlog
+are empty and the word is clear.
 -/
 
 /-- The message `Executor.pushPinnedOwnerRaw` writes to stderr when it refuses a foreign maker on a live
@@ -922,10 +938,13 @@ section first, then the shared cell for the notification alone.
 This is the **foreign** verb: a delivery that can arrive off the owning carrier — a timer on another thread, a
 cancellation or sibling abort from another carrier. The admission check, the payload marking, the append and the
 readiness release-store are one section under the cell's submission mutex; the shared cell is entered afterwards
-only to count and issue the broadcast. Broadcast rather than one-wake, because the woken carrier must be the one
-whose readiness word this push set and a single notification can be taken by a carrier whose own word is still
-clear. A call from the owner itself is safe but pays for a wake it does not need; an owner-made push uses
-`pushPinnedOwnerRaw`.
+only to count and issue the broadcast. The producer's unlock synchronizes with the owner's later acquisition of
+that same mutex when it detaches the inbound list into its owner-only backlog, so the marked append is visible to
+the owner; `ready` is cleared under that mutex in the same section, so a push either lands before the detach and
+moves into the backlog or lands after it and sets `ready` for the next take. Broadcast rather than one-wake,
+because the woken carrier must be the one whose readiness word this push set and a single notification can be
+taken by a carrier whose own word is still clear. A call from the owner itself is safe but pays for a wake it
+does not need; an owner-made push uses `pushPinnedOwnerRaw`.
 
 **Admission is decided inside that submission section.** When the cell is closed, the push appends nothing,
 marks nothing, stores no readiness, consumes its owned reference exactly once, and returns without entering the
@@ -952,8 +971,10 @@ so one of them runs first:
   the store happens before the parker's load and the parker sees the word set. That edge is the mutex's, not one
   on the atomic itself: an acquire load forms a synchronizes-with edge on the atomic only when it reads the
   value its release store wrote, or a value in that store's release sequence, and this argument never assumes
-  it does. A drain may have cleared the word between the store and this load; that drain took the lane's
-  entries, so the work the park would have found is already gone and finding the word clear is correct.
+  it does. A take may have detached the inbound list into the owner-only backlog and cleared the word between
+  the store and this load; that take moved the lane's entries into the owner backlog, which every subsequent
+  take consults before returning none or parking, so the work the park would have found is already before it
+  and finding the word clear is correct.
 * **The parker's section first.** The parker records itself in `parked` before it releases the cell to wait,
   and the pusher's later acquisition sees `parked > 0`, so the pusher broadcasts — to a wait already recorded,
   so the notification is not missed.
@@ -998,9 +1019,12 @@ calling this. -/
 def Executor.pushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Unit := do
   let _ ← e.tryPushPinnedRaw i x
 
-/-- Pop one entry off worker `i`'s pinned lane. The owner tier takes the private FIFO with no mutex; the
-submission mutex is acquired only when the cell's readiness word reports a pending foreign submission, and the
-word is cleared under that mutex when the foreign queue empties. The take never enters the shared cell. -/
+/-- Pop one entry off worker `i`'s pinned lane. The owner FIFO first with no mutex, then the owner-only foreign
+backlog with no mutex; the submission mutex is acquired only when the cell's readiness word reports a pending
+inbound foreign submission, and in that section the whole inbound list is detached into the backlog in O(1) and
+the word is cleared before the unlock, after which one backlog item is popped. One item per call; the detach
+changes neither depth nor taken, every returned item decrements depth and increments taken, and the take never
+enters the shared cell or releases a reference under the mutex. -/
 private def Executor.popPinnedRaw (e : Executor α cap) (i : Nat) : IO (Option α) :=
   LeanIn.Runtime.PinnedCell.take (e.pinnedCell i)
 
@@ -1008,8 +1032,9 @@ private def Executor.popPinnedRaw (e : Executor α cap) (i : Nat) : IO (Option �
 take flips `prefer` back so the two ready lanes are served in turn.
 
 * `some (some x)` — the lane was preferred and served `x`.
-* `some none` — the lane was preferred and empty, so ordinary work goes first; the cell's readiness word is
-  already consistent with an empty foreign queue, so a park that reads it cannot spin.
+* `some none` — the lane was preferred and empty (owner FIFO and owner-only backlog drained, readiness clear), so
+  ordinary work goes first; the cell's readiness word is already consistent with an empty inbound foreign queue,
+  so a park that reads it cannot spin.
 * `none` — ordinary work is preferred; `prefer` was flipped to the pinned lane for the next take. -/
 private def Executor.attemptPinned (e : Executor α cap) (i : Nat) : IO (Option (Option α)) := do
   let cell := e.pinnedCell i
@@ -1089,6 +1114,26 @@ private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) 
   else
     return none
 
+/-- **Find and remove one stop-time registration in a single pass.** A registration matches only when its
+number and full owner identity (`WorkerId` token and index) both match. The returned list keeps the surviving
+entries in their original append order; an absent or mismatched id answers `none` and returns nothing rebuilt,
+so a no-op caller leaves the existing list and state untouched. -/
+private def Executor.removeStopHook (hooks : List (Nat × Executor.WorkerId × α))
+    (id : Nat) (who : Executor.WorkerId) :
+    Option (α × List (Nat × Executor.WorkerId × α)) :=
+  match hooks with
+  | [] => none
+  | (n, reg, x) :: rest =>
+      if n == id then
+        if Executor.OwnerToken.same reg.token who.token && reg.index == who.index then
+          some (x, rest)
+        else
+          none
+      else
+        match Executor.removeStopHook rest id who with
+        | none => none
+        | some (found, rest') => some (found, (n, reg, x) :: rest')
+
 /-- **Retire one stop-time settlement that has not run**, bound to the capability's owner exactly as `commit` is:
 only a live registration with this number *and* this very `WorkerId` is removed. A retired number, an unknown
 number, or a registration that names another executor's worker (or another worker of this one) is a no-op with no
@@ -1098,11 +1143,9 @@ private def Executor.cancelStop (e : Executor α cap) (who : Executor.WorkerId) 
     throw (IO.userError "Executor.cancelStop: the identity does not name this executor's worker")
   e.inject.atomically do
     let st ← get
-    let keeps (p : Nat × Executor.WorkerId × α) : Bool :=
-      match p with
-      | (n, reg, _) =>
-          !(n == id && Executor.OwnerToken.same reg.token who.token && reg.index == who.index)
-    set { st with stopHooks := st.stopHooks.filter keeps }
+    match Executor.removeStopHook st.stopHooks id who with
+    | some (_, rest) => set { st with stopHooks := rest }
+    | none => pure ()
 
 /-- **Commit one settlement for one owner, retiring its stop registration in the same transition.**
 
@@ -1141,11 +1184,8 @@ An **owner** commit issues no such wake: its carrier is the running thread that 
 registration and will place the closed settlement itself. The commit is one-shot — a registration is live
 exactly once — so a repeated or retired id is refused without a queue mutation. -/
 private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
-    (ownerOrigin : Bool) : BaseIO Executor.PinnedAdmission := do
+    (ownerOrigin admitted : Bool) : BaseIO Executor.PinnedAdmission := do
   let ownerOk := e.identifies who who.index
-  -- Read outside the shared cell: an admitted working lane may still commit after the close, a thread on no
-  -- lane of this executor may not.
-  let admitted ← if ownerOk then e.callerIsAdmitted else pure false
   let accepted ← e.inject.atomically do
     let st ← get
     if !ownerOk || (st.stopping && !admitted) then
@@ -1153,26 +1193,23 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
     else
       -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
       -- refused without touching the queues, so a second commit cannot duplicate the settlement.
-      match st.stopHooks.find? (fun p => p.1 == id) with
-      | some (_, who', _) =>
-          if Executor.OwnerToken.same who'.token who.token && who'.index == who.index then
-            -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
-            -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
-            let notify := !ownerOrigin && 0 < st.parked
-            set { st with
-              stopHooks := st.stopHooks.filter (fun p => p.1 ≠ id)
-              pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
-            -- The owner's own delivery takes the private append; a delivery that may arrive on another thread
-            -- takes the submission-mutex-protected append and its readiness publication. The shared cell is
-            -- held here, so the nesting is the existing inject → queue order, never the reverse.
-            if ownerOrigin then
-              LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell who.index) x
-            else
-              LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
-            if notify then e.cv.notifyAll
-            return true
+      match Executor.removeStopHook st.stopHooks id who with
+      | some (_, rest) =>
+          -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
+          -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
+          let notify := !ownerOrigin && 0 < st.parked
+          set { st with
+            stopHooks := rest
+            pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
+          -- The owner's own delivery takes the private append; a delivery that may arrive on another thread
+          -- takes the submission-mutex-protected append and its readiness publication. The shared cell is
+          -- held here, so the nesting is the existing inject → queue order, never the reverse.
+          if ownerOrigin then
+            LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell who.index) x
           else
-            return false
+            LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
+          if notify then e.cv.notifyAll
+          return true
       | none => return false
   if accepted then
     -- A foreign delivery may have landed on a carrier parked in its own native loop poll, which the shared
@@ -1186,19 +1223,28 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
   else
     return .refused
 
-/-- **Commit a settlement the owner itself delivered**, retiring the registration in the same transition: the
-owner-origin spelling of `Executor.commitStopItemCore`. The lane takes the item alone — no readiness word and no
-wake — because the owning carrier is the thread making this delivery and will take its own lane. -/
+/-- **Commit a settlement through the owner-commit implementation.** One lane lookup supplies both halves of
+the admission decision: `ownerOrigin` only when the registered lane is this executor's and this worker's, and
+`admitted` whenever the lane belongs to this executor at all (the admitted-lane-after-close exception). No lane
+registration gives `(false, false)`, so an unregistered thread takes the foreign route and is refused after the
+close. -/
 private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
-    BaseIO Executor.PinnedAdmission :=
-  e.commitStopItemCore who id x true
+    BaseIO Executor.PinnedAdmission := do
+  let (ownerOrigin, admitted) ←
+    match ← LeanIn.Sched.LaneProvenance.currentLane? with
+    | some (inst, index) =>
+        pure (inst == e.instanceId && index == who.index % e.workerCount, inst == e.instanceId)
+    | none => pure (false, false)
+  e.commitStopItemCore who id x ownerOrigin admitted
 
 /-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
 the foreign-origin spelling of `Executor.commitStopItemCore`. The lane becomes ready and, with a waiter parked,
-one broadcast is counted and every parked carrier is woken. -/
+one broadcast is counted and every parked carrier is woken. The caller's lane admission is read before the shared
+cell, as the non-owner callers always have. -/
 private def Executor.commitStopItem (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
-    BaseIO Executor.PinnedAdmission :=
-  e.commitStopItemCore who id x false
+    BaseIO Executor.PinnedAdmission := do
+  let admitted ← if e.identifies who who.index then e.callerIsAdmitted else pure false
+  e.commitStopItemCore who id x false admitted
 
 /-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
 offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
@@ -1221,7 +1267,8 @@ Two wakes follow the published close: the shared cell's `notifyAll`, for a carri
 the loop layer's process-wide carrier-loop wake (`Executor.setCarrierWake`), which ends the native poll of every
 loop in that layer's registry — the executor has no per-instance handle to it — so a carrier parked in the loop
 it owns is reached too. Both run after `stopping` and the registered settlements are published, so a woken
-carrier re-checks the flag and drains what the close queued. The wake runs outside the shared cell. -/
+carrier re-checks the flag and drains what the close queued, including any item a take already detached into
+its owner-only backlog. The wake runs outside the shared cell. -/
 def Executor.stop (e : Executor α cap) : IO Unit := do
   -- Every cell closes its own admission under its submission mutex before any settlement is queued and before
   -- `stopping` is published. A foreign push that accepted before its cell closed holds the mutex and appended, so
@@ -1348,7 +1395,8 @@ shared list.
 
 `@[inline]`: this is the per-item hot path. The ordinary path is one pool transaction, as before; a worker
 that has never received pinned work pays one owner-tier append or take (no mutex) plus one readiness read, and
-no inject lock. A **foreign**
+no inject lock. A pinned take pops the owner FIFO and then the owner-only foreign backlog with no mutex and
+acquires the submission mutex only to refill that backlog from a published inbound list. A **foreign**
 push that lands after an empty preferred attempt sets the readiness word, which keeps `park` from sleeping, so
 the fall-through needs no second lane inspection; a foreign maker's append to this worker's own queue sets the
 local-ready word, which the park predicates read beside the pinned word. **After ordinary and pinned work are
@@ -1381,12 +1429,15 @@ The worker's own pool emptiness is read under its own lock first as a fast refus
 still land after that read, which is why the park predicate reads worker `i`'s local-ready word as well as the
 shared list, the stopping flag and *its own* pinned readiness word **inside** the shared section that records
 the park and waits. The pinned word lives in the cell and the local word in its own atomic cell, so both acquire
-loads take no lock and wait on no pusher. An owner-made enqueue needs no word: its caller is the owner running a
-step, so it cannot be the parked wait this predicate protects. A foreign maker's push stores the word before it
-takes the shared cell, so this load sees the word set when the pusher's section ran first, and otherwise the
-pusher enters only after the park is recorded and broadcasts — the case split is stated once at
-`tryPushPinnedRaw` and at `signalLocalReady`. The park's exit clears the local-ready word before returning, so
-the owner's next take loop runs before the next park and a cleared word cannot strand a later append.
+loads take no lock and wait on no pusher. The pinned word reports published inbound foreign work only; the
+owner-only backlog is not in it, and a park is reached only after a pinned take found the owner FIFO and backlog
+empty (the same rule the private FIFO already had), so backlog work cannot be stranded behind a park. An
+owner-made enqueue needs no word: its caller is the owner running a step, so it cannot be the parked wait this
+predicate protects. A foreign maker's push stores the word before it takes the shared cell, so this load sees
+the word set when the pusher's section ran first, and otherwise the pusher enters only after the park is
+recorded and broadcasts — the case split is stated once at `tryPushPinnedRaw` and at `signalLocalReady`. The
+park's exit clears the local-ready word before returning, so the owner's next take loop runs before the next
+park and a cleared word cannot strand a later append.
 
 The word is resolved at the same modulo-normalized index `tryPushPinnedRaw` writes and `pinnedCell` resolves, so
 an index past the carrier count reads the word of the lane that index aliases rather than missing it entirely.
@@ -1583,14 +1634,8 @@ one registered for another lane or another executor — takes the foreign `commi
 ready and a parked carrier woken. A caller-supplied capability therefore cannot turn a direct call into a
 no-wake owner delivery; the returned admission and the one-shot arbitration are unchanged, so a caller that
 already holds the registration sees `accepted`/`refused` exactly as before. -/
-def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission := do
-  match ← LeanIn.Sched.LaneProvenance.currentLane? with
-  | some (inst, index) =>
-      if inst == c.instanceId && index == c.who.index then
-        c.commitOwnerImpl c.who id x
-      else
-        c.commitImpl c.who id x
-  | none => c.commitImpl c.who id x
+def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
+  c.commitOwnerImpl c.who id x
 
 /-- **This capability at another worker of the same executor**, or `none` when `token` names another executor.
 The comparison is `OwnerToken.same`, so a capability can only be re-pointed within the executor that minted it:
@@ -1668,9 +1713,13 @@ index, and it must name both this executor and the worker `i` whose lane this dr
 another executor at the same index is refused loudly rather than allowed to drain a lane that is not that
 executor's. Neither half is enough alone, and no OS thread id stands in for either.
 
-**The drain ends in the cell's destroy.** Once admission is closed and the pass has taken everything it can, this
-owner explicitly destroys its own cell: the queued references are released exactly once, the native queue
-resources are freed and the shell is tombstoned, so the later shell finalizer releases no further queued references; it still destroys the cell mutex and frees the shell. That is the
+**The drain ends in the cell's destroy.** Once admission is closed and the pass has taken everything it can
+(owner FIFO, owner-only foreign backlog and permitted inbound foreign work through the stop-path push), this
+owner explicitly destroys its own cell: under the submission mutex it detaches the owner queue, inbound foreign
+queue and owner-only backlog, clears readiness and depth and tombstones the shell, then releases every queued
+reference exactly once outside that mutex; the native queue resources are freed and the shell is tombstoned, so
+the later shell finalizer releases no further queued references; it still destroys the cell mutex and frees the
+shell. That is the
 owner-exit lifecycle. A carrier that never reaches this pass — a throwing start hook, an unstarted or stopped
 worker, a work item that throws out of the owner loop — leaves its cell to the external finalizer, which runs the
 same lock-protected, idempotent destroy. A caller-driven loop that does not reach this pass is likewise

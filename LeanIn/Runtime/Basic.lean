@@ -83,13 +83,13 @@ own.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
   fun it => do
-    -- This route is `BaseIO`, which has no exception channel, so `pushInject`'s typed answer is consumed here
-    -- rather than reported: a live push gets the wakes below, and a refusal appended nothing, so no delivery
-    -- exists for a wake to release. The same refusal is propagated on the producer channels beside this route:
+    -- This route is `BaseIO`, which has no exception channel, so the raw admission is consumed here rather than
+    -- reported: a live push gets the wakes below, and a refusal appended nothing, so no delivery exists for a
+    -- wake to release. The same refusal is propagated on the producer channels beside this route:
     -- `Executor.pushInjectIO` (IO) and the context's typed `resumeSharedAdmission`; neither turns this route's
     -- consumed value into a success claim.
-    match ← e.pushInject (Task.Item.sendable it) with
-    | .ok () =>
+    match ← Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val with
+    | .accepted =>
         -- A delivery from a thread that owns no queue — a stock-task completion, a `Handle.spawn`, an
         -- off-carrier resolution — must also end the I/O loop's park, because a single-carrier driver parks on
         -- the loop, not on the executor's condvar, and only this wake reaches it there. The shim fires it only
@@ -97,7 +97,7 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
         -- may instead be parked in its own loop's bounded poll, which the executor's notification does not
         -- reach, so every carrier loop is woken too.
         wakeOwnerLoops
-    | .error _ =>
+    | .refused =>
         -- Consumed, not discarded through a Unit producer: the item was refused, so it is not on the shared
         -- list and the wakes have nothing to release.
         pure ()
@@ -375,9 +375,10 @@ private def submitAwait {cap : Nat} {α : Type} (h : Handle Task.Item cap) (stop
   -- retains that waiter (and this token) until the cell settles, so an unsettled stop cell keeps it alive.
   let waiterToken ← Task.Cancel.new
   let push := sharedPush h.e
-  Task.Join.onReady child.cell (Task.Ctx.unbound waiterToken push)
+  let waiterCtx : Task.Ctx := Task.Ctx.unbound waiterToken push
+  Task.Join.onReady child.cell waiterCtx
     (fun v _ => publishSubmitted w cv v)
-  Task.Join.onReady stop.cell (Task.Ctx.unbound waiterToken push)
+  Task.Join.onReady stop.cell waiterCtx
     (fun _ _ => stopSubmitted w cv)
   let first ← w.atomicallyOnce cv
     (pred := do

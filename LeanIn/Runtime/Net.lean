@@ -656,9 +656,8 @@ inductive WakeRefusal where
 deriving Inhabited, BEq, Repr
 
 /-- The private representation of one retained wake registration: its id within its owning attachment slot, its
-observable route identity, its strict foreign-safe owner push, the closed bit under the registration's own mutex,
-and the owner-slot detach hook invoked by `close`. Private: no public eliminator reaches the closure or any owner
-state. -/
+observable route identity, its strict foreign-safe owner push, the atomic closed bit, and the owner-slot detach
+hook invoked by `close`. Private: no public eliminator reaches the closure or any owner state. -/
 private structure WakeRegImpl where
   /-- The registration's id within its owning attachment slot; a stale close never clears a newer live slot. -/
   id : Nat
@@ -670,13 +669,13 @@ private structure WakeRegImpl where
   token? : Option Sched.Executor.OwnerToken
   /-- The strict owner push: the adapter's foreign-safe admission verb, refusing without a shared fallback. -/
   pushCore : Task.Item → BaseIO Sched.Executor.PinnedAdmission
-  /-- The closed bit, under a mutex shared with the concurrent reader `isClosed`. -/
-  closed : Std.Mutex Bool
+  /-- The closed bit: `0` open, `1` closed, stored release and read acquire. -/
+  closed : AtomicUInt64
   /-- The owner-slot detach hook: clears the matching live registration id and leaves any newer one alone. -/
   onClose : Nat → IO Unit
 
 /-- The operations behind a wake registration, kept in a private spec so the public type has no public
-eliminator: no `casesOn` can reach the push closure, owner token, mutex or detach hook behind one. -/
+eliminator: no `casesOn` can reach the push closure, owner token, atomic closed word or detach hook behind one. -/
 private structure WakeRegSpec where
   /-- The value's own type. -/
   ty : Type
@@ -742,16 +741,15 @@ no monadic effect. -/
 def target (r : WakeRegistration) : LaneHandoff.WakeTarget :=
   let impl := WakeRegistration.toImpl r
   { ownerPush := some (fun it => do
-      let closed ← impl.closed.atomically do return (← get)
-      if closed then pure .refused else impl.pushCore it)
+      if (← AtomicUInt64.loadAcquire impl.closed) != 0 then pure .refused else impl.pushCore it)
     fallback := fun _ => pure () }
 
-/-- **Whether a registration has been closed or detached.** Reads the registration's own closed bit under its
-mutex; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its admission
-path, which is a separate fact from this bit.
+/-- **Whether a registration has been closed or detached.** Reads the registration's atomic closed bit with an
+acquire load; `true` after `close` and `false` before. A stopped executor or worker refuses prompts through its
+admission path, which is a separate fact from this bit.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
-def isClosed (r : @& WakeRegistration) : BaseIO Bool :=
-  (WakeRegistration.toImpl r).closed.atomically do return (← get)
+def isClosed (r : @& WakeRegistration) : BaseIO Bool := do
+  return (← AtomicUInt64.loadAcquire (WakeRegistration.toImpl r).closed) != 0
 
 /-- **Close and detach this registration, idempotently.** Sets the closed bit so future prompts through
 `target.ownerPush` report `.refused` and enqueue nothing, then clears the owning adapter's live slot only when the
@@ -760,8 +758,7 @@ Repeated calls are harmless; handoff queue state is not changed by the call itse
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def close (r : @& WakeRegistration) : IO Unit := do
   let impl := WakeRegistration.toImpl r
-  impl.closed.atomically do
-    set true
+  AtomicUInt64.storeRelease impl.closed 1
   impl.onClose impl.id
 
 end WakeRegistration
@@ -884,7 +881,7 @@ def attach (w : @& SharedWake) : IO WakeAttachResult := do
   if ← impl.stopped then
     pure (.refused .stopped)
   else
-    let closed ← Std.Mutex.new false
+    let closed ← AtomicUInt64.new 0
     let make (id : Nat) : WakeRegistration :=
       WakeRegistration.mkImpl {
         id := id
@@ -1130,7 +1127,7 @@ registration is closed or the worker is closing/stopped it returns `.refused` an
 There is no shared fallback. **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def attachWake (w : @& ExternalWorker) : IO WakeAttachResult := do
   let impl := ExternalWorker.toImpl w
-  let closed ← Std.Mutex.new false
+  let closed ← AtomicUInt64.new 0
   impl.state.atomically do
     let st ← get
     match st.phase with
@@ -1674,12 +1671,9 @@ def placeOn {α : Type} (worker : Nat) (policy : PlacementPolicy := .strict)
     ⟨fun k ctx => do
       -- One first-wins cell shared by the three settlements of this call — the close's closed item, the body's
       -- outcome and the strict arm's refusal — so exactly one of them calls `k` on any interleaving.
-      let settled ← Std.Mutex.new false
-      let claim : IO Bool := settled.atomically do
-        let done ← get
-        if done then return false
-        set true
-        return true
+      let settled ← AtomicUInt64.new 0
+      let claim : IO Bool := do
+        return (← AtomicUInt64.fetchAddRelaxed settled 1) == 0
       let resultItem (r : Except IO.Error α) : Task.Item :=
         Task.Item.ofDeferred ctx fun ctx'' => do
           if ← claim then k (.ok r) ctx'' else pure ()
@@ -1823,7 +1817,7 @@ def attachWake (pc : PinnedConn) : Pinned WakeAttachResult :=
         pure (.refused .stopped)
       else
         let impl := PinnedConn.toImpl pc
-        let closed ← monadLift (Std.Mutex.new false : IO (Std.Mutex Bool))
+        let closed ← monadLift (AtomicUInt64.new 0)
         let make (id : Nat) : WakeRegistration :=
           WakeRegistration.mkImpl {
             id := id
@@ -2189,6 +2183,233 @@ def recvWith? (pc : PinnedConn) (clock : Clock)
                 let pendingNow ← state.atomically do return (← get).pending.isSome
                 if pendingNow then waitSettled⟩
 
+/-- The result type of one plain machine-awaitable pinned receive. -/
+private abbrev RecvAsyncOutcome := Except LeanIn.Net.Error (Option ByteArray)
+
+/-- The cleanup actions taken once from an armed `PinnedConn.recvAsync`. -/
+private structure RecvAsyncCleanupRefs where
+  /-- The read seam's withdrawal action. -/
+  withdrawRead : Option (IO Unit) := none
+  /-- The operation-context cancellation token and its observer identity. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
+
+/-- The mutex-guarded arbitration state of one plain machine-awaitable pinned receive. -/
+private structure RecvAsyncArbState where
+  /-- The OS thread that is arming the receive. -/
+  armingTid : Nat := 0
+  /-- Whether the arming thread is still recording the cleanup actions and cancellation observer. -/
+  arming : Bool := true
+  /-- Whether all cleanup actions and the cancellation observer have been recorded. -/
+  armed : Bool := false
+  /-- The first non-close winner, if one has been recorded. -/
+  pending : Option RecvAsyncOutcome := none
+  /-- Whether a thread has claimed the right to clean up and commit the pending winner. -/
+  settling : Bool := false
+  /-- Whether the pending winner's cleanup and commit attempt have finished. -/
+  settled : Bool := false
+  /-- Whether the operation's single continuation has been published. -/
+  published : Bool := false
+  /-- Whether cleanup has been claimed and its recorded actions taken. -/
+  cleanupStarted : Bool := false
+  /-- Whether the recorded cleanup actions have finished. -/
+  cleanupDone : Bool := false
+  /-- The read seam's withdrawal action, once the seam returned it. -/
+  withdrawRead : Option (IO Unit) := none
+  /-- The operation-context cancellation token and its observer identity, once registered. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
+
+/-- **A plain machine-awaitable receive over a pinned connection.** One read is submitted through
+`Io.recvWithdrawable` and the result is the Option-shaped contract directly: `.ok (some bytes)` is data
+(including a short read, with no hidden retry or accumulation), `.ok none` is clean end of stream,
+`.error (.io ...)` is a raw read or loop failure, registration-ticket exhaustion, or a foreign/absent-lane
+refusal (reported before any socket submission), `.error .closed` is the connection owner's close, and
+`.error .cancelled` is the cancellation of the operation context's token. There is no Clock, no deadline, no
+timer and no per-call control.
+
+The closed settlement item is registered before the read is submitted, so no close can fire without taking
+the registration; a refused registration settles `.error .closed` inline without submitting a read. Read
+completion, owner close and context cancellation are arbitrated first-wins under one private mutex/condvar
+state. The single winner withdraws the Lean read registration exactly once, detaches the cancellation observer
+registered through `Leaf.watchCancel`, retires the stop registration on an accepted `env.commitStop`, and
+publishes once on the connection owner lane. A refused commit means the owner stop section already owns
+settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner lane; late
+read completions, late close candidates and late cancellation are inert.
+
+**Limit:** withdrawing this operation's Lean registration makes its completion inert, but a native libuv read
+request already accepted by a loop cannot be recalled; a later native completion is consumed into a discarded
+outcome.
+
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+  ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none =>
+        k (.error (.io (toString (laneRefusal "PinnedConn.recvAsync" none env.owner)))) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (.io (toString (laneRefusal "PinnedConn.recvAsync" (some lane) env.owner)))) ctx
+        else
+          let armingTid := (← IO.getTID).toNat
+          let state ← Std.Mutex.new ({ armingTid := armingTid } : RecvAsyncArbState)
+          let cv ← Std.Condvar.new
+          let cleanupAll : IO Unit := do
+            -- Never take cleanup refs while the arming thread is still recording them.
+            state.atomicallyOnce cv
+              (pred := do return (← get).armed)
+              (k := pure ())
+            let claimed : Option RecvAsyncCleanupRefs ← state.atomically do
+              let s ← get
+              if s.cleanupStarted || s.cleanupDone then
+                return none
+              else
+                set { s with cleanupStarted := true,
+                             withdrawRead := none, cancelWatch := none }
+                return some { withdrawRead := s.withdrawRead
+                              cancelWatch := s.cancelWatch }
+            match claimed with
+            | none =>
+                state.atomicallyOnce cv
+                  (pred := do return (← get).cleanupDone)
+                  (k := pure ())
+            | some refs =>
+                try
+                  let mut acts : List (IO Unit) := []
+                  match refs.withdrawRead with
+                  | some withdraw => acts := acts ++ [withdraw]
+                  | none => pure ()
+                  match refs.cancelWatch with
+                  | some (tok, id) => acts := acts ++ [Leaf.unwatchCancel tok id]
+                  | none => pure ()
+                  let failure ← IO.mkRef (none : Option IO.Error)
+                  for act in acts do
+                    try act
+                    catch e =>
+                      match ← failure.get with
+                      | none => failure.set (some e)
+                      | some _ => pure ()
+                  match ← failure.get with
+                  | some e => throw e
+                  | none => pure ()
+                finally
+                  state.atomically do
+                    set { (← get) with cleanupDone := true }
+                    cv.notifyAll
+          let publish (outcome : RecvAsyncOutcome) (ctx' : Task.Ctx) : IO Unit := do
+            let first ← state.atomically do
+              let s ← get
+              if s.published then return false
+              set { s with published := true }
+              return true
+            if first then k outcome ctx' else pure ()
+          let closedItem : Task.Item :=
+            Task.Item.ofIndexed none (fun i => do
+              cleanupAll
+              publish (.error .closed) (ctx.rebind i))
+          match ← env.onStopItem closedItem with
+          | none =>
+              k (.error .closed) ctx
+          | some stopId =>
+              let settlePending : IO Unit := do
+                let claimed? : Option RecvAsyncOutcome ← state.atomically do
+                  let s ← get
+                  match s.pending with
+                  | some outcome =>
+                      if s.armed && !s.settling && !s.settled then
+                        set { s with settling := true }
+                        return some outcome
+                      else
+                        return none
+                  | none => return none
+                match claimed? with
+                | none => pure ()
+                | some outcome =>
+                    try
+                      cleanupAll
+                      let item : Task.Item :=
+                        Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
+                      let _ ← env.commitStop stopId item
+                      pure ()
+                    finally
+                      state.atomically do
+                        set { (← get) with settled := true }
+                        cv.notifyAll
+              let waitSettled : IO Unit := do
+                let done? ← state.atomically do return (← get).settled
+                if !done? then
+                  state.atomicallyOnce cv
+                    (pred := do return (← get).settled)
+                    (k := pure ())
+              let recordReadWinner (outcome : RecvAsyncOutcome) : IO Unit := do
+                let tid := (← IO.getTID).toNat
+                let first ← state.atomically do
+                  let s ← get
+                  if s.pending.isSome then return false
+                  set { s with pending := some outcome }
+                  return true
+                if !first then return ()
+                let s ← state.atomically do return (← get)
+                if !s.armed && tid != s.armingTid then
+                  state.atomicallyOnce cv
+                    (pred := do return (← get).armed)
+                    (k := pure ())
+                if s.armed || tid != s.armingTid then
+                  settlePending
+                  waitSettled
+              let recordCancelWinner : IO Unit := do
+                let tid := (← IO.getTID).toNat
+                let first ← state.atomically do
+                  let s ← get
+                  if s.pending.isSome then return false
+                  set { s with pending := some (.error .cancelled) }
+                  return true
+                let s ← state.atomically do return (← get)
+                if !s.armed && tid == s.armingTid then
+                  -- A cancellation observed synchronously while the arming thread is still recording its
+                  -- actions: that thread settles the recorded winner before the recvAsync step returns.
+                  pure ()
+                else
+                  if !s.armed then
+                    state.atomicallyOnce cv
+                      (pred := do return (← get).armed)
+                      (k := pure ())
+                  if first then settlePending
+                  -- A cancellation observer invoked off the arming thread returns only after the winner's
+                  -- cleanup and commit attempt have completed, including when the read already claimed pending.
+                  waitSettled
+              let armFailure : Option IO.Error ←
+                try
+                  let withdraw ←
+                    Io.recvWithdrawable (PinnedConn.raw pc) size (fun r =>
+                      recordReadWinner (match r with
+                        | .ok data => .ok data
+                        | .error e => .error (.io (toString e))))
+                  state.atomically do
+                    set { (← get) with withdrawRead := some withdraw }
+                  match ← Leaf.watchCancel ctx.cancel recordCancelWinner with
+                  | some id =>
+                      state.atomically do
+                        set { (← get) with cancelWatch := some (ctx.cancel, id) }
+                  | none => pure ()
+                  pure none
+                catch e =>
+                  pure (some e)
+              state.atomically do
+                let s ← get
+                let s :=
+                  match armFailure with
+                  | some e =>
+                      if s.pending.isNone then
+                        { s with pending := some (.error (.io (toString e))) }
+                      else s
+                  | none => s
+                set { s with arming := false, armed := true }
+                cv.notifyAll
+              settlePending
+              let pendingNow ← state.atomically do return (← get).pending.isSome
+              if pendingNow then waitSettled⟩
+
 /-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
 `Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the
@@ -2349,16 +2570,10 @@ def awaitLeaf {α : Type} (pc : PinnedConn)
   Pinned.ofRun fun env => do
     PinnedConn.requireOwner pc "PinnedConn.awaitLeaf"
     ⟨fun k ctx => do
-      let done ← Std.Mutex.new false
+      let done ← AtomicUInt64.new 0
       let produced ← Std.Mutex.new (none : Option (LeafResult α))
       let firstOnly (deliver : IO Unit) : IO Unit := do
-        let first ← done.atomically do
-          let fired ← get
-          if fired then return false
-          else
-            set true
-            return true
-        if first then deliver
+        if (← AtomicUInt64.fetchAddRelaxed done 1) == 0 then deliver
       -- A stop that takes the registration while the effect is completing would otherwise deliver the closed
       -- error for an effect whose outcome is already in hand. The first completion publishes its outcome here
       -- before it commits, and the stop's closed item delivers that outcome when it finds one.

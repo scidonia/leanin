@@ -1,6 +1,6 @@
 # The public channel boundary — compile-time opacity checks
 
-`LeanIn.Task.Sync.Channel` is a bounded channel handed to callers as a value. Its representation — the queue, the closed bit, the waiter lists and the caller's bound — is private: `Channel α` is defined through a private opaque spec, so a caller cannot name `ChanState`, read `state` or `cap`, use the generated constructor, or pattern-match a channel. The module header also no longer states the single-carrier warning: the synchronisation it described is a critical section that reads the cancellation flag under that flag's own lock, as the header now says.
+`LeanIn.Task.Sync.Channel` is a bounded channel handed to callers as a value. Its representation — the queue, the closed bit, the waiter lists and the caller's bound — is private: `Channel α` is defined through a private opaque spec, so a caller cannot name `ChanState`, read `state` or `cap`, use the generated constructor, or pattern-match a channel. The module header also no longer states the single-carrier warning: the synchronisation it described is a critical section that reads the monotone atomic cancellation flag with an acquire load, as the header now says.
 
 This contract pins both promises at the boundary a downstream library sees: a module that imports only `LeanIn.Task.Sync`. It is compile-time only.
 

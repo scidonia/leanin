@@ -4,7 +4,11 @@ Measured on this machine, against the two things worth comparing against: **`Std
 
 The runtime rows are diagnostics in `LeanIn/Test/Control.lean`, reproducible with the command printed beside them (§6 lists the modes). The rows that measured the HTTP server are historical records instead: its server, its tools and the commands that drove them were removed with the HTTP layer in 0.11.0, so those rows keep their method, context and values and are not reproducible from this tree — the status note below names the sections. None of them gates anything: a check that reads elapsed time is a check that fails on a busy machine, which is why the repository's *checks* are scenarios with controls and these are measurements.
 
-The current cloud-isolated baseline is §12 (measured on `88d4b13`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-88d4b13.md`](../bench/results/campaign-88d4b13.md)); §13 records the 0.21.0 benchmark coverage expansion as a fixed-worker campaign on `b4c4a0a` and the local shared-host smoke on `2780314`; §14 records the indicative handoff and native-sync instrumentation campaign on `2e95c3a`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-2e95c3a.md`](../bench/results/campaign-2e95c3a.md), and §14.6 records the fixed-worker rerun on `0ec0edb`, with raw files [`bench/results/handoff-dispatch-0ec0edb.txt`](../bench/results/handoff-dispatch-0ec0edb.txt), [`bench/results/handoff-matrix-0ec0edb.txt`](../bench/results/handoff-matrix-0ec0edb.txt) and [`bench/results/native-sync-0ec0edb.txt`](../bench/results/native-sync-0ec0edb.txt) and provenance in [`bench/results/campaign-0ec0edb.md`](../bench/results/campaign-0ec0edb.md); and §10 and §11 keep the earlier measurements they record.
+The current cloud-isolated baseline is §12 (measured on `88d4b13`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-88d4b13.md`](../bench/results/campaign-88d4b13.md)); §13 records the 0.21.0 benchmark coverage expansion as a fixed-worker campaign on `b4c4a0a` and the local shared-host smoke on `2780314`; §14 records the indicative handoff and native-sync instrumentation campaign on `2e95c3a`, with raw records under [`bench/results/`](../bench/results/) and provenance in [`bench/results/campaign-2e95c3a.md`](../bench/results/campaign-2e95c3a.md), and §14.6 records the fixed-worker rerun on `0ec0edb`, with raw files [`bench/results/handoff-dispatch-0ec0edb.txt`](../bench/results/handoff-dispatch-0ec0edb.txt), [`bench/results/handoff-matrix-0ec0edb.txt`](../bench/results/handoff-matrix-0ec0edb.txt) and [`bench/results/native-sync-0ec0edb.txt`](../bench/results/native-sync-0ec0edb.txt) and provenance in [`bench/results/campaign-0ec0edb.md`](../bench/results/campaign-0ec0edb.md); §14.7 records the local paired public-waiter wrapper pass measured on `e9f9af5`, with raw records [`bench/results/native-sync-e9f9af5.txt`](../bench/results/native-sync-e9f9af5.txt), [`bench/results/native-sync-d881a86.txt`](../bench/results/native-sync-d881a86.txt), [`bench/results/w219-paired-e9f9af5.txt`](../bench/results/w219-paired-e9f9af5.txt), [`bench/results/w219-paired-handoff-e9f9af5.txt`](../bench/results/w219-paired-handoff-e9f9af5.txt) and [`bench/results/w219-paired-dispatch-e9f9af5.txt`](../bench/results/w219-paired-dispatch-e9f9af5.txt) and provenance in [`bench/results/campaign-e9f9af5.md`](../bench/results/campaign-e9f9af5.md); and §10 and §11 keep the earlier measurements they record.
+
+§14.9 records the fixed-worker 0.22 rerun and v0.21 baseline comparison measured on `4dd7281` and
+`0ec0edb`, with raw records under [`bench/results/`](../bench/results/) and provenance in
+[`bench/results/campaign-b222-4dd7281.md`](../bench/results/campaign-b222-4dd7281.md).
 
 ## 1. How to read these
 
@@ -2302,3 +2306,1119 @@ attribution rows, not a claimed speedup ratio or asserted threshold.
   percentiles or ratios against a bound; contract checks cover grammar, field order, knob binding,
   counts, percentile ordering and refusal classes only. No runtime timing source changed for this
   campaign (`0ec0edb` was measured as prebuilt).
+
+### 14.7 Public wake/waiter wrapper pass (local paired, measured on `e9f9af5`)
+
+This subsection records the public Lean wake/waiter wrapper reduction pass measured on code commit
+`e9f9af5c8d3a1d4276e6dfbb8d44b435d3ebe9bd` (`e9f9af5`) against base
+`d881a86cdc12686f1e4464161604eec9bcb9d1fa` (`d881a86`). Raw records are
+[`bench/results/native-sync-e9f9af5.txt`](../bench/results/native-sync-e9f9af5.txt),
+[`bench/results/native-sync-d881a86.txt`](../bench/results/native-sync-d881a86.txt),
+[`bench/results/w219-paired-e9f9af5.txt`](../bench/results/w219-paired-e9f9af5.txt),
+[`bench/results/w219-paired-handoff-e9f9af5.txt`](../bench/results/w219-paired-handoff-e9f9af5.txt),
+[`bench/results/w219-paired-dispatch-e9f9af5.txt`](../bench/results/w219-paired-dispatch-e9f9af5.txt) and
+the full tables, commands and limits are in
+[`bench/results/campaign-e9f9af5.md`](../bench/results/campaign-e9f9af5.md).
+
+**Provenance and limits stated up front.** Measured on 2026-12-17 (raw runs 17:00-17:06 UTC) on local shared
+host `guanyin`, NixOS 27.05 `20261215.0e38b80` (Axolotl), kernel `6.18.67`, AMD Ryzen 9 7950X3D 16-Core
+Processor, 32 online logical CPUs `0-31`; every raw record carries `cores=32`, `pinning=0-31`,
+`kernel=6.18.67` and `cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor`. This is a different machine from
+the fixed B219 worker `bench2-01a27fa0` of §14.6 (`0ec0edb`, 8 online CPUs), so no cross-machine ratio,
+speedup or direct comparison against the fixed-worker numbers is claimed, and no cloud worker was
+created, reused or deleted. The claimed evidence is the interleaved base-vs-head comparison on this host;
+§14.6 rows below are same-shape references only. Host load ranges were: full base native-sync `1.66-1.84 / 3.39-3.52 / 4.53-4.59`, full head
+native-sync `1.82-1.92 / 3.56-3.64 / 4.61-4.65`; paired native-sync `1.82-1.99 / 3.18-3.22 / 4.40-4.42`;
+paired handoff `1.69-3.43 / 2.66-3.05 / 3.96-4.11`; paired dispatch `4.26-4.80 / 3.27-3.40 / 4.06-4.10`.
+All selections used `--pin-cpus none`; paired runs used `iterations=200`, two repeats per arm in
+ABBA/BAAB order (four records per side per arm), and the table cells are medians of those four records
+for `p50Ns / p99Ns / p999Ns`. These are printed records, not asserted thresholds, and no automated
+benchmark cadence was added. The spike probe that motivated the retry-descriptor shape was scratch-only
+and is not production evidence.
+
+**Exact commands.** Full native-sync runs (head then base; public and C-direct alternating per selection)
+were:
+
+```bash
+M=e9f9af5c8d3a1d4276e6dfbb8d44b435d3ebe9bd
+B=d881a86cdc12686f1e4464161604eec9bcb9d1fa
+
+# Base binary: built at a d881a86 checkout before the source edits, then preserved at the scratch path.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-base-perfDispatch
+# Head binary: built at an e9f9af5 checkout after the edits landed.
+nix develop -c lake build perfDispatch
+cp .lake/build/bin/perfDispatch /tmp/w219-head-final-perfDispatch
+
+# Full native-sync runs (head then base; public and C-direct alternating per selection)
+for mode in async cps; do
+  bash bench/dispatch.sh --scenario native-sync --mode "$mode" --native-path public,c-direct \
+    --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 \
+    --iterations 200 --repeats 1 --pin-cpus none --commit "$M" >> bench/results/native-sync-e9f9af5.txt
+  bash bench/dispatch.sh --scenario native-sync --mode "$mode" --native-path public,c-direct \
+    --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 \
+    --iterations 200 --repeats 1 --pin-cpus none --binary /tmp/w219-base-perfDispatch --commit "$B" \
+    >> bench/results/native-sync-d881a86.txt
+done
+```
+
+Paired native-sync rows invoked the two built `perfDispatch` binaries alternately for each arm and repeat:
+`$bin --scenario native-sync --mode $mode --family $fam --case $case --waiters $w --iterations 200
+--repeat $rep --commit $sha`; `$bin` was the base `perfDispatch` binary built from `d881a86` (the
+`--binary` path created in the command above) or the head `perfDispatch` binary built from `e9f9af5`,
+with modes `async,cps`, families
+`channel,mutex,semaphore`, cases `parked,cancel,close` (channel also `close`) and `contention` at waiters 8,
+and waiters `1,8`. Paired dispatch/lifecycle rows used the same alternation with `dispatch --variant
+inline|shared|mailbox --outcome-cell join` and `--variant inline --outcome-cell cell`, plus `lifecycle-join`,
+`lifecycle-rawcell`, `lifecycle-outcome` and `lifecycle-spawn-cancel` at `workers=2 streams=4`. Paired
+handoff rows used the same alternation with the selected `handoff-dispatch` and `handoff-matrix` arms and
+tails listed in the sidecar; the driver built the C-direct helper from the unchanged
+`tests/lane-benchmark/native-sync-direct.lean`. Targeted attribution ran `valgrind --tool=callgrind
+--separate-threads=yes` on the selected carrier thread for 20 iterations of `cps parked` with 8 waiters
+(channel, and mutex for the semaphore/mutex slice) on both binaries.
+
+**Observed paired native-sync results (public path).** Each cell is the median of four interleaved records
+per side (`p50Ns / p99Ns / p999Ns`); the last column is head p50 divided by base p50.
+
+| mode | family | case | waiters | base p50 / p99 / p999 (ns) | head p50 / p99 / p999 (ns) | head/base p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| async | channel | parked | 1 | 4809 / 10249 / 29120 | 4448 / 8952 / 23489 | 0.93 |
+| async | channel | parked | 8 | 44459 / 60755 / 86670 | 34816 / 55250 / 66221 | 0.78 |
+| async | channel | close | 8 | 20077 / 31655 / 43623 | 16727 / 28819 / 39239 | 0.83 |
+| async | channel | cancel | 8 | 38433 / 76060 / 131260 | 38182 / 54228 / 107730 | 0.99 |
+| async | mutex | parked | 8 | 19852 / 35327 / 51738 | 16522 / 27762 / 43122 | 0.83 |
+| async | semaphore | parked | 8 | 19943 / 25829 / 46995 | 17077 / 26085 / 40462 | 0.86 |
+| cps | channel | parked | 1 | 5581 / 8891 / 21796 | 4764 / 9829 / 21185 | 0.85 |
+| cps | channel | parked | 8 | 157004 / 201052 / 246739 | 114438 / 168055 / 197736 | 0.73 |
+| cps | channel | close | 1 | 4413 / 9488 / 24522 | 4043 / 8461 / 18195 | 0.92 |
+| cps | channel | close | 8 | 21095 / 32547 / 56823 | 18285 / 24942 / 43708 | 0.87 |
+| cps | channel | cancel | 8 | 40683 / 70659 / 95341 | 38062 / 57820 / 86820 | 0.94 |
+| cps | mutex | parked | 8 | 20594 / 34555 / 50872 | 17218 / 32702 / 41133 | 0.84 |
+| cps | semaphore | parked | 8 | 19702 / 31585 / 47550 | 16882 / 27412 / 45692 | 0.86 |
+| cps | semaphore | cancel | 8 | 39595 / 77057 / 115424 | 35533 / 53797 / 101783 | 0.90 |
+
+The full 34-arm table (including waiters 2, contention and the remaining cancel rows) is in the sidecar.
+The parked/cancel/close rows show reductions in both modes, strongest on the channel parked path (p50
+157.0 to 114.4 us, p99 201.1 to 168.1 us, p999 246.7 to 197.7 us at 8 waiters) and about 7-19% on the
+other parked/cancel/close rows. `contention` rows have sub-microsecond medians and mixed sign changes;
+they are recorded without a reduction claim. The paired dispatch table (sidecar) shows inline-join
+dispatch `842 / 4633 / 9443` to `596 / 4734 / 6978`, mailbox-join dispatch
+`72042 / 1103467 / 4525089` to `58596 / 203607 / 3477874`, and `lifecycle-rawcell`
+`16752 / 29346 / 39551` to `10545 / 21952 / 34515`; shared-join, outcome-cell, lifecycle-join/outcome
+and spawn-cancel are flat within local noise under that run's higher load. The paired handoff table
+(sidecar) has mixed signs and run-to-run variance as large as the differences (load `1.69-3.43` within
+the file; two of 264 invocations produced no record and reran clean individually), so no handoff
+reduction claim is made.
+
+**Same-shape reference to the B219 fixed-worker arms (no cross-machine ratio).** The §14.6 rows were
+measured on `bench2-01a27fa0` with 8 CPUs on `0ec0edb` (`nsPerOp / p50Ns / p99Ns / p999Ns`); the local
+columns are this campaign's paired medians on `guanyin` with 32 CPUs on `e9f9af5`. They are different
+machines and loads, so no ratio between the columns is claimed; the local paired base-to-head columns
+above carry the reduction claim.
+
+| arm (cps unless noted) | B219 fixed-worker `0ec0edb` | local paired base `d881a86` | local paired head `e9f9af5` |
+| --- | --- | --- | --- |
+| channel parked 8 | 261037 / 215077 / 267397 / 275279 | 157004 / 201052 / 246739 | 114438 / 168055 / 197736 |
+| channel close 8 | 73180 / 31478 / 46120 / 55104 | 21095 / 32547 / 56823 | 18285 / 24942 / 43708 |
+| channel cancel 8 | 111901 / 56606 / 66120 / 125821 | 40683 / 70659 / 95341 | 38062 / 57820 / 86820 |
+| mutex parked 8 | 65601 / 28624 / 46471 / 53611 | 20594 / 34555 / 50872 | 17218 / 32702 / 41133 |
+| semaphore parked 8 | 65508 / 28473 / 36907 / 55525 | 19702 / 31585 / 47550 | 16882 / 27412 / 45692 |
+| async channel parked 8 | 95788 / 59821 / 75084 / 120724 | 44459 / 60755 / 86670 | 34816 / 55250 / 66221 |
+
+**Public versus C-direct attribution.** Full runs include both paths with the same selections. Selected
+rows (`p50Ns / p99Ns / p999Ns`, single repeat, not paired) were: async channel parked 8 public
+`45497 / 70895 / 77778` base to `36560 / 54654 / 94169` head, C-direct `461 / 541 / 1021` to
+`561 / 791 / 1363`; cps channel parked 8 public `154234 / 197796 / 210851` to
+`127463 / 218907 / 229647`, C-direct `451 / 601 / 1102` to `500 / 642 / 3677`; cps channel close 8
+public `20589 / 27102 / 44284` to `17574 / 22603 / 36109`, C-direct `642 / 771 / 1222` to
+`461 / 922 / 5460`; cps mutex parked 8 public `19187 / 25789 / 39445` to `16141 / 22684 / 33925`,
+C-direct `471 / 762 / 5851` to `481 / 661 / 1493`; cps semaphore parked 8 public
+`20129 / 38443 / 54444` to `16051 / 29306 / 48763`, C-direct `461 / 531 / 1533` to
+`451 / 841 / 1393`. C-direct is the standalone helper calling the native core with bare wait nodes; it
+measures a different scope (no Lean wrapper, task settlement, carrier choreography or harness) and is
+not a speedup claim. The public wrapper remains tens to hundreds of times above that bare-node scope.
+
+**Targeted callgrind attribution.** `valgrind --tool=callgrind --separate-threads=yes` on the selected
+carrier thread, 20 iterations of `cps parked` with 8 waiters, user-space instruction counts (`Ir`) only;
+main-thread Lean initialization (about 168M Ir) is excluded and these are not wall-time measurements.
+
+| arm | base carrier Ir | head carrier Ir | head/base | attribution |
+| --- | --- | --- | --- | --- |
+| cps channel parked 8 | 32,480,261 | 25,455,717 | 0.78 | `Join.resolveFirst?` inclusive 8.07M (24.85%) to 0.26M (1.00%); `Join.deliver` 5.79M to 0.14M; `wakeAll` 8.93M to 6.02M; `commitSettlement` 5.34M to 4.84M; `LaneProvenance.currentLane?` 1.89M to 1.45M |
+| cps mutex parked 8 | 11,200,743 | 9,416,181 | 0.84 | `Join.resolveFirst?` inclusive 1.18M to 0.26M; `Join.deliver` 5.33M to 0.14M; `settleCompleted` 713K to 645K |
+
+On the head channel file the top user-space Ir symbols remain allocation/reference-counting and marking
+(`lean_mark_mt` 15.60%, `lean_dec_ref_cold` 14.47%, `mi_free` 7.33%, `lean_alloc_small_object_core`
+4.47%, `lean_apply_1` 3.98%), and `LaneProvenance.currentLane?` plus its mutex remain about 6.3% of
+instructions on the attributed lane. Callgrind counts user-space instructions on one selected thread and
+20 rounds, includes the `perfDispatch` harness gates and handle joins, excludes kernel/futex time and
+Lean initialization, and is attribution evidence only; `perf` is not available on this host.
+
+**Decision and limits.** Keep the wrapper reductions for the parked/cancel/close sync paths and the
+inline-join/mailbox-join dispatch and `lifecycle-rawcell` shapes; reject any reduction claim for
+contention, handoff-dispatch/matrix and the flat lifecycle/spawn-cancel rows, which are noise-dominated
+on this shared host. Raw paired records are kept as produced, including the two missing external spsc
+drain invocations (3/3 rows in that arm); their transient cause was not isolated. §14.6 remains the
+fixed-worker record measured on `0ec0edb` and is not rewritten. A same-shape fixed-worker rerun would
+need a separately authorized cloud worker; none was created or deleted for this pass.
+
+### 14.8 Direct-machine fast-path evaluation (local paired, measured on d4669d0)
+
+This subsection records the direct-machine fast-path benchmark evaluation measured on code commit
+`d4669d05275809efdb96e38eef7d73c814df4b8f` (`d4669d0`) on 2026-12-17. Raw records are
+[`bench/results/machine-fastpath-d4669d0.txt`](../bench/results/machine-fastpath-d4669d0.txt), the
+campaign sidecar is [`bench/results/campaign-d4669d0.md`](../bench/results/campaign-d4669d0.md), and
+the design and evaluation chapter is
+[`docs/design/14-direct-machine-fast-path.md`](../design/14-direct-machine-fast-path.md).
+
+**Provenance and limits stated up front.** Measured on local host `guanyin`, NixOS 27.05, kernel
+`6.18.67`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs; `--pin-cpus none`. The 60
+raw records carry `cores=32`, `pinning=0-31`, `kernel=6.18.67`,
+`cpuPlatform=AMD Ryzen 9 7950X3D 16-Core Processor`, and load range
+`2.92-3.00 / 3.93-3.98 / 4.62-4.64` (1/5/15-minute, `loadBefore`/`loadAfter` equal in each record).
+No cloud worker was created, reused or deleted. The scenario is
+`perfDispatch --scenario machine-fastpath` with one single-carrier executor, `iterations=1000`,
+`repeats=1`, and operators `spawn`, `select`, `channel`, `timer` in modes `async` (current compiled
+lowering), `cps` (`EAsync`/awaitable baseline) and `direct` (candidate prototype). Each operation is
+sampled between raw `OpSampler.beginOp`/`endOp` clock reads; `p50Ns`/`p99Ns`/`p999Ns` are
+nearest-rank percentiles within each 1000-sample invocation, then medians across the 5 interleaved
+cycles.
+
+The record was produced by this 5-cycle interleaved loop:
+
+```bash
+M=d4669d05275809efdb96e38eef7d73c814df4b8f
+out=bench/results/machine-fastpath-d4669d0.txt
+: > "$out"
+for op in spawn select channel timer; do
+  for cycle in 1 2 3 4 5; do
+    if (( cycle % 2 == 1 )); then modes=(async cps direct); else modes=(direct cps async); fi
+    for mode in "${modes[@]}"; do
+      bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" \
+        --iterations 1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch \
+        --commit "$M" >> "$out"
+    done
+  done
+done
+```
+
+The scenario shapes and fallbacks are those recorded in `bench/PROTOCOL.md`: `spawn` joins a child
+returning `i + 1` (compiled `async def` with `RawCell.await`, `Task.Async.spawn`/`await`, and compiled
+`spawnAwait` direct continuation in `async`/`cps`/`direct`); `channel` performs capacity-one
+send/recv round trips (compiled `awaitOp`, `Task.Sync.Channel` steps, and hand-written public
+`Channel.trySend`/`tryRecv` ready path with send/recv fallback); `select` selects over two
+pre-resolved `Task.Join` cells holding 1 and 2 plus an unreached harness timer arm
+(`awaitOp` of `Runtime.select`, `Task.EAsync` `Runtime.select`, and hand-written ready-first
+`Task.Join.value?` check with `Runtime.select` fallback); `timer` performs N sequential 1 ms virtual
+waits on `Runtime.HarnessClock` under `Runtime.runVirtual` and verifies the clock advanced
+`N * 1_000_000` ns with no pending timer (compiled `Io.sleepRaw`, `Runtime.Time.sleep`, and a
+hand-written `clock.schedule` loop reusing one `Task.Cancel` per invocation).
+
+**Observed medians (median of 5 interleaved cycles, ns).** Each row gives `nsPerOp / p50 / p99 / p999`
+in nanoseconds; every row is measured on `d4669d0`.
+
+| operator | mode | nsPerOp (ns) | p50 (ns) | p99 (ns) | p999 (ns) | measured on |
+| --- | --- | --- | --- | --- | --- | --- |
+| spawn | async | 2769 | 1393 | 2134 | 14418 | `d4669d0` |
+| spawn | cps | 5150 | 3606 | 8406 | 27983 | `d4669d0` |
+| spawn | direct | 2266 | 1102 | 1834 | 6813 | `d4669d0` |
+| select | async | 1798 | 1092 | 4248 | 10109 | `d4669d0` |
+| select | cps | 2033 | 962 | 3266 | 6171 | `d4669d0` |
+| select | direct | 517 | 40 | 130 | 221 | `d4669d0` |
+| channel | async | 1470 | 511 | 3947 | 6773 | `d4669d0` |
+| channel | cps | 1385 | 231 | 2254 | 3807 | `d4669d0` |
+| channel | direct | 557 | 80 | 151 | 531 | `d4669d0` |
+| timer | async | 2591 | 1823 | 2876 | 16582 | `d4669d0` |
+| timer | cps | 2645 | 1994 | 3056 | 7364 | `d4669d0` |
+| timer | direct | 2166 | 1654 | 2585 | 6071 | `d4669d0` |
+
+**Observation and attribution (measured on `d4669d0`).** On `d4669d0`, direct `spawn` p50 is 1102 ns
+against compiled `async` 1393 ns (`nsPerOp` 2266 vs 2769); the direct `spawnAwait` shape removes the
+`RawCell`/waiter mutex, and the gain is modest because child start/wake still dominate (`cps` p50
+3606 ns). Direct `channel` ready-path p50 is 80 ns against `async` 511 ns (wall `nsPerOp` 557 vs 1470
+ns; `cps` p50 231 ns); the direct try path removes the `awaitOp` `Task.Cancel`/synthetic `Task.Ctx`
+and `Task.Async` step on each ready send/recv, and per-invocation p50/p99 exclude first-use ring
+allocation and outliers. Direct `select` ready-first p50 is 40 ns against `async` 1092 ns (`cps` p50
+962 ns); it removes the result `Task.Join`, state mutex, `Cancel.watch` and per-arm cancel tokens,
+with two `Task.Join.value?` reads on already-resolved cells. Direct `timer` p50 is 1654 ns against
+`async` 1823 ns (`cps` p50 1994 ns; `nsPerOp` 2166 vs 2591); one reused `Task.Cancel` per invocation
+versus one per wait gives a modest gain because the virtual clock/driver dominates. The `cps` rows
+are 3606 ns (`spawn`), 962 ns (`select`), 231 ns (`channel`) and 1994 ns (`timer`) p50 on `d4669d0`.
+Raw samples include first-use allocation and scheduling outliers, visible in the p999 and `nsPerOp`
+columns (for example direct `select` p999 221 ns against p50 40 ns measured on `d4669d0`). The
+direct prototypes use public API only, omit compiler state-machine dispatch and native waiter
+integration, and their channel/select arms measure only the ready fast path; fallbacks keep the
+current path, and parked/cancellation paths were not measured in this arm.
+
+**Go/no-go and recommendation (measured on `d4669d0`).** Criterion: GO for an operator when the
+direct candidate shows a consistent ≥20% p50 reduction over the current compiled path across the
+interleaved medians without adding a new public surface or moving scheduler/cancellation policy out
+of Lean; NO-GO for standalone where the difference is within about 10% or noise. On `d4669d0`,
+`spawn` (1393 → 1102 ns p50, about 20.9%), `channel` (511 → 80 ns) and `select` (1092 → 40 ns) meet
+the criterion and `timer` (1823 → 1654 ns, about 9%) does not. The decision is **GO for a narrowed
+#185 follow-up**: select ready-first direct lowering; an in-step ready channel/mutex/semaphore path
+with a direct continuation; and collapsing single-use spawn+join to the existing `spawnAwait` direct
+continuation. **NO-GO for standalone timer-only lowering** (absorb a shared-token timer arm only
+inside the select form). Direct parked channel/sync/select waiter integration — a machine waiter
+descriptor on the native sync core — is deferred to the #188 machine-entry substrate work or a
+focused follow-up, not a separate public surface. Do not port the lowering to Sealean/zigolean or
+move scheduler, cancellation or route policy into native code; CPS stays the reference semantics.
+#185 owns the compiler lowering in the existing machine forms, while #188 owns the native
+waiter/route integration needed to park a machine continuation without a `Task.Async`/`Join` outcome
+cell.
+
+**Limits of this campaign.** Single carrier on local host `guanyin`; no cross-machine ratio or
+fixed-worker claim against §14.6 (`0ec0edb`) or §14.7 (`e9f9af5`), and no cloud worker was created,
+reused or deleted. The direct prototypes are hand-written public-API shapes, not the compiled
+candidate, and their channel/select arms are ready-path-only; parked/cancellation paths and fallbacks
+were not measured. The timer arm is on `Runtime.HarnessClock`/`Runtime.runVirtual`; no live timer
+wait is measured. Sampling uses raw `beginOp`/`endOp` clock reads and list append per operation, which
+is reported beside `nsPerOp` and not separated from it. No `perfstat` counters or callgrind profile
+were collected, and kernel/futex time is not separated. Timing values are printed records, never
+asserted thresholds; no automated benchmark cadence was added. §14.6 and §14.7 remain the
+fixed-worker and local paired parked/cancel/close public-versus-C-direct records and are cited, not
+rewritten.
+
+### 14.9 Fixed-worker 0.22 rerun and v0.21 baseline comparison (measured on 4dd7281 and 0ec0edb)
+
+This subsection records the fixed-worker paired rerun of the handoff-dispatch, handoff-matrix,
+native-sync, machine-fastpath and pinnedPrivateBench measurements on 0.22 head
+`4dd72814632a7da5ac50fe2e0bf93ab411ca4091` (`4dd7281`) and v0.21 baseline
+`0ec0edbd2dc7423331813827f5e03fbebed9c181` (`0ec0edb`). Raw records are
+[`b222-handoff-dispatch-4dd7281.txt`](../bench/results/b222-handoff-dispatch-4dd7281.txt),
+[`b222-handoff-dispatch-0ec0edb.txt`](../bench/results/b222-handoff-dispatch-0ec0edb.txt),
+[`b222-handoff-matrix-4dd7281.txt`](../bench/results/b222-handoff-matrix-4dd7281.txt),
+[`b222-handoff-matrix-0ec0edb.txt`](../bench/results/b222-handoff-matrix-0ec0edb.txt),
+[`b222-native-sync-4dd7281.txt`](../bench/results/b222-native-sync-4dd7281.txt),
+[`b222-native-sync-0ec0edb.txt`](../bench/results/b222-native-sync-0ec0edb.txt),
+[`b222-machine-fastpath-4dd7281.txt`](../bench/results/b222-machine-fastpath-4dd7281.txt) and
+[`b222-pinned-private-bench-4dd7281.txt`](../bench/results/b222-pinned-private-bench-4dd7281.txt);
+the full provenance, setup notes, exact commands, coverage, skip notes, load ranges, full
+per-selection paired tables (140 handoff-dispatch keys, 267 handoff-matrix keys and 60 native-sync
+rows covering 120 paths), hang evidence and limits are in
+[`campaign-b222-4dd7281.md`](../bench/results/campaign-b222-4dd7281.md), which also carries the exact
+bounded rerun command for the handoff-matrix hang. Record grammar, optional-field
+orders, applicability matrices, driver options and attribution limits are in
+[`bench/PROTOCOL.md`](../bench/PROTOCOL.md). This docs-only update does not change the measured code
+commits `4dd7281` or `0ec0edb`.
+
+**Provenance and limits stated up front.** Measured on 2026-12-17 (preflight `date -u`
+`2026-12-17T20:32:26Z`, postflight `2026-12-17T20:42:22Z`; machine-fastpath loop
+`20:41:42Z`-`20:41:44Z`; pinned invocation `20:41:52Z`-`20:42:13Z`) on fixed cloud worker
+`bench3-01a27fa0` in zone `europe-west4-a`, GCE machine shape `n4d-standard-8` (8 vCPU / 32 GB),
+AMD EPYC 9B45, kernel `6.18.64`, NixOS 26.05 (Yarara), 8 online CPUs `0-7` (`nproc` = 8). Every
+invocation used `--pin-cpus none`; every raw record carries `cores=8`, `pinning=0-7`,
+`kernel=6.18.64` and `cpuPlatform=AMD EPYC 9B45`. The head tree `~/b222` was on branch `dag/0.22` at
+`4dd72814632a7da5ac50fe2e0bf93ab411ca4091` and the base tree `~/b222-base` was detached at
+`0ec0edbd2dc7423331813827f5e03fbebed9c181`, with `git status --porcelain` empty before and after the
+campaign; every raw `bench` record names its side's commit, while the pinnedPrivateBench
+`pplmeasure` lines carry no commit field and were measured on `4dd7281`. Host load at
+preflight/postflight was `0.16/0.38/0.29` before and `0.74/0.56/0.39` after. Recorded load ranges
+(1/5/15-minute) across the listable raw files were: handoff-dispatch
+`0.14-0.62 / 0.34-0.43 / 0.28-0.31`, handoff-matrix
+`0.01-1.29 / 0.21-0.61 / 0.26-0.38` (`4dd7281` `0.01-0.75 / 0.21-0.47 / 0.26-0.32`, `0ec0edb`
+`0.26-1.29 / 0.26-0.61 / 0.28-0.38`), native-sync `1.12-1.30 / 0.47-0.60 / 0.35-0.40` (`4dd7281`
+`1.12-1.28 / 0.47-0.60 / 0.35-0.40`, `0ec0edb` `1.13-1.30 / 0.54-0.56 / 0.37-0.38`) and
+machine-fastpath `1.18-1.32 / 0.59-0.63 / 0.39-0.41` (all measured on `4dd7281`); pinnedPrivateBench
+recorded no load fields and its sidecar capture was `1.22/0.62/0.41` before and `0.87/0.58/0.40`
+after. `perf` is absent on the worker and `/proc/sys/kernel/perf_event_paranoid=2`; `--perf-stat` was
+not used, so no perfstat counters or `perf record` profiles back these rows and no perfstat or
+profiling claim is made. No separate-host echo measurement was run, so no separate-host echo claim is
+made. §14.6 remains the fixed `bench2-01a27fa0` worker record on `0ec0edb`, not local guanyin. The
+local guanyin records are §14.1-§14.5 (measured on `2e95c3a`), §14.7 (W219, `e9f9af5`) and §14.8
+(S220, `d4669d0`), plus the P125 local pinned-lane measurement record in
+`tests/pinned-lane-contract.md`; they remain local/indicative and are not rewritten or given
+cross-machine ratios. Those local records and the B219 `bench2-01a27fa0` §14.6 rows are different
+machines and records from `bench3-01a27fa0`, so no cross-machine ratio, speedup or direct comparison
+is claimed against them. Timing rows below are
+printed and paired evidence, never asserted thresholds, and no ratio or speedup is claimed across
+invocations or between public and C-direct attribution columns. No automated benchmark cadence was
+added, and the existing disposable fixed worker was not created, stopped or deleted by this campaign.
+
+**Setup notes and source-level reliability observation (no tracked source change).** The ignored
+untracked binaries `~/b222/.lake/build/bin/perfDispatch`, `~/b222-base/.lake/build/bin/perfDispatch`
+and `~/b222/.lake/build/bin/pinnedPrivateBench` were patched in place with
+`nix develop -c patchelf --set-interpreter /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`
+because `/lib64/ld-linux-x86-64.so.2` is `stub-ld` on this NixOS worker; `.lake/` is gitignored, so no
+tracked source, driver or test changed and both trees stayed clean. For native-sync C-direct rows,
+`bench/dispatch.sh` builds the helper fresh in a temporary directory on each invocation; every
+native-sync invocation ran inside an unprivileged `unshare -rm` namespace with only that resolved
+glibc loader bind-mounted over `/lib64/ld-linux-x86-64.so.2`. Base revision `0ec0edb` has no
+`machine-fastpath` scenario and its prepared binary set contained only `perfDispatch`, so
+machine-fastpath and pinnedPrivateBench are head-only on `4dd7281`; the `pinnedPrivateBench --measure`
+run used the head build against its in-process base-replica reference, not a whole-revision base
+binary. During the head handoff-matrix group-1 second ABBA cycle on `4dd7281`, one invocation hung on
+`route=shared-to-pinned`, `handoff=spsc`, `workers=4`, `streams=4`, `capacity=64`, `burst=8`,
+`contention=0`, `tail=none` (12 threads in `futex_do_wait`/`do_epoll_wait`/`hrtimer_nanosleep`, 2 s
+CPU and 0.6% CPU at the 5:32 capture, load 0.01-0.04); the same head group-1 first cycle and both base
+cycles completed normally. The hung process was terminated, and the 379-line partial stream and
+process evidence were preserved outside the repository at
+`~/b222-results/evidence/b222-handoff-matrix-4dd7281-partial-379.txt` and
+`~/b222-results/evidence/hang-evidence.txt`; the 123 partial records from that cycle were discarded
+from the committed stream. This hang is tracked in issue #229, its root cause is not yet isolated,
+and no reliability claim is made for the hung selection (`shared-to-pinned` / handoff `spsc`,
+`workers=4`, `streams=4`, `capacity=64`, `burst=8`, `contention=0`, `tail=none`). The exact head
+group-1 command was rerun once under `timeout --signal=TERM --kill-after=30s 600` (exact command in
+the sidecar), exiting `0` with 256 records and the same selection-key set as cycle 1; the committed
+head stream is 256 (cycle 1) + 256 (retry) + 38 (group 2) = 550. The hang is a source-level
+reliability observation on `4dd7281`, not a benchmark record.
+
+**Exact commands.** For every command group below the side order was head, base, base, head (ABBA);
+head ran from `~/b222` with `--commit 4dd72814632a7da5ac50fe2e0bf93ab411ca4091`, base from
+`~/b222-base` with `--commit 0ec0edbd2dc7423331813827f5e03fbebed9c181`, stdout appended to the matching
+raw file and stderr to a separate file under `~/b222-results/`. `$SHA` is the side's full commit;
+`$repo` is that side's repository root. No invocation passed `--perf-stat`.
+
+```bash
+HEAD=4dd72814632a7da5ac50fe2e0bf93ab411ca4091
+BASE=0ec0edbd2dc7423331813827f5e03fbebed9c181
+
+# handoff-dispatch groups 1-6
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm spsc,mpsc,channel,home --lane-path public --wake scheduler --capacity 1,8,64,256 --burst 1 --workers 1 --streams 1 --tail none --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm spsc,mpsc,channel,home --lane-path public --wake scheduler --capacity 64 --burst 1,8 --workers 1,2,4 --streams 1,4,16 --tail none --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm all --lane-path public --wake all --capacity 8 --burst 1 --workers 2 --streams 4 --tail none --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm all --lane-path public --wake scheduler --capacity 8 --burst 8 --workers 2 --streams 4 --tail none,close,drain,cancel --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm spsc,mpsc,channel --lane-path public --wake external --capacity 8 --burst 8 --workers 2 --streams 4 --tail none,close,drain,cancel --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-dispatch --mode cps --arm spsc,mpsc,channel --lane-path ffi --capacity 1,8,64,256 --burst 1,8 --tail none --iterations 1000 --repeats 1 --pin-cpus none --commit "$SHA"
+
+# handoff-matrix groups 1-2
+bash bench/dispatch.sh --scenario handoff-matrix --mode cps --route pinned-to-shared,shared-to-pinned,external --handoff all --capacity 8,64 --burst 1,8 --workers 2,4 --streams 1,4 --contention off,on --tail none --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+bash bench/dispatch.sh --scenario handoff-matrix --mode cps --route pinned-to-shared,shared-to-pinned,external --handoff all --capacity 8 --burst 1 --workers 2 --streams 1 --contention off --tail none,close,drain,cancel --iterations 200 --repeats 1 --pin-cpus none --commit "$SHA"
+
+# native-sync async/cps, each invocation inside the unshare loader-bind wrapper
+for mode in async cps; do
+  unshare -rm bash -c '
+    set -e
+    mount --bind /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
+    cd "$2"; shift 2; bash bench/dispatch.sh "$@"
+  ' bash "$LOADER" "$repo" --scenario native-sync --mode "$mode" --native-path public,c-direct --family channel,mutex,semaphore --case contention,parked,cancel,close --waiters 1,2,8 --iterations 200 --repeats 1 --pin-cpus none --commit "$sha"
+done
+
+# head-only machine-fastpath loop, from ~/b222
+M=4dd72814632a7da5ac50fe2e0bf93ab411ca4091
+for op in spawn select channel timer; do
+  for cycle in 1 2 3 4 5; do
+    if (( cycle % 2 == 1 )); then modes=(async cps direct); else modes=(direct cps async); fi
+    for mode in "${modes[@]}"; do
+      bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" \
+        --iterations 1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch \
+        --commit "$M" >> ~/b222-results/b222-machine-fastpath-4dd7281.txt
+    done
+  done
+done
+
+# head-only pinnedPrivateBench direct invocation, from ~/b222
+LD_LIBRARY_PATH="$PWD/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  .lake/build/bin/pinnedPrivateBench --measure \
+  > ~/b222-results/b222-pinned-private-bench-4dd7281.txt 2> ~/b222-results/b222-pinned-private-bench-4dd7281.err
+```
+
+**Paired comparison method.** Each table row is one exact selection key; for each side the reported
+`min nsPerOp / p50 / p99 / p999` is the minimum of that integer field over all records for that key in
+that side's raw stream. Distinct keys have two readings per side (two ABBA rounds); 4 handoff-dispatch
+keys and 8 handoff-matrix keys selected by overlapping command groups have four readings per side.
+Base and head selection-key multisets and order are identical in all three paired scenarios, and
+every record's percentiles satisfy `p50Ns <= p99Ns <= p999Ns`. Values are per-side minima of printed
+records, not ratios and not asserted thresholds; no ratio column is used. Full per-selection tables
+are in the sidecar; the tables below show matched selections and full native-sync rows.
+
+**Observed handoff-dispatch paired results (`b222-handoff-dispatch-0ec0edb.txt` vs
+`b222-handoff-dispatch-4dd7281.txt`).** All cells are per-side minima in `nsPerOp / p50 / p99 / p999`
+nanoseconds; each column names its measured commit. Settings in the first table are
+`workers/streams/capacity/burst` with `tail=none`.
+
+| path / wakeMode / arm | settings (workers/streams/capacity/burst) | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- |
+| ffi/none/channel | 1/1/1/1 | 219 / 161 / 171 / 481 | 216 / 161 / 171 / 471 |
+| ffi/none/mpsc | 1/1/64/1 | 251 / 200 / 231 / 501 | 261 / 200 / 240 / 4217 |
+| ffi/none/spsc | 1/1/1/1 | 142 / 80 / 101 / 270 | 138 / 80 / 100 / 320 |
+| public/external/channel | 2/4/8/1 | 4904 / 16675 / 35874 / 47772 | 4468 / 14292 / 32760 / 43005 |
+| public/external/mpsc | 2/4/8/1 | 9336 / 33852 / 64097 / 70737 | 9210 / 34302 / 63106 / 72560 |
+| public/external/spsc | 2/4/8/1 | 8931 / 30005 / 77658 / 114163 | 9025 / 29915 / 61012 / 117578 |
+| public/native-poll/channel | 2/4/8/1 | 7891 / 18338 / 58729 / 62384 | 7253 / 16185 / 168005 / 174234 |
+| public/native-poll/mpsc | 2/4/8/1 | 9960 / 35224 / 64108 / 71108 | 9998 / 35364 / 76646 / 94553 |
+| public/native-poll/spsc | 2/4/8/1 | 7348 / 22975 / 54542 / 89927 | 6981 / 22114 / 58479 / 117829 |
+| public/scheduler/channel | 4/4/64/8 | 6953 / 23526 / 54372 / 58229 | 6777 / 22444 / 57177 / 59731 |
+| public/scheduler/home | 2/4/8/1 | 14723 / 55294 / 80983 / 84428 | 13762 / 25899 / 695866 / 1387295 |
+| public/scheduler/mpsc | 4/4/64/8 | 8477 / 28023 / 59670 / 80332 | 9017 / 27102 / 63336 / 114563 |
+| public/scheduler/spsc | 4/4/64/1 | 5170 / 16775 / 45158 / 68644 | 6071 / 18738 / 43436 / 57367 |
+
+**`spsc`, public `scheduler`, capacity sweep (`workers=1, streams=1, burst=1, tail=none`), paired
+minima (`0ec0edb` vs `4dd7281`).**
+
+| capacity | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- |
+| 1 | 10735 / 9675 / 15744 / 36265 | 10478 / 9405 / 19369 / 36486 |
+| 8 | 10694 / 9635 / 17397 / 36625 | 10407 / 9314 / 18108 / 36886 |
+| 64 | 10846 / 9775 / 16234 / 37667 | 10536 / 9364 / 16856 / 36755 |
+| 256 | 10985 / 9785 / 16775 / 38328 | 10316 / 9264 / 14983 / 34572 |
+
+**`external` wake tails (`capacity=8, burst=8, workers=2, streams=4`), paired minima (`0ec0edb` vs
+`4dd7281`).**
+
+| arm | tail | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- |
+| channel | none | 6857 / 23556 / 43356 / 49986 | 5546 / 19019 / 34152 / 44818 |
+| channel | close | 26001 / 7221 / 18348 / 22284 | 25835 / 7612 / 21763 / 25128 |
+| channel | drain | 12478 / 37877 / 146132 / 342330 | 12022 / 37187 / 54723 / 392405 |
+| mpsc | none | 10991 / 40722 / 60391 / 69696 | 11016 / 39771 / 115835 / 128706 |
+| mpsc | close | 24179 / 5458 / 18548 / 25800 | 28500 / 5428 / 19269 / 30006 |
+| mpsc | drain | 10801 / 40021 / 77457 / 85600 | 10704 / 38479 / 84819 / 100052 |
+| spsc | none | 13141 / 37798 / 65159 / 304953 | 12759 / 36956 / 64428 / 319986 |
+| spsc | close | 25261 / 4236 / 11417 / 15273 | 25659 / 4167 / 13670 / 17406 |
+| spsc | drain | 11317 / 32520 / 58689 / 338924 | 11777 / 33220 / 60732 / 287416 |
+| spsc | cancel | 25056 / 4246 / 12569 / 14912 | 26857 / 4427 / 13921 / 18097 |
+
+On these paired minima, head `4dd7281` has a lower `nsPerOp` on 101 of 140 keys (1 equal, 38 higher),
+lower `p50Ns` on 99 keys (14 equal, 27 higher) and lower `p99Ns` on 73 keys (5 equal, 62 higher).
+
+**Observed handoff-matrix paired results (`b222-handoff-matrix-0ec0edb.txt` vs
+`b222-handoff-matrix-4dd7281.txt`).** All cells are per-side minima in `nsPerOp / p50 / p99 / p999`
+nanoseconds; each column names its measured commit. The first table uses the selected `tail=none`
+settings with `workers/streams/capacity/burst cont=0`.
+
+| route / handoff | settings (workers/streams/capacity/burst cont) | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- |
+| external/inline | 2/1/64/1 cont=0 | 5193 / 4427 / 15884 / 42104 | 5330 / 4337 / 14362 / 38268 |
+| external/mpsc | 2/4/64/1 cont=0 | 9399 / 33631 / 94714 / 138932 | 8814 / 32608 / 58899 / 64228 |
+| external/spsc | 4/4/64/1 cont=0 | 9934 / 31849 / 54613 / 79571 | 10841 / 37565 / 84458 / 116142 |
+| pinned-to-shared/inline | 4/4/8/1 cont=0 | 1225 / 180 / 1181 / 4767 | 1239 / 180 / 1272 / 4778 |
+| pinned-to-shared/shared | 2/4/8/1 cont=0 | 7133 / 24236 / 38819 / 40081 | 6725 / 24045 / 39128 / 42022 |
+| shared-to-pinned/mailbox | 2/1/8/1 cont=0 | 19248 / 17516 / 27391 / 71199 | 16811 / 15493 / 28812 / 57458 |
+| shared-to-pinned/mpsc | 2/4/8/1 cont=0 | 13175 / 50537 / 74503 / 76807 | 12983 / 48384 / 67870 / 81541 |
+| shared-to-pinned/spsc | 2/4/64/1 cont=0 | 8728 / 29835 / 58960 / 82736 | 8414 / 28322 / 46168 / 114079 |
+
+**Contention comparison (`capacity=64, burst=1, workers=2, streams=1, tail=none`), paired minima
+(`0ec0edb` vs `4dd7281`).**
+
+| route | handoff | contention | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- | --- |
+| external | inline | 0 | 5193 / 4427 / 15884 / 42104 | 5330 / 4337 / 14362 / 38268 |
+| external | inline | 1 | 19577 / 18528 / 29816 / 52480 | 19253 / 17816 / 26170 / 84428 |
+| external | mpsc | 0 | 13989 / 12779 / 24747 / 70377 | 13958 / 12669 / 29534 / 55312 |
+| external | mpsc | 1 | 29273 / 26961 / 54543 / 101534 | 28702 / 26610 / 53341 / 92931 |
+| external | spsc | 0 | 16474 / 14151 / 41893 / 67984 | 15917 / 13450 / 28163 / 93108 |
+| external | spsc | 1 | 28596 / 26250 / 40221 / 174756 | 28321 / 25949 / 58980 / 92858 |
+| pinned-to-shared | inline | 0 | 1241 / 180 / 2484 / 4737 | 1817 / 181 / 2363 / 6250 |
+| pinned-to-shared | inline | 1 | 2427 / 1512 / 7081 / 12369 | 2076 / 1372 / 5979 / 11377 |
+| pinned-to-shared | shared | 0 | 9686 / 8342 / 19269 / 35884 | 9581 / 7692 / 18689 / 38739 |
+| pinned-to-shared | shared | 1 | 7652 / 6389 / 16425 / 43666 | 7641 / 6189 / 22012 / 39610 |
+| shared-to-pinned | mailbox | 0 | 19275 / 17547 / 31307 / 61674 | 16781 / 15393 / 28123 / 58096 |
+| shared-to-pinned | mailbox | 1 | 19938 / 18498 / 32529 / 76316 | 18143 / 16004 / 58529 / 113012 |
+| shared-to-pinned | mpsc | 0 | 14666 / 13220 / 24878 / 45379 | 14031 / 12719 / 24377 / 41831 |
+| shared-to-pinned | mpsc | 1 | 27088 / 25729 / 36085 / 48043 | 26740 / 25539 / 38368 / 48844 |
+| shared-to-pinned | spsc | 0 | 12710 / 12018 / 21312 / 38328 | 12329 / 11487 / 21423 / 40812 |
+| shared-to-pinned | spsc | 1 | 27357 / 26069 / 35544 / 60482 | 26781 / 25337 / 37618 / 61964 |
+
+**Tails (`capacity=8, burst=1, workers=2, streams=1, contention=0`), paired minima (`0ec0edb` vs
+`4dd7281`).**
+
+| route | handoff | tail | base `0ec0edb` min nsPerOp / p50 / p99 / p999 | head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- | --- |
+| external | mpsc | close | 24837 / 2564 / 5358 / 19378 | 23304 / 2544 / 19439 / 21041 |
+| external | mpsc | drain | 15624 / 12879 / 67200 / 78427 | 15916 / 13179 / 64856 / 103223 |
+| external | spsc | cancel | 25028 / 1933 / 4066 / 17416 | 26907 / 1973 / 7902 / 18347 |
+| external | spsc | close | 28043 / 1893 / 9494 / 13861 | 27394 / 1893 / 8483 / 14011 |
+| external | spsc | drain | 16557 / 14151 / 36214 / 70505 | 17189 / 13820 / 65147 / 144063 |
+| shared-to-pinned | mailbox | close | 38265 / 24606 / 36664 / 74871 | 35100 / 21592 / 38928 / 74561 |
+| shared-to-pinned | mpsc | close | 4653 / 2343 / 4807 / 18627 | 4917 / 2313 / 18457 / 33510 |
+| shared-to-pinned | mpsc | drain | 14742 / 13110 / 25387 / 50445 | 14175 / 12498 / 36665 / 42203 |
+| shared-to-pinned | spsc | cancel | 4492 / 1772 / 3686 / 13080 | 4262 / 1752 / 3536 / 15433 |
+| shared-to-pinned | spsc | close | 4219 / 1643 / 3115 / 11927 | 4067 / 1643 / 6750 / 11778 |
+| shared-to-pinned | spsc | drain | 12700 / 10896 / 24707 / 58707 | 12608 / 11657 / 23765 / 50555 |
+
+On these paired minima, head `4dd7281` has a lower `nsPerOp` on 183 of 267 keys (84 higher), lower
+`p50Ns` on 198 keys (8 equal, 61 higher) and lower `p99Ns` on 131 keys (136 higher).
+
+**Observed native-sync public versus C-direct paired attribution (`b222-native-sync-0ec0edb.txt` vs
+`b222-native-sync-4dd7281.txt`).** Every cell is per-side minima in `nsPerOp / p50 / p99 / p999`
+nanoseconds; public is the Lean wrapper and machine/carrier choreography, C-direct is the standalone
+helper calling the native `np_sync_*` core with bare wait nodes. They measure different scopes and
+are attribution rows, not a claimed speedup ratio or asserted threshold. Full 60-row paired table
+covering both paths (120 unique path selections):
+
+| mode | family | case | waiters | public base `0ec0edb` min nsPerOp / p50 / p99 / p999 | public head `4dd7281` min nsPerOp / p50 / p99 / p999 | c-direct base `0ec0edb` min nsPerOp / p50 / p99 / p999 | c-direct head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| async | channel | contention | 1 | 4310 / 1653 / 6169 / 84836 | 4455 / 1733 / 9274 / 85688 | 4209 / 3345 / 7181 / 13180 | 4319 / 3355 / 6209 / 9525 |
+| async | channel | contention | 2 | 4168 / 1522 / 10085 / 85908 | 4245 / 1492 / 4557 / 88842 | 4903 / 4456 / 31036 / 236873 | 4817 / 4437 / 26139 / 355068 |
+| async | channel | contention | 8 | 3882 / 1432 / 7071 / 10296 | 3738 / 1422 / 3486 / 10426 | 8027 / 5789 / 314037 / 690968 | 7588 / 5358 / 659619 / 723675 |
+| async | channel | parked | 1 | 14922 / 6230 / 16024 / 37866 | 13412 / 5408 / 18277 / 31377 | 900 / 180 / 260 / 1862 | 871 / 181 / 241 / 1703 |
+| async | channel | parked | 2 | 26488 / 13941 / 28442 / 56394 | 22845 / 11197 / 28011 / 51186 | 998 / 220 / 301 / 1983 | 1009 / 220 / 380 / 1733 |
+| async | channel | parked | 8 | 97256 / 60931 / 75953 / 112728 | 81353 / 46539 / 60299 / 91316 | 1876 / 471 / 661 / 2263 | 1859 / 461 / 711 / 2053 |
+| async | channel | cancel | 1 | 20896 / 8643 / 30466 / 56555 | 19044 / 8302 / 24887 / 53720 | 873 / 161 / 220 / 1813 | 880 / 170 / 221 / 1712 |
+| async | channel | cancel | 2 | 30578 / 14201 / 29243 / 63865 | 28929 / 13890 / 29825 / 63965 | 1066 / 200 / 330 / 1943 | 1177 / 201 / 430 / 1873 |
+| async | channel | cancel | 8 | 95913 / 48352 / 85968 / 134320 | 93613 / 47650 / 75412 / 112407 | 1881 / 431 / 661 / 2073 | 1931 / 440 / 671 / 2003 |
+| async | channel | close | 1 | 13653 / 6069 / 17195 / 25638 | 12765 / 5368 / 14272 / 23085 | 803 / 150 / 220 / 1513 | 789 / 150 / 230 / 1732 |
+| async | channel | close | 2 | 20551 / 9344 / 17396 / 30375 | 18091 / 7922 / 19529 / 32608 | 947 / 190 / 281 / 1833 | 934 / 181 / 260 / 1642 |
+| async | channel | close | 8 | 66006 / 30094 / 45448 / 57395 | 53951 / 24006 / 33700 / 44466 | 1975 / 431 / 661 / 1733 | 1817 / 421 / 641 / 1712 |
+| async | mutex | contention | 1 | 2781 / 581 / 2864 / 3946 | 2969 / 611 / 2904 / 4316 | 847 / 91 / 150 / 1572 | 860 / 91 / 160 / 1502 |
+| async | mutex | contention | 2 | 2649 / 570 / 2965 / 3886 | 2631 / 571 / 2614 / 3836 | 815 / 91 / 150 / 1452 | 1025 / 100 / 1792 / 2684 |
+| async | mutex | contention | 8 | 2606 / 561 / 2804 / 5488 | 2545 / 571 / 2804 / 11768 | 2006 / 911 / 23745 / 26158 | 2675 / 1542 / 40941 / 78938 |
+| async | mutex | parked | 1 | 15325 / 6290 / 15874 / 30716 | 13477 / 5268 / 18157 / 28342 | 772 / 200 / 290 / 1632 | 765 / 191 / 240 / 1762 |
+| async | mutex | parked | 2 | 22094 / 9434 / 13690 / 36325 | 19244 / 7912 / 13239 / 33910 | 940 / 231 / 331 / 1663 | 907 / 231 / 280 / 1733 |
+| async | mutex | parked | 8 | 64691 / 28472 / 41722 / 64405 | 56084 / 23174 / 31286 / 49374 | 1873 / 470 / 741 / 1893 | 1796 / 480 / 551 / 2113 |
+| async | mutex | cancel | 1 | 22083 / 9875 / 18558 / 63615 | 20402 / 9064 / 18488 / 59749 | 804 / 180 / 231 / 1572 | 770 / 180 / 280 / 1592 |
+| async | mutex | cancel | 2 | 36561 / 16745 / 25518 / 72778 | 33037 / 15423 / 30646 / 70125 | 936 / 210 / 281 / 1752 | 906 / 211 / 290 / 1723 |
+| async | mutex | cancel | 8 | 121490 / 59198 / 118927 / 152557 | 104729 / 53349 / 85667 / 167248 | 1756 / 460 / 521 / 1963 | 1824 / 450 / 611 / 1963 |
+| async | semaphore | contention | 1 | 2914 / 581 / 3225 / 4106 | 2810 / 601 / 3044 / 4136 | 719 / 91 / 140 / 1592 | 781 / 100 / 160 / 1562 |
+| async | semaphore | contention | 2 | 2815 / 561 / 2744 / 18998 | 2658 / 581 / 2774 / 3886 | 661 / 91 / 150 / 1562 | 1048 / 140 / 1893 / 2313 |
+| async | semaphore | contention | 8 | 2491 / 561 / 1693 / 4757 | 2635 / 591 / 1873 / 4237 | 2280 / 1161 / 13931 / 51536 | 2469 / 3445 / 34462 / 115842 |
+| async | semaphore | parked | 1 | 14437 / 6209 / 15983 / 31577 | 13014 / 5378 / 11316 / 34041 | 790 / 180 / 250 / 1773 | 805 / 190 / 240 / 1693 |
+| async | semaphore | parked | 2 | 22884 / 9674 / 24276 / 37997 | 18910 / 7892 / 14281 / 35102 | 945 / 220 / 281 / 1823 | 942 / 211 / 290 / 1792 |
+| async | semaphore | parked | 8 | 66533 / 29294 / 38978 / 67811 | 56003 / 23765 / 37827 / 51627 | 1860 / 460 / 721 / 1983 | 1952 / 451 / 762 / 2003 |
+| async | semaphore | cancel | 1 | 19256 / 8512 / 18798 / 56604 | 18934 / 8202 / 27821 / 52978 | 786 / 161 / 201 / 1502 | 783 / 160 / 241 / 1903 |
+| async | semaphore | cancel | 2 | 30566 / 14231 / 25909 / 65618 | 29254 / 13810 / 40951 / 61842 | 954 / 200 / 361 / 1572 | 913 / 191 / 260 / 1652 |
+| async | semaphore | cancel | 8 | 94276 / 47871 / 65017 / 138146 | 89509 / 46490 / 65869 / 93709 | 1935 / 431 / 781 / 2333 | 1854 / 441 / 671 / 1943 |
+| cps | channel | contention | 1 | 2905 / 601 / 3495 / 12479 | 2765 / 581 / 2734 / 7661 | 4224 / 3375 / 6169 / 11137 | 4161 / 3345 / 6169 / 9524 |
+| cps | channel | contention | 2 | 2435 / 551 / 3455 / 8983 | 2455 / 531 / 2764 / 8032 | 4978 / 4277 / 26880 / 228570 | 4937 / 4327 / 23636 / 406767 |
+| cps | channel | contention | 8 | 2255 / 510 / 1612 / 8763 | 2142 / 491 / 1863 / 7161 | 7487 / 5849 / 564691 / 752993 | 7951 / 6189 / 492023 / 739212 |
+| cps | channel | parked | 1 | 16377 / 6951 / 19449 / 35823 | 14328 / 5798 / 11136 / 31077 | 851 / 180 / 240 / 1803 | 850 / 180 / 260 / 1893 |
+| cps | channel | parked | 2 | 35483 / 21211 / 33860 / 59018 | 28167 / 15964 / 31046 / 49464 | 1023 / 221 / 331 / 1793 | 1019 / 221 / 310 / 1843 |
+| cps | channel | parked | 8 | 260643 / 216612 / 236943 / 284103 | 193796 / 154761 / 184705 / 198816 | 1893 / 470 / 641 / 2193 | 1948 / 460 / 701 / 2273 |
+| cps | channel | cancel | 1 | 20475 / 9484 / 23244 / 63344 | 18692 / 8893 / 21542 / 59198 | 863 / 161 / 231 / 1592 | 881 / 161 / 211 / 1772 |
+| cps | channel | cancel | 2 | 32999 / 15884 / 28031 / 73740 | 29573 / 14942 / 27682 / 68422 | 1041 / 200 / 291 / 1693 | 1004 / 200 / 280 / 1782 |
+| cps | channel | cancel | 8 | 110263 / 56154 / 69754 / 113129 | 97648 / 51507 / 61561 / 106108 | 1879 / 441 / 631 / 2153 | 1835 / 441 / 570 / 2163 |
+| cps | channel | close | 1 | 14871 / 6019 / 17927 / 26008 | 12863 / 5468 / 7592 / 26479 | 870 / 150 / 230 / 1392 | 775 / 150 / 190 / 1472 |
+| cps | channel | close | 2 | 22439 / 9534 / 13190 / 33260 | 19153 / 8222 / 11888 / 30455 | 933 / 181 / 281 / 1592 | 1029 / 181 / 301 / 1563 |
+| cps | channel | close | 8 | 74301 / 31217 / 52759 / 59809 | 62098 / 27381 / 40931 / 55183 | 1758 / 421 / 491 / 1923 | 1868 / 421 / 701 / 2244 |
+| cps | mutex | contention | 1 | 2415 / 290 / 2494 / 4087 | 2375 / 280 / 2394 / 4487 | 1035 / 90 / 190 / 1422 | 755 / 100 / 151 / 1522 |
+| cps | mutex | contention | 2 | 2268 / 260 / 2484 / 4036 | 2197 / 251 / 2544 / 4366 | 801 / 100 / 150 / 1533 | 1089 / 1101 / 1953 / 2904 |
+| cps | mutex | contention | 8 | 1972 / 250 / 1592 / 4246 | 1916 / 250 / 1262 / 4207 | 2080 / 1352 / 25418 / 30296 | 3372 / 290 / 10075 / 44005 |
+| cps | mutex | parked | 1 | 14842 / 6169 / 18557 / 28333 | 13535 / 5568 / 18157 / 27291 | 770 / 200 / 280 / 1623 | 772 / 200 / 280 / 1623 |
+| cps | mutex | parked | 2 | 22135 / 9424 / 20580 / 36354 | 18949 / 8012 / 13800 / 31757 | 906 / 231 / 320 / 1763 | 897 / 231 / 311 / 1732 |
+| cps | mutex | parked | 8 | 66196 / 28913 / 37415 / 57736 | 53879 / 23364 / 42313 / 50826 | 1877 / 461 / 561 / 1983 | 1789 / 471 / 581 / 2023 |
+| cps | mutex | cancel | 1 | 20080 / 9273 / 27851 / 63185 | 18122 / 8733 / 17807 / 55693 | 813 / 180 / 250 / 8723 | 775 / 180 / 251 / 1563 |
+| cps | mutex | cancel | 2 | 32907 / 15834 / 27701 / 71426 | 29044 / 14572 / 24997 / 65617 | 953 / 211 / 360 / 1732 | 948 / 230 / 321 / 1933 |
+| cps | mutex | cancel | 8 | 99478 / 53119 / 61101 / 108722 | 90597 / 49383 / 68412 / 107130 | 1740 / 451 / 511 / 2003 | 1798 / 461 / 531 / 2434 |
+| cps | semaphore | contention | 1 | 2467 / 280 / 2404 / 4306 | 2575 / 281 / 2684 / 4968 | 823 / 91 / 161 / 1613 | 994 / 100 / 150 / 1422 |
+| cps | semaphore | contention | 2 | 2154 / 251 / 2474 / 3916 | 2129 / 251 / 2854 / 4657 | 1110 / 802 / 1793 / 2984 | 645 / 100 / 160 / 1582 |
+| cps | semaphore | contention | 8 | 1936 / 241 / 1162 / 4226 | 1971 / 250 / 1322 / 4748 | 2554 / 1432 / 20220 / 47721 | 2844 / 2324 / 35133 / 48352 |
+| cps | semaphore | parked | 1 | 14511 / 6119 / 8502 / 29845 | 12577 / 5348 / 12288 / 27711 | 784 / 180 / 240 / 1873 | 796 / 181 / 241 / 2023 |
+| cps | semaphore | parked | 2 | 21780 / 9324 / 18788 / 34992 | 18550 / 7882 / 10907 / 32749 | 914 / 211 / 280 / 1783 | 924 / 211 / 350 / 1753 |
+| cps | semaphore | parked | 8 | 65171 / 28533 / 41943 / 55372 | 54199 / 23315 / 37395 / 52368 | 1805 / 451 / 621 / 2273 | 1877 / 460 / 741 / 2384 |
+| cps | semaphore | cancel | 1 | 19382 / 9094 / 25108 / 58808 | 17953 / 8472 / 21231 / 63865 | 858 / 160 / 320 / 1713 | 782 / 161 / 231 / 1843 |
+| cps | semaphore | cancel | 2 | 30310 / 15253 / 22954 / 70164 | 28599 / 14451 / 24546 / 63735 | 909 / 200 / 250 / 1633 | 917 / 191 / 261 / 1842 |
+| cps | semaphore | cancel | 8 | 99029 / 52238 / 68352 / 110434 | 88397 / 48652 / 62873 / 98337 | 1761 / 431 / 541 / 2063 | 1785 / 440 / 621 / 1963 |
+
+On the public path, head `4dd7281` has lower `p50Ns` and lower `nsPerOp` on all 18 parked selections,
+all 18 cancel selections and all 6 close selections; contention is mixed (7 of 18 lower on `p50Ns`,
+11 of 18 lower on `nsPerOp`). No threshold is asserted.
+
+**Machine-fastpath medians (head-only, measured on `4dd7281`,
+`b222-machine-fastpath-4dd7281.txt`).** The file has 60 records: 4 operators x 3 modes x 5
+interleaved cycles (`iterations=1000`, `repeats=1`, `--pin-cpus none`, single carrier). Each row is
+the median of the five per-invocation values for that operator/mode pair in nanoseconds; there is no
+base machine-fastpath record on this worker. Direct medians are lower than `async` medians on `p50`
+for `select` (60 vs 1032 ns), `channel` (130 vs 421 ns), `spawn` (1382 vs 1733 ns) and `timer`
+(1512 vs 1662 ns) on `4dd7281`; `cps` p50 medians are 1062, 221, 4537 and 1832 ns respectively. These
+are head-only printed medians, not asserted thresholds and not a cross-machine comparison with §14.8.
+
+| operator | mode | nsPerOp (ns) | p50 (ns) | p99 (ns) | p999 (ns) | measured on |
+| --- | --- | --- | --- | --- | --- | --- |
+| spawn | async | 2897 | 1733 | 2274 | 13180 | `4dd7281` |
+| spawn | cps | 5696 | 4537 | 8473 | 19950 | `4dd7281` |
+| spawn | direct | 2556 | 1382 | 1933 | 15743 | `4dd7281` |
+| select | async | 1703 | 1032 | 3225 | 10545 | `4dd7281` |
+| select | cps | 2000 | 1062 | 3125 | 15613 | `4dd7281` |
+| select | direct | 538 | 60 | 91 | 861 | `4dd7281` |
+| channel | async | 1178 | 421 | 2654 | 7351 | `4dd7281` |
+| channel | cps | 1163 | 221 | 1693 | 6219 | `4dd7281` |
+| channel | direct | 601 | 130 | 150 | 231 | `4dd7281` |
+| timer | async | 2194 | 1662 | 2524 | 12159 | `4dd7281` |
+| timer | cps | 2392 | 1832 | 2704 | 17956 | `4dd7281` |
+| timer | direct | 1999 | 1512 | 2293 | 14192 | `4dd7281` |
+
+**pinnedPrivateBench `--measure` multipliers (head-only, measured on `4dd7281`,
+`b222-pinned-private-bench-4dd7281.txt`).** The file has 305 lines = 300 pair rows + 5 ratio rows.
+The reference side is the harness's in-process base-replica mechanism (a mutex-backed pinned lane
+reconstruction), not the base revision or a whole-revision comparison. Each ratio row is in
+multiplier units, constructed as the median of 30 same-workload per-pair candidate ns/item divided by
+reference ns/item; the raw pairs are preserved unchanged. No timing threshold is asserted.
+
+| workload | metric | unit | construction | value (candidate / reference) | measured on |
+| --- | --- | --- | --- | --- | --- |
+| owner-continuation | owner | multiplier | median of 30 same-workload per-pair candidate ns/item / reference ns/item | 0.669865 | `4dd7281` |
+| foreign-bulk | producer-delivery | multiplier | median of 30 same-workload per-pair candidate ns/item / reference ns/item | 0.301794 | `4dd7281` |
+| foreign-bulk | bulk-completion | multiplier | median of 30 same-workload per-pair candidate ns/item / reference ns/item | 0.252488 | `4dd7281` |
+| parked-handoff | handoff | multiplier | median of 30 same-workload per-pair candidate ns/item / reference ns/item | 1.021126 | `4dd7281` |
+| timer-handoff | handoff | multiplier | median of 30 same-workload per-pair candidate ns/item / reference ns/item | 1.027433 | `4dd7281` |
+
+**Same-shape reference to B219 bench2 (`0ec0edb`) — no cross-machine ratio.** The `bench2` column was
+measured on worker `bench2-01a27fa0` on `0ec0edb` (§14.6); the `bench3` columns are this worker's
+paired minima on `0ec0edb` (base) and `4dd7281` (head). They are different machines and records, so
+**no ratio is claimed between columns**; the table is a same-shape reference only. The bench2 column
+is recomputed as the per-selection-key minimum from the B219 bench2 raw files
+`bench/results/handoff-dispatch-0ec0edb.txt`, `bench/results/handoff-matrix-0ec0edb.txt` and
+`bench/results/native-sync-0ec0edb.txt` (the unprefixed §14.6 files), not from the `b222-` base
+streams, using the same method as the bench3 columns, so where a bench2 file has duplicate selection
+keys it can differ from a single-row value printed in §14.6.
+
+| selection | bench2 `0ec0edb` min nsPerOp / p50 / p99 / p999 | bench3 base `0ec0edb` min nsPerOp / p50 / p99 / p999 | bench3 head `4dd7281` min nsPerOp / p50 / p99 / p999 |
+| --- | --- | --- | --- |
+| handoff-dispatch spsc public scheduler cap=1 | 10703 / 9684 / 17816 / 36323 | 10735 / 9675 / 15744 / 36265 | 10478 / 9405 / 19369 / 36486 |
+| handoff-dispatch spsc public scheduler cap=8 | 11312 / 9695 / 27301 / 44947 | 10694 / 9635 / 17397 / 36625 | 10407 / 9314 / 18108 / 36886 |
+| handoff-dispatch spsc public scheduler cap=64 | 11100 / 9965 / 18207 / 36564 | 10846 / 9775 / 16234 / 37667 | 10536 / 9364 / 16856 / 36755 |
+| handoff-dispatch spsc public scheduler cap=256 | 10615 / 9604 / 14451 / 36214 | 10985 / 9785 / 16775 / 38328 | 10316 / 9264 / 14983 / 34572 |
+| handoff-dispatch channel external none | 6519 / 22804 / 42223 / 50825 | 6857 / 23556 / 43356 / 49986 | 5546 / 19019 / 34152 / 44818 |
+| handoff-dispatch mpsc external none | 10594 / 39889 / 57575 / 100869 | 10991 / 40722 / 60391 / 69696 | 11016 / 39771 / 115835 / 128706 |
+| handoff-dispatch spsc external none | 13064 / 38437 / 80809 / 319703 | 13141 / 37798 / 65159 / 304953 | 12759 / 36956 / 64428 / 319986 |
+| handoff-dispatch spsc external cancel | 23160 / 4146 / 11958 / 17616 | 25056 / 4246 / 12569 / 14912 | 26857 / 4427 / 13921 / 18097 |
+| handoff-dispatch spsc external close | 25029 / 4006 / 12959 / 20030 | 25261 / 4236 / 11417 / 15273 | 25659 / 4167 / 13670 / 17406 |
+| handoff-dispatch spsc external drain | 11857 / 32858 / 113137 / 373093 | 11317 / 32520 / 58689 / 338924 | 11777 / 33220 / 60732 / 287416 |
+| handoff-matrix external/inline 2/1/64/1 cont=0 | 5091 / 4407 / 15614 / 42204 | 5193 / 4427 / 15884 / 42104 | 5330 / 4337 / 14362 / 38268 |
+| handoff-matrix external/mpsc 2/4/64/1 cont=0 | 8994 / 33161 / 79962 / 88896 | 9399 / 33631 / 94714 / 138932 | 8814 / 32608 / 58899 / 64228 |
+| handoff-matrix external/spsc 4/4/64/1 cont=0 | 8758 / 30877 / 64458 / 82146 | 9934 / 31849 / 54613 / 79571 | 10841 / 37565 / 84458 / 116142 |
+| handoff-matrix pinned-to-shared/inline 4/4/8/1 cont=0 | 1212 / 180 / 1202 / 6469 | 1225 / 180 / 1181 / 4767 | 1239 / 180 / 1272 / 4778 |
+| handoff-matrix pinned-to-shared/shared 2/4/8/1 cont=0 | 6754 / 24727 / 39509 / 42683 | 7133 / 24236 / 38819 / 40081 | 6725 / 24045 / 39128 / 42022 |
+| handoff-matrix shared-to-pinned/mailbox 2/1/8/1 cont=0 | 19088 / 17676 / 33771 / 69526 | 19248 / 17516 / 27391 / 71199 | 16811 / 15493 / 28812 / 57458 |
+| handoff-matrix shared-to-pinned/mpsc 2/4/8/1 cont=0 | 13067 / 49674 / 67560 / 68532 | 13175 / 50537 / 74503 / 76807 | 12983 / 48384 / 67870 / 81541 |
+| handoff-matrix shared-to-pinned/spsc 2/4/64/1 cont=0 | 8564 / 28903 / 72237 / 116052 | 8728 / 29835 / 58960 / 82736 | 8414 / 28322 / 46168 / 114079 |
+| native-sync cps channel parked waiters=8 public | 261037 / 215077 / 267397 / 275279 | 260643 / 216612 / 236943 / 284103 | 193796 / 154761 / 184705 / 198816 |
+| native-sync cps channel close waiters=8 public | 73180 / 31478 / 46120 / 55104 | 74301 / 31217 / 52759 / 59809 | 62098 / 27381 / 40931 / 55183 |
+| native-sync cps channel cancel waiters=8 public | 111901 / 56606 / 66120 / 125821 | 110263 / 56154 / 69754 / 113129 | 97648 / 51507 / 61561 / 106108 |
+| native-sync cps mutex parked waiters=8 public | 65601 / 28624 / 46471 / 53611 | 66196 / 28913 / 37415 / 57736 | 53879 / 23364 / 42313 / 50826 |
+| native-sync cps semaphore parked waiters=8 public | 65508 / 28473 / 36907 / 55525 | 65171 / 28533 / 41943 / 55372 | 54199 / 23315 / 37395 / 52368 |
+| native-sync async channel parked waiters=8 public | 95788 / 59821 / 75084 / 120724 | 97256 / 60931 / 75953 / 112728 | 81353 / 46539 / 60299 / 91316 |
+
+**Attribution limits and decision.** All limits in the sidecar apply to every row measured on
+`4dd7281` or `0ec0edb` in §14.9: same-worker paired base/head only; §14.6 remains the fixed
+`bench2-01a27fa0` worker record on `0ec0edb`, not local guanyin; the local guanyin records are
+§14.1-§14.5 (`2e95c3a`), §14.7 (W219, `e9f9af5`) and §14.8 (S220, `d4669d0`), plus the P125 local
+pinned-lane measurement record in `tests/pinned-lane-contract.md`, and they remain local/indicative,
+are not rewritten and are not given cross-machine ratios; those local records and the B219
+`bench2-01a27fa0` §14.6 rows are different machines from `bench3-01a27fa0` and no cross-machine ratio
+is claimed; no perf/PMU/perfstat profiles (perf absent, `perf_event_paranoid=2`) and no separate-host
+echo claim; base revision `0ec0edb` has no `machine-fastpath` scenario and its prepared binary set
+contained only `perfDispatch`, so machine-fastpath and pinnedPrivateBench are head-only on `4dd7281`;
+the `pinnedPrivateBench --measure` run used the head build against its in-process base-replica
+reference, not a whole-revision base binary; public and C-direct are different attribution scopes and
+not a speedup ratio; timing values are printed records, never asserted thresholds; no automated
+benchmark cadence was added; and the disposable fixed worker's lifecycle was not changed by
+benchmarking. The observed paired minima show lower head `nsPerOp`/`p50Ns` on most handoff-dispatch
+and handoff-matrix selections (with mixed `p99Ns`) and on all public native-sync parked/cancel/close
+selections (with mixed contention); no ratio or threshold is asserted. The head handoff-matrix hang
+is a source-level reliability observation on `4dd7281`, not a timing row, tracked in issue #229 with
+root cause not yet isolated and no reliability claim made for the hung selection. The decision is to
+keep these fixed-worker records and the v0.21 baseline comparison in this section and
+the sidecar, keep §14.6 (the fixed `bench2-01a27fa0` worker record on `0ec0edb`) and the local
+guanyin records (§14.1-§14.5, §14.7 W219 `e9f9af5`, §14.8 S220 `d4669d0`, and the P125 local
+pinned-lane measurement record in `tests/pinned-lane-contract.md`) unchanged as local/indicative, and
+make no runtime, driver, test or timing-threshold change from this campaign.
+
+### 14.10 Fixed-worker 0.22 head echo and executor comparison (measured on 4e97039)
+
+This subsection records the fixed-worker 0.22-head echo-cycle and matched-worker executor-suite
+measurement on commit `4e970397351c25c2ffc8672f32f807137ee1e6cd` (`4e97039`), measured on
+2026-12-17 on fixed cloud worker `bench4-01a27fa0` (`europe-west4-a`, GCE `n4d-standard-8`, 8 vCPU /
+32 GB, AMD EPYC 9B45, kernel `6.18.64`, NixOS 26.05 (Yarara), online CPUs `0-7`) with the compiled
+client, Node v24.22.3 and Tokio 1.54.2. The raw stdout streams are
+[`b230-executor-4e97039.txt`](../bench/results/b230-executor-4e97039.txt),
+[`b230-echo-local-4e97039.txt`](../bench/results/b230-echo-local-4e97039.txt) and
+[`b230-echo-two-worker-4e97039.txt`](../bench/results/b230-echo-two-worker-4e97039.txt); full
+provenance, setup notes, exact commands, coverage and skip notes, load ranges and limits are in
+[`campaign-b230-4e97039.md`](../bench/results/campaign-b230-4e97039.md). Record grammar and driver
+options are in [`bench/PROTOCOL.md`](../bench/PROTOCOL.md).
+
+**Provenance and limits stated up front.** The worker repository was on branch `wi/b230` at
+`4e970397351c25c2ffc8672f32f807137ee1e6cd`; before and after the campaign `git status --porcelain`
+showed only the expected untracked prebuilt artifacts `?? bench/echo-client` and
+`?? bench/echo-tokio/target/`, while `git diff --quiet` and `git diff --cached --quiet` each exited
+`0` (no tracked or staged change). Preflight `date -u` was `2026-12-17T21:09:00Z` and postflight was
+`2026-12-17T21:10:28Z`; host load at those captures was `0.27/0.50/0.24` and `0.73/0.58/0.29`. The
+`execsummary|` and metadata `summary|` lines carry `cores=8`, `pinning=0-7`, `kernel=6.18.64` and
+`cpuPlatform=AMD EPYC 9B45`; `--pin-cpus` is not a `bench/run.sh` knob and no CPU affinity was
+applied. Recorded load ranges (1/5/15-minute) were: executor
+`0.22-0.36 / 0.47-0.49 / 0.24-0.25`; local echo `0.33-0.81 / 0.48-0.58 / 0.25-0.29`; same-host
+two-worker echo `0.77-0.87 / 0.58-0.60 / 0.29-0.30`. Node was `v24.22.3` and Tokio `1.54.2`.
+Before the campaign, `defuncEcho` and `perfBench` were built on the worker with `nix develop -c lake
+build defuncEcho perfBench`, and all five binaries (the prebuilt `bench/echo-client`, `echo-tokio`
+and `tokio-exec` plus those two) were patched in place with `nix develop -c patchelf
+--set-interpreter /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`
+because the worker's `/lib64/ld-linux-x86-64.so.2` is `stub-ld`; preflight at 21:09 UTC confirmed
+all five interpreters resolved to that loader, and no tracked source, driver or test changed. Limits: the
+two-worker cycle is a same-host separate-process `--serve`/`--server-host` run, not a separate-host
+measurement, and **no true separate-host echo was run**; `perf` was not used, so there is no
+perfstat/PMU/`perf record` claim; no cross-machine ratio is claimed against B213 (`b4c4a0a`), B222
+(`4dd7281`/`0ec0edb`), the local guanyin records or any other record; §13 and §14.6–§14.9 remain
+unchanged historical records; LeanIn `timer` uses the virtual `HarnessClock` while Tokio and Node
+use live ~1 ms timers, so no timer `execpair|` is emitted; timing rows are printed records, not
+asserted thresholds; no automated benchmark cadence was added; and the fixed worker was not created,
+stopped or deleted by this measurement.
+
+**Exact commands.** Full build/interpreter-patch, preflight, interpreter-check, two-worker
+lifecycle and postflight commands are in
+[`campaign-b230-4e97039.md`](../bench/results/campaign-b230-4e97039.md); the three
+measurement commands ran from the worker repository root under `nix shell nixpkgs#nodejs_24 nixpkgs#python3` with
+`LD_LIBRARY_PATH="$PWD/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"`:
+
+```bash
+nix shell nixpkgs#nodejs_24 nixpkgs#python3 -c bash -c \
+  'node --version >&2; bash bench/run.sh --suite executor --peer-carriers 1,2,4,8 --iterations 1000'
+nix shell nixpkgs#nodejs_24 nixpkgs#python3 -c bash -c \
+  'ROUNDS=9 CONNS=8 REQS=10000 PAYLOAD=1024 bash bench/run.sh --client compiled --lean-workers 2 --tokio-flavor multi_thread --tokio-workers 2'
+# same-host two-worker serve/client cycle:
+bash bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2 --tokio-workers 2
+ROUNDS=3 CONNS=8 REQS=10000 PAYLOAD=1024 bash bench/run.sh --server-host 127.0.0.1 \
+  --client compiled --lean-workers 2 --tokio-flavor multi_thread --tokio-workers 2
+```
+
+**Coverage and skip notes.** `b230-executor-4e97039.txt` has 85 lines: 54 `exec|`, 25 `execpair|`
+and 6 `execsummary|`; every `execsummary|` line carries commit `4e97039`, `cores=8`, `pinning=0-7`,
+`kernel=6.18.64`, `cpuPlatform=AMD EPYC 9B45`, Node `v24.22.3` and Tokio `1.54.2`.
+`b230-echo-local-4e97039.txt` has 75 lines:
+36 `session|`, 27 `pair|`, 11 `summary|` and 1 `order|` (local loopback, 3 paired cycles per mode).
+`b230-echo-two-worker-4e97039.txt` has 34 lines: 12 `session|`, 9 `pair|`, 11 `summary|`, 1
+`order|` and 1 `serve|` (same-host two-worker, 1 paired cycle per mode). Combined echo counts are 48
+`session|`, 36 `pair|`, 22 `summary|`, 2 `order|` and 1 `serve|`. Every LeanIn `exec|` row satisfies
+`p50Ns <= p99Ns <= p999Ns`; no `exec-failure|`, `setup-error|` or `status=incomplete` line appears.
+Executor stderr (kept outside the repository on the worker) has 45 `skipped|` notes plus the Node
+version line: 4 `cross-worker-wake` at `carriers=1` (all peers), 18 Tokio `current_thread` at
+`carriers=2/4/8`, 18 Node `single_thread` at `carriers=2/4/8`, 2 Node `mutex`/`semaphore` at
+`carriers=1` (`shape-unsupported`), and 3 `timer-clock-mismatch` notes (Tokio `current_thread`,
+Tokio `multi_thread`, Node `single_thread`); reason totals are `carrier-count-unsupported` 40,
+`shape-unsupported` 2 and `timer-clock-mismatch` 3. Timer `exec|` rows exist for all peers, but no
+timer `execpair|` row is emitted. Local and two-worker stderr were empty.
+
+**Matched-worker executor suite (`b230-executor-4e97039.txt`).** All rows below are the single
+`iterations=1000` invocation for that selection (`min nsPerOp` is the printed `nsPerOp`), measured on
+`4e97039`, device `bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45`, with the row's recorded load
+(1/5/15-minute). LeanIn rows are `flavor=cps` with `workers=carriers=P`; Tokio `multi_thread` runs
+at matched `P`; Tokio `current_thread` and Node `single_thread` run only at `P=1`; Node runs only
+spawn-join, channel and timer; `cross-worker-wake` requires `P>=2`.
+
+| shape | workers/carriers | peer | flavor | min nsPerOp | p50/p99/p999 ns | load (1/5/15) | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `spawn-join` | 1/1 | `leanin` | `cps` | 5731 | 4627/6299/15944 | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 1/1 | `tokio` | `current_thread` | 602 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 1/1 | `tokio` | `multi_thread` | 8643 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 1/1 | `node` | `single_thread` | 324 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 1/1 | `leanin` | `cps` | 1442 | 231/2324/6931 | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 1/1 | `tokio` | `current_thread` | 78 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 1/1 | `tokio` | `multi_thread` | 77 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 1/1 | `node` | `single_thread` | 497 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 1/1 | `leanin` | `cps` | 1372 | 170/2314/3596 | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 1/1 | `tokio` | `current_thread` | 57 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 1/1 | `tokio` | `multi_thread` | 39 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 1/1 | `leanin` | `cps` | 1375 | 170/2453/16045 | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 1/1 | `tokio` | `current_thread` | 50 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 1/1 | `tokio` | `multi_thread` | 36 | na/na/na | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 1/1 | `leanin` | `cps` | 2472 | 1913/2854/11577 | 0.26/0.48/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 1/1 | `tokio` | `current_thread` | 2095970 | na/na/na | 0.26/0.48/0.24 → 0.24/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 1/1 | `tokio` | `multi_thread` | 2121708 | na/na/na | 0.24/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 1/1 | `node` | `single_thread` | 1100481 | na/na/na | 0.24/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 2/2 | `leanin` | `cps` | 5722 | 4637/7441/17106 | 0.24/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 2/2 | `tokio` | `multi_thread` | 7140 | na/na/na | 0.24/0.47/0.24 → 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 2/2 | `leanin` | `cps` | 27564 | 24777/45649/139933 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 2/2 | `tokio` | `multi_thread` | 7467 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 2/2 | `leanin` | `cps` | 1508 | 271/2684/8112 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 2/2 | `tokio` | `multi_thread` | 69 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 2/2 | `leanin` | `cps` | 1308 | 170/2314/3606 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 2/2 | `tokio` | `multi_thread` | 39 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 2/2 | `leanin` | `cps` | 1350 | 180/2283/3435 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 2/2 | `tokio` | `multi_thread` | 37 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 2/2 | `leanin` | `cps` | 2639 | 2063/3175/12069 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 2/2 | `tokio` | `multi_thread` | 2115646 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 4/4 | `leanin` | `cps` | 5709 | 4607/8313/15593 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 4/4 | `tokio` | `multi_thread` | 8007 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 4/4 | `leanin` | `cps` | 30200 | 26290/96006/223631 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 4/4 | `tokio` | `multi_thread` | 8413 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 4/4 | `leanin` | `cps` | 1447 | 251/2834/11698 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 4/4 | `tokio` | `multi_thread` | 78 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 4/4 | `leanin` | `cps` | 1378 | 180/2344/11617 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 4/4 | `tokio` | `multi_thread` | 43 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 4/4 | `leanin` | `cps` | 1385 | 190/2354/8172 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 4/4 | `tokio` | `multi_thread` | 53 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 4/4 | `leanin` | `cps` | 2680 | 2064/3145/17958 | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 4/4 | `tokio` | `multi_thread` | 2120484 | na/na/na | 0.22/0.47/0.24 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 8/8 | `leanin` | `cps` | 5897 | 4717/10767/25228 | 0.22/0.47/0.24 → 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `spawn-join` | 8/8 | `tokio` | `multi_thread` | 7512 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 8/8 | `leanin` | `cps` | 42665 | 38779/86872/230461 | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `cross-worker-wake` | 8/8 | `tokio` | `multi_thread` | 7964 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 8/8 | `leanin` | `cps` | 1480 | 240/2514/11077 | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `channel` | 8/8 | `tokio` | `multi_thread` | 81 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 8/8 | `leanin` | `cps` | 1414 | 180/2344/5488 | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `mutex` | 8/8 | `tokio` | `multi_thread` | 43 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 8/8 | `leanin` | `cps` | 1397 | 171/2304/8192 | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `semaphore` | 8/8 | `tokio` | `multi_thread` | 41 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 8/8 | `leanin` | `cps` | 2744 | 2124/3094/17937 | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `timer` | 8/8 | `tokio` | `multi_thread` | 2122209 | na/na/na | 0.36/0.49/0.25 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+Same-cycle `execpair|` ratios (peer ns/op ÷ LeanIn ns/op from the same cycle; never a
+cross-invocation multiplier): `spawn-join` Tokio `current_thread` `0.105`, Tokio `multi_thread`
+`1.248–1.508` (P=1/2/4/8: 1.508/1.248/1.403/1.274), Node `0.057`; `channel` Tokio
+`current_thread` `0.054`, Tokio `multi_thread` `0.046–0.055` (0.053/0.046/0.054/0.055 at
+P=1/2/4/8), Node `0.345`; `cross-worker-wake` Tokio `multi_thread` `0.187–0.279`
+(0.271/0.279/0.187 at P=2/4/8); `mutex` Tokio `current_thread` `0.042`, Tokio `multi_thread`
+`0.028–0.031` (0.028/0.030/0.031/0.030 at P=1/2/4/8); `semaphore` Tokio `current_thread` `0.036`,
+Tokio `multi_thread` `0.026–0.038` (0.026/0.027/0.038/0.029 at P=1/2/4/8); `timer` has no
+`execpair|` row. `execsummary|` minima (all commit `4e97039`, `cores=8`, `pinning=0-7`,
+`node=v24.22.3`, `tokio=1.54.2`, `cpuPlatform=AMD EPYC 9B45`):
+
+| peer | flavor | workers/carriers | minLeaninNsPerOp | minPeerNsPerOp | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tokio` | `current_thread` | 1/1 | 1372 | 50 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `tokio` | `multi_thread` | 1/1 | 1372 | 36 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `node` | `single_thread` | 1/1 | 1442 | 324 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `tokio` | `multi_thread` | 2/2 | 1308 | 37 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `tokio` | `multi_thread` | 4/4 | 1378 | 43 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `tokio` | `multi_thread` | 8/8 | 1397 | 41 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Echo cycles (`b230-echo-local-4e97039.txt`, `b230-echo-two-worker-4e97039.txt`).** Local cycle:
+compiled client, `ROUNDS=9 CONNS=8 REQS=10000 PAYLOAD=1024`, `rounds=80000` per session, three
+paired cycles per mode (`pairs=3`), LeanIn 2/2, Tokio `multi_thread` 2/2, Node 1/1, ceiling 1/1,
+loopback `127.0.0.1`, commit `4e97039`, device `bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45`.
+Minima are selections within the mode's paired cycles; ratio ranges are the same-cycle peer/LeanIn
+rps ratios emitted in `pair|` rows (above 1 means LeanIn is slower), never cross-invocation ratios.
+
+| topology | mode | pairs | LeanIn min rps (2/2) | Node min rps (1/1) / ratio range | Tokio min rps (2/2) / ratio range | ceiling min rps (1/1) / ratio range | load (1/5/15) | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `local` | `async` | 3 | 76917.2 | 141870.4 / 1.844–2.029 | 367484.8 / 4.585–4.806 | 752082.7 / 9.463–9.922 | 0.33–0.62/0.48–0.54/0.25–0.27 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `local` | `cps` | 3 | 39683.8 | 141419.6 / 2.749–3.996 | 372027.2 / 7.232–9.617 | 710444.4 / 13.811–19.740 | 0.33–0.81/0.48–0.58/0.25–0.29 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `local` | `vm` | 3 | 70579.9 | 147204.6 / 2.047–2.185 | 367299.5 / 5.106–5.396 | 772520.7 / 10.712–11.046 | 0.47–0.81/0.51–0.58/0.26–0.29 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+Same-host two-worker cycle: started `bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2
+--tokio-workers 2` and then ran `--server-host 127.0.0.1 --client compiled --lean-workers 2
+--tokio-flavor multi_thread --tokio-workers 2` with `ROUNDS=3 CONNS=8 REQS=10000 PAYLOAD=1024`. The
+serve line is
+`serve|host=0.0.0.0|ports=8391,8395,8396,8392,8393,8394|commit=4e97039|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=0.0.0.0|topology=two-worker`.
+The `0.0.0.0` bind maps to IPv6 dual-stack `::` in `Runtime.Listener.bind`; the client connected to
+loopback `127.0.0.1`. `ROUNDS=3` gave one paired cycle per mode (`pairs=1`); the summary records
+`node=unobserved` and `topology=two-worker`. This is a separate server/client process pair on the
+same worker, not two hosts; **true separate-host echo was not run**. Ratios are that cycle's
+same-invocation `pair|` ratios (peer/LeanIn rps). The serve line carries `commit=4e97039`,
+`bindHost=0.0.0.0` and `topology=two-worker`; the metadata summary line carries `commit=4e97039`,
+`cores=8`, `pinning=0-7`, `cpuPlatform=AMD EPYC 9B45`.
+
+| topology | mode | pairs | LeanIn min rps (2/2) | Node min rps (1/1) / ratio | Tokio min rps (2/2) / ratio | ceiling min rps (1/1) / ratio | load (1/5/15) | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `two-worker` (same host) | `async` | 1 | 79422.2 | 164512.9 / 2.071 | 383581.0 / 4.830 | 782872.5 / 9.857 | 0.77/0.58/0.29 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (same host) | `cps` | 1 | 56197.8 | 165761.8 / 2.950 | 380409.8 / 6.769 | 772040.0 / 13.738 | 0.77/0.58/0.29 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (same host) | `vm` | 1 | 72388.2 | 163371.7 / 2.257 | 379710.8 / 5.245 | 757408.5 / 10.463 | 0.77–0.87/0.58–0.60/0.29–0.30 | `4e97039` | bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Coverage, skip notes and file index.** `b230-executor-4e97039.txt` has 54 `exec|` (18 at P=1, 12
+each at P=2/4/8), 25 `execpair|` (10 at P=1, 5 each at P=2/4/8) and 6 `execsummary|`; by peer
+`exec|` rows are LeanIn 23, Tokio 28 and Node 3. `b230-echo-local-4e97039.txt` has 36 `session|`, 27
+`pair|`, 11 `summary|` and 1 `order|`; `b230-echo-two-worker-4e97039.txt` has 12 `session|`, 9
+`pair|`, 11 `summary|`, 1 `order|` and 1 `serve|`; combined echo counts are 48 `session|`, 36
+`pair|`, 22 `summary|`, 2 `order|` and 1 `serve|`. Executor stderr (kept outside the repository on
+the worker) has 45 `skipped|` notes plus the Node version line, with reason totals
+`carrier-count-unsupported` 40, `shape-unsupported` 2 and `timer-clock-mismatch` 3; zero
+`exec-failure|`. Load ranges are recorded per stream above and per row in the sidecar.
+
+| file | producer | contents |
+| --- | --- | --- |
+| [`b230-executor-4e97039.txt`](../bench/results/b230-executor-4e97039.txt) | `bench/run.sh --suite executor` | 85 lines: 54 `exec\|`, 25 `execpair\|`, 6 `execsummary\|`, commit `4e97039`, `cores=8`, `pinning=0-7`, load `0.22–0.36 / 0.47–0.49 / 0.24–0.25` |
+| [`b230-echo-local-4e97039.txt`](../bench/results/b230-echo-local-4e97039.txt) | `bench/run.sh` local echo cycle | 75 lines: 36 `session\|`, 27 `pair\|`, 11 `summary\|`, 1 `order\|`, commit `4e97039`, load `0.33–0.81 / 0.48–0.58 / 0.25–0.29` |
+| [`b230-echo-two-worker-4e97039.txt`](../bench/results/b230-echo-two-worker-4e97039.txt) | `bench/run.sh --serve` + `--server-host` client | 34 lines: 1 `serve\|`, 1 `order\|`, 12 `session\|`, 9 `pair\|`, 11 `summary\|`, commit `4e97039`, load `0.77–0.87 / 0.58–0.60 / 0.29–0.30` |
+| [`campaign-b230-4e97039.md`](../bench/results/campaign-b230-4e97039.md) | campaign sidecar | provenance, setup notes, commands, coverage and skip notes, load ranges, observed results, limits and file index; external stderr and preflight/postflight captures stay outside the repository |
+
+**Limits and decision.** These are printed fixed-worker records for commit `4e97039` on
+`bench4-01a27fa0 / n4d-standard-8 / EPYC 9B45`: same-host two-worker only, no true separate-host
+echo, no perfstat/PMU/`perf record` claim, no cross-machine ratio against B213, B222, the local
+guanyin records or any other record, and no timer `execpair|` because of the timer clock mismatch.
+The decision is to keep these raw streams and the sidecar as printed evidence for `4e97039` and to
+make no runtime, driver, test or timing-threshold change; §13 and §14.6–§14.9 and their raw files
+remain unchanged historical records, no automated benchmark cadence was added, and the fixed
+worker's lifecycle was not changed by this measurement.
+
+### 14.11 Separate-host two-worker echo and software perfstat (measured on c5c452f)
+
+This subsection records a two-worker echo measurement with the server process on
+`bench5-01a27fa0` (`10.164.16.18`) and the client process on `bench6-01a27fa0`
+(`10.164.16.19`), plus software-only perfstat counter runs on `bench6-01a27fa0`, measured on
+2026-12-17 on commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` (`c5c452f`); the raw files,
+sidecar and this subsection were recorded in a later documentation/records-only commit, so the
+measured code commit stays `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`. Both workers are GCE
+`n4d-standard-8` (8 vCPU / 32 GB) in `europe-west4-a` with AMD EPYC 9B45, kernel `6.18.64`,
+NixOS 26.05 (Yarara), online CPUs `0-7` (`nproc` 8) and Nix 2.34.9. The raw streams are
+[`b213f-echo-separate-host-c5c452f.txt`](../bench/results/b213f-echo-separate-host-c5c452f.txt),
+[`b213f-runtime-perfstat-c5c452f.txt`](../bench/results/b213f-runtime-perfstat-c5c452f.txt),
+[`b213f-dispatch-perfstat-c5c452f.txt`](../bench/results/b213f-dispatch-perfstat-c5c452f.txt) and
+[`b213f-perfstat-c5c452f.txt`](../bench/results/b213f-perfstat-c5c452f.txt); full provenance,
+setup notes, exact commands, coverage, load ranges, observed rows and limitations are in
+[`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md). Record grammar and
+driver options are in [`bench/PROTOCOL.md`](../bench/PROTOCOL.md).
+
+**Transport and limits stated up front.** Direct VPC-internal connectivity between the workers
+was blocked by `bench5-01a27fa0`'s NixOS host firewall, which was active and accepted only tcp 22;
+a temporary GCE ingress rule for tcp 8391–8396 between `10.164.16.18/32` and
+`10.164.16.19/32` did not overcome the host firewall and was removed. A preliminary direct
+attempt timed out from `bench6-01a27fa0` on `10.164.16.18:8391–8396` and produced no accepted raw
+stream. The recorded echo therefore ran the server process on `bench5-01a27fa0` and the client
+process on `bench6-01a27fa0` over an IAP SSH loopback tunnel from the local workstation: local
+`ssh -L 127.0.0.1:18391–18396 → bench5 127.0.0.1:8391–8396` and local `ssh -R bench6
+127.0.0.1:8391–8396 → 127.0.0.1:18391–18396`, both through `gcloud --configuration=agents compute
+start-iap-tunnel`. The client used `--server-host 127.0.0.1`, so the client `summary|` lines
+record `serverHost=127.0.0.1` while the `serve|` line from `bench5-01a27fa0` records
+`bindHost=0.0.0.0`. The driver labels the rows `topology=two-worker`; the separate hosts are
+established by the server and client processes and the `serve|`/`summary|` fields plus the
+documented tunnel chain, **not by direct VPC-internal connectivity**, and no true separate-host
+VPC-internal echo is claimed. Tunnel throughput probes on `bench6-01a27fa0` measured 383.1 rps for
+8 connections × 100 rounds and 45.0 rps for 1 connection × 20 rounds (about 22 ms per roundtrip);
+a preliminary tunneled client invocation with `ROUNDS=3 CONNS=8 REQS=10000 PAYLOAD=1024` and
+`CLIENT_TIMEOUT=600` completed the first async cycle (8 lines) in about 14 minutes and was
+aborted at about 17 minutes elapsed because the full 12-session run would take about 42 minutes
+and risk the worker lease (partial output archived outside the repository, no accepted stream).
+The recorded client invocation used
+`ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180` (rounds=8000 per session, about
+21 s at 383.1 rps), keeping all client flags unchanged; throughput (~380 rps) is bottlenecked by
+the IAP SSH loopback tunnel round-trip latency, not by a VPC-internal network or server capacity.
+Both worker clones were at
+`c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` with empty `git status --porcelain` before and after,
+and `--pin-cpus none` produced `cores=8` and `pinning=0-7`; no CPU affinity was applied.
+Preflight/postflight load, capture times and process/port checks are in the sidecar. Software
+perfstat ran on `bench6-01a27fa0` at 22:42 UTC before the tunnel echo run, with no echo server or
+client process running on either worker (the preliminary direct-attempt server had been stopped),
+using `perf` 7.3.5 from nix and `perf_event_paranoid=2`; the `cycles` probe failed with `No
+supported events found. The cycles:u event is not supported.` (exit 1) while the
+`task-clock,context-switches,page-faults` probe succeeded (exit 0). `rssKb=na` is recorded because
+`/usr/bin/time` is absent on the bare worker.
+
+**Exact commands.** Full staging, build, interpreter-patch, preflight, tunnel, cleanup and
+postflight commands are in
+[`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md). The two local tunnel
+processes ran the exact `ssh` commands recorded there (worker key, known-hosts, IAP
+`ProxyCommand`, the six `-L` forwards to bench5 and six `-R` forwards from bench6 above, and
+`ExitOnForwardFailure=yes`). The measurement commands ran from the worker repository roots with
+`LD_LIBRARY_PATH` prefixed by `$PWD/.lake/build/lib`:
+
+```bash
+# bench5 server
+bash bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2 --tokio-workers 2
+
+# bench6 client over the tunnel (bounded REQS=1000)
+ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180 bash bench/run.sh \
+  --server-host 127.0.0.1 --client compiled --lean-workers 2 \
+  --tokio-flavor multi_thread --tokio-workers 2
+
+# bench6 perfstat (ran inside `nix shell nixpkgs#perf -c bash -c`, with LD_LIBRARY_PATH
+# prefixed by $PWD/.lake/build/lib; perfstat lines appended to the worker results file)
+M=c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0
+bash bench/runtime.sh --scenario wake-cross-worker --mode cps --carriers 2 --waiters 1 \
+  --stage full --iterations 200 --repeats 1 --pin-cpus none --commit "$M" \
+  --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  > ~/b213f-results/runtime-perfstat-c5c452f.txt 2> ~/b213f-results/runtime-perfstat.err
+bash bench/dispatch.sh --scenario dispatch --mode cps --workers 1 --streams 1 \
+  --variant inline --outcome-cell join --iterations 200 --repeats 1 --pin-cpus none \
+  --commit "$M" --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/dispatch-perfstat-c5c452f.txt 2>> ~/b213f-results/dispatch-perfstat.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" \
+  --perf-stat --perf-stat-mode software \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/dispatch-perfstat-c5c452f.txt 2>> ~/b213f-results/dispatch-perfstat.err
+bash bench/runtime.sh --scenario calibration --mode cps --iterations 200 --repeats 1 \
+  --pin-cpus none --commit "$M" --perf-stat --perf-stat-mode hardware \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" --perf-stat \
+  --perf-stat-mode hardware --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/runtime.sh --scenario calibration --mode cps --iterations 200 --repeats 1 \
+  --pin-cpus none --commit "$M" --perf-stat --perf-stat-mode auto \
+  --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+bash bench/dispatch.sh --scenario lifecycle-join --mode cps --workers 1 --streams 1 \
+  --iterations 200 --repeats 1 --pin-cpus none --commit "$M" --perf-stat \
+  --perf-stat-mode auto --perf-stat-out ~/b213f-results/perfstat-c5c452f.txt \
+  >> ~/b213f-results/mode-checks.out 2>> ~/b213f-results/mode-checks.err
+```
+
+**Two-worker echo over the IAP loopback tunnel (`b213f-echo-separate-host-c5c452f.txt`).**
+The bench5 server ran `bench/run.sh --serve --bind-host 0.0.0.0 --lean-workers 2
+--tokio-workers 2` and emitted exactly one
+`serve|host=0.0.0.0|ports=8391,8395,8396,8392,8393,8394|commit=c5c452f|leanWorkers=2|leanCarriers=2|tokioFlavor=multi_thread|tokioWorkers=2|nodeWorkers=1|bindHost=0.0.0.0|topology=two-worker`.
+The bench6 client ran `ROUNDS=3 CONNS=8 REQS=1000 PAYLOAD=1024 CLIENT_TIMEOUT=180 bash
+bench/run.sh --server-host 127.0.0.1 --client compiled --lean-workers 2 --tokio-flavor
+multi_thread --tokio-workers 2`. `ROUNDS=3` gave one paired cycle per mode (`pairs=1`); every
+session reports `rounds=8000`, `client=compiled`, `bindHost=127.0.0.1` and `topology=two-worker`.
+The metadata `summary|` line records `commit=c5c452f`, `node=unobserved`, `kernel=6.18.64`,
+`tokio=1.54.2`, `client=compiled`, `serverHost=127.0.0.1`, `leanWorkers=2`, `leanCarriers=2`,
+`tokioFlavor=multi_thread`, `tokioWorkers=2`, `nodeWorkers=1`, `bindHost=127.0.0.1`,
+`topology=two-worker`, `cores=8`, `pinning=0-7` and `cpuPlatform=AMD EPYC 9B45`.
+`topology=two-worker` is the driver's label; the server process and `serve|` line are on
+`bench5-01a27fa0` and the client process is on `bench6-01a27fa0` across the IAP loopback tunnel
+(`serverHost=127.0.0.1`), not direct VPC connectivity. Minima are the mode's single paired
+session values; ratios are the same-invocation `pair|` ratios (peer rps ÷ LeanIn rps, as
+printed), never cross-invocation or cross-host ratios. Load is the bench6 client host load
+(1/5/15-minute) from the mode's session load fields; bench5 server load is in the sidecar
+preflight/postflight captures.
+
+| topology | mode | pairs | LeanIn min rps (2/2) | Node min rps (1/1) / ratio | Tokio min rps (2/2) / ratio | ceiling min rps (1/1) / ratio | load (1/5/15) bench6 | measured on | device (server + client) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `async` | 1 | 364.7 | 366.4 / 1.005 | 367.1 / 1.007 | 363.9 / 0.998 | 0.02–0.09/0.04–0.05/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `cps` | 1 | 352.4 | 370.5 / 1.051 | 364.6 / 1.035 | 357.2 / 1.014 | 0.06–0.12/0.05–0.07/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| `two-worker` (tunnel; `serverHost=127.0.0.1`) | `vm` | 1 | 362.2 | 350.9 / 0.969 | 376.9 / 1.041 | 372.9 / 1.030 | 0.03–0.12/0.05–0.07/0.04–0.05 | `c5c452f` | bench5-01a27fa0 + bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Software perfstat and hardware/auto honesty (`b213f-runtime-perfstat-c5c452f.txt`,
+`b213f-dispatch-perfstat-c5c452f.txt`, `b213f-perfstat-c5c452f.txt`).** The four
+`--perf-stat-mode software` selections ran on `bench6-01a27fa0` with `--iterations 200 --repeats
+1 --pin-cpus none --commit c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`; every `bench|` record
+carries the full commit, `cores=8`, `pinning=0-7`, `kernel=6.18.64`, `cpuPlatform=AMD EPYC 9B45`
+and load `0.00/0.11/0.15`. Software `perfstat|` lines record `cycles=na`, `instructions=na`,
+decimal `taskClockMs`, integer `contextSwitches` and `pageFaults`, and `rssKb=na` (`/usr/bin/time`
+is absent on the worker); every line has `mode=cps` (the scenario mode, not the perfstat mode) and
+`repeat=1`. Rows 1–4 are the `--perf-stat-mode software` runs (line 1 runtime calibration, line 2
+runtime `wake-cross-worker`, line 3 dispatch `dispatch`, line 4 dispatch `lifecycle-join`). Rows
+5–6 are `--perf-stat-mode hardware` honesty runs (runtime calibration, dispatch `lifecycle-join`):
+`status=unavailable|reason=perf-failed` with `cycles=na`, `instructions=na`, `contextSwitches=na`,
+`pageFaults=na`, `rssKb=na`; no hardware counter is claimed. Rows 7–8 are `--perf-stat-mode auto`
+honesty runs (same selections): `status=software` via the software fallback, with
+`cycles=na|instructions=na` (no `cycles`/`instructions` value is claimed). Load for rows 5–8
+comes from `mode-checks.out`, kept outside the repository with the worker captures.
+
+| # | run | scenario | mode | status / reason | taskClockMs | contextSwitches | pageFaults | rssKb | load (1/5/15) | measured on | device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | runtime `--perf-stat-mode software` | `calibration` | `cps` | `status=software` | 24.83 | 0 | 1813 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 2 | runtime `--perf-stat-mode software` | `wake-cross-worker` | `cps` | `status=software` | 32.84 | 0 | 3139 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 3 | dispatch `--perf-stat-mode software` | `dispatch` | `cps` | `status=software` | 25.91 | 0 | 2634 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 4 | dispatch `--perf-stat-mode software` | `lifecycle-join` | `cps` | `status=software` | 25.77 | 0 | 2578 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 5 | runtime `--perf-stat-mode hardware` | `calibration` | `cps` | `status=unavailable` / `reason=perf-failed` | na | na | na | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 6 | dispatch `--perf-stat-mode hardware` | `lifecycle-join` | `cps` | `status=unavailable` / `reason=perf-failed` | na | na | na | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 7 | runtime `--perf-stat-mode auto` | `calibration` | `cps` | `status=software` | 24.86 | 0 | 1809 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+| 8 | dispatch `--perf-stat-mode auto` | `lifecycle-join` | `cps` | `status=software` | 25.93 | 0 | 2575 | na | 0.00/0.11/0.15 | `c5c452f` | bench6-01a27fa0 / n4d-standard-8 / EPYC 9B45 |
+
+**Coverage, skip notes and file index.** `b213f-echo-separate-host-c5c452f.txt` has 34 lines: 1
+`serve|`, 1 `order|`, 12 `session|`, 9 `pair|` and 11 `summary|`; one paired cycle per mode
+(`pairs=1`), every session `rounds=8000` (`CONNS` 8 × `REQS` 1000), load (bench6)
+`0.02–0.12 / 0.04–0.07 / 0.04–0.05`. No `setup-error|`, `exec-failure|`, `contract-failure|`,
+`status=incomplete` or `forced-kill|` line appears in any stdout or stderr; serve and client
+stderr captures are empty. `b213f-runtime-perfstat-c5c452f.txt` has 2 `bench|` lines (`calibration`,
+`wake-cross-worker`) and `b213f-dispatch-perfstat-c5c452f.txt` has 2 `bench|` lines (`dispatch`,
+`lifecycle-join`), each with the full commit, `cores=8`, `pinning=0-7` and load
+`0.00/0.11/0.15`. `b213f-perfstat-c5c452f.txt` has 8 `perfstat|` lines: 6 `status=software` (4
+software mode, 2 auto mode) and 2 `status=unavailable|reason=perf-failed` (hardware mode); every
+line is `mode=cps` with the full commit in `command=` and no numeric `cycles`/`instructions`.
+Perfstat stderr captures are empty. The four hardware/auto `bench|` stdout records
+(`mode-checks.out`) are kept outside the repository; the preliminary direct attempt and the
+aborted `REQS=10000` tunneled client attempt are archived outside the repository and not
+committed. Cleanup confirmed no benchmark processes and no listeners on ports 8391–8396 on either
+worker.
+
+| file | producer | contents |
+| --- | --- | --- |
+| [`b213f-echo-separate-host-c5c452f.txt`](../bench/results/b213f-echo-separate-host-c5c452f.txt) | bench5 `bench/run.sh --serve` + bench6 `bench/run.sh --server-host 127.0.0.1` over the IAP loopback tunnel | 34 lines: 1 `serve\|`, 1 `order\|`, 12 `session\|`, 9 `pair\|`, 11 `summary\|`; commit `c5c452f`, `serverHost=127.0.0.1`, `cores=8`, `pinning=0-7`, `cpuPlatform=AMD EPYC 9B45`; bench6 load `0.02–0.12/0.04–0.07/0.04–0.05`; `ROUNDS=3`, `CONNS=8`, `REQS=1000`, `PAYLOAD=1024`, `CLIENT_TIMEOUT=180` |
+| [`b213f-runtime-perfstat-c5c452f.txt`](../bench/results/b213f-runtime-perfstat-c5c452f.txt) | `bench/runtime.sh --scenario wake-cross-worker` with software perfstat | 2 `bench\|` lines: calibration and `wake-cross-worker`; commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`, `cores=8`, `pinning=0-7`, load `0.00/0.11/0.15` |
+| [`b213f-dispatch-perfstat-c5c452f.txt`](../bench/results/b213f-dispatch-perfstat-c5c452f.txt) | `bench/dispatch.sh` `dispatch` and `lifecycle-join` with software perfstat | 2 `bench\|` lines: `dispatch` (`variant=inline`, `outcomeCell=join`) and `lifecycle-join`; commit `c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0`, `cores=8`, `pinning=0-7`, load `0.00/0.11/0.15` |
+| [`b213f-perfstat-c5c452f.txt`](../bench/results/b213f-perfstat-c5c452f.txt) | `--perf-stat` sidecar output, software plus hardware/auto honesty runs | 8 `perfstat\|` lines: 6 `status=software` (`cycles=na`, `instructions=na`, decimal `taskClockMs`, integer `contextSwitches`/`pageFaults`, `rssKb=na`) and 2 `status=unavailable\|reason=perf-failed` (hardware mode, all counters `na`); every line `mode=cps` and command carries the full commit |
+| [`campaign-b213f-c5c452f.md`](../bench/results/campaign-b213f-c5c452f.md) | campaign sidecar | provenance, transport notes, setup, exact commands, coverage, observed rows, limits and file index; worker-side stderr, preflight/postflight and two-worker metadata stay outside the repository |
+
+**Limits and decision.** These are printed records for commit
+`c5c452f13c26fd0a7a6dfbd9ce07f7698bb87ff0` on `bench5-01a27fa0` (server) and `bench6-01a27fa0`
+(client and perfstat), both `n4d-standard-8 / EPYC 9B45`: the echo transport is the IAP SSH
+loopback tunnel and `serverHost=127.0.0.1`, not direct VPC-internal connectivity, so no true
+separate-host VPC-internal echo is claimed; no cross-machine, cross-host or cross-campaign ratio
+is claimed against B213, B230, B222 or any other record; only this cycle's same-invocation
+`pair|` ratios are recorded. No hardware counter or PMU claim is made where hardware counters
+are unavailable (`hardware` produced `status=unavailable|reason=perf-failed` with all counters
+`na`, `auto` produced `status=software` without claiming `cycles`/`instructions`, and `rssKb=na`
+records the absent `/usr/bin/time`). Timing rows are printed records, not asserted thresholds;
+the bounded `REQS=1000` workload and `CLIENT_TIMEOUT=180` are tunnel-latency accommodations while
+`ROUNDS=3 CONNS=8 PAYLOAD=1024` and all client flags stayed unchanged; historical records
+and §13 and §14.1–§14.10 remain byte-unchanged; no runtime, driver, test or timing-threshold
+change was made beyond the slice-1 perfstat mode in `c5c452f`; no automated benchmark cadence was
+added; workers were not created, stopped or deleted, and no firewall rule was changed during the
+recorded campaign.

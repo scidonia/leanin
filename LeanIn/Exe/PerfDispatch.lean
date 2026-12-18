@@ -719,6 +719,8 @@ private structure Options where
   caseExplicit    : Bool := false
   waiters         : Nat := 1
   waitersExplicit : Bool := false
+  operator        : String := "spawn"
+  operatorExplicit : Bool := false
   listScenarios   : Bool := false
   help            : Bool := false
 
@@ -1104,8 +1106,11 @@ private def captureOwnerPushE (pushRef : Std.Mutex (Option (Task.Item → BaseIO
   eIO (pushRef.atomically do set (some push))
   eIO (Task.Join.resolve readyJoin pushShared ())
 
-private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
-    (stream share burst : Nat) (signals pumpAcks acks : Array (Task.Join Unit))
+private def spscOwnerProg (ring : Runtime.LaneHandoff.SpscRing)
+    (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
+    (stream share burst : Nat) (passAcks acks : Array (Task.Join Unit))
+    (passCount : Runtime.AtomicUInt64)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
     (pushRef : Std.Mutex (Option (Task.Item → BaseIO Unit)))
     (readyJoin : Task.Join Unit) (pushShared : Task.Item → BaseIO Unit)
     (drainMode : Bool) (expectedTid? : Option Nat) : Task.EAsync IO.Error Unit := do
@@ -1116,20 +1121,28 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
       throw (.userError s!"handoff spsc: owner ran on tid {tid}, expected external tid {expected}")
   | none => pure ()
   captureOwnerPushE pushRef readyJoin pushShared
-  let mut pumpIdx := 0
+  let mut passIdx := 0
   for op in [0:share] do
     let mut taken := 0
     while taken < burst do
-      let arm ← monadLift (Runtime.LaneHandoff.SpscConsumer.arm cons ownerId)
-      match arm with
-      | .armed =>
-        let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-        let _ ← awaitJoinE sigJoin
-        pure ()
-      | .drain => pure ()
-      | .closed => throw (.userError "handoff spsc: consumer arm returned closed")
-      | .wrongOwner => throw (.userError "handoff spsc: consumer arm returned wrongOwner")
-      | .wakeFailed => throw (.userError "handoff spsc: consumer arm returned wakeFailed")
+      let mut gotWork := false
+      while !gotWork do
+        let wakeJoin ← eIO (Task.Join.new (α := Unit))
+        eIO (wakeBox.atomically do set (some wakeJoin))
+        let arm ← monadLift (Runtime.LaneHandoff.SpscConsumer.arm cons ownerId)
+        match arm with
+        | .armed =>
+          let _ ← awaitJoinE wakeJoin
+          eIO (wakeBox.atomically do set (none : Option (Task.Join Unit)))
+          let queued ← monadLift (Runtime.LaneHandoff.SpscRing.queuedCount ring)
+          if queued > 0 then
+            gotWork := true
+        | .drain =>
+          eIO (wakeBox.atomically do set (none : Option (Task.Join Unit)))
+          gotWork := true
+        | .closed => throw (.userError "handoff spsc: consumer arm returned closed")
+        | .wrongOwner => throw (.userError "handoff spsc: consumer arm returned wrongOwner")
+        | .wakeFailed => throw (.userError "handoff spsc: consumer arm returned wakeFailed")
       if drainMode then
         match ← monadLift (Runtime.LaneHandoff.SpscConsumer.drain (α := Nat) cons ownerId) with
         | .drained items =>
@@ -1142,7 +1155,7 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
               )
             taken := taken + 1
         | .wrongOwner => throw (.userError "handoff spsc: drain returned wrongOwner")
-      else
+      else do
         let mut go := true
         while go && taken < burst do
           match ← monadLift (Runtime.LaneHandoff.SpscConsumer.tryTake (α := Nat) cons ownerId) with
@@ -1152,9 +1165,10 @@ private def spscOwnerProg (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : U
           | .empty => go := false
           | .closed => throw (.userError "handoff spsc: tryTake returned closed")
           | .wrongOwner => throw (.userError "handoff spsc: tryTake returned wrongOwner")
-      let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-      eIO (Task.Join.resolve pumpAck pushShared ())
-      pumpIdx := pumpIdx + 1
+      let passAck ← getJoinE passAcks passIdx "spsc passAck"
+      eIO (Task.Join.resolve passAck pushShared ())
+      monadLift (Runtime.AtomicUInt64.storeRelease passCount (UInt64.ofNat (passIdx + 1)))
+      passIdx := passIdx + 1
     let ack ← getJoinE acks op "spsc ack"
     eIO (Task.Join.resolve ack pushShared ())
 
@@ -1245,6 +1259,22 @@ private def checkSpscWake (d : Runtime.LaneHandoff.SpscWakeDispatch) :
   | .wrongOwner => throw (.userError "handoff spsc: deliverWake returned wrongOwner")
   | .wakeFailed => throw (.userError "handoff spsc: doorbell wake failed")
 
+private def deliverSpscWakeE (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
+    (target : Runtime.LaneHandoff.WakeTarget)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
+    (ownerPush : Task.Item → BaseIO Unit) : Task.EAsync IO.Error Unit := do
+  let item := Task.Item.ofAction do
+    match ← wakeBox.atomically do
+      let pending ← get
+      set (none : Option (Task.Join Unit))
+      return pending
+    with
+    | some wakeJoin => Task.Join.resolve wakeJoin ownerPush ()
+    | none => pure ()
+  let wakeResult ← monadLift
+    (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
+  checkSpscWake wakeResult
+
 private def checkAdmission (what : String) (a : Sched.Executor.PinnedAdmission) :
     Task.EAsync IO.Error Unit :=
   match a with
@@ -1256,7 +1286,9 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
     (prod : Runtime.LaneHandoff.SpscProducer)
     (cons : Runtime.LaneHandoff.SpscConsumer) (ownerId : UInt64)
     (target : Runtime.LaneHandoff.WakeTarget) (stream share burst : Nat)
-    (signals pumpAcks acks : Array (Task.Join Unit))
+    (passAcks acks : Array (Task.Join Unit))
+    (passCount : Runtime.AtomicUInt64)
+    (wakeBox : Std.Mutex (Option (Task.Join Unit)))
     (pushRef : Std.Mutex (Option (Task.Item → BaseIO Unit)))
     (ready done start : Task.Join Unit) (pushShared : Task.Item → BaseIO Unit) :
     Task.EAsync IO.Error StreamResult := do
@@ -1268,7 +1300,6 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
     | none => throw (.userError "handoff spsc: owner push route not ready")
   let mut samples : List Nat := []
   let mut dispatched := 0
-  let mut pumpIdx := 0
   for op in [0:share] do
     let t0 ← eIO IO.monoNanosNow
     pushContentionE e contentionPinned contentionExt?
@@ -1278,26 +1309,20 @@ private def spscProducerProg (e : Runtime.Executor 256) (contentionPinned : Bool
       match ← monadLift (Runtime.LaneHandoff.SpscProducer.tryOffer prod 101 v) with
       | .accepted => offered := offered + 1
       | .full =>
-        let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-        let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-        let item := Task.Item.ofAction (Task.Join.resolve sigJoin ownerPush ())
-        let wakeResult ← monadLift
-          (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
-        let _ ← checkSpscWake wakeResult
-        let _ ← awaitJoinE pumpAck
-        pumpIdx := pumpIdx + 1
+        deliverSpscWakeE cons ownerId target wakeBox ownerPush
+        let before := (← monadLift (Runtime.AtomicUInt64.loadAcquire passCount)).toNat
+        match ← monadLift (Runtime.LaneHandoff.SpscProducer.tryOffer prod 101 v) with
+        | .accepted => offered := offered + 1
+        | .full =>
+          let passAck ← getJoinE passAcks before "spsc passAck"
+          let _ ← awaitJoinE passAck
+        | .closed => throw (.userError "handoff spsc: offer returned closed")
+        | .wrongOwner => throw (.userError "handoff spsc: offer returned wrongOwner")
+        | .wakeFailed => throw (.userError "handoff spsc: offer returned wakeFailed")
       | .closed => throw (.userError "handoff spsc: offer returned closed")
       | .wrongOwner => throw (.userError "handoff spsc: offer returned wrongOwner")
       | .wakeFailed => throw (.userError "handoff spsc: offer returned wakeFailed")
-    do
-      let sigJoin ← getJoinE signals pumpIdx "spsc signal"
-      let pumpAck ← getJoinE pumpAcks pumpIdx "spsc pumpAck"
-      let item := Task.Item.ofAction (Task.Join.resolve sigJoin ownerPush ())
-      let wakeResult ← monadLift
-        (Runtime.LaneHandoff.SpscConsumer.deliverWake cons ownerId target item)
-      let _ ← checkSpscWake wakeResult
-      let _ ← awaitJoinE pumpAck
-      pumpIdx := pumpIdx + 1
+    deliverSpscWakeE cons ownerId target wakeBox ownerPush
     let ack ← getJoinE acks op "spsc ack"
     let _ ← awaitJoinE ack
     let t1 ← eIO IO.monoNanosNow
@@ -1430,8 +1455,9 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
   let mut consArray : Array Runtime.LaneHandoff.SpscConsumer := #[]
   let mut targetArray : Array Runtime.LaneHandoff.WakeTarget := #[]
   let mut ackArrays : Array (Array (Task.Join Unit)) := #[]
-  let mut signalArrays : Array (Array (Task.Join Unit)) := #[]
-  let mut pumpAckArrays : Array (Array (Task.Join Unit)) := #[]
+  let mut passAckArrays : Array (Array (Task.Join Unit)) := #[]
+  let mut passCounts : Array Runtime.AtomicUInt64 := #[]
+  let mut wakeBoxes : Array (Std.Mutex (Option (Task.Join Unit))) := #[]
   let mut pushRefs : Array (Std.Mutex (Option (Task.Item → BaseIO Unit))) := #[]
   for s in [0:streamsCount] do
     let share := n / streamsCount + (if s < n % streamsCount then 1 else 0)
@@ -1442,15 +1468,17 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     match reg? with
     | some reg => regs := regs.push reg
     | none => pure ()
-    let (_, prod, cons) ← eIO (attachRing cap)
+    let (ring, prod, cons) ← eIO (attachRing cap)
     let acks ← newJoinArrayE share
-    let maxPumps := share * (burst + 1) + 8
-    let signals ← newJoinArrayE maxPumps
-    let pumpAcks ← newJoinArrayE maxPumps
+    let maxPasses := share * burst + 8
+    let passAcks ← newJoinArrayE maxPasses
+    let passCount ← eIO (Runtime.AtomicUInt64.new 0)
+    let wakeBox ← eIO (Std.Mutex.new (none : Option (Task.Join Unit)))
     let readyJoin ← eIO (Task.Join.new (α := Unit))
     let pushRef ← eIO (Std.Mutex.new (none : Option (Task.Item → BaseIO Unit)))
-    let ownerProg := spscOwnerProg cons 102 s share burst signals pumpAcks acks
-      pushRef readyJoin pushShared drainMode (if wake == "external" then extTid? else none)
+    let ownerProg := spscOwnerProg ring cons 102 s share burst passAcks acks passCount
+      wakeBox pushRef readyJoin pushShared drainMode
+      (if wake == "external" then extTid? else none)
     let h ← spawnOwnerE e wake worker extWorker? ownerProg
     ownerHandles := ownerHandles.push h
     readyJoins := readyJoins.push readyJoin
@@ -1458,8 +1486,9 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     consArray := consArray.push cons
     targetArray := targetArray.push target
     ackArrays := ackArrays.push acks
-    signalArrays := signalArrays.push signals
-    pumpAckArrays := pumpAckArrays.push pumpAcks
+    passAckArrays := passAckArrays.push passAcks
+    passCounts := passCounts.push passCount
+    wakeBoxes := wakeBoxes.push wakeBox
     pushRefs := pushRefs.push pushRef
   for j in readyJoins do
     let _ ← awaitJoinE j
@@ -1470,13 +1499,14 @@ private def handoffOwnedSpsc (e : Runtime.Executor 256) (wake : String) (workers
     let cons ← match consArray[s]? with | some x => pure x | none => throw (.userError "spsc cons index")
     let target ← match targetArray[s]? with | some x => pure x | none => throw (.userError "spsc target index")
     let acks ← match ackArrays[s]? with | some x => pure x | none => throw (.userError "spsc ack index")
-    let signals ← match signalArrays[s]? with | some x => pure x | none => throw (.userError "spsc signal index")
-    let pumpAcks ← match pumpAckArrays[s]? with | some x => pure x | none => throw (.userError "spsc pumpAck index")
+    let passAcks ← match passAckArrays[s]? with | some x => pure x | none => throw (.userError "spsc passAck index")
+    let passCount ← match passCounts[s]? with | some x => pure x | none => throw (.userError "spsc passCount index")
+    let wakeBox ← match wakeBoxes[s]? with | some x => pure x | none => throw (.userError "spsc wakeBox index")
     let pushRef ← match pushRefs[s]? with | some x => pure x | none => throw (.userError "spsc pushRef index")
     let ready ← getJoinE gates.ready s "spsc ready"
     let done ← getJoinE gates.done s "spsc done"
     let streamProg := spscProducerProg e contentionPinned contentionExt? prod cons 102 target
-      s share burst signals pumpAcks acks pushRef ready done gates.start pushShared
+      s share burst passAcks acks passCount wakeBox pushRef ready done gates.start pushShared
     let h ← eIO (Runtime.spawnShared e streamProg)
     handles := handles.push h
   for j in gates.ready do
@@ -2943,6 +2973,462 @@ private def runNativeSync (opts : Options) (mode : String) : IO RunResult := do
   | .ok r => pure r
   | .error err => throw err
 
+
+/-! ## Machine fastpath benchmark helpers -/
+
+private structure OpSampler where
+  data  : Std.Mutex (Array Nat)
+  start : Std.Mutex Nat
+
+private def OpSampler.new : IO OpSampler := do
+  pure { data := ← Std.Mutex.new (#[] : Array Nat), start := ← Std.Mutex.new 0 }
+
+private def OpSampler.beginOp (s : OpSampler) : IO Unit := do
+  let now ← IO.monoNanosNow
+  s.start.atomically do set now
+
+private def OpSampler.endOp (s : OpSampler) : IO Unit := do
+  let now ← IO.monoNanosNow
+  let t0 ← s.start.atomically do get
+  let delta := if now >= t0 then now - t0 else 0
+  s.data.atomically do set ((← get).push delta)
+
+private def OpSampler.take (s : OpSampler) : IO (List Nat) := do
+  let arr ← s.data.atomically do return (← get)
+  pure arr.toList
+
+private async def mfSpawnChild (u : Unit) (v : Nat) : Nat := do
+  return v + 1
+
+private async def mfAsyncSpawnLoop (u : Unit) (push : Task.Item → BaseIO Unit)
+    (sampler : OpSampler) (n : Nat) : Nat := do
+  let _i : Nat := 0
+  while _i < n do
+    OpSampler.beginOp sampler
+    let cell : LeanIn.Runtime.RawCell (Except IO.Error Nat) :=
+      await (mfSpawnChild.spawn push () _i)
+    let r : Except IO.Error Nat := await (LeanIn.Runtime.RawCell.await cell)
+    match r with
+    | .ok v =>
+      if v == _i + 1 then pure ()
+      else throw (IO.userError s!"machine-fastpath spawn: got {v}, expected {_i + 1}")
+    | .error e => throw e
+    OpSampler.endOp sampler
+    let _i := _i + 1
+  return n
+
+private async def mfDirectSpawnLoop (u : Unit) (push : Task.Item → BaseIO Unit)
+    (sampler : OpSampler) (n : Nat) : Nat := do
+  let _i : Nat := 0
+  while _i < n do
+    OpSampler.beginOp sampler
+    let v : Nat := await (mfSpawnChild.spawnAwait push () _i)
+    if v == _i + 1 then pure ()
+    else throw (IO.userError s!"machine-fastpath spawn: got {v}, expected {_i + 1}")
+    OpSampler.endOp sampler
+    let _i := _i + 1
+  return n
+
+private def mfCpsSpawnLoop (sampler : OpSampler) (n : Nat) :
+    Task.EAsync IO.Error Nat := do
+  for i in [0:n] do
+    eIO (OpSampler.beginOp sampler)
+    let h ← eAsync (Task.Async.spawn (Task.Async.ofIO (pure (i + 1) : IO Nat)))
+    let v ← eAsync (Task.Async.await h)
+    if v != i + 1 then
+      throw (.userError s!"machine-fastpath spawn: got {v}, expected {i + 1}")
+    eIO (OpSampler.endOp sampler)
+  return n
+
+private async def mfAsyncChannelLoop (u : Unit) (push : Task.Item → BaseIO Unit)
+    (ch : Task.Sync.Channel Nat) (sampler : OpSampler) (n : Nat) : Nat := do
+  let _i : Nat := 0
+  while _i < n do
+    OpSampler.beginOp sampler
+    let sendRes : Task.Sync.SendResult :=
+      await (LeanIn.Async.awaitOp push (Task.Sync.Channel.send ch _i))
+    match sendRes with
+    | .sent => pure ()
+    | _ => throw (IO.userError "machine-fastpath channel: send did not report sent")
+    let got : Task.Sync.RecvResult Nat :=
+      await (LeanIn.Async.awaitOp push (Task.Sync.Channel.recv ch))
+    match got with
+    | .value x =>
+      if x == _i then pure ()
+      else throw (IO.userError s!"machine-fastpath channel: received {x}, expected {_i}")
+    | _ => throw (IO.userError "machine-fastpath channel: receive did not return a value")
+    OpSampler.endOp sampler
+    let _i := _i + 1
+  return n
+
+private def mfCpsChannelLoop (ch : Task.Sync.Channel Nat) (sampler : OpSampler) (n : Nat) :
+    Task.EAsync IO.Error Nat := do
+  for i in [0:n] do
+    eIO (OpSampler.beginOp sampler)
+    match ← eAsync (Task.Sync.Channel.send ch i) with
+    | .sent => pure ()
+    | .full => throw (.userError "machine-fastpath channel: send returned full")
+    | .closed => throw (.userError "machine-fastpath channel: send returned closed")
+    match ← eAsync (Task.Sync.Channel.recv ch) with
+    | .value x =>
+      if x == i then pure ()
+      else throw (.userError s!"machine-fastpath channel: received {x}, expected {i}")
+    | .empty => throw (.userError "machine-fastpath channel: recv returned empty")
+    | .closed => throw (.userError "machine-fastpath channel: recv returned closed")
+    eIO (OpSampler.endOp sampler)
+  return n
+
+private inductive MfChannelPhase where
+  | pair (i : Nat)
+  | afterSend (i : Nat)
+  | sendFallback (i : Nat)
+  | recvFallback (i : Nat)
+
+private partial def mfDirectChannelDrive (push : Task.Item → BaseIO Unit)
+    (ch : Task.Sync.Channel Nat) (sampler : OpSampler) (n : Nat)
+    (k : Except IO.Error Nat → Task.Ctx → IO Unit) (ctx : Task.Ctx)
+    (phase : MfChannelPhase) : IO Unit := do
+  match phase with
+  | .sendFallback i =>
+    (Task.Sync.Channel.send ch i).step (fun sendRes ctx' => do
+      match sendRes with
+      | .sent => mfDirectChannelDrive push ch sampler n k ctx' (.afterSend i)
+      | .full => k (.error (.userError "machine-fastpath channel: send returned full")) ctx'
+      | .closed => k (.error (.userError "machine-fastpath channel: send returned closed")) ctx') ctx
+  | .recvFallback i =>
+    (Task.Sync.Channel.recv ch).step (fun got ctx' => do
+      match got with
+      | .value x =>
+        if x != i then
+          k (.error (.userError s!"machine-fastpath channel: received {x}, expected {i}")) ctx'
+        else
+          OpSampler.endOp sampler
+          mfDirectChannelDrive push ch sampler n k ctx' (.pair (i + 1))
+      | .empty => k (.error (.userError "machine-fastpath channel: recv returned empty")) ctx'
+      | .closed => k (.error (.userError "machine-fastpath channel: recv returned closed")) ctx') ctx
+  | .afterSend i =>
+    match ← Task.Sync.Channel.tryRecv ch push with
+    | .value x =>
+      if x != i then
+        k (.error (.userError s!"machine-fastpath channel: received {x}, expected {i}")) ctx
+      else
+        OpSampler.endOp sampler
+        mfDirectChannelDrive push ch sampler n k ctx (.pair (i + 1))
+    | .empty => mfDirectChannelDrive push ch sampler n k ctx (.recvFallback i)
+    | .closed => k (.error (.userError "machine-fastpath channel: recv returned closed")) ctx
+  | .pair startI =>
+    let mut i := startI
+    let mut next : Option MfChannelPhase := none
+    let mut failure : Option String := none
+    while failure.isNone && next.isNone && i < n do
+      OpSampler.beginOp sampler
+      let sendRes ← Task.Sync.Channel.trySend ch i push
+      match sendRes with
+      | .sent =>
+        let recvRes ← Task.Sync.Channel.tryRecv ch push
+        match recvRes with
+        | .value x =>
+          if x != i then
+            failure := some s!"machine-fastpath channel: received {x}, expected {i}"
+          else
+            OpSampler.endOp sampler
+            i := i + 1
+        | .empty => next := some (.recvFallback i)
+        | .closed => failure := some "machine-fastpath channel: recv returned closed"
+      | .full => next := some (.sendFallback i)
+      | .closed => failure := some "machine-fastpath channel: send returned closed"
+    match failure with
+    | some msg => k (.error (.userError msg)) ctx
+    | none =>
+      match next with
+      | some p => mfDirectChannelDrive push ch sampler n k ctx p
+      | none => k (.ok i) ctx
+
+private def mfDirectChannelComputation (push : Task.Item → BaseIO Unit)
+    (ch : Task.Sync.Channel Nat) (sampler : OpSampler) (n : Nat) :
+    Task.EAsync IO.Error (Nat × Nat) :=
+  ⟨fun k ctx => do
+    let t0 ← IO.monoNanosNow
+    let done : Except IO.Error Nat → Task.Ctx → IO Unit := fun r ctx' => do
+      match r with
+      | .ok completed =>
+        let t1 ← IO.monoNanosNow
+        let wallNs := if t1 >= t0 then t1 - t0 else 0
+        k (.ok (completed, wallNs)) ctx'
+      | .error e => k (.error e) ctx'
+    mfDirectChannelDrive push ch sampler n done ctx (.pair 0)⟩
+
+private async def mfAsyncSelectLoop (u : Unit) (push : Task.Item → BaseIO Unit)
+    (a : Task.Join Nat) (b : Task.Join Nat) (clock : Runtime.Clock) (sampler : OpSampler)
+    (n : Nat) : Nat := do
+  let _i : Nat := 0
+  while _i < n do
+    OpSampler.beginOp sampler
+    let out : Nat := await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select (LeanIn.Runtime.SelectArm.cell a id)
+        [LeanIn.Runtime.SelectArm.cell b id,
+         LeanIn.Runtime.SelectArm.timer clock (60000 : Std.Time.Millisecond.Offset) 0]))
+    if out == 1 then pure ()
+    else throw (IO.userError s!"machine-fastpath select: got {out}, expected 1")
+    OpSampler.endOp sampler
+    let _i := _i + 1
+  return n
+
+private def mfCpsSelectLoop (a b : Task.Join Nat) (clock : Runtime.Clock)
+    (sampler : OpSampler) (n : Nat) : Task.EAsync IO.Error Nat := do
+  for _ in [0:n] do
+    eIO (OpSampler.beginOp sampler)
+    let out ← eAsync (LeanIn.Runtime.select (LeanIn.Runtime.SelectArm.cell a id)
+      [LeanIn.Runtime.SelectArm.cell b id,
+       LeanIn.Runtime.SelectArm.timer clock (60000 : Std.Time.Millisecond.Offset) 0])
+    if out != 1 then
+      throw (.userError s!"machine-fastpath select: got {out}, expected 1")
+    eIO (OpSampler.endOp sampler)
+  return n
+
+private inductive MfSelectRun where
+  | done (completed : Nat)
+  | needWait (i : Nat)
+  | failed (message : String)
+
+private def mfDirectSelectRun (a b : Task.Join Nat) (sampler : OpSampler)
+    (startI n : Nat) : IO MfSelectRun := do
+  let mut i := startI
+  let mut out : Option MfSelectRun := none
+  while out.isNone do
+    if i >= n then
+      out := some (.done i)
+    else
+      OpSampler.beginOp sampler
+      match ← Task.Join.value? a with
+      | some v =>
+        if v == 1 then
+          OpSampler.endOp sampler
+          i := i + 1
+        else
+          out := some (.failed s!"machine-fastpath select: got {v}, expected 1")
+      | none =>
+        match ← Task.Join.value? b with
+        | some v =>
+          if v == 1 then
+            OpSampler.endOp sampler
+            i := i + 1
+          else
+            out := some (.failed s!"machine-fastpath select: got {v}, expected 1")
+        | none => out := some (.needWait i)
+  match out with
+  | some r => pure r
+  | none => pure (.failed "machine-fastpath select: internal loop state")
+
+private partial def mfDirectSelectDrive (clock : Runtime.Clock) (a b : Task.Join Nat)
+    (sampler : OpSampler) (n : Nat) (startI : Nat)
+    (k : Except IO.Error (Nat × Nat) → Task.Ctx → IO Unit) (ctx : Task.Ctx)
+    (t0 : Nat) : IO Unit := do
+  match ← mfDirectSelectRun a b sampler startI n with
+  | .done completed =>
+    let t1 ← IO.monoNanosNow
+    let wallNs := if t1 >= t0 then t1 - t0 else 0
+    k (.ok (completed, wallNs)) ctx
+  | .failed msg => k (.error (.userError msg)) ctx
+  | .needWait i =>
+    (LeanIn.Runtime.select (LeanIn.Runtime.SelectArm.cell a id)
+      [LeanIn.Runtime.SelectArm.cell b id,
+       LeanIn.Runtime.SelectArm.timer clock (60000 : Std.Time.Millisecond.Offset) 0]).step
+      (fun out ctx' => do
+        if out != 1 then
+          k (.error (.userError s!"machine-fastpath select: got {out}, expected 1")) ctx'
+        else
+          OpSampler.endOp sampler
+          mfDirectSelectDrive clock a b sampler n (i + 1) k ctx' t0) ctx
+
+private def mfDirectSelectComputation (clock : Runtime.Clock) (a b : Task.Join Nat)
+    (sampler : OpSampler) (n : Nat) : Task.EAsync IO.Error (Nat × Nat) :=
+  ⟨fun k ctx => do
+    let t0 ← IO.monoNanosNow
+    mfDirectSelectDrive clock a b sampler n 0 k ctx t0⟩
+
+private async def mfAsyncTimerLoop (u : Unit) (clock : Runtime.Clock)
+    (sampler : OpSampler) (n : Nat) : Nat := do
+  let _i : Nat := 0
+  while _i < n do
+    OpSampler.beginOp sampler
+    let slept : Unit := await (LeanIn.Runtime.Io.sleepRaw clock.schedule 1)
+    OpSampler.endOp sampler
+    let _i := _i + 1
+  return n
+
+private def mfCpsTimerLoop (clock : Runtime.Clock) (sampler : OpSampler) (n : Nat) :
+    Task.EAsync IO.Error Nat := do
+  for _ in [0:n] do
+    eIO (OpSampler.beginOp sampler)
+    let _ ← eAsync (Runtime.Time.sleep clock 1)
+    eIO (OpSampler.endOp sampler)
+  return n
+
+private partial def mfDirectTimerLoop (clock : Runtime.Clock) (sampler : OpSampler)
+    (cancel : Task.Cancel) (n : Nat) (completed : Nat)
+    (k : Except IO.Error (Nat × Nat) → Task.Ctx → IO Unit) (ctx : Task.Ctx)
+    (t0 : Nat) : IO Unit := do
+  if completed >= n then
+    let t1 ← IO.monoNanosNow
+    let wallNs := if t1 >= t0 then t1 - t0 else 0
+    k (.ok (completed, wallNs)) ctx
+  else
+    OpSampler.beginOp sampler
+    clock.schedule (1 : Std.Time.Millisecond.Offset) cancel (do
+      OpSampler.endOp sampler
+      mfDirectTimerLoop clock sampler cancel n (completed + 1) k ctx t0)
+
+private def mfDirectTimerComputation (clock : Runtime.Clock) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) :=
+  ⟨fun k ctx => do
+    let cancel ← Task.Cancel.new
+    let t0 ← IO.monoNanosNow
+    mfDirectTimerLoop clock sampler cancel n 0 k ctx t0⟩
+
+private def mfRunAsyncSpawn (e : Runtime.Executor 256) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfAsyncSpawnLoop () (Runtime.sharedPush e) sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunDirectSpawn (e : Runtime.Executor 256) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfDirectSpawnLoop () (Runtime.sharedPush e) sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunCpsSpawn (sampler : OpSampler) (n : Nat) :
+    Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfCpsSpawnLoop sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunAsyncChannel (e : Runtime.Executor 256) (sampler : OpSampler)
+    (ch : Task.Sync.Channel Nat) (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfAsyncChannelLoop () (Runtime.sharedPush e) ch sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunCpsChannel (ch : Task.Sync.Channel Nat) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfCpsChannelLoop ch sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunAsyncSelect (e : Runtime.Executor 256) (sampler : OpSampler)
+    (a b : Task.Join Nat) (clock : Runtime.Clock) (n : Nat) :
+    Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfAsyncSelectLoop () (Runtime.sharedPush e) a b clock sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunCpsSelect (a b : Task.Join Nat) (clock : Runtime.Clock)
+    (sampler : OpSampler) (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfCpsSelectLoop a b clock sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunAsyncTimer (clock : Runtime.Clock) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfAsyncTimerLoop () clock sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def mfRunCpsTimer (clock : Runtime.Clock) (sampler : OpSampler)
+    (n : Nat) : Task.EAsync IO.Error (Nat × Nat) := do
+  let t0 ← eIO IO.monoNanosNow
+  let completed ← mfCpsTimerLoop clock sampler n
+  let t1 ← eIO IO.monoNanosNow
+  pure (completed, t1 - t0)
+
+private def finishMachineFastpath (operator : String) (n : Nat) (res : Nat × Nat)
+    (sampler : OpSampler) : IO RunResult := do
+  let (completed, wallNs) := res
+  let samples ← OpSampler.take sampler
+  if completed != n then
+    throw (IO.userError s!"machine-fastpath {operator}: completed {completed}, expected {n}")
+  if samples.length != n then
+    throw (IO.userError s!"machine-fastpath {operator}: collected {samples.length} samples, expected {n}")
+  return { wallNs := wallNs,
+           fields := [("operator", operator), ("completed", toString completed)]
+             ++ nearestRankFields samples }
+
+private def runMachineFastpath (opts : Options) (mode : String) : IO RunResult := do
+  let n := opts.iterations
+  let operator := opts.operator
+  let e ← try Sched.Executor.new Task.Item 256 1
+    catch err => setupError s!"cannot create machine-fastpath executor: {err}"
+  let sampler ← try OpSampler.new
+    catch err => setupError s!"cannot create machine-fastpath sampler: {err}"
+  let push := Runtime.sharedPush e
+  let runPlain (prog : Task.EAsync IO.Error (Nat × Nat)) : IO (Nat × Nat) := do
+    match ← Runtime.run e prog with
+    | .ok r => pure r
+    | .error err => throw err
+  let runVirtualPlain (hc : Runtime.HarnessClock) (prog : Task.EAsync IO.Error (Nat × Nat)) :
+      IO (Nat × Nat) := do
+    match ← Runtime.runVirtual hc e prog with
+    | .ok r => pure r
+    | .error err => throw err
+  match operator with
+  | "spawn" =>
+    let res ← match mode with
+      | "async" => runPlain (mfRunAsyncSpawn e sampler n)
+      | "cps" => runPlain (mfRunCpsSpawn sampler n)
+      | "direct" => runPlain (mfRunDirectSpawn e sampler n)
+      | _ => setupError s!"machine-fastpath: unsupported mode '{mode}'"
+    finishMachineFastpath operator n res sampler
+  | "channel" =>
+    let ch ← try Task.Sync.Channel.new Nat 1
+      catch err => setupError s!"cannot create machine-fastpath channel: {err}"
+    let res ← match mode with
+      | "async" => runPlain (mfRunAsyncChannel e sampler ch n)
+      | "cps" => runPlain (mfRunCpsChannel ch sampler n)
+      | "direct" => runPlain (mfDirectChannelComputation push ch sampler n)
+      | _ => setupError s!"machine-fastpath: unsupported mode '{mode}'"
+    finishMachineFastpath operator n res sampler
+  | "select" =>
+    let hc ← try Runtime.HarnessClock.new
+      catch err => setupError s!"cannot create machine-fastpath harness clock: {err}"
+    let clock := Runtime.HarnessClock.clockWithWake hc push
+    let a ← try Task.Join.resolved (α := Nat) 1
+      catch err => setupError s!"cannot create machine-fastpath select cell: {err}"
+    let b ← try Task.Join.resolved (α := Nat) 2
+      catch err => setupError s!"cannot create machine-fastpath select cell: {err}"
+    let res ← match mode with
+      | "async" => runPlain (mfRunAsyncSelect e sampler a b clock n)
+      | "cps" => runPlain (mfRunCpsSelect a b clock sampler n)
+      | "direct" => runPlain (mfDirectSelectComputation clock a b sampler n)
+      | _ => setupError s!"machine-fastpath: unsupported mode '{mode}'"
+    finishMachineFastpath operator n res sampler
+  | "timer" =>
+    let hc ← try Runtime.HarnessClock.new
+      catch err => setupError s!"cannot create machine-fastpath harness clock: {err}"
+    let clock := Runtime.HarnessClock.clockWithWake hc push
+    let res ← match mode with
+      | "async" => runVirtualPlain hc (mfRunAsyncTimer clock sampler n)
+      | "cps" => runVirtualPlain hc (mfRunCpsTimer clock sampler n)
+      | "direct" => runVirtualPlain hc (mfDirectTimerComputation clock sampler n)
+      | _ => setupError s!"machine-fastpath: unsupported mode '{mode}'"
+    let now ← Runtime.HarnessClock.now hc
+    if now != n * 1_000_000 then
+      throw (IO.userError
+        s!"machine-fastpath timer: virtual clock advanced to {now}, expected {n * 1_000_000}")
+    let pending ← Runtime.HarnessClock.pending hc
+    if pending != 0 then
+      throw (IO.userError s!"machine-fastpath timer: {pending} virtual timers remain pending")
+    finishMachineFastpath operator n res sampler
+  | _ => setupError s!"machine-fastpath: unsupported operator '{operator}'"
+
 private def runHandoffDispatch (opts : Options) (workers : Nat) : IO RunResult := do
   if opts.lanePath == "ffi" then
     runHandoffDispatchFfi opts
@@ -2967,7 +3453,9 @@ private def scenarioTable : List (String × List String × String) := [
   ("handoff-matrix", ["cps"],
    "N burst origin-to-destination handoff operations across route, handoff, contention and tail axes"),
   ("native-sync", ["async", "cps"],
-   "N native sync contention, parked, cancel or close rounds across families, waiters and public async/cps modes")
+   "N native sync contention, parked, cancel or close rounds across families, waiters and public async/cps modes"),
+  ("machine-fastpath", ["async", "cps", "direct"],
+   "N compiled machine, EAsync or direct candidate machine-op cycles across spawn, select, channel and timer")
 ]
 
 private def modesText (ms : List String) : String := String.intercalate "," ms
@@ -2991,24 +3479,26 @@ private def checkPair (scenario mode : String) : Except String Unit :=
       .error s!"mode '{mode}' is not supported for scenario '{scenario}' (supported: {modesText modes})"
 
 private def helpText : String :=
-  "Usage: perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel|handoff-dispatch|handoff-matrix|native-sync>\n" ++
-  "                    --mode <async|cps> [options]\n" ++
+  "Usage: perfDispatch --scenario <dispatch|lifecycle-join|lifecycle-rawcell|lifecycle-outcome|lifecycle-spawn-cancel|handoff-dispatch|handoff-matrix|native-sync|machine-fastpath>\n" ++
+  "                    --mode <async|cps|direct> [options]\n" ++
   "       perfDispatch --list-scenarios\n" ++
   "       perfDispatch --help\n" ++
   "\n" ++
   "Runs one scenario once and prints one bench|... BENCH-RECORD (protocol=1) line.\n" ++
-  "Only mode cps is supported for every scenario except native-sync (async or cps).\n" ++
+  "Only mode cps is supported for every scenario except native-sync (async or cps) and\n" ++
+  "machine-fastpath (async, cps or direct).\n" ++
   "\n" ++
   "Options:\n" ++
   "  --scenario <name>        scenario name (required)\n" ++
-  "  --mode <async|cps>       mode label (required; async only for native-sync)\n" ++
+  "  --mode <async|cps|direct> mode label (required; async for native-sync and machine-fastpath,\n" ++
+  "                           direct only for machine-fastpath)\n" ++
   "  --iterations <N>         total exchanges/operations/rounds N (default 1000; positive)\n" ++
   "  --repeat <R>             1-based repeat label (default 1; positive)\n" ++
   "  --commit <sha>           commit override (default git rev-parse HEAD, else unknown)\n" ++
   "  --workers <N>            executor carrier count, 1..64 (default 1; default 2 for\n" ++
-  "                           handoff-matrix; not valid for native-sync)\n" ++
+  "                           handoff-matrix; not valid for native-sync or machine-fastpath)\n" ++
   "  --streams <C>            stream count splitting N operations (default 1; positive; N >= C;\n" ++
-  "                           not valid for native-sync)\n" ++
+  "                           not valid for native-sync or machine-fastpath)\n" ++
   "  --variant <inline|shared|mailbox>\n" ++
   "                           dispatch variant (default inline; scenario dispatch only)\n" ++
   "  --outcome-cell <join|cell>\n" ++
@@ -3032,6 +3522,8 @@ private def helpText : String :=
   "  --case <contention|parked|cancel|close>\n" ++
   "                           native-sync case (default parked; close is channel only)\n" ++
   "  --waiters <N>            native-sync waiters 1..256 (default 1)\n" ++
+  "  --operator <spawn|select|channel|timer>\n" ++
+  "                           machine-fastpath operator (default spawn)\n" ++
   "  --list-scenarios         print one scenario line per shape in canonical order\n" ++
   "  --help                   print this help\n" ++
   "\n" ++
@@ -3051,6 +3543,8 @@ private def helpText : String :=
   "    dispatched == completed == N * burst; workers >= 2; contention is 0|1.\n" ++
   "  native-sync: family, path, case, waiters, completed, samples, p50Ns, p99Ns, p999Ns\n" ++
   "    path=public; completed == samples == N.\n" ++
+  "  machine-fastpath: operator, completed, samples, p50Ns, p99Ns, p999Ns\n" ++
+  "    operator is spawn|select|channel|timer; completed == samples == N.\n" ++
   "  Every other optional value is decimal. The dispatch cell outcome is a local measured baseline\n" ++
   "  single-assignment cell holding its value and waiter list under one Std.Mutex, not a runtime\n" ++
   "  primitive claim.\n" ++
@@ -3153,6 +3647,7 @@ private partial def parseArgs (o : Options) : List String → Except String Opti
   | ["--family"] => .error "--family needs a value"
   | ["--case"] => .error "--case needs a value"
   | ["--waiters"] => .error "--waiters needs a value"
+  | ["--operator"] => .error "--operator needs a value"
   | "--scenario" :: v :: rest => parseArgs { o with scenario := some v } rest
   | "--mode" :: v :: rest => parseArgs { o with mode := some v } rest
   | "--iterations" :: v :: rest =>
@@ -3231,6 +3726,11 @@ private partial def parseArgs (o : Options) : List String → Except String Opti
     match parseBoundedPositive "--waiters" v 256 with
     | .ok n => parseArgs { o with waiters := n, waitersExplicit := true } rest
     | .error msg => .error msg
+  | "--operator" :: v :: rest =>
+    match v with
+    | "spawn" | "select" | "channel" | "timer" =>
+      parseArgs { o with operator := v, operatorExplicit := true } rest
+    | _ => .error s!"--operator must be spawn, select, channel or timer, got '{v}'"
   | "--list-scenarios" :: rest => parseArgs { o with listScenarios := true } rest
   | "--help" :: rest => parseArgs { o with help := true } rest
   | arg :: _ => .error s!"unknown or incomplete argument '{arg}'"
@@ -3270,6 +3770,7 @@ private def validateKnobs (scenario : String) (opts : Options) : Except String U
   let isHandoffDispatch := scenario == "handoff-dispatch"
   let isHandoffMatrix := scenario == "handoff-matrix"
   let isNativeSync := scenario == "native-sync"
+  let isMachineFastpath := scenario == "machine-fastpath"
   let isHandoff := isHandoffDispatch || isHandoffMatrix
   if opts.variantExplicit || opts.outcomeExplicit then
     if scenario != "dispatch" then
@@ -3290,8 +3791,12 @@ private def validateKnobs (scenario : String) (opts : Options) : Except String U
     .error "--route, --handoff and --contention are valid for scenario handoff-matrix only"
   if (opts.familyExplicit || opts.caseExplicit || opts.waitersExplicit) && !isNativeSync then
     .error "--family, --case and --waiters are valid for scenario native-sync only"
+  if opts.operatorExplicit && !isMachineFastpath then
+    .error "--operator is valid for scenario machine-fastpath only"
   if isNativeSync && (opts.workersExplicit || opts.streamsExplicit) then
     .error "--workers and --streams are not supported for scenario native-sync"
+  if isMachineFastpath && (opts.workersExplicit || opts.streamsExplicit) then
+    .error "--workers and --streams are not supported for scenario machine-fastpath"
   if opts.iterations < opts.streams then
     .error s!"--iterations ({opts.iterations}) must be at least --streams ({opts.streams})"
   if isHandoffDispatch then
@@ -3350,6 +3855,8 @@ private def runScenario (scenario mode : String) (opts : Options) : IO RunResult
     runHandoffMatrix opts (effectiveWorkers scenario opts)
   | "native-sync" =>
     runNativeSync opts mode
+  | "machine-fastpath" =>
+    runMachineFastpath opts mode
   | _ => setupError s!"unknown scenario '{scenario}'"
 
 private def runOne (processStart : Nat) (opts : Options) (scenario mode : String) :

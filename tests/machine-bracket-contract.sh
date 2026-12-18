@@ -788,7 +788,7 @@ mb-helper-type|name=LeanIn.Async.finallyEntry|{ε α : Type} → [LeanIn.Runtime
 mb-helper|name=LeanIn.Async.finallyEntryPinned|status=present|visibility=public|kind=defn
 mb-helper-type|name=LeanIn.Async.finallyEntryPinned|{ε α : Type} → [LeanIn.Runtime.IntoRaise ε] → [LeanIn.Runtime.OutOfRaise ε] → LeanIn.Runtime.PinnedConn → (LeanIn.Async.CompletionOf ε α → LeanIn.Async.AbortDestination → IO Unit) → ((Unit → IO Unit) → (ε → IO Unit) → LeanIn.Async.AbortDestination → IO Unit) → (Except ε α → LeanIn.Task.Ctx → IO Unit) → LeanIn.Async.AbortDestination → LeanIn.Task.Ctx → IO Unit
 mb-helper|name=LeanIn.Task.Async.finallyWith|status=present|visibility=public|kind=defn
-mb-helper-type|name=LeanIn.Task.Async.finallyWith|{α : Type} → LeanIn.Task.Async α → ((Except IO.Error Unit → IO Unit) → LeanIn.Task.Ctx → LeanIn.Task.Cancel → IO Unit) → LeanIn.Task.Async α
+mb-helper-type|name=LeanIn.Task.Async.finallyWith|{α : Type} → LeanIn.Task.Async α → ((Except IO.Error Unit → IO Unit) → LeanIn.Task.Ctx → LeanIn.Task.Cancel → IO Unit) → optParam (Option (α → IO.Error → α)) none → LeanIn.Task.Async α
 mb-helper|name=LeanIn.Task.Async.«finally»|status=present|visibility=public|kind=defn|factoring=finallyWith
 EOF
 }
@@ -873,7 +873,7 @@ mb2_helper_ok() {
     LeanIn.Async.finallyEntryPinned)
       expected_ty='{ε α : Type} → [Runtime.IntoRaise ε] → [Runtime.OutOfRaise ε] → Runtime.PinnedConn → (Async.CompletionOf ε α → Async.AbortDestination → IO Unit) → ((Unit → IO Unit) → (ε → IO Unit) → Async.AbortDestination → IO Unit) → (Except ε α → Task.Ctx → IO Unit) → Async.AbortDestination → Task.Ctx → IO Unit' ;;
     LeanIn.Task.Async.finallyWith)
-      expected_ty='{α : Type} → Task.Async α → ((Except IO.Error Unit → IO Unit) → Task.Ctx → Task.Cancel → IO Unit) → Task.Async α' ;;
+      expected_ty='{α : Type} → Task.Async α → ((Except IO.Error Unit → IO Unit) → Task.Ctx → Task.Cancel → IO Unit) → optParam (Option (α → IO.Error → α)) none → Task.Async α' ;;
     *) return 1 ;;
   esac
   [ "$ty" = "$expected_ty" ] || return 1
@@ -1094,12 +1094,17 @@ mb2_detector_controls() {
     setup_error "MB2: the helper detector accepted a swapped parameter relation" \
       "the detector's own control, not the MB2 Then"
   fi
+  near="${good_helper/optParam (Option (α → IO.Error → α)) none → /}"
+  if mb2_helper_report_ok "$near"; then
+    setup_error "MB2: the helper detector accepted finallyWith without the optional ordinary-completion failure sink" \
+      "the detector's own control, not the MB2 Then"
+  fi
   near="${good_helper/factoring=finallyWith/factoring=none}"
   if mb2_helper_report_ok "$near"; then
     setup_error "MB2: the helper detector accepted a task-layer finally value not referencing finallyWith" \
       "the detector's own control, not the MB2 Then"
   fi
-  printf 'MB2 control: the dump/helper detectors accepted well-formed reports and rejected a run bypassing runWithAbort, a runWithAbort not calling finallyDirect, wrong finalizer family/capture order, pinned/non-pinned helper mixups, a plain host carrying .finally or departing direct shape, missing/private helpers, a swapped parameter relation and factoring=none\n'
+  printf 'MB2 control: the dump/helper detectors accepted well-formed reports and rejected a run bypassing runWithAbort, a runWithAbort not calling finallyDirect, wrong finalizer family/capture order, pinned/non-pinned helper mixups, a plain host carrying .finally or departing direct shape, missing/private helpers, a swapped parameter relation, finallyWith without the optional failure sink and factoring=none\n'
 }
 
 check_mb2() {

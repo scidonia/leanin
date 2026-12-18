@@ -645,10 +645,29 @@ na1_dump_ok() {
     *AbortDestination.unscoped*) return 1 ;;
   esac
 
+  # Adjacent single-use spawn+join collapses to nbChild.spawnAwaitWithAbort (four call arguments,
+  # final argument the caller's __asyncAbort) with no spawnWithAbort, bare spawn or unscoped.
   step="$(na_step_block nbSpawnParent "$dump")"
   [ -n "$step" ] || return 1
   spawn_flat="$(na_flat "$step")"
+  if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawnWithAbort'; then return 1; fi
   if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawn([^A-Za-z0-9_]|$)'; then return 1; fi
+  mapfile -t args < <(na_call_args_block "nbChild.spawnAwaitWithAbort" "$step") || return 1
+  n="${#args[@]}"
+  [ "$n" -eq 4 ] || return 1
+  last="${args[$((n - 1))]}"
+  [ "$last" = "__asyncAbort" ] || return 1
+  case "$spawn_flat" in
+    *AbortDestination.unscoped*) return 1 ;;
+  esac
+
+  # Non-adjacent spawn+join keeps the cell path: spawnWithAbort with three arguments whose last is
+  # the caller's __asyncAbort, no spawnAwaitWithAbort/bare spawn/unscoped, and a later cell await.
+  step="$(na_step_block nbSpawnDelayedParent "$dump")"
+  [ -n "$step" ] || return 1
+  spawn_flat="$(na_flat "$step")"
+  if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawn([^A-Za-z0-9_]|$)'; then return 1; fi
+  if printf '%s\n' "$spawn_flat" | grep -Eq 'nbChild[.]spawnAwaitWithAbort'; then return 1; fi
   mapfile -t args < <(na_call_args_block "nbChild.spawnWithAbort" "$step") || return 1
   n="${#args[@]}"
   [ "$n" -eq 3 ] || return 1
@@ -656,6 +675,10 @@ na1_dump_ok() {
   [ "$last" = "__asyncAbort" ] || return 1
   case "$spawn_flat" in
     *AbortDestination.unscoped*) return 1 ;;
+  esac
+  case "$spawn_flat" in
+    *'cell.await'* | *'RawCell.await'*) : ;;
+    *) return 1 ;;
   esac
 
   # Requirement 4: generated with-abort runners, their public counterparts and runWithAbort.
@@ -692,14 +715,12 @@ na1_dump_ok() {
 }
 
 na1_diagnose() {
-  local dump="$1" flat
-  flat="$(na_flat "$(na_step_block nbOpSend "$dump")")"
+  local dump="$1" flat step
+  step="$(na_step_block nbOpSend "$dump")"
+  flat="$(na_flat "$step")"
   if printf '%s\n' "$flat" | grep -q 'LeanIn.Async.Op.send'; then
-    if ! printf '%s\n' "$flat" | grep -Eq '__asyncAbort[[:space:]]+[A-Za-z_(]'; then
-      printf '%s\n' "Op.send continuation has no __asyncAbort application in its error arm"
-    fi
-    if printf '%s\n' "$flat" | grep -q '__asyncDone.fail'; then
-      printf '%s\n' "Op.send continuation error arm still routes through __asyncDone.fail"
+    if na_op_formals_ok LeanIn.Async.Op.send "$step" send; then :; else
+      printf '%s\n' "Op.send continuation error arm does not route transport errors to __asyncAbort while the success arm continues"
     fi
   fi
   flat="$(na_flat "$(na_step_block nbParent "$dump")")"
@@ -707,8 +728,18 @@ na1_diagnose() {
     printf '%s\n' "nbParent.step does not invoke nbChild.spawnAwaitWithAbort with the caller's __asyncAbort"
   fi
   flat="$(na_flat "$(na_step_block nbSpawnParent "$dump")")"
+  if printf '%s\n' "$flat" | grep -q 'nbChild.spawnAwaitWithAbort'; then :; else
+    printf '%s\n' "nbSpawnParent.step does not invoke nbChild.spawnAwaitWithAbort with the caller's __asyncAbort"
+  fi
+  if printf '%s\n' "$flat" | grep -Eq 'nbChild[.]spawnWithAbort'; then
+    printf '%s\n' "nbSpawnParent.step still invokes nbChild.spawnWithAbort instead of the collapsed spawnAwaitWithAbort"
+  fi
+  flat="$(na_flat "$(na_step_block nbSpawnDelayedParent "$dump")")"
   if printf '%s\n' "$flat" | grep -q 'nbChild.spawnWithAbort'; then :; else
-    printf '%s\n' "nbSpawnParent.step does not invoke nbChild.spawnWithAbort with the caller's __asyncAbort"
+    printf '%s\n' "nbSpawnDelayedParent.step does not invoke nbChild.spawnWithAbort with the caller's __asyncAbort"
+  fi
+  if printf '%s\n' "$flat" | grep -q 'nbChild.spawnAwaitWithAbort'; then
+    printf '%s\n' "nbSpawnDelayedParent.step collapsed instead of keeping the cell spawnWithAbort path"
   fi
   if [ -z "$(na_decl_block '^def nbChild[.]spawnWithAbort([ ]|$)' "$dump")" ]; then
     printf '%s\n' "generated nbChild.spawnWithAbort declaration is absent"
@@ -720,6 +751,22 @@ na1_diagnose() {
 
 na1_detector_controls() {
   local good near
+  mutate_block() { # <header-regex> <old-line> <new-line>
+    awk -v hdr="$1" -v old="$2" -v new="$3" '
+      function is_header(l) {
+        return l ~ /^(private )?(structure|inductive|def|partial def|opaque|theorem) / ||
+          l ~ /^@\[[^]]*\][ ]+def /
+      }
+      {
+        if (is_header($0)) {
+          if ($0 ~ hdr) inblock = 1
+          else if (inblock) inblock = 0
+        }
+        if (inblock && $0 == old) print new
+        else print $0
+      }
+    '
+  }
   good="$(cat <<'EOF'
 def nbOpSend.step : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbOpSend.St → IO Unit :=
@@ -836,17 +883,36 @@ fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c s
         fail := fun __asyncFail1 =>
           nbParent.step._unsafe_rec c (nbParent.St.s1 __asyncFail1 push __asyncDone __asyncAbort) }
       __asyncAbort
-partial def nbSpawnParent.step._unsafe_rec : [LeanIn.Runtime.IntoRaise IO.Error] →
+def nbSpawnParent.step : [LeanIn.Runtime.IntoRaise IO.Error] →
   [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbSpawnParent.St → IO Unit :=
 fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
   match st with
-  | nbSpawnParent.St.s1 push __asyncDone __asyncAbort cell =>
+  | nbSpawnParent.St.s0 push __asyncDone __asyncAbort =>
+    nbChild.spawnAwaitWithAbort push c
+      {
+        done := fun __leanInAsyncInl0 =>
+          (fun _r => do
+              __asyncDone.done ()
+              pure ())
+            (Except.ok __leanInAsyncInl0),
+        fail := fun __leanInAsyncInl1 =>
+          (fun _r => do
+              __asyncDone.done ()
+              pure ())
+            (Except.error __leanInAsyncInl1) }
+      __asyncAbort
+partial def nbSpawnDelayedParent.step._unsafe_rec : [LeanIn.Runtime.IntoRaise IO.Error] →
+  [LeanIn.Runtime.OutOfRaise IO.Error] → LeanIn.Async.Op.Interface → nbSpawnDelayedParent.St → IO Unit :=
+fun [LeanIn.Runtime.IntoRaise IO.Error] [LeanIn.Runtime.OutOfRaise IO.Error] c st =>
+  match st with
+  | nbSpawnDelayedParent.St.s1 push __asyncDone __asyncAbort cell =>
+    let _marker := 0;
     cell.await fun _r => do
       __asyncDone.done ()
       pure ()
-  | nbSpawnParent.St.s0 push __asyncDone __asyncAbort => do
+  | nbSpawnDelayedParent.St.s0 push __asyncDone __asyncAbort => do
     let cell ← nbChild.spawnWithAbort push c __asyncAbort
-    nbSpawnParent.step._unsafe_rec c (nbSpawnParent.St.s1 push __asyncDone __asyncAbort cell)
+    nbSpawnDelayedParent.step._unsafe_rec c (nbSpawnDelayedParent.St.s1 push __asyncDone __asyncAbort cell)
 structure LeanIn.Async.CompletionOf (ε α : Type) : Type
 number of parameters: 2
 fields:
@@ -920,19 +986,59 @@ EOF
     setup_error "NA1: the detector accepted an Op error arm jumping instead of aborting" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | sed 's/^    nbChild\.spawnAwaitWithAbort push c$/    nbChild.spawnAwait push c/')"
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbParent[.]step[.]_unsafe_rec([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnAwait push c')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted spawnAwait instead of spawnAwaitWithAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | sed 's/^      __asyncAbort$//')"
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnAwait push c')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted adjacent spawnAwait instead of the collapsed spawnAwaitWithAbort" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '    nbChild.spawnAwaitWithAbort push c' '    nbChild.spawnWithAbort push c')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted the old adjacent nbChild.spawnWithAbort lowering" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbParent[.]step[.]_unsafe_rec([ ]|$)' '      __asyncAbort' '')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted a spawnAwaitWithAbort call without the caller's __asyncAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  near="$(printf '%s\n' "$good" | sed 's/^      __asyncAbort$/      LeanIn.Async.AbortDestination.unscoped/')"
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '      __asyncAbort' '')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted an adjacent spawnAwaitWithAbort call without the caller's __asyncAbort" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbParent[.]step[.]_unsafe_rec([ ]|$)' '      __asyncAbort' '      LeanIn.Async.AbortDestination.unscoped')"
   if na1_dump_ok "$near"; then
     setup_error "NA1: the detector accepted an unscoped destination instead of the state __asyncAbort" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^def nbSpawnParent[.]step([ ]|$)' '      __asyncAbort' '      LeanIn.Async.AbortDestination.unscoped')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted an adjacent unscoped destination" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnAwaitWithAbort push c __asyncAbort')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted a non-adjacent wrong runner instead of spawnWithAbort" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted a non-adjacent spawnWithAbort call without the caller's __asyncAbort" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    let cell ← nbChild.spawnWithAbort push c __asyncAbort' '    let cell ← nbChild.spawnWithAbort push c LeanIn.Async.AbortDestination.unscoped')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted a non-adjacent unscoped destination" \
+      "the detector's own control, not the NA1 Then"
+  fi
+  near="$(printf '%s\n' "$good" | mutate_block '^partial def nbSpawnDelayedParent[.]step[.]_unsafe_rec([ ]|$)' '    cell.await fun _r => do' '    pure ()')"
+  if na1_dump_ok "$near"; then
+    setup_error "NA1: the detector accepted a non-adjacent shape without a later cell await" \
       "the detector's own control, not the NA1 Then"
   fi
   near="$(printf '%s\n' "$good" | sed 's/LeanIn\.Async\.Op\.Interface → IO (LeanIn\.Runtime\.RawCell/LeanIn.Async.Op.Interface → LeanIn.Async.AbortDestination → IO (LeanIn.Runtime.RawCell/')"
@@ -950,7 +1056,7 @@ EOF
     setup_error "NA1: the detector accepted a with-abort runner not starting through runWithAbort" \
       "the detector's own control, not the NA1 Then"
   fi
-  printf 'NA1 control: the dump detector accepted a well-formed generated dump and rejected an Op error arm calling __asyncDone.fail, applying __asyncAbort to a different binder, lacking __asyncAbort or jumping to a state, public spawnAwait instead of spawnAwaitWithAbort, a missing caller abort argument, the unscoped destination instead of the state __asyncAbort, a public spawn or spawnAwait signature carrying AbortDestination, and a with-abort runner not starting through runWithAbort\n'
+  printf 'NA1 control: the dump detector accepted a well-formed generated dump with adjacent spawnAwaitWithAbort and non-adjacent spawnWithAbort shapes and rejected an Op error arm calling __asyncDone.fail, applying __asyncAbort to a different binder, lacking __asyncAbort or jumping to a state, public or adjacent spawnAwait instead of spawnAwaitWithAbort, the old adjacent spawnWithAbort lowering, missing adjacent or non-adjacent caller abort arguments, unscoped destinations, a non-adjacent wrong runner or missing later cell await, a public spawn or spawnAwait signature carrying AbortDestination, and a with-abort runner not starting through runWithAbort\n'
 }
 
 write_na1_dump_module() {
@@ -1016,12 +1122,19 @@ async def nbSpawnParent (c : LeanIn.Async.Op.Interface)
   let _r := await (LeanIn.Runtime.RawCell.await cell)
   return ()
 
+async def nbSpawnDelayedParent (c : LeanIn.Async.Op.Interface)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  let cell := await (nbChild.spawn push c)
+  let _marker := 0
+  let _r := await (LeanIn.Runtime.RawCell.await cell)
+  return ()
+
 end
 
 #print_if_exists LeanIn.Async.CompletionOf
 LEAN
   local m
-  for m in nbOpSend nbOpRead nbOpSendAll nbTypedThrow nbChild nbParent nbSpawnParent; do
+  for m in nbOpSend nbOpRead nbOpSendAll nbTypedThrow nbChild nbParent nbSpawnParent nbSpawnDelayedParent; do
     printf '%s\n' \
       "#print_if_exists ${m}.St" \
       "#print_if_exists ${m}.step" \

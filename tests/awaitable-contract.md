@@ -4,9 +4,12 @@ A compiled `async def` machine awaits `LeanIn.Task.Sync.Channel.recv` and `Chann
 `LeanIn.Async.awaitOp` and binds the result without an ascription: the compiler learns the receive's
 `RecvResult α` from the channel operand's threaded-parameter type and the send's `SendResult` from the closed
 send result, so the binding stays live across a second suspension without a type annotation. A compiled
-machine also nests a spawned `async def`: it binds the spawned cell and joins it through
-`RawCell.await` without an ascription, the compiler learning the cell's `Except IO.Error R` from the spawn
-declaration, and the joined result stays live across a second suspension. A mixed channel-or-timer race is
+machine also nests a spawned `async def`: the source writes an adjacent spawn then `RawCell.await`
+without an ascription. The compiler learns the joined result's `Except IO.Error R` from the spawn
+declaration and keeps it live across a second suspension; an immediate single-use pair lowers to the
+generated `spawnAwaitWithAbort` direct continuation with no completion cell while preserving the value and
+checking any cell ascription at elaboration, and an escaping, multi-use or non-adjacent pair keeps the cell
+and `RawCell.await`. A mixed channel-or-timer race is
 composed from those classified operations: two wrapper machines funnel their result into one shared
 first-wins `RawCell` and the racing body joins the winner and both wrappers. These checks pin that surface at
 the public `awaitcontrols` executable, whose probe modes run the machines as the root computation of
@@ -162,7 +165,7 @@ field-order permutation must be accepted, and a record whose `typedRecv` names a
 whether the offer was committed; the receive spelling must bind the channel's element type and deliver that
 committed value rather than a placeholder.
 
-## AJ1 — an un-ascribed spawn-and-join binds the spawned cell typed and delivers the joined result across a second suspension
+## AJ1 — an un-ascribed spawn-and-join keeps the joined result typed and delivers it across a second suspension
 
 **Actor.** The compiled machines `ajJoinUnasc`, `ajJoinError` and `ajJoinAscribed`, driven by the
 `awaitcontrols` executable's `--spawn-join-typed` mode.
@@ -191,11 +194,13 @@ other, and prints the scenario's single record.
 | `errorJoin` | `error:aj1-callee-failed-` followed by the record's own `payload` field |
 | `ascribedJoin` | `ok:` followed by the record's own `payload` field |
 
-`unascJoin` is the successful un-ascribed join's delivered result: the compiler learned the spawned cell's
-`Except IO.Error Nat` from the spawn declaration, bound the joined result typed, and `r` stayed live across
-the second suspension. `errorJoin` is the same un-ascribed path with a throwing callee, delivering the
-callee's `.error` payload. `ascribedJoin` is the same-run affirmative control: the pre-existing explicit
-cell and result ascriptions compile and deliver the same value through the same detector. A field-order
+`unascJoin` is the successful un-ascribed join's delivered result: the compiler learned the spawned result's
+`Except IO.Error Nat` from the spawn declaration and typed the joined result so `r` stayed live across the
+second suspension; the immediate single-use pair lowered to the generated `spawnAwaitWithAbort` direct
+continuation with no completion cell. `errorJoin` is the same un-ascribed path with a throwing callee,
+delivering the callee's `.error` payload. `ascribedJoin` is the same-run affirmative control: the
+pre-existing explicit cell and result ascriptions compile (the cell ascription is still checked at
+elaboration) and deliver the same value through the same detector. A field-order
 permutation must be accepted, and a record whose `unascJoin` or `errorJoin` names a value other than its own
 `payload` while the expected prefix and payload token remain present elsewhere must be rejected.
 

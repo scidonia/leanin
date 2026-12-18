@@ -1,0 +1,763 @@
+# 13 — The lower-layer runtime contract
+
+This chapter is the backend-neutral contract for the lower layer LeanIn's primitives and scheduler
+depend on. It states what a cleanroom native implementation must provide and what Lean keeps for
+itself. It is a design and prerequisite document: it introduces no public API route, no runtime
+implementation, and no benchmark claim.
+
+The contract is paired with the pure Lean model and assumption register in
+[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) (`LeanIn.Model.RuntimeContract`).
+The model is an abstract protocol model with checkable invariants, reachability witnesses and
+breaking controls. It is **not** a proof of the current C implementation
+(`c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`,
+`c/pinned_cell.c`), not a refinement claim for the Lean wrappers, and not a weak-memory proof. The
+concrete assumptions and the refinement obligations are the register in section 9 and in the Lean
+module.
+
+Cross-references: the public surface and awaitability tables are in [`docs/interface.md`](../interface.md);
+the trusted primitive theory is in [`docs/primitive-theory.md`](../primitive-theory.md); the proof
+strategy and TCB are in [`docs/proof-strategy.md`](../proof-strategy.md); the decision history is
+in [`docs/decisions.md`](../decisions.md) (this contract is D38). Related native work is recorded in
+issues [#125](https://github.com/scidonia/leanin/issues/125),
+[#188](https://github.com/scidonia/leanin/issues/188),
+[#214](https://github.com/scidonia/leanin/issues/214),
+[#215](https://github.com/scidonia/leanin/issues/215) and
+[#216](https://github.com/scidonia/leanin/issues/216).
+
+## 1. Scope, orientation, and the Lean/native boundary
+
+The contract covers the seams a native layer implements beneath LeanIn's Lean code:
+
+- Lean object ownership, reference counting, multi-threaded marking and destroy/finalizer rules;
+- atomic publication/ordering and slot reuse;
+- waiter registration, park/unpark, targeted wake and the no-lost-wake invariants;
+- bounded queue/ring, lock/mutex, channel and semaphore operational contracts;
+- close/drain/backpressure/refusal/result vocabulary across primitives;
+- callback/threading boundaries and no-allocation fast-path expectations;
+- a backend-neutral event-loop/I/O capability seam (readiness, cancellation/close ordering,
+  timers/clock, cross-thread wake, socket/stream connect/read/write/close);
+- the trusted-base assumptions and the refinement obligations a later cleanroom native layer
+  must discharge.
+
+**What stays in Lean.** Scheduler policy (queue order, work-stealing choice, the LIFO allowance,
+park timing), cancellation claims and cleanup choreography, typed outcomes (`.sent`/`.full`/`.closed`,
+`.value`/`.empty`/`.closed`, `SendResult`/`RecvResult`, `Pinned`/`Shared` results), route selection
+(`WakeTarget`, recorded owner versus shared fallback), task/scope lifecycle, response/result
+handling and the public API all stay in Lean. This contract does not move any of them into native
+code. The native layer owns storage, atomic publication, mutual exclusion, waiter node storage,
+bounded rings and the event-loop backend, and it exposes those through the seams stated here.
+
+**Existing evidence, cited not prescribed.** LeanIn's current implementations are recorded for
+orientation: the sync core in `c/sync_core.c` behind `LeanIn/Task/Sync.lean`, the lane-handoff
+native cores in `c/lane_handoff_{common,spsc,mpsc}.c` behind
+`LeanIn/Runtime/LaneHandoff/{Core,Spsc,Mpsc,MpscControl}.lean`, the pinned lane cell in
+`c/pinned_cell.c`, the executor in `LeanIn/Sched/Executor.lean`, and the shim/loop in
+`c/netuv.c` with `LeanIn/Runtime/Io.lean`. Their controls are
+[`tests/native-sync-contract.md`](../../tests/native-sync-contract.md),
+[`tests/lane-handoff-core-contract.md`](../../tests/lane-handoff-core-contract.md),
+[`tests/spsc-handoff-contract.md`](../../tests/spsc-handoff-contract.md),
+[`tests/mpsc-handoff-contract.md`](../../tests/mpsc-handoff-contract.md),
+[`tests/mpsc-control-contract.md`](../../tests/mpsc-control-contract.md) and
+[`tests/lane-integration-contract.md`](../../tests/lane-integration-contract.md). The contract
+describes requirements for a future layer; it does not copy those implementations' internals into
+normative wording.
+
+## 2. Lean object ownership and reference counting
+
+Lean objects crossing a native seam follow an explicit ownership discipline. A **borrowed**
+reference (`RefKind.borrowed`) is valid only for the duration of the synchronous call; the caller
+keeps its own reference and the native side may not store the pointer or consume the reference. An
+**owned** reference (`RefKind.owned`) transfers exactly one counted reference to the callee; the
+callee retains, stores or drops it exactly once on every return path. A refusal follows the
+borrowed/owned refusal rule below.
+
+- **Retain and release.** A native payload stored for later collection by another thread is
+  retained exactly once (`lean_inc`) when accepted and released exactly once (`lean_dec`) when
+  taken or drained at close/destroy. A take transfers an owned reference out and the caller
+  becomes responsible for releasing it. Operations must not drop a borrow they do not own, and
+  must not retain a payload twice.
+- **Refusal and pre-mark.** A refused borrowed publication neither retains nor drops the borrowed reference; an owned-argument refusal hands the same reference back without dropping it, and a pre-mark before admission may leave the MT bit set with the reference count unchanged.
+- **Mark before publication.** A non-scalar Lean payload that becomes reachable from a thread
+  other than its creator MUST be marked multi-threaded (`lean_mark_mt`) before the store that
+  publishes it. Marking is not an ownership change and is idempotent; retaining/publishing must
+  never depend on the receiving thread marking after publication. Scalar values need no mark.
+- **Shells and external classes.** A native shell exposed as a Lean external object registers an
+  external class once (thread-safe registration, idempotent under concurrent first use) with a
+  non-null `foreach`. For a shell whose class does not reach Lean children through its `foreach`,
+  `foreach` is the **empty foreach**; payloads stored behind the shell are marked and retained by
+  the explicit publication protocol, never discovered later by a GC traversal of the shell. A
+  shell is marked multi-threaded when it can be observed across threads.
+- **Destroy and finalizer.** `destroy` is idempotent and tombstoning: the first call marks the
+  shell destroyed, closes admission and drains held residual payloads (each released exactly once);
+  later calls do not drain or drop again. The shell finalizer runs the same residual release path
+  at quiescence, when no Lean reference remains, and is also exactly-once. An explicit destroy
+  followed by a finalizer therefore releases residual payloads once, not twice. Quiescence is a
+  precondition for finalizer execution, not a timing or latency promise: finalizers are GC-driven.
+- **After destroy.** Publication, marking and new retention are refused on a destroyed shell; only
+  the idempotent destroy/finalizer release path remains. An operation holding a borrowed or owned
+  reference past a boundary that may destroy the shell is a lifetime violation.
+- **Zero-reference lifetime.** A zero-reference object cannot be retained back into existence
+  without an explicit external pin/authority: retain requires an owned reference or a recorded pin,
+  and releasing to zero is not a path to resurrection. A pin is a named lifetime authority, not a
+  shell reference count.
+- **Per-argument credit ledger and handoff identity.** Every ownership argument has an explicit
+  disposition: borrowed acceptance creates one stored credit; owned acceptance moves one existing
+  credit; take moves the stored credit to the caller; discard consumes it; a refused owned payload
+  is returned for slot publication; a refused owned waiter descriptor is consumed/dropped after
+  unlock. A pre-mark on refusal is classified per operation: publication acceptance requires
+  marking before publication, a refusal may leave a pre-mark only on a live object, and a refused
+  owned waiter descriptor forbids it. Acceptance requires authority from a strong reference or an
+  explicit pin; a marked, initialized zero-reference unpinned object cannot be accepted as an owned
+  handoff. Each credit carries a `CreditId`, target, owner and disposition; credit ids are unique
+  and a credit has at most one owner; a consumed credit cannot be transferred, consumed again or
+  re-created, so it cannot be resurrected without a fresh identity and authority.
+- **Composition and residual release orderings.** Shell lifetime, payload credits, one slot and
+  detached batches compose under `ComposedOwnership`; completed teardown consumes every residual
+  credit exactly once (including the same object offered twice through distinct credits), destroys
+  the shell and payload with one residual drop each, destroys the slot and retires every detached
+  batch. Both residual orderings are reachable: destroy while live then last release/finalization,
+  and last release followed by finalization alone. `ObjInv` makes drop accounting exact:
+  destroyed or finalized implies the residual was dropped exactly once (`drops = 1`), a live object
+  implies zero drops, and `drops ≤ 1` alone is not the no-leak claim. `HandoffStep` remains separate
+  from `ObjReachable`, and `HandoffInv` carries credit identity, owner and no-residual-leak facts
+  over the local handoff deltas.
+
+Lean model: `RefKind`, `ObjState`, `ObjOp`, `ObjStep`, `ObjInv`, `ObjReachable`,
+`HandoffOutcome`, `HandoffResult`, `HandoffStep`, `HandoffInv`; `destroy_idempotent`,
+`finalize_idempotent`, `publish_unmarked_refused`, `obj_reachable_inv`,
+`obj_residual_release_once_witness`, `obj_finalize_only_release_once_witness`, `handoff_step_inv`,
+`handoff_credit_identity`, `handoff_owned_accept_requires_authority`,
+`borrowed_publish_retains_once_witness`, `borrowed_refusal_keeps_reference_witness`,
+`owned_publish_stores_once_witness`, `owned_refusal_returns_reference_witness`,
+`handoff_unmarked_publish_refused`, `borrowed_refusal_drop_breaks_invariant` and
+`owned_accept_double_store_breaks_invariant`; the credit ledger adds `CreditId`, `CreditAction`,
+`CreditTarget`, `Credit`, `CreditLedger`, `CreditLedgerInv`, `CreditOp`, `CreditStep`,
+`CreditLedgerReachable`, `ArgumentRole`, `AdmissionResult`, `PreMarkPolicy`,
+`argumentCreditAction`, `preMarkPolicy`, `DetachedBatch`, `ComposedOwnership`, `ComposedInv`,
+`ComposedOp`, `ComposedStep`, `ComposedReachable`, with `credit_step_inv`,
+`creditLedger_reachable_inv`, `credit_no_duplicate_owner`, `credit_teardown_idempotent`,
+`credit_teardown_disposes_all`, `credit_consumed_no_reuse`,
+`credit_duplicate_object_teardown_witness`, `composed_teardown_disposes_credits_once`,
+`composed_duplicate_object_teardown_witness`,
+`borrowed_accept_creates_one_stored_credit`, `owned_accept_moves_one_credit`,
+`take_moves_credit_to_caller`, `discard_consumes_credit`,
+`refused_owned_payload_returned_for_slot_publication`,
+`refused_owned_waiter_descriptor_consumed_after_unlock` and `pre_mark_refusal_classified`.
+`HandoffStep` models the borrowed/owned acceptance and refusal handoff accounting: borrowed
+refusal keeps the caller reference unchanged and may leave a pre-mark, borrowed acceptance marks
+before publication and retains exactly once, owned refusal returns the same reference without
+dropping, and owned acceptance stores the reference once without an extra retain; the breaking
+controls are the refused unmarked publish, a refused handoff that drops, a zero-reference
+unpinned owned acceptance, and an owned acceptance that double-stores. The breaking control for
+the lifecycle is the refused unmarked publish.
+
+## 3. Atomic publication and slot reuse
+
+A fixed-capacity slot table uses one atomic state word per slot with the lifecycle states
+`empty` → `claimed` → `ready` → `extracting` → (`empty` or `closed`), plus table-level
+admission/tombstone state.
+
+- **Claim before access.** A publisher claims an **empty**, safe-free slot on an **open** table
+  before touching the payload; the claim is an acquire operation (or is serialized under the
+  table's lock), advances the slot generation, and records the claimant. A slot that is `ready`,
+  `claimed` or `extracting` cannot be claimed again. A claim on a closed or destroyed table is
+  refused.
+- **Initialize and mark before release.** While claimed, the publisher initializes the payload and,
+  if non-scalar, marks it multi-threaded (`lean_mark_mt`). Only then does it publish `ready` with a
+  release store (or an equivalent release RMW/exchange). A publication without initialization and
+  mark is refused. The release store orders every payload write and the mark before the
+  `ready` state becomes observable.
+- **Acquire before read.** A take (or clear/destroy drain) claims a `ready` slot with an acquire
+  RMW/exchange before reading the slot's pointer, so it observes the initialized payload and its
+  multi-threaded mark. Moving the owned reference out transitions the slot out of `ready` into
+  exclusive `extracting`: the payload belongs to the reader and the storage is not reusable until
+  the last access releases it. A second take cannot see the same item.
+- **Slot reuse preconditions.** Reuse requires an open table and an **empty** slot whose storage is
+  **safe-free** (all extraction/release completed): release returns reusable storage to the
+  acquiring claimant only in that open empty state. A closed table is terminal and its slots are
+  not reused; a stale claimant generation cannot touch a later claim. Old payload data must not be
+  reachable through a reused slot; each claim advances the generation and resets the payload's
+  marked/initialized status for the new item. Take/release discharge one claim once.
+- **Close and tombstone.** `close` is idempotent and closes admission: later claims and
+  publications are refused as closed, while slots already `ready` remain takeable and clearable,
+  an `extracting` reader still releases storage into terminal `closed`, and a take from a closed
+  table reports the closed/drained outcome once the item is gone. `destroy` is an idempotent
+  tombstone: it closes admission, discharges a `ready` or claimed payload exactly once, preserves
+  an in-progress extraction until its reader releases storage, and leaves no ready slot. Logical
+  tombstone, drain-complete and safe-free are distinct statuses; a second destroy drops nothing.
+  Aborting a claim names the owner that receives the aborted payload, and publication makes
+  admission irrevocable.
+- **Weak-memory assumptions and limits.** Ordering relies on the C11 atomics assumption in
+  section 9: release publication and acquire observation for the slot state, and no access racing
+  destruction of the atomic word itself. No weaker ordering is allowed for publication/take. The
+  contract does not claim a weak-memory proof, a formal linearizability proof, or behavior for
+  operations that violate ownership, mark-before-publish, or lifetime rules; those are refinement
+  obligations.
+
+Lean model: `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`;
+`slot_destroy_idempotent`, `slot_claim_ready_refused`, `slot_closed_claim_refused`,
+`slot_publish_unmarked_refused`, `slot_claim_generation_fresh`, `slot_stale_claimant_refused`,
+`slot_take_once_exclusive`, `slot_reachable_inv`, `slot_reuse_witness`,
+`slot_aborted_payload_owner_witness` and `slot_tombstone_drain_safe_free_witness`. The model
+states one slot's protocol; a table of `n` slots is `n` independent instances under one
+admission/tombstone phase.
+
+## 4. Waiter registration, park/unpark and targeted wake
+
+A waiter is a per-operation registration with an explicit phase and an optional recorded owner
+route. The phase vocabulary is `preparing`, `parked`, `taken`, `cancelled`, `done`, and `closed`
+for the close-batch disposition that neither takes nor cancels.
+
+- **State-and-lock protocol.** An operation that cannot be served immediately registers a waiter
+  (`preparing`) with its route/cancellation data; it then checks the guarded state condition and
+  **parks** (`parked`) only if the condition is still false, under the same lock or atomic
+  transaction that observes the condition. A condition commit and a parked waiter's detach happen in
+  the same critical section (or equivalent atomic step): the state transition records the item or
+  permit, detaches the waiter to `taken` (or sets the arm bit when no waiter is parked), and only
+  after the unlock is the Lean wake batch resolved and routed. The native commit detaches a
+  uniquely identified notice or batch and performs no Lean resolution under the lock; after unlock
+  Lean resolves each notice with distinct `accepted`, `fallback` or `strictRefused` outcomes.
+  Checking and parking as two independent steps is a lost-wakeup bug.
+- **Wake is a hint, not a transfer.** A wake/unpark (`taken`) never transfers an item, permit, or
+  ownership to the waiter and never commits or clears the primitive's state by itself. The woken
+  computation rechecks the primitive state under the lock; if the item/permit is available it
+  consumes it (`take` transitions the waiter to `done`), otherwise it registers a fresh waiter and
+  parks again (or is cancelled). Spurious wakeups and wakes with no waiter are legal; a wake never
+  makes a refusal unconditional success.
+- **Targeted owner wake, per-route fallback and strict owner routes.** When a waiter recorded an
+  owner route, a wake may be delivered through the owner-targeted push. Only the generic WakeTarget.deliver route falls back to its shared fallback on a refused owner push; strict owner routes (WakeRegistration.target, Mpsc.attachOwner and SpscConsumer.deliverWake) carry no shared fallback, never invoke a shared fallback for pinned work, and record a refusal instead. A Task.Sync waiter with a recorded owner route whose owner push refuses enqueues no retry and does not fall back to a shared route; an ownerless waiter uses the delivering step's or captured shared route. Acceptance reports a targeted wake; a refused owner wake is recorded as a refusal and never silently dropped. Which waiter a wake serves, and wake order,
+  are unspecified for the public channel primitive unless a higher-level contract says otherwise.
+  A shared wake on a waiter with a recorded owner route is refused and recorded as a refusal; it
+  never silently bypasses the owner route.
+- **Commitment, notices and generations.** A refused owner wake caused by a commit leaves the
+  committed condition and payload intact: refusal never rolls back a committed send. A strict
+  ownerless parked waiter has a legal commit path, and a commit detaches uniquely identified
+  notice batches. Re-parking allocates a fresh registration generation so a stale notice cannot
+  settle the next attempt; owner admission and stop record a named cleanup owner. Detached notices
+  are conserved by identity until delivered or explicitly retired, with no duplicate delivery. The
+  multi-waiter model exercises two waiters, competing takers, cancellation after detach and close
+  waking all; the single-waiter model in section 4's Lean declarations is a local-safety projection
+  of that protocol.
+- **Coalescing/arm bit and the separate SPSC subscription.** When no waiter is parked, a wake
+  records a coalesced arm bit rather than a queue of wake tokens; repeated wakes collapse into the
+  bit. The wake arm bit is not a transferable payload and is not forced equal to the SPSC
+  subscription bit: the consumer arms its subscription while the ring is empty, the producer
+  clears the subscription on publication, and a queued item with no subscriber and no kick is
+  normal. Arm-then-park with `armed = true` and `ready = false` is legal and park never consults
+  the subscription bit. The explicit abstraction map projects subscription to wake-arm only while
+  empty. A consumer racing publication either observes work on recheck or leaves a subscription
+  whose named claimant owes notification or records an explicit fault.
+- **No-lost-wake invariants.** For every reachable protocol state, no waiter is `parked` while the
+  committed condition is true, and if the committed condition is true a wake is either armed or a
+  waiter has already been detached to `taken`. A park transition that ignores the committed
+  condition violates the invariant and is the model's breaking control.
+- **Capacity-one channel slice.** The end-to-end `ChannelState` witness exercises capacity one
+  with four registered receivers, an owner stop, one committed send under the native lock, a
+  strict-refused owner notice that never rolls back the commit, a competing take that delivers
+  payload A exactly once to the taking receiver, cancelled and close-disposed waiters, close
+  draining while `closing` and settling with no detached notices, and no Lean resolution under
+  the lock. No fairness, preferred-waiter order or single-waiter assumption is introduced; the
+  single-waiter model remains a local-safety projection.
+- **What is not claimed.** No fairness, waiter order, bounded wake latency, or wake-before-park
+  memory of a bare condvar is claimed. A bare condvar has no memory (A5); the protocol's own state
+  and arm bit carry the condition. Cancellation is a phase transition to `cancelled` and a release
+  of the waiter node; a cancelled waiter consumes no item or permit.
+
+Lean model: `WaiterPhase`, `Waiter`, `RoutePolicy`, `WakeState`, `WakeOp`, `WakeStep`,
+`WakeState.NoLostWake`, `WakeState.StrictNoFallback`, `WakeState.refuseOwnerWithFallback`,
+`WakeInv`, `WakeReachable`; `wake_no_lost_wake`, `wake_hint_preserves_ready`,
+`wake_shared_preserves_ready`, `wake_targeted_witness`, `wake_refusal_fallback_witness`,
+`wake_strict_refusal_witness`, `wake_ownerless_fallback_witness`, `park_requires_not_ready`,
+`park_ignoring_ready_breaks_no_lost_wake`, `strict_refusal_fallback_breaks_strict_inv`,
+`wake_shared_refuses_owner_route` and `wake_strict_ownerless_commit_witness`. The multi-waiter
+protocol adds `WakeProtoState`, `WakeProtoOp`, `WakeProtoStep`, `WakeProtoInv`, `WakeProtoReachable`,
+`ResolutionOutcome`, `WakeNotice`, `WakeProtoWaiter` and `DetachedWaiter`, with
+`wake_detached_notice_conservation`, `wake_notice_resolve_once`, `wake_resolve_preserves_commit`,
+`wake_commit_enabled_for_legal_parked_route`, `wake_shared_owner_route_no_silent_bypass`,
+`wake_stopped_owner_park_refused`, the multi-waiter/close/cancel/re-park witnesses and
+`wake_strict_ownerless_commit_regression_witness`. The separate SPSC arm protocol is
+`SpscArmState`, `ArmOp`, `ArmStep`, `ArmReachable`, with `arm_projection_requires_empty`,
+`arm_then_park_legal_witness`, `publish_before_arm_recheck_witness`,
+`arm_then_publish_race_witness`, `close_while_armed_empty_witness` and
+`arm_race_obligation_or_observation`. The capacity-one channel slice is `ChannelWaiter`,
+`ChannelNotice`, `ChannelState`, `ChannelOp`, `ChannelStep`, `ChannelReachable`, with
+`channel_commit_under_lock_no_resolution`, `channel_resolve_requires_unlock`,
+`channel_refusal_preserves_commit`, `channel_take_requires_open_or_closing` and
+`capacity_one_channel_two_receivers_witness`.
+
+## 5. Bounded primitives: queue/ring, lock/mutex, channel, semaphore
+
+The bounded primitives share outcome and accounting conventions. Capacity, permits and holders are
+explicit; blocking and non-blocking forms are distinct.
+
+- **Bounded queue and channel.** A channel/queue has a positive capacity and a length
+  `0 ≤ length ≤ capacity`; creation with `capacity = 0` is refused loudly with typed `.invalid` and
+  yields no queue (`queueCreate`), while every positive capacity is reachable (`QueueReachable.init
+  n` for `0 < n`, proved invariant for all capacities, with a capacity-one witness). A non-blocking
+  offer accepts while open and below capacity, reports backpressure (`.full`) at capacity while
+  open, and reports `.closed` after close without changing the length. A non-blocking take returns
+  one item while non-empty, reports `.empty` while open and empty, and reports `.closed` only when
+  closed and drained. Buffered items remain drainable after close. Accounting is conservative:
+  every accepted item is either buffered or drained, and accepted = drained + buffered; close
+  preserves buffered values.
+- **Ghost item identity and ordering.** The queue tracks payload identities (`items`,
+  `drainedItems`, `offeredItems`): an accepted offer appends its payload identity to the tail and a
+  take returns the head identity and appends it to the drained history, so the invariant
+  `drainedItems ++ items = offeredItems` pins FIFO order and identity (`queue_take_returns_head`,
+  `queue_sequential_fifo_witness`). Offering A then B and draining A then A, or draining B before
+  A, violates identity or FIFO order even when length/count totals are preserved; the order and
+  identity mutations preserving totals are rejected by the same history detector
+  (`queue_order_mutation_rejected_preserving_totals`,
+  `queue_identity_mutation_rejected_preserving_totals`). Sequential offers append to the tail and
+  drain FIFO; concurrent producer arrival order is explicitly unspecified, and interleaving two
+  producers' sequential offers may produce either order (`queue_concurrent_order_unspecified_witness`).
+- **Commitment and notification on the SPSC ring.** Commitment and notification failure are
+  separate observations over identified payloads. A pre-publication refusal (full, closed, faulted
+  or wrong owner) retains nothing and attempts no notification. A committed offer retains the
+  payload once and makes it drainable once; a post-commit notification failure (kick, wake batch or
+  close wake batch) marks the ring closing/faulted without removing or rolling back the committed
+  payload and is not retryable as a refused offer. A legacy single `wakeFailed` observation maps
+  conservatively to "commit may have occurred and the payload may be retained; recheck/drain",
+  never to rollback or assumed non-retention. The acceptance witness distinguishes payload A
+  retained/drained once from distinct payload B refused on the faulted ring by identity.
+- **Blocking and non-blocking operations.** A blocking operation that cannot proceed immediately
+  parks the computation through section 4's waiter protocol (never blocks the carrier thread); a
+  non-blocking operation never parks and reports the corresponding refusal/empty/full result. A
+  parked sender's retry observes the current capacity/closed state; a parked receiver's retry
+  observes the current buffered value/closed state. Cancellation of a parked operation removes its
+  waiter and consumes no item or permit.
+- **Lock/mutex.** A mutex is a semaphore with one initial permit; the public mutex is deliberately
+  bare: no reentrancy, no guard type, and no owner check. A mutex/semaphore stores an available permit count only: no held count and no owner check are kept. A release increments the available permit count unconditionally while the primitive is live; a release without a matching acquire is undetected and is not refused. Mutual exclusion (at most one holder) is caller discipline, not enforced by the primitive. Acquisition succeeds while an available permit is positive, a second concurrent acquisition is refused or parked, and no FIFO/fairness or bounded acquisition latency is promised.
+  The available-permit model's arithmetic result `sem_net_count_bound` is explicitly only a
+  net-count bound under the hypothesis `released ≤ acquired`: an unmatched release followed by two
+  accepted acquires still has `outstanding = 1` while two callers may both believe they hold the
+  mutex (`sem_unmatched_release_two_acquires_witness`). Mutual exclusion is therefore proved
+  separately in the matched-acquisition model `MutexState`: an acquisition issues a fresh identified
+  right (`AcquisitionId`, actor `OwnerId`) only when no right is held, and a release requires a
+  matching held identity and actor (linear release rights) or is refused. Every reachable matched
+  history holds at most one right (`mutex_at_most_one_holder`, `mutex_exclusion`), and the old
+  counterexample is not a matched holding history (`mutex_old_counterexample_not_matched_holding`).
+  This models the caller's matched-acquire/release discipline; the bare primitive still enforces
+  none of it.
+- **Semaphore.** A semaphore stores an available permit count with an initial count (zero permits is
+  allowed) and no configured maximum. Acquire decrements the available permit count when it is
+  positive, else blocks (non-blocking form reports blocked); release increments the available
+  permit count unconditionally while the primitive is live. The accounting ledger records
+  `permits`, `initialPermits`, `acquired`, `released` and `blocked` with conservation
+  `permits + acquired = initialPermits + released`; in the model `SemState.acquire` returns the
+  updated state and a success `Bool`, while `SemState.release` returns the updated state
+  unconditionally with no refusal flag. The available-permit model states only the net-count bound
+  `sem_net_count_bound` under the arithmetic hypothesis `released ≤ acquired`; the matched-rights
+  `MutexState` model carries the mutual-exclusion theorem (`mutex_at_most_one_holder`,
+  `mutex_exclusion`) under matched acquisitions and linear release rights. Permit width is not
+  narrowed by the contract; a cleanroom implementation must preserve the full permit count and
+  report allocation failures rather than silently dropping permits. `Mutex` is the one-permit case.
+- **Park, cancel, drain.** A blocking acquire/send/receive that cannot proceed registers a waiter,
+  parks and can be cancelled; a close wakes all parked waiters so none stays parked, and their
+  retries observe the closed state. Drain rules are per primitive: queue/channel drain buffered
+  items then report closed; semaphore cancel consumes no permit; mutex cancel consumes no lock.
+- **Unspecified.** Waiter order, delivery order between concurrent producers, fairness, bounded
+  latency, and throughput are not specified. Sequential offers append to the tail and drain FIFO,
+  but concurrent producer arrival order is explicitly unspecified and may produce either ordering
+  of two producers' offers; no total order between concurrent producers is claimed. Mutex/condvar
+  thread-order and wake order are unspecified by the substrate.
+
+Lean model: `OfferOutcome`, `TakeOutcome`, `QueueState`, `QueueTakeResult`, `QueueInv`,
+`QueueReachable`, `queueCreate`, `queueOfCapacity`, `QueueState.takeItem`,
+`QueueState.mutateDrainOrder`, `QueueState.mutateDrainIdentity`, `SemState`, `SemInv`,
+`SemReachable`, `SemState.outstanding`, `AcquisitionId`, `MutexRight`, `MutexState`, `MutexInv`,
+`MutexReachable`; `queueOfCapacity_inv`, `queue_reachable_inv`, `queue_closed_refuses_offer`,
+`queue_buffered_values_drain_after_close`, `queue_full_refuses`, `queue_witness`,
+`queue_create_zero_refused`, `queue_any_positive_capacity_witness`,
+`queue_reachable_capacity_pos`, `queue_take_returns_head`, `queue_sequential_fifo_witness`,
+`queue_concurrent_order_unspecified_witness`, `queue_capacity_one_witness`,
+`queue_order_mutation_rejected_preserving_totals`,
+`queue_identity_mutation_rejected_preserving_totals`, `sem_reachable_inv`,
+`sem_net_count_bound`, `sem_mutex_witness`, `sem_unmatched_release_witness`,
+`sem_unmatched_release_two_acquires_witness`, `mutexInitial_inv`, `mutex_reachable_inv`,
+`mutex_at_most_one_holder` (matched acquisition/release rights), `mutex_exclusion`,
+`mutex_release_requires_matching_right`, `mutex_matched_witness`,
+`mutex_unmatched_release_refused_witness`, `mutex_second_acquire_refused_witness`,
+`badMutexTwoHeld_breaks_invariant` and `mutex_old_counterexample_not_matched_holding`.
+
+## 6. Close, drain, backpressure, refusal and result vocabulary
+
+Primitives use one uniform vocabulary so a caller can distinguish retryable backpressure from
+sticky closure.
+
+- **Outcome.** `Outcome α` is either `ok value` or `refused refusalClass`. Primitive-specific
+  result types (`.accepted`/`.full`/`.closed`, `.item`/`.empty`/`.closed`) map into this vocabulary:
+  a full bounded offer is backpressure; an offer on a closed primitive is closed; an empty open take
+  is an empty/would-block state; a closed drained take is closed.
+- **Refusal classes.** `backpressure`, `wouldBlock`, `busy`, `invalid` and `attemptFailed` are
+  **recoverable**: `invalid` recovers with a corrected request, `backpressure`/`wouldBlock`/`busy`
+  recovers after a state change, and a terminal failure of one attempt (`attemptFailed`) recovers
+  by starting a new attempt. `closed` and `unrecoverable` are **sticky** for the same resource
+  generation: close remains closed on retry for offers and takes, and an unrecoverable
+  resource/allocation failure is not retried into success at the same generation. A refusal reports
+  the attempted operation, the missing capability/state, and the supported alternative where a
+  public message is involved (the three-clause refusal voice in [`docs/interface.md`](../interface.md) §9).
+- **Sticky refusal across resource generations.** Refusal classes are classified for offers
+  (`OfferOutcome.refusal?`: `.full` is backpressure, `.closed` is closed) and for takes
+  (`TakeOutcome.refusal?`: `.empty` is would-block, `.closed` is closed), and
+  `RefusalClass.disposition` separates corrected-request, state-change, new-attempt and
+  same-generation-sticky recovery (`refusal_disposition_taxonomy`). The abstract `ResourceState`
+  carries a `Generation`: for a closed generation, repeated offer and take retries stay refused
+  with `.closed`, keep the generation unchanged, and prove closure across retries
+  (`resource_closed_offer_take_sticky`, `resource_closed_sticky_across_retries`); a permanent
+  resource failure keeps `.unrecoverable` on offers and takes for that generation
+  (`resource_permanent_failure_sticky_same_generation`). Corrected invalid input recovers on the
+  same generation, pressure recovers after relieving state, and an attempt failure recovers with a
+  new attempt (`resource_invalid_corrected_request_witness`,
+  `resource_pressure_state_change_witness`, `resource_attempt_failure_new_attempt_witness`); a
+  fresh generation is open and can succeed (`resource_closed_sticky_with_new_generation_witness`).
+- **Close ordering.** The open → closing → closed close phase is the contract lifecycle convention; a primitive whose public surface exposes only closed admission is represented as closing while accepted buffered items remain drainable and closed only once drained, without adding a public phase accessor. Close phases never reopen. In `open`,
+  offers are admitted. In `closing`, new offers are refused immediately, while accepted buffered
+  items may still be taken/drained. `closed` is terminal and has no pending/buffered work. Close
+  of an open primitive moves it to closing; repeated close while closing/closed is idempotent and
+  never discards buffered items, and a repeated close does nothing; settlement, not another close,
+  moves an empty `closing` mailbox to terminal `closed`.
+- **Mailbox empty-take observation and public mapping.** After closing an empty mailbox
+  (`mailboxInitial.close.take`) and after draining the last buffered item under `closing` before
+  explicit settlement (`mailbox_drain_before_settle_observation`), the internal take observes
+  `.empty`; this is an intentional internal pending-settlement observation, not a public open-empty
+  result. `MailboxState.publicTakeOutcome` maps it explicitly: `.item` and `.closed` are unchanged,
+  an internal `.empty` take maps to `.closed` when the mailbox is not open (and to `.empty` while
+  open), pinned by `mailbox_public_take_mapping` and
+  `mailbox_close_empty_take_observation`, matching the queue's public closed-drained result.
+- **Close-phase monotonicity and no-reopen invariant.** `MailboxStep` gives every offer, take,
+  close and settle edge, `MailboxTrace` lifts edges to traces, and `close_phase_monotone` proves
+  `ClosePhase.rank` is nondecreasing on every edge, lifted by `mailbox_trace_phase_monotone` and
+  `mailbox_reachable_phase_monotone` for reachable histories. `mailbox_never_reopens_closed_step`
+  and `mailbox_never_reopens_closed_trace` prove a closed mailbox never returns to `open`, and
+  `MailboxInv.never_reopens` records the `closedOnce`/phase invariant while
+  `MailboxInv.closed_iff_settled` and `settled_le_one` pin settlement semantics (`closed` iff
+  `settled = 1`). The mutant `MailboxState.reopenMutant` reopens `closing` before first settlement
+  and provably breaks both monotonicity and the invariant
+  (`mailbox_reopen_mutant_breaks_monotonicity`, `mailbox_reopen_mutant_breaks_invariant`).
+- **Drain settlement.** Drain/settlement results are settled, notSealed and blocked; accepted work still pending under closing maps to blocked, not a separate public pending result. `settled` means all accepted work drained and the
+  primitive closed; `notSealed` means the primitive is open and was never closed; `blocked` means
+  a participant or dependency blocks settlement (including accepted work still pending under
+  closing). Settlement to `closed` happens only when the buffer/pending set is empty; a closing
+  primitive with buffered items is `blocked`, not `settled`.
+- **Guaranteed vs unspecified.** Guaranteed: bounded capacity accounting, buffered-item drain after
+  close, refusal outcomes above, and no silent drop of an accepted item or owned reference.
+  Unspecified: which waiter is served first, cross-producer arrival order, fairness, and latency.
+- **Post-commit failure and close.** A close or wake-batch notification failure after a commit
+  preserves the committed payload and marks the ring/primitive closing or faulted; close wakes all
+  parked waiters in one detached notice batch, with cancellation after detach retiring the notice
+  and settlement deferred until detached notices are resolved or explicitly retired.
+- **Identity-keyed cancellation and close.** Cancellation distinguishes cancel-requested (still
+  pending, the backend may still complete) from cancel-won (terminal cancelled); late, duplicate
+  and stale-generation terminal events are refused and terminal events are unique per accepted
+  request identity. The closing witness continues through completion and settlement to terminal
+  `closed`, and the two-token cancel/close slice exercises `closing`, cancel-requested, cancel-won,
+  a bounded completion and settlement over distinct request and token identities. Eventual
+  settlement is a premise, not a liveness proof; logical cancellation is distinct from physical
+  backend retirement, and no backend use occurs after release.
+
+Lean model: `ClosePhase`, `RefusalClass`, `RefusalDisposition`, `Outcome`, `DrainResult`,
+`MailboxState`, `MailboxInv`, `MailboxReachable`, `MailboxOp`, `MailboxStep`, `MailboxTrace`,
+`MailboxState.publicTakeOutcome`, `MailboxState.takePublic`, `MailboxState.reopenMutant`,
+`ResourceState`, `ResourceReachable`; `refusal` classification facts (`closed_sticky`,
+`unrecoverable_sticky`, `backpressure_recoverable`, `wouldBlock_recoverable`,
+`busy_recoverable`, `invalid_recoverable`, `attemptFailed_recoverable`,
+`refusal_disposition_taxonomy`, `offer_refusal_classification`, `take_refusal_classification`),
+`resource_closed_offer_take_sticky`, `resource_closed_sticky_across_retries`,
+`resource_invalid_corrected_request_witness`, `resource_pressure_state_change_witness`,
+`resource_attempt_failure_new_attempt_witness`,
+`resource_permanent_failure_sticky_same_generation`,
+`resource_closed_sticky_with_new_generation_witness`, `close_phase_monotone`,
+`mailbox_trace_phase_monotone`, `mailbox_never_reopens_closed_step`,
+`mailbox_never_reopens_closed_trace`, `mailbox_reachable_inv`, `mailbox_reachable_trace`,
+`mailbox_reachable_phase_monotone`, `mailbox_reopen_mutant_breaks_monotonicity`,
+`mailbox_reopen_mutant_breaks_invariant`, `mailbox_public_take_mapping`,
+`mailbox_close_empty_take_observation`, `mailbox_drain_before_settle_observation`,
+`mailbox_close_refuses_offer`, `mailbox_close_idempotent`, `mailbox_drain_witness` and
+`mailbox_closing_blocked_witness`. The ring offer model adds
+`CommitOutcome`, `NotifyOutcome`, `CommitRefusal`, `LegacyOfferTag`, `RingState`, `RingOp`,
+`RingStep`, `RingObservation`, `RingReachable`, `LegacyOfferTag.inference`,
+`ring_precommit_refusal_retains_nothing`, `ring_commit_notify_failure_retains_once`,
+`ring_offer_on_faulted_refused`, `ring_drain_exactly_once`,
+`ring_close_notify_failure_preserves_commit`, `ring_wake_batch_failure_preserves_commit`,
+`ring_ab_acceptance_witness`, `ring_ab_swap_rejected`, `legacy_wake_failed_conservative_inference`
+and `two_wake_failed_histories_distinct`. The identity-keyed seam and cancellation slice add
+`HandleId`, `TimerId`, `RequestKey`, `IoTerminalKind`, `IoRequestStatus`, `IoHandleEntry`,
+`IoRequestEntry`, `IoReadinessEntry`, `IoTimerEntry`, `IoSeamState`, `SeamEvent`, `SeamOutcome`,
+`IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `IoCountProjection`, with
+`ioSeam_reachable_inv`, `io_count_projection_partition`, `io_pending_terminal_disjoint`,
+`io_duplicate_terminal_refused`, `io_stale_identity_completion_refused`,
+`io_two_token_cancel_close_witness`, `io_closing_refuses_and_settles_witness`,
+`io_readiness_interest_witness`, `io_bounded_read_eof_and_would_block_witness`,
+`io_timer_stale_generation_witness`, `io_loop_wake_coalesced_witness`,
+`io_logical_cancel_retire_witness` and `io_handle_reuse_generation_witness`.
+
+## 7. Callback and threading boundaries; no-allocation fast-path expectations
+
+Callbacks and Lean code are bounded by where they may run.
+
+- **Where callbacks run.** A native event-loop backend records readiness/completion events; it
+  does not invoke arbitrary Lean code on an arbitrary native thread. Lean continuations resume on
+  a carrier step, the owner lane, a shared route, or the thread that owns the relevant loop; the
+  delivery route is selected by the operation's recorded route (`WakeTarget`/`WakeRegistration`)
+  under that route's policy — only the generic `WakeTarget.deliver` route falls back to shared on
+  refusal, while strict owner routes record a refusal without shared fallback — not by the native
+  backend. A shell finalizer runs at GC quiescence on a thread the Lean runtime chose, never while
+  the native lock is held.
+- **No Lean work under a native lock.** A short native lock section may inspect/update native
+  state and atomically claim/transfer references, but MUST NOT allocate Lean objects, invoke
+  `lean_apply_*` callbacks, resolve Lean cells, route wake batches, or call Lean code that may
+  allocate or drop references while holding the native lock. Payloads needed after the lock are
+  detached into a caller-local batch under the lock and resolved/dropped once outside it. The
+  lock order is: acquire the native lock, commit state and detach/move owned references, release
+  the native lock, then perform all potentially finalizing Lean operations (drops, Lean allocation,
+  wake resolution); the only ownership work allowed under the lock is the non-reentrant or
+  pre-acquired mark/retain stated in the short-lock section below.
+- **No-allocation fast paths.** The SPSC fast path must not take a mutex, allocate a Lean object, create a per-item ticket, Join, waiter or result cell, drop a reference, or invoke Lean-level code/callbacks (lean_apply_*); the required one-time lean_mark_mt/lean_inc on an accepted borrowed payload is ownership work, not an allocation. Their steady state is a bounded sequence of atomic publication/arm operations (and at most a bounded nonblocking doorbell attempt). The MPSC coordinator's short lock section takes the coordinator lock and may call native slot helpers, but performs no allocation, no reference drop and no Lean invocation under the lock. Other operations (creation, growth, error paths, wake batch construction, drain/destroy residual drops) may allocate or block and are outside the fast-path promise.
+- **Short-lock ownership operations and effect guards.** A short native lock section may perform
+  non-reentrant or pre-acquired ownership operations (for example marking/retaining a payload
+  before publication under an explicit runtime precondition that the payload is initialized and
+  not concurrently owned), and native allocation if explicitly accounted for; it MUST NOT perform
+  potentially finalizing Lean drops, Lean allocation, `lean_apply_*` invocation or wake
+  resolution. Legal threading transitions record their effect in an explicit trace (`Effect`);
+  forbidden effects under the lock have no transition (Lean allocation, finalizing drop, wake
+  resolution, Lean invocation), and a recorded forbidden effect is an explicit invariant violation.
+  Work under the lock is non-reentrant and owns or reuses its pre-acquired reference; it never
+  acquires ownership by reentrancy under the lock.
+- **Effect-derived fast-path predicate and callback context.** `OperationSpec.FastPath` requires
+  the declared flags, the actual effect list and callback execution context
+  (`callbackContextSafe`), so a fast-path spec with `invokesLean = true`,
+  `runsWhileNativeLockHeld = true`, `dropsReference = true`, `takesNativeLock = true`,
+  `allocates = true`, `createsControlCell = true`, a foreign-thread callback or a forbidden drop
+  effect each violates the predicate; `spscOfferFast`, `spscTakeFast` and `mpscCoordinatorLocked`
+  remain positive facts. Checking only a declared boundary field is insufficient: callback
+  context and the effect trace are checked. A constant `OperationSpec` proof is a statement about
+  the abstract record and cannot certify the native ABI.
+- **Zero-allocation scope, implementation gap and parking vs mutex contention.** The
+  no-allocation fast-path clause is read as a claim about the whole FFI call, not only payload
+  storage; under that reading the current C SPSC successful take's construction of a Lean result
+  constructor after the ring mutation is recorded as an implementation gap (the native ring
+  mutation itself allocates no payload storage). Parking a computation through the waiter
+  protocol is distinct from contention on the short native mutex: the short lock is not held
+  while a computation is parked, and a parked waiter is not represented by spinning on or holding
+  the native mutex.
+- **What is not promised.** No latency, throughput, sub-microsecond end-to-end dispatch, fairness,
+  or wait-free progress guarantee is part of this contract. Measurements live in benchmark records,
+  not here. No callback runs on an arbitrary native thread; if a backend cannot deliver on a
+  permitted boundary it must queue/bridge rather than call into Lean directly.
+
+Lean model: `Boundary`, `Effect`, `OperationSpec`, `OperationSpec.NativeLockSafe`,
+`OperationSpec.FastPath`, `OperationSpec.effectsAllowedWhileLocked`,
+`OperationSpec.effectsAllowedOnFastPath`, `OperationSpec.callbackContextSafe`,
+`spscOfferFast`, `spscTakeFast`, `mpscCoordinatorLocked`, `badLockedLean`, `ThreadingState`,
+`ThreadOp`, `ThreadStep`, `ThreadingInv`, `ThreadReachable`; `fast_paths_take_no_lock_no_alloc`,
+`spsc_fast_path_ownership_work_not_allocation`, `mpsc_coordinator_safe`,
+`bad_locked_lean_violates`, `no_lean_under_native_lock`, `invoke_lean_under_lock_refused`,
+`invokeUnderLock_breaks_invariant`, `thread_step_records_effect`, `thread_step_inv`,
+`thread_reachable_inv`, `finalizing_drop_under_lock_refused`, `allocate_under_lock_refused`,
+`resolve_wake_under_lock_refused`, `forbidden_effect_under_lock_breaks_invariant`,
+`native_allocation_under_lock_witness`, `effect_policy_classification`,
+`fast_path_invokes_lean_rejected`, `fast_path_held_lock_rejected`, `fast_path_drops_rejected`,
+`fast_path_takes_lock_rejected`, `fast_path_allocates_rejected`,
+`fast_path_control_cell_rejected`, `fast_path_foreign_callback_rejected`,
+`fast_path_drop_effect_rejected` and `callback_context_checked`.
+
+## 8. Backend-neutral event-loop/I/O capability seam
+
+The seam is defined over abstract capabilities and abstract type parameters (`Loop`, `Handle`,
+`Token`, `Listener`, `Stream`, `Bytes`). **No adapter type appears in the seam.** A capability is
+described by its contract, not by a library handle or event constant.
+
+The seam provides these capabilities:
+
+| Capability | Contract |
+| --- | --- |
+| `readinessRegister` | Register readiness interest keyed by handle identity, generation and token; return a token-keyed accepted submission or immediate refusal, never final-looking data; observation is non-consuming and leaves the interest active; no Lean callback under a backend lock. |
+| `readinessCancel` | Withdraw a keyed readiness interest before close or on a stop/deadline winner; return a transition or immediate refusal without consuming user data. |
+| `cancel` | Request cancellation for a live request key; distinguish cancel-requested (still pending) from cancel-won (terminal); logical cancellation is distinct from physical backend retirement; report a transition or immediate refusal. |
+| `closeHandle` | Close a handle: refuse new submissions immediately; move to `closing` while pending work remains and `closed` only after settlement; pending requests are cancelled, settled, or refused according to the handle's outcome contract; close is idempotent; no completion is silently dropped. |
+| `timerArm` / `timerCancel` | Arm/cancel a one-shot timer keyed by timer id, generation and token in abstract clock units with due time `clock + duration`; a fired timer is delivered on a permitted boundary and stale-generation or duplicate fire events are refused; a clock is a clock, not a scheduler (A7). |
+| `clockNow` | Read the explicit clock state; identical state and loop input return the same reading, the clock is monotone, and it advances only by stated clock-advance events; no resolution or wall-clock guarantee. |
+| `wakeCrossThread` | Queue a cross-thread wake/poke for a loop into one coalesced pending bit and count; delivery is bounded by the backend's own progress; it is not a payload transfer. |
+| `listenerBind` / `listenerAccept` | Bind a listener under handle identity/generation and submit a token-keyed accept (accepted request identity or immediate refusal); accepted streams are backend handles abstracted by `Stream`, never final-looking data. |
+| `streamConnect` | Begin a token-keyed asynchronous connect submission or immediate refusal; completion is a separate terminal event keyed by request identity. |
+| `streamRead` / `streamWrite` | Submit a bounded read or write keyed by request identity/token, never final-looking data; reads have a bound and distinguish EOF terminal from would-block refusal; write completion reports a prefix with `prefix ≤ total` and `prefix ≤ bound`, the suffix remains caller-owned; data bytes are abstract `Bytes`; readiness is non-consuming and backpressure is reported. |
+| `streamClose` | Close a stream: subsequent stream operations are refused, buffered resources are released once after terminal status, and close/cancel ordering follows `closeHandle`. |
+
+**Identity-keyed submission and terminal histories.** Each accepted request is keyed by
+`RequestKey` (handle identity, handle generation, request identity and token); uniqueness is scoped
+to handle identity and generation, and handle reuse advances the generation so stale keys and
+stale-generation terminal events are refused. Accepted identities partition into pending
+(including cancel-requested) and terminal statuses; terminal events and terminal request
+identities are unique, and late or duplicate terminal events are refused. An immediate refusal
+leaves the state unchanged with a refusal event; an admitted call is an `IoSeamStep` carrying a
+keyed accepted submission, readiness interest, cancellation request/win, terminal event, handle,
+timer or wake event. Buffer access ends at the terminal event, buffer release requires terminal
+status, backend retirement requires buffer release, and no backend use is allowed after release.
+Eventual settlement is a premise kept separate from safety and is not a liveness proof; the count
+model is proved as a projection of the identity-keyed request table. Readiness observation is
+non-consuming and distinct from completed I/O; echo/EOF is a terminal result while would-block is
+an immediate refusal. Timer units are explicit clock units, stale timer generations are refused,
+and loop wakes coalesce into one pending bit. The seam law `CapabilityLaw` ties `clockNow` to the
+explicit clock state and requires every capability outcome to be well-formed plus at least one
+accepted submission for each submit-style capability, so a constant-clock or always-refusing
+record is not a lawful seam.
+
+**Cancellation/close ordering.** Close refuses new submissions first, orders cancellation of
+pending work before/with settlement, and reaches the terminal closed state only when no pending
+work remains; a handle with pending work is `closing`. Cancellation, completion and close may race
+through tokens, but the handle state and results must be consistent: exactly one settlement per
+submitted request, no post-close submission accepted, and no double release of a stream/handle.
+The two-token cancel/close witness exercises distinct request/token identities, close ordering,
+cancel-requested versus cancel-won, a bounded completion and settlement with no lingering pending
+identity; identity mutations (swapped tokens or duplicate terminal events) are rejected.
+
+**What is not in the seam.** No backend library type, handle, event constant, flag, or callback
+signature appears in the capability definitions. **libuv is one adapter**, not the contract: the current
+repository's shim (`c/netuv.c`, `LeanIn/Runtime/Io.lean`) is that adapter for the existing runtime.
+An `epoll`, `io_uring`, or `kqueue` backend remains a future possibility and must satisfy the same
+abstract capabilities. The seam does not require a thread-per-loop, a poll interface, or a specific
+wake mechanism.
+
+Lean model: `CapabilitySeam` (abstract type parameters and state-transition capability
+signatures), `CapabilityKind`, `CapabilityLaw`, `capabilityRegister`, `capabilityRegister_nodup`,
+`capabilityRegister_complete`, `capability_clock_determined`; the identity-keyed seam state adds
+`HandleId`, `TimerId`, `RequestKey`, `IoTerminalKind`, `IoRequestStatus`, `IoHandleEntry`,
+`IoRequestEntry`, `IoReadinessEntry`, `IoTimerEntry`, `IoSeamState`, `SeamEvent`, `SeamOutcome`,
+`SeamOutcome.WellFormed`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `IoCountProjection` with
+`ioSeam_reachable_inv`, `io_count_projection_partition`, `io_pending_terminal_disjoint`,
+`io_duplicate_terminal_refused`, `io_stale_identity_completion_refused`,
+`io_closing_refuses_submission`, `io_readiness_observation_non_consuming`,
+`io_write_prefix_bounds`, `io_write_suffix_ownership`, `io_clock_monotone_step`,
+`io_clock_advances_only_by_event`, `io_would_block_refusal_wellformed`,
+`io_two_token_cancel_close_witness`, `io_readiness_interest_witness`,
+`io_bounded_read_eof_and_would_block_witness`, `io_timer_stale_generation_witness`,
+`io_loop_wake_coalesced_witness`, `io_logical_cancel_retire_witness` and
+`io_handle_reuse_generation_witness`; cancellation/close ordering is also `IoPhase`,
+`IoHandleState`, `IoOp`, `IoStep`, `IoInv`, `IoReachable`, `io_reachable_inv`,
+`io_close_idempotent`, `io_close_refuses_submit`, `io_cancel_close_witness` and
+`io_closing_refuses_and_settles_witness`.
+
+## 9. Trusted-base assumptions and refinement obligations
+
+The lower layer trusts a small named substrate and owes explicit implementation duties. The register
+is both the tables below and the Lean data `AssumptionClass`, `AssumptionId`, `assumptionRegister`
+and `assumptionClass` in `LeanIn/Model/RuntimeContract.lean` (12 entries: 5 platform guarantees,
+4 implementation duties and 3 optional adapter choices; `assumptionRegister_nodup`,
+`assumptionRegister_complete`, `assumptionClass_counts`). A `platformGuarantee` is a substrate
+property trusted for every implementation; an `implementationDuty` is something the implementation
+and its proof owe; an `optionalAdapter` is a condition on a selected adapter or profile, not
+mandatory for a backend-neutral operation. Existing scheduler axioms A1–A7 in
+[`docs/primitive-theory.md`](../primitive-theory.md) remain; `SchedulerAxiomId` and
+`schedulerAxiomRegister` name them and `assumptionPremises : AssumptionId → List SchedulerAxiomId`
+in the model cross-references where A1–A7 supply premises (`leanRuntimeAbi` uses A6 thread-entry;
+`pthreadBackend` uses A1–A6; `eventLoopTransportProfile` uses A6/A7; `progressFairnessPremise` uses
+A5/A6; the other entries use none), with `schedulerAxiomRegister_nodup`,
+`schedulerAxiomRegister_complete` and `assumptionPremises_subset`.
+
+| Lean id | Class | Trusted assumption / duty |
+| --- | --- | --- |
+| `c11AtomicOrdering` | `platformGuarantee` | C11 `_Atomic` release publication and acquire observation order payload initialization/mark before publication and observe it before read; release/acquire for packed counters/arm bits. |
+| `c11AtomicLifetime` | `platformGuarantee` | C11 atomic object lifetime: an atomic word is only accessed while its lifetime lasts; no load/store races destruction of the word itself, while the implementation owes the proof that its reclamation respects lifetime. |
+| `leanRuntimeAbi` | `platformGuarantee` | Lean runtime, ABI, scalar representation, borrowed/owned reference conventions and thread-entry conditions supplied by the Lean runtime; the implementation owes call-site authority and ordering. |
+| `leanRuntimeGc` | `platformGuarantee` | Lean runtime allocator failure behavior (typed error/panic as stated), GC progress limits and finalizer quiescence limits; no real-time or finalizer-timing guarantee. |
+| `compilerFfiLayout` | `platformGuarantee` | Compiler, FFI layout and Lean-source-to-native-semantics correspondence, including scalar representation. Missing dependency recorded explicitly: this model supplies no compiler/FFI or source-semantics argument. |
+| `markMtPublicationDuty` | `implementationDuty` | Call-site authority, ordering and wrap bounds for `lean_mark_mt` and reference publication, and safe reclamation of the wrapping claim; idempotence of `lean_mark_mt` alone does not justify simultaneous marking of one object by two threads. |
+| `externalClassRegistrationDuty` | `implementationDuty` | External-class registration exactly once (thread-safe), sound `foreach` traversal (empty `foreach` or explicit roots) and accounting for explicit roots. |
+| `finalizerResidualDuty` | `implementationDuty` | Finalizer-safe operations, exactly-once residual release, and typed failure versus panic behavior per path. |
+| `atomicReclamationDuty` | `implementationDuty` | Data-race freedom, valid atomic lifetime, reclamation ordering and the synchronizes-with edges in both slot-reuse directions. |
+| `pthreadBackend` | `optionalAdapter` | Conditional pthread mutex/condvar/thread requirements (locking, predicate loops, start-failure handling, join and retirement) when a pthread backend is selected; not mandatory for backend-neutral operations. |
+| `eventLoopTransportProfile` | `optionalAdapter` | Per-backend clock, wake transport, cancellation and buffer-retirement conditions; missing dependency recorded explicitly: this profile is conditional on the selected event-loop backend and is not a universal guarantee. |
+| `progressFairnessPremise` | `optionalAdapter` | Progress/fairness premise for liveness claims only, never a safety premise; missing dependency recorded explicitly: no progress or fairness claim is made for safety and this premise appears in no safety obligation assumption list. |
+
+**Refinement obligations and specifications.** These are obligations for the later cleanroom
+native layer, recorded as Lean data `ObligationId`, `obligationRegister` (8 entries,
+`obligationRegister_nodup`, `obligationRegister_complete`; completeness enumerates declared
+constructors only and is not semantic evidence). Each obligation has an `ObligationSpec` record
+(`obligationSpec : ObligationId → ObligationSpec`) with a real model-level `proposition`
+(`obligationProposition`, referencing the actual abstract invariants and relations of sections
+2–8, with `PolicyBoundaryState`/`PolicyBoundaryOp`/`PolicyBoundaryStep`/`PolicyBoundaryInv`/
+`PolicyBoundaryReachable` and `policyBoundaryTakeoverMutant` giving `leanPolicyBoundary` its own
+reachable-state proposition and breaking control), `assumptions` (`obligationAssumptions`),
+`observableEvents : List ObservableEvent` (`obligationObservableEvents`),
+`responsibleLayer : ResponsibleLayer` (`obligationResponsibleLayer`) and the shared
+`TraceRefinementCriterion`. The criterion (`traceRefinementCriterion`) allows internal stuttering,
+requires real-time order for nonoverlapping concrete calls, and accounts for intermediate ownership;
+`traceRefinementCriterion_holds` proves its clauses and `badTraceRefinementCriterion_rejected` is
+the near-miss control. `obligationSpecs_complete`, `obligationSpecs_nonempty` and
+`obligationSpecs_share_criterion` state that all eight records are present, have nonempty
+assumptions and observable events and share the criterion; `policyBoundaryInitial_inv`,
+`policyBoundary_reachable_inv` and `policyBoundary_takeover_mutant_breaks` check the policy-boundary
+proposition. These are specifications and targets,
+not discharge claims. Every obligation is explicitly **not discharged** by this model
+(`obligationDischarged` returns `false`, theorem `no_obligation_discharged`); `obligationDischarged`
+is a transparent status marker and `obligationRegister_complete` is enumeration-only, so neither is
+semantic evidence:
+
+1. `objectOwnership` (`nativeCore`) — a native implementation refines the ownership/mark/refcount/
+   destroy and finalizer residual-release protocol, including borrowed/owned handoff and
+   empty-foreach shells; its proposition is the reachability invariants of object ownership and
+   composed ownership.
+2. `atomicPublication` (`nativeCore`) — release/acquire publication, mark-before-release,
+   acquire-before-read and slot-reuse/tombstone/close ordering refine the slot state machine under
+   the stated C11 assumptions; its proposition is the slot reachability invariant and the arm
+   projection precondition.
+3. `waiterProtocol` (`nativeCore`) — waiter phases, state-and-lock park/unpark, targeted/fallback
+   wake routing, arm-bit coalescing and the no-lost-wake invariant hold across threads; its
+   proposition is the wake-protocol and wake reachability invariants.
+4. `boundedPrimitives` (`nativeCore`) — bounded queue/channel, mutex and semaphore capacity/permit/
+   holder accounting and blocking/non-blocking outcomes refine the bounded primitive contracts; its
+   proposition is the queue, semaphore and matched-mutex reachability invariants.
+5. `closeDrainVocabulary` (`leanWrapper`) — close ordering, drain settlement, sticky/recoverable
+   refusal classes and uniform outcomes agree across primitives and the Lean-facing results; its
+   proposition is the mailbox invariant, close-phase monotonicity on every edge and closed
+   resource-generation offer/take refusal.
+6. `callbackBoundary` (`nativeCore`) — callbacks run only on permitted boundaries; no Lean
+   allocation, drop, apply or wake resolution occurs under a native lock; fast paths take no lock
+   and allocate not; its proposition is the threading reachability invariant and the absence of
+   allocate, finalizing-drop and wake-resolution transitions while the native lock is held.
+7. `ioCapabilitySeam` (`backendAdapter`) — a concrete backend (including the libuv adapter or a
+   future epoll/io_uring/kqueue backend) refines the abstract capability seam, cancellation/close
+   ordering, timers/clock, cross-thread wake and stream/listener operations; its proposition is the
+   identity-keyed seam and handle reachability invariants.
+8. `leanPolicyBoundary` (`leanModel`) — scheduler policy, cancellation claims, typed outcomes,
+   route selection and lifecycle remain in Lean; no native layer takes over policy decisions; its
+   proposition is `PolicyBoundaryReachable → PolicyBoundaryInv` (every policy decision is taken in
+   Lean and accounted for, with `policyBoundaryTakeoverMutant` as the breaking control).
+
+No weak-memory proof, refinement proof, linearizability proof, or formal C semantics proof is
+claimed here. Those obligations remain open; this contract supplies the interface and the
+checkable abstract protocol model they target. Progress premises apply only to liveness claims and
+never to safety. Related design history and follow-ups are in `docs/primitive-theory.md` (native
+sync core, lane-handoff cores), `docs/proof-strategy.md` §2 and §4 (TCB and P8 refinement), and
+issues #125, #188, #214, #215, #216. The linked-doc updates are additive:
+[`docs/interface.md`](../interface.md), [`docs/primitive-theory.md`](../primitive-theory.md),
+[`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
+
+## 10. Non-goals and boundary
+
+- **No Sealean/zigolean implementation** (or other cleanroom native runtime code) is part of this
+  item; this contract is its prerequisite.
+- **No scheduler or cancellation policy moved out of Lean.** Scheduler policy, cancellation
+  claims and cleanup, typed outcomes, route selection and lifecycle stay in Lean; the contract
+  records only the lower-layer seams.
+- **No libuv replacement and no libuv types in the backend seam.** Libuv is one adapter of the
+  backend-neutral capability seam, not part of the contract. Epoll/io_uring/kqueue backends remain
+  future options.
+- **No runtime implementation edits** beyond the pure model `LeanIn/Model/RuntimeContract.lean`;
+  no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, existing
+  tests, or benchmarks.
+- **No new Lean axioms** beyond Lean built-ins (`propext`, `Classical.choice`, `Quot.sound`); no
+  `sorry`, no `@[extern]`, no FFI/IO side effects, and no weak-memory or refinement proof claimed.
+  The model proves abstract protocol invariants, positive reachable witnesses and breaking
+  controls only.
+- **No obligation discharge or semantic evidence from enumeration.** No obligation is marked
+  discharged; `no_obligation_discharged` remains false, `obligationRegister_complete` enumerates
+  declared constructors only, and progress/fairness premises apply only to liveness claims, never
+  safety.
+- **No public API route, README/CLI help, or performance claim** is added or changed by this
+  design contract.
+
+The model's `#print axioms` audit and the contract fixture check these claims at the model/test
+boundary; the design text makes no promise that the existing C state machines are refined or
+proved.

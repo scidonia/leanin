@@ -1,0 +1,506 @@
+# The lower-layer runtime contract and Lean protocol model — sections, documents, capabilities, declarations and registers
+
+This page fixes the checks on the backend-neutral lower-layer runtime contract in
+`docs/design/13-runtime-contract.md` and the pure Lean protocol model and trusted-base register in
+`LeanIn/Model/RuntimeContract.lean` (`LeanIn.Model.RuntimeContract`). It covers the contract's
+required sections and section-scoped normative wording, the backend-neutral capability seam
+(`CapabilitySeam`/`CapabilityKind`), the linked owned documents (`docs/interface.md`,
+`docs/primitive-theory.md`, `docs/proof-strategy.md`, `docs/decisions.md`), the model build,
+declarations, corrected protocol semantics, axiom audit and source restrictions, and the
+assumption/obligation register plus non-goals.
+
+Every scenario acts on an external file, build or compile boundary. LL1, LL2, LL3 and LL5 read
+tracked documentation and Lean source files through named parsers and synthetic copies; LL4 builds
+`LeanIn.Model.RuntimeContract` under the pinned Lean toolchain and compiles a temporary Lean checker
+that imports the module. No scenario reaches a network service, a language model or a live clock.
+All temporary copies, extracted sections, checker source and logs live under a `mktemp -d`
+directory removed on exit; no tracked file is written outside this fixture and its Markdown page.
+One invocation runs one selected scenario.
+
+## Commands
+
+From the repository root, through the development shell:
+
+```bash
+nix develop -c bash tests/lower-layer-contract.sh LL1
+nix develop -c bash tests/lower-layer-contract.sh LL2
+nix develop -c bash tests/lower-layer-contract.sh LL3
+nix develop -c bash tests/lower-layer-contract.sh LL4
+nix develop -c bash tests/lower-layer-contract.sh LL5
+nix develop -c bash tests/lower-layer-contract.sh base
+nix develop -c bash tests/lower-layer-contract.sh base --base-root /absolute/path/to/isolated/base/archive
+```
+
+The base selector either creates an isolated archive with
+`git archive d881a86cdc12686f1e4464161604eec9bcb9d1fa | tar -x -C <mktemp -d outside repository>`
+or reads the absolute directory supplied by `--base-root`. It never mutates the repository and
+stages no cut.
+
+LL4 builds `LeanIn.Model.RuntimeContract` with `lake build LeanIn.Model.RuntimeContract` under the
+pinned development-shell toolchain, bounded by the build watchdog, and compiles the temporary checker
+with `lake env lean` bounded by the same watchdog. The source detector strips Lean comments and
+strings before searching the source bytes.
+
+## Exit status
+
+| status | meaning |
+| --- | --- |
+| `0` | every relation of the selected scenario holds |
+| `1` | the selected scenario's own `Then` relation failed |
+| `2` | a setup failure before the `Then`: a required path, section, record or capability set is missing, repeated or malformed; a build or compile failed; a watchdog expired; or a same-run positive or negative detector control did not hold |
+| `3` | the base absence observation ran on an isolated archive whose candidate contract/model/fixture paths are absent: the three separately named role records are printed and no scenario assertion is reported |
+
+Exit `2` is never a check result. Exit `3` is the base absence observation, not a scenario red and
+not a setup failure.
+
+## Records and parsing
+
+The fixture prints one `ll1|...`/`ll2|...`/`ll3|...`/`ll4|...`/`ll5|...` record per control or
+relation group, each ending `|done=1`, and one `lower-layer-contract|role=...` line per base role.
+Records are `|`-separated `key=value` fields; a field helper requires one nonempty occurrence.
+Relations bind compared values to named fields or to parsed document/Lean structures rather than
+checking token presence in concatenated text: sections are extracted by exact `##` heading and
+searched only in their own body; capability operations are bound across the §8 table and the model's
+`CapabilitySeam` field and `CapabilityKind` constructor; markdown links are resolved from the owning
+page's directory; register ids are parsed from the §9 table/list and Lean constructors/register
+lists and compared as exact sets; theorem axiom dependencies are parsed per theorem name.
+
+The fixture validates every malformed record before comparing fields. A removed or moved required
+fragment, a synthetic `uv_loop_t` seam, a broken relative link, a missing anchor, a nonexistent
+theorem probe, a custom axiom, a `sorry` source and a discharged-marker or removed-row register copy
+are same-run controls: each must be rejected by the same detector the scenario uses, while a valid
+copy and the real files must be accepted. A control that fails to behave as required is a setup
+failure (exit `2`).
+
+## Limits
+
+- LL1, LL2, LL3 and LL5 are deterministic text/structure checks over the tracked files. They show the
+  required wording and bindings are present in their owning sections and the linked files agree;
+  they do not prove the prose is mathematically sufficient.
+- LL4 checks the pure abstract protocol model's declarations, kernel-checked theorems, the listed
+  semantic evaluations and the axiom dependency sets of the required theorems/witnesses, including
+  the identity-keyed ring, wake/notice, arm, slot, capacity-one channel, credit-ledger/composed
+  ownership, effect-trace/fast-path and identity-keyed I/O seam models. It does not prove the
+  existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
+  property; those remain the recorded refinement obligations.
+- The watchdogs bound hangs only and establish neither timing nor causality.
+- The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
+  does not build or execute base code. The archive's `ROADMAP.md` names the planned
+  `docs/design/13-runtime-contract.md` path as roadmap metadata, while the documentation, Lean
+  source, C source, test and lakefile surfaces contain zero occurrences; the record reports both
+  counts separately.
+
+## Base-observation roles
+
+At the nominated base revision `d881a86cdc12686f1e4464161604eec9bcb9d1fa`, read from an isolated
+archive outside the repository, the lower-layer contract/model boundary is absent:
+
+- **Absence evidence (`role=absence-evidence`).** The file-presence detector finds no
+  `docs/design/13-runtime-contract.md`, no `LeanIn/Model/RuntimeContract.lean`, and no
+  `tests/lower-layer-contract.md`/`.sh`. The section-heading and literal-search detector finds no
+  lower-layer contract heading, no `LeanIn.Model.RuntimeContract` namespace, no `AssumptionId`,
+  `assumptionRegister`, `ObligationId`, `obligationRegister` or `CapabilitySeam`, and no occurrence
+  of `13-runtime-contract.md` in the docs/Lean/C/tests/lakefile surfaces. The intended boundary — a
+  backend-neutral lower-layer contract document paired with a pure Lean protocol model and closed
+  assumption/refinement-obligation register — is genuinely absent under any name.
+- **Detector-validity control (`role=detector-validity-control`).** The same file-presence detector
+  resolves `docs/design/12-machine-spec.md` and `LeanIn/Model/Ordering.lean`. The same
+  section-heading/literal detector resolves `## What this chapter is` and the byte-pinned sentence
+  `The machine entry is the compiler's target.` in `12-machine-spec.md`, and `module`,
+  `namespace LeanIn.Model.Ordering` and the byte-pinned theorem
+  `foreign_push_keeps_ticket_queued_ready_or_resolved` in `Ordering.lean`. The same heading/identifier
+  detectors also resolve base `docs/decisions.md` D37, base `docs/interface.md`'s awaitability
+  heading, the seven base `docs/primitive-theory.md` A1–A7 rows, and `uv_loop_t` in base
+  `c/netuv.c`. This establishes that the detectors distinguish absent contract/model paths from
+  present design, model and implementation surfaces.
+- **Equivalent exposure (`role=equivalent-exposure`).** The base surfaces that mention adjacent
+  concepts are inspected with the same detectors: `docs/design/12-machine-spec.md` is the
+  executor/machine specification; `docs/primitive-theory.md` has `## Native sync core`,
+  `## Lane-handoff native cores and wake adapters` and the A1–A7 rows; `docs/decisions.md` has D36
+  and D37; `tests/native-sync-contract.md` and `tests/lane-handoff-core-contract.md` test current
+  implementations; and `LeanIn/Runtime/Io.lean`/`c/netuv.c` are the current libuv-backed runtime.
+  None is a backend-neutral lower-layer contract paired with a pure Lean protocol model and closed
+  assumption/refinement-obligation register; at base there is no `CapabilitySeam`, no uniform
+  contract model namespace and no contract/assumption register. No equivalent exposure exists under
+  another name.
+
+The base selector prints the three records and exits `3`; it does not stage a cut or assert a
+scenario failure. The same contract bytes run green on the final worktree files.
+
+## LL1 — Contract document required sections and section-scoped term relations
+
+**Actor.** A LeanIn maintainer/tooling check reading the tracked contract document through the
+fixture's section parser.
+
+**Boundary.** `docs/design/13-runtime-contract.md` on disk (the tracked documentation surface; no
+internal Lean or C call).
+
+**Given.** The contract page is present; the fixture parses it into `##` sections by exact heading
+and provides a section-scoped matcher over each section body between its heading and the next `##`
+heading.
+
+**When.** The fixture runs `LL1`: it extracts each required section, evaluates the expected
+relations, runs a same-run positive control on the real document, and runs negative near-miss copies
+under `mktemp -d` in which a required corrected fragment is moved from its section to another
+section or a contradictory phrase is injected.
+
+**Then.** The ten required sections exist exactly once and in order (§1 scope/orientation/Lean-native
+boundary, §2 ownership/reference counting, §3 atomic publication/slot reuse, §4 waiter
+registration/park/unpark/targeted wake, §5 bounded primitives, §6 close/drain/backpressure/refusal/
+result vocabulary, §7 callback/threading/no-allocation fast paths, §8 backend-neutral event-loop/I/O
+capability seam, §9 trusted-base assumptions/refinement obligations, §10 non-goals/boundary). Each
+term is bound to its owning section body: §1 binds the policy that stays in Lean and the
+trusted-base/refinement-obligation scope; §2 binds borrowed/owned, `lean_mark_mt`,
+`lean_inc`/`lean_dec`, idempotent destroy/finalizer and the corrected refusal fragment while
+forbidding `dropped on refusal`, plus the zero-reference/pin lifetime, per-argument credit ledger,
+`ComposedOwnership` and residual-release repairs; §3 binds the slot lifecycle, ordering, reuse
+preconditions and tombstone/close plus extracting/safe-free/generation, stale-claimant, aborted
+payload, admission-irrevocable and weak-memory repairs; §4 binds the waiter phases, wake-is-a-hint,
+no-lost-wake, arm bit and both corrected per-route/strict-route fragments, plus state-and-lock
+notices, strict-refused outcomes, refusal-without-rollback, registration generations, detached
+notice conservation, single-waiter projection, separate SPSC subscription, abstraction map and
+capacity-one channel slice; §5 binds positive capacity, accepted = drained + buffered and the
+corrected mutex/semaphore fragment while forbidding the retired held-count/refusal identifiers,
+plus ghost item identity/ordering, commitment-versus-notification, `wakeFailed` inference,
+matched-acquisition mutex exclusion and net-count/permit-width wording; §6 binds the close
+lifecycle, idempotent close preserving buffered items, sticky/recoverable refusal classes and both
+corrected close/drain fragments, plus mailbox empty-take/public mapping, close-phase monotonicity
+and reopen mutant, sticky resource generations, post-commit failure, identity-keyed cancellation
+and eventuality premises; §7 binds callback boundaries, no Lean work under a native lock and the
+corrected fast-path fragment, plus short-lock ownership/effect guards, effect-derived callback
+context, zero-allocation scope/implementation gap and parking-versus-mutex distinction; §8 binds
+the capability names, no-libuv-types/libuv-as-adapter statements, identity-keyed histories,
+`CapabilityLaw`, constant-clock/always-refusing exclusion and cancellation/close ordering; §9
+binds the 12 categorized assumption ids with their three classes, 8 obligation ids, obligation
+specifications, `TraceRefinementCriterion` clauses, undischarged obligations, missing-dependency
+and liveness-only progress statements, A1–A7 cross-references and issue links `#125`, `#188`,
+`#214`, `#215`, `#216`; §10 binds the non-goals including no obligation discharge or enumeration
+as semantic evidence. The moved-fragment, §9 near-miss, retired-id and contradictory-wording copies
+must be rejected by the same matcher; the real document must be accepted.
+
+**Why.** A reader must find each normative boundary in the section that owns it, and the corrected
+mutex/semaphore, route/fallback, refusal, close/drain and fast-path statements must not be omitted or
+contradicted by old wording.
+
+## LL2 — Backend capability seam contains no adapter types and records libuv only as one adapter
+
+**Actor.** A LeanIn maintainer/tooling check inspecting the contract's capability seam and the Lean
+model's abstract capabilities.
+
+**Boundary.** `docs/design/13-runtime-contract.md` §8 capability seam definitions/table and
+`LeanIn/Model/RuntimeContract.lean`'s `CapabilitySeam`/`CapabilityKind` region.
+
+**Given.** The contract §8 and model capability region are present; the fixture splits §8 at its
+`What is not in the seam.` note, has an adapter-library identifier detector (`uv_*`, `libuv`) and an
+adapter-note matcher.
+
+**When.** The fixture runs `LL2`: it extracts the §8 seam definitions (before the adapter note), the
+adapter note (from the note to the end of §8) and the model capability region, binds the 14
+operations across both files, and runs same-run synthetic controls.
+
+**Then.** The §8 seam definitions and the model region contain zero adapter-library identifiers and
+declare the abstract parameters `Loop`, `Handle`, `Token`, `Listener`, `Stream`, `Bytes`. Each of the
+14 capability operations (`readinessRegister`, `readinessCancel`, `cancel`, `closeHandle`,
+`timerArm`, `timerCancel`, `clockNow`, `wakeCrossThread`, `listenerBind`, `listenerAccept`,
+`streamConnect`, `streamRead`, `streamWrite`, `streamClose`) is bound to its §8 table entry and its
+model `CapabilitySeam` field and `CapabilityKind` constructor; each non-clock capability field is bound
+to a state-history `SeamOutcome` return and `clockNow` to the explicit `IoSeamState → Nat` clock,
+and the model region carries `SeamEvent`, `SeamOutcome.WellFormed`, `IoSeamStep`, `IoSeamState`,
+`IoSeamInv`, `CapabilityLaw` and `capability_clock_determined`. Cancellation/close ordering is
+present in §8 and `IoPhase`/`IoHandleState` in the model. The adapter note sits outside the seam
+definitions, states `libuv is one adapter`, references `c/netuv.c`/`LeanIn/Runtime/Io.lean`, and says
+`epoll`, `io_uring` and `kqueue` remain future possibilities. A synthetic seam containing
+`uv_loop_t` is rejected by the same detector; a synthetic seam with the required capability names and
+a libuv-as-adapter sentence outside the seam definitions is accepted. A missing capability or
+malformed section/record is a setup failure (exit `2`), not a pass.
+
+**Why.** The issue requires an explicit backend-neutral seam that mentions no libuv types while
+recording libuv only as the first adapter, and the detector must distinguish a seam that names libuv
+types from one that merely names the adapter.
+
+## LL3 — Linked owned documents agree with contract and model references and preserved anchors
+
+**Actor.** A LeanIn maintainer/auditor reading the linked owned pages for consistency with the
+contract and model.
+
+**Boundary.** `docs/interface.md`, `docs/primitive-theory.md`, `docs/proof-strategy.md` and
+`docs/decisions.md` in the worktree, plus their relative markdown link targets.
+
+**Given.** The linked-doc updates and contract/model files are present; the fixture parses
+paragraphs/sections, relative markdown link targets, headings, register names and issue references.
+
+**When.** The fixture runs `LL3`: it extracts each owned page's relevant block, resolves relative
+links from `docs/`, binds register names and ids to the model declarations, checks preserved anchors,
+runs the interface no-replacement and decisions fallback-phrase relation helpers on the real
+documents, and runs same-run controls on temporary copies.
+
+**Then.**
+- `docs/interface.md` has the lower-layer runtime contract paragraph linking
+  `design/13-runtime-contract.md` and `../LeanIn/Model/RuntimeContract.lean`, both resolving to
+  existing files; it states design documentation, not a new public API route, that scheduler policy,
+  cancellation claims, typed outcomes, route selection and lifecycle stay in Lean, and that libuv is
+  only one adapter with no libuv types in the seam and no libuv replacement claim; the no-replacement
+  relation helper requires a negative claim (such as `no libuv replacement`) and rejects any positive
+  replacement claim. Its existing
+  awaitability table, refusal-message section, refusal message anchor, and public promise rows
+  (`LeanIn.Task.Sync.Mutex.lock`, `LeanIn.Task.Sync.Mutex.unlock`,
+  `LeanIn.Task.Sync.Semaphore.acquire`) remain present.
+- `docs/primitive-theory.md` has the lower-layer contract/assumption-register section linking the
+  contract, model and D38; it names the register data/theorems, categories and all 12 assumption and
+  8 obligation ids, bound to the model's `AssumptionClass`/`assumptionClass`/
+  `AssumptionId`/`assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/
+  `TraceRefinementCriterion` declarations, states obligations are undischarged and progress premises
+  are liveness-only, and keeps the existing A1–A7 rows, native sync core section and lane-handoff
+  section present.
+- `docs/proof-strategy.md` has the D38 trusted-base/refinement-obligation paragraph linking the
+  contract and model, names the categorized 12 assumptions and 8 obligations with specifications and
+  the shared trace criterion, states they are not discharged by the model for the later cleanroom
+  layer, and keeps its TCB heading/rows, P8 refinement row and `§4` refinement anchor present.
+- `docs/decisions.md` has headings D0–D39 present once each in order with D38 after D37 and D39 after
+  D38 (D37 and D38 remain historical entries); D38 links the contract
+  and model paths, records the categorized 12 assumptions/8 obligation ids/specifications and trace
+  criterion, non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean,
+  no libuv replacement, libuv one adapter, no libuv types in the seam), missing dependencies,
+  liveness-only progress premise and enumeration-not-evidence limits, references issues `#125`,
+  `#188`, `#214`, `#215`, `#216`, contains the corrected per-route/strict-owner fallback wording;
+  D39 is the last `Dxx` heading before `## Open`, and the `## Open` note names D39 as the register's
+  last entry. The fallback-phrase helper requires
+  the corrected phrase `targeted wake with per-route fallback/refusal (strict owner routes never
+  shared fallback)` and rejects the retired phrase `targeted wake with shared fallback/refusal`.
+- Same-run controls through the same helpers: a valid copy is accepted; a copy with a broken
+  relative link is rejected; a copy with a missing awaitability heading is rejected; a synthetic
+  interface paragraph making a positive replacement claim (`replaces libuv`) is rejected by the
+  no-replacement helper, a synthetic paragraph carrying `no libuv replacement` is accepted, and one
+  lacking the negative statement is rejected; a copy of `docs/decisions.md` carrying the retired
+  fallback phrase is rejected by the fallback-phrase helper, a copy carrying the corrected phrase
+  with the retired phrase absent is accepted, and a copy with the corrected phrase removed is
+  rejected. A categorized-register control accepts the real decisions copy through the fixed-term
+  checker and rejects a copy with the `platformGuarantee` class term removed. A decisions copy with
+  the D38 heading removed is rejected by the heading-order helper, a copy with the D39 heading
+  removed is rejected by the heading-order and last-entry helpers, a copy with a later `Dxx` heading
+  before `## Open` is rejected by the heading-order and last-entry helpers, and a copy whose
+  `## Open` last-entry literal names D38 instead of D39 is rejected by the last-entry helper,
+  while a valid decisions copy is accepted by both helpers. The real `docs/interface.md` paragraph
+  and `docs/decisions.md` are run through the helpers for the positive-control check, and each
+  control record is printed only after its helper result is observed.
+
+**Why.** The owned docs must agree with the contract and model without weakening existing public
+promises, axioms, TCB rows, the D0–D39 heading order or the D37/D38 historical checks; link-target
+resolution and heading/register bindings establish agreement rather than token presence.
+
+## LL4 — Model build, required declarations/behavior and built-in-only axiom audit
+
+**Actor.** A LeanIn maintainer/checker building the repository model and compiling a temporary Lean
+checker against it.
+
+**Boundary.** The `LeanIn.Model.RuntimeContract` module built through the pinned toolchain and a
+temporary Lean checker under `mktemp -d` importing the module and inspecting declarations, axioms
+and pure definitions.
+
+**Given.** The pure model module is present under the `LeanIn.Model` library glob; the fixture has a
+temporary checker template, an axiom-record parser and a stripped-source detector.
+
+**When.** The fixture runs `LL4`: `lake build LeanIn.Model.RuntimeContract` with the build watchdog,
+compiles the temporary checker with `lake env lean`, evaluates the behavior records and runs the
+source/axiom controls.
+
+**Then.** The module builds with no errors or `sorry`; the stripped-source detector finds zero
+`sorry`, zero `axiom` declarations, zero `@[extern]`/FFI, zero `IO` tokens and zero `libuv`/`uv_`
+identifiers in `RuntimeContract.lean`, with affirmative controls finding `@[extern]` in
+`LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms all required
+vocabulary and every named theorem/witness/invariant for object ownership, slots, wake routing,
+bounded primitives, refusal/close, threading/fast path, capability/I/O seam and the registers,
+including the borrowed/owned handoff vocabulary `HandoffOutcome`, `HandoffResult`, `HandoffStep`,
+`HandoffInv` and `badBorrowedRefusalDrop`/`badOwnedAcceptDoubleStore`, and every handoff theorem
+and witness: `handoff_step_inv`, `borrowed_publish_retains_once_witness`,
+`borrowed_refusal_keeps_reference_witness`, `owned_publish_stores_once_witness`,
+`owned_refusal_returns_reference_witness`, `handoff_unmarked_publish_refused`,
+`borrowed_refusal_drop_breaks_invariant` and `owned_accept_double_store_breaks_invariant`.
+Evaluated/checked behavior shows: `SemState.initial 1` then unmatched release yields available
+`permits = 2` (released count 1, no refusal), two acquires yield `permits = 0` with both accepted,
+and the third acquire is refused/blocked with `blocked = 1`; a closing mailbox with a buffered item
+settles to `blocked` and stays `closing`; strict-route owner refusal increments
+`refusedOwnerWakes` and leaves `fallbackWakes` unchanged, while generic fallback refusal increments
+both; and the strict-no-fallback breaking control (`refuseOwnerWithFallback`) violates strictness
+(`fallbackWakes = 1`). Same-run compiled Lean examples over `HandoffStep` prove each branch's
+fields: borrowed acceptance has `retained = 1`, `stored = 1`, `dropped = 0`, `returned = false`,
+`state.refs = s.refs + 1`, published and marked; owned acceptance has `retained = 0`, `stored = 1`,
+`dropped = 0`, `returned = false`, `refs` unchanged, published and marked; both refusals have
+`outcome = refused`, `refs`/`drops`/`published` unchanged, `retained = dropped = stored = 0` and
+`returned = true`, and a borrowed refusal with `preMark = true` leaves `state.marked = true` while
+`refs` is unchanged; the breaking controls are compile-checked at `badBorrowedRefusalDrop.dropped =
+1` and `badOwnedAcceptDoubleStore.stored = 2`, and the parsed `ll4|role=model-behavior|case=obj-handoff|...|done=1`
+record validates those named fields in the shell. The checker also requires the C12 trusted-base vocabulary and facts: `AssumptionClass` with
+`platformGuarantee`/`implementationDuty`/`optionalAdapter`, `assumptionClass`,
+`assumptionClass_counts` (5/4/3), `SchedulerAxiomId`/`schedulerAxiomRegister`/`assumptionPremises`,
+`PolicyBoundaryState`/`PolicyBoundaryOp`/`PolicyBoundaryStep`/`PolicyBoundaryInv`/
+`PolicyBoundaryReachable`/`policyBoundaryTakeoverMutant`, `ResponsibleLayer`, `ObservableEvent`,
+`TraceRefinementCriterion`, `traceRefinementCriterion`, `TraceRefinementCriterion.Valid`,
+`badTraceRefinementCriterion`, `ObligationSpec`, `obligationProposition`, `obligationAssumptions`,
+`obligationObservableEvents`, `obligationResponsibleLayer`, `obligationSpec`, and the theorems
+`assumptionClass_counts`, `schedulerAxiomRegister_nodup`/`schedulerAxiomRegister_complete`,
+`assumptionPremises_subset`, `policyBoundaryInitial_inv`, `policyBoundary_reachable_inv`,
+`policyBoundary_takeover_mutant_breaks`, `obligationSpecs_complete`, `obligationSpecs_nonempty`,
+`obligationSpecs_share_criterion`, `traceRefinementCriterion_holds` and
+`badTraceRefinementCriterion_rejected`. The repaired identity,
+commitment/notification, wake-protocol, arm-protocol and slot-lifecycle vocabulary and theorem
+witnesses: identity newtypes `PayloadId`, `OwnerId`, `WaiterId`, `NoticeId`, `Generation`,
+`RequestId`, `TokenId`; `CommitOutcome`/`NotifyOutcome`/`CommitRefusal`/`LegacyOfferTag` and the
+`RingState`/`RingStep` model with `ring_precommit_refusal_retains_nothing`,
+`ring_commit_notify_failure_retains_once`, `ring_offer_on_faulted_refused`,
+`ring_ab_acceptance_witness`, `ring_ab_swap_rejected` and
+`legacy_wake_failed_conservative_inference`; the multi-waiter
+`WakeProtoState`/`WakeProtoStep`/`WakeNotice` protocol with
+`wake_detached_notice_conservation`, `wake_notice_resolve_once`,
+`wake_commit_enabled_for_legal_parked_route`, `wake_commit_then_strict_refusal_witness`,
+`wake_repark_stale_notice_refused_witness`, `wake_shared_owner_route_no_silent_bypass` and the
+two-waiter/cancel/close witnesses; the separate `SpscArmState`/`ArmStep` protocol with
+`arm_projection_requires_empty`, `arm_then_park_legal_witness`,
+`publish_before_arm_recheck_witness`, `arm_then_publish_race_witness` and
+`close_while_armed_empty_witness`; and the extended slot model with
+`slot_claim_generation_fresh`, `slot_stale_claimant_refused`, `slot_take_once_exclusive`,
+`slot_aborted_payload_owner_witness`, `slot_tombstone_drain_safe_free_witness` and the
+identity-bearing two-cycle `slot_reuse_witness`. Regression guards checked and evaluated include
+`zero_ref_retain_refused`/`zero_ref_retain_regression_witness`,
+`allocate_under_lock_refused`/`resolve_wake_under_lock_refused`,
+`locked_allocation_regression_witness`, `io_stale_completion_refused`,
+`io_duplicate_completion_refused` and `io_duplicate_completion_regression_witness`. The repaired
+ownership, I/O and callback slices additionally require the credit ledger and composed ownership
+vocabulary and witnesses (`CreditId`, `Credit`, `CreditLedger`, `CreditStep`,
+`CreditLedgerReachable`, `ArgumentRole`, `preMarkPolicy`, `DetachedBatch`, `ComposedOwnership`,
+`ComposedReachable`, `credit_no_duplicate_owner`, `credit_teardown_disposes_all`,
+`credit_consumed_no_reuse`, `credit_duplicate_object_teardown_witness`,
+`composed_teardown_disposes_credits_once`, `composed_duplicate_object_teardown_witness`,
+`obj_finalize_only_release_once_witness`, `handoff_credit_identity` and
+`handoff_owned_accept_requires_authority`); the effect/fast-path slice (`Effect`, `ThreadOp`,
+`thread_step_records_effect`, `finalizing_drop_under_lock_refused`,
+`forbidden_effect_under_lock_breaks_invariant`, `native_allocation_under_lock_witness`, the
+single-field `fast_path_*_rejected` negative controls and `callback_context_checked`); the capacity-
+one channel slice (`ChannelState`, `ChannelStep`, `ChannelReachable`,
+`channel_commit_under_lock_no_resolution`, `channel_resolve_requires_unlock`,
+`channel_refusal_preserves_commit`, `channel_take_requires_open_or_closing` and
+`capacity_one_channel_two_receivers_witness`); and the identity-keyed I/O seam
+(`HandleId`, `TimerId`, `RequestKey`, `IoTerminalKind`, `IoRequestStatus`, `IoSeamState`,
+`SeamEvent`, `SeamOutcome`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `IoCountProjection`,
+`CapabilityLaw`, `capability_clock_determined`, `ioSeam_reachable_inv`,
+`io_count_projection_partition`, `io_pending_terminal_disjoint`,
+`io_duplicate_terminal_refused`, `io_stale_identity_completion_refused`,
+`io_two_token_cancel_close_witness`, `io_readiness_interest_witness`,
+`io_bounded_read_eof_and_would_block_witness`, `io_timer_stale_generation_witness`,
+`io_loop_wake_coalesced_witness`, `io_logical_cancel_retire_witness`,
+`io_handle_reuse_generation_witness` and the extension of
+`io_closing_refuses_and_settles_witness` through completion and settlement). Evaluated
+behavior records additionally cover `ring-ab` (committed A with `kickFailed` retained/drainable
+once, distinct B refused pre-publication on the faulted ring, legacy `wakeFailed` conservative
+inference), `wake-protocol` (strict-refused resolution preserving committed state, owner
+stop/cleanup and re-parked generation), `spsc-arm` (projection only while empty, named obligation
+and fault), `slot-reuse` (extracting/tombstoned/drain-complete/safe-free fields, idempotent destroy,
+aborted payload owner and identity histories `[1, 2]`), `regression-guards` (zero-reference
+pin authority, locked allocation count, request-keyed completion removal), `credit-teardown` (two
+distinct credits on one object disposed once with identity-preserving teardown and a swapped-id
+negative control), `effects-fastpath` (forbidden-under-lock/forbidden-on-fast-path effect values
+and single-field bad fast-path controls), `channel-slice` (capacity-one payload A delivered once,
+waiter dispositions closed/done/cancelled, no detached notices, delivered-identity swap and
+duplicate-delivery negative controls), `io-seam` (pending/cancel-requested/terminal count
+projection, closed handle, released buffer and retired backend flags, timer/wake/readiness fields,
+terminal-history uniqueness and a swapped-token identity control) and `trusted-base` (12
+assumptions split 5/4/3, 8 obligation specifications with per-obligation assumption/event lengths
+and responsible layers, shared criterion, criterion validity, nonempty specs, all obligations
+undischarged and zero progress premises in safety obligations). The C11 trace-level protocol
+claims are checked with quantified transition properties, reachable premises and evaluated records:
+`MailboxStep`/`MailboxTrace` prove close-phase rank nondecreasing on every offer/take/close/settle
+edge and lifted to traces/reachable histories via `close_phase_monotone` (used positively on an
+actual close edge and quantified over all edges), `mailbox_trace_phase_monotone` and
+`mailbox_reachable_phase_monotone`; closed states never reopen on an edge or trace
+(`mailbox_never_reopens_closed_step`, `mailbox_never_reopens_closed_trace`), the stronger
+`MailboxInv.never_reopens` and `closed_iff_settled` invariants hold on reachable states, and
+`MailboxState.reopenMutant` is proved to break monotonicity and the invariant. The mailbox public
+mapping is pinned by `mailbox_public_take_mapping`,
+`mailbox_close_empty_take_observation` and `mailbox_drain_before_settle_observation` (internal
+`.empty` on closing-empty maps to public `.closed`, and repeated close is a no-op). The
+identity-bearing queue generalizes `QueueReachable.init n` to every positive capacity with
+`queue_create_zero_refused` (`queueCreate 0 = refused invalid`), capacity-one witness, FIFO head
+identity (`queue_take_returns_head`, `queue_sequential_fifo_witness`), concurrent-order
+unspecified witness, and order/identity mutations preserving totals but violating history order
+rejected by `QueueInv.history_order`. Matched-rights mutex exclusion replaces the arithmetic
+net-count claim: `sem_net_count_bound` is named as a net-count bound and
+`sem_unmatched_release_two_acquires_witness` keeps the old counterexample, while `MutexState`
+issues identified acquisition rights and proves `mutex_at_most_one_holder`/`mutex_exclusion` under
+matching release rights with `mutex_matched_witness`, `mutex_unmatched_release_refused_witness`,
+`mutex_second_acquire_refused_witness` and `badMutexTwoHeld_breaks_invariant`. Sticky refusal is
+proved for the same resource generation across offer and take retries
+(`resource_closed_sticky_across_retries`, `resource_closed_offer_take_sticky`,
+`resource_permanent_failure_sticky_same_generation`), with the taxonomy separating
+corrected-input, state-change, new-attempt and same-generation sticky recovery and witnesses for
+each; `TakeOutcome.refusal?` classifies takes beside offers. New evaluated behavior records are
+parsed and field-asserted in the shell: `mailbox-public`, `queue-identity` (ghost order `[1, 2]`
+vs mutations `[2, 1]` and `[1, 1]` with equal totals and false history detector), `mutex-matched`
+(net-count old counterexample versus matched refusal/exclusion), and `refusal-sticky` (closed
+offer/take/retry outcomes, same-generation preservation, new-generation success and all recovery
+classes), plus a `quantified-transition` record marking the compiled quantified checks. The axiom
+audit confirms every required theorem/witness depends only on a subset of
+`{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Same-run controls: a
+synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
+`sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
+declarations, build/compile failure, malformed checker records or failed controls are setup
+failures (exit `2`).
+
+**Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
+axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
+with a negative control establishes the boundary.
+
+## LL5 — Assumption/obligation register completeness and non-goals
+
+**Actor.** A LeanIn maintainer/auditor comparing the contract's trusted-base/obligation register and
+non-goals with the Lean model register and issue requirements.
+
+**Boundary.** `docs/design/13-runtime-contract.md` §9–§10 and
+`LeanIn/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
+`assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/`obligationSpec`/
+`TraceRefinementCriterion`/`obligationDischarged` declarations and model docstring non-claims.
+
+**Given.** The contract §9 table/obligation list, §10 non-goals and Lean register declarations are
+present; the fixture parses both files.
+
+**When.** The fixture runs `LL5`: it extracts the §9 table rows and numbered obligation list, parses
+the Lean constructors and register lists, checks cross-file id equality, register sizes/theorems,
+undischarged facts and §10 non-goals, and runs same-run negative controls on copies.
+
+**Then.** The 12 trusted-base ids (`c11AtomicOrdering`, `c11AtomicLifetime`, `leanRuntimeAbi`,
+`leanRuntimeGc`, `compilerFfiLayout`, `markMtPublicationDuty`, `externalClassRegistrationDuty`,
+`finalizerResidualDuty`, `atomicReclamationDuty`, `pthreadBackend`, `eventLoopTransportProfile`,
+`progressFairnessPremise`) are present exactly once in the §9 table with a class column and are the
+exact `AssumptionId` constructors and `assumptionRegister` list (12 total, with
+`assumptionRegister_nodup`/`assumptionRegister_complete`). The §9 row classes bind exactly to the
+model's `AssumptionClass` constructors and `assumptionClass` mapping and split 5
+`platformGuarantee` / 4 `implementationDuty` / 3 `optionalAdapter` (`assumptionClass_counts`); the
+contract and model class maps agree entry-for-entry. The 8 obligations (`objectOwnership`,
+`atomicPublication`, `waiterProtocol`, `boundedPrimitives`, `closeDrainVocabulary`,
+`callbackBoundary`, `ioCapabilitySeam`, `leanPolicyBoundary`) are present as a numbered list in §9
+and are the exact `ObligationId` constructors and `obligationRegister` list (8 total, with
+`obligationRegister_nodup`/`obligationRegister_complete`). The model carries the `ObligationSpec`
+record fields, `ObservableEvent`/`ResponsibleLayer`/`TraceRefinementCriterion` vocabulary and the
+`obligationSpecs_complete`/`obligationSpecs_nonempty`/`obligationSpecs_share_criterion`/
+`traceRefinementCriterion_holds`/`badTraceRefinementCriterion_rejected` facts; `register_sizes`
+states `assumptionRegister.length = 12` and `obligationRegister.length = 8`;
+`obligationDischarged` returns `false`; `no_obligation_discharged` states
+`obligationDischarged o = false`; §9 says obligations remain open/not discharged, records missing
+dependencies and liveness-only progress, and makes no weak-memory or refinement proof claim; the
+model docstring non-claims state the model is not a proof of the existing C implementation, not a
+refinement claim and not a weak-memory proof, with all obligations marked undischarged. §10 covers
+all listed non-goals (no Sealean/zigolean implementation; no
+scheduler/cancellation policy moved out of Lean; no libuv replacement and no libuv types in the
+seam; libuv one adapter with epoll/io_uring/kqueue future; no runtime implementation edits; no new
+Lean axioms beyond Lean built-ins, no `sorry`, no `@[extern]`, no FFI/IO; no obligation discharge or
+enumeration as semantic evidence with progress premises liveness-only; no public API/README/CLI/
+performance claim). §9 references issues `#125`, `#188`, `#214`, `#215`, `#216` and the owned
+cross-doc pages. A temporary copy with one assumption row removed is rejected by the same detector,
+a copy with a mismatched contract row class is rejected against the model mapping, a copy with a
+mismatched model `assumptionClass` entry is rejected against the contract, and a copy with
+`obligationDischarged` changed to `true` is rejected; the real files are accepted.
+
+**Why.** The issue requires an explicit categorized trusted-base inventory naming platform
+guarantees, implementation duties and optional adapter choices, missing dependencies, liveness-only
+progress premises, undischarged refinement obligations with propositions/events/layers and a shared
+trace-refinement criterion, and recorded non-goals, with the contract and model register agreeing
+item-for-item.

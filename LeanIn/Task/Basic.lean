@@ -210,29 +210,32 @@ the action itself or by the drain taking its entry, never both. -/
 private structure WaitState where
   nextId : Nat := 0
   draining : Bool := false
+  /-- Registered waits, newest first; `drainWaitActions` reverses them to registration order. -/
   waiters : List (Nat × IO Unit) := []
   deriving Inhabited
 
-/-- The representation behind a `Cancel`: one flag under the mutex its `set` and `isSet` share, the token's id,
-whether it is a direct root's, the settlement cell, the step-failure handler a finalizer's own token carries, and
-the per-token cancellation wait registration. Private: the public `Cancel` below is the only type a caller
-sees. -/
+/-- The representation behind a `Cancel`: one monotone atomic cancellation flag, the token's id, whether it is a
+direct root's, the settlement cell, the step-failure handler a guarded token carries, and the per-token
+cancellation wait registration. Private: the public `Cancel` below is the only type a caller sees. -/
 private structure CancelImpl where
-  /-- The cancellation flag, under the same mutex its `set` and `isSet` share: a step reads it on one carrier
-  while a cancellation may set it from another. -/
-  flag : Std.Mutex Bool
+  /-- The cancellation flag: `0` until cancellation, `1` after. `set` is a release store and `isSet` an acquire
+  load, so a step that observes `1` also observes the writes sequenced before cancellation, while a reader of
+  `0` observes nothing cancellation published. -/
+  flag : LeanIn.Runtime.AtomicUInt64
   id : Nat
   /-- Whether this token belongs to a direct root started by `Task.Async.spawnRoot`. -/
   root : Bool
   /-- The settlement state: the outcome once decided, a cancellation's reservation of it, and the root observers
   waiting for it. -/
   settlement : Std.Mutex CancelSettlement
-  /-- The step-failure handler a finalizer's own token carries, or `none` for every ordinary token. Determined
-  when the token is minted — `Async.«finally»` mints its cleanup token with the handler already in place and reads
-  it at `Item.fireWith`: a finalizer step that throws — on its first firing or on the firing that resumes it after
-  a suspension — reports that failure to the counted slot it was started for instead of escaping to whichever
-  carrier ran it. An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps
-  travelling to its carrier as before. -/
+  /-- The step-failure handler a guarded token carries, or `none` for every ordinary token. Determined when the
+  token is minted — a finalizer's cleanup token (`Async.«finally»`, `Async.finallyWith`, `Task.onCancel`,
+  `Pinned.finally`) and an awaited operation's context token (`LeanIn.Async`'s guarded `Awaitable` instance)
+  carry the handler already in place and read it at `Item.fireWith`: a step that throws — on its first firing
+  or on a later firing that resumes it after a suspension — reports that failure to its handler (the
+  finalizer's counted slot or the machine's failure channel) instead of escaping to whichever carrier ran it.
+  An ordinary token supplies `none`, so it allocates no handler state and a step's failure keeps travelling to
+  its carrier as before. -/
   stepFailure : Option (IO.Error → IO Unit)
   /-- One-shot cancellation waits registered on this token, drained once when cancellation is requested. -/
   waits : Std.Mutex WaitState
@@ -263,9 +266,11 @@ rather than about the runtime, whose total includes every other computation's an
 read. `BaseIO` and not `IO` for the flag, because the read happens on a step's path and scheduling is `BaseIO`;
 idempotent, because a cancellation is a request rather than a state transition, so a second one is not a defect.
 
-The flag is a `Std.Mutex`, not a plain `IO.Ref`. A step may read it on one carrier while a cancellation sets it
-from another — a request's cancellation reaches a parked handler's token from whichever thread runs the cancel —
-so the read and the write share one lock rather than relying on a reference update being ordered.
+The flag is a `LeanIn.Runtime.AtomicUInt64` holding `0`/`1`. A step may read it on one carrier while a
+cancellation sets it from another — a request's cancellation reaches a parked handler's token from whichever
+thread runs the cancel — so the release store in `set` and the acquire load in `isSet` form the publication
+pair: a reader that observes `1` observes every write sequenced before `set`, and cancellation is monotone and
+idempotent.
 
 `root` marks the token of a handle started by `Task.Async.spawnRoot`. Only that token's settlement is observed:
 `Tcp.connectHostRoot` running as the direct root registers its staged-client cleanup and terminal callbacks there,
@@ -326,7 +331,8 @@ private def mint (root : Bool) (stepFailure : Option (IO.Error → IO Unit)) : I
       "LeanIn.Task.Cancel: the 64-bit task/token id space is exhausted; no further token can be minted \
        without repeating the id of a token that may still be alive")
   let n : Nat := prior.toNat
-  return Cancel.ofImpl ⟨← Std.Mutex.new false, n, root, ← Std.Mutex.new ({} : CancelSettlement),
+  let flag ← LeanIn.Runtime.AtomicUInt64.new 0
+  return Cancel.ofImpl ⟨flag, n, root, ← Std.Mutex.new ({} : CancelSettlement),
     stepFailure, ← Std.Mutex.new ({} : WaitState)⟩
 
 /-- A token for an ordinary computation or a nested spawn: its cell is settled by whoever wins, but it is not a
@@ -338,11 +344,11 @@ def new : IO Cancel := mint false none
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def newRoot : IO Cancel := mint true none
 
-/-- **The step-failure-aware mint the finally combinators use for a finalizer's own token.** It carries the
-handler that reports a failing finalizer step to the counted slot it was started for. `Async.«finally»` and the
-runtime's `Pinned.«finally»` mint one before scheduling the finalizer's first item: the handler is fixed at that
-point, so a token that carries none allocates no handler state and its steps rethrow to their carrier as
-before.
+/-- **The step-failure-aware mint used for guarded tokens.** It carries the handler that a failing step reports
+to: the finally combinators and `Task.onCancel` mint a finalizer's cleanup token to report to its counted slot,
+and the guarded `Awaitable` instance in `LeanIn.Async` mints an awaited operation's context token to report a
+raw throw to the machine's failure channel. The handler is fixed at that point, so a token that carries none
+allocates no handler state and its steps rethrow to their carrier as before.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def freshCleanup (handler : IO.Error → IO Unit) : IO Cancel := mint false (some handler)
 
@@ -534,15 +540,17 @@ private def completedCommitment (c : Cancel) : IO Bool :=
 /-- The lock-time decision of one completion attempt: the observers it took, or a loss/deferral. -/
 private inductive CompletedDecision where
   | lost
-  | observers (observers : List (Nat × (Settlement → IO Unit)))
+  | observers (clearReservation : Bool) (observers : List (Nat × (Settlement → IO Unit)))
   | deferred
 
 /-- What a completion's settlement attempt decided. -/
 private inductive CompletedDelivery where
   /-- The outcome was already settled (or another completion owns it): this completion writes nothing. -/
   | lost
-  /-- The completion owns the outcome and its observers have run; the caller writes the cell. -/
-  | publish (failure : Option IO.Error)
+  /-- The completion owns the outcome and its observers have run; the caller writes the cell. `clearReservation`
+  is `true` only when this completion released a `.completed` reservation, whose record must be cleared after the
+  cell publisher; an ordinary first-wins completion has installed no reservation to clear. -/
+  | publish (failure : Option IO.Error) (clearReservation : Bool)
   /-- The completion owns the outcome but a counted cleanup slot remains: the cell publisher is queued until the
   last slot is accounted. -/
   | deferred
@@ -575,7 +583,7 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         return CompletedDecision.deferred
       else
         set (take s)
-        return CompletedDecision.observers s.observers
+        return CompletedDecision.observers true s.observers
     else
       let owned :=
         match s.claim with
@@ -583,10 +591,11 @@ private def settleCompletedOrDefer (c : Cancel) (publish : IO Unit) : IO Complet
         | _               => s.cleanup.slots.isEmpty
       if !owned then return CompletedDecision.lost
       set (take s)
-      return CompletedDecision.observers s.observers
+      return CompletedDecision.observers false s.observers
   match decision with
   | .lost => return .lost
-  | .observers observers => return .publish (← runSettlementObservers observers .completed)
+  | .observers clearReservation observers =>
+      return .publish (← runSettlementObservers observers .completed) clearReservation
   | .deferred => return .deferred
 
 /-- **Deliver the reserved completion whose publisher was taken atomically.** The publisher and its running
@@ -891,10 +900,12 @@ def settle (c : Cancel) (o : Settlement) : IO (Bool × Option IO.Error) := do
   | some observers => return (true, ← runSettlementObservers observers o)
 
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def set (c : Cancel) : BaseIO Unit := (Cancel.toImpl c).flag.atomically do modify (fun _ => true)
+def set (c : Cancel) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease (Cancel.toImpl c).flag 1
 
 /-- **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
-def isSet (c : Cancel) : BaseIO Bool := (Cancel.toImpl c).flag.atomically do get
+def isSet (c : Cancel) : BaseIO Bool := do
+  return (← LeanIn.Runtime.AtomicUInt64.loadAcquire (Cancel.toImpl c).flag) == 1
 
 /-- **Register a cancellation wait on a token.** Returns `some id` when the wait was registered before
 cancellation; `none` when the token was already set or a cancellation drain observed it during registration, in
@@ -910,7 +921,8 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
     let st ← get
     if st.draining then return (none : Option Nat)
     let id := st.nextId
-    modify fun _ => { st with nextId := id + 1, waiters := st.waiters ++ [(id, act)] }
+    -- Prepend: one cons without copying the table; the drain reverses back to registration order.
+    modify fun _ => { st with nextId := id + 1, waiters := (id, act) :: st.waiters }
     return some id
   match registered with
   | none =>
@@ -929,11 +941,19 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
       return none
 
 /-- **Remove one registered cancellation wait.** Only that id for that token is removed; a token's ids are
-private to its own table, so another token's registration is untouched.
+private to its own table, so another token's registration is untouched. The common case — the matching entry at
+the head — releases the tail without walking or copying the list.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def unwatch (c : Cancel) (id : Nat) : IO Unit :=
   (Cancel.toImpl c).waits.atomically do
-    modify fun st => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+    let st ← get
+    match st.waiters with
+    | (headId, _) :: rest =>
+        if headId == id then
+          modify fun _ => { st with waiters := rest }
+        else
+          modify fun _ => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
+    | [] => pure ()
 
 /-- Take and run every registered wait exactly once, returning the first failure without stopping the rest. A
 second call is a no-op because `draining` latches the first drain. -/
@@ -942,7 +962,7 @@ private def drainWaitActions (c : Cancel) : IO (Option IO.Error) := do
     let st ← get
     if st.draining then return ([] : List (IO Unit))
     modify fun _ => { st with draining := true, waiters := [] }
-    return st.waiters.map (fun p => p.2)
+    return st.waiters.reverse.map (fun p => p.2)
   let mut failure : Option IO.Error := none
   for act in ws do
     try
@@ -1098,9 +1118,10 @@ def Item.fireWith (it : Item) (i : Nat) : IO Unit := do
       return
   -- The handler is a fixed field of the item's token, read only once a step has actually thrown and with no
   -- lock: an ordinary token carries none, so its failure rethrows unchanged to the carrier that fired the
-  -- step. A finalizer's own token carries one, and then the token's flag mutex goes first — marking it
-  -- cancelled so the finalizer's steps still queued behind the failing one are skipped instead of running a
-  -- cleanup that already failed — and the handler runs after that lock is released.
+  -- step. A guarded token — a finalizer's cleanup token or an awaited operation's context token — carries one,
+  -- and then the token's cancellation flag is set first — marking it cancelled so the token's steps still
+  -- queued behind the failing one are skipped instead of running further work after the failure — and the
+  -- handler runs after that release store.
   try it.act i
   catch e =>
     match it.cancel with
@@ -1628,22 +1649,17 @@ def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Uni
   | none   =>
       -- Register the cancellation wait before inserting the entry, so a cancellation that lands after insertion
       -- drains this entry; a cancellation observed during registration runs the removal itself and no waiter is
-      -- inserted. Registration stores the watch id in a mutex-guarded cell so the action that ran before the id
-      -- was published still finds nothing to remove, and the post-registration check below sees the flag.
+      -- inserted. Cancellation is per token, so the action removes every entry on this Join whose waiter carries
+      -- the token identity — the watch id is not available to the action when it runs during registration.
       let token := ctx.cancel
-      let regRef ← IO.mkRef (none : Option Nat)
+      let tokenId := Cancel.id token
       let remove : IO Unit := do
-        match ← regRef.get with
-        | none   => pure ()
-        | some id =>
-            j.waiters.atomically do
-              let ws ← get
-              set (ws.filter fun e =>
-                !(e.watchId == some id && Cancel.id e.waiter.ctx.cancel == Cancel.id token))
+        j.waiters.atomically do
+          let ws ← get
+          set (ws.filter fun e => Cancel.id e.waiter.ctx.cancel != tokenId)
       match ← Cancel.watch token remove with
       | none => pure ()
       | some id =>
-          regRef.set (some id)
           let outcome : Option (Option α) ← j.waiters.atomically do
             match ← liftM (joinValueAcquire cell) with
             | some v => return (some (some v))
@@ -1781,8 +1797,10 @@ def settleCompleted (t : Task α) (push : Item → BaseIO Unit) (v : α) : IO Un
     Cancel.clearCompletedReservation t.token
   match ← Cancel.settleCompletedOrDefer t.token publishCell with
   | .lost => pure ()
-  | .publish failure => do
-      publishCell
+  | .publish failure clearReservation => do
+      let _ ← Join.resolveFirst? t.cell push v
+      if clearReservation then
+        Cancel.clearCompletedReservation t.token
       if let some e := failure then throw e
   | .deferred => pure ()
 
@@ -1971,8 +1989,12 @@ def Task.onCancel {α : Type} (t : Task α) (cleanup : Async Unit) : Async Bool 
     | none   => k false ctx
     | some _ => k true ctx⟩
 
+/-- Run `body` under a registered cleanup `start`, awaiting the counted slot on ordinary completion. On that
+path a cleanup `.error e` is delivered through `onOrdinaryFailure` as `f r e` when supplied and rethrown when
+`none`; the cancellation path settles through the token's counted protocol and does not reach this delivery. -/
 private def finallyCore {α : Type} (body : Async α)
-    (start : (Except IO.Error Unit → IO Unit) → IO Unit) : Async α :=
+    (start : (Except IO.Error Unit → IO Unit) → IO Unit)
+    (onOrdinaryFailure : Option (α → IO.Error → α) := none) : Async α :=
   ⟨fun k ctx => do
     -- Captured while the registering step runs: the finalizer may be started by a cancellation from a thread
     -- that owns no queue, so its first item must not take this step's owner-only route.
@@ -1989,7 +2011,10 @@ private def finallyCore {α : Type} (body : Async α)
                 (fun cleanup ctx'' =>
                   match cleanup with
                   | .ok ()   => k r ctx''
-                  | .error e => throw e) ctx'
+                  | .error e =>
+                      match onOrdinaryFailure with
+                      | some f => k (f r e) ctx''
+                      | none   => throw e) ctx'
           | none => k r ctx') ctx⟩
 
 /-- **Run a body under a counted-cleanup finalizer described as an explicit dispatch thunk.**
@@ -2004,12 +2029,16 @@ failure.
 
 Registration happens before the body's first step, so cancellation before registration runs no finalizer; from
 then on the token's counted-cleanup protocol owns it and runs it exactly once. Ordinary completion claims the
-slot with `Cancel.beginOrdinaryCleanup` and awaits its cell; a finalizer failure is rethrown after the await
-rather than hidden by the body's value. A refused registration starts the finalizer with no settlement to report
-to and runs the body directly, matching the `none` branch of `Async.«finally»`.
+slot with `Cancel.beginOrdinaryCleanup` and awaits its cell; on a finalizer failure that path calls
+`onOrdinaryFailure` with the body's value and the failure (`f r e`) when a sink is supplied, and rethrows the
+failure when it is `none` rather than hiding it by the body's value. The sink applies only to ordinary-completion
+cleanup: cancellation keeps its counted-cleanup settlement, with a finalizer failure published on the
+cleanup-result channel while the cancellation value is preserved. A refused registration starts the finalizer
+with no settlement to report to and runs the body directly, matching the `none` branch of `Async.«finally»`.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.finallyWith {α : Type} (body : Async α)
-    (fin : (handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit) : Async α :=
+    (fin : (handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit)
+    (onOrdinaryFailure : Option (α → IO.Error → α) := none) : Async α :=
   ⟨fun k ctx => do
     let push := ctx.resumeShared
     let start : (Except IO.Error Unit → IO Unit) → IO Unit := fun complete => do
@@ -2036,7 +2065,7 @@ def Async.finallyWith {α : Type} (body : Async α)
       let ctx' := { ctx with cancel := fresh }
       let item := Item.ofDeferred ctx' (fun c' => fin handoff c' fresh)
       push item
-    (finallyCore body start).step k ctx⟩
+    (finallyCore body start onOrdinaryFailure).step k ctx⟩
 
 /-- **Run a finalizer when the body finishes, on either settlement route, and hand the body's outcome on.**
 
@@ -2052,9 +2081,11 @@ Both routes go through that protocol, so neither can skip the finalizer or settl
   participant of `Runtime.Leaf.race` still returns the winner while its own cleanup runs on.
 * **Ordinary completion** claims the slot with `Cancel.beginOrdinaryCleanup` and awaits the finalizer's cell
   cooperatively, so the wrapper's continuation — and with it a spawned task's settlement — runs only after the
-  slot is accounted. A finalizer that failed is rethrown from that continuation, after the await, rather than
-  replaced by the body's value: this result type carries no error, and a success that hides a failed finalizer
-  must not be observable.
+  slot is accounted. A finalizer that failed on that path is either mapped by `onOrdinaryFailure` — supplied with
+  the body's value and the failure as `f r e` — or, when no sink is supplied, rethrown from that continuation
+  after the await rather than replaced by the body's value, so a success that hides a failed finalizer is not
+  observable without an explicit sink. The sink does not alter cancellation: a finalizer failure during
+  cancellation is published on the cleanup-result channel while the cancellation value is preserved.
 
 The dispatch is **not** owner-local. The finalizer's first item goes out on the shared route captured here
 (`ctx.resumeShared`), because a cancellation starts it from whichever thread runs the cancel, which need not be

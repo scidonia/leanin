@@ -58,6 +58,7 @@ Scenario-specific optional fields follow `loadAfter` in these exact orders:
 | `handoff-dispatch` | `workers, streams, capacity, burst, arm, path, wakeMode, tail, dispatched, completed, samples, p50Ns, p99Ns, p999Ns` |
 | `handoff-matrix` | `workers, streams, capacity, burst, route, handoff, contention, tail, dispatched, completed, samples, p50Ns, p99Ns, p999Ns` |
 | `native-sync` | `family, path, case, waiters, completed, samples, p50Ns, p99Ns, p999Ns` |
+| `machine-fastpath` | `operator, completed, samples, p50Ns, p99Ns, p999Ns` |
 
 Parsing and binding rules shared by every positive record assertion:
 
@@ -86,6 +87,8 @@ Parsing and binding rules shared by every positive record assertion:
     outcomeCell` bind the requested knobs.
   - lifecycle scenarios: `completed == samples == iterations`; `workers, streams` bind the requested
     knobs.
+  - `machine-fastpath`: `completed == iterations`, `samples == iterations`; `mode` is the requested
+    `async`, `cps` or `direct`; `operator` binds `spawn`, `select`, `channel` or `timer`.
 - Refusal invocations exit 2, print no `bench|` line or other byte on stdout, and print a nonempty
   stderr diagnostic naming the rejected option, pair or value. Executable verification failure exits 1
   with empty stdout; positive scenarios verify values through exit 0 and the returned record, and do not
@@ -298,15 +301,16 @@ The three roles are separate and named:
   value:
   - executable `--family mutex --case close`, `--family semaphore --case close`; explicit `--workers`
     or `--streams` with `native-sync`; invalid mode `vm` and unknown mode; unknown flag; `--mode async`
-    with a non-native scenario (`dispatch`, `handoff-dispatch`);
+    with a scenario other than `native-sync` or `machine-fastpath` (`dispatch`, `handoff-dispatch`);
   - driver single `--family mutex --case close` and `--family semaphore --case close`;
-    driver `--mode async` with `--scenario dispatch` or `--scenario all`;
+    driver `--mode async` with `--scenario dispatch` or `--scenario all` (diagnostic naming
+    `native-sync` and `machine-fastpath`);
   - driver multi-family/all-case selection filters close × mutex/semaphore with stderr notes and emits
     channel close; a multi-value selection with nothing applicable exits 2 with notes and empty stdout.
 - **Why:** pins the public native-sync record shape, case/family/waiters/mode binding and refusal
   classes at both executable and driver boundaries.
 - **Limits:** no timing magnitude or ratio is asserted; `async` is supported only for `native-sync`
-  and is a mode label on the executable; no network or live clock evidence.
+  and `machine-fastpath` and is a mode label on the executable; no network or live clock evidence.
 - **Base observation at `c893760` (`base-LB3`):**
   - *absence-evidence:* base `perfDispatch --scenario native-sync --mode cps` exits 2 with empty
     stdout and stderr naming `unknown scenario 'native-sync'`; `--family channel`, `--case parked` and
@@ -353,15 +357,24 @@ The three roles are separate and named:
     original relative order) before `handoff-dispatch` (default scheduler path, arms
     `spsc, mpsc, channel, home`, public, capacity 8, burst 1, tail none, workers 1, streams 1),
     `handoff-matrix` (default routes all valid pairs, capacity 8, burst 1, contention 0, tail none,
-    workers 2, streams 1) and `native-sync` (public channel parked waiters 1, mode cps);
+    workers 2, streams 1), `native-sync` (public channel parked waiters 1, mode cps) and
+    `machine-fastpath` (operators `spawn, select, channel, timer`, mode cps): 27 records total, the
+    four machine-fastpath rows following native-sync in operator order;
   - option scoping: explicit new flags used with a non-owning scenario exit 2 with empty stdout and a
     stderr diagnostic — `--capacity`/`--burst` with `dispatch` or `native-sync`; `--arm`/`--lane-path`/
     `--wake` with `dispatch` or `handoff-matrix`; `--route`/`--handoff`/`--contention` with
     `handoff-dispatch` or `native-sync`; `--tail` with `dispatch` or `native-sync`; `--family`/`--case`/
-    `--waiters`/`--native-path` with `dispatch`; `--workers`/`--streams` with `native-sync`; driver
-    `--path` unknown; `--mode async` with `dispatch`/`all` exits 2 while `--mode async` with
-    `native-sync` succeeds; `--lane-path ffi` explicit with `--wake`, workers≠1 or streams≠1 exits 2;
-    executable equivalents of new options outside their owning scenario exit 2;
+    `--waiters`/`--native-path` with `dispatch`; `--operator` with `dispatch`; `--operator` unknown
+    value; `--workers`/`--streams` with `native-sync` or `machine-fastpath`; driver `--path` unknown;
+    `--mode async` with `dispatch`/`all` exits 2 while `--mode async` with `native-sync` or
+    `machine-fastpath` succeeds; `--mode direct` with `native-sync`, `dispatch` or `all` exits 2 while
+    `--mode direct` with `machine-fastpath` succeeds; unknown mode; `--lane-path ffi` explicit with
+    `--wake`, workers≠1 or streams≠1 exits 2; executable equivalents of new options outside their
+    owning scenario exit 2;
+  - machine-fastpath driver selections: `--operator spawn,select` in direct mode emits two records in
+    the requested operator order with mode `direct`; `--operator timer` in async mode emits one mode
+    `async` record; `--operator channel,timer` in the default cps mode emits two mode `cps` records;
+    each binds `operator`, `completed == samples == iterations` and ordered percentiles;
   - adapter applicability: `--wake external` rows and `--route external` rows exit 0 with records
     binding `wakeMode=external` and `route=external`; explicit invalid adapter pairs (`--wake
     native-poll --arm home`, `--wake external --arm home`, `--route external --handoff mailbox`,
@@ -370,11 +383,12 @@ The three roles are separate and named:
     `--route all` with all handoffs emit every applicable row with stderr skip notes for filtered
     pairs and no invalid record;
   - list agreement: `perfDispatch --list-scenarios` and `bench/dispatch.sh --list` are identical and
-    print exactly the eight canonical scenario lines in order `dispatch`, `lifecycle-join`,
+    print exactly the nine canonical scenario lines in order `dispatch`, `lifecycle-join`,
     `lifecycle-rawcell`, `lifecycle-outcome`, `lifecycle-spawn-cancel`, `handoff-dispatch`,
-    `handoff-matrix`, `native-sync`, with `modes=cps` for the first seven and `modes=async,cps` for
-    `native-sync`, each with a nonempty description; external worker teardown completes within the
-    watchdog and values are verified by exit 0.
+    `handoff-matrix`, `native-sync`, `machine-fastpath`, with `modes=cps` for the first seven,
+    `modes=async,cps` for `native-sync` and `modes=async,cps,direct` for `machine-fastpath`, each with
+    a nonempty description; external worker teardown completes within the watchdog and values are
+    verified by exit 0.
 - **Why:** pins existing benchmark compatibility, option scoping and the external adapter routes at
   the public benchmark boundary.
 - **Limits:** no timing magnitude or ratio is asserted; existing record fields are checked for order,

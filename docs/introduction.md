@@ -24,7 +24,7 @@ The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge'
 
 ## Reading path
 
-This introduction opens a twelve-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
+This introduction opens a thirteen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
 
 1. [00 — Glossary](design/00-glossary.md): a lookup table, not required reading — come back to it when you want a term's exact declaration.
 1. [01 — Mental model](design/01-mental-model.md): the executor and the task layer.
@@ -39,7 +39,8 @@ This introduction opens a twelve-page series. The chapters build on each other, 
 1. [10 — Using](design/10-using.md): the caller-owned serving entry point.
 1. [11 — Signals](design/11-signals.md): the re-armable per-delivery signal watcher family and the bounded-channel wrapper — carrier-local placement, the two documented lies, stop-path retirement and signal dispositions.
 1. [12 — The machine spec](design/12-machine-spec.md): the emission contract for `async def`, machine-to-machine composition, context-independent await, and the migration from the reference CPS form.
+1. [13 — The lower-layer runtime contract](design/13-runtime-contract.md): the backend-neutral seam contract for object ownership and marking, publication and slot reuse, waiters and wake, bounded primitives, close/drain/refusal vocabulary, no-allocation fast paths, the abstract event-loop/I/O capability seam, and the trusted-base/refinement-obligation register.
 
 ## Where the detail lives
 
-This introduction links rather than restates. The current reference pages are [`README.md`](../README.md), [`docs/interface.md`](interface.md), [`docs/async-guide.md`](async-guide.md), [`docs/async-vm.md`](async-vm.md), [`docs/pinned-conn.md`](pinned-conn.md), [`docs/transport.md`](transport.md), [`docs/proof-strategy.md`](proof-strategy.md), [`docs/tokio-map.md`](tokio-map.md), [`docs/decisions.md`](decisions.md), [`docs/reading-list.md`](reading-list.md), and [`docs/PLAN.md`](PLAN.md).
+This introduction links rather than restates. The current reference pages are [`README.md`](../README.md), [`docs/interface.md`](interface.md), [`docs/async-guide.md`](async-guide.md), [`docs/async-vm.md`](async-vm.md), [`docs/pinned-conn.md`](pinned-conn.md), [`docs/transport.md`](transport.md), [`docs/design/13-runtime-contract.md`](design/13-runtime-contract.md), [`docs/proof-strategy.md`](proof-strategy.md), [`docs/tokio-map.md`](tokio-map.md), [`docs/decisions.md`](decisions.md), [`docs/reading-list.md`](reading-list.md), and [`docs/PLAN.md`](PLAN.md).

@@ -25,7 +25,8 @@ cd "$repo_root" || {
   exit 2
 }
 
-SCENARIOS=(dispatch lifecycle-join lifecycle-rawcell lifecycle-outcome lifecycle-spawn-cancel handoff-dispatch handoff-matrix native-sync)
+SCENARIOS=(dispatch lifecycle-join lifecycle-rawcell lifecycle-outcome lifecycle-spawn-cancel handoff-dispatch handoff-matrix native-sync machine-fastpath)
+ALL_OPERATORS=(spawn select channel timer)
 ALL_VARIANTS=(inline shared mailbox)
 ALL_OUTCOMES=(join cell)
 ALL_ARMS=(spsc mpsc channel home)
@@ -49,6 +50,7 @@ variant_arg="${BENCH_DISPATCH_VARIANT:-all}"
 outcome_arg="${BENCH_DISPATCH_OUTCOME_CELL:-all}"
 perf_stat_arg="${BENCH_DISPATCH_PERF_STAT:-0}"
 perf_stat_out_arg="${BENCH_DISPATCH_PERF_STAT_OUT:-}"
+perf_stat_mode_arg="${BENCH_DISPATCH_PERF_STAT_MODE:-auto}"
 commit_arg="${BENCH_DISPATCH_COMMIT:-}"
 capacity_arg="${BENCH_DISPATCH_CAPACITY:-default}"
 burst_arg="${BENCH_DISPATCH_BURST:-default}"
@@ -63,8 +65,10 @@ family_arg="${BENCH_DISPATCH_FAMILY:-channel}"
 case_arg="${BENCH_DISPATCH_CASE:-parked}"
 waiters_arg="${BENCH_DISPATCH_WAITERS:-1}"
 native_path_arg="${BENCH_DISPATCH_NATIVE_PATH:-public}"
+operator_arg="${BENCH_DISPATCH_OPERATOR:-all}"
 list_flag=0
 help_flag=0
+perf_stat_mode_given=0
 
 workers_given=0
 streams_given=0
@@ -81,6 +85,7 @@ family_given=0
 case_given=0
 waiters_given=0
 native_path_given=0
+operator_given=0
 [[ -n "${BENCH_DISPATCH_WORKERS:-}" ]] && workers_given=1
 [[ -n "${BENCH_DISPATCH_STREAMS:-}" ]] && streams_given=1
 [[ -n "${BENCH_DISPATCH_CAPACITY:-}" ]] && capacity_given=1
@@ -96,6 +101,7 @@ native_path_given=0
 [[ -n "${BENCH_DISPATCH_CASE:-}" ]] && case_given=1
 [[ -n "${BENCH_DISPATCH_WAITERS:-}" ]] && waiters_given=1
 [[ -n "${BENCH_DISPATCH_NATIVE_PATH:-}" ]] && native_path_given=1
+[[ -n "${BENCH_DISPATCH_OPERATOR:-}" ]] && operator_given=1
 
 case "$build_force" in
   0 | 1) ;;
@@ -262,6 +268,13 @@ while (($# > 0)); do
       native_path_given=1
       shift 2
       ;;
+    --operator)
+      (($# >= 2)) || bad_arg "--operator needs a value"
+      [[ -n "$2" ]] || bad_arg "--operator needs a nonempty value"
+      operator_arg="$2"
+      operator_given=1
+      shift 2
+      ;;
     --variant)
       (($# >= 2)) || bad_arg "--variant needs a value"
       variant_arg="$2"
@@ -275,6 +288,12 @@ while (($# > 0)); do
     --perf-stat)
       perf_stat_arg=1
       shift
+      ;;
+    --perf-stat-mode)
+      (($# >= 2)) || bad_arg "--perf-stat-mode needs a value"
+      perf_stat_mode_arg="$2"
+      perf_stat_mode_given=1
+      shift 2
       ;;
     --perf-stat-out)
       (($# >= 2)) || bad_arg "--perf-stat-out needs a value"
@@ -302,14 +321,15 @@ Usage: bench/dispatch.sh [options]
 
 Runs the perfDispatch executable (and the native-sync-direct helper for c-direct rows) for each
 selected scenario in canonical order (dispatch, lifecycle-join, lifecycle-rawcell, lifecycle-outcome,
-lifecycle-spawn-cancel, handoff-dispatch, handoff-matrix, native-sync) and repeat, validates every
-record and prints only the `bench|...` record lines to stdout. Build output and diagnostics go to
-stderr.
+lifecycle-spawn-cancel, handoff-dispatch, handoff-matrix, native-sync, machine-fastpath) and repeat,
+validates every record and prints only the `bench|...` record lines to stdout. Build output and
+diagnostics go to stderr.
 
 Options:
   --scenario <name|all>             scenario to run (default all; env BENCH_DISPATCH_SCENARIO)
-  --mode <async|cps>                mode passed to the executable (default cps; async applies to
-                                    native-sync only; env BENCH_DISPATCH_MODE)
+  --mode <async|cps|direct>         mode passed to the executable (default cps; async applies to
+                                    native-sync and machine-fastpath; direct applies to
+                                    machine-fastpath only; env BENCH_DISPATCH_MODE)
   --iterations <N>                  iterations per invocation (default 1000;
                                     env BENCH_DISPATCH_ITERATIONS)
   --repeats <N>                     repeated invocations per selection, repeat=1..N (default 1;
@@ -320,9 +340,11 @@ Options:
                                     env BENCH_DISPATCH_BINARY)
   --build                           force `nix develop -c lake build perfDispatch`
                                     (env BENCH_DISPATCH_BUILD=1)
-  --workers <csv|default>           worker/carrier counts, each 1..64 (default default=1;
+  --workers <csv|default>           worker/carrier counts, each 1..64 (default default=1; not
+                                    valid for native-sync or machine-fastpath;
                                     env BENCH_DISPATCH_WORKERS)
   --streams <csv|default>           stream counts, positive and <= --iterations (default default=1;
+                                    not valid for native-sync or machine-fastpath;
                                     env BENCH_DISPATCH_STREAMS)
   --variant <inline|shared|mailbox|all>
                                     dispatch variant selection (default all; dispatch only;
@@ -360,8 +382,14 @@ Options:
                                     native-sync rows: public executable, c-direct helper, or both
                                     (comma list public,c-direct accepted; default public;
                                     env BENCH_DISPATCH_NATIVE_PATH)
+  --operator <csv|all>              machine-fastpath operators: spawn,select,channel,timer
+                                    (default all; env BENCH_DISPATCH_OPERATOR)
   --perf-stat                       wrap each invocation in perf stat and emit perfstat| sidecar lines
                                     (env BENCH_DISPATCH_PERF_STAT=1)
+  --perf-stat-mode <auto|hardware|software>
+                                    perf counter mode: auto prefers hardware counters and falls back
+                                    to software counters only on a non-permission failure; requires
+                                    --perf-stat (default auto; env BENCH_DISPATCH_PERF_STAT_MODE)
   --perf-stat-out <path>            append perfstat| sidecar lines to PATH instead of stderr
                                     (env BENCH_DISPATCH_PERF_STAT_OUT)
   --list                            print the scenario list (same lines as perfDispatch
@@ -373,7 +401,8 @@ outcome cells (join, cell), worker counts, stream counts, then repeats 1..N insi
 scenarios, worker counts, stream counts, then repeats 1..N inside; for handoff-dispatch, arms, lane
 paths (public then ffi at 1/1/none), capacities, bursts, wake modes, tails, workers, streams, repeats;
 for handoff-matrix, routes, handoffs, capacities, bursts, contention, tails, workers, streams,
-repeats; for native-sync, families, cases, waiters, repeats with public then c-direct per selection.
+repeats; for native-sync, families, cases, waiters, repeats with public then c-direct per selection;
+for machine-fastpath, operators (spawn, select, channel, timer), then repeats.
 
 Optional BENCH-RECORD fields appended after loadAfter, in documented order:
   dispatch: workers, streams, variant, outcomeCell, dispatched, completed, samples, p50Ns, p99Ns, p999Ns
@@ -391,16 +420,20 @@ Optional BENCH-RECORD fields appended after loadAfter, in documented order:
     dispatched == completed == iterations * burst; samples == iterations.
   native-sync: family, path, case, waiters, completed, samples, p50Ns, p99Ns, p999Ns
     path is public from perfDispatch and c-direct from the helper; completed == samples == iterations.
+  machine-fastpath: operator, completed, samples, p50Ns, p99Ns, p999Ns
+    operator is spawn|select|channel|timer; mode is async|cps|direct; completed == samples == iterations.
   Every new scenario validates enum tokens, numeric values, knob binding, count identities and
   p50Ns <= p99Ns <= p999Ns; no duration magnitude is checked.
 
 Relative --binary paths resolve from the repository root. The driver prepends
 <repo-root>/.lake/build/lib to LD_LIBRARY_PATH for every child and builds on demand when the binary
 is absent or not executable or --build is set (build output on stderr). With --perf-stat, each child
-is wrapped in `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> --` when a
-bounded preflight succeeds; otherwise it runs unwrapped and the sidecar records
-status=unavailable|reason=perf-not-found|perf-refused|perf-failed while the normal BENCH-RECORD is
-still printed. rssKb is a best-effort /usr/bin/time -f __RSS__%M reading when present, else na.
+is wrapped in `perf stat -e cycles,instructions,context-switches,page-faults -x, -o <tmp> --` on the
+hardware path or `perf stat -e task-clock,context-switches,page-faults -x, -o <tmp> --` on the
+software path, chosen by --perf-stat-mode and the bounded preflight probes. Otherwise it runs
+unwrapped and the sidecar records status=unavailable|reason=perf-not-found|perf-refused|perf-failed
+while the normal BENCH-RECORD is still printed. rssKb is a best-effort /usr/bin/time -f __RSS__%M
+reading when present, else na.
 Sidecar lines go to --perf-stat-out PATH if given, else stderr; stdout stays records-only.
 
 Exit codes: 0 every expected record was produced and validated; 1 an executable invocation failed or
@@ -419,6 +452,7 @@ scenario|lifecycle-spawn-cancel|modes=cps|description=N spawn plus cancel cycles
 scenario|handoff-dispatch|modes=cps|description=N burst handoff dispatch operations across streams, arms and wake paths with optional tails and single-thread FFI baselines
 scenario|handoff-matrix|modes=cps|description=N burst origin-to-destination handoff operations across route, handoff, contention and tail axes
 scenario|native-sync|modes=async,cps|description=N native sync contention, parked, cancel or close rounds across families, waiters and public async/cps modes
+scenario|machine-fastpath|modes=async,cps,direct|description=N compiled machine, EAsync or direct candidate machine-op cycles across spawn, select, channel and timer
 EOF
 }
 
@@ -462,14 +496,27 @@ fi
 case "$mode_arg" in
   cps) ;;
   async)
-    if [[ "$scenario_arg" != "native-sync" ]]; then
-      bad_arg "--mode async applies to native-sync only"
+    if [[ "$scenario_arg" != "native-sync" && "$scenario_arg" != "machine-fastpath" ]]; then
+      bad_arg "--mode async applies to native-sync and machine-fastpath only"
+    fi
+    ;;
+  direct)
+    if [[ "$scenario_arg" != "machine-fastpath" ]]; then
+      bad_arg "--mode direct applies to machine-fastpath only"
     fi
     ;;
   *)
-    bad_arg "--mode/BENCH_DISPATCH_MODE must be async or cps, got '$mode_arg'"
+    bad_arg "--mode/BENCH_DISPATCH_MODE must be async, cps or direct, got '$mode_arg'"
     ;;
 esac
+
+case "$perf_stat_mode_arg" in
+  auto | hardware | software) perf_stat_mode="$perf_stat_mode_arg" ;;
+  *) bad_arg "--perf-stat-mode/BENCH_DISPATCH_PERF_STAT_MODE must be auto, hardware or software, got '$perf_stat_mode_arg'" ;;
+esac
+if ((perf_stat_mode_given)) && ((perf_stat_arg != 1)); then
+  bad_arg "--perf-stat-mode requires --perf-stat"
+fi
 
 is_power_of_two() {
   local n=$((10#$1))
@@ -586,6 +633,7 @@ parse_enum_list "--route/BENCH_DISPATCH_ROUTE" "$route_arg" "pinned-to-shared,sh
 parse_enum_list "--handoff/BENCH_DISPATCH_HANDOFF" "$handoff_arg" "inline,shared,mailbox,spsc,mpsc" selected_handoffs_list
 parse_enum_list "--family/BENCH_DISPATCH_FAMILY" "$family_arg" "channel,mutex,semaphore" selected_families_list
 parse_enum_list "--case/BENCH_DISPATCH_CASE" "$case_arg" "contention,parked,cancel,close" selected_cases_list
+parse_enum_list "--operator/BENCH_DISPATCH_OPERATOR" "$operator_arg" "spawn,select,channel,timer" selected_operators_list
 parse_tail_list
 
 case "$lane_path_arg" in
@@ -685,6 +733,7 @@ fi
 has_handoff_dispatch=0; has_scenario handoff-dispatch && has_handoff_dispatch=1
 has_handoff_matrix=0; has_scenario handoff-matrix && has_handoff_matrix=1
 has_native_sync=0; has_scenario native-sync && has_native_sync=1
+has_machine_fastpath=0; has_scenario machine-fastpath && has_machine_fastpath=1
 
 if ((capacity_given || burst_given)) && ((has_handoff_dispatch == 0 && has_handoff_matrix == 0)); then
   bad_arg "--capacity and --burst are valid for scenarios handoff-dispatch and handoff-matrix only"
@@ -701,8 +750,14 @@ fi
 if ((family_given || case_given || waiters_given || native_path_given)) && ((has_native_sync == 0)); then
   bad_arg "--family, --case, --waiters and --native-path are valid for scenario native-sync only"
 fi
+if ((operator_given)) && ((has_machine_fastpath == 0)); then
+  bad_arg "--operator is valid for scenario machine-fastpath only"
+fi
 if [[ "$scenario_arg" == "native-sync" ]] && ((workers_given || streams_given)); then
   bad_arg "--workers and --streams are not supported for scenario native-sync"
+fi
+if [[ "$scenario_arg" == "machine-fastpath" ]] && ((workers_given || streams_given)); then
+  bad_arg "--workers and --streams are not supported for scenario machine-fastpath"
 fi
 
 if [[ "$lane_path_arg" == "ffi" ]] && ((has_handoff_dispatch)); then
@@ -813,12 +868,33 @@ if ((has_native_sync)) && ((native_cdirect)); then
   [[ -x "$helper_binary" ]] || setup_error "native-sync-direct helper executable was not produced"
 fi
 
+run_perf_probe() {
+  local events="$1" err_path="$2"
+  local st=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  else
+    perf stat -e "$events" -x, -- true >/dev/null 2>"$err_path" || st=$?
+  fi
+  return "$st"
+}
+
+classify_perf_probe_failure() {
+  local err_path="$1"
+  if grep -qiE 'permission|not permitted|paranoid|not allowed|operation not allowed|access denied|denied' "$err_path" 2>/dev/null; then
+    printf 'perf-refused'
+  else
+    printf 'perf-failed'
+  fi
+}
+
 perf_enabled=0
 if ((perf_stat_arg)); then
   perf_enabled=1
 fi
 perf_available=0
 perf_reason=""
+perf_mode_resolved=""
 rss_available=0
 
 if ((perf_enabled)); then
@@ -828,26 +904,37 @@ if ((perf_enabled)); then
     fi
   fi
   if ! command -v perf >/dev/null 2>&1; then
-    perf_available=0
     perf_reason="perf-not-found"
   else
-    perf_probe_out="$tmpdir/perf-probe.out"
     perf_probe_err="$tmpdir/perf-probe.err"
-    probe_status=0
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 10 perf stat -e cycles -x, -- true >"$perf_probe_out" 2>"$perf_probe_err" || probe_status=$?
-    else
-      perf stat -e cycles -x, -- true >"$perf_probe_out" 2>"$perf_probe_err" || probe_status=$?
-    fi
-    if ((probe_status == 0)); then
-      perf_available=1
-    else
-      if grep -qiE 'permission|not permitted|paranoid|operation not allowed|access denied' "$perf_probe_err" 2>/dev/null; then
-        perf_reason="perf-refused"
+    if [[ "$perf_stat_mode" == "hardware" ]]; then
+      if run_perf_probe "cycles" "$perf_probe_err"; then
+        perf_mode_resolved="hardware"
       else
-        perf_reason="perf-failed"
+        perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
       fi
-      perf_available=0
+    elif [[ "$perf_stat_mode" == "software" ]]; then
+      if run_perf_probe "task-clock,context-switches,page-faults" "$perf_probe_err"; then
+        perf_mode_resolved="software"
+      else
+        perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+      fi
+    else
+      if run_perf_probe "cycles" "$perf_probe_err"; then
+        perf_mode_resolved="hardware"
+      else
+        hw_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+        if [[ "$hw_reason" == "perf-refused" ]]; then
+          perf_reason="perf-refused"
+        elif run_perf_probe "task-clock,context-switches,page-faults" "$perf_probe_err"; then
+          perf_mode_resolved="software"
+        else
+          perf_reason="$(classify_perf_probe_failure "$perf_probe_err")"
+        fi
+      fi
+    fi
+    if [[ -n "$perf_mode_resolved" ]]; then
+      perf_available=1
     fi
   fi
   if ((perf_available)); then
@@ -919,6 +1006,9 @@ validate_record() {
       }
       if (vals["protocol"] != "1") { bad = "protocol is not 1"; exit }
       if (vals["scenario"] != es) { bad = "scenario mismatch"; exit }
+      if (es == "machine-fastpath" && vals["mode"] !~ /^(async|cps|direct)$/) {
+        bad = "invalid machine-fastpath mode " vals["mode"]; exit
+      }
       if (vals["mode"] != em) { bad = "mode mismatch"; exit }
       if (vals["repeat"] != er) { bad = "repeat mismatch"; exit }
       if (vals["iterations"] != en) { bad = "iterations mismatch"; exit }
@@ -935,7 +1025,7 @@ validate_record() {
       }
       enumKey["variant"]=1; enumKey["outcomeCell"]=1; enumKey["arm"]=1; enumKey["path"]=1
       enumKey["wakeMode"]=1; enumKey["tail"]=1; enumKey["route"]=1; enumKey["handoff"]=1
-      enumKey["family"]=1; enumKey["case"]=1
+      enumKey["family"]=1; enumKey["case"]=1; enumKey["operator"]=1
       for (i = 1; i <= optN; i++) {
         k = optKeyArr[i]
         expected = optValArr[i]
@@ -970,6 +1060,9 @@ validate_record() {
         if (k == "case" && vals[k] !~ /^(contention|parked|cancel|close)$/) {
           bad = "invalid case value " vals[k]; exit
         }
+        if (k == "operator" && vals[k] !~ /^(spawn|select|channel|timer)$/) {
+          bad = "invalid operator value " vals[k]; exit
+        }
         if (k == "contention" && vals[k] !~ /^(0|1)$/) {
           bad = "invalid contention value " vals[k]; exit
         }
@@ -978,6 +1071,14 @@ validate_record() {
         }
         if (!(k in enumKey) && vals[k] !~ /^[0-9]+$/) {
           bad = "non-numeric optional value for " k; exit
+        }
+      }
+      if (es == "machine-fastpath") {
+        if (vals["completed"] !~ /^[0-9]+$/ || (vals["completed"] + 0) != (vals["iterations"] + 0)) {
+          bad = "completed " vals["completed"] " does not equal iterations " vals["iterations"]; exit
+        }
+        if (vals["samples"] !~ /^[0-9]+$/ || (vals["samples"] + 0) != (vals["iterations"] + 0)) {
+          bad = "samples " vals["samples"] " does not equal iterations " vals["iterations"]; exit
         }
       }
       if (("p50Ns" in vals) && ("p99Ns" in vals) && ("p999Ns" in vals)) {
@@ -999,16 +1100,19 @@ validate_record() {
 }
 
 perf_event_value() {
-  local ev="$1" file="$2"
-  awk -F, -v ev="$ev" '
+  local ev="$1" file="$2" kind="${3:-int}"
+  awk -F, -v ev="$ev" -v kind="$kind" '
+    /^#/ { next }
     {
       for (i = 2; i <= NF; i++) {
         f = $i
         gsub(/^[ \t]+|[ \t]+$/, "", f)
         if (f == ev || index(f, ev ":") == 1) {
           v = $1
-          gsub(/[ \t]/, "", v)
-          if (v ~ /^[0-9]+$/) { print v; exit }
+          gsub(/^[ \t]+|[ \t]+$/, "", v)
+          if (kind == "decimal") {
+            if (v ~ /^[0-9]+(\.[0-9]+)?$/) { print v; exit }
+          } else if (v ~ /^[0-9]+$/) { print v; exit }
         }
       }
     }
@@ -1020,20 +1124,32 @@ emit_sidecar() {
   ((perf_enabled)) || return 0
   local line="" reason="" cycles="" instructions="" ctx="" pf="" rss="na" parsed=""
   if ((perf_available)); then
-    cycles="$(perf_event_value cycles "$perf_file")"
-    instructions="$(perf_event_value instructions "$perf_file")"
-    ctx="$(perf_event_value context-switches "$perf_file")"
-    pf="$(perf_event_value page-faults "$perf_file")"
     if ((rss_available)); then
       parsed="$(sed -n 's/^__RSS__\([0-9][0-9]*\)$/\1/p' "$rss_file" 2>/dev/null | head -n1 || true)"
       if [[ -n "$parsed" ]]; then
         rss="$parsed"
       fi
     fi
-    if [[ -n "$cycles" && -n "$instructions" && -n "$ctx" && -n "$pf" ]]; then
-      line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      local task_clock=""
+      task_clock="$(perf_event_value task-clock "$perf_file" decimal)"
+      ctx="$(perf_event_value context-switches "$perf_file")"
+      pf="$(perf_event_value page-faults "$perf_file")"
+      if [[ -n "$task_clock" && -n "$ctx" && -n "$pf" ]]; then
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=software|cycles=na|instructions=na|taskClockMs=$task_clock|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+      else
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      fi
     else
-      line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      cycles="$(perf_event_value cycles "$perf_file")"
+      instructions="$(perf_event_value instructions "$perf_file")"
+      ctx="$(perf_event_value context-switches "$perf_file")"
+      pf="$(perf_event_value page-faults "$perf_file")"
+      if [[ -n "$cycles" && -n "$instructions" && -n "$ctx" && -n "$pf" ]]; then
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=ok|cycles=$cycles|instructions=$instructions|contextSwitches=$ctx|pageFaults=$pf|rssKb=$rss|command=$cmd"
+      else
+        line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=perf-failed|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
+      fi
     fi
   else
     line="perfstat|protocol=1|repeat=$repeat|scenario=$scenario|mode=$mode|status=unavailable|reason=$perf_reason|cycles=na|instructions=na|contextSwitches=na|pageFaults=na|rssKb=na|command=$cmd"
@@ -1077,7 +1193,11 @@ emit_invocation() {
   fi
   if ((perf_enabled && perf_available)); then
     rm -f "$perf_file" "$rss_file"
-    cmd+=(perf stat -e cycles,instructions,context-switches,page-faults -x, -o "$perf_file" --)
+    local perf_events="cycles,instructions,context-switches,page-faults"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      perf_events="task-clock,context-switches,page-faults"
+    fi
+    cmd+=(perf stat -e "$perf_events" -x, -o "$perf_file" --)
     if ((rss_available)); then
       cmd+=(/usr/bin/time -f '__RSS__%M' -o "$rss_file")
     fi
@@ -1124,7 +1244,11 @@ emit_generic() {
   fi
   if ((perf_enabled && perf_available)); then
     rm -f "$perf_file" "$rss_file"
-    cmd+=(perf stat -e cycles,instructions,context-switches,page-faults -x, -o "$perf_file" --)
+    local perf_events="cycles,instructions,context-switches,page-faults"
+    if [[ "$perf_mode_resolved" == "software" ]]; then
+      perf_events="task-clock,context-switches,page-faults"
+    fi
+    cmd+=(perf stat -e "$perf_events" -x, -o "$perf_file" --)
     if ((rss_available)); then
       cmd+=(/usr/bin/time -f '__RSS__%M' -o "$rss_file")
     fi
@@ -1157,6 +1281,7 @@ emit_generic() {
 hd_emitted=0
 m_emitted=0
 ns_emitted=0
+mf_emitted=0
 
 for s in "${selected_scenarios[@]}"; do
   case "$s" in
@@ -1358,6 +1483,18 @@ for s in "${selected_scenarios[@]}"; do
         done
       done
       ;;
+    machine-fastpath)
+      for op in "${selected_operators_list[@]}"; do
+        for ((r = 1; r <= repeats; r++)); do
+          mf_args=(--scenario machine-fastpath --mode "$mode_arg" --iterations "$iterations" --repeat "$r" --operator "$op")
+          if ((commit_set)); then mf_args+=(--commit "$commit_arg"); fi
+          mf_keys="operator,completed,samples,p50Ns,p99Ns,p999Ns"
+          mf_vals="$op,$iterations,$iterations,*,*,*"
+          emit_generic machine-fastpath "$mode_arg" "$r" "$binary_arg" "$mf_keys" "$mf_vals" "${mf_args[@]}"
+          mf_emitted=$((mf_emitted + 1))
+        done
+      done
+      ;;
   esac
 done
 
@@ -1366,6 +1503,7 @@ if [[ "$scenario_arg" != "all" ]]; then
     handoff-dispatch) ((hd_emitted > 0)) || bad_arg "no applicable handoff-dispatch selections" ;;
     handoff-matrix) ((m_emitted > 0)) || bad_arg "no applicable handoff-matrix selections" ;;
     native-sync) ((ns_emitted > 0)) || bad_arg "no applicable native-sync selections" ;;
+    machine-fastpath) ((mf_emitted > 0)) || bad_arg "no applicable machine-fastpath selections" ;;
   esac
 fi
 
