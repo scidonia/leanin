@@ -467,12 +467,20 @@ structure Executor (α : Type) (cap : Nat) where
   the local queue's readiness signal, separate from the pinned cell's word because the pool append is a Lean
   container transaction rather than a pinned-cell submission. -/
   private localReady        : Array LeanIn.Runtime.AtomicUInt64
+  /-- **One pool-occupancy word per carrier**, written under that worker's `OwnerCell` lock after every
+  mutation of its pool and read with acquire loads: bit 0 when the ring is nonempty, bit 1 when the LIFO slot
+  is occupied, bit 2 when `lifoPolls` is nonzero. A zero word says exactly that the pool holds nothing and
+  has no spent allowance to refresh, so an ordinary take can skip the pool lock; any other word takes the
+  existing locked path. -/
+  private poolBits          : Array LeanIn.Runtime.AtomicUInt64
   /-- **Every per-carrier array holds one cell per carrier, and none is empty.** `Executor.new` builds them
   from one count and never from zero, so an index taken modulo `workers.size` — or `pinned.size`, which is
   that same count — is always in range: there is no fallback cell for an index that cannot occur. -/
   private sizePos : 0 < workers.size ∧ 0 < pinned.size
   /-- The local-ready array is built from the same count and is therefore nonempty as well. -/
   private localReadyPos : 0 < localReady.size
+  /-- The pool-occupancy array is built from the same count and is therefore nonempty as well. -/
+  private poolBitsPos : 0 < poolBits.size
   /-- **Preallocated boundary counter cells, one pair per carrier.** Each pair holds worker `i`'s recorded
   waits entered (park) and exited (unpark), updated by relaxed atomic adds only at the
   `Executor.park`/`Executor.waitForWork` wait boundary. Built once by `Executor.new` from the carrier count,
@@ -490,6 +498,10 @@ structure Executor (α : Type) (cap : Nat) where
   private stoppingMirror    : LeanIn.Runtime.AtomicUInt64
   private finishedMirror    : LeanIn.Runtime.AtomicUInt64
   private pollPendingMirror : LeanIn.Runtime.AtomicUInt64
+  /-- **Lock-free occupancy mirror of the shared list**, updated under the inject mutex with a release store:
+  `1` while `items` holds at least one element and `0` when it is empty. `Executor.popInject` reads it with
+  an acquire load and skips the inject mutex only on zero; a stale nonzero takes the existing locked path. -/
+  private injectPendingMirror : LeanIn.Runtime.AtomicUInt64
   /-- Whether a carrier accumulates `counters`. Off for `Executor.new`, on for a metered executor: the
   default item path pays one test of this field and neither a lock nor a clock read. -/
   private metered           : Bool
@@ -555,6 +567,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let ⟨ws, hws⟩ ← buildCells n (OwnerCell.new (emptyPool α cap))
   let ⟨ps, hps⟩ ← buildCells n LeanIn.Runtime.PinnedCell.new
   let ⟨ls, hls⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
+  let ⟨qb, hqb⟩ ← buildCells n (LeanIn.Runtime.AtomicUInt64.new 0)
   let ⟨bs, hbs⟩ ← buildCells n (do
     let p ← LeanIn.Runtime.AtomicUInt64.new 0
     let u ← LeanIn.Runtime.AtomicUInt64.new 0
@@ -563,15 +576,19 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   have hw : 0 < ws.size := by rw [hws]; exact hn
   have hp : 0 < ps.size := by rw [hps]; exact hn
   have hl : 0 < ls.size := by rw [hls]; exact hn
+  have hq : 0 < qb.size := by rw [hqb]; exact hn
   have hb : 0 < bs.size := by rw [hbs]; exact hn
   let stoppingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let finishedMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
+  let injectPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   return { workers           := ws
            pinned            := ps
            localReady        := ls
+           poolBits          := qb
            sizePos           := ⟨hw, hp⟩
            localReadyPos     := hl
+           poolBitsPos       := hq
            boundary          := bs
            boundaryPos       := hb
            inject            := ← Std.Mutex.new
@@ -580,6 +597,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            stoppingMirror    := stoppingMirror
            finishedMirror    := finishedMirror
            pollPendingMirror := pollPendingMirror
+           injectPendingMirror := injectPendingMirror
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
@@ -644,6 +662,26 @@ private def Executor.localReadyWord (e : Executor α cap) (i : Nat) : LeanIn.Run
 private def Executor.localReadySet (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
   LeanIn.Runtime.AtomicUInt64.loadAcquire (e.localReadyWord i)
 
+/-- The occupancy bits of one pool: bit 0 when its ring is nonempty, bit 1 when its LIFO slot is occupied,
+bit 2 when `lifoPolls` is nonzero. -/
+private def poolOccupancyBits {α : Type} {cap : Nat} (p : Pool α cap) : UInt64 :=
+  let ringBit : UInt64 := if p.ring.size = 0 then 0 else 1
+  let slotBit : UInt64 := if p.lifo.isNone then 0 else 2
+  let pollBit : UInt64 := if p.lifoPolls = 0 then 0 else 4
+  ringBit ||| slotBit ||| pollBit
+
+/-- Worker `i`'s pool-occupancy word, resolved at the same modulo-normalized index as its pool. -/
+private def Executor.poolBitsAt (e : Executor α cap) (i : Nat) : LeanIn.Runtime.AtomicUInt64 :=
+  e.poolBits[i % e.poolBits.size]'(Nat.mod_lt _ e.poolBitsPos)
+
+/-- Publish a worker's pool occupancy under its `OwnerCell` lock after the pool write. -/
+private def Executor.storePoolBits (e : Executor α cap) (i : Nat) (p : Pool α cap) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease (e.poolBitsAt i) (poolOccupancyBits p)
+
+/-- Read a worker's pool occupancy with acquire semantics. -/
+private def Executor.loadPoolBits (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
+  LeanIn.Runtime.AtomicUInt64.loadAcquire (e.poolBitsAt i)
+
 /-- Worker `i`'s preallocated boundary counter cells, resolved at the same modulo-normalized index as the
 worker's other per-carrier state: the first cell counts recorded waits entered, the second counts recorded
 waits exited. -/
@@ -678,7 +716,10 @@ work the drain had accepted. Admission is decided at the two doors into the list
 def Executor.pushItems (e : Executor α cap) (xs : List α) : BaseIO Unit :=
   e.inject.atomically do
     let st ← get
-    set { st with items := xs.foldl (fun d x => d.push x) st.items }
+    let items := xs.foldl (fun d x => d.push x) st.items
+    set { st with items := items }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
+      (if items.size = 0 then 0 else 1)
     if 0 < st.parked then e.cv.notifyOne
 
 /-- **Whether the calling thread is running one of this executor's lanes.** The runtime's lane registration is
@@ -743,7 +784,10 @@ def Executor.tryPushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.P
       unless ← e.callerIsAdmitted do
         return .refused
     -- `items.push x` appends this one item to the shared list, inside the section that published `stopping`.
-    set { st with items := st.items.push x }
+    let items := st.items.push x
+    set { st with items := items }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
+      (if items.size = 0 then 0 else 1)
     if 0 < st.parked then e.cv.notifyOne
     return .accepted
 
@@ -772,13 +816,23 @@ def Executor.pushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.Pinn
   e.tryPushInjectRaw x
 
 /-- Pop one item off the front of the shared list. -/
-def Executor.popInject (e : Executor α cap) : IO (Option α) :=
-  e.inject.atomically do
-    let st ← get
-    let r := st.items.pop
-    match r.1 with
-    | some x => set { st with items := r.2, served := st.served + 1 }; return (some x)
-    | none   => set st; return none
+def Executor.popInject (e : Executor α cap) : IO (Option α) := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.injectPendingMirror) == 0 then
+    return none
+  else
+    e.inject.atomically do
+      let st ← get
+      let r := st.items.pop
+      match r.1 with
+      | some x =>
+          set { st with items := r.2, served := st.served + 1 }
+          LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
+            (if r.2.size = 0 then 0 else 1)
+          return (some x)
+      | none =>
+          set st
+          LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror 0
+          return none
 
 /-! ### The owner poll
 
@@ -1342,6 +1396,7 @@ def Executor.submitLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Un
   let p ← cell.getOwner
   let r := p.submit x
   cell.setOwner r.2
+  e.storePoolBits i r.2
   -- Keep the overflow append inside the pool lock to preserve the existing pool → inject accounting window.
   if !r.1.isEmpty then e.pushItems r.1
   cell.unlockOwner
@@ -1355,13 +1410,19 @@ def Executor.spawnLocalRaw (e : Executor α cap) (i : Nat) (x : α) : BaseIO Uni
   (e.cell i).atomicallyThen
     (fun p => do
       let r := p.spawn x
-      pure (r.1, r.2))
-    (fun overflow => if !overflow.isEmpty then e.pushItems overflow else pure ())
+      pure ((r.1, r.2), r.2))
+    (fun (overflow, next) => do
+      e.storePoolBits i next
+      if !overflow.isEmpty then e.pushItems overflow else pure ())
   unless ← e.isOwnerMaker i do
     e.signalLocalReady i
 /-- **T4, the tick**: worker `i`'s allowance refreshes, and only worker `i`'s. -/
 def Executor.tickFor (e : Executor α cap) (i : Nat) : IO Unit :=
-  (e.cell i).atomically fun p => pure ((), Pool.tick p)
+  (e.cell i).atomicallyThen
+    (fun p => do
+      let next := Pool.tick p
+      pure (next, next))
+    (fun next => e.storePoolBits i next)
 
 /-- **T5, the steal**: one element out of one other worker's queue.
 
@@ -1371,10 +1432,18 @@ discipline D4 records: under a lock, batching lengthens the critical section and
 inversion is not worth the amortisation. The victim's **LIFO slot is never stolen**: `takeFromRing` cannot see
 it, so the ring is the thief's only reach — which is also why a chain, whose links live in the slot, does not
 cross carriers. -/
-def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) :=
-  (e.cell j).atomically fun p =>
-    let r := p.takeFromRing
-    pure (r.1, r.2)
+def Executor.stealInto (e : Executor α cap) (_i j : Nat) : IO (Option α) := do
+  let bits ← e.loadPoolBits j
+  if (bits &&& (3 : UInt64)) == 0 then
+    return none
+  else
+    (e.cell j).atomicallyThen
+      (fun p =>
+        let r := p.takeFromRing
+        pure ((r.1, r.2), r.2))
+      (fun (item, next) => do
+        e.storePoolBits j next
+        pure item)
 
 /-- **The ordinary take's record for worker `i`**: its own pool's decision, with what that decision flushed
 appended to the shared list inside the same pool section.
@@ -1394,6 +1463,7 @@ private def Executor.takeOrdinaryReport (e : Executor α cap) (i : Nat) : IO (Ta
   let p ← cell.getOwner
   let rep := p.takeReport
   cell.setOwner rep.pool
+  e.storePoolBits i rep.pool
   -- Keep the flush append inside the pool lock to preserve the existing pool → inject accounting window.
   if !rep.flushed.isEmpty then e.pushItems rep.flushed
   cell.unlockOwner
@@ -1404,7 +1474,13 @@ slot cleared for the shared list and then the ring — then one steal attempt ag
 round-robin, then the shared list. The flush runs inside this pool's section and appends to the shared list
 there, which is the pool → inject order again. -/
 private def Executor.takeOrdinary (e : Executor α cap) (i : Nat) : IO (Option α) := do
-  match (← e.takeOrdinaryReport i).item with
+  let bits ← e.loadPoolBits i
+  let item ←
+    if bits == 0 then
+      pure (none : Option α)
+    else
+      pure (← e.takeOrdinaryReport i).item
+  match item with
   | some x => return some x
   | none =>
     if 1 < e.workers.size then
