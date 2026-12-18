@@ -289,6 +289,64 @@ remain out of this line until a concrete need or prerequisite lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "P252 adds a new focused fixture in DC1 scope; authorize census re-pin",
+      "changes": [
+        {
+          "item": "P252",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-placement-entry-contract.md",
+            "tests/pinned-placement-entry-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-placement-entry-contract.md",
+            "tests/pinned-placement-entry-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/refusal-message-contract.md",
+            "tests/refusal-message-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/04-pinning.md",
+            "AGENTS.md",
+            "README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.25",
@@ -453,6 +511,8 @@ remain out of this line until a concrete need or prerequisite lands.
         "tests/direct-machine-fast-path-contract.sh",
         "tests/refusal-message-contract.md",
         "tests/refusal-message-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
