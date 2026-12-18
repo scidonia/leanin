@@ -220,8 +220,7 @@ remain out of this line until a concrete need or prerequisite lands.
       "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, and a single-owner/no-scope VM fast path avoids per-leaf VMOf.runK gate/retirement mutexes and the per-request mutex-guarded RawCell in VM.runAsync while keeping the guarded general path, preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
       "dependsOn": [
         "A243",
-        "L244",
-        "O249"
+        "L244"
       ],
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
@@ -246,7 +245,7 @@ remain out of this line until a concrete need or prerequisite lands.
       ],
       "overlap": "serialize",
       "order": 4,
-      "overlapNote": "Depends on A243, L244 and O249 so the allocation/GC, lock/registration and worker-observation baseline lands first; touches the same runtime/async hot files and must start from the merged 0.25 tree. H1 codec work remains in sc-http-lean (#141/#142/#143); only the LeanIn single-owner delivery path is in scope.",
+      "overlapNote": "A243/L244 are merged; O249 shares Async/Task/Basic and docs and will be merged mechanically after F246 or vice versa. H1 codec work remains in sc-http-lean (#141/#142/#143); only the LeanIn single-owner delivery path is in scope.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
