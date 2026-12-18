@@ -659,6 +659,68 @@ and no automated benchmark cadence is introduced.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#proposal",
+      "reason": "C225 changes withSpawn/withSpawnPinned teardown failure semantics; authorize the stale IO/timers page correction",
+      "changes": [
+        {
+          "item": "C225",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/machine-bracket-contract.md",
+            "tests/machine-bracket-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Net/Process.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/machine-await-contract.md",
+            "tests/machine-await-contract.sh",
+            "tests/machine-bracket-contract.md",
+            "tests/machine-bracket-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/06-io-and-timers.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -1048,6 +1110,7 @@ and no automated benchmark cadence is introduced.
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
         "docs/design/07-compiled-machines.md",
+        "docs/design/06-io-and-timers.md",
         "README.md",
         "AGENTS.md"
       ],
