@@ -22,8 +22,9 @@ issues [#125](https://github.com/scidonia/leanin/issues/125),
 [#188](https://github.com/scidonia/leanin/issues/188),
 [#214](https://github.com/scidonia/leanin/issues/214),
 [#215](https://github.com/scidonia/leanin/issues/215),
-[#216](https://github.com/scidonia/leanin/issues/216) and
-[#241](https://github.com/scidonia/leanin/issues/241).
+[#216](https://github.com/scidonia/leanin/issues/216),
+[#241](https://github.com/scidonia/leanin/issues/241) and
+[#250](https://github.com/scidonia/leanin/issues/250).
 
 ## 1. Scope, orientation, and the Lean/native boundary
 
@@ -221,7 +222,18 @@ Issue #241 adds the interchangeable backing and object-lifetime join
 and legal teardown replay (`ComposedStep.teardownFinish`, `TeardownQuiescent`,
 `composed_teardown_finish_step_inv`, `composed_teardown_finish_requires_quiescent`,
 `composed_raw_teardown_claim_not_legal_step`), leaving specific backing-credit identity and
-storage-generation binding as a recorded residual.
+storage-generation binding as a recorded residual. Residual credits are not independent roots:
+`ComposedInv.residual_credit_payload_refs_positive` requires `0 < payloadObj.refs` whenever a
+live residual credit exists, and `composed_reachable_residual_credit_refs_positive` exports that
+fact for every reachable composed state. `composed_last_payload_release_with_residual_credit_refused`
+refuses releasing the payload's last reference while a live residual credit exists (a legal
+release step requires the pre-release count to exceed one), `composed_credit_creation_requires_live_payload_root`
+keeps the payload rooted on credit creation that leaves a live residual credit, and the witnesses
+`composed_last_release_residual_credit_refused_witness` (a reachable state with `refs = 1` and a
+live residual credit admits no payload release) and `composed_residual_credit_refs_witness` (a
+credit survives a permitted release from two references to one) exercise the guard. Residual
+credits therefore support access only alongside a positive payload reference; no numerical
+reference-count correspondence is claimed.
 
 ## 3. Atomic publication and slot reuse
 
@@ -398,7 +410,14 @@ for the close-batch disposition that neither takes nor cancels.
   `cancelRetireEntry` retires the exact `(noticeId, waiterId, generation)` captured entry with
   `RetireCause.cancelled` (`channel_cancel_retire_exact_entry`), whereas `cancelWaiter` alone
   changes only waiter phase and preserves notice captures
-  (`channel_cancel_waiter_preserves_notice_captures`).
+  (`channel_cancel_waiter_preserves_notice_captures`). Retirement authority is same-generation:
+  `channel_cancel_retire_requires_same_generation_cancelled` requires the waiter of that id to
+  be `cancelled` at the retired entry's generation, so a newer generation's cancellation cannot
+  retire an older captured entry and the cross-generation trace `channelSliceStaleCancelRetireOps`
+  is rejected (`channel_slice_stale_cancel_retire_rejected`). Reparking requires the old
+  generation's captured entries to be resolved or retired
+  (`channel_repark_requires_old_generation_disposed`), checked by
+  `ChannelState.recheckDisposedBool`.
 - **Capacity-one channel proof slice.** The aligned end-to-end `ChannelState` proof slice exercises
   capacity one with receivers R and S, strict owner O for R and a surviving route for S, a payload A
   with credit c, a racing stop of O, per-entry resolution, a competing take that delivers A once,
@@ -431,7 +450,13 @@ for the close-batch disposition that neither takes nor cancels.
   named schedules and mutants; no general mutation-completeness claim is made by this predicate.
   This is an abstract capacity-one proof-slice acceptance only; it is not a native channel
   refinement. No fairness, preferred-waiter order or single-waiter assumption is introduced; the
-  single-waiter model remains a local-safety projection.
+  single-waiter model remains a local-safety projection. A closing channel with a buffered payload
+  admits a fresh receiving consumer (`channel_fresh_register_closing_requires_buffer`), takes the
+  payload under fresh authority, and settles only with an empty buffer
+  (`channel_settle_close_requires_empty_buffer`); the closing-drain schedule
+  `channelSliceClosingDrainOps` is accepted (`channel_closing_drain_slice_accepted`,
+  `channel_closing_drain_witness`), while the same schedule without taking the payload
+  (`channelSliceClosingDrainNoTakeOps`) is rejected (`channel_closing_drain_without_take_rejected`).
 - **What is not claimed.** No fairness, waiter order, bounded wake latency, or wake-before-park
   memory of a bare condvar is claimed. A bare condvar has no memory (A5); the protocol's own state
   and arm bit carry the condition. Cancellation is a phase transition to `cancelled` and a release
@@ -506,7 +531,14 @@ protocol adds `WakeProtoState`, `WakeProtoOp`, `WakeProtoStep`, `WakeProtoInv`, 
   `channel_stopped_cleanup_fresh_receive_refused`, `channel_slice_accepted_entries_disposed`,
   `channel_slice_mixed_bulk_rejected`, `channel_slice_mixed_cancel_retire_accepted`,
   `channel_fresh_receive_slice_accepted` and
-  `channel_fresh_receive_after_unparked_send_witness`.
+  `channel_fresh_receive_after_unparked_send_witness`. Issue #250 adds
+  `channel_cancel_retire_requires_same_generation_cancelled`,
+  `channel_repark_requires_old_generation_disposed`,
+  `channel_fresh_register_closing_requires_buffer`, `channel_settle_close_requires_empty_buffer`,
+  `channelSliceClosingDrainOps`, `channelSliceClosingDrainNoTakeOps`,
+  `channelSliceStaleCancelRetireOps`, `channel_closing_drain_slice_accepted`,
+  `channel_closing_drain_witness`, `channel_closing_drain_without_take_rejected` and
+  `channel_slice_stale_cancel_retire_rejected`.
 
 ## 5. Bounded primitives: queue/ring, lock/mutex, channel, semaphore
 
@@ -520,7 +552,12 @@ explicit; blocking and non-blocking forms are distinct.
   offer accepts while open and below capacity, reports backpressure (`.full`) at capacity while
   open, and reports `.closed` after close without changing the length. A non-blocking take returns
   one item while non-empty, reports `.empty` while open and empty, and reports `.closed` only when
-  closed and drained. Buffered items remain drainable after close. Accounting is conservative:
+  closed and drained. Buffered items remain drainable after close, and a fresh consumer may register while closing
+  only when a buffered payload remains (`channel_fresh_register_closing_requires_buffer`); it
+  then takes the payload under fresh authority and close settles only with an empty buffer
+  (`channel_settle_close_requires_empty_buffer`, `channel_closing_drain_witness`), so a closing
+  drain that never takes the payload cannot settle (`channel_closing_drain_without_take_rejected`).
+  Accounting is conservative:
   every accepted item is either buffered or drained, and accepted = drained + buffered; close
   preserves buffered values.
 - **Ghost item identity and ordering.** The queue tracks payload identities (`items`,
@@ -650,7 +687,10 @@ sticky closure.
   items may still be taken/drained. `closed` is terminal and has no pending/buffered work. Close
   of an open primitive moves it to closing; repeated close while closing/closed is idempotent and
   never discards buffered items, and a repeated close does nothing; settlement, not another close,
-  moves an empty `closing` mailbox to terminal `closed`.
+  moves an empty `closing` mailbox to terminal `closed`. Settlement requires an empty buffer
+  (`channel_settle_close_requires_empty_buffer`, `channel_settle_close_clean`); a closing channel
+  with buffered data is not settled, and a fresh consumer may register while closing with a
+  buffered payload (`channel_fresh_register_closing_requires_buffer`) to drain it.
 - **Mailbox empty-take observation and public mapping.** After closing an empty mailbox
   (`mailboxInitial.close.take`) and after draining the last buffered item under `closing` before
   explicit settlement (`mailbox_drain_before_settle_observation`), the internal take observes
@@ -673,7 +713,11 @@ sticky closure.
   primitive closed; `notSealed` means the primitive is open and was never closed; `blocked` means
   a participant or dependency blocks settlement (including accepted work still pending under
   closing). Settlement to `closed` happens only when the buffer/pending set is empty; a closing
-  primitive with buffered items is `blocked`, not `settled`.
+  primitive with buffered items is `blocked`, not `settled`. The channel slice enforces this as
+  `channel_settle_close_requires_empty_buffer`: draining a buffered payload through a fresh
+  closing consumer (`channelSliceClosingDrainOps`, `channel_closing_drain_witness`) settles, while
+  closing without the take (`channelSliceClosingDrainNoTakeOps`) is rejected
+  (`channel_closing_drain_without_take_rejected`).
 - **Guaranteed vs unspecified.** Guaranteed: bounded capacity accounting, buffered-item drain after
   close, refusal outcomes above, and no silent drop of an accepted item or owned reference.
   Unspecified: which waiter is served first, cross-producer arrival order, fairness, and latency.
@@ -907,7 +951,21 @@ succeeds only in an unreachable duplicate-handle-id state (`ioSeam_handles_id_un
 reserved child handle: `IoSeamState.reservedChildren`, `IoSeamState.ChildFreshOrReserved`,
 `IoSeamStep.reserveChild`/`.childReserved`, and accept completion consume a reservation
 (`io_accept_completed_requires_fresh_or_reserved`,
-`io_accept_completed_listener_self_refused`, `io_accept_reserved_child_witness`). Refusals are
+`io_accept_completed_listener_self_refused`, `io_accept_reserved_child_witness`). Accept
+  completion atomically claims its child: `io_accept_completed_claims_child` requires
+  `ChildFreshOrReserved`, adds the child to `IoSeamState.claimedChildren` and removes it from
+  `reservedChildren`; `io_accept_completed_claimed_child_refused` refuses another accept reusing a
+  claimed child; `io_register_claimed_child_consumes_claim` installs a handle only for the exact
+  claimed child through `IoSeamStep.registerClaimedChild`, while an unrelated registration preserves
+  the claim (`io_unrelated_registration_preserves_claimed_child`). Direct registration of a merely
+  reserved child is refused (`io_register_reserved_child_refused`,
+  `io_reserved_child_direct_register_refused_witness`), and a claim persists until exact
+  registration or explicit disposal through `IoSeamStep.disposeChildClaim` (event
+  `SeamEvent.childClaimDisposed`; `IoSeamStep.reserveChild` emits `SeamEvent.childReserved`)
+  (`io_dispose_claim_releases_child`, `io_claim_disposal_witness`). The witnesses
+`io_two_distinct_accept_children_witness` accept two distinct children and register both, and
+`io_duplicate_accept_child_rejected_witness` rejects aliasing one child across two accepts.
+Refusals are
 not a tag filter: `.invalid` only applies to an input outside the supported domain; `.closed`
 requires a closed or closing target handle (at the named generation for `.handleGen`, or any
 generation for `.handle`); `.wouldBlock` and `.backpressure` apply only to bounded I/O methods
@@ -952,11 +1010,12 @@ with `(time, rank, tieNats)` where invoked precedes committed, returned and exte
 time) that matches calls, commits, returns and external events exactly once
 (`ReadCallsMatched`, `ReadEventsMatched`, `ReadTerminalFormsMatched`,
 `readHistoryAccepted_iff_ordered_replay`; `read_order_storage_perm`). Each action drives
-`ReadReplayState` through `ReadReplayStep`/`ReadReplayTrace`, and seam-changing actions emit legal
-`IoSeamStep` transitions (`read_replay_emits_legal_io_steps`), with transfer evidence per call and
-released-endpoint credit clearing (`read_replay_credit_transition_exact`). The prefix projection
-compares the concrete snapshot at every prefix (`liveKey`, `status`, `bufferAuthority`,
-`physicalAck`, `residualDebt`, `handlePhase`) with the replay state (`ReadPrefixAgreement`,
+  `ReadReplayState` through `ReadReplayStep`/`ReadReplayTrace`, and seam-changing actions emit legal
+  `IoSeamStep` transitions (`read_replay_emits_legal_io_steps`, `readApply?_emits_io_step`,
+  `readApply?_sound`), with transfer evidence per call and released-endpoint credit clearing
+  (`read_replay_credit_transition_exact`). The prefix projection compares the concrete snapshot at
+  every prefix (`liveKey`, `status`, `bufferAuthority`, `bufferCredit`, `bufferHolder`,
+  `physicalAck`, `residualDebt`, `handlePhase`) with the replay state (`ReadPrefixAgreement`,
 `ReadHistory.concreteSnapshotAt`, `ReadReplayState.projection`, `readPrefixAgreement_iff`), and a
 fully retired endpoint has no residual debt and no live buffer credit
 (`read_replay_endpoint_no_residual_debt`, `read_replay_prefix_agreement`). Both race branches are
@@ -967,15 +1026,59 @@ cancel-requested and permits one release/retirement (`readCompletionWinHistory`,
 `read_completion_win_history_accepted`, `read_completion_after_cancel_supplies_ack`); a dual
 call/event terminal form agrees and is accepted once (`readDualTerminalHistory`,
 `read_dual_terminal_history_accepted`). Storage permutation preserves acceptance
-(`read_storage_permutation_accepted`, `read_cancel_win_storage_perm_accepted`). Nine single-fault
-mutations are rejected: duplicate terminal, swapped token, stale generation, completion before
-submit, wrong terminal kind, release before acknowledgment, duplicate credit, future credit and
-post-close submit (`read_duplicate_terminal_rejected`, `read_swapped_token_rejected`,
-`read_stale_generation_rejected`, `read_completion_before_submit_rejected`,
-`read_wrong_terminal_kind_rejected`, `read_release_before_ack_rejected`,
-`read_duplicate_credit_rejected`, `read_future_credit_rejected`,
-`read_post_close_submit_rejected`). `ReadHistoryAccepted` is the cancellable-read profile; full
-common-history keyed cancellation remains a recorded residual.
+  (`read_storage_permutation_accepted`, `read_cancel_win_storage_perm_accepted`). Nine named
+  mutations — the nine original read-replay rejection controls (their precise fault shapes are
+  stated in sections 8 and 9) — are rejected: duplicate terminal (`readDuplicateTerminalHistory`, carrying conflicting
+  call/event terminal kinds at the same time), swapped token (`readSwappedTokenHistory`,
+  conflicting views on token identity), stale generation, completion before submit, wrong
+  terminal kind, release before acknowledgment, duplicate credit
+  (`readDuplicateCreditHistory`, duplicated credit-creation transfers in both returned and
+  committed lists), future credit (`readFutureCreditHistory`, a call-free history whose missing
+  buffer-credit creation is detected against the seam) and post-close submit
+  (`read_duplicate_terminal_rejected`, `read_swapped_token_rejected`,
+  `read_stale_generation_rejected`, `read_completion_before_submit_rejected`,
+  `read_wrong_terminal_kind_rejected`, `read_release_before_ack_rejected`,
+  `read_duplicate_credit_rejected`, `read_future_credit_rejected`,
+  `read_post_close_submit_rejected`). Issue #250 adds raw-terminal coverage and visibility guards:
+  `ReadTerminalObservation`, `ReadCall.visibleTime?`, `ReadCall.visibleTerminal?`,
+  `ReadExternalEvent.terminalObservation?` (normalizing `.cancelWon` to the `.cancelled` terminal
+  kind), `ReadHistory.rawTerminalObservations`, `ReadReplayAction.terminalObservation?`,
+  `ReadTerminalActionCoverage`, `ReadTerminalPrefixUnique`, `readTerminalActionCoverageB`,
+  `readTerminalPrefixUniqueB`, `read_raw_terminal_coverage`, `read_terminal_prefix_unique`,
+  `read_terminal_distinct_outcomes` and `read_terminal_action_has_source`. Visible-only matching
+  means an unreturned, uncommitted call has no visible time and its unused
+  `returnedAt` cannot mask a raw terminal event (unused returnedAt irrelevance);
+  `ReadCall.actionNormal` canonicalizes that unused field and
+  `read_unused_returnedAt_preserves_observable_replay` together with
+  `read_unfinished_prefix_history_accepted`, `read_unfinished_prefix_returnedAt_irrelevant` and
+  `read_unfinished_prefix_need_not_fully_retired` (with `readUnfinishedPrefixHistoryA`,
+  `readUnfinishedPrefixHistoryB` and `readOpenPrefixHistory`) shows pending
+  prefixes are accepted without changing the observable replay. Every raw terminal observation has
+  one replay action per raw observation, every terminal action has a raw observation source, and
+  every prefix has at most one terminal per request key (`read_replay_released_no_authority`
+  records that a released buffer takes no authority). Commit/returned field reconciliation is
+  enforced by `ReadCall.commitReturnConsistent`, `ReadCall.visibilityFieldsOK`, `readCallFieldsOK`
+  and `read_call_commit_return_consistent`; snapshot prefixes carry credit/holder identity in
+  snapshot (`bufferCredit` and `bufferHolder`); refusal validation carries the attempted operation
+  through `ReadAttempt` and checks `RefusalCauseValid` via `readRefusalValid`; and the general
+  order facts are
+  `read_replay_order_general` (acknowledgment before release, terminal before release, cancel-win
+  before release, release before retirement, cancel-requested before terminal). A canonical
+  fully-retired endpoint is `ReadHistoryFullyRetired`, tied to the actual ordered replay, and
+  `read_fully_retired_history_no_residual_debt` derives canonical endpoint no debt (zero residual
+  debt and no live credit or holder) for `read_cancel_win_history_fully_retired`,
+  `read_completion_win_history_fully_retired` and `read_dual_terminal_history_fully_retired`
+  (`read_cancel_win_history_no_debt`, `read_completion_win_history_no_debt`,
+  `read_dual_terminal_history_no_debt`); `read_replay_prefix_agreement` and
+  `read_replay_endpoint_no_residual_debt` retain the conditional replay statements. Additional
+  rejections are `read_masked_terminal_rejected`, `read_mismatched_returned_credit_rejected`,
+  `read_mismatched_returned_owner_rejected`, `read_return_only_duplicate_rejected`,
+  `read_unsupported_effect_rejected`, `read_unjustified_refusal_rejected` and
+  `read_over_bound_terminal_rejected` (fixtures `readMaskedTerminalHistory`,
+  `readMismatchedReturnedCreditHistory`, `readMismatchedReturnedOwnerHistory`,
+  `readReturnOnlyDuplicateHistory`, `readUnsupportedEffectHistory`,
+  `readUnjustifiedRefusalHistory` and `readOverBoundTerminalHistory`). `ReadHistoryAccepted` is
+  the cancellable-read profile; full common-history keyed cancellation remains a recorded residual.
 
 **Cancellation/close ordering.** Close refuses new submissions first, orders cancellation of
 pending work before/with settlement, and reaches the terminal closed state only when no pending
@@ -1174,22 +1277,44 @@ checks unique call ids, ordered linearization, one-shot completion keys whose re
 multiplicity (`TransferBackedAt`, `transferOccurrences`, `TransferConsumptionUnique`,
 `completion_transfers_backed`, `completion_transfers_unique`;
 `historyCompletionTransferAccepted` and `history_completion_transfer_accepted_witness` accept a
-completion consuming a credit created by an earlier accepted send, while
-`history_completion_transfers_prior_and_unique`, `history_completion_transfer_future_rejected`
+history in which the submit K creates and binds `cRead`, the send creates `cQueue` for the queued
+payload A, the completion releases `cRead` once, and the later take drains A with `cQueue`, while
+  `history_completion_transfers_prior_and_unique`, `history_completion_transfer_future_rejected`
 and `history_completion_double_consume_rejected` record the prior-timing and at-most-once
-conditions). The negative completion and read-replay fixtures are isolated to one fault each: the
-future-transfer history has no other call consuming the credit and fails only because the send is
-observed after completion, the double-consume history is based on the accepted completion-transfer
-history and duplicates only its consumption, the refused-send-backing history sets
-`validInput = false` so its send refusal is justified and only take backing/credit binding fails,
-the future-credit read history has no call but carries external handle registration, typed
-submission and terminal completion events, so its request is terminal with physical
-acknowledgment and the seam accepts the release. Its single missing-credit fault is detected both
-at the submittedTyped prefix projection (the concrete snapshot has `bufferAuthority` true while
-the replay projection has `bufferAuthority` false because `bufferCredit = none`) and at
-`bufferReleased`, where the seam accepts the release but the replay stops with
-`bufferCredit = none`; and the post-close-submit read history has one submit call and fails only
-at the commit replay step on the closed handle.
+conditions). The single-fault wording applies only to the controls that actually isolate one
+fault: `historyCompletionFutureTransfer` has no other call consuming the credit and fails because
+the submit is observed after completion on the `cRead`/`cQueue` base;
+`historyCompletionDoubleConsume` is `historyCompletionTransferAccepted` with only the second
+`cRead` consumption added; `historyCompletionWrongCredit` consumes `cQueue` instead of the
+submit-bound `cRead`; `historyCompletionCreation` replaces the read-credit consumption with a
+credit creation; `historySubmitEffect` and `historySubmitConsumedTransfer` violate only the
+successful-submit field guards; `historyCloseCommitOverlapSubmit` violates only the commit-point
+cutoff; `historyClosedTakeBuffered` violates only the empty-queue requirement for a closed take
+refusal (accepted counterpart `historyClosedTakeEmptyRefusal`, `history_closed_take_empty_refusal_witness`);
+and `historyPairedTransfer` puts a consumed-credit transfer on the completion event paired with a
+transfer-free completed call, and it is rejected by paired-terminal transfer freedom and by the
+completion credit backing/binding requirements (`history_paired_transfer_rejected`).
+`historyRefusedSendBacking` sets `validInput = false` so
+its send refusal is justified and only take backing/credit binding fails. The older
+send/take-shaped completion mutants are not single-fault isolates: their precise shapes are
+`historyDuplicateCompletion` (a duplicate completion key on a valid submit),
+`historyMismatchedCompletion` (a completion result/key mismatch on a valid submit),
+`historyWrongCredit` (reversed credit-payload pairing on full sends and takes) and
+`historyReversedFifo` (reversed drain order on sequential sends and takes). The call-free
+`readFutureCreditHistory` has no submit call but carries external handle registration, typed
+submission and terminal completion events, so its request is terminal with physical acknowledgment
+and the seam accepts the release; its missing buffer-credit creation is detected both at the
+submittedTyped prefix projection (the concrete snapshot has `bufferAuthority` true while the
+replay projection has `bufferAuthority` false because `bufferCredit = none`) and at
+`bufferReleased`, where the seam accepts the release but the replay stops with `bufferCredit =
+none`. `readPostCloseSubmitHistory` has one submit call and fails at the commit replay step on the
+closed handle; `readDuplicateCreditHistory` duplicates the submit's credit-creation transfers in
+both the returned and committed lists, `readSwappedTokenHistory` carries conflicting views on
+token identity, and the further isolated read fixtures are `readMaskedTerminalHistory`
+(unreturned phantom call cannot mask a visible terminal), `readMismatchedReturnedCreditHistory`,
+`readMismatchedReturnedOwnerHistory`, `readReturnOnlyDuplicateHistory`,
+`readUnsupportedEffectHistory`, `readUnjustifiedRefusalHistory` and
+`readOverBoundTerminalHistory`.
 `HistoryMatches` checks matching invocation ids, arguments, outcomes, effects and identity
 transfers through `CallSignature` bijections, linearization inside call intervals bounded by
 `ConcreteCall.observedEnd`, real-time order for nonoverlapping concrete calls, submit/completion
@@ -1235,9 +1360,11 @@ native refinement or a per-obligation proof about native code. The H9a projectio
 includes accepted-only ownership tuples (`history_projection_replay_excludes_refused_sends`),
 completion events and typed I/O lifecycle (`completionProjection`, `acceptedCallTuples`,
 `DomainProjection.ioLifecycle`), and `history_projection_retains_completions_and_io_lifecycle`;
-H9b full ordered `DomainReplay` (ordered call/completion replay, shared waiter generations,
-notice IDs and prefix `HistoryState` snapshots) is not implemented and remains an explicit
-residual. The common `HistoryAccepted` relation remains explicitly non-cancellable: its
+the common ordered call/completion replay at commit/return boundaries is now present
+(`HistoryCompletionStep`, `AbstractEvent`, `interleaveAbstractEvents`, `AbstractReplay`); H9b full
+ordered `DomainReplay` remains not implemented for shared waiter generations, notice IDs and
+prefix `HistoryState` snapshots and remains an explicit residual. The common `HistoryAccepted`
+relation remains explicitly non-cancellable: its
 `ObligationOp` has no cancel operation and `HistoryStep` has no keyed cancellation transition;
 the cancellable-read profile is the one-request ordered replay `ReadHistoryAccepted` in section 8,
 and full common-history keyed cancellation remains a recorded residual. Named controls accept
@@ -1304,11 +1431,24 @@ good, live-owner and stop-before-commit schedules). Capability-law repairs place
 in the due equation, replace tag-only refusal legality with state/target/input/external-failure
 justification (`RefusalCauseValid`, `RefusalTarget`, `OutcomeAgrees`), require reachable success
 for all 13 non-clock capabilities, bind authoritative handle/token arguments (`tokenOf`), and
-require fresh or reserved accept children (`reservedChildren`, `ChildFreshOrReserved`,
-`reserveChild`). The cancellable-read ordered replay `ReadHistoryAccepted` uses `IoSeamStep`
+  require fresh or reserved accept children (`reservedChildren`, `ChildFreshOrReserved`,
+  `reserveChild`). Accept completion atomically claims its child:
+  `io_accept_completed_claims_child` requires `ChildFreshOrReserved`, records the child in
+  `IoSeamState.claimedChildren` and removes it from `reservedChildren`;
+  `io_accept_completed_claimed_child_refused` refuses a second accept reusing a claimed child, and
+  `io_register_claimed_child_consumes_claim` installs a handle only for the exact claimed child
+  through `IoSeamStep.registerClaimedChild`, while an unrelated registration preserves the claim
+  (`io_unrelated_registration_preserves_claimed_child`). Direct registration of a merely reserved
+  but unclaimed child is refused (`io_register_reserved_child_refused`,
+  `io_reserved_child_direct_register_refused_witness`), and a claim persists until exact
+  registration or explicit disposal through `IoSeamStep.childClaimDisposed`
+  (`io_dispose_claim_releases_child`, `io_claim_disposal_witness`). The witnesses
+  `io_two_distinct_accept_children_witness` accept two distinct children and register both, and
+  `io_duplicate_accept_child_rejected_witness` rejects aliasing one child across two accepts.
+  The cancellable-read ordered replay `ReadHistoryAccepted` uses `IoSeamStep`
 with one ordered replay matching calls, commits, returns and external events exactly once,
 storage-independent ordering, both cancel-win and completion-win branches, prefix projection
-agreement and endpoint no residual debt, nine single-fault rejections and storage permutation.
+  agreement and endpoint no residual debt, nine named rejections and storage permutation.
 Ownership uses weaker interchangeable-reference backing with residual-credit object agreement and
 payload object-lifetime join (`composed_backing_continuous`,
 `composed_live_credit_keeps_payload_obj_live`, `composed_interchangeable_backing_witness`), and
@@ -1318,7 +1458,81 @@ specific backing-credit identity and storage-generation binding is explicitly no
 (`composed_specific_credit_identity_not_bound`). No native refinement, Lean/native ABI mapping,
 compiler/FFI correspondence, weak-memory proof, linearizability proof or progress/fairness bound
 is claimed, and all eight obligations remain undischarged. Related history and follow-ups are
-issues #125, #188, #214, #215, #216 and #241.
+  issues #125, #188, #214, #215, #216 and #241.
+
+**Post-review repair (issue #250).** This post-review repair addresses the review blockers in the
+abstract model and contract while the historical issue #235, #236 and #241 paragraphs above remain as
+history. Same-generation cancellation retirement requires the recorded cancellation of the same
+generation (`channel_cancel_retire_requires_same_generation_cancelled`), so
+`channelSliceStaleCancelRetireOps` is rejected (`channel_slice_stale_cancel_retire_rejected`);
+old-generation-disposed repark requires the old generation's captured entries resolved or retired
+(`channel_repark_requires_old_generation_disposed`); closing fresh-consumer drain admits a fresh
+consumer while closing only with a buffered payload (`channel_fresh_register_closing_requires_buffer`); and close
+settlement requires an empty buffer (`channel_settle_close_requires_empty_buffer`), with
+`channelSliceClosingDrainOps` accepted (`channel_closing_drain_slice_accepted`,
+`channel_closing_drain_witness`) and `channelSliceClosingDrainNoTakeOps` rejected
+(`channel_closing_drain_without_take_rejected`). Accepted listener child claim and explicit claim
+disposal: capability accept completion atomically claims the child in
+`IoSeamState.claimedChildren` until exact registration by
+`IoSeamStep.registerClaimedChild` or disposal by `IoSeamStep.childClaimDisposed`
+(`io_accept_completed_claims_child`, `io_register_claimed_child_consumes_claim`,
+`io_dispose_claim_releases_child`); a claimed child cannot be claimed by another accept
+(`io_accept_completed_claimed_child_refused`), unrelated registration preserves the claim
+(`io_unrelated_registration_preserves_claimed_child`), direct registration of a merely reserved
+child is refused (`io_register_reserved_child_refused`), two distinct accept children are
+witnessed (`io_two_distinct_accept_children_witness`) and an aliasing duplicate is rejected
+(`io_duplicate_accept_child_rejected_witness`). The cancellable read adds raw terminal coverage
+from visible terminals only: an unreturned, uncommitted call has no visible time
+(`ReadCall.visibleTime?`, `ReadCall.visibleTerminal?`), `.cancelWon` normalizes to `.cancelled`
+(`ReadExternalEvent.terminalObservation?`), every raw observation maps to exactly one replay
+action and every terminal action has a raw source (`ReadTerminalObservation`,
+`ReadTerminalActionCoverage`, `ReadTerminalPrefixUnique`, `read_raw_terminal_coverage`,
+`read_terminal_prefix_unique`, `read_terminal_distinct_outcomes`,
+`read_terminal_action_has_source`), every prefix has at most one terminal per request, and a
+released buffer takes no authority (`read_replay_released_no_authority`). Commit and return fields
+reconcile (`ReadCall.commitReturnConsistent`, `ReadCall.visibilityFieldsOK`,
+`readCallFieldsOK`, `read_call_commit_return_consistent`), credit/holder snapshot projection
+includes `bufferCredit` and `bufferHolder`, refusal validation carries `ReadAttempt` and
+`readRefusalValid`/`RefusalCauseValid`, and unused `returnedAt` on an unfinished call is
+ignored (`ReadCall.actionNormal`, `read_unused_returnedAt_preserves_observable_replay`,
+`read_unfinished_prefix_returnedAt_irrelevant`). `ReadHistoryFullyRetired` binds the canonical
+endpoint to the actual ordered replay and `read_fully_retired_history_no_residual_debt` derives no
+residual debt, credit or holder for it; `read_replay_order_general` collects the general order
+facts. Common history now pairs submit-bound cRead on submit with send-bound cQueue on send
+(`HistoryState.requestCredits`, `HistoryStep.submitWithCredit`; positive
+`historyCompletionTransferAccepted` with `historyCompletionTransferAcceptedAbstract` carries
+`cRead` on the submit, `cQueue` on the send and a drain with `cQueue`) and replays completions in
+order through `HistoryCompletionStep`, `AbstractEvent`, `AbstractReplay`, `splitCompletionsBefore`
+and `interleaveAbstractEvents` (with `ConcreteCompletion.visibleEntry`/`AbstractCompletion.visibleEntry`
+ordering completion entries; `AbstractTrace.toReplay`/`AbstractReplay.toTrace` link call traces and
+ordered replay); call/completion ordered replay and completion read-credit release once
+(`history_completion_read_credit_released_once`, `history_completion_step_releases_bound_read_credit`,
+`history_completion_credit_bound_to_submit`), completion transfers are read-only
+  consumption of a bound credit (`concreteCompletionTransferOK`,
+`history_completion_creation_rejected`, `history_completion_wrong_credit_rejected`; completion
+creation and transfer guards), successful
+operation fields are constrained (`concreteSuccessfulFieldsOK`,
+`history_submit_effect_rejected`, `history_submit_consumed_transfer_rejected`); paired terminal
+transfer-free forms (`history_completion_paired_transfer_free`,
+`history_paired_transfer_rejected`) carry no transfer; commit-point binding and post-close cutoff
+bind linearization and close cutoff exactly
+(`ConcreteCall.commitPoint`, `history_commit_point_binds_linearization`,
+`history_close_commit_overlap_submit_rejected`), closed-take empty-queue refusal requires an empty
+  receiver queue (`history_closed_take_refusal_requires_empty_queue`, `history_closed_take_buffered_rejected`;
+  the accepted counterpart is `historyClosedTakeEmptyRefusal` with witness
+  `history_closed_take_empty_refusal_witness` and replay `historyClosedTakeEmptyRefusalAbstract`),
+  and the
+invocation-order FIFO/backing profile restriction is explicit while `HistoryMatches.nonoverlap`
+preserves the real-time ordering of nonoverlapping calls. `HistoryAccepted` remains H9a/non-cancellable; H9b full ordered
+`DomainReplay` remains open. Ownership requires positive payload references while a residual live
+credit exists (`ComposedInv.residual_credit_payload_refs_positive`,
+`composed_last_payload_release_with_residual_credit_refused`,
+`composed_last_release_residual_credit_refused_witness`,
+`composed_residual_credit_refs_witness`), so residual credits are not independent roots and no
+numerical refcount correspondence is claimed. No native refinement, Lean/native ABI
+mapping, compiler/FFI correspondence, weak-memory proof, linearizability proof or
+progress/fairness bound is claimed, and all eight obligations remain undischarged. Related history
+and follow-ups are issues #125, #188, #214, #215, #216, #241 and #250.
 
 1. `objectOwnership` (`nativeCore`) — a native implementation refines the ownership/mark/refcount/
    destroy and finalizer residual-release protocol, including borrowed/owned handoff and
@@ -1363,7 +1577,7 @@ capacity-one channel slice's translation to native code are explicitly undischar
 capacity-one slice is an abstract model acceptance only. Progress premises apply only to liveness
 claims and never to safety. Related design history and follow-ups are in `docs/primitive-theory.md` (native
 sync core, lane-handoff cores), `docs/proof-strategy.md` §2 and §4 (TCB and P8 refinement), and
-issues #125, #188, #214, #215, #216 and #241. The linked-doc updates are additive:
+issues #125, #188, #214, #215, #216, #241 and #250. The linked-doc updates are additive:
 [`docs/interface.md`](../interface.md), [`docs/primitive-theory.md`](../primitive-theory.md),
 [`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
 
@@ -1403,13 +1617,32 @@ issues #125, #188, #214, #215, #216 and #241. The linked-doc updates are additiv
   analysis or whole-FFI boundary proofs.
 - **Explicit residuals after issue #241.** Specific backing-credit identity and storage-generation
   binding are not claimed (backing is interchangeable-reference backed with object-lifetime join);
-  the common `HistoryAccepted` relation remains non-cancellable and full common-history keyed
-  cancellation is open, with `ReadHistoryAccepted` as the one-request cancellable-read profile;
-  H9b full ordered `DomainReplay` (ordered call/completion replay, shared waiter generations,
-  notice IDs and prefix `HistoryState` snapshots) is not implemented and H9a projection
-  strengthening is not full ordered domain replay; no linearizability, progress/fairness bound,
-  exhaustive mutation/schedule coverage, native refinement, Lean/native ABI mapping, compiler/FFI
-  correspondence or weak-memory proof is claimed, and all eight obligations remain undischarged.
+  residual live credits are not independent roots (`ComposedInv.residual_credit_payload_refs_positive`,
+  last payload release refused while residual live credits exist) but no numerical reference-count
+  correspondence is claimed; the common `HistoryAccepted` relation remains non-cancellable and full
+  common-history keyed cancellation is open, with `ReadHistoryAccepted` as the one-request
+  cancellable-read profile; the common concrete FIFO/backing checks use invocation order as an
+  explicit profile restriction while `HistoryMatches.nonoverlap` preserves real-time order for
+  nonoverlapping calls; the common ordered call/completion replay at commit/return boundaries is
+  present; H9b full ordered `DomainReplay` remains not implemented for shared waiter generations,
+  notice IDs and prefix `HistoryState` snapshots, and H9a projection strengthening is not full
+  ordered domain replay; no linearizability,
+  progress/fairness bound, exhaustive mutation/schedule coverage, native refinement, Lean/native
+  ABI mapping, compiler/FFI correspondence or weak-memory proof is claimed, and all eight
+  obligations remain undischarged. Issue #250 adds same-generation cancellation retirement
+  (`channel_cancel_retire_requires_same_generation_cancelled`), old-generation-disposed repark
+  (`channel_repark_requires_old_generation_disposed`), closing fresh-consumer drain
+  (`channel_fresh_register_closing_requires_buffer`, `channelSliceClosingDrainOps`) with settle
+  requiring an empty buffer (`channel_settle_close_requires_empty_buffer`), accepted listener
+  child claim and explicit claim disposal (`IoSeamState.claimedChildren`,
+  `io_accept_completed_claims_child`), raw read-terminal coverage/source, credit/holder snapshot
+  projection and canonical endpoint (`ReadTerminalObservation`, `read_raw_terminal_coverage`,
+  `ReadAttempt`, `readRefusalValid`), completion read-credit release and call/completion ordered
+  replay (`HistoryCompletionStep`, `AbstractReplay`, `ConcreteCall.commitPoint`,
+  `history_commit_point_binds_linearization`, `history_completion_read_credit_released_once`),
+  commit-point binding and post-close cutoff, closed-take empty-queue refusal, and the
+  invocation-order FIFO profile restriction, and leaves every listed residual open with no
+  numerical refcount correspondence claimed.
 
 The model's `#print axioms` audit and the contract fixture check these claims at the model/test
 boundary; the design text makes no promise that the existing C state machines are refined or

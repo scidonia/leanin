@@ -2310,7 +2310,9 @@ def BackingCredit (l : CreditLedger) (p : PayloadId) : Prop :=
   ∃ c ∈ l.credits, c.objectId = p ∧ c.consumed = false ∧ c.target ≠ .callerOwned
 
 /-- A live credit that still belongs to the component domain (not caller-owned and not consumed).
-Interchangeable-reference backing may move between such credits for the one payload object. -/
+Interchangeable-reference backing may move between such credits for the one payload object.
+Residual credits are not independent roots: they create no access authority at zero payload
+references, so the last payload release is refused while any residual live credit exists. -/
 @[expose] def hasResidualLiveCredit (l : CreditLedger) : Prop :=
   ∃ c ∈ l.credits, c.consumed = false ∧ c.target.isResidual = true
 
@@ -2563,8 +2565,9 @@ private theorem consumeCredit_live_residual_preimage {l : CreditLedger} {cid : C
 /-- Composed ownership invariant: each component invariant, unique batch notices, a live
 non-caller-owned credit backing any slot payload or unretired detached batch payload, the slot
 payload only in a live slot state, a live shell while the slot holds a payload, all live residual
-credits identifying the one payload object, and that payload object live while any residual live
-credit exists. -/
+credits identifying the one payload object, that payload object live while any residual live
+credit exists, and that the payload object still has positive reference count while any residual
+live credit exists (residual credits are not independent roots). -/
 structure ComposedInv (c : ComposedOwnership) : Prop where
   shell_inv : ObjInv c.shell
   payload_inv : ObjInv c.payloadObj
@@ -2588,6 +2591,8 @@ structure ComposedInv (c : ComposedOwnership) : Prop where
   payload_object_live_for_residual_credit :
     hasResidualLiveCredit c.ledger →
       c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false
+  residual_credit_payload_refs_positive :
+    hasResidualLiveCredit c.ledger → 0 < c.payloadObj.refs
 
 /-- Explicit quiescence condition for completing composed teardown: no claimed or extracting
 writer/reader remains in the slot. -/
@@ -2670,7 +2675,9 @@ inductive ComposedStep : ComposedOp → ComposedOwnership → ComposedOwnership 
       (h : ObjStep op c.payloadObj s')
       (creditKeepsPayload :
         hasResidualLiveCredit c.ledger →
-          s'.destroyed = false ∧ s'.finalized = false) :
+          s'.destroyed = false ∧ s'.finalized = false)
+      (releaseKeepsRoot : op = .release → hasResidualLiveCredit c.ledger →
+        c.payloadObj.refs > 1) :
       ComposedStep (.payload op) c { c with payloadObj := s' }
   | credit {c : ComposedOwnership} {op : CreditOp} {l' : CreditLedger}
       (h : CreditStep op c.ledger l')
@@ -2684,7 +2691,8 @@ inductive ComposedStep : ComposedOp → ComposedOwnership → ComposedOwnership 
             x.objectId = y.objectId)
       (payloadLiveOk :
         hasResidualLiveCredit l' →
-          c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false) :
+          c.payloadObj.destroyed = false ∧ c.payloadObj.finalized = false)
+      (payloadRefOk : hasResidualLiveCredit l' → 0 < c.payloadObj.refs) :
       ComposedStep (.credit op) c { c with ledger := l' }
   | slot {c : ComposedOwnership} {op : SlotOp} {t' : SlotTable}
       (h : SlotStep op c.slot t')
@@ -3005,7 +3013,8 @@ private theorem composed_teardownBegin_inv {c : ComposedOwnership}
   have hslot : SlotInv (teardownBegin c).slot :=
     slot_step_inv (SlotStep.destroy (t := c.slot)) h.slot_inv
   refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, hslot, h.batches_unique, ?_, ?_, ?_,
-    ?_, ?_, h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit⟩
+    ?_, ?_, h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit,
+    h.residual_credit_payload_refs_positive⟩
   · intro p hp
     change c.slot.destroy.payloadId = some p at hp
     rcases slot_destroy_payload_eq_or_none c.slot with hnone | heq
@@ -3039,7 +3048,7 @@ private theorem composed_teardown_finish_inv_of_inv {c : ComposedOwnership}
   have hnoResidual : ¬ hasResidualLiveCredit (teardownFinish c).ledger := by
     change ¬ hasResidualLiveCredit c.ledger.teardownResidual
     exact hasResidualLiveCredit_teardownResidual_false
-  refine ⟨hshell, hpayload, hledger, hslot, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨hshell, hpayload, hledger, hslot, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp only [teardownFinish, ComposedOwnership.teardown]
     rw [teardown_batches_notice_ids c.batches]
     exact hinv.batches_unique
@@ -3059,10 +3068,12 @@ private theorem composed_teardown_finish_inv_of_inv {c : ComposedOwnership}
     exact absurd ⟨x, hx, hlive, hres⟩ hnoResidual
   · intro hres
     exact absurd hres hnoResidual
+  · intro hres
+    exact absurd hres hnoResidual
 
 theorem composedInitial_inv : ComposedInv composedInitial := by
   refine ⟨objInitial_inv, objInitial_inv, creditLedgerInitial_inv, slotInitial_inv, by decide,
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro p hp; cases hp
   · intro b hb; cases hb
   · intro h; cases h
@@ -3070,6 +3081,28 @@ theorem composedInitial_inv : ComposedInv composedInitial := by
   · intro h; cases h
   · intro x hx; cases hx
   · intro h; rcases h with ⟨x, hx, _⟩; cases hx
+  · intro h; rcases h with ⟨x, hx, _⟩; cases hx
+
+private theorem obj_step_refs_pos_of_pos {op : ObjOp} {s t : ObjState}
+    (h : ObjStep op s t) (hpos : 0 < s.refs)
+    (releaseKeeps : op = .release → s.refs > 1) : 0 < t.refs := by
+  cases h with
+  | mark live authority => exact hpos
+  | initPayload live authority => exact hpos
+  | publish live fresh marked initialized authority => exact hpos
+  | pin live notFinal strong fresh => exact hpos
+  | unpin notFinal found => exact hpos
+  | retain live notFinal authority =>
+      change 0 < s.refs + 1
+      omega
+  | release positive notFinal =>
+      have hgt := releaseKeeps rfl
+      change 0 < s.refs - 1
+      omega
+  | destroy s => rw [obj_destroy_refs]; exact hpos
+  | finalize quiescent quiescentPins =>
+      unfold ObjState.finalize
+      split <;> exact hpos
 
 theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
     (st : ComposedStep op c d) (h : ComposedInv c) : ComposedInv d := by
@@ -3078,29 +3111,35 @@ theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
       refine ⟨obj_step_inv hs h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv,
         h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
         h.slot_payload_state, ?_, ?_, h.residual_credit_objects_agree,
-        h.payload_object_live_for_residual_credit⟩
+        h.payload_object_live_for_residual_credit,
+        h.residual_credit_payload_refs_positive⟩
       · intro hl; exact slotLiveOk (Or.inl hl)
       · intro hc; exact slotLiveOk (Or.inr hc)
-  | payload hs creditKeepsPayload =>
+  | payload hs creditKeepsPayload releaseKeepsRoot =>
       refine ⟨h.shell_inv, obj_step_inv hs h.payload_inv, h.ledger_inv, h.slot_inv,
         h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
         h.slot_payload_state, h.slot_live_shell, h.claimed_live_shell,
-        h.residual_credit_objects_agree, ?_⟩
+        h.residual_credit_objects_agree, ?_, ?_⟩
       · intro hres; exact creditKeepsPayload hres
-  | credit hc slotCreditOk batchCreditOk objectAgreeOk payloadLiveOk =>
+      · intro hres
+        exact obj_step_refs_pos_of_pos hs (h.residual_credit_payload_refs_positive hres)
+          (fun hop => releaseKeepsRoot hop hres)
+  | credit hc slotCreditOk batchCreditOk objectAgreeOk payloadLiveOk payloadRefOk =>
       exact ⟨h.shell_inv, h.payload_inv, credit_step_inv hc h.ledger_inv, h.slot_inv,
         h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
-        h.slot_live_shell, h.claimed_live_shell, objectAgreeOk, payloadLiveOk⟩
+        h.slot_live_shell, h.claimed_live_shell, objectAgreeOk, payloadLiveOk,
+        payloadRefOk⟩
   | slot hs payloadCreditOk shellLiveOk =>
       exact ⟨h.shell_inv, h.payload_inv, h.ledger_inv, slot_step_inv hs h.slot_inv,
         h.batches_unique, payloadCreditOk, h.batch_payload_live_credit,
         slot_payload_state_after_step hs h.slot_payload_state,
         fun hl => shellLiveOk (Or.inl hl), fun hc => shellLiveOk (Or.inr hc),
-        h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit⟩
+        h.residual_credit_objects_agree, h.payload_object_live_for_residual_credit,
+        h.residual_credit_payload_refs_positive⟩
   | @giveToCaller c creditId owner live slotStateOk slotCreditOk batchCreditOk =>
       refine ⟨h.shell_inv, h.payload_inv, giveCreditToCaller_inv h.ledger_inv creditId owner,
         h.slot_inv, h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
-        h.slot_live_shell, h.claimed_live_shell, ?_, ?_⟩
+        h.slot_live_shell, h.claimed_live_shell, ?_, ?_, ?_⟩
       · intro x hx y hy hxl hyl hxr hyr
         rcases giveToCaller_live_residual_preimage hx hxl hxr with
           ⟨x0, hx0, hxl0, hxr0, hxo⟩
@@ -3111,11 +3150,15 @@ theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
       · intro hl
         exact h.payload_object_live_for_residual_credit
           (hasResidualLiveCredit_giveToCaller_imp hl)
+      · intro hl
+        exact h.residual_credit_payload_refs_positive
+          (hasResidualLiveCredit_giveToCaller_imp hl)
   | detach fresh creditOk =>
       refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
         h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
         h.claimed_live_shell, h.residual_credit_objects_agree,
-        h.payload_object_live_for_residual_credit⟩
+        h.payload_object_live_for_residual_credit,
+        h.residual_credit_payload_refs_positive⟩
       · simp only [List.map_append, List.map_cons, List.map_nil]
         exact nodup_append_single_notice h.batches_unique (by simpa using fresh)
       · intro b hb hret p hp
@@ -3127,7 +3170,8 @@ theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
       refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
         h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
         h.claimed_live_shell, h.residual_credit_objects_agree,
-        h.payload_object_live_for_residual_credit⟩
+        h.payload_object_live_for_residual_credit,
+        h.residual_credit_payload_refs_positive⟩
       · rw [map_retireBatch_ids]; exact h.batches_unique
       · intro b hb hret p hp
         simp only [List.mem_map] at hb
@@ -3152,6 +3196,109 @@ theorem composed_reachable_inv {c : ComposedOwnership} (h : ComposedReachable c)
   induction h with
   | init => exact composedInitial_inv
   | step _ st ih => exact composed_step_inv st ih
+
+theorem composed_reachable_residual_credit_refs_positive {c : ComposedOwnership}
+    (h : ComposedReachable c) :
+    hasResidualLiveCredit c.ledger → 0 < c.payloadObj.refs :=
+  (composed_reachable_inv h).residual_credit_payload_refs_positive
+
+theorem composed_last_payload_release_with_residual_credit_refused
+    {c d : ComposedOwnership}
+    (h : ComposedStep (.payload .release) c d)
+    (hres : hasResidualLiveCredit c.ledger) :
+    c.payloadObj.refs > 1 := by
+  cases h with
+  | payload hs creditKeepsPayload releaseKeepsRoot =>
+      exact releaseKeepsRoot rfl hres
+
+theorem composed_credit_creation_requires_live_payload_root
+    {c d : ComposedOwnership} {op : CreditOp}
+    (h : ComposedStep (.credit op) c d) (hres : hasResidualLiveCredit d.ledger) :
+    0 < c.payloadObj.refs := by
+  cases h with
+  | credit hc slotOk batchOk agreeOk liveOk refOk =>
+      exact refOk hres
+
+/-- Residual credits are not independent roots: a reachable state with a live residual credit and
+only the last payload reference cannot release that payload reference. -/
+theorem composed_last_release_residual_credit_refused_witness :
+    ∃ c, ComposedReachable c ∧ hasResidualLiveCredit c.ledger ∧ c.payloadObj.refs = 1 ∧
+      ∀ d, ¬ ComposedStep (.payload .release) c d := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let c0 := composedInitial
+  let c : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
+  have hr : ComposedReachable c := ComposedReachable.step ComposedReachable.init h1
+  have hres : hasResidualLiveCredit c.ledger := by
+    refine ⟨Credit.mk cid a .slotPublication (some owner) false, ?_, rfl, by decide⟩
+    simp [c, c0, composedInitial]
+  have hrefs : c.payloadObj.refs = 1 := by decide
+  refine ⟨c, hr, hres, hrefs, ?_⟩
+  intro d hstep
+  cases hstep with
+  | payload hs creditKeepsPayload releaseKeepsRoot =>
+      have hgt := releaseKeepsRoot rfl hres
+      rw [hrefs] at hgt
+      omega
+
+/-- A live residual credit survives a permitted payload release that keeps one payload reference
+rooted. -/
+theorem composed_residual_credit_refs_witness :
+    ∃ c d, ComposedReachable c ∧ hasResidualLiveCredit c.ledger ∧
+      c.payloadObj.refs = 2 ∧ ComposedStep (.payload .release) c d ∧
+      d.payloadObj.refs = 1 ∧ hasResidualLiveCredit d.ledger := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  let c2s : ComposedOwnership :=
+    { c1s with payloadObj := { c1s.payloadObj with refs := c1s.payloadObj.refs + 1 } }
+  let d : ComposedOwnership :=
+    { c2s with payloadObj := { c2s.payloadObj with refs := c2s.payloadObj.refs - 1 } }
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+      (by
+        intro x hx y hy _ _ _ _
+        simp [c1s, c0, composedInitial] at hx hy
+        rcases hx with rfl; rcases hy with rfl; rfl)
+      (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
+  have h2 : ComposedStep (.payload .retain) c1s c2s :=
+    ComposedStep.payload
+      (ObjStep.retain (s := c1s.payloadObj) (by decide) (by decide) (by decide))
+      (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro hop; cases hop)
+  have h3 : ComposedStep (.payload .release) c2s d :=
+    ComposedStep.payload
+      (ObjStep.release (s := c2s.payloadObj) (by decide) (by decide))
+      (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _ _; decide)
+  have hr2 : ComposedReachable c2s :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hres2 : hasResidualLiveCredit c2s.ledger := by
+    refine ⟨Credit.mk cid a .slotPublication (some owner) false, ?_, rfl, by decide⟩
+    simp [c2s, c1s, c0, composedInitial]
+  have hrefs2 : c2s.payloadObj.refs = 2 := by decide
+  have hrefsD : d.payloadObj.refs = 1 := by decide
+  have hresD : hasResidualLiveCredit d.ledger := by
+    simpa [d, c2s] using hres2
+  exact ⟨c2s, d, hr2, hres2, hrefs2, h3, hrefsD, hresD⟩
 
 /-- Continuous backing: a slot carrying a payload or an unretired detached batch with a payload is
 backed by a live non-caller-owned credit, and a residual live credit keeps the payload object
@@ -3320,6 +3467,7 @@ theorem composed_duplicate_object_teardown_witness :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.credit (.create c2 a .slotPublication o2)) c1s c2s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3328,6 +3476,7 @@ theorem composed_duplicate_object_teardown_witness :
         simp [c2s, c1s, c0, composedInitial, c1, c2, a] at hx hy
         rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h3 : ComposedStep (.detach nid (some a)) c2s c3s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3411,6 +3560,7 @@ theorem composed_caller_credit_survives_teardown :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.credit (.create caller obj .slotPublication owner2)) c1s c2s :=
     ComposedStep.credit (CreditStep.create (by decide) (by decide))
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3419,6 +3569,7 @@ theorem composed_caller_credit_survives_teardown :
         simp [c2s, c1s, c0, composedInitial, residual, caller] at hx hy
         rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h3 : ComposedStep (.giveToCaller caller owner) c2s c3s :=
     ComposedStep.giveToCaller (by decide) (by decide)
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3477,6 +3628,7 @@ theorem composed_shell_destroy_then_claim_refused :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.shell .destroy) c1s c2s :=
     ComposedStep.shell (ObjStep.destroy c1s.shell)
       (by intro h; cases h with | inl hl => cases hl | inr hc => cases hc)
@@ -3525,6 +3677,7 @@ theorem caller_credit_cannot_back_slot :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.giveToCaller cid owner) c1s c2s :=
     ComposedStep.giveToCaller (by decide) (by decide)
       (by intro p hp; cases hp) (by intro b hb; cases hb)
@@ -3626,6 +3779,7 @@ theorem slot_claim_with_backing_credit_witness :
         simp [cInitial, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound1) (by intro _; exact hshell)
@@ -3683,6 +3837,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.detach nid (some a)) c1s c2s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3706,7 +3861,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
   have hno : ¬ (∃ t, ComposedStep (.credit (.consume cid)) c2s t) := by
     rintro ⟨t, step⟩
     cases step with
-    | credit hc slotOk batchOk _ _ =>
+    | credit hc slotOk batchOk _ _ _ =>
         have hb : BackingCredit _ a :=
           batchOk { noticeId := nid, payload := some a, retired := false }
             (by simp [c2s, c1s, c0, composedInitial, nid, a]) rfl a rfl
@@ -3716,7 +3871,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
     let lFinal : CreditLedger :=
       { cRet.ledger with credits := cRet.ledger.credits.map (fun c => consumeCredit c cid) }
     let d : ComposedOwnership := { cRet with ledger := lFinal }
-    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_⟩
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_ ?_⟩
     · exact CreditStep.consume (by
         refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
         simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a])
@@ -3744,6 +3899,7 @@ theorem credit_cannot_be_consumed_while_batch_outstanding :
       simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a] at hx0
       rcases hx0 with rfl
       exact absurd rfl hne
+    · intro _; decide
   refine ⟨c2s, cRet, cid, a, nid, hr, hrRet, by decide, by decide, ?_, hcred, hno, ?_, hconsume⟩
   · intro b hb; simp [c2s, c1s, c0, composedInitial] at hb; rcases hb with rfl; rfl
   · intro b hb
@@ -3792,6 +3948,7 @@ theorem batch_shared_credit_consumption_refused :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.detach n1 (some a)) c1s c2s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3826,7 +3983,7 @@ theorem batch_shared_credit_consumption_refused :
     intro s hbatch hcred hstep
     rcases hstep with ⟨t, step⟩
     cases step with
-    | credit hc slotOk batchOk _ _ =>
+    | credit hc slotOk batchOk _ _ _ =>
         rcases hbatch with ⟨b, hbmem, hbret, hbpay⟩
         have hb : BackingCredit _ a := batchOk b hbmem hbret a hbpay
         rcases backingCredit_of_consume hc hb with ⟨x, hxmem, _, _, _, hne⟩
@@ -3857,7 +4014,7 @@ theorem batch_shared_credit_consumption_refused :
     let lFinal : CreditLedger :=
       { cBothR.ledger with credits := cBothR.ledger.credits.map (fun c => consumeCredit c cid) }
     let d : ComposedOwnership := { cBothR with ledger := lFinal }
-    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_⟩
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_ ?_ ?_ ?_⟩
     · exact CreditStep.consume (by
         refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
         simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a])
@@ -3884,6 +4041,7 @@ theorem batch_shared_credit_consumption_refused :
       simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a] at hx0
       rcases hx0 with rfl
       exact absurd rfl hne
+    · intro _; decide
   refine ⟨c3s, cOne, cBothR, cid, a, n1, n2, hr3, hrOne, hrBothR, by decide, by decide,
     ?_, hno3, ?_, hnoOne, ?_, hconsume⟩
   · intro b hb
@@ -3940,6 +4098,7 @@ theorem two_batches_distinct_credits_witness :
         simp [s1, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.detach n1 (some a)) s1 s2 :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -3963,6 +4122,7 @@ theorem two_batches_distinct_credits_witness :
         simp [s3, s2, s1, c0, composedInitial, c1, c2, a] at hx hy
         rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h4 : ComposedStep (.detach n2 (some a)) s3 s4 :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -4068,6 +4228,7 @@ theorem composed_teardown_writer_handoff_witness :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound) (by intro _; exact hshell)
@@ -4196,6 +4357,7 @@ theorem composed_teardown_extraction_finish_witness :
         simp [cInitial, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound1) (by intro _; exact hshell)
@@ -4286,6 +4448,7 @@ theorem composed_raw_teardown_claimed_breaks_inv :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
       (by intro _ _; exact hbound) (by intro _; exact hshell)
@@ -4358,6 +4521,7 @@ theorem composed_interchangeable_backing_witness :
         simp [c1s, c0, composedInitial] at hx hy
         rcases hx with rfl; rcases hy with rfl; rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have h2 : ComposedStep (.detach n1 (some a)) c1s c2s :=
     ComposedStep.detach (by decide) (by
       intro p hp
@@ -4392,6 +4556,7 @@ theorem composed_interchangeable_backing_witness :
         simp [c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, a] at hx hy
         rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have hmem_c2 : Credit.mk c2 a .slotPublication (some o2) false ∈ c5s.ledger.credits := by
     simp [c5s, l5, c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, consumeCredit, a]
   have hback_c2 : BackingCredit c5s.ledger a :=
@@ -4419,6 +4584,7 @@ theorem composed_interchangeable_backing_witness :
         simp [c4s, c3s, c2s, c1s, c0, composedInitial, c1, c2, a] at hx0 hy0
         rcases hx0 with rfl | rfl <;> rcases hy0 with rfl | rfl <;> rfl)
       (by intro _; exact ⟨rfl, rfl⟩)
+      (by intro _; decide)
   have hr : ComposedReachable c5s :=
     ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
       (ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4) h5
@@ -10006,14 +10172,24 @@ def ChannelState.resolveNoticeCleanupOk (s : ChannelState) (nid : NoticeId)
      | none => true
      | some o => decide (o ∉ s.stoppedOwners.map Prod.fst))
 
+/-- Every captured entry of waiter `wid` at generation `oldGen` is resolved or retired: a
+recheck-and-repark cannot abandon an old generation whose captures remain outstanding. -/
+@[expose] def ChannelState.recheckDisposedBool (s : ChannelState) (wid : WaiterId)
+    (oldGen : Generation) : Bool :=
+  s.notices.all fun n => n.captured.all fun dw =>
+    if dw.waiterId = wid ∧ dw.generation = oldGen then
+      decide (dw.resolution.isSome = true ∨ dw.retired = true)
+    else true
+
 @[expose] def ChannelState.recheckFoundBool (s : ChannelState) (wid : WaiterId)
     (gen : Generation) : Bool :=
   s.waiters.any fun w =>
     decide (w.id = wid ∧ (w.phase = .taken ∨ w.phase = .done) ∧
       w.generation.val < gen.val ∧ gen.val = s.generationCounter + 1) &&
-    (match w.owner with
-     | none => true
-     | some o => decide (o ∉ s.stoppedOwners.map Prod.fst))
+    ((match w.owner with
+      | none => true
+      | some o => decide (o ∉ s.stoppedOwners.map Prod.fst)) &&
+     s.recheckDisposedBool wid w.generation)
 
 @[expose] def ChannelState.retireReadyBool (s : ChannelState) (nid : NoticeId) : Bool :=
   s.notices.all fun n =>
@@ -10095,9 +10271,12 @@ deriving DecidableEq, Repr
 
 /-- Guarded channel transitions. Native commit runs while the native lock is held and only
 detaches a notice; notice resolution and waiter wake/take/close run outside the lock. A strict
-refused owner wake leaves the committed buffer and payload history untouched. Close moves to
-`closing` while buffered items remain drainable, then settles only with an empty buffer and no
-detached notices. -/
+refused owner wake leaves the committed buffer and payload history untouched. Retiring a
+cancelled captured entry requires a cancellation recorded on the same waiter generation, and
+recheck-and-repark requires every capture of the old generation to be resolved or retired.
+Close moves to `closing` while buffered items remain drainable, fresh consumers may register
+during closing only while a buffered payload remains, and close settles only with an empty
+buffer and no detached notices. -/
 inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop where
   | registerReceiver {s : ChannelState} {wid : WaiterId} {owner : Option OwnerId}
       {gen : Generation}
@@ -10263,7 +10442,7 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
       (found : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
         ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
           dw.resolution.isNone ∧ dw.retired = false)
-      (cancelled : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled)
+      (cancelled : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled ∧ w.generation = gen)
       (uniqueCapture : ∀ n ∈ s.notices, ∀ dw ∈ n.captured,
         dw.waiterId = wid → dw.generation = gen → dw.resolution.isNone → dw.retired = false →
           n.noticeId = nid) :
@@ -10283,7 +10462,8 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
         w.generation.val < gen.val ∧ gen.val = s.generationCounter + 1 ∧
         (match w.owner with
          | none => True
-         | some o => o ∉ s.stoppedOwners.map Prod.fst)) :
+         | some o => o ∉ s.stoppedOwners.map Prod.fst) ∧
+        s.recheckDisposedBool wid w.generation = true) :
       ChannelStep (.recheckAndRepark wid gen) s
         { s with
           waiters := s.waiters.map (fun w =>
@@ -10296,6 +10476,7 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
           dw.resolution.isSome = true)
       (current : ∃ w ∈ s.waiters, w.id = wid ∧ w.generation = gen ∧ w.phase = .taken) :
       ChannelStep (.settleWaiter nid wid gen) s (s.setWaiterPhase wid .done)
+  -- Close admission requires the open phase; buffered payloads stay drainable while closing.
   | closeChannel {s : ChannelState} {nid : NoticeId}
       (openPhase : s.phase = .open)
       (free : s.thread.holdingNativeLock = false)
@@ -10312,7 +10493,8 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
                status := .detached }] }
   | registerFreshConsumer {s : ChannelState} {wid : WaiterId} {owner : Option OwnerId}
       {gen : Generation}
-      (free : s.thread.holdingNativeLock = false) (openPhase : s.phase = .open)
+      (free : s.thread.holdingNativeLock = false)
+      (phaseAdmit : s.phase = .open ∨ (s.phase = .closing ∧ s.buffer ≠ []))
       (fresh : ∀ w ∈ s.waiters, w.id ≠ wid)
       (ownerLive : s.ownerLiveBool owner = true) :
       ChannelStep (.registerFreshConsumer wid owner gen) s
@@ -10526,7 +10708,7 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
           (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
             ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
               dw.resolution.isNone ∧ dw.retired = false) ∧
-          (∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled) ∧
+          (∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled ∧ w.generation = gen) ∧
           (∀ n ∈ s.notices, ∀ dw ∈ n.captured,
             dw.waiterId = wid → dw.generation = gen → dw.resolution.isNone →
               dw.retired = false → n.noticeId = nid) then
@@ -10569,7 +10751,8 @@ def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
                status := .detached }] }
       else none
   | .registerFreshConsumer wid owner gen =>
-      if _ : s.thread.holdingNativeLock = false ∧ s.phase = .open ∧
+      if _ : s.thread.holdingNativeLock = false ∧
+          (s.phase = .open ∨ (s.phase = .closing ∧ s.buffer ≠ [])) ∧
           (∀ w ∈ s.waiters, w.id ≠ wid) ∧ s.ownerLiveBool owner = true then
         some { s with waiters := s.waiters ++
             [{ id := wid, owner := owner, generation := gen, phase := .preparing,
@@ -10924,9 +11107,9 @@ theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
         have hf := hg.2.2.2
         simp only [ChannelState.recheckFoundBool, List.any_eq_true, Bool.and_eq_true,
           decide_eq_true_eq] at hf
-        rcases hf with ⟨w, hw, hwc, hown⟩
+        rcases hf with ⟨w, hw, hwc, hown, hdisp⟩
         apply ChannelStep.recheckAndRepark hg.1 hg.2.1 hg.2.2.1
-        refine ⟨w, hw, hwc.1, hwc.2.1, hwc.2.2.1, hwc.2.2.2, ?_⟩
+        refine ⟨w, hw, hwc.1, hwc.2.1, hwc.2.2.1, hwc.2.2.2, ?_, hdisp⟩
         cases hwo : w.owner with
         | none => simp
         | some o =>
@@ -11092,8 +11275,8 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
       have hf : s.recheckFoundBool wid gen = true := by
         unfold ChannelState.recheckFoundBool
         simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-        rcases found with ⟨w, hw, hid, hph, hgen, hnext, hown⟩
-        refine ⟨w, hw, ⟨⟨hid, hph, hgen, hnext⟩, ?_⟩⟩
+        rcases found with ⟨w, hw, hid, hph, hgen, hnext, hown, hdisp⟩
+        refine ⟨w, hw, ⟨⟨hid, hph, hgen, hnext⟩, ?_, hdisp⟩⟩
         cases hwown : w.owner with
         | none => simp
         | some o =>
@@ -11106,9 +11289,9 @@ theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
   | @closeChannel s nid openPhase free freshNotice =>
       simp only [channelApply?]
       rw [dif_pos ⟨openPhase, free, freshNotice⟩] <;> rfl
-  | @registerFreshConsumer s wid owner gen free openPhase fresh ownerLive =>
+  | @registerFreshConsumer s wid owner gen free phaseAdmit fresh ownerLive =>
       simp only [channelApply?]
-      rw [dif_pos ⟨free, openPhase, fresh, ownerLive⟩] <;> rfl
+      rw [dif_pos ⟨free, phaseAdmit, fresh, ownerLive⟩] <;> rfl
   | @deliverCloseNotice s nid free present =>
       simp only [channelApply?]
       rw [dif_pos ⟨free, present⟩] <;> rfl
@@ -11745,6 +11928,36 @@ theorem channel_repark_requires_empty_recheck {s t : ChannelState} {wid : Waiter
   cases h with
   | recheckAndRepark _ openPhase emptyBuffer _ => exact ⟨emptyBuffer, openPhase, rfl⟩
 
+private theorem recheckDisposedBool_true {s : ChannelState} {wid : WaiterId}
+    {oldGen : Generation} (h : s.recheckDisposedBool wid oldGen = true) :
+    ∀ n ∈ s.notices, ∀ dw ∈ n.captured, dw.waiterId = wid →
+      dw.generation = oldGen →
+        dw.resolution.isSome = true ∨ dw.retired = true := by
+  intro n hn dw hdw hwid hgen
+  unfold ChannelState.recheckDisposedBool at h
+  rw [List.all_eq_true] at h
+  have hn' := h n hn
+  rw [List.all_eq_true] at hn'
+  have hd := hn' dw hdw
+  have hcond : dw.waiterId = wid ∧ dw.generation = oldGen := ⟨hwid, hgen⟩
+  simp only [hcond, if_true] at hd
+  simpa using hd
+
+/-- Reparking requires the old generation's captured entries to be resolved or retired. -/
+theorem channel_repark_requires_old_generation_disposed
+    {s t : ChannelState} {wid : WaiterId} {gen : Generation}
+    (h : ChannelStep (.recheckAndRepark wid gen) s t) :
+    ∃ w ∈ s.waiters, w.id = wid ∧ (w.phase = .taken ∨ w.phase = .done) ∧
+      w.generation.val < gen.val ∧
+      (∀ n ∈ s.notices, ∀ dw ∈ n.captured, dw.waiterId = wid →
+        dw.generation = w.generation →
+          dw.resolution.isSome = true ∨ dw.retired = true) := by
+  cases h with
+  | recheckAndRepark _ _ _ found =>
+      rcases found with ⟨w, hw, hid, hph, hgen, hnext, hown, hdisp⟩
+      refine ⟨w, hw, hid, hph, hgen, ?_⟩
+      exact recheckDisposedBool_true hdisp
+
 /-- A notice resolves its captured entries individually, so a batch with a stopped strict owner
 and a live owner can record distinct outcomes; the whole-notice single outcome is refused. -/
 theorem channel_notice_requires_outstanding_allowed {s t : ChannelState} {nid : NoticeId}
@@ -11754,6 +11967,12 @@ theorem channel_notice_requires_outstanding_allowed {s t : ChannelState} {nid : 
       ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true := by
   cases h with
   | resolveNotice _ _ allowed _ => exact allowed
+
+/-- Terminal settlement requires an empty buffer. -/
+theorem channel_settle_close_requires_empty_buffer {s t : ChannelState}
+    (h : ChannelStep .settleClose s t) : s.buffer = [] := by
+  cases h with
+  | settleClose _ empty _ _ _ _ => exact empty
 
 /-- Terminal settlement requires no buffered payload or pending credit, no unresolved notice and
 no pending waiter. -/
@@ -11921,6 +12140,15 @@ theorem channel_cancel_retire_exact_entry {s t : ChannelState}
       dsimp only
       exact List.mem_map.mpr ⟨dw, hdw, by rw [if_pos ⟨hwid, hgen, hnone, hret⟩]⟩
 
+/-- Retiring a cancelled entry requires a cancellation of the same generation recorded on the
+waiter; a newer generation's cancellation cannot retire an older captured entry. -/
+theorem channel_cancel_retire_requires_same_generation_cancelled
+    {s t : ChannelState} {nid : NoticeId} {wid : WaiterId} {gen : Generation}
+    (h : ChannelStep (.cancelRetireEntry nid wid gen) s t) :
+    ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled ∧ w.generation = gen := by
+  cases h with
+  | cancelRetireEntry _ _ cancelled _ => exact cancelled
+
 /-- Cancelling a waiter changes only its phase; every notice capture is preserved with its
 resolution, retirement and cause unchanged. -/
 theorem channel_cancel_waiter_preserves_notice_captures {s t : ChannelState}
@@ -11938,6 +12166,15 @@ theorem channel_cancel_waiter_preserves_notice_captures {s t : ChannelState}
       refine ⟨rfl, ?_⟩
       intro n hn
       exact ⟨hn, fun dw hdw => ⟨dw, hdw, rfl, rfl, rfl, rfl, rfl⟩⟩
+
+/-- Registering a fresh consumer is admitted only while open, or while closing with a buffered
+payload still drainable. -/
+theorem channel_fresh_register_closing_requires_buffer
+    {s t : ChannelState} {wid : WaiterId} {owner : Option OwnerId} {gen : Generation}
+    (h : ChannelStep (.registerFreshConsumer wid owner gen) s t) :
+    s.phase = .open ∨ (s.phase = .closing ∧ s.buffer ≠ []) := by
+  cases h with
+  | registerFreshConsumer _ phaseAdmit _ _ => exact phaseAdmit
 
 /-- Fresh receive authority names a live preparing consumer on a non-stopped owner route. -/
 theorem channel_fresh_access_requires_live_preparing {s : ChannelState} {wid : WaiterId}
@@ -12173,6 +12410,46 @@ def channelSliceFreshReceiveOps : List ChannelOp :=
     .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 0),
     .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11), .settleClose ]
 
+/-- Cross-generation cancellation attack: waiter 1 drains the payload, waiter 0 reparking to
+generation 1 has an old-generation captured entry still unresolved, and a generation-1
+cancellation must not retire that generation-0 entry. -/
+def channelSliceStaleCancelRetireOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .recheckAndRepark (WaiterId.mk 0) (Generation.mk 1),
+    .cancelWaiter (WaiterId.mk 0),
+    .cancelRetireEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
+    .retireNotice (NoticeId.mk 10),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- Legal closing drain: the channel closes with a buffered payload, a fresh consumer registers
+while closing with data available, takes the payload under fresh authority, and close settles. -/
+def channelSliceClosingDrainOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .takeFreshPayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .settleClose ]
+
+/-- Closing drain missing the take: the fresh consumer stays preparing, so close cannot settle
+and the buffered payload remains. -/
+def channelSliceClosingDrainNoTakeOps : List ChannelOp :=
+  [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
+    .exitLock,
+    .closeChannel (NoticeId.mk 11), .deliverCloseNotice (NoticeId.mk 11),
+    .registerFreshConsumer (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .settleClose ]
+
 def channelRun? (s : ChannelState) : List ChannelOp → Option ChannelState
   | [] => some s
   | op :: rest =>
@@ -12405,7 +12682,7 @@ theorem capacity_one_channel_two_receivers_witness :
   have h12 : ChannelStep (.recheckAndRepark wS (Generation.mk 1)) s11 s12 := by
     refine ChannelStep.recheckAndRepark (by decide) (by decide) (by decide) ?_
     refine ⟨{ id := wS, owner := some oS, generation := Generation.mk 0, phase := .done,
-              policy := .strict }, ?_, rfl, ?_, ?_, ?_, ?_⟩
+              policy := .strict }, ?_, rfl, ?_, ?_, ?_, ?_, ?_⟩
     · let wPre : ChannelWaiter :=
         { id := wS, owner := some oS, generation := Generation.mk 0, phase := .taken,
           policy := .strict }
@@ -12415,6 +12692,7 @@ theorem capacity_one_channel_two_receivers_witness :
       simp only [s11, List.mem_map]
       exact ⟨wPre, hmem10, by simp [wPre, wS]⟩
     · right; rfl
+    · decide
     · decide
     · decide
     · decide
@@ -12503,6 +12781,10 @@ theorem channel_slice_mixed_cancel_retire_accepted :
     channelRun_sound hrun
   refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
 
+theorem channel_slice_stale_cancel_retire_rejected :
+    ¬ ChannelSliceAccepted channelSliceStaleCancelRetireOps :=
+  channel_run_none_rejects (by decide)
+
 theorem channel_fresh_receive_slice_accepted :
     ChannelSliceAccepted channelSliceFreshReceiveOps := by
   let s : ChannelState :=
@@ -12523,6 +12805,31 @@ theorem channel_fresh_receive_after_unparked_send_witness :
   have htr : ChannelTrace channelInitial channelSliceFreshReceiveOps s :=
     channelRun_sound hrun
   refine ⟨s, htr, by decide, by decide, by decide, by decide⟩
+
+theorem channel_closing_drain_slice_accepted :
+    ChannelSliceAccepted channelSliceClosingDrainOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceClosingDrainOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceClosingDrainOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceClosingDrainOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_closing_drain_witness :
+    ∃ s : ChannelState, ChannelTrace channelInitial channelSliceClosingDrainOps s ∧
+      s.phase = .closed ∧ s.closed = true ∧ s.buffer = [] ∧
+      s.deliveredPayloads = [(PayloadId.mk 1, WaiterId.mk 0)] ∧
+      s.consumedCredits = [CreditId.mk 1] := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceClosingDrainOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceClosingDrainOps = some s := by decide
+  have htr : ChannelTrace channelInitial channelSliceClosingDrainOps s :=
+    channelRun_sound hrun
+  refine ⟨s, htr, by decide, by decide, by decide, by decide, by decide⟩
+
+theorem channel_closing_drain_without_take_rejected :
+    ¬ ChannelSliceAccepted channelSliceClosingDrainNoTakeOps :=
+  channel_run_none_rejects (by decide)
 
 theorem channelTrace_reachable {s : ChannelState} {ops : List ChannelOp} {t : ChannelState}
     (h : ChannelTrace s ops t) (hs : ChannelReachable s) : ChannelReachable t := by
@@ -12888,6 +13195,10 @@ structure IoSeamState where
   /-- Child handle identities reserved for a future accepted completion; registering a reserved
   identity directly is refused and acceptance consumes the reservation. -/
   reservedChildren : List HandleId := []
+  /-- Child handle identities accepted atomically and awaiting exact registration or explicit
+  disposal; a second acceptance for a claimed child is refused and exact registration consumes
+  the claim. -/
+  claimedChildren : List HandleId := []
 deriving DecidableEq, Repr
 
 def ioSeamInitial : IoSeamState := {}
@@ -12897,7 +13208,8 @@ def ioSeamInitial : IoSeamState := {}
     decide (h1.id = h2.id ∧ h1 ≠ h2)
 
 @[expose] def IoSeamState.ChildFreshOrReserved (s : IoSeamState) (child : HandleId) : Prop :=
-  (∀ h ∈ s.handles, h.id ≠ child) ∨ child ∈ s.reservedChildren
+  child ∉ s.claimedChildren ∧
+    ((∀ h ∈ s.handles, h.id ≠ child) ∨ child ∈ s.reservedChildren)
 
 @[expose] def IoSeamState.handlePhaseAtGen (s : IoSeamState) (hid : HandleId)
     (gen : Generation) : Option IoPhase :=
@@ -13028,6 +13340,7 @@ inductive SeamEvent where
   | backendAcknowledged (key : RequestKey)
   | clockAdvanced (n : Nat)
   | childReserved (child : HandleId)
+  | childClaimDisposed (child : HandleId)
 deriving DecidableEq, Repr
 
 @[expose] def SeamEvent.isSubmitAccepted : SeamEvent → Bool
@@ -13063,14 +13376,31 @@ release; clock advance is an explicit event. -/
 inductive IoSeamStep : SeamEvent → IoSeamState → IoSeamState → Prop where
   | registerHandle {s : IoSeamState} {hid : HandleId} {gen : Generation}
       (fresh : ∀ h ∈ s.handles, h.id ≠ hid)
-      (notReserved : hid ∉ s.reservedChildren) :
+      (notReserved : hid ∉ s.reservedChildren)
+      (notClaimed : hid ∉ s.claimedChildren) :
       IoSeamStep (.handleRegistered hid gen) s
         { s with handles := s.handles ++
             [{ id := hid, generation := gen, phase := .open, isListener := false,
                isStream := false, bound := false }] }
+  | registerClaimedChild {s : IoSeamState} {hid : HandleId} {gen : Generation}
+      (claim : hid ∈ s.claimedChildren)
+      (fresh : ∀ h ∈ s.handles, h.id ≠ hid) :
+      IoSeamStep (.handleRegistered hid gen) s
+        { s with
+          handles := s.handles ++
+            [{ id := hid, generation := gen, phase := .open, isListener := false,
+               isStream := false, bound := false }]
+          claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ hid)) }
+  | disposeChildClaim {s : IoSeamState} {child : HandleId}
+      (claim : child ∈ s.claimedChildren) :
+      IoSeamStep (.childClaimDisposed child) s
+        { s with
+          claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ child))
+          reservedChildren := s.reservedChildren.filter (fun c => decide (c ≠ child)) }
   | reserveChild {s : IoSeamState} {child : HandleId}
       (fresh : ∀ h ∈ s.handles, h.id ≠ child)
-      (notReserved : child ∉ s.reservedChildren) :
+      (notReserved : child ∉ s.reservedChildren)
+      (notClaimed : child ∉ s.claimedChildren) :
       IoSeamStep (.childReserved child) s
         { s with reservedChildren := s.reservedChildren ++ [child] }
   | reuseHandle {s : IoSeamState} {hid : HandleId} {newGen : Generation}
@@ -13148,6 +13478,10 @@ inductive IoSeamStep : SeamEvent → IoSeamState → IoSeamState → Prop where
              | .acceptCompleted child =>
                  s.reservedChildren.filter (fun c => decide (c ≠ child))
              | _ => s.reservedChildren)
+          claimedChildren :=
+            (match kind with
+             | .acceptCompleted child => s.claimedChildren ++ [child]
+             | _ => s.claimedChildren)
           terminalEvents := s.terminalEvents ++ [(key, kind)] }
   | closeHandlePending {s : IoSeamState} {hid : HandleId} {gen : Generation}
       (openPhase : HandleOpenPhase s hid gen)
@@ -13360,7 +13694,7 @@ private theorem io_inv_preserve {s t : IoSeamState} (h : IoSeamInv s)
 private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSeamStep ev s t)
     (h : IoSeamInv s) : IoSeamInv t := by
   cases st with
-  | @registerHandle _ hid gen fresh notReserved =>
+  | @registerHandle _ hid gen fresh notReserved notClaimed =>
       refine io_inv_preserve_nodup h rfl rfl ?_
       have hmap : (({ s with handles := s.handles ++
           [{ id := hid, generation := gen, phase := .open, isListener := false,
@@ -13371,7 +13705,22 @@ private theorem ioSeam_step_inv {ev : SeamEvent} {s t : IoSeamState} (st : IoSea
         intro hm
         rcases List.mem_map.mp hm with ⟨hh, hhMem, hhid⟩
         exact fresh hh hhMem hhid)
-  | reserveChild fresh notReserved => exact io_inv_preserve h rfl rfl rfl
+  | @registerClaimedChild _ hid gen claim fresh =>
+      refine io_inv_preserve_nodup h rfl rfl ?_
+      have hmap : (({ s with
+          handles := s.handles ++
+            [{ id := hid, generation := gen, phase := .open, isListener := false,
+               isStream := false, bound := false }]
+          claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ hid)) }
+          : IoSeamState).handles.map IoHandleEntry.id) =
+            s.handles.map IoHandleEntry.id ++ [hid] := by simp
+      rw [hmap]
+      exact io_nodup_append_single h.handles_id_unique (by
+        intro hm
+        rcases List.mem_map.mp hm with ⟨hh, hhMem, hhid⟩
+        exact fresh hh hhMem hhid)
+  | disposeChildClaim claim => exact io_inv_preserve h rfl rfl rfl
+  | reserveChild fresh notReserved notClaimed => exact io_inv_preserve h rfl rfl rfl
   | @reuseHandle _ hid _newGen present =>
       refine io_inv_preserve h rfl rfl ?_
       apply map_handles_id_of_id_preserving
@@ -13727,13 +14076,21 @@ private theorem ioSeam_closed_step_inv {ev : SeamEvent} {s t : IoSeamState}
   have hbase := ioSeam_step_inv st h.seam
   refine ⟨hbase, ?_⟩
   cases st with
-  | registerHandle fresh notReserved =>
+  | registerHandle fresh notReserved notClaimed =>
       intro hh hmem hclosed
       simp only [List.mem_append, List.mem_singleton] at hmem
       rcases hmem with hmem | rfl
       · exact h.closed_no_live hh hmem hclosed
       · cases hclosed
-  | reserveChild fresh notReserved =>
+  | registerClaimedChild claim fresh =>
+      intro hh hmem hclosed
+      simp only [List.mem_append, List.mem_singleton] at hmem
+      rcases hmem with hmem | rfl
+      · exact h.closed_no_live hh hmem hclosed
+      · cases hclosed
+  | disposeChildClaim claim =>
+      intro hh hmem hclosed; exact h.closed_no_live hh hmem hclosed
+  | reserveChild fresh notReserved notClaimed =>
       intro hh hmem hclosed; exact h.closed_no_live hh hmem hclosed
   | @reuseHandle s0 hid newGen present =>
       intro hh hmem hclosed
@@ -14090,8 +14447,10 @@ theorem io_clock_advances_only_by_event {ev : SeamEvent} {s t : IoSeamState}
     t.clock = s.clock ∨ ∃ n, ev = .clockAdvanced n ∧ t.clock = s.clock + n := by
   cases h with
   | advanceClock s n => exact Or.inr ⟨n, rfl, rfl⟩
-  | registerHandle fresh notReserved => exact Or.inl rfl
-  | reserveChild fresh notReserved => exact Or.inl rfl
+  | registerHandle fresh notReserved notClaimed => exact Or.inl rfl
+  | registerClaimedChild claim fresh => exact Or.inl rfl
+  | disposeChildClaim claim => exact Or.inl rfl
+  | reserveChild fresh notReserved notClaimed => exact Or.inl rfl
   | reuseHandle present => exact Or.inl rfl
   | registerReadiness openHandle fresh => exact Or.inl rfl
   | cancelReadiness active => exact Or.inl rfl
@@ -14854,7 +15213,7 @@ theorem io_two_token_cancel_close_witness :
         if h.id = hid ∧ h.generation = Generation.mk 0 then { h with phase := .closed }
           else h) }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k1 8) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k1) (bound := 8) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.submitted k2 8) s2 s3 :=
@@ -14912,7 +15271,7 @@ theorem io_readiness_interest_witness :
   let s3 : IoSeamState :=
     { s2 with readinessObservations := s2.readinessObservations + 1 }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.readinessRegistered hid (Generation.mk 0) (TokenId.mk 1)) s1 s2 :=
     IoSeamStep.registerReadiness (s := s1) (key := key) (by decide) (by decide)
   have h3 : IoSeamStep (.readinessObserved hid (Generation.mk 0) (TokenId.mk 1)) s2 s3 :=
@@ -14954,7 +15313,7 @@ theorem io_bounded_read_eof_and_would_block_witness :
     { (s2.setRequestTerminal k (.readCompleted 0 true) true) with
       terminalEvents := s2.terminalEvents ++ [(k, .readCompleted 0 true)] }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k 4) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k) (bound := 4) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.terminal k (.readCompleted 0 true)) s2 s3 :=
@@ -15089,7 +15448,7 @@ theorem io_logical_cancel_retire_witness :
   let s6 : IoSeamState := s5.setBufferReleased k
   let s7 : IoSeamState := s6.setBackendRetired k
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.submitted k 4) s1 s2 :=
     IoSeamStep.submit (s := s1) (key := k) (bound := 4) (by decide) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.cancelRequested k) s2 s3 :=
@@ -15152,7 +15511,7 @@ theorem io_handle_reuse_generation_witness :
         [{ key := kNew, bound := 4, status := .pending, bufferReleased := false,
            backendRetired := false }] }
   have h1 : IoSeamStep (.handleRegistered hid (Generation.mk 0)) s0 s1 :=
-    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide)
+    IoSeamStep.registerHandle (s := s0) (hid := hid) (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.handleClosed hid (Generation.mk 0)) s1 s2 :=
     IoSeamStep.closeHandleEmpty (s := s1) (hid := hid) (gen := Generation.mk 0)
       (by decide) (by decide) (by decide)
@@ -15214,10 +15573,319 @@ theorem io_accept_completed_listener_self_refused {s t : IoSeamState}
     ¬ IoSeamStep (.terminal key (.acceptCompleted child)) s t := by
   intro h
   have hok := io_accept_completed_requires_fresh_or_reserved h
-  rcases hok with hall | hmem
+  rcases hok with ⟨_, hall | hmem⟩
   · rcases present with ⟨hh, hhMem, hhid⟩
     exact hall hh hhMem hhid
   · exact notReserved hmem
+
+theorem io_accept_completed_claims_child {s t : IoSeamState} {key : RequestKey}
+    {child : HandleId} (h : IoSeamStep (.terminal key (.acceptCompleted child)) s t) :
+    s.ChildFreshOrReserved child ∧ child ∈ t.claimedChildren ∧ child ∉ t.reservedChildren := by
+  cases h with
+  | complete _ _ _ _ _ _ childOk =>
+      refine ⟨childOk child rfl, by simp, ?_⟩
+      intro hmem
+      simp only [List.mem_filter, decide_eq_true_eq] at hmem
+      exact hmem.2 rfl
+
+theorem io_accept_completed_claimed_child_refused {s t : IoSeamState} {key : RequestKey}
+    {child : HandleId} (hclaim : child ∈ s.claimedChildren) :
+    ¬ IoSeamStep (.terminal key (.acceptCompleted child)) s t := by
+  intro h
+  rcases (io_accept_completed_claims_child h).1 with ⟨hnot, _⟩
+  exact hnot hclaim
+
+theorem io_register_claimed_child_consumes_claim {s t : IoSeamState} {hid : HandleId}
+    {gen : Generation} (h : IoSeamStep (.handleRegistered hid gen) s t)
+    (hclaim : hid ∈ s.claimedChildren) :
+    hid ∉ t.claimedChildren ∧ ∃ hh ∈ t.handles,
+      hh.id = hid ∧ hh.phase = .open ∧ hh.generation = gen := by
+  cases h with
+  | registerHandle fresh notReserved notClaimed =>
+      exact absurd hclaim notClaimed
+  | registerClaimedChild claim fresh =>
+      refine ⟨?_, ?_⟩
+      · intro hmem
+        simp only [List.mem_filter, decide_eq_true_eq] at hmem
+        exact hmem.2 rfl
+      · refine ⟨{ id := hid, generation := gen, phase := .open, isListener := false,
+                   isStream := false, bound := false }, ?_, rfl, rfl, rfl⟩
+        simp
+
+theorem io_register_reserved_child_refused {s t : IoSeamState} {hid : HandleId}
+    {gen : Generation} (hres : hid ∈ s.reservedChildren)
+    (hnotclaim : hid ∉ s.claimedChildren) :
+    ¬ IoSeamStep (.handleRegistered hid gen) s t := by
+  intro h
+  cases h with
+  | registerHandle fresh notReserved notClaimed => exact notReserved hres
+  | registerClaimedChild claim fresh => exact hnotclaim claim
+
+theorem io_unrelated_registration_preserves_claimed_child {s t : IoSeamState}
+    {hid : HandleId} {gen : Generation} {c : HandleId}
+    (h : IoSeamStep (.handleRegistered hid gen) s t) (hne : hid ≠ c)
+    (hc : c ∈ s.claimedChildren) : c ∈ t.claimedChildren := by
+  cases h with
+  | registerHandle fresh notReserved notClaimed => exact hc
+  | registerClaimedChild claim fresh =>
+      simp only [List.mem_filter, decide_eq_true_eq]
+      exact ⟨hc, fun hcEq => hne hcEq.symm⟩
+
+theorem io_dispose_claim_releases_child {s t : IoSeamState} {child : HandleId}
+    (h : IoSeamStep (.childClaimDisposed child) s t) (hc : child ∈ s.claimedChildren) :
+    child ∉ t.claimedChildren ∧ child ∉ t.reservedChildren := by
+  cases h with
+  | disposeChildClaim claim =>
+      have hnot : ∀ (l : List HandleId), child ∉ l.filter (fun c => decide (c ≠ child)) := by
+        intro l hmem
+        simp only [List.mem_filter, decide_eq_true_eq] at hmem
+        exact hmem.2 rfl
+      exact ⟨hnot _, hnot _⟩
+
+theorem io_two_distinct_accept_children_witness :
+    ∃ (listenerHid child1 child2 : HandleId) (key1 key2 : RequestKey)
+      (s0 s1 s2 s3 s4 s5 : IoSeamState),
+      IoSeamReachable s5 ∧ child1 ≠ child2 ∧
+        s0.requestStatusOf key1 = some .pending ∧
+        s0.requestStatusOf key2 = some .pending ∧
+        IoSeamStep (.terminal key1 (.acceptCompleted child1)) s0 s1 ∧
+        IoSeamStep (.terminal key2 (.acceptCompleted child2)) s1 s2 ∧
+        child1 ∈ s2.claimedChildren ∧ child2 ∈ s2.claimedChildren ∧
+        IoSeamStep (.handleRegistered child1 (Generation.mk 0)) s2 s3 ∧
+        IoSeamStep (.handleRegistered child2 (Generation.mk 0)) s3 s4 ∧
+        s5 = s4 ∧
+        child1 ∉ s4.claimedChildren ∧ child2 ∉ s4.claimedChildren ∧
+        HandleOpen s4 child1 (Generation.mk 0) ∧
+        HandleOpen s4 child2 (Generation.mk 0) := by
+  let listenerHid : HandleId := HandleId.mk 20
+  let child1 : HandleId := HandleId.mk 21
+  let child2 : HandleId := HandleId.mk 22
+  let gen : Generation := Generation.mk 0
+  let key1 : RequestKey :=
+    { handleId := listenerHid, generation := gen, requestId := RequestId.mk 1,
+      tokenId := TokenId.mk 0 }
+  let key2 : RequestKey :=
+    { handleId := listenerHid, generation := gen, requestId := RequestId.mk 2,
+      tokenId := TokenId.mk 1 }
+  let sReg : IoSeamState :=
+    { ioSeamInitial with handles :=
+        [{ id := listenerHid, generation := gen, phase := .open, isListener := false,
+           isStream := false, bound := false }] }
+  let sSub1 : IoSeamState :=
+    { sReg with requests := sReg.requests ++
+        [{ key := key1, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let s0 : IoSeamState :=
+    { sSub1 with requests := sSub1.requests ++
+        [{ key := key2, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let s1 : IoSeamState :=
+    { (s0.setRequestTerminal key1 (.acceptCompleted child1) true) with
+      reservedChildren := s0.reservedChildren.filter (fun c => decide (c ≠ child1))
+      claimedChildren := s0.claimedChildren ++ [child1]
+      terminalEvents := s0.terminalEvents ++ [(key1, .acceptCompleted child1)] }
+  let s2 : IoSeamState :=
+    { (s1.setRequestTerminal key2 (.acceptCompleted child2) true) with
+      reservedChildren := s1.reservedChildren.filter (fun c => decide (c ≠ child2))
+      claimedChildren := s1.claimedChildren ++ [child2]
+      terminalEvents := s1.terminalEvents ++ [(key2, .acceptCompleted child2)] }
+  let s3 : IoSeamState :=
+    { s2 with
+      handles := s2.handles ++
+        [{ id := child1, generation := gen, phase := .open, isListener := false,
+           isStream := false, bound := false }]
+      claimedChildren := s2.claimedChildren.filter (fun c => decide (c ≠ child1)) }
+  let s4 : IoSeamState :=
+    { s3 with
+      handles := s3.handles ++
+        [{ id := child2, generation := gen, phase := .open, isListener := false,
+           isStream := false, bound := false }]
+      claimedChildren := s3.claimedChildren.filter (fun c => decide (c ≠ child2)) }
+  let s5 := s4
+  have hReg : IoSeamStep (.handleRegistered listenerHid gen) ioSeamInitial sReg :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid) (gen := gen)
+      (by decide) (by decide) (by decide)
+  have hSub1 : IoSeamStep (.submittedTyped key1 .listenerAccept 1) sReg sSub1 :=
+    IoSeamStep.submitTyped (s := sReg) (key := key1) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hSub2 : IoSeamStep (.submittedTyped key2 .listenerAccept 1) sSub1 s0 :=
+    IoSeamStep.submitTyped (s := sSub1) (key := key2) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hr0 : IoSeamReachable s0 :=
+    IoSeamReachable.step (ev := .submittedTyped key2 .listenerAccept 1)
+      (IoSeamReachable.step (ev := .submittedTyped key1 .listenerAccept 1)
+        (IoSeamReachable.step (ev := .handleRegistered listenerHid gen)
+          IoSeamReachable.init hReg) hSub1) hSub2
+  have hComplete1 : IoSeamStep (.terminal key1 (.acceptCompleted child1)) s0 s1 :=
+    IoSeamStep.complete (s := s0) key1 (.acceptCompleted child1)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        injection hc with hcEq
+        subst hcEq
+        exact ⟨by decide, Or.inl (by decide)⟩)
+  have hComplete2 : IoSeamStep (.terminal key2 (.acceptCompleted child2)) s1 s2 :=
+    IoSeamStep.complete (s := s1) key2 (.acceptCompleted child2)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        injection hc with hcEq
+        subst hcEq
+        exact ⟨by decide, Or.inl (by decide)⟩)
+  have hChild1 : IoSeamStep (.handleRegistered child1 gen) s2 s3 :=
+    IoSeamStep.registerClaimedChild (s := s2) (hid := child1) (gen := gen)
+      (by decide) (by decide)
+  have hChild2 : IoSeamStep (.handleRegistered child2 gen) s3 s4 :=
+    IoSeamStep.registerClaimedChild (s := s3) (hid := child2) (gen := gen)
+      (by decide) (by decide)
+  have hr5 : IoSeamReachable s5 :=
+    IoSeamReachable.step (ev := .handleRegistered child2 gen)
+      (IoSeamReachable.step (ev := .handleRegistered child1 gen)
+        (IoSeamReachable.step (ev := .terminal key2 (.acceptCompleted child2))
+          (IoSeamReachable.step (ev := .terminal key1 (.acceptCompleted child1))
+            hr0 hComplete1) hComplete2) hChild1) hChild2
+  refine ⟨listenerHid, child1, child2, key1, key2, s0, s1, s2, s3, s4, s5,
+    hr5, by decide, ?_, ?_, hComplete1, hComplete2, ?_, ?_, hChild1, hChild2, rfl, ?_, ?_,
+    ?_, ?_⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · exact ⟨{ id := child1, generation := gen, phase := .open, isListener := false,
+             isStream := false, bound := false }, by simp [s4, s3, s2, s1, s0], rfl, rfl, rfl⟩
+  · exact ⟨{ id := child2, generation := gen, phase := .open, isListener := false,
+             isStream := false, bound := false }, by simp [s4, s3, s2, s1, s0], rfl, rfl, rfl⟩
+
+theorem io_duplicate_accept_child_rejected_witness :
+    ∃ (listenerHid child : HandleId) (key1 key2 : RequestKey) (s t : IoSeamState),
+      IoSeamReachable t ∧ child ∈ t.claimedChildren ∧
+        IoSeamStep (.terminal key1 (.acceptCompleted child)) s t ∧
+        ¬ ∃ u, IoSeamStep (.terminal key2 (.acceptCompleted child)) t u := by
+  let listenerHid : HandleId := HandleId.mk 20
+  let child : HandleId := HandleId.mk 21
+  let key1 : RequestKey :=
+    { handleId := listenerHid, generation := Generation.mk 0, requestId := RequestId.mk 1,
+      tokenId := TokenId.mk 0 }
+  let key2 : RequestKey :=
+    { handleId := listenerHid, generation := Generation.mk 0, requestId := RequestId.mk 2,
+      tokenId := TokenId.mk 1 }
+  let sReg : IoSeamState :=
+    { ioSeamInitial with handles :=
+        [{ id := listenerHid, generation := Generation.mk 0, phase := .open,
+           isListener := false, isStream := false, bound := false }] }
+  let sSub1 : IoSeamState :=
+    { sReg with requests := sReg.requests ++
+        [{ key := key1, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let s : IoSeamState :=
+    { sSub1 with requests := sSub1.requests ++
+        [{ key := key2, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let t : IoSeamState :=
+    { (s.setRequestTerminal key1 (.acceptCompleted child) true) with
+      reservedChildren := s.reservedChildren.filter (fun c => decide (c ≠ child))
+      claimedChildren := s.claimedChildren ++ [child]
+      terminalEvents := s.terminalEvents ++ [(key1, .acceptCompleted child)] }
+  have hReg : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0))
+      ioSeamInitial sReg :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
+  have hSub1 : IoSeamStep (.submittedTyped key1 .listenerAccept 1) sReg sSub1 :=
+    IoSeamStep.submitTyped (s := sReg) (key := key1) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hSub2 : IoSeamStep (.submittedTyped key2 .listenerAccept 1) sSub1 s :=
+    IoSeamStep.submitTyped (s := sSub1) (key := key2) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hrS : IoSeamReachable s :=
+    IoSeamReachable.step (ev := .submittedTyped key2 .listenerAccept 1)
+      (IoSeamReachable.step (ev := .submittedTyped key1 .listenerAccept 1)
+        (IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0))
+          IoSeamReachable.init hReg) hSub1) hSub2
+  have hAccept : IoSeamStep (.terminal key1 (.acceptCompleted child)) s t :=
+    IoSeamStep.complete (s := s) key1 (.acceptCompleted child)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        injection hc with hcEq
+        subst hcEq
+        exact ⟨by decide, Or.inl (by decide)⟩)
+  have hrT : IoSeamReachable t :=
+    IoSeamReachable.step (ev := .terminal key1 (.acceptCompleted child)) hrS hAccept
+  have hclaim : child ∈ t.claimedChildren := by decide
+  refine ⟨listenerHid, child, key1, key2, s, t, hrT, hclaim, hAccept, ?_⟩
+  intro hdup
+  rcases hdup with ⟨u, step⟩
+  exact io_accept_completed_claimed_child_refused (s := t) (t := u) (key := key2)
+    hclaim step
+
+theorem io_reserved_child_direct_register_refused_witness :
+    ∃ (child : HandleId) (s : IoSeamState),
+      IoSeamReachable s ∧ child ∈ s.reservedChildren ∧ child ∉ s.claimedChildren ∧
+        ∀ gen t, ¬ IoSeamStep (.handleRegistered child gen) s t := by
+  let child : HandleId := HandleId.mk 21
+  let s : IoSeamState := { ioSeamInitial with reservedChildren := [child] }
+  have hreserve : IoSeamStep (.childReserved child) ioSeamInitial s :=
+    IoSeamStep.reserveChild (s := ioSeamInitial) (child := child)
+      (by decide) (by decide) (by decide)
+  have hr : IoSeamReachable s :=
+    IoSeamReachable.step (ev := .childReserved child) IoSeamReachable.init hreserve
+  refine ⟨child, s, hr, by decide, by decide, ?_⟩
+  intro gen t h
+  exact io_register_reserved_child_refused (s := s) (t := t) (hid := child) (gen := gen)
+    (by decide) (by decide) h
+
+theorem io_claim_disposal_witness :
+    ∃ (child : HandleId) (s t : IoSeamState),
+      IoSeamReachable s ∧ child ∈ s.claimedChildren ∧
+        IoSeamStep (.childClaimDisposed child) s t ∧ child ∉ t.claimedChildren := by
+  let listenerHid : HandleId := HandleId.mk 20
+  let child : HandleId := HandleId.mk 21
+  let key : RequestKey :=
+    { handleId := listenerHid, generation := Generation.mk 0, requestId := RequestId.mk 1,
+      tokenId := TokenId.mk 0 }
+  let sReg : IoSeamState :=
+    { ioSeamInitial with handles :=
+        [{ id := listenerHid, generation := Generation.mk 0, phase := .open,
+           isListener := false, isStream := false, bound := false }] }
+  let sPending : IoSeamState :=
+    { sReg with requests := sReg.requests ++
+        [{ key := key, bound := 1, kind := .listenerAccept, status := .pending,
+           bufferReleased := false, backendRetired := false, physicalAck := false }] }
+  let s : IoSeamState :=
+    { (sPending.setRequestTerminal key (.acceptCompleted child) true) with
+      reservedChildren := sPending.reservedChildren.filter (fun c => decide (c ≠ child))
+      claimedChildren := sPending.claimedChildren ++ [child]
+      terminalEvents := sPending.terminalEvents ++ [(key, .acceptCompleted child)] }
+  let t : IoSeamState :=
+    { s with
+      claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ child))
+      reservedChildren := s.reservedChildren.filter (fun c => decide (c ≠ child)) }
+  have hReg : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0))
+      ioSeamInitial sReg :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
+  have hSub : IoSeamStep (.submittedTyped key .listenerAccept 1) sReg sPending :=
+    IoSeamStep.submitTyped (s := sReg) (key := key) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hrP : IoSeamReachable sPending :=
+    IoSeamReachable.step (ev := .submittedTyped key .listenerAccept 1)
+      (IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0))
+        IoSeamReachable.init hReg) hSub
+  have hAccept : IoSeamStep (.terminal key (.acceptCompleted child)) sPending s :=
+    IoSeamStep.complete (s := sPending) key (.acceptCompleted child)
+      (by decide) (by decide) (by decide) (by decide) (by
+        intro c hc
+        injection hc with hcEq
+        subst hcEq
+        exact ⟨by decide, Or.inl (by decide)⟩)
+  have hrS : IoSeamReachable s :=
+    IoSeamReachable.step (ev := .terminal key (.acceptCompleted child)) hrP hAccept
+  have hDispose : IoSeamStep (.childClaimDisposed child) s t :=
+    IoSeamStep.disposeChildClaim (s := s) (child := child) (by decide)
+  refine ⟨child, s, t, hrS, by decide, hDispose, ?_⟩
+  intro hmem
+  change child ∈ s.claimedChildren.filter (fun c => decide (c ≠ child)) at hmem
+  simp only [List.mem_filter, decide_eq_true_eq] at hmem
+  exact hmem.2 rfl
 
 theorem io_accept_reserved_child_witness :
     ∃ (s t : IoSeamState) (key : RequestKey) (child : HandleId),
@@ -15241,12 +15909,13 @@ theorem io_accept_reserved_child_witness :
   let s4 : IoSeamState :=
     { (s3.setRequestTerminal key (.acceptCompleted child) true) with
       reservedChildren := s3.reservedChildren.filter (fun c => decide (c ≠ child))
+      claimedChildren := s3.claimedChildren ++ [child]
       terminalEvents := s3.terminalEvents ++ [(key, .acceptCompleted child)] }
   have h1 : IoSeamStep (.childReserved child) s0 s1 :=
-    IoSeamStep.reserveChild (s := s0) (child := child) (by decide) (by decide)
+    IoSeamStep.reserveChild (s := s0) (child := child) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0)) s1 s2 :=
     IoSeamStep.registerHandle (s := s1) (hid := listenerHid)
-      (gen := Generation.mk 0) (by decide) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have h3 : IoSeamStep (.submittedTyped key .listenerAccept 1) s2 s3 :=
     IoSeamStep.submitTyped (s := s2) (key := key) (kind := .listenerAccept)
       (bound := 1) (by decide) (by decide) (by decide) (by decide)
@@ -15255,8 +15924,7 @@ theorem io_accept_reserved_child_witness :
       (by decide) (by decide) (by decide) (by decide) (by
         intro c hc
         cases hc
-        right
-        decide)
+        exact ⟨by decide, Or.inr (by decide)⟩)
   have hr1 : IoSeamReachable s1 :=
     IoSeamReachable.step (ev := .childReserved child) IoSeamReachable.init h1
   have hr2 : IoSeamReachable s2 :=
@@ -15542,7 +16210,7 @@ theorem io_reachable_positive_sample :
       ioReachableSample.terminalEvents.map Prod.fst = [ioKey1] := by
   have h1 : IoSeamStep (.handleRegistered ioSampleHandle ioSampleGen) ioSeamInitial ioS1 :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
-      (gen := ioSampleGen) (by decide) (by decide)
+      (gen := ioSampleGen) (by decide) (by decide) (by decide)
   have h2 : IoSeamStep (.readinessRegistered ioSampleHandle ioSampleGen ioSampleTok) ioS1 ioS2 :=
     IoSeamStep.registerReadiness (s := ioS1) (key := ioKey1) (by decide) (by decide)
   have h3 : IoSeamStep (.readinessObserved ioSampleHandle ioSampleGen ioSampleTok) ioS2 ioS3 :=
@@ -15743,7 +16411,8 @@ def referenceSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat where
   listenerBind := fun _ st l hid =>
     if decide (HandleId.mk l = hid) &&
         !(st.handles.any (fun hh => decide (hh.id = hid))) &&
-        !(st.reservedChildren.any (fun c => decide (c = hid))) then
+        !(st.reservedChildren.any (fun c => decide (c = hid))) &&
+        !(st.claimedChildren.any (fun c => decide (c = hid))) then
       { state := refBindState st hid,
         event := .handleRegistered hid (Generation.mk 0), admitted := true }
     else refRefuseFor st (.handle hid) (decide (HandleId.mk l = hid))
@@ -15917,6 +16586,15 @@ private theorem findOpen_some_props {st : IoSeamState} {hid : HandleId}
 private theorem no_reserved_of_notAny {st : IoSeamState} {hid : HandleId}
     (h : (!(st.reservedChildren.any (fun c => decide (c = hid)))) = true) :
     hid ∉ st.reservedChildren := by
+  intro hmem
+  have hfalse := not_any_false h hid hmem
+  have htrue : decide (hid = hid) = true := by simp
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem no_claimed_of_notAny {st : IoSeamState} {hid : HandleId}
+    (h : (!(st.claimedChildren.any (fun c => decide (c = hid)))) = true) :
+    hid ∉ st.claimedChildren := by
   intro hmem
   have hfalse := not_any_false h hid hmem
   have htrue : decide (hid = hid) = true := by simp
@@ -16109,12 +16787,13 @@ private theorem refSeam_listenerBind_agrees (st : IoSeamState) (l : Nat)
   split
   · rename_i hcond
     simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
-    rcases hcond with ⟨⟨halias, hnoHandleAny⟩, hnoReservedAny⟩
+    rcases hcond with ⟨⟨⟨halias, hnoHandleAny⟩, hnoReservedAny⟩, hnoClaimedAny⟩
     have hfresh := no_handle_of_notAny hnoHandleAny
     have hnotReserved := no_reserved_of_notAny hnoReservedAny
+    have hnotClaimed := no_claimed_of_notAny hnoClaimedAny
     exact outcomeAgrees_accept
       (IoSeamStep.registerHandle (s := st) (hid := hid) (gen := Generation.mk 0)
-        hfresh hnotReserved)
+        hfresh hnotReserved hnotClaimed)
       ⟨Generation.mk 0, rfl, halias⟩
   · exact outcomeAgrees_refuseFor (by decide) (by intro hh; cases hh) _
 
@@ -16373,7 +17052,7 @@ theorem referenceSeam_accepts_each_method :
   have hOpen : IoSeamReachable sOpen :=
     IoSeamReachable.step (ev := .handleRegistered hid gen) IoSeamReachable.init
       (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := hid) (gen := gen)
-        (by decide) (by decide))
+        (by decide) (by decide) (by decide))
   have hReg : IoSeamReachable sReg :=
     IoSeamReachable.step (ev := .readinessRegistered hid gen tok) hOpen
       (IoSeamStep.registerReadiness (s := sOpen) (key := ioKey1) (by decide) (by decide))
@@ -16393,7 +17072,7 @@ theorem referenceSeam_accepts_each_method :
     IoSeamReachable.step (ev := .handleRegistered (HandleId.mk 9) (Generation.mk 0))
       IoSeamReachable.init
       (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
-        (gen := Generation.mk 0) (by decide) (by decide))
+        (gen := Generation.mk 0) (by decide) (by decide) (by decide))
   have hAccept : IoSeamReachable sAccept :=
     IoSeamReachable.step (ev := .submittedTyped ioKey1 .listenerAccept 1) hOpen
       (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
@@ -16432,7 +17111,7 @@ theorem referenceSeam_accepts_each_method :
     exact IoSeamStep.wakeCrossThread ioSeamInitial
   · refine ⟨ioSeamInitial, IoSeamReachable.init, rfl, rfl, ?_⟩
     exact IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
-      (gen := Generation.mk 0) (by decide) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
     exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
       (bound := 1) (by decide) (by decide) (by decide) (by decide)
@@ -16453,7 +17132,7 @@ private theorem ioSampleReachable : IoSeamReachable ioS1 :=
   IoSeamReachable.step (ev := .handleRegistered ioSampleHandle ioSampleGen)
     IoSeamReachable.init
     (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
-      (gen := ioSampleGen) (by decide) (by decide))
+      (gen := ioSampleGen) (by decide) (by decide) (by decide))
 
 private theorem ioS2Reachable : IoSeamReachable ioS2 :=
   IoSeamReachable.step (ev := .readinessRegistered ioSampleHandle ioSampleGen ioSampleTok)
@@ -16995,12 +17674,14 @@ theorem reference_listener_accept_child_path :
   let sAccepted : IoSeamState :=
     { (sAccept.setRequestTerminal key (.acceptCompleted childHid) true) with
       reservedChildren := sAccept.reservedChildren.filter (fun c => decide (c ≠ childHid))
+      claimedChildren := sAccept.claimedChildren ++ [childHid]
       terminalEvents := sAccept.terminalEvents ++ [(key, .acceptCompleted childHid)] }
   let sChild : IoSeamState :=
     { sAccepted with
       handles := sAccepted.handles ++
         [{ id := childHid, generation := Generation.mk 0, phase := .open,
-           isListener := false, isStream := false, bound := false }] }
+           isListener := false, isStream := false, bound := false }]
+      claimedChildren := sAccepted.claimedChildren.filter (fun c => decide (c ≠ childHid)) }
   have hBindOut : referenceSeam.listenerBind 0 ioSeamInitial 20 listenerHid =
       { state := refBindState ioSeamInitial listenerHid,
         event := .handleRegistered listenerHid (Generation.mk 0), admitted := true } := by
@@ -17018,7 +17699,7 @@ theorem reference_listener_accept_child_path :
   have hBindStep : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0))
       ioSeamInitial sBind :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid)
-      (gen := Generation.mk 0) (by decide) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have hBindReach : IoSeamReachable sBind :=
     IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0))
       IoSeamReachable.init hBindStep
@@ -17033,18 +17714,21 @@ theorem reference_listener_accept_child_path :
       (by decide) (by decide) (by decide) (by decide) (by
         intro c hc
         cases hc
-        left
-        intro h hmem hhid
-        rw [hsAccept, hsBind] at hmem
-        simp [refSubmitState, refBindState, ioSeamInitial] at hmem
-        subst hmem
-        exact absurd hhid (by decide))
+        refine ⟨?_, Or.inl ?_⟩
+        · intro hm
+          rw [hsAccept, hsBind] at hm
+          simp [refSubmitState, refBindState, ioSeamInitial] at hm
+        · intro h hmem hhid
+          rw [hsAccept, hsBind] at hmem
+          simp [refSubmitState, refBindState, ioSeamInitial] at hmem
+          subst hmem
+          exact absurd hhid (by decide))
   have hAcceptedReach : IoSeamReachable sAccepted :=
     IoSeamReachable.step (ev := .terminal key (.acceptCompleted childHid))
       hAcceptReach hComplete
   have hChildStep : IoSeamStep (.handleRegistered childHid (Generation.mk 0))
       sAccepted sChild :=
-    IoSeamStep.registerHandle (s := sAccepted) (hid := childHid)
+    IoSeamStep.registerClaimedChild (s := sAccepted) (hid := childHid)
       (gen := Generation.mk 0) (by decide) (by decide)
   have hChildReach : IoSeamReachable sChild :=
     IoSeamReachable.step (ev := .handleRegistered childHid (Generation.mk 0))
@@ -17091,7 +17775,7 @@ theorem reference_stream_connect_completed_path :
   have hReg : IoSeamStep (.handleRegistered streamHid (Generation.mk 0))
       ioSeamInitial sH :=
     IoSeamStep.registerHandle (s := ioSeamInitial) (hid := streamHid)
-      (gen := Generation.mk 0) (by decide) (by decide)
+      (gen := Generation.mk 0) (by decide) (by decide) (by decide)
   have hrH : IoSeamReachable sH :=
     IoSeamReachable.step (ev := .handleRegistered streamHid (Generation.mk 0))
       IoSeamReachable.init hReg
@@ -17932,6 +18616,13 @@ def ConcreteCall.signature (c : ConcreteCall) : CallSignature :=
   { id := c.id, op := c.op, actor := c.actor, recipient := c.recipient, args := c.args,
     result := c.result, effects := c.effects, transfers := c.transfers, validInput := c.validInput }
 
+/-- Explicit commit point: the committed time when the call commits early, otherwise its return
+time. Close/submit admission cutoff and commit-exact linearization use this point. -/
+@[expose] def ConcreteCall.commitPoint (c : ConcreteCall) : Nat :=
+  match c.committedAt with
+  | some t => t
+  | none => c.returnedAt
+
 structure ConcreteCompletion where
   callId : CallId
   key : RequestId
@@ -17990,6 +18681,9 @@ structure HistoryState where
   committed : List PayloadId := []
   owners : List (PayloadId × OwnerId) := []
   pendingCredits : List CreditId := []
+  /-- Credits created by an authorized submit and bound to its request key:
+      (creditId, owner, requestId). -/
+  requestCredits : List (CreditId × OwnerId × RequestId) := []
   consumedCredits : List CreditId := []
   submittedKeys : List RequestId := []
   completedKeys : List RequestId := []
@@ -18140,9 +18834,10 @@ theorem queueOf_setQueue_own (s : HistoryState) (owner : OwnerId) (q : List Payl
       simp [h, hsome]
 
 /-- State- and input-justified refusal: `.invalid` requires out-of-domain input, `.closed`
-requires closed admission on a closed-capable operation, `.wouldBlock` requires the taken payload
-not at the queue head, `.backpressure` requires a full buffer on a send, and failure classes
-require recorded failure evidence. -/
+requires closed admission, with a closed `.take` refusal additionally requiring the receiver's
+queue to be empty (sealed admission refuses even a buffered take), `.wouldBlock` requires the
+taken payload not at the queue head, `.backpressure` requires a full buffer on a send, and
+failure classes require recorded failure evidence. -/
 @[expose] def historyRefusalJustified (s : HistoryState) (a : AbstractCall)
     (r : RefusalClass) : Prop :=
   match r with
@@ -18150,7 +18845,8 @@ require recorded failure evidence. -/
       (match a.op with | .effect _ => False | _ => True)
   | .closed => s.closed = true ∧
       (match a.op with
-       | .send _ _ _ | .take _ _ _ | .submit _ | .close => True
+       | .send _ _ _ | .submit _ | .close => True
+       | .take _ _ rcv => s.queueOf rcv = []
        | _ => False)
   | .wouldBlock =>
       match a.op with
@@ -18166,10 +18862,12 @@ require recorded failure evidence. -/
 
 /-- Abstract seam semantics for one call: send commits a payload and creates a credit and
 appends the payload to the recipient's FIFO queue; take requires the committed payload, its owner
-receiver, a pending credit, a committed credit binding and the FIFO head; wake requires the owner;
-accepted submission requires open admission and a fresh key; completion keeps the pending/settled
-distinction; close requires the `.closed` result and empty effects/transfers; free effects are
-restricted to the evidence vocabulary and must match the actor; refusals must be justified. -/
+receiver, a pending credit, a committed credit binding and the FIFO head; wake requires the owner
+and empty transfers; accepted submission requires open admission, a fresh key, empty effects and
+either no transfers or a single owner-attributed credit creation that binds the credit to the
+request key (`submitWithCredit`); completion keeps the pending/settled distinction with empty
+effects/transfers; close requires the `.closed` result and empty effects/transfers; free effects
+are restricted to the evidence vocabulary and must match the actor; refusals must be justified. -/
 inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop where
   | send (p : PayloadId) (c : CreditId)
       (hop : a.op = .send p c a.recipient) (hres : a.result = .accepted)
@@ -18202,16 +18900,31 @@ inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop 
   | wake (p : PayloadId)
       (hop : a.op = .wake a.recipient p) (hres : a.result = .accepted)
       (owner : (p, a.recipient) ∈ s.owners)
-      (heff : a.effects = [.notified a.recipient]) :
+      (heff : a.effects = [.notified a.recipient])
+      (htr : a.transfers = []) :
       HistoryStep a s s
   | submit (key : RequestId)
       (hop : a.op = .submit key) (hres : a.result = .submitted key)
       (openAdmit : s.closed = false)
-      (fresh : key ∉ s.submittedKeys ∧ key ∉ s.completedKeys) :
+      (fresh : key ∉ s.submittedKeys ∧ key ∉ s.completedKeys)
+      (heff : a.effects = []) (htr : a.transfers = []) :
       HistoryStep a s { s with submittedKeys := s.submittedKeys ++ [key] }
+  | submitWithCredit (key : RequestId) (c : CreditId) (owner : OwnerId)
+      (hop : a.op = .submit key) (hres : a.result = .submitted key)
+      (openAdmit : s.closed = false)
+      (fresh : key ∉ s.submittedKeys ∧ key ∉ s.completedKeys)
+      (freshC : c ∉ s.pendingCredits ∧ c ∉ s.consumedCredits)
+      (heff : a.effects = [])
+      (htr : a.transfers = [.creditCreated c owner])
+      (howner : owner = a.actor) :
+      HistoryStep a s
+        { s with submittedKeys := s.submittedKeys ++ [key],
+                 pendingCredits := s.pendingCredits ++ [c],
+                 requestCredits := s.requestCredits ++ [(c, owner, key)] }
   | complete (key : RequestId)
       (hop : a.op = .complete key) (hres : a.result = .completed key)
-      (submitted : key ∈ s.submittedKeys) (notCompleted : key ∉ s.completedKeys) :
+      (submitted : key ∈ s.submittedKeys) (notCompleted : key ∉ s.completedKeys)
+      (heff : a.effects = []) (htr : a.transfers = []) :
       HistoryStep a s { s with completedKeys := s.completedKeys ++ [key] }
   | close (hop : a.op = .close) (hres : a.result = .closed)
       (openAdmit : s.closed = false)
@@ -18234,9 +18947,39 @@ inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop 
       (stateOk : historyRefusalJustified s a r) :
       HistoryStep a s s
 
-/-- An accepted abstract submit step requires open admission: `HistoryStep.submit` carries
-`s.closed = false`, so no accepted submit transition exists from a closed state. A refused submit
-is the `refuse` transition with result `.refused r` rather than `.submitted key`. -/
+/-- Completion-event semantics for the ordered common-history replay: a completion with no
+transfers settles a submitted key, a completion consuming one credit releases a credit bound to its
+request key (removing it from pending, recording it consumed and settling the key), and a
+transfer-free completion paired with an already completed key is an idempotent observation of the
+call-form completion. -/
+inductive HistoryCompletionStep (comp : AbstractCompletion) : HistoryState → HistoryState → Prop where
+  | completeEmpty (key : RequestId)
+      (hres : comp.result = .completed key)
+      (htr : comp.transfers = [])
+      (submitted : key ∈ s.submittedKeys) (notCompleted : key ∉ s.completedKeys) :
+      HistoryCompletionStep comp s { s with completedKeys := s.completedKeys ++ [key] }
+  | completeReadCredit (key : RequestId) (c : CreditId) (owner : OwnerId)
+      (hres : comp.result = .completed key)
+      (htr : comp.transfers = [.creditConsumed c])
+      (bound : (c, owner, key) ∈ s.requestCredits)
+      (pending : c ∈ s.pendingCredits) (notConsumed : c ∉ s.consumedCredits)
+      (submitted : key ∈ s.submittedKeys) (notCompleted : key ∉ s.completedKeys) :
+      HistoryCompletionStep comp s
+        { s with
+            pendingCredits := s.pendingCredits.filter (fun x => decide (x ≠ c)),
+            consumedCredits := s.consumedCredits ++ [c],
+            completedKeys := s.completedKeys ++ [key] }
+  | completePaired (key : RequestId)
+      (hres : comp.result = .completed key)
+      (htr : comp.transfers = [])
+      (submitted : key ∈ s.submittedKeys)
+      (alreadyCompleted : key ∈ s.completedKeys) :
+      HistoryCompletionStep comp s s
+
+/-- An accepted abstract submit step requires open admission: `HistoryStep.submit` and
+`HistoryStep.submitWithCredit` carry `s.closed = false`, so no accepted submit transition exists
+from a closed state. A refused submit is the `refuse` transition with result `.refused r` rather
+than `.submitted key`. -/
 theorem history_submit_requires_open {a : AbstractCall} {s t : HistoryState} {key : RequestId}
     (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key) :
     s.closed = false := by
@@ -18247,12 +18990,14 @@ theorem history_submit_requires_open {a : AbstractCall} {s t : HistoryState} {ke
   | take _ _ _ htake _ _ _ _ _ _ _ =>
       rw [hop] at htake
       cases htake
-  | wake _ hwake _ _ =>
+  | wake _ hwake _ _ _ =>
       rw [hop] at hwake
       cases hwake
-  | submit _ _ _ openAdmit _ =>
+  | submit _ _ _ openAdmit _ _ _ =>
       exact openAdmit
-  | complete _ hcomplete _ _ =>
+  | submitWithCredit _ _ _ _ _ openAdmit _ _ _ _ _ =>
+      exact openAdmit
+  | complete _ hcomplete _ _ _ _ =>
       rw [hop] at hcomplete
       cases hcomplete
   | close hclose _ _ _ _ =>
@@ -18269,6 +19014,90 @@ inductive AbstractTrace : HistoryState -> List AbstractCall -> HistoryState -> P
   | nil (s : HistoryState) : AbstractTrace s [] s
   | cons {s t u : HistoryState} {a : AbstractCall} {rest : List AbstractCall} :
       HistoryStep a s t -> AbstractTrace t rest u -> AbstractTrace s (a :: rest) u
+
+/-- One ordered abstract event: a call linearization step or a completion event. -/
+inductive AbstractEvent where
+  | call (a : AbstractCall)
+  | completion (c : AbstractCompletion)
+deriving DecidableEq, Repr
+
+@[expose] def AbstractEvent.time : AbstractEvent → Nat
+  | .call a => a.linAt
+  | .completion c => c.completedAt
+
+@[expose] def AbstractEvent.rank : AbstractEvent → Nat
+  | .call _ => 0
+  | .completion _ => 1
+
+/-- Split the leading completions of `comps` whose `completedAt` is strictly less than `t`,
+preserving order. -/
+@[expose] def splitCompletionsBefore (t : Nat) :
+    List AbstractCompletion → List AbstractEvent × List AbstractCompletion
+  | [] => ([], [])
+  | comp :: rest =>
+      if comp.completedAt < t then
+        let (evs, rem) := splitCompletionsBefore t rest
+        (AbstractEvent.completion comp :: evs, rem)
+      else
+        ([], comp :: rest)
+
+/-- Stable merge of calls and completion events: each completion is placed before the first call
+whose linearization time is strictly after `completedAt` (so calls at the same time precede the
+completion), preserving the input order of both `calls` and `completions`. With
+`completion_order` (nondecreasing `completedAt`) this is the deterministic ordered replay. -/
+@[expose] def interleaveAbstractEvents : List AbstractCall → List AbstractCompletion →
+    List AbstractEvent
+  | [], comps => comps.map AbstractEvent.completion
+  | c :: cs, comps =>
+      let (evs, rem) := splitCompletionsBefore c.linAt comps
+      evs ++ AbstractEvent.call c :: interleaveAbstractEvents cs rem
+
+/-- Ordered abstract replay: calls transition by `HistoryStep`, completion events by
+`HistoryCompletionStep`, in the merged event order. -/
+inductive AbstractReplay : HistoryState → List AbstractEvent → HistoryState → Prop where
+  | nil (s : HistoryState) : AbstractReplay s [] s
+  | consCall {a : AbstractCall} {s t : HistoryState} {rest : List AbstractEvent}
+      {u : HistoryState} :
+      HistoryStep a s t → AbstractReplay t rest u →
+      AbstractReplay s (.call a :: rest) u
+  | consCompletion {c : AbstractCompletion} {s t : HistoryState}
+      {rest : List AbstractEvent} {u : HistoryState} :
+      HistoryCompletionStep c s t → AbstractReplay t rest u →
+      AbstractReplay s (.completion c :: rest) u
+
+/-- A call-only trace embeds into ordered replay via the mapped call events. -/
+theorem AbstractTrace.toReplay {s : HistoryState} {calls : List AbstractCall}
+    {u : HistoryState} (h : AbstractTrace s calls u) :
+    AbstractReplay s (calls.map AbstractEvent.call) u := by
+  induction h with
+  | nil s => exact AbstractReplay.nil s
+  | cons hstep _ ih => exact AbstractReplay.consCall hstep ih
+
+/-- A replay over call events alone is an `AbstractTrace`. -/
+theorem AbstractReplay.toTrace {s : HistoryState} {events : List AbstractEvent}
+    {u : HistoryState} (h : AbstractReplay s events u) :
+    ∀ (calls : List AbstractCall), events = calls.map AbstractEvent.call →
+      AbstractTrace s calls u := by
+  induction h with
+  | nil s =>
+      intro calls hev
+      cases calls with
+      | nil => exact AbstractTrace.nil s
+      | cons a as => simp [AbstractEvent.call] at hev
+  | consCall hstep hrest ih =>
+      intro calls hev
+      cases calls with
+      | nil => simp [AbstractEvent.call] at hev
+      | cons a as =>
+          simp only [List.map_cons, List.cons.injEq] at hev
+          rcases hev with ⟨ha, hrestEq⟩
+          cases ha
+          exact AbstractTrace.cons hstep (ih as hrestEq)
+  | consCompletion _ _ ih =>
+      intro calls hev
+      cases calls with
+      | nil => simp [AbstractEvent.completion] at hev
+      | cons a as => simp [AbstractEvent.completion, AbstractEvent.call] at hev
 
 def TransferCreditsPending (ts : List IdentityTransfer) : List CreditId :=
   ts.foldl (fun acc tr =>
@@ -18340,6 +19169,16 @@ deriving DecidableEq, Repr
 @[expose] def AbstractCall.visibleEntry (a : AbstractCall) : TimedEntry :=
   { time := a.linAt, rank := 0, callId := a.id.val,
     effects := a.effects, transfers := a.transfers }
+
+/-- Completion events are visible at `completedAt` with rank 2, no call effects and their
+completion transfers (a single consumed credit at most). -/
+@[expose] def ConcreteCompletion.visibleEntry (c : ConcreteCompletion) : TimedEntry :=
+  { time := c.completedAt, rank := 2, callId := c.callId.val,
+    effects := [], transfers := c.transfers }
+
+@[expose] def AbstractCompletion.visibleEntry (c : AbstractCompletion) : TimedEntry :=
+  { time := c.completedAt, rank := 2, callId := c.callId.val,
+    effects := [], transfers := c.transfers }
 
 @[expose] def TimedEntry.le (a b : TimedEntry) : Bool :=
   decide (a.time < b.time ∨
@@ -18543,12 +19382,14 @@ private theorem list_filter_congr_pointwise {α : Type} (p q : α → Bool) :
       rw [ha, ih htail]
 
 @[expose] def concreteEntriesUpTo (h : ConcreteHistory) (t : Nat) : List TimedEntry :=
-  sortTimed ((h.calls.flatMap ConcreteCall.visibleEntries).filter
-    (fun e => decide (e.time ≤ t)))
+  sortTimed (((h.calls.flatMap ConcreteCall.visibleEntries) ++
+    (h.completions.map ConcreteCompletion.visibleEntry)).filter
+      (fun e => decide (e.time ≤ t)))
 
 @[expose] def abstractEntriesUpTo (abs : AbstractExecution) (t : Nat) : List TimedEntry :=
-  sortTimed ((abs.calls.map AbstractCall.visibleEntry).filter
-    (fun e => decide (e.time ≤ t)))
+  sortTimed (((abs.calls.map AbstractCall.visibleEntry) ++
+    (abs.completions.map AbstractCompletion.visibleEntry)).filter
+      (fun e => decide (e.time ≤ t)))
 
 @[expose] def entryEffects (xs : List TimedEntry) : List HistoryEffect :=
   xs.flatMap (fun e => e.effects)
@@ -18617,7 +19458,9 @@ def historyBoundaries (h : ConcreteHistory) (abs : AbstractExecution) : List Nat
   h.calls.map (fun c => c.invokedAt) ++
     h.calls.filterMap (fun c => if c.returned then some c.returnedAt else none) ++
     h.calls.filterMap (fun c => c.committedAt) ++
-    abs.calls.map (fun a => a.linAt)
+    h.completions.map (fun c => c.completedAt) ++
+    abs.calls.map (fun a => a.linAt) ++
+    abs.completions.map (fun c => c.completedAt)
 
 def prefixPreservedB (h : ConcreteHistory) (abs : AbstractExecution) : Bool :=
   (historyBoundaries h abs).all fun t =>
@@ -18633,6 +19476,10 @@ def concreteCommittedConsistentOK (calls : List ConcreteCall) : Bool :=
     | some _ => decide (c.effects = c.committedEffects ∧ c.transfers = c.committedTransfers)
     | none => true
 
+/-- Common concrete/abstract history matching: signature permutations, unique pairing each way,
+commit-exact linearization bounds, preserved nonoverlapping real-time order, event-time prefix
+preservation including completion entries, and completion call/event identity. The concrete
+FIFO/backing checks use invocation order as an explicit profile restriction. -/
 structure HistoryMatches (h : ConcreteHistory) (abs : AbstractExecution) : Prop where
   calls_perm : (h.calls.map ConcreteCall.signature).Perm
     (abs.calls.map AbstractCall.signature)
@@ -18642,8 +19489,13 @@ structure HistoryMatches (h : ConcreteHistory) (abs : AbstractExecution) : Prop 
     ∀ c' ∈ h.calls, c'.signature = a.signature → c' = c
   completions_perm : (h.completions.map ConcreteCompletion.signature).Perm
     (abs.completions.map AbstractCompletion.signature)
+  /-- A committed concrete call binds its abstract linearization to the commit point; an
+  uncommitted call linearizes within its invocation/observation interval. -/
   linWithin : ∀ a ∈ abs.calls, ∃ c ∈ h.calls,
-    a.signature = c.signature ∧ c.invokedAt ≤ a.linAt ∧ a.linAt ≤ c.observedEnd
+    a.signature = c.signature ∧
+      match c.committedAt with
+      | some t => a.linAt = t
+      | none => c.invokedAt ≤ a.linAt ∧ a.linAt ≤ c.observedEnd
   nonoverlap : ∀ c1 ∈ h.calls, ∀ c2 ∈ h.calls, c1.observedEnd < c2.invokedAt →
     ∀ a1 ∈ abs.calls, ∀ a2 ∈ abs.calls,
       a1.signature = c1.signature → a2.signature = c2.signature → a1.linAt < a2.linAt
@@ -18651,12 +19503,31 @@ structure HistoryMatches (h : ConcreteHistory) (abs : AbstractExecution) : Prop 
   submitCompletion : ∀ comp ∈ abs.completions, ∃ a ∈ abs.calls,
     (a.id = comp.callId ∧ a.result = .submitted comp.key ∧ a.linAt ≤ comp.completedAt) ∨
     (a.id = comp.callId ∧ a.result = .completed comp.key ∧ a.linAt = comp.completedAt ∧
-      a.transfers = comp.transfers)
+      a.transfers = [] ∧ comp.transfers = [])
 
+instance concreteLinWithinDecidable (c : ConcreteCall) (a : AbstractCall) :
+    Decidable (match c.committedAt with
+      | some t => a.linAt = t
+      | none => c.invokedAt ≤ a.linAt ∧ a.linAt ≤ c.observedEnd) := by
+  cases c.committedAt with
+  | none => exact inferInstance
+  | some t => exact inferInstance
+
+/-- Abstract execution legality: ordered replay of the deterministic call/completion merge,
+ordered calls and completions, unique call identities and completion call-ids/keys, read-only
+completion transfers (at most a consumed credit), transfer-free paired terminal forms,
+submitted-call-backed completion transfers and unique consumption. -/
 structure AbstractLegal (abs : AbstractExecution) : Prop where
-  trace : ∃ s, AbstractTrace historyInitial abs.calls s
+  replay : ∃ s, AbstractReplay historyInitial
+    (interleaveAbstractEvents abs.calls abs.completions) s
   ids_nodup : (abs.calls.map AbstractCall.id).Nodup
   lin_order : abs.calls.Pairwise (fun a b => a.linAt ≤ b.linAt)
+  completion_order : abs.completions.Pairwise (fun c1 c2 => c1.completedAt ≤ c2.completedAt)
+  completion_callIds_nodup : (abs.completions.map AbstractCompletion.callId).Nodup
+  completion_transfers_read_only : ∀ comp ∈ abs.completions, ∀ tr ∈ comp.transfers,
+    ∃ c, tr = .creditConsumed c
+  completion_paired_transfer_free : ∀ comp ∈ abs.completions, ∀ a ∈ abs.calls,
+    a.result = .completed comp.key → comp.transfers = [] ∧ a.transfers = [] ∧ a.effects = []
   /-- For every completion event, a submitted call or a completed call of the same identity,
   key and timing backs it; any completed call agrees with every completion event of its key, at
   most one call completes a given key, and at most one completion event exists per key. -/
@@ -18672,11 +19543,15 @@ structure AbstractLegal (abs : AbstractExecution) : Prop where
     (∀ comp2 ∈ abs.completions, comp2.key = comp.key → comp2 = comp)
   completions_nodup : (abs.completions.map fun c => c.key).Nodup
   completion_results_valid : ∀ comp ∈ abs.completions, comp.result = .completed comp.key
-  /-- Completion transfers are backed by the submitted call no later than completion, and each
-  transfer consumption occurs at most once across call and completion forms. -/
+  /-- Each completion transfer is backed by the submitted call carrying the created credit (or,
+  for other transfer forms, by a prior call no later than completion), and each transfer
+  consumption occurs at most once across call and completion forms. -/
   completion_transfers_backed : ∀ comp ∈ abs.completions, ∀ tr ∈ comp.transfers,
     ∃ a ∈ abs.calls, a.id = comp.callId ∧ a.result = .submitted comp.key ∧
-      a.linAt ≤ comp.completedAt ∧ TransferBackedAt abs comp.completedAt tr
+      a.linAt ≤ comp.completedAt ∧
+      match tr with
+      | .creditConsumed c => ∃ owner, .creditCreated c owner ∈ a.transfers
+      | _ => TransferBackedAt abs comp.completedAt tr
   completion_transfers_unique : TransferConsumptionUnique abs
 
 /-- A send occurrence visible to the concrete relationship checks. -/
@@ -18695,6 +19570,10 @@ structure ConcreteTake where
   time : Nat
 deriving DecidableEq, Repr
 
+/-- The common concrete FIFO/backing checks use invocation order as an explicit profile
+restriction: overlapping or blocking calls whose drain order differs from invocation order are
+outside this profile. Nonoverlapping real-time order remains enforced separately by
+`HistoryMatches.nonoverlap`. -/
 def concreteSends (calls : List ConcreteCall) : List ConcreteSend :=
   calls.filterMap fun c =>
     match c.op, c.result with
@@ -18709,12 +19588,20 @@ def concreteTakes (calls : List ConcreteCall) : List ConcreteTake :=
         some { payload := p, credit := cr, receiver := r, time := c.invokedAt }
     | _, _ => none
 
+/-- A concrete take is backed by a send with matching payload, credit and receiver in invocation
+order. This uses invocation order as an explicit profile restriction: overlapping or blocking
+calls whose drain order differs from invocation order are outside this profile, while
+nonoverlapping real-time order remains enforced by `HistoryMatches.nonoverlap`. -/
 def concreteTakesBacked (calls : List ConcreteCall) : Bool :=
   (concreteTakes calls).all fun t =>
     (concreteSends calls).any fun s =>
       s.payload = t.payload ∧ s.credit = t.credit ∧ s.receiver = t.receiver ∧
         decide (s.time ≤ t.time)
 
+/-- Per-receiver FIFO drain order checked in invocation order as an explicit profile
+restriction: overlapping or blocking calls whose drain order differs from invocation order are
+outside this profile; nonoverlapping real-time order remains enforced by
+`HistoryMatches.nonoverlap`. -/
 def concreteFifoOK (calls : List ConcreteCall) : Bool :=
   (concreteSends calls).all fun s1 =>
     (concreteSends calls).all fun s2 =>
@@ -18743,12 +19630,42 @@ def submitAfterCloseInner (calls : List ConcreteCall) (close : ConcreteCall) : B
   | .close, .closed =>
       calls.all fun c =>
         match c.op, c.result with
-        | .submit _, .submitted _ => decide (c.invokedAt ≤ close.returnedAt)
+        | .submit _, .submitted _ => decide (c.commitPoint ≤ close.commitPoint)
         | _, _ => true
   | _, _ => true
 
 def concreteSubmitAfterCloseOK (calls : List ConcreteCall) : Bool :=
   calls.all (submitAfterCloseInner calls)
+
+/-- Successful-operation fields are constrained per operation: send/take/wake submit exact
+effects and transfers/destinations, accepted submit carries no effects and either no transfers or
+one owner-attributed credit creation, accepted complete is effect/transfer-free, successful close
+is effect/transfer-free, and accepted free effects carry exactly their effect with no transfers.
+Refused results are constrained separately by `concreteRefusalEffectFree`. -/
+def concreteSuccessfulFieldsOK (c : ConcreteCall) : Bool :=
+  match c.op, c.result with
+  | .send p cr r, .accepted =>
+      decide (c.recipient = r ∧ c.effects = [.retained p] ∧
+        c.transfers = [.creditCreated cr r, .payloadCommitted p r])
+  | .take p cr r, .accepted =>
+      decide (c.recipient = r ∧ c.effects = [.delivered p] ∧
+        c.transfers = [.creditConsumed cr, .payloadTaken p r])
+  | .wake o p, .accepted =>
+      decide (c.recipient = o ∧ c.effects = [.notified o] ∧ c.transfers = [])
+  | .submit k, .submitted k' =>
+      decide (k = k' ∧ c.effects = []) &&
+        (decide (c.transfers = []) ||
+          match c.transfers with
+          | [.creditCreated _ owner] => decide (owner = c.actor)
+          | _ => false)
+  | .complete k, .completed k' =>
+      decide (k = k' ∧ c.effects = [] ∧ c.transfers = [])
+  | .close, .closed => decide (c.effects = [] ∧ c.transfers = [])
+  | .effect e, .accepted => decide (c.effects = [e] ∧ c.transfers = [])
+  | _, _ => true
+
+def concreteSuccessfulFieldsOKAll (calls : List ConcreteCall) : Bool :=
+  calls.all concreteSuccessfulFieldsOK
 
 def concreteRefusalEffectFree (calls : List ConcreteCall) : Bool :=
   calls.all fun c =>
@@ -18786,15 +19703,46 @@ def concreteTransferBacked (calls : List ConcreteCall) (t : Nat)
             | _ => false
 
 /-- A completion is authorized by a matching submitted call observed no later than completion, or
-by a completed call with the same identity, time and transfers. -/
+by a completed call with the same identity, key and time (paired transfer-freedom is checked
+separately). -/
 def concreteCompletionAuthority (calls : List ConcreteCall)
     (comp : ConcreteCompletion) : Bool :=
   calls.any fun call =>
     (decide (call.id = comp.callId) && decide (call.result = .submitted comp.key) &&
       decide (call.observedEnd ≤ comp.completedAt)) ||
     (decide (call.id = comp.callId) && decide (call.result = .completed comp.key) &&
-      decide (call.observedEnd = comp.completedAt) &&
-      decide (call.transfers = comp.transfers))
+      decide (call.observedEnd = comp.completedAt))
+
+/-- A completion's consumed credit is bound to the matching submit call: that call has the same
+identity, is a submitted call of the completion key observed no later than completion, and carries
+exactly the credit creation attributed to its actor. -/
+def concreteCompletionCreditBound (calls : List ConcreteCall) (comp : ConcreteCompletion)
+    (c : CreditId) : Bool :=
+  calls.any fun call =>
+    decide (call.id = comp.callId) &&
+      decide (call.result = .submitted comp.key) &&
+      decide (call.observedEnd ≤ comp.completedAt) &&
+      decide (call.transfers = [.creditCreated c call.actor])
+
+/-- Completion transfers are read-only consumption of a bound credit: creation, commit and taken
+transfers are disallowed. -/
+def concreteCompletionTransferOK (calls : List ConcreteCall)
+    (comp : ConcreteCompletion) (tr : IdentityTransfer) : Bool :=
+  match tr with
+  | .creditConsumed c => concreteCompletionCreditBound calls comp c
+  | _ => false
+
+/-- A completion paired with a completed call of the same key carries no transfer and that
+completed call itself carries no effects or transfers. -/
+def concreteCompletionPairedFree (calls : List ConcreteCall)
+    (comp : ConcreteCompletion) : Bool :=
+  calls.all fun call =>
+    match call.result with
+    | .completed k =>
+        if k = comp.key then
+          decide (comp.transfers = [] ∧ call.transfers = [] ∧ call.effects = [])
+        else true
+    | _ => true
 
 /-- Credits consumed across call and completion transfers. -/
 def concreteCreditConsumptions (calls : List ConcreteCall)
@@ -18824,10 +19772,12 @@ def concreteConsumptionUnique (calls : List ConcreteCall)
 def concreteCompletionChecks (calls : List ConcreteCall)
     (comps : List ConcreteCompletion) : Bool :=
   decide ((comps.map fun c => c.key).Nodup) &&
+  decide ((comps.map fun c => c.callId).Nodup) &&
   (comps.all fun comp =>
     decide (comp.result = .completed comp.key) &&
     concreteCompletionAuthority calls comp &&
-    comp.transfers.all (fun tr => concreteTransferBacked calls comp.completedAt tr)) &&
+    comp.transfers.all (fun tr => concreteCompletionTransferOK calls comp tr) &&
+    concreteCompletionPairedFree calls comp) &&
   concreteConsumptionUnique calls comps
 
 
@@ -18836,13 +19786,17 @@ def concreteHistoryOK (h : ConcreteHistory) : Bool :=
   concreteCompletionChecks h.calls h.completions &&
   concreteTakesBacked h.calls && concreteFifoOK h.calls &&
   concreteCloseOK h.calls && concreteSubmitAfterCloseOK h.calls &&
-  concreteRefusalEffectFree h.calls && concreteCommittedConsistentOK h.calls
+  concreteRefusalEffectFree h.calls && concreteCommittedConsistentOK h.calls &&
+  concreteSuccessfulFieldsOKAll h.calls
 
-/-- Common acceptance relation: concrete validity (one-shot completions, keyed result/transfers,
-accepted-only backed credit pairing and FIFO, closed-refusal close with empty effects/transfers,
-post-close admission cutoff only on successful close, effect-free/input-and-state-justified
-refusals, committed effects/transfers preserved on return), an abstract execution legal under the
-shared state machine, and a matched concrete/abstract history. -/
+/-- Common acceptance relation: concrete validity (one-shot completions with unique call-ids,
+keyed results, completion authority with read-only submit-bound credit transfers and paired
+transfer-free forms, accepted-only backed credit pairing and FIFO using invocation order as an
+explicit profile restriction, closed-refusal close with empty effects/transfers, post-close
+admission cutoff at `commitPoint` only on successful close, effect-free/input-and-state-justified
+refusals, committed effects/transfers preserved on return, and constrained successful-operation
+fields), an abstract execution legal under the ordered replay, and a matched concrete/abstract
+history. This relation is H9a/non-cancellable; full ordered `DomainReplay` (H9b) remains open. -/
 def HistoryAccepted (h : ConcreteHistory) (abs : AbstractExecution) : Prop :=
   concreteHistoryOK h = true ∧ AbstractLegal abs ∧ HistoryMatches h abs
 
@@ -19017,15 +19971,24 @@ theorem history_relation_accepts_good :
     · decide
     · rfl
     · rfl
-  have hTrace : AbstractTrace historyInitial historyGoodAbstract.calls s2 := by
-    have htr : AbstractTrace historyInitial [aSend, aTake] s2 :=
-      AbstractTrace.cons hSend (AbstractTrace.cons hTake (AbstractTrace.nil s2))
-    simpa [historyGoodAbstract, aSend, aTake] using htr
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyGoodAbstract.calls historyGoodAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSend, AbstractEvent.call aTake] s2 :=
+      AbstractReplay.consCall hSend (AbstractReplay.consCall hTake (AbstractReplay.nil s2))
+    simpa [historyGoodAbstract, aSend, aTake, interleaveAbstractEvents,
+      splitCompletionsBefore] using htr
   refine ⟨by decide, ?_, ?_⟩
-  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · exact ⟨s2, hTrace⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact ⟨s2, hReplay⟩
     · decide
     · decide
+    · decide
+    · decide
+    · intro comp hc
+      simp [historyGoodAbstract] at hc
+    · intro comp hc
+      simp [historyGoodAbstract] at hc
     · intro comp hc
       simp [historyGoodAbstract] at hc
     · decide
@@ -19074,9 +20037,9 @@ theorem history_relation_accepts_good :
     · intro a ha
       simp only [historyGoodAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha
       rcases ha with rfl | rfl
-      · refine ⟨cSend, ?_, rfl, by decide, by decide⟩
+      · refine ⟨cSend, ?_, rfl, by decide⟩
         simp [historyGood, cSend]
-      · refine ⟨cTake, ?_, rfl, by decide, by decide⟩
+      · refine ⟨cTake, ?_, rfl, by decide⟩
         simp [historyGood, cTake]
     · intro c1 hc1 c2 hc2 hlt a1 ha1 a2 ha2 hs1 hs2
       simp only [historyGood, List.mem_cons, List.not_mem_nil, or_false] at hc1 hc2
@@ -19101,6 +20064,31 @@ private theorem signature_fields {a : AbstractCall} {c : ConcreteCall}
     congrArg CallSignature.args h, congrArg CallSignature.result h,
     congrArg CallSignature.effects h, congrArg CallSignature.transfers h,
     congrArg CallSignature.validInput h⟩
+
+private theorem concrete_completions_nil_of_abstract {h : ConcreteHistory}
+    {abs : AbstractExecution} (hmatch : HistoryMatches h abs)
+    (hcomp : h.completions = []) : abs.completions = [] := by
+  have hp := hmatch.completions_perm.length_eq
+  rw [hcomp] at hp
+  cases hc : abs.completions with
+  | nil => rfl
+  | cons c cs => simp [hc] at hp
+
+private theorem interleaveAbstractEvents_nil_right (calls : List AbstractCall) :
+    interleaveAbstractEvents calls [] = calls.map AbstractEvent.call := by
+  induction calls with
+  | nil => simp [interleaveAbstractEvents]
+  | cons c cs ih =>
+      simp [interleaveAbstractEvents, splitCompletionsBefore, ih]
+
+private theorem legal_trace_of_concrete_completions_nil {h : ConcreteHistory}
+    {abs : AbstractExecution} (hlegal : AbstractLegal abs) (hmatch : HistoryMatches h abs)
+    (hcomp : h.completions = []) :
+    ∃ s, AbstractTrace historyInitial abs.calls s := by
+  have hnil : abs.completions = [] := concrete_completions_nil_of_abstract hmatch hcomp
+  rcases hlegal.replay with ⟨s, hr⟩
+  rw [hnil, interleaveAbstractEvents_nil_right] at hr
+  exact ⟨s, AbstractReplay.toTrace hr abs.calls rfl⟩
 
 theorem history_rejects_wrong_recipient :
     ∀ abs, ¬ HistoryAccepted historyWrongRecipient abs := by
@@ -19136,7 +20124,7 @@ theorem history_rejects_wrong_recipient :
         · simpa [ConcreteCall.signature] using hres
     have hop1 := facts a1 (by simp)
     have hop2 := facts a2 (by simp)
-    rcases hlegal.trace with ⟨st, tr⟩
+    rcases legal_trace_of_concrete_completions_nil hlegal hmatch rfl with ⟨st, tr⟩
     cases tr with
     | cons h1 rest =>
       cases rest with
@@ -19202,7 +20190,7 @@ theorem history_rejects_reordered_nonoverlap :
     have hle : a1.linAt ≤ a2.linAt := hord
     have hop1 := facts a1 (by simp)
     have hop2 := facts a2 (by simp)
-    rcases hlegal.trace with ⟨st, tr⟩
+    rcases legal_trace_of_concrete_completions_nil hlegal hmatch rfl with ⟨st, tr⟩
     cases tr with
     | cons h1 rest =>
       cases rest with
@@ -19236,41 +20224,79 @@ theorem history_relation_not_self_fulfilling :
   ⟨⟨historyGoodAbstract, history_relation_accepts_good⟩,
    history_rejects_wrong_recipient, history_rejects_reordered_nonoverlap⟩
 
+/-- A valid submit K call plus two completion events for the same key: duplicate one-shot
+completion key is the only fault. -/
 def historyDuplicateCompletion : ConcreteHistory :=
-  { calls := historyGood.calls,
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1), effects := [], transfers := [] } ],
     completions :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
-          result := .completed (RequestId.mk 1) },
+          result := .completed (RequestId.mk 1), transfers := [] },
         { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 3,
-          result := .completed (RequestId.mk 1) } ] }
+          result := .completed (RequestId.mk 1), transfers := [] } ] }
 
+/-- A valid submit K call plus a completion whose result names a different key: the
+result/key mismatch is the only fault. -/
 def historyMismatchedCompletion : ConcreteHistory :=
-  { calls := historyGood.calls,
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1), effects := [], transfers := [] } ],
     completions :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
-          result := .completed (RequestId.mk 2) } ] }
+          result := .completed (RequestId.mk 2), transfers := [] } ] }
 
+/-- Two valid sends A/c1 and B/c2 with full effects/transfers, then takes A/c2 and B/c1 with
+full effects/transfers: wrong credit pairing is the only fault. -/
 def historyWrongCredit : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
         { id := CallId.mk 1, op := .send (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
-          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3 },
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .accepted, effects := [.retained (PayloadId.mk 2)],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 2) (OwnerId.mk 1)] },
         { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
-          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5 },
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5,
+          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] },
         { id := CallId.mk 3, op := .take (PayloadId.mk 2) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7 } ] }
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7,
+          result := .accepted, effects := [.delivered (PayloadId.mk 2)],
+          transfers := [.creditConsumed (CreditId.mk 1),
+                        .payloadTaken (PayloadId.mk 2) (OwnerId.mk 1)] } ] }
 
+/-- Two valid sends A/c1 and B/c2 at disjoint sequential times, then take B followed by take A:
+FIFO drain order is the only fault. -/
 def historyReversedFifo : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
         { id := CallId.mk 1, op := .send (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
-          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 1, returnedAt := 2 },
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .accepted, effects := [.retained (PayloadId.mk 2)],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 2) (OwnerId.mk 1)] },
         { id := CallId.mk 2, op := .take (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
-          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3 },
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5,
+          result := .accepted, effects := [.delivered (PayloadId.mk 2)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 2) (OwnerId.mk 1)] },
         { id := CallId.mk 3, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4 } ] }
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7,
+          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 1),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } ] }
 
 def historyInventoryClose : ConcreteHistory :=
   { calls :=
@@ -19369,19 +20395,26 @@ def historyDuplicateTerminalAcrossForms : ConcreteHistory :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
           result := .completed (RequestId.mk 1), transfers := [] } ] }
 
-/-- Accepted submit, accepted send creating credit c1, and a completion event at time 4
-consuming c1 once: completion identity, timing, transfer backing and consumption uniqueness all
-hold. -/
+/-- Redesigned positive transfer witness: submit K carries credit `cRead` bound to its request
+key; send A with `cQueue` queues A at R; completion at 4 releases `cRead` once; take at 7 drains A
+with `cQueue`. Completion identity, timing, submit-bound read-credit backing and consumption
+uniqueness all hold. -/
 def historyCompletionTransferAccepted : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
           recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
-          result := .submitted (RequestId.mk 1) },
-        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
           actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
           result := .accepted, effects := [.retained (PayloadId.mk 1)],
-          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } ],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7,
+          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } ],
     completions :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
           result := .completed (RequestId.mk 1),
@@ -19390,35 +20423,48 @@ def historyCompletionTransferAccepted : ConcreteHistory :=
 def historyCompletionTransferAcceptedAbstract : AbstractExecution :=
   { calls :=
       [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
-          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1), linAt := 1 },
-        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)], linAt := 1 },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
           actor := OwnerId.mk 2, recipient := OwnerId.mk 1, result := .accepted,
           effects := [.retained (PayloadId.mk 1)],
-          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)], linAt := 3 } ],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)], linAt := 3 },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)], linAt := 7 } ],
     completions :=
       [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
           result := .completed (RequestId.mk 1),
           transfers := [.creditConsumed (CreditId.mk 1)] } ] }
 
-/-- Completion event consuming credit c1 at time 2 while the send creating c1 is observed later
-at time 4: the timing-backing relation is the only fault (no other call consumes c1). -/
+/-- Rebuilt on the `cRead`/`cQueue` base: the submit returning `cRead` at time 4 is observed
+after completion at time 2, so completion authority and read-credit backing precede the submit
+creation; no other fault exists. -/
 def historyCompletionFutureTransfer : ConcreteHistory :=
   { calls :=
-      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
-          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
-          result := .submitted (RequestId.mk 1) },
-        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4,
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
           result := .accepted, effects := [.retained (PayloadId.mk 1)],
-          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } ],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4,
+          result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7,
+          result := .accepted, effects := [.delivered (PayloadId.mk 1)],
+          transfers := [.creditConsumed (CreditId.mk 2),
+                        .payloadTaken (PayloadId.mk 1) (OwnerId.mk 1)] } ],
     completions :=
-      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
+      [ { callId := CallId.mk 1, key := RequestId.mk 1, completedAt := 2,
           result := .completed (RequestId.mk 1),
           transfers := [.creditConsumed (CreditId.mk 1)] } ] }
 
-/-- Completion event consuming credit c1 twice in one transfer list on the otherwise valid
+/-- Completion event consuming `cRead` twice in one transfer list on the otherwise valid
 completion-transfer history: consumption multiplicity is the only fault. -/
 def historyCompletionDoubleConsume : ConcreteHistory :=
   { historyCompletionTransferAccepted with
@@ -19427,6 +20473,118 @@ def historyCompletionDoubleConsume : ConcreteHistory :=
           result := .completed (RequestId.mk 1),
           transfers := [.creditConsumed (CreditId.mk 1),
                         .creditConsumed (CreditId.mk 1)] } ] }
+
+/-- Completion event consuming `cQueue` instead of the read credit `cRead` bound by the submit:
+wrong-credit completion binding is the only fault. -/
+def historyCompletionWrongCredit : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } ],
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 2)] } ] }
+
+/-- Completion event carrying a credit creation transfer on the otherwise accepted base:
+non-consumption completion transfers are disallowed. -/
+def historyCompletionCreation : ConcreteHistory :=
+  { historyCompletionTransferAccepted with
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] } ] }
+
+/-- Successful submit carrying a nonempty call effect: constrained successful-operation fields
+are the only fault. -/
+def historySubmitEffect : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1),
+          effects := [.delivered (PayloadId.mk 1)], transfers := [] } ] }
+
+/-- Successful submit carrying a consumed-credit transfer: constrained successful-operation
+fields are the only fault. -/
+def historySubmitConsumedTransfer : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+/-- Close invoked at 0 committing at 1 and returning at 5, while submit K invoked at 2 returns
+at 3: the close commit point precedes the submit commit point, so the cutoff admits no submit.
+Fields and effects are otherwise valid. -/
+def historyCloseCommitOverlapSubmit : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, committedAt := some 1, returnedAt := 5,
+          result := .closed, effects := [], transfers := [],
+          committedEffects := [], committedTransfers := [] },
+        { id := CallId.mk 1, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .submitted (RequestId.mk 1), effects := [], transfers := [] } ] }
+
+/-- Send A/c/R, close, then refuse take A as closed while the receiver's queue still holds A:
+closed-take refusal requires an empty receiver queue. -/
+def historyClosedTakeBuffered : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .accepted, effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .closed, effects := [], transfers := [] },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5,
+          result := .refused .closed, effects := [], transfers := [] } ] }
+
+/-- Close then a `.take` refusal `.closed` with an empty receiver queue: a justified closed
+refusal accepted by the relation. -/
+def historyClosedTakeEmptyRefusal : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .closed, effects := [], transfers := [] },
+        { id := CallId.mk 1, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .refused .closed, effects := [], transfers := [] } ] }
+
+def historyClosedTakeEmptyRefusalAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, result := .closed,
+          effects := [], transfers := [], linAt := 1 },
+        { id := CallId.mk 1, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .refused .closed,
+          effects := [], transfers := [], linAt := 3 } ] }
+
+/-- A completion event paired with a completed call of the same key: the completion event carries
+a consumed-credit transfer while the completed call is transfer-free. Paired terminal forms must be
+transfer-free, and a completion consumed-credit transfer must be backed by a submitted call of the
+completion's identity and key. -/
+def historyPairedTransfer : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .submitted (RequestId.mk 1), effects := [],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] },
+        { id := CallId.mk 1, op := .complete (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .completed (RequestId.mk 1), effects := [], transfers := [] } ],
+    completions :=
+      [ { callId := CallId.mk 1, key := RequestId.mk 1, completedAt := 3,
+          result := .completed (RequestId.mk 1),
+          transfers := [.creditConsumed (CreditId.mk 1)] } ] }
 
 
 /-- A close call reporting a completion result instead of `.closed`. -/
@@ -19504,7 +20662,7 @@ def historySubmitAfterCloseRefusedAbstract : AbstractExecution :=
 
 /-- A single concrete call with no legal abstract initial step admits no accepted history. -/
 private theorem history_single_call_no_step {c : ConcreteCall} {h : ConcreteHistory}
-    (hcall : h.calls = [c])
+    (hcall : h.calls = [c]) (hcomp : h.completions = [])
     (hno : ∀ (a : AbstractCall), a.signature = c.signature →
       ∀ s, ¬ HistoryStep a historyInitial s) :
     ∀ abs, ¬ HistoryAccepted h abs := by
@@ -19524,7 +20682,7 @@ private theorem history_single_call_no_step {c : ConcreteCall} {h : ConcreteHist
       simpa using ha0
     subst hax
     exact hx
-  rcases hlegal.trace with ⟨s, tr⟩
+  rcases legal_trace_of_concrete_completions_nil hlegal hmatch hcomp with ⟨s, tr⟩
   rw [hcalls_eq] at tr
   cases tr with
   | cons hstep hrest =>
@@ -19555,6 +20713,9 @@ theorem history_take_requires_fifo_head {a : AbstractCall} {s t : HistoryState}
       rw [hop] at hop'
       cases hop'
   | submit _ hop' _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
       rw [hop] at hop'
       cases hop'
   | complete _ hop' _ _ =>
@@ -19589,6 +20750,9 @@ theorem history_take_requires_committed_bound_credit {a : AbstractCall}
       rw [hop] at hop'
       cases hop'
   | submit _ hop' _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
       rw [hop] at hop'
       cases hop'
   | complete _ hop' _ _ =>
@@ -19630,6 +20794,9 @@ theorem history_close_requires_closed_result {a : AbstractCall}
   | submit _ hop' _ _ =>
       rw [hop] at hop'
       cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
   | complete _ hop' _ _ =>
       rw [hop] at hop'
       cases hop'
@@ -19662,6 +20829,9 @@ theorem history_free_effect_restricted {a : AbstractCall} {s t : HistoryState}
   | submit _ hop' _ _ =>
       rw [hop] at hop'
       cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
   | complete _ hop' _ _ =>
       rw [hop] at hop'
       cases hop'
@@ -19692,6 +20862,9 @@ theorem history_refusal_state_justified {a : AbstractCall} {s t : HistoryState}
   | submit _ _ hres' _ _ =>
       rw [hres] at hres'
       cases hres'
+  | submitWithCredit _ _ _ _ hres' _ _ _ _ _ _ =>
+      rw [hres] at hres'
+      cases hres'
   | complete _ _ hres' _ _ =>
       rw [hres] at hres'
       cases hres'
@@ -19707,6 +20880,29 @@ theorem history_refusal_state_justified {a : AbstractCall} {s t : HistoryState}
       subst hr'
       exact stateOk
 
+theorem history_closed_take_refusal_requires_empty_queue {a : AbstractCall}
+    {s t : HistoryState} (h : HistoryStep a s t) {rcv : OwnerId} {p : PayloadId}
+    {c : CreditId} (hop : a.op = .take p c rcv) (hres : a.result = .refused .closed) :
+    s.closed = true ∧ s.queueOf rcv = [] := by
+  have hj := history_refusal_state_justified h hres
+  simp [historyRefusalJustified, hop] at hj
+  exact hj
+
+theorem history_commit_point_binds_linearization {h : ConcreteHistory}
+    {abs : AbstractExecution} (hmatch : HistoryMatches h abs)
+    {c : ConcreteCall} (hc : c ∈ h.calls) {a : AbstractCall} (ha : a ∈ abs.calls)
+    (hsign : a.signature = c.signature) :
+    match c.committedAt with
+    | some t => a.linAt = t
+    | none => c.invokedAt ≤ a.linAt ∧ a.linAt ≤ c.observedEnd := by
+  rcases hmatch.linWithin a ha with ⟨c', hc', hsig', hbounds⟩
+  rcases hmatch.abstractMatch a ha with ⟨c0, hc0, hsig0, huniq⟩
+  have hc'0 : c' = c0 := huniq c' hc' hsig'.symm
+  have hc0 : c0 = c := (huniq c hc hsign.symm).symm
+  have hc'c : c' = c := hc'0.trans hc0
+  rw [hc'c] at hbounds
+  exact hbounds
+
 theorem history_refused_send_open_rejected :
     ∀ abs, ¬ HistoryAccepted historyRefusedSendOpen abs := by
   let c : ConcreteCall :=
@@ -19715,6 +20911,7 @@ theorem history_refused_send_open_rejected :
       result := .refused .closed, effects := [], transfers := [] }
   apply history_single_call_no_step (c := c)
   · decide
+  · rfl
   · intro a hsig s hstep
     rcases signature_fields hsig with ⟨_, hop, _, _, _, hres, _, _, _⟩
     cases hstep with
@@ -19728,6 +20925,9 @@ theorem history_refused_send_open_rejected :
         rw [hop] at hop'
         cases hop'
     | submit _ hop' _ _ =>
+        rw [hop] at hop'
+        cases hop'
+    | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
         rw [hop] at hop'
         cases hop'
     | complete _ hop' _ _ =>
@@ -19753,6 +20953,7 @@ theorem history_free_delivery_refused :
       result := .accepted, effects := [.delivered (PayloadId.mk 1)], transfers := [] }
   apply history_single_call_no_step (c := c)
   · decide
+  · rfl
   · intro a hsig s hstep
     rcases signature_fields hsig with ⟨_, hop, _, _, _, hres, _, _, _⟩
     cases hstep with
@@ -19766,6 +20967,9 @@ theorem history_free_delivery_refused :
         rw [hop] at hop'
         cases hop'
     | submit _ hop' _ _ =>
+        rw [hop] at hop'
+        cases hop'
+    | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
         rw [hop] at hop'
         cases hop'
     | complete _ hop' _ _ =>
@@ -19791,6 +20995,7 @@ theorem history_wrong_allocator_rejected :
       result := .accepted, effects := [.allocated (OwnerId.mk 2)], transfers := [] }
   apply history_single_call_no_step (c := c)
   · decide
+  · rfl
   · intro a hsig s hstep
     rcases signature_fields hsig with ⟨_, hop, hactorEq, _, _, hres, _, _, _⟩
     cases hstep with
@@ -19804,6 +21009,9 @@ theorem history_wrong_allocator_rejected :
         rw [hop] at hop'
         cases hop'
     | submit _ hop' _ _ =>
+        rw [hop] at hop'
+        cases hop'
+    | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
         rw [hop] at hop'
         cases hop'
     | complete _ hop' _ _ =>
@@ -19845,21 +21053,30 @@ theorem history_refused_close_no_cutoff_witness :
     · simp [historyRefusalJustified, aClose]
   have hSubmit : HistoryStep aSubmit historyInitial s2 := by
     refine HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1)
-      ?_ ?_ ?_ ?_
+      ?_ ?_ ?_ ?_ ?_ ?_
     · rfl
     · rfl
     · rfl
     · decide
-  have hTrace : AbstractTrace historyInitial
-      historyRefusedCloseThenSubmitAbstract.calls s2 := by
-    have htr : AbstractTrace historyInitial [aClose, aSubmit] s2 :=
-      AbstractTrace.cons hClose (AbstractTrace.cons hSubmit (AbstractTrace.nil s2))
-    simpa [historyRefusedCloseThenSubmitAbstract, aClose, aSubmit] using htr
+    · rfl
+    · rfl
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyRefusedCloseThenSubmitAbstract.calls
+        historyRefusedCloseThenSubmitAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aClose, AbstractEvent.call aSubmit] s2 :=
+      AbstractReplay.consCall hClose (AbstractReplay.consCall hSubmit (AbstractReplay.nil s2))
+    simpa [historyRefusedCloseThenSubmitAbstract, aClose, aSubmit,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
   have hLegal : AbstractLegal historyRefusedCloseThenSubmitAbstract := by
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · exact ⟨s2, hTrace⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact ⟨s2, hReplay⟩
     · decide
     · decide
+    · decide
+    · decide
+    · intro comp hc; simp [historyRefusedCloseThenSubmitAbstract] at hc
+    · intro comp hc; simp [historyRefusedCloseThenSubmitAbstract] at hc
     · intro comp hc; simp [historyRefusedCloseThenSubmitAbstract] at hc
     · decide
     · intro comp hc; simp [historyRefusedCloseThenSubmitAbstract] at hc
@@ -19901,16 +21118,23 @@ theorem history_submit_after_close_refused_witness :
     · rfl
     · rfl
     · simp [historyRefusalJustified, sClosed, aSubmit]
-  have hTrace : AbstractTrace historyInitial
-      historySubmitAfterCloseRefusedAbstract.calls sClosed := by
-    have htr : AbstractTrace historyInitial [aClose, aSubmit] sClosed :=
-      AbstractTrace.cons hClose (AbstractTrace.cons hRefuse (AbstractTrace.nil sClosed))
-    simpa [historySubmitAfterCloseRefusedAbstract, aClose, aSubmit] using htr
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historySubmitAfterCloseRefusedAbstract.calls
+        historySubmitAfterCloseRefusedAbstract.completions) sClosed := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aClose, AbstractEvent.call aSubmit] sClosed :=
+      AbstractReplay.consCall hClose (AbstractReplay.consCall hRefuse (AbstractReplay.nil sClosed))
+    simpa [historySubmitAfterCloseRefusedAbstract, aClose, aSubmit,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
   have hLegal : AbstractLegal historySubmitAfterCloseRefusedAbstract := by
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · exact ⟨sClosed, hTrace⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact ⟨sClosed, hReplay⟩
     · decide
     · decide
+    · decide
+    · decide
+    · intro comp hc; simp [historySubmitAfterCloseRefusedAbstract] at hc
+    · intro comp hc; simp [historySubmitAfterCloseRefusedAbstract] at hc
     · intro comp hc; simp [historySubmitAfterCloseRefusedAbstract] at hc
     · decide
     · intro comp hc; simp [historySubmitAfterCloseRefusedAbstract] at hc
@@ -19941,16 +21165,22 @@ theorem history_refused_take_without_send_witness :
     · rfl
     · rfl
     · simp [historyRefusalJustified, historyInitial, HistoryState.queueOf, a]
-  have hTrace : AbstractTrace historyInitial
-      historyRefusedTakeEmptyAbstract.calls historyInitial := by
-    have htr : AbstractTrace historyInitial [a] historyInitial :=
-      AbstractTrace.cons hStep (AbstractTrace.nil historyInitial)
-    simpa [historyRefusedTakeEmptyAbstract, a] using htr
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyRefusedTakeEmptyAbstract.calls
+        historyRefusedTakeEmptyAbstract.completions) historyInitial := by
+    have htr : AbstractReplay historyInitial [AbstractEvent.call a] historyInitial :=
+      AbstractReplay.consCall hStep (AbstractReplay.nil historyInitial)
+    simpa [historyRefusedTakeEmptyAbstract, a, interleaveAbstractEvents,
+      splitCompletionsBefore] using htr
   have hLegal : AbstractLegal historyRefusedTakeEmptyAbstract := by
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · exact ⟨historyInitial, hTrace⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact ⟨historyInitial, hReplay⟩
     · decide
     · decide
+    · decide
+    · decide
+    · intro comp hc; simp [historyRefusedTakeEmptyAbstract] at hc
+    · intro comp hc; simp [historyRefusedTakeEmptyAbstract] at hc
     · intro comp hc; simp [historyRefusedTakeEmptyAbstract] at hc
     · decide
     · intro comp hc; simp [historyRefusedTakeEmptyAbstract] at hc
@@ -20063,37 +21293,73 @@ private theorem history_agreeing_terminal_forms_legal :
   let s2 : HistoryState := { s1 with completedKeys := [RequestId.mk 1] }
   let aSubmit : AbstractCall := historyAgreeingTerminalFormsAbstract.calls[0]' (by decide)
   let aComplete : AbstractCall := historyAgreeingTerminalFormsAbstract.calls[1]' (by decide)
+  let comp0 : AbstractCompletion :=
+    { callId := CallId.mk 1, key := RequestId.mk 1, completedAt := 3,
+      result := .completed (RequestId.mk 1), transfers := [] }
   have hSubmit : HistoryStep aSubmit historyInitial s1 := by
-    refine HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) ?_ ?_ ?_ ?_
+    refine HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1)
+      ?_ ?_ ?_ ?_ ?_ ?_
     · rfl
     · rfl
     · rfl
     · decide
+    · rfl
+    · rfl
   have hComplete : HistoryStep aComplete s1 s2 := by
-    refine HistoryStep.complete (s := s1) (key := RequestId.mk 1) ?_ ?_ ?_ ?_
+    refine HistoryStep.complete (s := s1) (key := RequestId.mk 1)
+      ?_ ?_ ?_ ?_ ?_ ?_
     · rfl
     · rfl
     · decide
     · decide
-  have hTrace : AbstractTrace historyInitial
-      historyAgreeingTerminalFormsAbstract.calls s2 := by
-    have htr : AbstractTrace historyInitial [aSubmit, aComplete] s2 :=
-      AbstractTrace.cons hSubmit (AbstractTrace.cons hComplete (AbstractTrace.nil s2))
-    simpa [historyAgreeingTerminalFormsAbstract, aSubmit, aComplete] using htr
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · exact ⟨s2, hTrace⟩
-  · decide
+    · rfl
+    · rfl
+  have hComp : HistoryCompletionStep comp0 s2 s2 := by
+    refine HistoryCompletionStep.completePaired (s := s2) (key := RequestId.mk 1)
+      ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyAgreeingTerminalFormsAbstract.calls
+        historyAgreeingTerminalFormsAbstract.completions) s2 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSubmit, AbstractEvent.call aComplete,
+          AbstractEvent.completion comp0] s2 :=
+      AbstractReplay.consCall hSubmit
+        (AbstractReplay.consCall hComplete
+          (AbstractReplay.consCompletion hComp (AbstractReplay.nil s2)))
+    simpa [historyAgreeingTerminalFormsAbstract, aSubmit, aComplete, comp0,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s2, hReplay⟩
   · decide
   · decide
   · decide
   · decide
   · intro comp hc tr htr
-    have hcomp : comp =
-        { callId := CallId.mk 1, key := RequestId.mk 1, completedAt := 3,
-          result := .completed (RequestId.mk 1), transfers := [] } := by
-      simpa [historyAgreeingTerminalFormsAbstract] using hc
+    have hcomp : comp = comp0 := by
+      simpa [historyAgreeingTerminalFormsAbstract, comp0] using hc
     subst hcomp
-    simp at htr
+    simp [comp0] at htr
+  · intro comp hc a ha hres
+    have hcomp : comp = comp0 := by
+      simpa [historyAgreeingTerminalFormsAbstract, comp0] using hc
+    subst hcomp
+    simp only [historyAgreeingTerminalFormsAbstract, List.mem_cons,
+      List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl
+    · simp [aSubmit] at hres
+    · simp [aComplete, comp0]
+  · decide
+  · decide
+  · decide
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by
+      simpa [historyAgreeingTerminalFormsAbstract, comp0] using hc
+    subst hcomp
+    simp [comp0] at htr
   · refine ⟨?_, ?_⟩
     · intro c
       simp [transferOccurrences, historyAgreeingTerminalFormsAbstract, List.flatMap_cons,
@@ -20113,25 +21379,55 @@ theorem history_agreeing_terminal_forms_witness :
 
 private theorem history_completion_transfer_accepted_legal :
     AbstractLegal historyCompletionTransferAcceptedAbstract := by
-  let s1 : HistoryState := { historyInitial with submittedKeys := [RequestId.mk 1] }
+  let s1 : HistoryState :=
+    { historyInitial with
+        pendingCredits := [CreditId.mk 1],
+        submittedKeys := [RequestId.mk 1],
+        requestCredits := [(CreditId.mk 1, OwnerId.mk 1, RequestId.mk 1)] }
   let s2 : HistoryState :=
     { historyInitial with
-      committed := [PayloadId.mk 1],
-      owners := [(PayloadId.mk 1, OwnerId.mk 1)],
-      pendingCredits := [CreditId.mk 1],
-      submittedKeys := [RequestId.mk 1],
-      queues := [(OwnerId.mk 1, [PayloadId.mk 1])],
-      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 1)] }
+        committed := [PayloadId.mk 1],
+        owners := [(PayloadId.mk 1, OwnerId.mk 1)],
+        pendingCredits := [CreditId.mk 1, CreditId.mk 2],
+        submittedKeys := [RequestId.mk 1],
+        requestCredits := [(CreditId.mk 1, OwnerId.mk 1, RequestId.mk 1)],
+        queues := [(OwnerId.mk 1, [PayloadId.mk 1])],
+        creditBindings := [(PayloadId.mk 1, CreditId.mk 2, OwnerId.mk 1)] }
+  let comp0 : AbstractCompletion :=
+    { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
+      result := .completed (RequestId.mk 1),
+      transfers := [.creditConsumed (CreditId.mk 1)] }
+  let s3 : HistoryState :=
+    { s2 with
+        pendingCredits := s2.pendingCredits.filter
+          (fun x => decide (x ≠ CreditId.mk 1)),
+        consumedCredits := s2.consumedCredits ++ [CreditId.mk 1],
+        completedKeys := s2.completedKeys ++ [RequestId.mk 1] }
+  let s4 : HistoryState :=
+    { s3 with
+        committed := s3.committed.filter (fun x => decide (x ≠ PayloadId.mk 1)),
+        owners := s3.owners.filter (fun x => decide (x.1 ≠ PayloadId.mk 1)),
+        pendingCredits := s3.pendingCredits.filter (fun x => decide (x ≠ CreditId.mk 2)),
+        consumedCredits := s3.consumedCredits ++ [CreditId.mk 2],
+        queues := (s3.setQueue (OwnerId.mk 1) []).queues,
+        creditBindings := s3.creditBindings.filter
+          (fun x => decide (x ≠ (PayloadId.mk 1, CreditId.mk 2, OwnerId.mk 1))) }
   let aSubmit : AbstractCall := historyCompletionTransferAcceptedAbstract.calls[0]' (by decide)
   let aSend : AbstractCall := historyCompletionTransferAcceptedAbstract.calls[1]' (by decide)
+  let aTake : AbstractCall := historyCompletionTransferAcceptedAbstract.calls[2]' (by decide)
   have hSubmit : HistoryStep aSubmit historyInitial s1 := by
-    refine HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) ?_ ?_ ?_ ?_
+    refine HistoryStep.submitWithCredit (s := historyInitial) (key := RequestId.mk 1)
+      (c := CreditId.mk 1) (owner := OwnerId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
     · rfl
     · rfl
     · rfl
     · decide
+    · decide
+    · rfl
+    · rfl
+    · rfl
   have hSend : HistoryStep aSend s1 s2 := by
-    refine HistoryStep.send (s := s1) (p := PayloadId.mk 1) (c := CreditId.mk 1)
+    refine HistoryStep.send (s := s1) (p := PayloadId.mk 1) (c := CreditId.mk 2)
       ?_ ?_ ?_ ?_ ?_ ?_ ?_
     · rfl
     · rfl
@@ -20140,21 +21436,65 @@ private theorem history_completion_transfer_accepted_legal :
     · decide
     · rfl
     · rfl
-  have hTrace : AbstractTrace historyInitial
-      historyCompletionTransferAcceptedAbstract.calls s2 := by
-    have htr : AbstractTrace historyInitial [aSubmit, aSend] s2 :=
-      AbstractTrace.cons hSubmit (AbstractTrace.cons hSend (AbstractTrace.nil s2))
-    simpa [historyCompletionTransferAcceptedAbstract, aSubmit, aSend] using htr
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · exact ⟨s2, hTrace⟩
+  have hComp : HistoryCompletionStep comp0 s2 s3 := by
+    refine HistoryCompletionStep.completeReadCredit (s := s2) (key := RequestId.mk 1)
+      (c := CreditId.mk 1) (owner := OwnerId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · decide
+    · decide
+    · decide
+  have hTake : HistoryStep aTake s3 s4 := by
+    refine HistoryStep.take (s := s3) (p := PayloadId.mk 1) (c := CreditId.mk 2)
+      (rest := []) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · decide
+    · rfl
+    · decide
+    · rfl
+    · rfl
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyCompletionTransferAcceptedAbstract.calls
+        historyCompletionTransferAcceptedAbstract.completions) s4 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aSubmit, AbstractEvent.call aSend,
+          AbstractEvent.completion comp0, AbstractEvent.call aTake] s4 :=
+      AbstractReplay.consCall hSubmit
+        (AbstractReplay.consCall hSend
+          (AbstractReplay.consCompletion hComp
+            (AbstractReplay.consCall hTake (AbstractReplay.nil s4))))
+    simpa [historyCompletionTransferAcceptedAbstract, aSubmit, aSend, aTake, comp0,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s4, hReplay⟩
   · decide
   · decide
+  · decide
+  · decide
+  · intro comp hc tr htr
+    have hcomp : comp = comp0 := by
+      simpa [historyCompletionTransferAcceptedAbstract, comp0] using hc
+    subst hcomp
+    simp [comp0] at htr
+    exact ⟨CreditId.mk 1, htr⟩
+  · intro comp hc a ha hres
+    have hcomp : comp = comp0 := by
+      simpa [historyCompletionTransferAcceptedAbstract, comp0] using hc
+    subst hcomp
+    simp only [historyCompletionTransferAcceptedAbstract, List.mem_cons,
+      List.not_mem_nil, or_false] at ha
+    rcases ha with rfl | rfl | rfl
+    · simp [aSubmit] at hres
+    · simp [aSend] at hres
+    · simp [aTake] at hres
   · intro comp hc
-    have hcomp : comp =
-        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
-          result := .completed (RequestId.mk 1),
-          transfers := [.creditConsumed (CreditId.mk 1)] } := by
-      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    have hcomp : comp = comp0 := by
+      simpa [historyCompletionTransferAcceptedAbstract, comp0] using hc
     subst hcomp
     refine ⟨?_, ?_, ?_, ?_⟩
     · refine ⟨aSubmit, ?_, ?_⟩
@@ -20163,60 +21503,58 @@ private theorem history_completion_transfer_accepted_legal :
     · intro a ha hres
       simp only [historyCompletionTransferAcceptedAbstract, List.mem_cons,
         List.not_mem_nil, or_false] at ha
-      rcases ha with rfl | rfl
+      rcases ha with rfl | rfl | rfl
       · simp [aSubmit] at hres
       · simp [aSend] at hres
+      · simp [aTake] at hres
     · intro a1 ha1 a2 ha2 hres1 hres2
       simp only [historyCompletionTransferAcceptedAbstract, List.mem_cons,
         List.not_mem_nil, or_false] at ha1 ha2
-      rcases ha1 with rfl | rfl <;> rcases ha2 with rfl | rfl <;>
-        simp_all [aSubmit, aSend]
+      rcases ha1 with rfl | rfl | rfl <;> rcases ha2 with rfl | rfl | rfl <;>
+        simp_all [aSubmit, aSend, aTake]
     · intro comp2 hp hc2
-      have hEq : comp2 =
-          { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
-            result := .completed (RequestId.mk 1),
-            transfers := [.creditConsumed (CreditId.mk 1)] } := by
-        simpa [historyCompletionTransferAcceptedAbstract] using hp
+      have hEq : comp2 = comp0 := by
+        simpa [historyCompletionTransferAcceptedAbstract, comp0] using hp
       subst hEq
       rfl
   · decide
   · intro comp hc
-    have hcomp : comp =
-        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
-          result := .completed (RequestId.mk 1),
-          transfers := [.creditConsumed (CreditId.mk 1)] } := by
-      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    have hcomp : comp = comp0 := by
+      simpa [historyCompletionTransferAcceptedAbstract, comp0] using hc
     subst hcomp
     rfl
   · intro comp hc tr htr
-    have hcomp : comp =
-        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
-          result := .completed (RequestId.mk 1),
-          transfers := [.creditConsumed (CreditId.mk 1)] } := by
-      simpa [historyCompletionTransferAcceptedAbstract] using hc
+    have hcomp : comp = comp0 := by
+      simpa [historyCompletionTransferAcceptedAbstract, comp0] using hc
     subst hcomp
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at htr
+    simp [comp0] at htr
     subst htr
     refine ⟨aSubmit, ?_, rfl, rfl, by decide, ?_⟩
     · simp [historyCompletionTransferAcceptedAbstract, aSubmit]
-    · unfold TransferBackedAt
-      refine ⟨aSend, ?_, ?_, .creditCreated (CreditId.mk 1) (OwnerId.mk 1), ?_,
-        OwnerId.mk 1, rfl⟩
-      · simp [historyCompletionTransferAcceptedAbstract, aSend]
-      · simp [historyCompletionTransferAcceptedAbstract, aSend]
-      · simp [historyCompletionTransferAcceptedAbstract, aSend]
+    · refine ⟨OwnerId.mk 1, ?_⟩
+      simp [historyCompletionTransferAcceptedAbstract, aSubmit]
   · refine ⟨?_, ?_⟩
     · intro c
-      by_cases hc : c = CreditId.mk 1
-      · subst hc
+      by_cases h1 : c = CreditId.mk 1
+      · subst h1
         decide
-      · have hc' : ¬ (CreditId.mk 1 = c) := fun h => hc h.symm
-        have hne : decide (CreditId.mk 1 = c) = false := by simp [hc']
-        simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
-          List.flatMap_cons, List.flatMap_nil, List.countP_cons, hne]
+      · by_cases h2 : c = CreditId.mk 2
+        · subst h2
+          decide
+        · have h1' : ¬ (CreditId.mk 1 = c) := fun h => h1 h.symm
+          have h2' : ¬ (CreditId.mk 2 = c) := fun h => h2 h.symm
+          have h1f : decide (CreditId.mk 1 = c) = false := by simp [h1']
+          have h2f : decide (CreditId.mk 2 = c) = false := by simp [h2']
+          simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
+            List.flatMap_cons, List.flatMap_nil, List.countP_cons, h1f, h2f]
     · intro p
-      simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
-        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+      by_cases hp : p = PayloadId.mk 1
+      · subst hp
+        decide
+      · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+        have hpf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+        simp [transferOccurrences, historyCompletionTransferAcceptedAbstract,
+          List.flatMap_cons, List.flatMap_nil, List.countP_cons, hpf]
 
 private theorem history_completion_transfer_accepted_matches :
     HistoryMatches historyCompletionTransferAccepted
@@ -20229,104 +21567,200 @@ theorem history_completion_transfer_accepted_witness :
     history_completion_transfer_accepted_legal,
     history_completion_transfer_accepted_matches⟩
 
+private theorem countP_pos_of_mem {α : Type} (p : α → Bool) :
+    ∀ {l : List α} {x : α}, x ∈ l → p x = true → 0 < l.countP p := by
+  intro l
+  induction l with
+  | nil => intro x hx; simp at hx
+  | cons y ys ih =>
+      intro x hx hp
+      simp only [List.countP_cons]
+      rcases List.mem_cons.mp hx with rfl | hys
+      · simp [hp]
+      · have ihp := ih hys hp
+        cases p y <;> simp_all [Bool.false_eq_true]
+
 theorem history_completion_transfers_prior_and_unique {h : ConcreteHistory}
     {abs : AbstractExecution} (hacc : HistoryAccepted h abs)
     {comp : AbstractCompletion} (hmem : comp ∈ abs.completions)
     {tr : IdentityTransfer} (htr : tr ∈ comp.transfers) :
-    ∃ a ∈ abs.calls, a.id = comp.callId ∧ a.result = .submitted comp.key ∧
-      a.linAt ≤ comp.completedAt ∧ TransferBackedAt abs comp.completedAt tr := by
+    (∃ a ∈ abs.calls, a.id = comp.callId ∧ a.result = .submitted comp.key ∧
+      a.linAt ≤ comp.completedAt ∧ TransferBackedAt abs comp.completedAt tr) ∧
+    TransferConsumptionUnique abs ∧
+    (∀ c, tr = .creditConsumed c →
+      (transferOccurrences abs).countP
+        (fun t => match t with
+          | .creditConsumed c' => decide (c' = c) | _ => false) = 1) := by
   rcases hacc with ⟨_, hlegal, _⟩
-  exact hlegal.completion_transfers_backed comp hmem tr htr
+  have hprior : ∃ a ∈ abs.calls, a.id = comp.callId ∧ a.result = .submitted comp.key ∧
+      a.linAt ≤ comp.completedAt ∧ TransferBackedAt abs comp.completedAt tr := by
+    rcases hlegal.completion_transfers_backed comp hmem tr htr with
+      ⟨a, ha, hid, hres, hlin, hb⟩
+    refine ⟨a, ha, hid, hres, hlin, ?_⟩
+    cases tr with
+    | creditConsumed c =>
+        rcases hb with ⟨owner, hmemTr⟩
+        unfold TransferBackedAt
+        exact ⟨a, ha, hlin, .creditCreated c owner, hmemTr, owner, rfl⟩
+    | creditCreated _ _ => exact hb
+    | payloadCommitted _ _ => exact hb
+    | payloadTaken _ _ => exact hb
+  refine ⟨hprior, hlegal.completion_transfers_unique, ?_⟩
+  intro c hEq
+  have hmemOcc : tr ∈ transferOccurrences abs := by
+    unfold transferOccurrences
+    exact List.mem_append.mpr (Or.inr (List.mem_flatMap.mpr ⟨comp, hmem, htr⟩))
+  let p : IdentityTransfer → Bool := fun t =>
+    match t with | .creditConsumed c' => decide (c' = c) | _ => false
+  have hp : p tr = true := by
+    dsimp [p]
+    rw [hEq]
+    simp
+  have hpos := countP_pos_of_mem p hmemOcc hp
+  have hle := hlegal.completion_transfers_unique.1 c
+  change (transferOccurrences abs).countP p ≤ 1 at hle
+  change (transferOccurrences abs).countP p = 1
+  omega
+
+theorem history_completion_read_credit_released_once {h : ConcreteHistory}
+    {abs : AbstractExecution} (hacc : HistoryAccepted h abs)
+    {comp : AbstractCompletion} (hmem : comp ∈ abs.completions) {c : CreditId}
+    (htr : (.creditConsumed c : IdentityTransfer) ∈ comp.transfers) :
+    ∃ submit : AbstractCall, submit ∈ abs.calls ∧ submit.id = comp.callId ∧
+      submit.result = .submitted comp.key ∧ submit.linAt ≤ comp.completedAt ∧
+      (transferOccurrences abs).countP
+        (fun t => match t with
+          | .creditConsumed c' => decide (c' = c) | _ => false) = 1 := by
+  have h := history_completion_transfers_prior_and_unique hacc hmem htr
+  rcases h.1 with ⟨a, ha, hid, hres, hlin, _⟩
+  exact ⟨a, ha, hid, hres, hlin, h.2.2 c rfl⟩
+
+theorem history_completion_step_releases_bound_read_credit
+    {comp : AbstractCompletion} {s t : HistoryState}
+    (h : HistoryCompletionStep comp s t) {c : CreditId}
+    (htr : (.creditConsumed c : IdentityTransfer) ∈ comp.transfers) :
+    ∃ (key : RequestId) (owner : OwnerId),
+      comp.result = .completed key ∧ comp.transfers = [.creditConsumed c] ∧
+      (c, owner, key) ∈ s.requestCredits ∧ c ∈ s.pendingCredits ∧
+      c ∉ s.consumedCredits ∧ key ∈ s.submittedKeys ∧ key ∉ s.completedKeys ∧
+      t.pendingCredits = s.pendingCredits.filter (fun x => decide (x ≠ c)) ∧
+      t.consumedCredits = s.consumedCredits ++ [c] ∧
+      t.completedKeys = s.completedKeys ++ [key] := by
+  cases h with
+  | completeEmpty key hres htrEmpty _ _ =>
+      rw [htrEmpty] at htr
+      simp at htr
+  | completeReadCredit key c' owner hres htrList bound pending notConsumed submitted
+      notCompleted =>
+      rw [htrList] at htr
+      simp only [List.mem_singleton] at htr
+      injection htr with hcc
+      subst hcc
+      exact ⟨key, owner, hres, htrList, bound, pending, notConsumed, submitted,
+        notCompleted, rfl, rfl, rfl⟩
+  | completePaired key hres htrEmpty _ _ =>
+      rw [htrEmpty] at htr
+      simp at htr
+
+private theorem mem_splitCompletionsBefore {t : Nat} {comps : List AbstractCompletion}
+    {comp : AbstractCompletion} (hmem : comp ∈ comps) :
+    AbstractEvent.completion comp ∈ (splitCompletionsBefore t comps).1 ∨
+      comp ∈ (splitCompletionsBefore t comps).2 := by
+  induction comps with
+  | nil => simp at hmem
+  | cons c rest ih =>
+      rcases List.mem_cons.mp hmem with rfl | hrest
+      · by_cases hlt : comp.completedAt < t
+        · simp only [splitCompletionsBefore, hlt, ↓reduceIte]
+          exact Or.inl (by simp)
+        · simp only [splitCompletionsBefore, hlt, ↓reduceIte]
+          exact Or.inr (by simp)
+      · by_cases hlt : c.completedAt < t
+        · rcases ih hrest with hev | hrem
+          · simp only [splitCompletionsBefore, hlt, ↓reduceIte]
+            exact Or.inl (by simp [hev])
+          · simp only [splitCompletionsBefore, hlt, ↓reduceIte]
+            exact Or.inr hrem
+        · simp only [splitCompletionsBefore, hlt, ↓reduceIte]
+          exact Or.inr (List.mem_cons.mpr (Or.inr hrest))
+
+private theorem mem_interleave_completion (calls : List AbstractCall)
+    (comps : List AbstractCompletion) {comp : AbstractCompletion}
+    (hmem : comp ∈ comps) :
+    AbstractEvent.completion comp ∈ interleaveAbstractEvents calls comps := by
+  induction calls generalizing comps with
+  | nil =>
+      simp only [interleaveAbstractEvents]
+      exact List.mem_map.mpr ⟨comp, hmem, rfl⟩
+  | cons c cs ih =>
+      rcases hs : splitCompletionsBefore c.linAt comps with ⟨evs, rem⟩
+      have hmem' := mem_splitCompletionsBefore (t := c.linAt) hmem
+      rw [hs] at hmem'
+      simp only [interleaveAbstractEvents, hs]
+      rcases hmem' with hev | hrem
+      · exact List.mem_append.mpr (Or.inl hev)
+      · exact List.mem_append.mpr
+          (Or.inr (List.mem_cons.mpr (Or.inr (ih (comps := rem) hrem))))
+
+private theorem abstractReplay_completion_step_of_mem {s u : HistoryState}
+    {events : List AbstractEvent} (hr : AbstractReplay s events u)
+    {comp : AbstractCompletion}
+    (hmem : AbstractEvent.completion comp ∈ events) :
+    ∃ sPre sPost, HistoryCompletionStep comp sPre sPost := by
+  induction hr with
+  | nil _ =>
+      simp at hmem
+  | consCall hstep hrest ih =>
+      rcases List.mem_cons.mp hmem with hhead | htail
+      · cases hhead
+      · exact ih htail
+  | consCompletion hcomp hrest ih =>
+      rcases List.mem_cons.mp hmem with hhead | htail
+      · cases hhead
+        exact ⟨_, _, hcomp⟩
+      · exact ih htail
+
+theorem history_completion_credit_bound_to_submit {h : ConcreteHistory}
+    {abs : AbstractExecution} (hacc : HistoryAccepted h abs)
+    {comp : AbstractCompletion} (hmem : comp ∈ abs.completions) {c : CreditId}
+    (htr : (.creditConsumed c : IdentityTransfer) ∈ comp.transfers) :
+    ∃ (owner : OwnerId) (sPre sPost : HistoryState),
+      HistoryCompletionStep comp sPre sPost ∧
+      (c, owner, comp.key) ∈ sPre.requestCredits ∧ c ∈ sPre.pendingCredits := by
+  rcases hacc with ⟨_, hlegal, _⟩
+  rcases hlegal.replay with ⟨sEnd, hrep⟩
+  have hmemEvents : AbstractEvent.completion comp ∈
+      interleaveAbstractEvents abs.calls abs.completions :=
+    mem_interleave_completion abs.calls abs.completions hmem
+  rcases abstractReplay_completion_step_of_mem hrep hmemEvents with ⟨sPre, sPost, hstep⟩
+  rcases history_completion_step_releases_bound_read_credit hstep htr with
+    ⟨key, owner, hres, htrList, bound, pending, notConsumed, submitted,
+      notCompleted, hpending, hconsumed, hcompleted⟩
+  have hkey : key = comp.key := by
+    have hv := hlegal.completion_results_valid comp hmem
+    rw [hres] at hv
+    injection hv
+  rw [show key = comp.key from hkey] at bound
+  exact ⟨owner, sPre, sPost, hstep, bound, pending⟩
+
+theorem history_completion_paired_transfer_free {h : ConcreteHistory}
+    {abs : AbstractExecution} (hacc : HistoryAccepted h abs)
+    {comp : AbstractCompletion} (hmem : comp ∈ abs.completions)
+    {a : AbstractCall} (ha : a ∈ abs.calls)
+    (hres : a.result = .completed comp.key) :
+    comp.transfers = [] ∧ a.transfers = [] ∧ a.effects = [] := by
+  rcases hacc with ⟨_, hlegal, _⟩
+  exact hlegal.completion_paired_transfer_free comp hmem a ha hres
 
 theorem history_completion_transfer_future_rejected :
     ∀ abs, ¬ HistoryAccepted historyCompletionFutureTransfer abs := by
-  intro abs hacc
-  rcases hacc with ⟨_, hlegal, hmatch⟩
-  let cc : ConcreteCompletion :=
-    { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
-      result := .completed (RequestId.mk 1),
-      transfers := [.creditConsumed (CreditId.mk 1)] }
-  have hcc : cc ∈ historyCompletionFutureTransfer.completions := by decide
-  rcases completion_mem_of_perm hmatch hcc with ⟨comp, hcompMem, hsigComp⟩
-  rcases completion_fields hsigComp with ⟨_, _, hcompTime, _, hcompTr⟩
-  have hcompTime2 : comp.completedAt = 2 := by simpa [cc] using hcompTime
-  have hcompTr2 : comp.transfers = [.creditConsumed (CreditId.mk 1)] := by
-    simpa [cc] using hcompTr
-  have htr : (.creditConsumed (CreditId.mk 1) : IdentityTransfer) ∈ comp.transfers := by
-    rw [hcompTr2]
-    simp
-  have hback := hlegal.completion_transfers_backed comp hcompMem _ htr
-  rcases hback with ⟨a, ha, _hid, _hres, hlin, hback⟩
-  rw [hcompTime2] at hlin
-  unfold TransferBackedAt at hback
-  rw [hcompTime2] at hback
-  rcases hback with ⟨a', ha', hlin', e, he, owner, heq⟩
-  rcases hmatch.abstractMatch a' ha' with ⟨c', hc', hsig', huniq⟩
-  rcases signature_fields hsig' with ⟨_, _, _, _, _, _, _, htrEq, _⟩
-  have hmem : e ∈ c'.transfers := by
-    rw [← htrEq]
-    exact he
-  rw [heq] at hmem
-  rcases hmatch.linWithin a' ha' with ⟨cLin, hcLin, hsigLin, hinvLe, _⟩
-  have hcLinEq : cLin = c' := huniq cLin hcLin hsigLin.symm
-  have hinvLe' : c'.invokedAt ≤ a'.linAt := by
-    rw [← hcLinEq]
-    exact hinvLe
-  have hc'list : c' ∈
-      [ ({ id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
-           recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
-           result := .submitted (RequestId.mk 1) } : ConcreteCall),
-        ({ id := CallId.mk 1, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
-           actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4,
-           result := .accepted, effects := [.retained (PayloadId.mk 1)],
-           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
-                         .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] } : ConcreteCall)] := by
-    simpa [historyCompletionFutureTransfer] using hc'
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hc'list
-  rcases hc'list with h0 | h1
-  · rw [h0] at hmem
-    simp at hmem
-  · rw [h1] at hinvLe'
-    simp at hinvLe'
-    omega
+  apply history_concrete_rejected
+  decide
 
 theorem history_completion_double_consume_rejected :
     ∀ abs, ¬ HistoryAccepted historyCompletionDoubleConsume abs := by
-  intro abs hacc
-  rcases hacc with ⟨_, hlegal, hmatch⟩
-  let cc : ConcreteCompletion :=
-    { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 4,
-      result := .completed (RequestId.mk 1),
-      transfers := [.creditConsumed (CreditId.mk 1),
-                    .creditConsumed (CreditId.mk 1)] }
-  have hcc : cc ∈ historyCompletionDoubleConsume.completions := by decide
-  rcases completion_mem_of_perm hmatch hcc with ⟨comp, hcompMem, hsigComp⟩
-  rcases completion_fields hsigComp with ⟨_, _, _, _, hcompTr⟩
-  have hcompTr2 : comp.transfers =
-      [.creditConsumed (CreditId.mk 1), .creditConsumed (CreditId.mk 1)] := by
-    simpa [cc] using hcompTr
-  have hlen : abs.completions.length = 1 := by
-    have hp := hmatch.completions_perm.length_eq
-    simp [historyCompletionDoubleConsume] at hp
-    omega
-  have hcomps : abs.completions = [comp] := by
-    rcases List.length_eq_one_iff.mp hlen with ⟨x, hx⟩
-    have hcx : comp = x := by
-      rw [hx] at hcompMem
-      simpa using hcompMem
-    subst hcx
-    exact hx
-  let p : IdentityTransfer → Bool := fun tr =>
-    match tr with | .creditConsumed c' => decide (c' = CreditId.mk 1) | _ => false
-  have hcount : (transferOccurrences abs).countP p =
-      (abs.calls.flatMap (fun a => a.transfers)).countP p + 2 := by
-    rw [transferOccurrences, hcomps]
-    simp [List.flatMap_cons, List.flatMap_nil, List.countP_append, List.countP_cons,
-      hcompTr2, p]
-  have huniq : (transferOccurrences abs).countP p ≤ 1 :=
-    hlegal.completion_transfers_unique.1 (CreditId.mk 1)
-  rw [hcount] at huniq
-  omega
+  apply history_concrete_rejected
+  decide
 
 def historyProjectionMismatch : ConcreteHistory :=
   { calls :=
@@ -20374,6 +21808,295 @@ theorem history_projection_disagreement_rejected :
     ∀ abs, ¬ HistoryAccepted historyProjectionMismatch abs := by
   apply history_concrete_rejected
   decide
+
+theorem history_completion_wrong_credit_rejected :
+    ∀ abs, ¬ HistoryAccepted historyCompletionWrongCredit abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_completion_creation_rejected :
+    ∀ abs, ¬ HistoryAccepted historyCompletionCreation abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_submit_effect_rejected :
+    ∀ abs, ¬ HistoryAccepted historySubmitEffect abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_submit_consumed_transfer_rejected :
+    ∀ abs, ¬ HistoryAccepted historySubmitConsumedTransfer abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_close_commit_overlap_submit_rejected :
+    ∀ abs, ¬ HistoryAccepted historyCloseCommitOverlapSubmit abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_paired_transfer_rejected :
+    ∀ abs, ¬ HistoryAccepted historyPairedTransfer abs := by
+  apply history_concrete_rejected
+  decide
+
+private theorem history_step_send_fields {a : AbstractCall} {s t : HistoryState}
+    {p : PayloadId} {c : CreditId} {r : OwnerId}
+    (h : HistoryStep a s t) (hop : a.op = .send p c r) (hres : a.result = .accepted) :
+    s.closed = false ∧ t.queueOf r = s.queueOf r ++ [p] := by
+  cases h with
+  | send p' c' hop' hres' openAdmit freshP freshC heff htr =>
+      have hp := hop.symm.trans hop'
+      injection hp with hp1 hp2 hp3
+      refine ⟨openAdmit, ?_⟩
+      change (s.appendQueue a.recipient p').queueOf r = s.queueOf r ++ [p]
+      simpa [hp1, hp3] using queueOf_appendQueue_own s r p
+  | take _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | wake _ hop' _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submit _ hop' _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | complete _ hop' _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | close hop' _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | effect _ hop' _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | refuse r hres' _ _ _ =>
+      rw [hres] at hres'
+      cases hres'
+
+private theorem history_step_close_fields {a : AbstractCall} {s t : HistoryState}
+    (h : HistoryStep a s t) (hop : a.op = .close) (hres : a.result = .closed) :
+    s.closed = false ∧ t.closed = true ∧ t.queues = s.queues := by
+  cases h with
+  | send _ _ hop' _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | take _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | wake _ hop' _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submit _ hop' _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | submitWithCredit _ _ _ hop' _ _ _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | complete _ hop' _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | close hop' _ openAdmit _ _ =>
+      exact ⟨openAdmit, rfl, rfl⟩
+  | effect _ hop' _ _ _ _ _ =>
+      rw [hop] at hop'
+      cases hop'
+  | refuse r hres' _ _ _ =>
+      rw [hres] at hres'
+      cases hres'
+
+private theorem sorted_three_eq_of_mem {α : Type} (f : α → Nat)
+    {l : List α} {a b c : α}
+    (hlen : l.length = 3)
+    (hmemA : a ∈ l) (hmemB : b ∈ l) (hmemC : c ∈ l)
+    (hAB : a ≠ b) (hAC : a ≠ c) (hBC : b ≠ c)
+    (hsort : l.Pairwise (fun x y => f x ≤ f y))
+    (hab : f a < f b) (hbc : f b < f c) :
+    l = [a, b, c] := by
+  rcases l with _ | ⟨x, _ | ⟨y, _ | ⟨z, rest⟩⟩⟩
+  · simp at hlen
+  · simp at hlen
+  · simp at hlen
+  · cases rest with
+    | cons r rs =>
+        exfalso
+        have h := hlen
+        simp at h
+    | nil =>
+        have hxy : f x ≤ f y := by
+          rcases List.pairwise_cons.mp hsort with ⟨hxall, _⟩
+          exact hxall y (by simp)
+        have hyz : f y ≤ f z := by
+          rcases List.pairwise_cons.mp (List.pairwise_cons.mp hsort).2 with ⟨hyall, _⟩
+          exact hyall z (by simp)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hmemA hmemB hmemC
+        rcases hmemA with rfl | rfl | rfl <;>
+        rcases hmemB with rfl | rfl | rfl <;>
+        rcases hmemC with rfl | rfl | rfl
+        all_goals
+          first
+          | rfl
+          | (exfalso; simp_all <;> omega)
+
+private theorem closed_take_buffered_steps_impossible {aS aC aT : AbstractCall}
+    {s1 s2 s3 : HistoryState}
+    (hS : HistoryStep aS historyInitial s1) (hC : HistoryStep aC s1 s2)
+    (hT : HistoryStep aT s2 s3)
+    (hsOp : aS.op = .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1))
+    (hsRes : aS.result = .accepted)
+    (hcOp : aC.op = .close) (hcRes : aC.result = .closed)
+    (htOp : aT.op = .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1))
+    (htRes : aT.result = .refused .closed) : False := by
+  have hSfields := history_step_send_fields hS hsOp hsRes
+  rcases hSfields with ⟨_, hSqueue⟩
+  have hCfields := history_step_close_fields hC hcOp hcRes
+  rcases hCfields with ⟨_, _, hCqueues⟩
+  have hTfields := history_closed_take_refusal_requires_empty_queue hT htOp htRes
+  rcases hTfields with ⟨_, hTqEmpty⟩
+  have hSq : s1.queueOf (OwnerId.mk 1) = [PayloadId.mk 1] := by
+    simpa [historyInitial, HistoryState.queueOf] using hSqueue
+  have hs2q : s2.queueOf (OwnerId.mk 1) = s1.queueOf (OwnerId.mk 1) := by
+    unfold HistoryState.queueOf
+    rw [hCqueues]
+  rw [hs2q, hSq] at hTqEmpty
+  simp at hTqEmpty
+
+theorem history_closed_take_buffered_rejected :
+    ∀ abs, ¬ HistoryAccepted historyClosedTakeBuffered abs := by
+  intro abs hacc
+  rcases hacc with ⟨_, hlegal, hmatch⟩
+  let cSend : ConcreteCall :=
+    { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+      actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+      result := .accepted, effects := [.retained (PayloadId.mk 1)],
+      transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                    .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] }
+  let cClose : ConcreteCall :=
+    { id := CallId.mk 1, op := .close, actor := OwnerId.mk 1,
+      recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+      result := .closed, effects := [], transfers := [] }
+  let cTake : ConcreteCall :=
+    { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+      actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5,
+      result := .refused .closed, effects := [], transfers := [] }
+  have hcSend : cSend ∈ historyClosedTakeBuffered.calls := by decide
+  have hcClose : cClose ∈ historyClosedTakeBuffered.calls := by decide
+  have hcTake : cTake ∈ historyClosedTakeBuffered.calls := by decide
+  rcases hmatch.concreteMatch cSend hcSend with ⟨aS, haS, hsigS, _⟩
+  rcases hmatch.concreteMatch cClose hcClose with ⟨aC, haC, hsigC, _⟩
+  rcases hmatch.concreteMatch cTake hcTake with ⟨aT, haT, hsigT, _⟩
+  rcases signature_fields hsigS with ⟨_, hsOpEq, _, _, _, hsResEq, _, _, _⟩
+  rcases signature_fields hsigC with ⟨_, hcOpEq, _, _, _, hcResEq, _, _, _⟩
+  rcases signature_fields hsigT with ⟨_, htOpEq, _, _, _, htResEq, _, _, _⟩
+  have hsOp : aS.op = .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) := by
+    simpa [cSend] using hsOpEq
+  have hsRes : aS.result = .accepted := by simpa [cSend] using hsResEq
+  have hcOp : aC.op = .close := by simpa [cClose] using hcOpEq
+  have hcRes : aC.result = .closed := by simpa [cClose] using hcResEq
+  have htOp : aT.op = .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) := by
+    simpa [cTake] using htOpEq
+  have htRes : aT.result = .refused .closed := by simpa [cTake] using htResEq
+  have hneId : ∀ (x y : ConcreteCall), x.id ≠ y.id →
+      ∀ (ax ay : AbstractCall), ax.signature = x.signature →
+        ay.signature = y.signature → ax ≠ ay := by
+    intro x y hxy ax ay hsx hsy hEq
+    subst hEq
+    have hsig : x.signature = y.signature := hsx.symm.trans hsy
+    have hid : x.id = y.id := congrArg CallSignature.id hsig
+    exact hxy hid
+  have hneSC : aS ≠ aC :=
+    hneId cSend cClose (by decide) aS aC hsigS hsigC
+  have hneST : aS ≠ aT :=
+    hneId cSend cTake (by decide) aS aT hsigS hsigT
+  have hneCT : aC ≠ aT :=
+    hneId cClose cTake (by decide) aC aT hsigC hsigT
+  have hltSC : aS.linAt < aC.linAt :=
+    hmatch.nonoverlap cSend hcSend cClose hcClose (by decide) aS haS aC haC hsigS hsigC
+  have hltCT : aC.linAt < aT.linAt :=
+    hmatch.nonoverlap cClose hcClose cTake hcTake (by decide) aC haC aT haT hsigC hsigT
+  have hlen : abs.calls.length = 3 := by
+    have hp := hmatch.calls_perm.length_eq
+    simp [historyClosedTakeBuffered] at hp
+    omega
+  have hcallsEq : abs.calls = [aS, aC, aT] :=
+    sorted_three_eq_of_mem (fun a : AbstractCall => a.linAt) hlen haS haC haT
+      hneSC hneST hneCT hlegal.lin_order hltSC hltCT
+  rcases legal_trace_of_concrete_completions_nil hlegal hmatch rfl with ⟨st, tr⟩
+  rw [hcallsEq] at tr
+  cases tr with
+  | cons hS rest =>
+      cases rest with
+      | cons hC rest2 =>
+          cases rest2 with
+          | cons hT rest3 =>
+              cases rest3 with
+              | nil =>
+                  exact closed_take_buffered_steps_impossible hS hC hT
+                    hsOp hsRes hcOp hcRes htOp htRes
+
+private theorem history_closed_take_empty_refusal_legal :
+    AbstractLegal historyClosedTakeEmptyRefusalAbstract := by
+  let s1 : HistoryState := { historyInitial with closed := true }
+  let aClose : AbstractCall := historyClosedTakeEmptyRefusalAbstract.calls[0]' (by decide)
+  let aTake : AbstractCall := historyClosedTakeEmptyRefusalAbstract.calls[1]' (by decide)
+  have hClose : HistoryStep aClose historyInitial s1 := by
+    refine HistoryStep.close (s := historyInitial) ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+    · rfl
+  have hTake : HistoryStep aTake s1 s1 := by
+    refine HistoryStep.refuse (s := s1) (r := .closed) ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · simp [historyRefusalJustified, historyInitial, HistoryState.queueOf, s1, aTake,
+        historyClosedTakeEmptyRefusalAbstract]
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyClosedTakeEmptyRefusalAbstract.calls
+        historyClosedTakeEmptyRefusalAbstract.completions) s1 := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call aClose, AbstractEvent.call aTake] s1 :=
+      AbstractReplay.consCall hClose (AbstractReplay.consCall hTake (AbstractReplay.nil s1))
+    simpa [historyClosedTakeEmptyRefusalAbstract, aClose, aTake,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s1, hReplay⟩
+  · decide
+  · decide
+  · decide
+  · decide
+  · intro comp hc
+    simp [historyClosedTakeEmptyRefusalAbstract] at hc
+  · intro comp hc
+    simp [historyClosedTakeEmptyRefusalAbstract] at hc
+  · intro comp hc
+    simp [historyClosedTakeEmptyRefusalAbstract] at hc
+  · decide
+  · intro comp hc
+    simp [historyClosedTakeEmptyRefusalAbstract] at hc
+  · intro comp hc
+    simp [historyClosedTakeEmptyRefusalAbstract] at hc
+  · refine ⟨?_, ?_⟩
+    · intro c
+      simp [transferOccurrences, historyClosedTakeEmptyRefusalAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+    · intro p
+      simp [transferOccurrences, historyClosedTakeEmptyRefusalAbstract,
+        List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+
+private theorem history_closed_take_empty_refusal_matches :
+    HistoryMatches historyClosedTakeEmptyRefusal
+      historyClosedTakeEmptyRefusalAbstract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem history_closed_take_empty_refusal_witness :
+    ∃ abs, HistoryAccepted historyClosedTakeEmptyRefusal abs :=
+  ⟨historyClosedTakeEmptyRefusalAbstract, by decide,
+    history_closed_take_empty_refusal_legal,
+    history_closed_take_empty_refusal_matches⟩
 
 def historyPendingCommitSend : ConcreteCall :=
   { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
@@ -20440,19 +22163,29 @@ private theorem history_pending_commit_legal :
     · decide
     · rfl
     · rfl
-  have hTrace : AbstractTrace historyInitial historyPendingCommitAbstract.calls s1 := by
-    have h1 : AbstractTrace historyInitial [aSend, aWake] s1 := by
-      refine AbstractTrace.cons hSend ?_
-      refine AbstractTrace.cons ?_ (AbstractTrace.nil s1)
-      refine HistoryStep.wake (s := s1) (p := PayloadId.mk 1) ?_ ?_ ?_ ?_
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyPendingCommitAbstract.calls
+        historyPendingCommitAbstract.completions) s1 := by
+    have hWake : HistoryStep aWake s1 s1 := by
+      refine HistoryStep.wake (s := s1) (p := PayloadId.mk 1) ?_ ?_ ?_ ?_ ?_
       · rfl
       · rfl
       · decide
       · rfl
-    simpa [historyPendingCommitAbstract, aSend, aWake] using h1
-  refine ⟨⟨s1, hTrace⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · rfl
+    have h1 : AbstractReplay historyInitial
+        [AbstractEvent.call aSend, AbstractEvent.call aWake] s1 :=
+      AbstractReplay.consCall hSend (AbstractReplay.consCall hWake (AbstractReplay.nil s1))
+    simpa [historyPendingCommitAbstract, aSend, aWake, interleaveAbstractEvents,
+      splitCompletionsBefore] using h1
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s1, hReplay⟩
   · decide
   · decide
+  · decide
+  · decide
+  · intro comp hc; simp [historyPendingCommitAbstract] at hc
+  · intro comp hc; simp [historyPendingCommitAbstract] at hc
   · intro comp hc; simp [historyPendingCommitAbstract] at hc
   · decide
   · intro comp hc; simp [historyPendingCommitAbstract] at hc
@@ -20542,6 +22275,46 @@ private theorem abstract_visible_time_mem_boundaries {h : ConcreteHistory}
   unfold AbstractCall.visibleEntry
   simp [historyBoundaries, List.mem_append, hmem]
 
+private theorem concrete_completion_visible_time_mem_boundaries {h : ConcreteHistory}
+    {abs : AbstractExecution} {e : TimedEntry}
+    (he : e ∈ h.completions.map ConcreteCompletion.visibleEntry) :
+    e.time ∈ historyBoundaries h abs := by
+  rcases List.mem_map.mp he with ⟨c, hc, hec⟩
+  have hmem : c.completedAt ∈ h.completions.map (fun c => c.completedAt) :=
+    List.mem_map.mpr ⟨c, hc, rfl⟩
+  rw [← hec]
+  unfold ConcreteCompletion.visibleEntry
+  simp [historyBoundaries, List.mem_append, hmem]
+
+private theorem abstract_completion_visible_time_mem_boundaries {h : ConcreteHistory}
+    {abs : AbstractExecution} {e : TimedEntry}
+    (he : e ∈ abs.completions.map AbstractCompletion.visibleEntry) :
+    e.time ∈ historyBoundaries h abs := by
+  rcases List.mem_map.mp he with ⟨c, hc, hec⟩
+  have hmem : c.completedAt ∈ abs.completions.map (fun c => c.completedAt) :=
+    List.mem_map.mpr ⟨c, hc, rfl⟩
+  rw [← hec]
+  unfold AbstractCompletion.visibleEntry
+  simp [historyBoundaries, List.mem_append, hmem]
+
+private theorem concrete_entry_time_mem_boundaries {h : ConcreteHistory}
+    {abs : AbstractExecution} {e : TimedEntry}
+    (he : e ∈ (h.calls.flatMap ConcreteCall.visibleEntries) ++
+      (h.completions.map ConcreteCompletion.visibleEntry)) :
+    e.time ∈ historyBoundaries h abs := by
+  rcases List.mem_append.mp he with hcall | hcomp
+  · exact concrete_visible_time_mem_boundaries hcall
+  · exact concrete_completion_visible_time_mem_boundaries hcomp
+
+private theorem abstract_entry_time_mem_boundaries {h : ConcreteHistory}
+    {abs : AbstractExecution} {e : TimedEntry}
+    (he : e ∈ (abs.calls.map AbstractCall.visibleEntry) ++
+      (abs.completions.map AbstractCompletion.visibleEntry)) :
+    e.time ∈ historyBoundaries h abs := by
+  rcases List.mem_append.mp he with hcall | hcomp
+  · exact abstract_visible_time_mem_boundaries (h := h) hcall
+  · exact abstract_completion_visible_time_mem_boundaries hcomp
+
 private theorem filter_eq_nil_of_forall_false {α : Type} (p : α → Bool) :
     ∀ {l : List α}, (∀ x ∈ l, p x = false) → l.filter p = [] := by
   intro l
@@ -20586,11 +22359,12 @@ private theorem prefix_state_at_all_times {h : ConcreteHistory} {abs : AbstractE
   let B := historyBoundaries h abs
   let B' := B.filter (fun x => decide (x ≤ t))
   by_cases hne : B' = []
-  · have hCempty : (h.calls.flatMap ConcreteCall.visibleEntries).filter
-        (fun e => decide (e.time ≤ t)) = [] := by
+  · have hCempty : ((h.calls.flatMap ConcreteCall.visibleEntries) ++
+        (h.completions.map ConcreteCompletion.visibleEntry)).filter
+          (fun e => decide (e.time ≤ t)) = [] := by
       apply filter_eq_nil_of_forall_false
       intro e he
-      have hmemB := concrete_visible_time_mem_boundaries (abs := abs) he
+      have hmemB := concrete_entry_time_mem_boundaries (abs := abs) he
       by_cases hle : e.time ≤ t
       · have hmemB' : e.time ∈ B' := by
           refine List.mem_filter.mpr ⟨hmemB, ?_⟩
@@ -20599,11 +22373,12 @@ private theorem prefix_state_at_all_times {h : ConcreteHistory} {abs : AbstractE
         simp at hmemB'
       · have hbb : decide (e.time ≤ t) = false := by simp [hle]
         exact hbb
-    have hAempty : (abs.calls.map AbstractCall.visibleEntry).filter
-        (fun e => decide (e.time ≤ t)) = [] := by
+    have hAempty : ((abs.calls.map AbstractCall.visibleEntry) ++
+        (abs.completions.map AbstractCompletion.visibleEntry)).filter
+          (fun e => decide (e.time ≤ t)) = [] := by
       apply filter_eq_nil_of_forall_false
       intro e he
-      have hmemB := abstract_visible_time_mem_boundaries (h := h) he
+      have hmemB := abstract_entry_time_mem_boundaries (h := h) he
       by_cases hle : e.time ≤ t
       · have hmemB' : e.time ∈ B' := by
           refine List.mem_filter.mpr ⟨hmemB, ?_⟩
@@ -20614,13 +22389,11 @@ private theorem prefix_state_at_all_times {h : ConcreteHistory} {abs : AbstractE
         exact hbb
     have hCs : concreteEntriesUpTo h t = [] := by
       unfold concreteEntriesUpTo
-      rw [show (h.calls.flatMap ConcreteCall.visibleEntries).filter
-        (fun e => decide (e.time ≤ t)) = [] from hCempty]
+      rw [hCempty]
       simp [sortTimed]
     have hAs : abstractEntriesUpTo abs t = [] := by
       unfold abstractEntriesUpTo
-      rw [show (abs.calls.map AbstractCall.visibleEntry).filter
-        (fun e => decide (e.time ≤ t)) = [] from hAempty]
+      rw [hAempty]
       simp [sortTimed]
     simp [hCs, hAs, entryEffects, entryTransfers, TransferCreditsPending,
       TransferCommitted]
@@ -20629,21 +22402,25 @@ private theorem prefix_state_at_all_times {h : ConcreteHistory} {abs : AbstractE
     have hbMemB : b ∈ B := (List.mem_filter.mp hbMemB').1
     have hbpre := (List.all_eq_true.mp hpre) b hbMemB
     have hbstate := of_decide_eq_true hbpre
-    have hCfilter : (h.calls.flatMap ConcreteCall.visibleEntries).filter
-        (fun e => decide (e.time ≤ t)) =
-        (h.calls.flatMap ConcreteCall.visibleEntries).filter
-        (fun e => decide (e.time ≤ b)) := by
+    have hCfilter : ((h.calls.flatMap ConcreteCall.visibleEntries) ++
+        (h.completions.map ConcreteCompletion.visibleEntry)).filter
+          (fun e => decide (e.time ≤ t)) =
+        ((h.calls.flatMap ConcreteCall.visibleEntries) ++
+          (h.completions.map ConcreteCompletion.visibleEntry)).filter
+            (fun e => decide (e.time ≤ b)) := by
       apply list_filter_congr_pointwise
       intro e he
-      have hmemB := concrete_visible_time_mem_boundaries (abs := abs) he
+      have hmemB := concrete_entry_time_mem_boundaries (abs := abs) he
       exact decide_le_max_eq (B := B) (t := t) (b := b) rfl hne hmemB
-    have hAfilter : (abs.calls.map AbstractCall.visibleEntry).filter
-        (fun e => decide (e.time ≤ t)) =
-        (abs.calls.map AbstractCall.visibleEntry).filter
-        (fun e => decide (e.time ≤ b)) := by
+    have hAfilter : ((abs.calls.map AbstractCall.visibleEntry) ++
+        (abs.completions.map AbstractCompletion.visibleEntry)).filter
+          (fun e => decide (e.time ≤ t)) =
+        ((abs.calls.map AbstractCall.visibleEntry) ++
+          (abs.completions.map AbstractCompletion.visibleEntry)).filter
+            (fun e => decide (e.time ≤ b)) := by
       apply list_filter_congr_pointwise
       intro e he
-      have hmemB := abstract_visible_time_mem_boundaries (h := h) he
+      have hmemB := abstract_entry_time_mem_boundaries (h := h) he
       exact decide_le_max_eq (B := B) (t := t) (b := b) rfl hne hmemB
     have hCeq : concreteEntriesUpTo h t = concreteEntriesUpTo h b := by
       unfold concreteEntriesUpTo
@@ -20789,61 +22566,131 @@ private theorem visibleEntries_unique {c : ConcreteCall} {x y : TimedEntry}
       · have hretf : c.returned = false := bool_eq_false_of_not_true hret
         simp [hcomm, hretf] at hx
 
+private theorem visibleEntries_rank {c : ConcreteCall} {e : TimedEntry}
+    (he : e ∈ c.visibleEntries) : e.rank = 0 ∨ e.rank = 1 := by
+  unfold ConcreteCall.visibleEntries at he
+  cases hcomm : c.committedAt with
+  | some t =>
+      simp [hcomm] at he
+      subst he
+      exact Or.inl rfl
+  | none =>
+      by_cases hret : c.returned = true
+      · simp [hcomm, hret] at he
+        subst he
+        exact Or.inr rfl
+      · have hretf : c.returned = false := bool_eq_false_of_not_true hret
+        simp [hcomm, hretf] at he
+
 private theorem concreteEntriesUpTo_perm {h h' : ConcreteHistory}
-    (hc : h'.calls.Perm h.calls) (t : Nat)
-    (hnd : (h.calls.map ConcreteCall.id).Nodup) :
+    (hc : h'.calls.Perm h.calls) (hcomp : h'.completions.Perm h.completions) (t : Nat)
+    (hnd : (h.calls.map ConcreteCall.id).Nodup)
+    (hndc : (h.completions.map ConcreteCompletion.callId).Nodup) :
     concreteEntriesUpTo h' t = concreteEntriesUpTo h t := by
   unfold concreteEntriesUpTo
-  have hflat : (h'.calls.flatMap ConcreteCall.visibleEntries).Perm
+  have hflatCall : (h'.calls.flatMap ConcreteCall.visibleEntries).Perm
       (h.calls.flatMap ConcreteCall.visibleEntries) :=
     List.Perm.flatMap_right ConcreteCall.visibleEntries hc
-  have hflt : ((h'.calls.flatMap ConcreteCall.visibleEntries).filter
-      (fun e => decide (e.time ≤ t))).Perm
-      ((h.calls.flatMap ConcreteCall.visibleEntries).filter
-        (fun e => decide (e.time ≤ t))) :=
-    hflat.filter (fun e => decide (e.time ≤ t))
+  have hflatComp : (h'.completions.map ConcreteCompletion.visibleEntry).Perm
+      (h.completions.map ConcreteCompletion.visibleEntry) :=
+    hcomp.map ConcreteCompletion.visibleEntry
+  have hflat : ((h'.calls.flatMap ConcreteCall.visibleEntries) ++
+      (h'.completions.map ConcreteCompletion.visibleEntry)).Perm
+      ((h.calls.flatMap ConcreteCall.visibleEntries) ++
+        (h.completions.map ConcreteCompletion.visibleEntry)) :=
+    List.Perm.append hflatCall hflatComp
+  have hflt := hflat.filter (fun e => decide (e.time ≤ t))
   apply sortTimed_eq_of_perm hflt
-  intro x y hx hy _ _ hcall
-  have hxflat : x ∈ h'.calls.flatMap ConcreteCall.visibleEntries :=
+  intro x y hx hy _ hrank hcall
+  have hxflat : x ∈ (h'.calls.flatMap ConcreteCall.visibleEntries) ++
+      (h'.completions.map ConcreteCompletion.visibleEntry) :=
     (List.mem_filter.mp hx).1
-  have hyflat : y ∈ h'.calls.flatMap ConcreteCall.visibleEntries :=
+  have hyflat : y ∈ (h'.calls.flatMap ConcreteCall.visibleEntries) ++
+      (h'.completions.map ConcreteCompletion.visibleEntry) :=
     (List.mem_filter.mp hy).1
-  rcases List.mem_flatMap.mp hxflat with ⟨c1, hc1, hxv⟩
-  rcases List.mem_flatMap.mp hyflat with ⟨c2, hc2, hyv⟩
-  have hxid := visibleEntries_callId hxv
-  have hyid := visibleEntries_callId hyv
-  have hval : c1.id.val = c2.id.val := by
-    rw [← hxid, ← hyid]
-    exact hcall
-  have hid : c1.id = c2.id := by
-    cases h1 : c1.id with | mk v1 =>
-    cases h2 : c2.id with | mk v2 =>
-    simp [h1, h2] at hval
-    subst hval
-    rfl
-  have hnd' : (h'.calls.map ConcreteCall.id).Nodup :=
-    ((hc.map ConcreteCall.id).nodup_iff).mpr hnd
-  have hcEq : c1 = c2 := nodup_map_eq hnd' hc1 hc2 hid
-  subst hcEq
-  exact visibleEntries_unique hxv hyv
+  rcases List.mem_append.mp hxflat with hxc | hxcomp
+  · rcases List.mem_append.mp hyflat with hyc | hycomp
+    · rcases List.mem_flatMap.mp hxc with ⟨c1, hc1, hxv⟩
+      rcases List.mem_flatMap.mp hyc with ⟨c2, hc2, hyv⟩
+      have hxid := visibleEntries_callId hxv
+      have hyid := visibleEntries_callId hyv
+      have hval : c1.id.val = c2.id.val := by
+        rw [← hxid, ← hyid]
+        exact hcall
+      have hid : c1.id = c2.id := by
+        cases h1 : c1.id with | mk v1 =>
+        cases h2 : c2.id with | mk v2 =>
+        simp [h1, h2] at hval
+        subst hval
+        rfl
+      have hnd' : (h'.calls.map ConcreteCall.id).Nodup :=
+        ((hc.map ConcreteCall.id).nodup_iff).mpr hnd
+      have hcEq : c1 = c2 := nodup_map_eq hnd' hc1 hc2 hid
+      subst hcEq
+      exact visibleEntries_unique hxv hyv
+    · rcases List.mem_flatMap.mp hxc with ⟨c1, hc1, hxv⟩
+      rcases List.mem_map.mp hycomp with ⟨c2, hc2, hyeq⟩
+      have hxr := visibleEntries_rank hxv
+      have hyr : y.rank = 2 := by
+        rw [← hyeq]
+        rfl
+      rcases hxr with hxr | hxr <;>
+        rw [hxr] at hrank <;> rw [hyr] at hrank <;> omega
+  · rcases List.mem_append.mp hyflat with hyc | hycomp
+    · rcases List.mem_map.mp hxcomp with ⟨c1, hc1, hxeq⟩
+      rcases List.mem_flatMap.mp hyc with ⟨c2, hc2, hyv⟩
+      have hxr : x.rank = 2 := by
+        rw [← hxeq]
+        rfl
+      have hyr := visibleEntries_rank hyv
+      rcases hyr with hyr | hyr <;>
+        rw [hxr] at hrank <;> rw [hyr] at hrank <;> omega
+    · rcases List.mem_map.mp hxcomp with ⟨c1, hc1, hxeq⟩
+      rcases List.mem_map.mp hycomp with ⟨c2, hc2, hyeq⟩
+      have hxid : x.callId = c1.callId.val := by
+        rw [← hxeq]
+        rfl
+      have hyid : y.callId = c2.callId.val := by
+        rw [← hyeq]
+        rfl
+      have hval : c1.callId.val = c2.callId.val := by
+        rw [← hxid, ← hyid]
+        exact hcall
+      have hid : c1.callId = c2.callId := by
+        cases h1 : c1.callId with | mk v1 =>
+        cases h2 : c2.callId with | mk v2 =>
+        simp [h1, h2] at hval
+        subst hval
+        rfl
+      have hndc' : (h'.completions.map ConcreteCompletion.callId).Nodup :=
+        ((hcomp.map ConcreteCompletion.callId).nodup_iff).mpr hndc
+      have hcEq : c1 = c2 := nodup_map_eq hndc' hc1 hc2 hid
+      subst hcEq
+      rw [← hxeq, ← hyeq]
 
 private theorem historyBoundaries_perm {h h' : ConcreteHistory}
-    {abs : AbstractExecution} (hc : h'.calls.Perm h.calls) :
+    {abs : AbstractExecution} (hc : h'.calls.Perm h.calls)
+    (hcomp : h'.completions.Perm h.completions) :
     (historyBoundaries h' abs).Perm (historyBoundaries h abs) := by
   unfold historyBoundaries
   have pA := hc.map (fun c : ConcreteCall => c.invokedAt)
   have pB := hc.filterMap (fun c : ConcreteCall =>
     if c.returned then some c.returnedAt else none)
   have pC := hc.filterMap (fun c : ConcreteCall => c.committedAt)
-  exact ((pA.append pB).append pC).append
-    (List.Perm.refl (abs.calls.map (fun a : AbstractCall => a.linAt)))
+  have pD := hcomp.map (fun c : ConcreteCompletion => c.completedAt)
+  have pE := List.Perm.refl (abs.calls.map (fun a : AbstractCall => a.linAt))
+  have pF := List.Perm.refl (abs.completions.map (fun c : AbstractCompletion =>
+    c.completedAt))
+  exact ((((pA.append pB).append pC).append pD).append pE).append pF
 
 private theorem prefixPreservedB_perm {h h' : ConcreteHistory}
     {abs : AbstractExecution} (hc : h'.calls.Perm h.calls)
-    (hnd : (h.calls.map ConcreteCall.id).Nodup) :
+    (hcomp : h'.completions.Perm h.completions)
+    (hnd : (h.calls.map ConcreteCall.id).Nodup)
+    (hndc : (h.completions.map ConcreteCompletion.callId).Nodup) :
     prefixPreservedB h' abs = prefixPreservedB h abs := by
   unfold prefixPreservedB
-  have hbound := historyBoundaries_perm (h := h) (h' := h') (abs := abs) hc
+  have hbound := historyBoundaries_perm (h := h) (h' := h') (abs := abs) hc hcomp
   have hfun : (fun t : Nat =>
       decide (entryEffects (concreteEntriesUpTo h' t) =
           entryEffects (abstractEntriesUpTo abs t) ∧
@@ -20859,7 +22706,7 @@ private theorem prefixPreservedB_perm {h h' : ConcreteHistory}
         TransferCommitted (entryTransfers (concreteEntriesUpTo h t)) =
           TransferCommitted (entryTransfers (abstractEntriesUpTo abs t)))) := by
     funext t
-    rw [concreteEntriesUpTo_perm hc t hnd]
+    rw [concreteEntriesUpTo_perm hc hcomp t hnd hndc]
   rw [hfun]
   exact all_perm hbound
 
@@ -21048,19 +22895,47 @@ private theorem concreteConsumptionUnique_perm {l l' : List ConcreteCall}
   rw [decide_iff_eq_of_iff (concreteCreditConsumptions_perm hc hcomp).nodup_iff,
     decide_iff_eq_of_iff (concretePayloadTakens_perm hc hcomp).nodup_iff]
 
+private theorem concreteCompletionCreditBound_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) (comp : ConcreteCompletion) (c : CreditId) :
+    concreteCompletionCreditBound l' comp c = concreteCompletionCreditBound l comp c :=
+  any_perm hc
+
+private theorem concreteCompletionTransferOK_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) (comp : ConcreteCompletion) (tr : IdentityTransfer) :
+    concreteCompletionTransferOK l' comp tr = concreteCompletionTransferOK l comp tr := by
+  cases tr with
+  | creditConsumed c => exact concreteCompletionCreditBound_perm hc comp c
+  | creditCreated _ _ => rfl
+  | payloadCommitted _ _ => rfl
+  | payloadTaken _ _ => rfl
+
+private theorem concreteCompletionPairedFree_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) (comp : ConcreteCompletion) :
+    concreteCompletionPairedFree l' comp = concreteCompletionPairedFree l comp :=
+  all_perm hc
+
+private theorem concreteSuccessfulFieldsOKAll_perm {l l' : List ConcreteCall}
+    (hc : l'.Perm l) :
+    concreteSuccessfulFieldsOKAll l' = concreteSuccessfulFieldsOKAll l := by
+  unfold concreteSuccessfulFieldsOKAll
+  exact all_perm hc
+
 private theorem concreteCompletionPred_perm {l l' : List ConcreteCall}
     (hc : l'.Perm l) (comp : ConcreteCompletion) :
     (decide (comp.result = .completed comp.key) &&
       concreteCompletionAuthority l' comp &&
-      comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr)) =
+      comp.transfers.all (fun tr => concreteCompletionTransferOK l' comp tr) &&
+      concreteCompletionPairedFree l' comp) =
     (decide (comp.result = .completed comp.key) &&
       concreteCompletionAuthority l comp &&
-      comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) := by
+      comp.transfers.all (fun tr => concreteCompletionTransferOK l comp tr) &&
+      concreteCompletionPairedFree l comp) := by
   have hauth := concreteCompletionAuthority_perm hc comp
-  have hall : comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr) =
-      comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr) :=
-    all_congr_bool (fun tr _ => concreteTransferBacked_perm hc comp.completedAt tr)
-  simp only [hauth, hall]
+  have hall : comp.transfers.all (fun tr => concreteCompletionTransferOK l' comp tr) =
+      comp.transfers.all (fun tr => concreteCompletionTransferOK l comp tr) :=
+    all_congr_bool (fun tr _ => concreteCompletionTransferOK_perm hc comp tr)
+  have hpair := concreteCompletionPairedFree_perm hc comp
+  simp only [hauth, hall, hpair]
 
 private theorem concreteCompletionChecks_perm {l l' : List ConcreteCall}
     {c c' : List ConcreteCompletion} (hc : l'.Perm l) (hcomp : c'.Perm c) :
@@ -21070,26 +22945,34 @@ private theorem concreteCompletionChecks_perm {l l' : List ConcreteCall}
       decide ((c.map (fun c => c.key)).Nodup) := by
     apply decide_iff_eq_of_iff
     exact (hcomp.map (fun comp : ConcreteCompletion => comp.key)).nodup_iff
+  have hcallids : decide ((c'.map (fun c => c.callId)).Nodup) =
+      decide ((c.map (fun c => c.callId)).Nodup) := by
+    apply decide_iff_eq_of_iff
+    exact (hcomp.map (fun comp : ConcreteCompletion => comp.callId)).nodup_iff
   have hpredAll : c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
         concreteCompletionAuthority l' comp &&
-        comp.transfers.all (fun tr => concreteTransferBacked l' comp.completedAt tr)) =
+        comp.transfers.all (fun tr => concreteCompletionTransferOK l' comp tr) &&
+        concreteCompletionPairedFree l' comp) =
       c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
         concreteCompletionAuthority l comp &&
-        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) :=
+        comp.transfers.all (fun tr => concreteCompletionTransferOK l comp tr) &&
+        concreteCompletionPairedFree l comp) :=
     all_congr_bool (fun comp _ => concreteCompletionPred_perm hc comp)
   have hpermAll : c'.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
         concreteCompletionAuthority l comp &&
-        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) =
+        comp.transfers.all (fun tr => concreteCompletionTransferOK l comp tr) &&
+        concreteCompletionPairedFree l comp) =
       c.all (fun comp =>
       decide (comp.result = .completed comp.key) &&
         concreteCompletionAuthority l comp &&
-        comp.transfers.all (fun tr => concreteTransferBacked l comp.completedAt tr)) :=
+        comp.transfers.all (fun tr => concreteCompletionTransferOK l comp tr) &&
+        concreteCompletionPairedFree l comp) :=
     all_perm hcomp
   have huniq := concreteConsumptionUnique_perm hc hcomp
-  rw [hkeys, hpredAll, hpermAll, huniq]
+  rw [hkeys, hcallids, hpredAll, hpermAll, huniq]
 
 private theorem concreteHistoryOK_perm {h h' : ConcreteHistory}
     (hc : h'.calls.Perm h.calls) (hcomp : h'.completions.Perm h.completions) :
@@ -21103,7 +22986,8 @@ private theorem concreteHistoryOK_perm {h h' : ConcreteHistory}
   have hsubmit := concreteSubmitAfterCloseOK_perm hc
   have hrefuse := concreteRefusalEffectFree_perm hc
   have hcommitted := concreteCommittedConsistentOK_perm hc
-  simp [hids, hcompchk, htakes, hfifo, hclose, hsubmit, hrefuse, hcommitted]
+  have hfields := concreteSuccessfulFieldsOKAll_perm hc
+  simp [hids, hcompchk, htakes, hfifo, hclose, hsubmit, hrefuse, hcommitted, hfields]
 
 theorem history_accepted_storage_permutation {h h' : ConcreteHistory}
     {abs : AbstractExecution} (hc : h'.calls.Perm h.calls)
@@ -21122,6 +23006,13 @@ theorem history_accepted_storage_permutation {h h' : ConcreteHistory}
     have hck' := hck
     simp only [concreteCallIdsOK] at hck'
     exact of_decide_eq_true hck'
+  have hndc : (h.completions.map ConcreteCompletion.callId).Nodup := by
+    by_cases hh : (h.completions.map ConcreteCompletion.callId).Nodup
+    · exact hh
+    · exfalso
+      have hfalse : concreteCompletionChecks h.calls h.completions = false := by
+        simp [concreteCompletionChecks, hh]
+      simp [concreteHistoryOK, hfalse] at hok
   have hmatch' : HistoryMatches h' abs := by
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · exact (hc.map ConcreteCall.signature).trans hmatch.calls_perm
@@ -21135,12 +23026,12 @@ theorem history_accepted_storage_permutation {h h' : ConcreteHistory}
       exact huniq c' (hc.mem_iff.mp hc') hsig'
     · exact (hcomp.map ConcreteCompletion.signature).trans hmatch.completions_perm
     · intro a ha
-      rcases hmatch.linWithin a ha with ⟨c, hcmem, hsig, hinv, hret⟩
-      exact ⟨c, hc.mem_iff.mpr hcmem, hsig, hinv, hret⟩
+      rcases hmatch.linWithin a ha with ⟨c, hcmem, hsig, hbounds⟩
+      exact ⟨c, hc.mem_iff.mpr hcmem, hsig, hbounds⟩
     · intro c1 hc1 c2 hc2 hlt a1 ha1 a2 ha2 hs1 hs2
       exact hmatch.nonoverlap c1 (hc.mem_iff.mp hc1) c2 (hc.mem_iff.mp hc2)
         hlt a1 ha1 a2 ha2 hs1 hs2
-    · rw [prefixPreservedB_perm hc hnd]
+    · rw [prefixPreservedB_perm hc hcomp hnd hndc]
       exact hmatch.prefixPreserved
     · exact hmatch.submitCompletion
   exact ⟨hok', hlegal, hmatch'⟩
@@ -21851,14 +23742,25 @@ private theorem history_effect_evidence_legal :
   have h3 : HistoryStep a3 historyInitial historyInitial :=
     HistoryStep.effect (s := historyInitial) (e := .policyDecided (OwnerId.mk 4))
       rfl rfl rfl rfl (by decide) (by decide)
-  have htrace : AbstractTrace historyInitial [a0, a1, a2, a3] historyInitial :=
-    AbstractTrace.cons h0 (AbstractTrace.cons h1
-      (AbstractTrace.cons h2 (AbstractTrace.cons h3 (AbstractTrace.nil historyInitial))))
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · exact ⟨historyInitial, by
-      simpa [historyEffectEvidenceAbstract, a0, a1, a2, a3] using htrace⟩
+  have hReplay : AbstractReplay historyInitial
+      (interleaveAbstractEvents historyEffectEvidenceAbstract.calls
+        historyEffectEvidenceAbstract.completions) historyInitial := by
+    have htr : AbstractReplay historyInitial
+        [AbstractEvent.call a0, AbstractEvent.call a1, AbstractEvent.call a2,
+          AbstractEvent.call a3] historyInitial :=
+      AbstractReplay.consCall h0 (AbstractReplay.consCall h1
+        (AbstractReplay.consCall h2
+          (AbstractReplay.consCall h3 (AbstractReplay.nil historyInitial))))
+    simpa [historyEffectEvidenceAbstract, a0, a1, a2, a3,
+      interleaveAbstractEvents, splitCompletionsBefore] using htr
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨historyInitial, hReplay⟩
   · decide
   · decide
+  · decide
+  · decide
+  · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
+  · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
   · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
   · decide
   · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
@@ -21901,7 +23803,8 @@ theorem history_effect_evidence_witness :
 
 /-! ## One cancellable read through an ordered replay using `IoSeamStep` -/
 
-/-- Which read-profile operation a call targets; used only for refusal tagging. -/
+/-- Which read-profile operation a call targets; retained as the read-profile operation naming
+vocabulary. -/
 inductive ReadTarget where
   | submit
   | cancel
@@ -21909,15 +23812,23 @@ inductive ReadTarget where
   | readiness
 deriving DecidableEq, Repr
 
+/-- The concrete attempted operation carried by a read-profile refusal call. -/
+inductive ReadAttempt where
+  | submitRead (key : RequestKey) (bound : Nat)
+  | cancelRequest (key : RequestKey)
+  | closeHandle (hid : HandleId) (gen : Generation)
+  | readiness (hid : HandleId) (gen : Generation) (tok : TokenId)
+deriving DecidableEq, Repr
+
 /-- Read-profile call operations: submit a bounded read, request cancellation, close the handle,
-complete a read through the call form, or refuse. -/
+complete a read through the call form, or refuse an attempted operation. -/
 inductive ReadOp where
   | submitRead (key : RequestKey) (bound : Nat)
   | cancelRequest (key : RequestKey)
   | closeHandle (handleId : HandleId) (generation : Generation)
   /-- Call-form terminal view of a read completion. -/
   | completeRead (key : RequestKey) (kind : IoTerminalKind)
-  | refuse (tag : ReadTarget) (r : RefusalClass)
+  | refuse (attempt : ReadAttempt) (r : RefusalClass)
 deriving DecidableEq, Repr
 
 /-- Read-profile call results. -/
@@ -21932,7 +23843,7 @@ inductive ReadCallResult where
 deriving DecidableEq, Repr
 
 /-- One concrete read-profile call: invocation time, optional commit point, return time, result,
-effects and transfers. -/
+effects and transfers, plus whether its claimed input was supported. -/
 structure ReadCall where
   id : CallId
   op : ReadOp
@@ -21946,6 +23857,7 @@ structure ReadCall where
   transfers : List IdentityTransfer := []
   committedEffects : List HistoryEffect := []
   committedTransfers : List IdentityTransfer := []
+  validInput : Bool := true
 deriving DecidableEq, Repr
 
 /-- One observed external seam event at an abstract instant. -/
@@ -21954,30 +23866,153 @@ structure ReadExternalEvent where
   event : SeamEvent
 deriving DecidableEq, Repr
 
+/-- One observable terminal outcome of a read request. -/
+structure ReadTerminalObservation where
+  key : RequestKey
+  kind : IoTerminalKind
+  time : Nat
+deriving DecidableEq, Repr
+
+/-- Visible time of a call: its commit point when committed, otherwise its return time only when
+returned. An unreturned, uncommitted call has no visible time and its unused `returnedAt` cannot
+supply one. -/
+@[expose] def ReadCall.visibleTime? (c : ReadCall) : Option Nat :=
+  match c.committedAt with
+  | some t => some t
+  | none => if c.returned then some c.returnedAt else none
+
+/-- The visible terminal observation emitted by a call, if its operation and result form an
+agreeing read-completion terminal at its visible time. -/
+@[expose] def ReadCall.visibleTerminal? (c : ReadCall) : Option ReadTerminalObservation :=
+  match c.op, c.result, c.visibleTime? with
+  | .completeRead key kind, .terminalRead key' kind', some t =>
+      if key = key' ∧ kind = kind' then some { key := key, kind := kind, time := t } else none
+  | _, _, _ => none
+
+/-- The terminal observation of a raw external seam event, normalizing `.cancelWon` to the
+`.cancelled` terminal kind. -/
+@[expose] def ReadExternalEvent.terminalObservation? (e : ReadExternalEvent) :
+    Option ReadTerminalObservation :=
+  match e.event with
+  | .terminal key kind => some { key := key, kind := kind, time := e.time }
+  | .cancelWon key => some { key := key, kind := .cancelled, time := e.time }
+  | _ => none
+
 /-- One cancellable read history: concrete calls plus external seam events. -/
 structure ReadHistory where
   calls : List ReadCall := []
   events : List ReadExternalEvent := []
 deriving DecidableEq, Repr
 
-/-- Concrete prefix projection of a read history: the request key and status, buffer authority,
-physical acknowledgment, residual debt and handle phase visible at a prefix. -/
+@[expose] def ReadHistory.rawTerminalObservations (h : ReadHistory) :
+    List ReadTerminalObservation :=
+  h.events.filterMap ReadExternalEvent.terminalObservation?
+
+/-- Whether a commit/return report agrees with the committed effect and transfer fields. -/
+@[expose] def ReadCall.commitReturnConsistent (c : ReadCall) : Bool :=
+  match c.committedAt with
+  | some _ => decide (c.effects = c.committedEffects ∧ c.transfers = c.committedTransfers)
+  | none => decide (c.committedEffects = [] ∧ c.committedTransfers = [])
+
+/-- Whether the effect and transfer fields are empty whenever the call has no visible time, and
+otherwise agree with the committed fields. -/
+@[expose] def ReadCall.visibilityFieldsOK (c : ReadCall) : Bool :=
+  match c.visibleTime? with
+  | some _ => c.commitReturnConsistent
+  | none => decide (c.effects = [] ∧ c.transfers = [] ∧
+      c.committedEffects = [] ∧ c.committedTransfers = [])
+
+@[expose] def readCallEffectsEmpty (h : ReadHistory) : Bool :=
+  h.calls.all fun c => decide (c.effects = [] ∧ c.committedEffects = [])
+
+@[expose] def readCallFieldsOK (h : ReadHistory) : Bool :=
+  h.calls.all fun c => c.commitReturnConsistent && c.visibilityFieldsOK
+
+/-- Action-level normalization of a call: an uncommitted, unreturned call has no observable
+time, so its unused `returnedAt` field is canonicalized in replay actions and call matching. -/
+@[expose] def ReadCall.actionNormal (c : ReadCall) : ReadCall :=
+  if c.committedAt = none ∧ c.returned = false then { c with returnedAt := 0 } else c
+
+@[simp] private theorem actionNormal_id (c : ReadCall) :
+    c.actionNormal.id = c.id := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_committedAt (c : ReadCall) :
+    c.actionNormal.committedAt = c.committedAt := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_returned (c : ReadCall) :
+    c.actionNormal.returned = c.returned := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_op (c : ReadCall) :
+    c.actionNormal.op = c.op := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_result (c : ReadCall) :
+    c.actionNormal.result = c.result := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_invokedAt (c : ReadCall) :
+    c.actionNormal.invokedAt = c.invokedAt := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_actor (c : ReadCall) :
+    c.actionNormal.actor = c.actor := by
+  unfold ReadCall.actionNormal
+  split <;> rfl
+
+@[simp] private theorem actionNormal_visibleTime? (c : ReadCall) :
+    c.actionNormal.visibleTime? = c.visibleTime? := by
+  unfold ReadCall.actionNormal
+  by_cases hcond : c.committedAt = none ∧ c.returned = false
+  · rw [if_pos hcond]
+    unfold ReadCall.visibleTime?
+    simp [hcond.1, hcond.2]
+  · rw [if_neg hcond]
+
+@[simp] private theorem actionNormal_visibleTerminal? (c : ReadCall) :
+    c.actionNormal.visibleTerminal? = c.visibleTerminal? := by
+  unfold ReadCall.actionNormal
+  by_cases hcond : c.committedAt = none ∧ c.returned = false
+  · rw [if_pos hcond]
+    unfold ReadCall.visibleTerminal? ReadCall.visibleTime?
+    simp [hcond.1, hcond.2]
+  · rw [if_neg hcond]
+
+private theorem actionNormal_eq_of_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    c'.actionNormal = c.actionNormal := by
+  subst hc'
+  unfold ReadCall.actionNormal
+  simp [hcomm, hret]
+
+/-- Concrete prefix projection of a read history: the request key and status, buffer authority
+and credit/holder identity, physical acknowledgment, residual debt and handle phase visible at a
+prefix. -/
 structure ReadSnapshot where
   liveKey : Option RequestKey := none
   status : Option IoRequestStatus := none
   bufferAuthority : Bool := false
+  bufferCredit : Option CreditId := none
+  bufferHolder : Option OwnerId := none
   physicalAck : Bool := false
   residualDebt : Nat := 0
   handlePhase : Option IoPhase := none
 deriving DecidableEq, Repr
 
 @[expose] def ReadCall.commitTime (c : ReadCall) : Nat :=
-  match c.committedAt with
-  | some t => t
-  | none => c.returnedAt
+  (c.visibleTime?).getD c.invokedAt
 
 @[expose] def ReadCall.commitVisible (c : ReadCall) : Bool :=
-  decide (c.committedAt ≠ none) || c.returned
+  (c.visibleTime?).isSome
 
 @[expose] def ReadCall.effectiveTransfers (c : ReadCall) : List IdentityTransfer :=
   match c.committedAt with
@@ -21988,6 +24023,14 @@ deriving DecidableEq, Repr
   match c.committedAt with
   | some _ => c.committedEffects
   | none => c.effects
+
+@[expose] def ReadCall.submitCredit? (c : ReadCall) : Option (CreditId × OwnerId) :=
+  match c.op with
+  | .submitRead _ _ =>
+      match c.effectiveTransfers with
+      | [.creditCreated cid owner] => some (cid, owner)
+      | _ => none
+  | _ => none
 
 @[expose] def RefusalClass.code : RefusalClass → Nat
   | .backpressure => 0
@@ -22007,6 +24050,32 @@ deriving DecidableEq, Repr
   | .cancel => 1
   | .close => 2
   | .readiness => 3
+
+@[expose] def ReadAttempt.attemptNats : ReadAttempt → List Nat
+  | .submitRead key bound =>
+      [0, key.handleId.val, key.generation.val, key.requestId.val, key.tokenId.val, bound]
+  | .cancelRequest key =>
+      [1, key.handleId.val, key.generation.val, key.requestId.val, key.tokenId.val, 0]
+  | .closeHandle hid gen => [2, hid.val, gen.val, 0, 0, 0]
+  | .readiness hid gen tok => [3, hid.val, gen.val, tok.val, 0, 0]
+
+@[expose] def ReadAttempt.capability : ReadAttempt → CapabilityKind
+  | .submitRead _ _ => .streamRead
+  | .cancelRequest _ => .cancel
+  | .closeHandle _ _ => .closeHandle
+  | .readiness _ _ _ => .readinessRegister
+
+@[expose] def ReadAttempt.target : ReadAttempt → RefusalTarget
+  | .submitRead key _ | .cancelRequest key => .handleGen key.handleId key.generation
+  | .closeHandle hid gen | .readiness hid gen _ => .handleGen hid gen
+
+@[expose] def readAttemptCapability : ReadAttempt → CapabilityKind := ReadAttempt.capability
+
+@[expose] def readAttemptTarget : ReadAttempt → RefusalTarget := ReadAttempt.target
+
+@[expose] def readRefusalValid (s : IoSeamState) (validInput : Bool)
+    (attempt : ReadAttempt) (r : RefusalClass) : Bool :=
+  RefusalCauseValid s (readAttemptCapability attempt) (readAttemptTarget attempt) validInput false r
 
 @[expose] def RequestKey.keyNats (k : RequestKey) : List Nat :=
   [k.handleId.val, k.generation.val, k.requestId.val, k.tokenId.val]
@@ -22086,6 +24155,7 @@ private theorem encChunks_inj : ∀ {cs ds : List (List Nat)},
       [20, k.handleId.val, k.generation.val, k.requestId.val, k.tokenId.val, 0, 0, 0, 0]
   | .clockAdvanced n => [21, n, 0, 0, 0, 0, 0, 0, 0]
   | .childReserved child => [22, child.val, 0, 0, 0, 0, 0, 0, 0]
+  | .childClaimDisposed child => [23, child.val, 0, 0, 0, 0, 0, 0, 0]
 
 private theorem handleId_eq_of_val {a b : HandleId} (h : a.val = b.val) : a = b := by
   cases a; cases b; simp_all
@@ -22282,10 +24352,18 @@ inductive ReadReplayAction where
   | external (e : ReadExternalEvent)
 deriving DecidableEq, Repr
 
+@[expose] def ReadReplayAction.terminalObservation? : ReadReplayAction →
+    Option ReadTerminalObservation
+  | .callInvoked _ => none
+  | .callCommitted c => c.visibleTerminal?
+  | .callReturned c =>
+      if c.committedAt = none then c.visibleTerminal? else none
+  | .external e => e.terminalObservation?
+
 @[expose] def ReadCall.visibilityAction (c : ReadCall) : ReadReplayAction :=
   match c.committedAt with
-  | some _ => .callCommitted c
-  | none => .callReturned c
+  | some _ => .callCommitted c.actionNormal
+  | none => .callReturned c.actionNormal
 
 @[expose] def ReadReplayAction.time : ReadReplayAction → Nat
   | .callInvoked c => c.invokedAt
@@ -22535,7 +24613,7 @@ private theorem transferEnc_inj {xs ys : List IdentityTransfer}
   | .completeRead key kind =>
       [3, key.handleId.val, key.generation.val, key.requestId.val, key.tokenId.val,
        kind.keyNats.getD 0 0, kind.keyNats.getD 1 0, kind.keyNats.getD 2 0]
-  | .refuse tag r => [4, tag.code, r.code, 0, 0, 0, 0, 0]
+  | .refuse attempt r => [4, r.code] ++ attempt.attemptNats
 
 @[expose] def ReadCallResult.resultNats : ReadCallResult → List Nat
   | .accepted => [0, 0, 0, 0, 0, 0, 0, 0]
@@ -22555,6 +24633,18 @@ private theorem transferEnc_inj {xs ys : List IdentityTransfer}
 @[simp] private theorem readTarget_code_eq_iff (a b : ReadTarget) :
     (a.code = b.code) ↔ a = b := by
   cases a <;> cases b <;> simp [ReadTarget.code]
+
+private theorem readAttempt_attemptNats_inj {a b : ReadAttempt}
+    (h : a.attemptNats = b.attemptNats) : a = b := by
+  cases a <;> cases b <;>
+    simp only [ReadAttempt.attemptNats, List.cons.injEq, and_assoc, and_true] at h
+  all_goals simp_all
+
+@[simp] private theorem readAttempt_attemptNats_eq_iff (a b : ReadAttempt) :
+    (a.attemptNats = b.attemptNats) ↔ a = b := by
+  constructor
+  · exact readAttempt_attemptNats_inj
+  · intro h; subst h; rfl
 
 private theorem readOp_opNats_inj {a b : ReadOp}
     (h : a.opNats = b.opNats) : a = b := by
@@ -22591,7 +24681,8 @@ private theorem readCallResult_resultNats_inj {a b : ReadCallResult}
       effectEnc c.effects,
       transferEnc c.transfers,
       effectEnc c.committedEffects,
-      transferEnc c.committedTransfers ]
+      transferEnc c.committedTransfers,
+      [boolCode c.validInput] ]
 
 @[simp] private theorem callId_val_eq_iff (a b : CallId) :
     (a = b) ↔ (a.val = b.val) := by
@@ -22607,17 +24698,19 @@ private theorem readCallResult_resultNats_inj {a b : ReadCallResult}
 
 private theorem readCallNats_inj {a b : ReadCall} (h : a.callNats = b.callNats) : a = b := by
   cases a with
-  | mk aid aop aactor ainv acomm aret areturned ares aeff atr aceff actr =>
+  | mk aid aop aactor ainv acomm aret areturned ares aeff atr aceff actr avalid =>
   cases b with
-  | mk bid bop bactor binv bcomm bret breturned bres beff btr bceff bctr =>
+  | mk bid bop bactor binv bcomm bret breturned bres beff btr bceff bctr bvalid =>
   have hc0 : encChunks
       [ [aid.val], aop.opNats, [aactor.val, ainv], optionNatCode acomm,
         [aret, boolCode areturned], ares.resultNats, effectEnc aeff,
-        transferEnc atr, effectEnc aceff, transferEnc actr ] =
+        transferEnc atr, effectEnc aceff, transferEnc actr,
+        [boolCode avalid] ] =
       encChunks
       [ [bid.val], bop.opNats, [bactor.val, binv], optionNatCode bcomm,
         [bret, boolCode breturned], bres.resultNats, effectEnc beff,
-        transferEnc btr, effectEnc bceff, transferEnc bctr ] := by
+        transferEnc btr, effectEnc bceff, transferEnc bctr,
+        [boolCode bvalid] ] := by
     simpa [ReadCall.callNats] using h
   have hlist := encChunks_inj hc0
   injection hlist with hid hrest
@@ -22629,12 +24722,14 @@ private theorem readCallNats_inj {a b : ReadCall} (h : a.callNats = b.callNats) 
   injection hrest with heff hrest
   injection hrest with htr hrest
   injection hrest with hceff hrest
-  injection hrest with hctr _
+  injection hrest with hctr hrest
+  injection hrest with hvalid _
   simp only [List.cons.injEq, and_true] at hid
   simp only [List.cons.injEq, and_true] at hactor
   rcases hactor with ⟨hactorVal, hinv⟩
   simp only [List.cons.injEq, and_true] at hret
   rcases hret with ⟨hretVal, hreturned⟩
+  simp only [List.cons.injEq, and_true] at hvalid
   have hid' := (callId_val_eq_iff _ _).mpr hid
   have hop' := (readOp_opNats_eq_iff _ _).mp hop
   have hactor' := (ownerId_val_eq_iff _ _).mpr hactorVal
@@ -22645,8 +24740,9 @@ private theorem readCallNats_inj {a b : ReadCall} (h : a.callNats = b.callNats) 
   have htr' := (transferEnc_eq_iff _ _).mp htr
   have hceff' := (effectEnc_eq_iff _ _).mp hceff
   have hctr' := (transferEnc_eq_iff _ _).mp hctr
+  have hvalid' := (boolCode_eq_iff _ _).mp hvalid
   simp [hid', hop', hactor', hinv, hcomm', hretVal, hreturned', hres',
-    heff', htr', hceff', hctr']
+    heff', htr', hceff', hctr', hvalid']
 
 private theorem readCallNats_eq_iff (a b : ReadCall) :
     (a.callNats = b.callNats) ↔ a = b := by
@@ -22726,25 +24822,20 @@ theorem readActionKey_inj {a b : ReadReplayAction}
 
 @[expose] def ReadHistory.eventMatchedTerminalCall (h : ReadHistory)
     (e : ReadExternalEvent) : Bool :=
-  match e.event with
-  | .terminal key kind =>
-      h.calls.any fun c =>
-        decide (c.op = .completeRead key kind) &&
-        (match c.result with
-         | .terminalRead key' kind' => decide (key' = key ∧ kind' = kind)
-         | _ => false) &&
-        decide (c.commitTime = e.time)
-  | _ => false
+  match ReadExternalEvent.terminalObservation? e with
+  | some obs => h.calls.any fun c => decide (c.visibleTerminal? = some obs)
+  | none => false
 
 @[expose] def readEffectiveEvents (h : ReadHistory) : List ReadExternalEvent :=
   h.events.filter fun e => !h.eventMatchedTerminalCall e
 
 @[expose] def readCallListActions (c : ReadCall) : List ReadReplayAction :=
-  [.callInvoked c] ++
-    (match c.committedAt with
-     | some _ => [.callCommitted c]
+  let n := c.actionNormal
+  [.callInvoked n] ++
+    (match n.committedAt with
+     | some _ => [.callCommitted n]
      | none => []) ++
-    (if c.returned then [.callReturned c] else [])
+    (if n.returned then [.callReturned n] else [])
 
 @[expose] def readActions (h : ReadHistory) : List ReadReplayAction :=
   h.calls.flatMap readCallListActions ++
@@ -22949,17 +25040,22 @@ theorem sortActions_eq_of_perm {xs ys : List ReadReplayAction}
 @[expose] def readCallTimingOK (h : ReadHistory) : Bool :=
   h.calls.all readCallCommitBeforeReturn
 
+@[expose] def readCrossOrderPair (c1 c2 : ReadCall)
+    (actions : List ReadReplayAction) : Bool :=
+  if c1.returned && decide (c1.returnedAt < c2.invokedAt) then
+    actions.all fun a =>
+      actions.all fun b =>
+        if decide (a = .callInvoked c1.actionNormal ∨
+             a = .callReturned c1.actionNormal) &&
+           decide (b = .callInvoked c2.actionNormal ∨
+             b = .callReturned c2.actionNormal) then
+          a.keyLe b
+        else true
+  else true
+
 @[expose] def readCrossOrderOK (h : ReadHistory) (actions : List ReadReplayAction) : Bool :=
   h.calls.all fun c1 =>
-    h.calls.all fun c2 =>
-      if c1.returned && decide (c1.returnedAt < c2.invokedAt) then
-        actions.all fun a =>
-          actions.all fun b =>
-            if decide (a = .callInvoked c1 ∨ a = .callReturned c1) &&
-               decide (b = .callInvoked c2 ∨ b = .callReturned c2) then
-              a.keyLe b
-            else true
-      else true
+    h.calls.all fun c2 => readCrossOrderPair c1 c2 actions
 
 def ReadOrderOK (actions : List ReadReplayAction) (h : ReadHistory) : Prop :=
   actions.Perm (readActions h) ∧
@@ -23016,31 +25112,12 @@ private theorem all_eq_of_perm {α : Type} {l1 l2 : List α}
 private theorem eventMatchedTerminalCall_perm {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) (e : ReadExternalEvent) :
     h'.eventMatchedTerminalCall e = h.eventMatchedTerminalCall e := by
-  cases e with
-  | mk time event =>
-      cases event with
-      | terminal key kind =>
-          simp only [ReadHistory.eventMatchedTerminalCall]
-          have hp : (fun c : ReadCall =>
-              decide (c.op = .completeRead key kind) &&
-              (match c.result with
-               | .terminalRead key' kind' => decide (key' = key ∧ kind' = kind)
-               | _ => false) &&
-              decide (c.commitTime = time)) =
-              (fun c : ReadCall =>
-              decide (c.op = .completeRead key kind) &&
-              (match c.result with
-               | .terminalRead key' kind' => decide (key' = key ∧ kind' = kind)
-               | _ => false) &&
-              decide (c.commitTime = time)) := rfl
-          -- the predicate is independent of the history; convert perm orientation
-          exact any_eq_of_perm (p := fun c =>
-            decide (c.op = .completeRead key kind) &&
-            (match c.result with
-             | .terminalRead key' kind' => decide (key' = key ∧ kind' = kind)
-             | _ => false) &&
-            decide (c.commitTime = time)) hc
-      | _ => rfl
+  unfold ReadHistory.eventMatchedTerminalCall
+  cases ReadExternalEvent.terminalObservation? e with
+  | none => rfl
+  | some obs =>
+      exact any_eq_of_perm (p := fun c : ReadCall =>
+        decide (c.visibleTerminal? = some obs)) hc
 
 private theorem readEffectiveEvents_perm {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events) :
@@ -23061,24 +25138,6 @@ private theorem readActions_perm_of_storage {h h' : ReadHistory}
   have heff := readEffectiveEvents_perm hc he
   have hemap := List.Perm.map ReadReplayAction.external heff
   exact List.Perm.append hcalls hemap
-
-theorem read_order_storage_perm {h h' : ReadHistory}
-    (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events) :
-    ∀ actions, ReadOrderOK actions h → ReadOrderOK actions h' := by
-  intro actions hord
-  rcases hord with ⟨hperm, hpw, htim, hcross, hcanon⟩
-  have hact : (readActions h').Perm (readActions h) := readActions_perm_of_storage hc he
-  refine ⟨?_, hpw, ?_, ?_, ?_⟩
-  · exact hperm.trans (List.Perm.symm hact)
-  · unfold readCallTimingOK at htim ⊢
-    rw [all_eq_of_perm hc]
-    exact htim
-  · unfold readCrossOrderOK at hcross ⊢
-    simp only [List.all_eq_true] at hcross ⊢
-    intro c1 hc1 c2 hc2
-    exact hcross c1 ((hc.mem_iff).mp hc1) c2 ((hc.mem_iff).mp hc2)
-  · rw [hcanon]
-    exact (sortActions_eq_of_perm hact).symm
 
 /-! ### Computable seam application for the read-replay event subset -/
 
@@ -23115,7 +25174,8 @@ theorem read_order_storage_perm {h h' : ReadHistory}
     decide (e.key ≠ key ∨ e.kind.acceptsTerminal kind e.bound = true)
 
 @[expose] def childFreshOrReservedB (s : IoSeamState) (child : HandleId) : Bool :=
-  s.handles.all (fun h => decide (h.id ≠ child)) || decide (child ∈ s.reservedChildren)
+  decide (child ∉ s.claimedChildren) &&
+    (s.handles.all (fun h => decide (h.id ≠ child)) || decide (child ∈ s.reservedChildren))
 
 @[expose] def terminalChildOKB (s : IoSeamState) : IoTerminalKind → Bool
   | .acceptCompleted child => childFreshOrReservedB s child
@@ -23145,10 +25205,24 @@ theorem read_order_storage_perm {h h' : ReadHistory}
 @[expose] def ioSeamApply? (ev : SeamEvent) (s : IoSeamState) : Option IoSeamState :=
   match ev with
   | .handleRegistered hid gen =>
-      if handleFreshB s hid && decide (hid ∉ s.reservedChildren) then
+      if decide (hid ∈ s.claimedChildren) then
+        if handleFreshB s hid then
+          some { s with
+            handles := s.handles ++
+              [{ id := hid, generation := gen, phase := .open, isListener := false,
+                 isStream := false, bound := false }]
+            claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ hid)) }
+        else none
+      else if handleFreshB s hid && decide (hid ∉ s.reservedChildren) then
         some { s with handles := s.handles ++
             [{ id := hid, generation := gen, phase := .open, isListener := false,
                isStream := false, bound := false }] }
+      else none
+  | .childClaimDisposed child =>
+      if decide (child ∈ s.claimedChildren) then
+        some { s with
+          claimedChildren := s.claimedChildren.filter (fun c => decide (c ≠ child))
+          reservedChildren := s.reservedChildren.filter (fun c => decide (c ≠ child)) }
       else none
   | .submittedTyped key kind bound =>
       if handleOpenB s key.handleId key.generation &&
@@ -23183,6 +25257,10 @@ theorem read_order_storage_perm {h h' : ReadHistory}
              | .acceptCompleted child =>
                  s.reservedChildren.filter (fun c => decide (c ≠ child))
              | _ => s.reservedChildren)
+          claimedChildren :=
+            (match kind with
+             | .acceptCompleted child => s.claimedChildren ++ [child]
+             | _ => s.claimedChildren)
           terminalEvents := s.terminalEvents ++ [(key, kind)] }
       else none
   | .handleClosing hid gen =>
@@ -23300,6 +25378,10 @@ private theorem terminalShape_of_bool {s : IoSeamState} {key : RequestKey}
 
 private theorem childFreshOrReserved_of_bool {s : IoSeamState} {child : HandleId}
     (h : childFreshOrReservedB s child = true) : s.ChildFreshOrReserved child := by
+  unfold childFreshOrReservedB at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hnotClaimedB, hfreshOrReserved⟩
+  refine ⟨of_decide_eq_true hnotClaimedB, ?_⟩
   by_cases hf : (s.handles.all fun x => decide (x.id ≠ child)) = true
   · left
     rw [List.all_eq_true] at hf
@@ -23310,10 +25392,9 @@ private theorem childFreshOrReserved_of_bool {s : IoSeamState} {child : HandleId
       cases hv : (s.handles.all fun x => decide (x.id ≠ child)) with
       | false => rfl
       | true => exact absurd hv hf
-    unfold childFreshOrReservedB at h
-    rw [hf'] at h
+    rw [hf'] at hfreshOrReserved
     have hb : decide (child ∈ s.reservedChildren) = true := by
-      simpa [Bool.false_or] using h
+      simpa [Bool.false_or] using hfreshOrReserved
     exact of_decide_eq_true hb
 
 private theorem terminalChildOK_of_bool {s : IoSeamState} {kind : IoTerminalKind}
@@ -23361,13 +25442,37 @@ private theorem ioSeamApply_handleRegistered_sound {s t : IoSeamState}
     IoSeamStep (.handleRegistered hid gen) s t := by
   simp only [ioSeamApply?] at h
   split at h
-  · rename_i hg
+  · rename_i hclaimed
+    split at h
+    · rename_i hfreshB
+      injection h with ht
+      subst ht
+      exact IoSeamStep.registerClaimedChild (of_decide_eq_true hclaimed)
+        (handleFresh_of_bool hfreshB)
+    · simp at h
+  · rename_i hnclaimed
+    split at h
+    · rename_i hg
+      injection h with ht
+      subst ht
+      simp only [bool_and_eq_true, and_assoc] at hg
+      rcases hg with ⟨hfreshB, hresB⟩
+      have hnfalse : decide (hid ∈ s.claimedChildren) = false := by
+        cases hv : decide (hid ∈ s.claimedChildren) <;> simp_all
+      exact IoSeamStep.registerHandle (handleFresh_of_bool hfreshB)
+        (of_decide_eq_true hresB) (of_decide_eq_false hnfalse)
+    · simp at h
+
+private theorem ioSeamApply_childClaimDisposed_sound {s t : IoSeamState}
+    {child : HandleId}
+    (h : ioSeamApply? (.childClaimDisposed child) s = some t) :
+    IoSeamStep (.childClaimDisposed child) s t := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hclaimed
     injection h with ht
     subst ht
-    simp only [bool_and_eq_true, and_assoc] at hg
-    rcases hg with ⟨hfreshB, hresB⟩
-    exact IoSeamStep.registerHandle (handleFresh_of_bool hfreshB)
-      (of_decide_eq_true hresB)
+    exact IoSeamStep.disposeChildClaim (of_decide_eq_true hclaimed)
   · simp at h
 
 private theorem ioSeamApply_submittedTyped_sound {s t : IoSeamState}
@@ -23537,6 +25642,7 @@ theorem ioSeamApply?_sound {ev : SeamEvent} {s t : IoSeamState}
   | bufferReleased key => exact ioSeamApply_release_sound h
   | backendRetired key => exact ioSeamApply_retire_sound h
   | clockAdvanced n => exact ioSeamApply_clock_sound h
+  | childClaimDisposed child => exact ioSeamApply_childClaimDisposed_sound h
   | refused r => simp [ioSeamApply?] at h
   | submitted key bound => simp [ioSeamApply?] at h
   | readinessRegistered hid gen tok => simp [ioSeamApply?] at h
@@ -23555,6 +25661,7 @@ theorem ioSeamApply?_sound {ev : SeamEvent} {s t : IoSeamState}
 structure ReadReplayState where
   seam : IoSeamState := ioSeamInitial
   bufferCredit : Option CreditId := none
+  bufferHolder : Option OwnerId := none
   released : Bool := false
   residualDebt : Nat := 0
   closedHandleDone : Bool := false
@@ -23574,6 +25681,7 @@ def readInitialState : ReadReplayState := {}
 @[expose] def ReadReplayState.finalize (rs : ReadReplayState) : ReadReplayState :=
   { rs with
       bufferCredit := if readHasUnreleased rs.seam then rs.bufferCredit else none
+      bufferHolder := if readHasUnreleased rs.seam then rs.bufferHolder else none
       residualDebt := readResidualDebt rs.seam }
 
 @[expose] def ReadReplayState.projection (rs : ReadReplayState) : ReadSnapshot :=
@@ -23585,6 +25693,8 @@ def readInitialState : ReadReplayState := {}
       (match req with
        | some e => !e.bufferReleased && rs.bufferCredit.isSome
        | none => false),
+    bufferCredit := rs.bufferCredit,
+    bufferHolder := rs.bufferHolder,
     physicalAck := (match req with | some e => e.physicalAck | none => false),
     residualDebt := rs.residualDebt,
     handlePhase := hnd.map (fun h => h.phase) }
@@ -23605,29 +25715,209 @@ def readInitialState : ReadReplayState := {}
 
 @[expose] def readApplyCallSeam? (rs : ReadReplayState) (c : ReadCall) :
     Option ReadReplayState :=
-  match c.creditResult? with
-  | none => none
-  | some credit =>
-      match c.resultEvent? with
-      | none =>
-          match credit with
-          | none => some rs
-          | some _ => none
-      | some ev =>
-          match credit with
-          | some cid =>
-              if isSubmitEvent ev && rs.seam.requests.isEmpty &&
-                  decide (rs.bufferCredit = none) then
-                match ioSeamApply? ev rs.seam with
-                | some ns => some { rs with seam := ns, bufferCredit := some cid }
-                | none => none
-              else none
-          | none =>
-              if isSubmitEvent ev then none
-              else
-                match ioSeamApply? ev rs.seam with
-                | some ns => some { rs with seam := ns }
-                | none => none
+  match c.op with
+  | .refuse attempt r =>
+      if decide (c.result = .refused r) && decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = []) &&
+          readRefusalValid rs.seam c.validInput attempt r then
+        some rs
+      else none
+  | .submitRead _ _ =>
+      if decide (c.effectiveEffects = []) then
+        match c.submitCredit?, c.resultEvent? with
+        | some (cid, owner), some ev =>
+            if decide (owner = c.actor) && isSubmitEvent ev &&
+                rs.seam.requests.isEmpty &&
+                decide (rs.bufferCredit = none) &&
+                decide (rs.bufferHolder = none) && !rs.released then
+              match ioSeamApply? ev rs.seam with
+              | some ns =>
+                  some { rs with seam := ns, bufferCredit := some cid,
+                                   bufferHolder := some owner }
+              | none => none
+            else none
+        | _, _ => none
+      else none
+  | _ =>
+      if decide (c.effectiveEffects = []) && decide (c.effectiveTransfers = []) then
+        match c.resultEvent? with
+        | none => none
+        | some ev =>
+            if isSubmitEvent ev then none
+            else
+              match ioSeamApply? ev rs.seam with
+              | some ns => some { rs with seam := ns }
+              | none => none
+      else none
+
+private theorem readApplyCallSeam_shape {rs rs' : ReadReplayState} {c : ReadCall}
+    (h : readApplyCallSeam? rs c = some rs') :
+    (rs' = rs ∧ ReadCall.resultEvent? c = none) ∨
+    (∃ (ev : SeamEvent) (ns : IoSeamState),
+      ReadCall.resultEvent? c = some ev ∧
+      ioSeamApply? ev rs.seam = some ns ∧ rs' = { rs with seam := ns }) ∨
+    (∃ (ev : SeamEvent) (ns : IoSeamState) (cid : CreditId) (owner : OwnerId),
+      ReadCall.resultEvent? c = some ev ∧
+      ioSeamApply? ev rs.seam = some ns ∧
+      rs.released = false ∧ rs.bufferCredit = none ∧ rs.bufferHolder = none ∧
+      rs' = { rs with seam := ns, bufferCredit := some cid, bufferHolder := some owner }) := by
+  unfold readApplyCallSeam? at h
+  cases hcop : c.op with
+  | refuse attempt r =>
+      rw [hcop] at h
+      by_cases hc : (decide (c.result = .refused r) &&
+          decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = []) &&
+          readRefusalValid rs.seam c.validInput attempt r) = true
+      · simp only [hc, if_true] at h
+        injection h with heq
+        subst heq
+        have hnone : ReadCall.resultEvent? c = none := by
+          cases hres : c.result <;> simp [ReadCall.resultEvent?, hcop, hres]
+        exact Or.inl ⟨rfl, hnone⟩
+      · have hcf : (decide (c.result = .refused r) &&
+            decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = []) &&
+            readRefusalValid rs.seam c.validInput attempt r) = false := by
+          cases hv : (decide (c.result = .refused r) &&
+            decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = []) &&
+            readRefusalValid rs.seam c.validInput attempt r) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
+  | submitRead key bound =>
+      rw [hcop] at h
+      by_cases heff : decide (c.effectiveEffects = []) = true
+      · simp only [heff, if_true] at h
+        cases hsc : c.submitCredit? with
+        | none => simp [hsc] at h
+        | some pair =>
+            rcases pair with ⟨cid, owner⟩
+            rw [hsc] at h
+            cases hre : c.resultEvent? with
+            | none => simp [hre] at h
+            | some ev =>
+                rw [hre] at h
+                by_cases hcond : (decide (owner = c.actor) && isSubmitEvent ev &&
+                    rs.seam.requests.isEmpty &&
+                    decide (rs.bufferCredit = none) &&
+                    decide (rs.bufferHolder = none) && !rs.released) = true
+                · simp only [hcond, if_true] at h
+                  cases hio : ioSeamApply? ev rs.seam with
+                  | none => simp [hio] at h
+                  | some ns =>
+                      simp only [hio] at h
+                      injection h with heq
+                      subst heq
+                      have hc' := hcond
+                      simp only [Bool.and_eq_true, and_assoc] at hc'
+                      rcases hc' with ⟨_, _, _, hcred, hhold, hrel⟩
+                      have hcredit : rs.bufferCredit = none :=
+                        of_decide_eq_true hcred
+                      have hholder : rs.bufferHolder = none :=
+                        of_decide_eq_true hhold
+                      have hrelf : rs.released = false := by
+                        cases hr : rs.released <;> simp_all
+                      exact Or.inr (Or.inr ⟨ev, ns, cid, owner, rfl, hio,
+                        hrelf, hcredit, hholder, rfl⟩)
+                · have hcf : (decide (owner = c.actor) && isSubmitEvent ev &&
+                      rs.seam.requests.isEmpty &&
+                      decide (rs.bufferCredit = none) &&
+                      decide (rs.bufferHolder = none) && !rs.released) = false := by
+                    cases hv : (decide (owner = c.actor) && isSubmitEvent ev &&
+                      rs.seam.requests.isEmpty &&
+                      decide (rs.bufferCredit = none) &&
+                      decide (rs.bufferHolder = none) && !rs.released) <;> simp_all
+                  simp only [hcf, Bool.false_eq_true, if_false] at h
+                  cases h
+      · have hefff : decide (c.effectiveEffects = []) = false := by
+          cases hv : decide (c.effectiveEffects = []) <;> simp_all
+        simp only [hefff, Bool.false_eq_true, if_false] at h
+        cases h
+  | cancelRequest key =>
+      rw [hcop] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        cases hre : c.resultEvent? with
+        | none => simp [hre] at h
+        | some ev =>
+            rw [hre] at h
+            by_cases hs : isSubmitEvent ev = true
+            · simp only [hs, if_true] at h
+              cases h
+            · have hsf : isSubmitEvent ev = false := by
+                cases hv : isSubmitEvent ev <;> simp_all
+              simp only [hsf, Bool.false_eq_true, if_false] at h
+              cases hio : ioSeamApply? ev rs.seam with
+              | none => simp [hio] at h
+              | some ns =>
+                  simp only [hio] at h
+                  injection h with heq
+                  subst heq
+                  exact Or.inr (Or.inl ⟨ev, ns, rfl, hio, rfl⟩)
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
+  | closeHandle hid gen =>
+      rw [hcop] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        cases hre : c.resultEvent? with
+        | none => simp [hre] at h
+        | some ev =>
+            rw [hre] at h
+            by_cases hs : isSubmitEvent ev = true
+            · simp only [hs, if_true] at h
+              cases h
+            · have hsf : isSubmitEvent ev = false := by
+                cases hv : isSubmitEvent ev <;> simp_all
+              simp only [hsf, Bool.false_eq_true, if_false] at h
+              cases hio : ioSeamApply? ev rs.seam with
+              | none => simp [hio] at h
+              | some ns =>
+                  simp only [hio] at h
+                  injection h with heq
+                  subst heq
+                  exact Or.inr (Or.inl ⟨ev, ns, rfl, hio, rfl⟩)
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
+  | completeRead key kind =>
+      rw [hcop] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        cases hre : c.resultEvent? with
+        | none => simp [hre] at h
+        | some ev =>
+            rw [hre] at h
+            by_cases hs : isSubmitEvent ev = true
+            · simp only [hs, if_true] at h
+              cases h
+            · have hsf : isSubmitEvent ev = false := by
+                cases hv : isSubmitEvent ev <;> simp_all
+              simp only [hsf, Bool.false_eq_true, if_false] at h
+              cases hio : ioSeamApply? ev rs.seam with
+              | none => simp [hio] at h
+              | some ns =>
+                  simp only [hio] at h
+                  injection h with heq
+                  subst heq
+                  exact Or.inr (Or.inl ⟨ev, ns, rfl, hio, rfl⟩)
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
 
 @[expose] def isReleaseEvent : SeamEvent → Bool
   | .bufferReleased _ => true
@@ -23666,7 +25956,9 @@ def readInitialState : ReadReplayState := {}
       if isReleaseEvent e.event then
         if rs.bufferCredit.isSome then
           match ioSeamApply? e.event rs.seam with
-          | some ns => some { rs with seam := ns, bufferCredit := none, released := true }
+          | some ns =>
+              some { rs with seam := ns, bufferCredit := none,
+                               bufferHolder := none, released := true }
           | none => none
         else none
       else
@@ -23683,6 +25975,133 @@ def readInitialState : ReadReplayState := {}
   | some t => some t.finalize
   | none => none
 
+private theorem readApplyCallSeam_fields {rs rs' : ReadReplayState} {c : ReadCall}
+    (h : readApplyCallSeam? rs c = some rs')
+    (hinv : rs.bufferCredit = none ↔ rs.bufferHolder = none)
+    (hrel : rs.released = true → rs.bufferCredit = none) :
+    (rs'.bufferCredit = none ↔ rs'.bufferHolder = none) ∧
+      (rs'.released = true → rs'.bufferCredit = none) := by
+  rcases readApplyCallSeam_shape h with ⟨hEq, _⟩ | h2 | h3
+  · rw [hEq]
+    exact ⟨hinv, hrel⟩
+  · rcases h2 with ⟨ev, ns, hre, hio, hEq⟩
+    rw [hEq]
+    exact ⟨hinv, hrel⟩
+  · rcases h3 with ⟨ev, ns, cid, owner, hre, hio, hrelf, hcredit, hholder, hEq⟩
+    rw [hEq]
+    refine ⟨?_, ?_⟩
+    · constructor
+      · intro hc; cases hc
+      · intro hc; cases hc
+    · intro hrt
+      rw [hrelf] at hrt
+      cases hrt
+
+private theorem readApplyCore_fields {a : ReadReplayAction} {s u : ReadReplayState}
+    (h : readApplyCore? a s = some u)
+    (hinv : s.bufferCredit = none ↔ s.bufferHolder = none)
+    (hrel : s.released = true → s.bufferCredit = none) :
+    (u.bufferCredit = none ↔ u.bufferHolder = none) ∧
+      (u.released = true → u.bufferCredit = none) := by
+  cases a with
+  | callInvoked c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · injection h with heq
+        subst u
+        exact ⟨hinv, hrel⟩
+      · cases h
+  | callCommitted c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · rename_i hcond
+        cases hcs : readApplyCallSeam? s c with
+        | none => simp [hcs] at h
+        | some rs' =>
+            simp only [hcs] at h
+            injection h with heq
+            subst u
+            exact readApplyCallSeam_fields (rs' := rs') hcs hinv hrel
+      · cases h
+  | callReturned c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · rename_i hcond
+        cases hcm : c.committedAt with
+        | some t =>
+            simp only [hcm] at h
+            split at h
+            · injection h with heq
+              subst u
+              exact ⟨hinv, hrel⟩
+            · cases h
+        | none =>
+            simp only [hcm] at h
+            cases hcs : readApplyCallSeam? s c with
+            | none => simp [hcs] at h
+            | some rs' =>
+                simp only [hcs] at h
+                injection h with heq
+                subst u
+                exact readApplyCallSeam_fields (rs' := rs') hcs hinv hrel
+      · cases h
+  | external e =>
+      simp only [readApplyCore?] at h
+      by_cases hr : isReleaseEvent e.event = true
+      · simp only [hr, if_true] at h
+        by_cases hb : s.bufferCredit.isSome = true
+        · simp only [hb, if_true] at h
+          cases hio : ioSeamApply? e.event s.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with heq
+              subst u
+              simp
+        · have hbf : s.bufferCredit.isSome = false := by
+            cases hv : s.bufferCredit.isSome <;> simp_all
+          simp only [hbf, Bool.false_eq_true, if_false] at h
+          cases h
+      · have hrf : isReleaseEvent e.event = false := by
+          cases hv : isReleaseEvent e.event <;> simp_all
+        simp only [hrf, Bool.false_eq_true, if_false] at h
+        cases hio : ioSeamApply? e.event s.seam with
+        | none => simp [hio] at h
+        | some ns =>
+            simp only [hio] at h
+            injection h with heq
+            subst u
+            exact ⟨hinv, hrel⟩
+
+private theorem readReplayState_finalize_fields (rs : ReadReplayState)
+    (hinv : rs.bufferCredit = none ↔ rs.bufferHolder = none)
+    (hrel : rs.released = true → rs.bufferCredit = none) :
+    (rs.finalize.bufferCredit = none ↔ rs.finalize.bufferHolder = none) ∧
+      (rs.finalize.released = true → rs.finalize.bufferCredit = none) := by
+  unfold ReadReplayState.finalize
+  by_cases hr : readHasUnreleased rs.seam = true
+  · simp only [hr, if_true]
+    exact ⟨hinv, hrel⟩
+  · have hrf : readHasUnreleased rs.seam = false := by
+      cases hv : readHasUnreleased rs.seam <;> simp_all
+    simp [hrf]
+
+private theorem readApply?_fields {a : ReadReplayAction} {s t : ReadReplayState}
+    (h : readApply? a s = some t)
+    (hinv : s.bufferCredit = none ↔ s.bufferHolder = none)
+    (hrel : s.released = true → s.bufferCredit = none) :
+    (t.bufferCredit = none ↔ t.bufferHolder = none) ∧
+      (t.released = true → t.bufferCredit = none) := by
+  unfold readApply? at h
+  cases hc : readApplyCore? a s with
+  | none => simp [hc] at h
+  | some u =>
+      simp only [hc] at h
+      injection h with heq
+      subst t
+      have hcf := readApplyCore_fields hc hinv hrel
+      exact readReplayState_finalize_fields u hcf.1 hcf.2
+
 @[expose] def ReadReplayState.run (s : ReadReplayState) :
     List ReadReplayAction → Option ReadReplayState
   | [] => some s
@@ -23694,6 +26113,28 @@ def readInitialState : ReadReplayState := {}
 @[expose] def ReadReplayState.runPrefix (s : ReadReplayState)
     (actions : List ReadReplayAction) (i : Nat) : Option ReadReplayState :=
   s.run (actions.take i)
+
+private theorem readRun_fields_inv {s u : ReadReplayState}
+    {actions : List ReadReplayAction}
+    (h : s.run actions = some u)
+    (hinv : s.bufferCredit = none ↔ s.bufferHolder = none)
+    (hrel : s.released = true → s.bufferCredit = none) :
+    (u.bufferCredit = none ↔ u.bufferHolder = none) ∧
+      (u.released = true → u.bufferCredit = none) := by
+  induction actions generalizing s with
+  | nil =>
+      simp only [ReadReplayState.run] at h
+      injection h with heq
+      subst u
+      exact ⟨hinv, hrel⟩
+  | cons a rest ih =>
+      simp only [ReadReplayState.run] at h
+      cases ha : readApply? a s with
+      | none => simp [ha] at h
+      | some t =>
+          simp only [ha] at h
+          have hf := readApply?_fields ha hinv hrel
+          exact ih (s := t) h hf.1 hf.2
 
 inductive ReadReplayStep : ReadReplayAction → ReadReplayState → ReadReplayState → Prop where
   | apply {a : ReadReplayAction} {s t : ReadReplayState} :
@@ -23741,7 +26182,8 @@ private theorem readReplayTrace_run {s t : ReadReplayState}
 
 private theorem finalize_state_ok (rs : ReadReplayState) :
     rs.finalize.residualDebt = readResidualDebt rs.finalize.seam ∧
-      (readHasUnreleased rs.finalize.seam = false → rs.finalize.bufferCredit = none) := by
+      (readHasUnreleased rs.finalize.seam = false →
+        rs.finalize.bufferCredit = none ∧ rs.finalize.bufferHolder = none) := by
   constructor
   · simp [ReadReplayState.finalize]
   · intro h
@@ -23752,7 +26194,8 @@ private theorem finalize_state_ok (rs : ReadReplayState) :
 theorem readApply?_state_ok {a : ReadReplayAction} {s t : ReadReplayState}
     (h : readApply? a s = some t) :
     t.residualDebt = readResidualDebt t.seam ∧
-      (readHasUnreleased t.seam = false → t.bufferCredit = none) := by
+      (readHasUnreleased t.seam = false →
+        t.bufferCredit = none ∧ t.bufferHolder = none) := by
   unfold readApply? at h
   split at h
   · rename_i u hu
@@ -23765,9 +26208,11 @@ private theorem readReplayTrace_state_ok {start : ReadReplayState}
     {actions : List ReadReplayAction} {final : ReadReplayState}
     (htr : ReadReplayTrace start actions final)
     (hstart : start.residualDebt = readResidualDebt start.seam ∧
-      (readHasUnreleased start.seam = false → start.bufferCredit = none)) :
+      (readHasUnreleased start.seam = false →
+        start.bufferCredit = none ∧ start.bufferHolder = none)) :
     final.residualDebt = readResidualDebt final.seam ∧
-      (readHasUnreleased final.seam = false → final.bufferCredit = none) := by
+      (readHasUnreleased final.seam = false →
+        final.bufferCredit = none ∧ final.bufferHolder = none) := by
   revert hstart
   induction htr with
   | nil s => intro hs; exact hs
@@ -23814,20 +26259,35 @@ private theorem readReplayTrace_state_ok {start : ReadReplayState}
       if snap.liveKey = some key then { snap with residualDebt := 0 } else snap
   | _ => snap
 
+@[expose] def ReadSnapshot.applySubmitCredit (snap : ReadSnapshot) (c : ReadCall) :
+    ReadSnapshot :=
+  match c.submitCredit? with
+  | some (cid, owner) =>
+      { snap with bufferCredit := some cid, bufferHolder := some owner }
+  | none => snap
+
 @[expose] def ReadSnapshot.applyAction (snap : ReadSnapshot) :
     ReadReplayAction → ReadSnapshot
   | .callInvoked _ => snap
   | .callCommitted c =>
-      match ReadCall.resultEvent? c with
-      | some ev => snap.applyEvent ev
-      | none => snap
-  | .callReturned c =>
-      if c.committedAt = none then
+      let snap' :=
         match ReadCall.resultEvent? c with
         | some ev => snap.applyEvent ev
         | none => snap
+      snap'.applySubmitCredit c
+  | .callReturned c =>
+      if c.committedAt = none then
+        let snap' :=
+          match ReadCall.resultEvent? c with
+          | some ev => snap.applyEvent ev
+          | none => snap
+        snap'.applySubmitCredit c
       else snap
-  | .external e => snap.applyEvent e.event
+  | .external e =>
+      let snap' := snap.applyEvent e.event
+      if isReleaseEvent e.event then
+        { snap' with bufferCredit := none, bufferHolder := none }
+      else snap'
 
 @[expose] def readKeyVisible : Option (List Nat) → List Nat → Bool
   | none, _ => false
@@ -23861,17 +26321,17 @@ private theorem readReplayTrace_state_ok {start : ReadReplayState}
 
 @[expose] def ReadHistory.terminalCallEntries (h : ReadHistory) :
     List (RequestKey × IoTerminalKind × Nat) :=
-  h.calls.flatMap fun c =>
-    match c.result with
-    | .terminalRead k kind => [(k, kind, c.commitTime)]
-    | _ => []
+  h.calls.filterMap fun c =>
+    match c.visibleTerminal? with
+    | some obs => some (obs.key, obs.kind, obs.time)
+    | none => none
 
 @[expose] def ReadHistory.terminalEventEntries (h : ReadHistory) :
     List (RequestKey × IoTerminalKind × Nat) :=
-  h.events.flatMap fun e =>
-    match e.event with
-    | .terminal k kind => [(k, kind, e.time)]
-    | _ => []
+  h.events.filterMap fun e =>
+    match ReadExternalEvent.terminalObservation? e with
+    | some obs => some (obs.key, obs.kind, obs.time)
+    | none => none
 
 @[expose] def readNodupB {α : Type} [DecidableEq α] : List α → Bool
   | [] => true
@@ -23883,7 +26343,8 @@ private theorem readReplayTrace_state_ok {start : ReadReplayState}
 
 @[expose] def terminalFormsOKOn
     (tc te : List (RequestKey × IoTerminalKind × Nat)) : Bool :=
-  readNodupB (tc.map fun p => p.1) && readNodupB (te.map fun p => p.1) &&
+  readNodupB tc && readNodupB (tc.map fun p => p.1) &&
+    readNodupB te && readNodupB (te.map fun p => p.1) &&
     tc.all (fun x => te.all (fun y => terminalEntryCompat x y)) &&
     te.all (fun y => tc.all (fun x => terminalEntryCompat y x))
 
@@ -23925,42 +26386,326 @@ private theorem readReplayTrace_state_ok {start : ReadReplayState}
      ((h.calls.filter isCloseHandleCall).length ≤ 1) ∧
      ((h.events.filter isHandleRegisteredEvent).length ≤ 1))
 
-@[expose] def readCallStructureOK (h : ReadHistory) : Bool :=
-  readNodupB (h.calls.map ReadCall.id) &&
-    h.calls.all readCallOpResultOK &&
-    h.calls.all readCallCommitBeforeReturn &&
-    readCallProfileOK h
-
 @[expose] def readCallCreditOK (c : ReadCall) : Bool :=
   match c.op with
   | .submitRead _ _ =>
       match c.effectiveTransfers with
-      | [.creditCreated _ _] => true
+      | [.creditCreated _ owner] => decide (owner = c.actor)
       | _ => false
   | _ => decide (c.effectiveTransfers = [])
 
 @[expose] def readCreditTransfersOK (h : ReadHistory) : Bool :=
   h.calls.all readCallCreditOK
 
+@[expose] def readCallStructureOK (h : ReadHistory) : Bool :=
+  readNodupB (h.calls.map ReadCall.id) &&
+    h.calls.all readCallOpResultOK &&
+    h.calls.all readCallCommitBeforeReturn &&
+    readCallFieldsOK h &&
+    readCallEffectsEmpty h &&
+    readCreditTransfersOK h &&
+    readCallProfileOK h
+
 @[expose] def countActions (p : ReadReplayAction → Bool)
     (actions : List ReadReplayAction) : Nat :=
   (actions.filter p).length
 
+@[expose] def readTerminalKeyList (actions : List ReadReplayAction) : List RequestKey :=
+  actions.filterMap fun a => (a.terminalObservation?).map fun obs => obs.key
+
+def ReadTerminalActionCoverage (h : ReadHistory)
+    (actions : List ReadReplayAction) : Prop :=
+  (∀ obs ∈ h.rawTerminalObservations,
+    countActions (fun a => decide (a.terminalObservation? = some obs)) actions = 1) ∧
+  (∀ a ∈ actions, ∀ obs, a.terminalObservation? = some obs →
+    obs ∈ h.rawTerminalObservations)
+
+def ReadTerminalPrefixUnique (actions : List ReadReplayAction) : Prop :=
+  ∀ i ≤ actions.length, ∀ key : RequestKey,
+    countActions (fun a =>
+      match a.terminalObservation? with
+      | some obs => decide (obs.key = key)
+      | none => false) (actions.take i) ≤ 1
+
+@[expose] def readTerminalActionCoverageB (h : ReadHistory)
+    (actions : List ReadReplayAction) : Bool :=
+  h.rawTerminalObservations.all (fun obs =>
+    countActions (fun a => decide (a.terminalObservation? = some obs)) actions == 1) &&
+  actions.all (fun a =>
+    match a.terminalObservation? with
+    | some obs => decide (obs ∈ h.rawTerminalObservations)
+    | none => true)
+
+@[expose] def readTerminalPrefixUniqueB (actions : List ReadReplayAction) : Bool :=
+  readNodupB (readTerminalKeyList actions)
+
+private theorem filter_false_nil {α : Type} {p : α → Bool} :
+    ∀ {l : List α}, (∀ x ∈ l, p x = false) → l.filter p = [] := by
+  intro l h
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      have hx : p x = false := h x (by simp)
+      have hxs : ∀ y ∈ xs, p y = false := fun y hy => h y (by simp [hy])
+      simp [List.filter, hx, ih hxs]
+
+private theorem readNodupB_eq_true_iff {α : Type} [DecidableEq α] :
+    ∀ {l : List α}, readNodupB l = true ↔ l.Nodup := by
+  intro l
+  induction l with
+  | nil => simp [readNodupB]
+  | cons x xs ih =>
+      have hany : (xs.any fun y => decide (y = x)) = false ↔ x ∉ xs := by
+        constructor
+        · intro hf hx
+          have ht : (xs.any fun y => decide (y = x)) = true := by
+            rw [List.any_eq_true]
+            exact ⟨x, hx, by simp⟩
+          rw [hf] at ht
+          cases ht
+        · intro hx
+          cases hv : (xs.any fun y => decide (y = x)) with
+          | false => rfl
+          | true =>
+              rw [List.any_eq_true] at hv
+              rcases hv with ⟨y, hy, hyx⟩
+              have hyx' : y = x := of_decide_eq_true hyx
+              subst hyx'
+              exact absurd hy hx
+      constructor
+      · intro h
+        simp only [readNodupB, Bool.and_eq_true] at h
+        rw [List.nodup_cons]
+        refine ⟨?_, ?_⟩
+        · apply hany.mp
+          simpa using h.1
+        · exact ih.mp h.2
+      · intro hnd
+        rw [List.nodup_cons] at hnd
+        simp only [readNodupB, Bool.and_eq_true]
+        constructor
+        · have hfalse : (xs.any fun y => decide (y = x)) = false := hany.mpr hnd.1
+          simp [hfalse]
+        · exact ih.mpr hnd.2
+
+private theorem readTerminalActionCoverageB_iff {h : ReadHistory}
+    {actions : List ReadReplayAction} :
+    readTerminalActionCoverageB h actions = true ↔
+      ReadTerminalActionCoverage h actions := by
+  unfold readTerminalActionCoverageB ReadTerminalActionCoverage
+  rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨h1, h2⟩
+    refine ⟨?_, ?_⟩
+    · intro obs hmem
+      have hx := h1 obs hmem
+      simpa using hx
+    · intro a ha obs hobs
+      have hx := h2 a ha
+      rw [hobs] at hx
+      simpa using hx
+  · rintro ⟨h1, h2⟩
+    refine ⟨?_, ?_⟩
+    · intro obs hmem
+      simpa using h1 obs hmem
+    · intro a ha
+      cases hobs : a.terminalObservation? with
+      | none => simp
+      | some obs =>
+          have hx := h2 a ha obs hobs
+          simp [hobs, hx]
+
+private theorem filter_cons_length {α : Type} (p : α → Bool) (x : α) (xs : List α) :
+    (List.filter p (x :: xs)).length =
+      (if p x then 1 else 0) + (List.filter p xs).length := by
+  by_cases hx : p x = true
+  · simp only [List.filter, hx, if_true, List.length_cons]
+    omega
+  · have hf : p x = false := by cases hv : p x <;> simp_all
+    simp only [List.filter, hf, Bool.false_eq_true, if_false]
+    omega
+
+private theorem filter_terminal_key_length :
+    ∀ (l : List ReadReplayAction) (key : RequestKey),
+      (l.filter (fun a =>
+        match a.terminalObservation? with
+        | some obs => decide (obs.key = key)
+        | none => false)).length =
+      ((readTerminalKeyList l).filter fun k => decide (k = key)).length := by
+  intro l key
+  induction l with
+  | nil => rfl
+  | cons a as ih =>
+      cases h : a.terminalObservation? with
+      | none =>
+          have hl : readTerminalKeyList (a :: as) = readTerminalKeyList as := by
+            unfold readTerminalKeyList
+            simp only [List.filterMap_cons, h, Option.map_none]
+          have hp : (match a.terminalObservation? with
+              | some obs => decide (obs.key = key)
+              | none => false) = false := by rw [h]
+          rw [hl, filter_cons_length]
+          simp only [hp, Bool.false_eq_true, if_false, Nat.zero_add]
+          exact ih
+      | some obs =>
+          have hl : readTerminalKeyList (a :: as) =
+              obs.key :: readTerminalKeyList as := by
+            unfold readTerminalKeyList
+            simp only [List.filterMap_cons, h, Option.map_some]
+          rw [hl, filter_cons_length, filter_cons_length]
+          have hp : (match a.terminalObservation? with
+              | some obs => decide (obs.key = key)
+              | none => false) = decide (obs.key = key) := by rw [h]
+          rw [hp]
+          by_cases hk : decide (obs.key = key) = true
+          · rw [hk]
+            simp only [if_true]
+            omega
+          · have hkf : decide (obs.key = key) = false := by
+              cases hv : decide (obs.key = key) <;> simp_all
+            rw [hkf]
+            simp only [Bool.false_eq_true, if_false, Nat.zero_add]
+            exact ih
+
+private theorem filterMap_take_filter_length_le {α β : Type}
+    (f : α → Option β) (p : β → Bool) (l : List α) :
+    ∀ i, ((l.take i).filterMap f |>.filter p).length ≤
+      ((l.filterMap f).filter p).length := by
+  induction l with
+  | nil =>
+      intro i
+      cases i <;> simp
+  | cons a as ih =>
+      intro i
+      cases i with
+      | zero => simp
+      | succ j =>
+          simp only [List.take_succ_cons]
+          cases hf : f a with
+          | none =>
+              simp only [List.filterMap_cons, hf]
+              exact ih j
+          | some x =>
+              simp only [List.filterMap_cons, hf]
+              rw [filter_cons_length, filter_cons_length]
+              have hrec := ih j
+              omega
+
+private theorem nodup_filter_eq_le_one {α : Type} [DecidableEq α] :
+    ∀ {l : List α}, l.Nodup → ∀ a : α,
+      (l.filter fun x => decide (x = a)).length ≤ 1 := by
+  intro l
+  induction l with
+  | nil =>
+      intro _ a
+      simp
+  | cons x xs ih =>
+      intro hnd a
+      rw [List.nodup_cons] at hnd
+      have hxs := ih hnd.2 a
+      by_cases hxa : x = a
+      · subst hxa
+        have hnil : (xs.filter fun y => decide (y = x)) = [] := by
+          apply filter_false_nil
+          intro y hy
+          have hyne : y ≠ x := fun hyx => hnd.1 (hyx ▸ hy)
+          simp [hyne]
+        simp [List.filter, hnil]
+      · have hxf : decide (x = a) = false := by simp [hxa]
+        rw [filter_cons_length]
+        simp [hxf]
+        exact hxs
+
+private theorem filter_length_pos_of_mem {α : Type} [DecidableEq α] :
+    ∀ {l : List α} {a : α}, a ∈ l → 0 < (l.filter fun x => decide (x = a)).length := by
+  intro l
+  induction l with
+  | nil => intro a h; cases h
+  | cons x xs ih =>
+      intro a h
+      rw [List.mem_cons] at h
+      rcases h with rfl | hmem
+      · simp [List.filter]
+      · have hpos := ih hmem
+        rw [filter_cons_length]
+        cases decide (x = a) <;> simp <;> omega
+
+private theorem exists_filter_length_ge_two_of_not_nodup {α : Type} [DecidableEq α] :
+    ∀ {l : List α}, ¬ l.Nodup →
+      ∃ a : α, 2 ≤ (l.filter fun x => decide (x = a)).length := by
+  intro l
+  induction l with
+  | nil =>
+      intro h
+      exact absurd List.nodup_nil h
+  | cons x xs ih =>
+      intro hnot
+      by_cases hxmem : x ∈ xs
+      · refine ⟨x, ?_⟩
+        have hpos := filter_length_pos_of_mem hxmem
+        rw [filter_cons_length]
+        simp
+        omega
+      · have hxsnot : ¬ xs.Nodup := by
+          intro hxs
+          exact hnot (List.nodup_cons.mpr ⟨hxmem, hxs⟩)
+        rcases ih hxsnot with ⟨a, ha⟩
+        refine ⟨a, ?_⟩
+        rw [filter_cons_length]
+        cases decide (x = a) <;> simp <;> omega
+
+private theorem readTerminalPrefixUniqueB_iff {actions : List ReadReplayAction} :
+    readTerminalPrefixUniqueB actions = true ↔
+      ReadTerminalPrefixUnique actions := by
+  constructor
+  · intro hB i _hi key
+    have hnodup : (readTerminalKeyList actions).Nodup :=
+      (readNodupB_eq_true_iff).mp hB
+    have hfull := nodup_filter_eq_le_one hnodup key
+    have hmono := filterMap_take_filter_length_le
+      (fun a : ReadReplayAction => (a.terminalObservation?).map fun obs => obs.key)
+      (fun k => decide (k = key)) actions i
+    have heq := filter_terminal_key_length (actions.take i) key
+    unfold countActions
+    rw [heq]
+    exact Nat.le_trans hmono hfull
+  · intro hProp
+    cases hB : readTerminalPrefixUniqueB actions with
+    | true => rfl
+    | false =>
+        exfalso
+        have hnot : ¬ (readTerminalKeyList actions).Nodup := by
+          intro hnd
+          have ht := (readNodupB_eq_true_iff).mpr hnd
+          unfold readTerminalPrefixUniqueB at hB
+          rw [hB] at ht
+          cases ht
+        rcases exists_filter_length_ge_two_of_not_nodup hnot with ⟨key, hge⟩
+        have hle := hProp actions.length (Nat.le_refl _) key
+        have htake : actions.take actions.length = actions := List.take_length
+        have heq := filter_terminal_key_length (actions.take actions.length) key
+        unfold countActions at hle
+        rw [heq, htake] at hle
+        omega
+
+@[expose] def readCallMatchedEntryB (c : ReadCall)
+    (actions : List ReadReplayAction) : Bool :=
+  countActions (fun a =>
+    match a with
+    | .callInvoked c' => decide (c' = c.actionNormal)
+    | _ => false) actions == 1 &&
+  countActions (fun a =>
+    match a with
+    | .callCommitted c' => decide (c' = c.actionNormal)
+    | _ => false) actions == (if c.committedAt.isSome then 1 else 0) &&
+  countActions (fun a =>
+    match a with
+    | .callReturned c' => decide (c' = c.actionNormal)
+    | _ => false) actions == (if c.returned then 1 else 0)
+
 @[expose] def readCallsMatchedB (h : ReadHistory)
     (actions : List ReadReplayAction) : Bool :=
-  h.calls.all fun c =>
-    countActions (fun a =>
-      match a with
-      | .callInvoked c' => decide (c' = c)
-      | _ => false) actions == 1 &&
-    countActions (fun a =>
-      match a with
-      | .callCommitted c' => decide (c' = c)
-      | _ => false) actions == (if c.committedAt.isSome then 1 else 0) &&
-    countActions (fun a =>
-      match a with
-      | .callReturned c' => decide (c' = c)
-      | _ => false) actions == (if c.returned then 1 else 0)
+  h.calls.all fun c => readCallMatchedEntryB c actions
 
 @[expose] def readEventMatchedEntryB (h : ReadHistory)
     (actions : List ReadReplayAction) (e : ReadExternalEvent) : Bool :=
@@ -24007,6 +26752,8 @@ def ReadTerminalFormsMatched (h : ReadHistory)
     readCrossOrderOK h actions &&
     readCallsMatchedB h actions &&
     readEventsMatchedB h actions &&
+    readTerminalActionCoverageB h actions &&
+    readTerminalPrefixUniqueB actions &&
     readPrefixOKB actions readInitialState h
 
 def ReadHistoryAccepted (h : ReadHistory) : Prop :=
@@ -24023,6 +26770,8 @@ private theorem readHistoryAcceptedB_iff {h : ReadHistory} :
       readCrossOrderOK h (readSortedActions h) = true ∧
       readCallsMatchedB h (readSortedActions h) = true ∧
       readEventsMatchedB h (readSortedActions h) = true ∧
+      readTerminalActionCoverageB h (readSortedActions h) = true ∧
+      readTerminalPrefixUniqueB (readSortedActions h) = true ∧
       readPrefixOKB (readSortedActions h) readInitialState h = true := by
   unfold readHistoryAcceptedB
   dsimp only
@@ -24075,18 +26824,29 @@ theorem readHistoryAccepted_iff_ordered_replay {h : ReadHistory} :
         start = readInitialState ∧ ReadReplayTrace start actions final ∧
         actions.Perm (readActions h) ∧ ReadOrderOK actions h ∧
         ReadCallsMatched h actions ∧ ReadEventsMatched h actions ∧
-        ReadTerminalFormsMatched h actions ∧ ReadPrefixAgreement h actions start := by
+        ReadTerminalFormsMatched h actions ∧
+        ReadTerminalActionCoverage h actions ∧ ReadTerminalPrefixUnique actions ∧
+        ReadPrefixAgreement h actions start := by
   constructor
   · intro hacc
     unfold ReadHistoryAccepted at hacc
     rcases (readHistoryAcceptedB_iff (h := h)).mp hacc with
-      ⟨hstruct, hterm, hcredit, htime, hcross, hcallsB, heventsB, hprefixB⟩
+      ⟨hstruct, hterm, hcredit, htime, hcross, hcallsB, heventsB, hcovB, hprefB,
+        hprefixB⟩
     let actions : List ReadReplayAction := readSortedActions h
     have hprefixOK : readPrefixOKB actions readInitialState h = true := by
       simpa [actions] using hprefixB
+    have hcov : ReadTerminalActionCoverage h actions := by
+      have hb : readTerminalActionCoverageB h actions = true := by
+        simpa [actions] using hcovB
+      exact (readTerminalActionCoverageB_iff (h := h) (actions := actions)).mp hb
+    have hpref : ReadTerminalPrefixUnique actions := by
+      have hb : readTerminalPrefixUniqueB actions = true := by
+        simpa [actions] using hprefB
+      exact (readTerminalPrefixUniqueB_iff (actions := actions)).mp hb
     rcases readPrefixOKB_final hprefixOK with ⟨final, hfinal⟩
     refine ⟨actions, readInitialState, final, rfl, readReplayTrace_sound hfinal, ?_,
-      ?_, ?_, ?_, ?_, ?_⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · exact sortActions_perm (readActions h)
     · refine ⟨sortActions_perm (readActions h), sortActions_pairwise (readActions h),
         htime, ?_, rfl⟩
@@ -24095,10 +26855,12 @@ theorem readHistoryAccepted_iff_ordered_replay {h : ReadHistory} :
       simpa [actions] using hcallsB
     · simpa [actions, ReadEventsMatched] using heventsB
     · simpa [ReadTerminalFormsMatched] using hterm
+    · exact hcov
+    · exact hpref
     · exact (readPrefixAgreement_iff).mpr hprefixOK
   · intro hex
     rcases hex with ⟨actions, start, final, hstart, htrace, hperm, horder,
-      hcalls, hevents, hterm, hprefix⟩
+      hcalls, hevents, hterm, hcov, hpref, hprefix⟩
     subst hstart
     rcases horder with ⟨_, _, htime, hcross, hcanon⟩
     rcases hcalls with ⟨hstruct, hcredit, hcallsB⟩
@@ -24108,23 +26870,21 @@ theorem readHistoryAccepted_iff_ordered_replay {h : ReadHistory} :
       simpa [ReadEventsMatched, hcanon] using hevents
     have hcross' : readCrossOrderOK h (readSortedActions h) = true := by
       simpa [hcanon] using hcross
+    have hcovB : readTerminalActionCoverageB h (readSortedActions h) = true := by
+      have hb := (readTerminalActionCoverageB_iff (h := h)
+        (actions := actions)).mpr hcov
+      simpa [hcanon] using hb
+    have hprefB : readTerminalPrefixUniqueB (readSortedActions h) = true := by
+      have hb := (readTerminalPrefixUniqueB_iff (actions := actions)).mpr hpref
+      simpa [hcanon] using hb
     have hprefixRead := (readPrefixAgreement_iff (h := h)
       (actions := actions) (start := readInitialState)).mp hprefix
     have hprefixB' : readPrefixOKB (readSortedActions h) readInitialState h = true := by
       simpa [hcanon] using hprefixRead
     unfold ReadHistoryAccepted
     exact (readHistoryAcceptedB_iff (h := h)).mpr
-      ⟨hstruct, hterm, hcredit, htime, hcross', hcallsB', heventsB', hprefixB'⟩
-
-private theorem filter_false_nil {α : Type} {p : α → Bool} :
-    ∀ {l : List α}, (∀ x ∈ l, p x = false) → l.filter p = [] := by
-  intro l h
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      have hx : p x = false := h x (by simp)
-      have hxs : ∀ y ∈ xs, p y = false := fun y hy => h y (by simp [hy])
-      simp [List.filter, hx, ih hxs]
+      ⟨hstruct, hterm, hcredit, htime, hcross', hcallsB', heventsB',
+        hcovB, hprefB, hprefixB'⟩
 
 private theorem readResidualDebt_eq_zero_of_retired {s : IoSeamState}
     (h : s.requests.all (fun e => e.status.isTerminal = true && e.physicalAck &&
@@ -24160,13 +26920,15 @@ private theorem readHasUnreleased_eq_false_of_released {s : IoSeamState}
 
 theorem read_replay_prefix_agreement {h : ReadHistory}
     (hacc : ReadHistoryAccepted h) :
-    ∃ actions start final,
-      ReadReplayTrace start actions final ∧
-        actions.Perm (readActions h) ∧ ReadOrderOK actions h ∧
-        ReadPrefixAgreement h actions start := by
+    ∃ (actions : List ReadReplayAction) (final : ReadReplayState),
+      actions = readSortedActions h ∧
+        ReadReplayTrace readInitialState actions final ∧
+        ReadOrderOK actions h ∧ ReadPrefixAgreement h actions readInitialState := by
   rcases (readHistoryAccepted_iff_ordered_replay.mp hacc) with
-    ⟨actions, start, final, _, htrace, hperm, horder, _, _, _, hprefix⟩
-  exact ⟨actions, start, final, htrace, hperm, horder, hprefix⟩
+    ⟨actions, start, final, hstart, htrace, hperm, horder, hcalls, hevents,
+      hterm, hcov, hpref, hprefix⟩
+  subst hstart
+  exact ⟨actions, final, horder.2.2.2.2, htrace, horder, hprefix⟩
 
 theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
     (hacc : ReadHistoryAccepted h) :
@@ -24180,16 +26942,44 @@ theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
   subst hstart
   have hinit : readInitialState.residualDebt = readResidualDebt readInitialState.seam ∧
       (readHasUnreleased readInitialState.seam = false →
-        readInitialState.bufferCredit = none) := by
+        readInitialState.bufferCredit = none ∧ readInitialState.bufferHolder = none) := by
     simp [readInitialState, readResidualDebt, readHasUnreleased, ioSeamInitial]
   have hfinal := readReplayTrace_state_ok htr hinit
   rcases hdone with ⟨_, hreq⟩
   constructor
   · rw [hfinal.1]
     exact readResidualDebt_eq_zero_of_retired hreq
-  · exact hfinal.2 (readHasUnreleased_eq_false_of_released hreq)
+  · exact (hfinal.2 (readHasUnreleased_eq_false_of_released hreq)).1
 
-/-! ### Concrete good and single-fault read histories -/
+def ReadHistoryFullyRetired (h : ReadHistory) : Prop :=
+  ∃ final : ReadReplayState,
+    readInitialState.run (readSortedActions h) = some final ∧
+    final.seam.handles.all (fun x => x.phase = .closed) = true ∧
+    final.seam.requests.all (fun e => e.status.isTerminal = true && e.physicalAck &&
+      e.bufferReleased && e.backendRetired) = true
+
+theorem read_fully_retired_history_no_residual_debt {h : ReadHistory}
+    (hacc : ReadHistoryAccepted h) (hfull : ReadHistoryFullyRetired h) :
+    ∀ final : ReadReplayState,
+      readInitialState.run (readSortedActions h) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none := by
+  intro final hrun
+  rcases hfull with ⟨final0, hrun0, _hclosed, hreq⟩
+  have heq : final = final0 := by
+    rw [hrun0] at hrun
+    injection hrun with hEq
+    exact hEq.symm
+  subst final
+  have hinit : readInitialState.residualDebt = readResidualDebt readInitialState.seam ∧
+      (readHasUnreleased readInitialState.seam = false →
+        readInitialState.bufferCredit = none ∧ readInitialState.bufferHolder = none) := by
+    simp [readInitialState, readResidualDebt, readHasUnreleased, ioSeamInitial]
+  have hst := readReplayTrace_state_ok (readReplayTrace_sound hrun0) hinit
+  have hfields := hst.2 (readHasUnreleased_eq_false_of_released hreq)
+  exact ⟨by rw [hst.1]; exact readResidualDebt_eq_zero_of_retired hreq,
+    hfields.1, hfields.2⟩
+
+/-! ### Concrete good and negative read histories -/
 
 @[expose] def readHandle : HandleId := HandleId.mk 1
 @[expose] def readGen : Generation := Generation.mk 0
@@ -24260,6 +27050,21 @@ theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
         { time := 9, event := .bufferReleased readKey },
         { time := 10, event := .backendRetired readKey },
         { time := 11, event := .handleClosed readHandle readGen } ] }
+
+@[expose] def readPendingCancelInvocation (id : CallId) (returnedAt : Nat) : ReadCall :=
+  { id := id, op := .cancelRequest readSecondReqKey, actor := readActor,
+    invokedAt := 8, committedAt := none, returnedAt := returnedAt, returned := false,
+    result := .cancelRequested readSecondReqKey }
+
+@[expose] def readUnfinishedPrefixHistoryA : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls ++
+      [readPendingCancelInvocation (CallId.mk 4) 8] }
+
+@[expose] def readUnfinishedPrefixHistoryB : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls ++
+      [readPendingCancelInvocation (CallId.mk 4) 9] }
 
 @[expose] def readStoragePermuted (h : ReadHistory) : ReadHistory :=
   { h with calls := h.calls.reverse, events := h.events.reverse }
@@ -24347,6 +27152,63 @@ the submit commitment on the closed handle. -/
       [ readHandleRegistered,
         { time := 4, event := .handleClosed readHandle readGen } ] }
 
+@[expose] def readMaskedTerminalHistory : ReadHistory :=
+  let phantom := { readCompleteCall (CallId.mk 3) with returned := false }
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls ++ [phantom],
+    events := readCancelWinHistory.events ++
+      [{ time := 8, event := .terminal readKey (.readCompleted 4 false) }] }
+
+@[expose] def readMismatchedReturnedCreditHistory : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls.map fun c =>
+      if c.id = CallId.mk 0 then
+        { c with transfers := [.creditCreated readCredit readActor,
+                              .creditCreated readCredit readActor] }
+      else c }
+
+@[expose] def readMismatchedReturnedOwnerHistory : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls.map fun c =>
+      if c.id = CallId.mk 0 then
+        { c with transfers := [.creditCreated readCredit (OwnerId.mk 2)] }
+      else c }
+
+@[expose] def readReturnOnlyDuplicateHistory : ReadHistory :=
+  { readDualTerminalHistory with
+    calls := readDualTerminalHistory.calls.map fun c =>
+      if c.id = CallId.mk 3 then { c with returnedAt := 9 } else c }
+
+@[expose] def readUnsupportedEffectHistory : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls.map fun c =>
+      if c.id = CallId.mk 0 then
+        { c with effects := [.delivered (PayloadId.mk 0)],
+                 committedEffects := [.delivered (PayloadId.mk 0)] }
+      else c }
+
+@[expose] def readUnjustifiedRefusalCall : ReadCall :=
+  { id := CallId.mk 4, op := .refuse (.cancelRequest readKey) .backpressure,
+    actor := readActor, invokedAt := 5, committedAt := none, returnedAt := 5,
+    returned := true, result := .refused .backpressure }
+
+@[expose] def readUnjustifiedRefusalHistory : ReadHistory :=
+  { readCancelWinHistory with
+    calls := readCancelWinHistory.calls ++ [readUnjustifiedRefusalCall] }
+
+@[expose] def readOverBoundTerminalHistory : ReadHistory :=
+  { readDualTerminalHistory with
+    calls := readDualTerminalHistory.calls.map fun c =>
+      if c.id = CallId.mk 3 then
+        { c with op := .completeRead readKey (.readCompleted 5 false),
+                 result := .terminalRead readKey (.readCompleted 5 false) }
+      else c,
+    events := readDualTerminalHistory.events.map fun e =>
+      match e.event with
+      | .terminal k (.readCompleted 4 false) =>
+          { e with event := .terminal k (.readCompleted 5 false) }
+      | _ => e }
+
 @[expose] def readActionEmits? : ReadReplayAction → Option SeamEvent
   | .callInvoked _ => none
   | .callCommitted c => ReadCall.resultEvent? c
@@ -24367,10 +27229,1572 @@ the submit commitment on the closed handle. -/
 @[expose] def readEventOrderIndex (h : ReadHistory) (ev : SeamEvent) : Option Nat :=
   readEventOrderIndexFrom (readSortedActions h) ev 0
 
+@[expose] def readEmitted (actions : List ReadReplayAction) (ev : SeamEvent) : Bool :=
+  actions.any fun a => decide (readActionEmits? a = some ev)
+
+@[expose] def readPrecedesIn (actions : List ReadReplayAction) (e1 e2 : SeamEvent) : Bool :=
+  (List.range actions.length).any fun i =>
+    match actions[i]? with
+    | some a =>
+        decide (readActionEmits? a = some e1) &&
+          ((List.range actions.length).any fun j =>
+            decide (i < j) &&
+              match actions[j]? with
+              | some b => decide (readActionEmits? b = some e2)
+              | none => false)
+    | none => false
+
 @[expose] def readPrecedesB (h : ReadHistory) (e1 e2 : SeamEvent) : Bool :=
-  match readEventOrderIndex h e1, readEventOrderIndex h e2 with
-  | some i, some j => decide (i < j)
-  | _, _ => false
+  readPrecedesIn (readSortedActions h) e1 e2
+
+private def ioEntryTerminalAck (s : IoSeamState) (key : RequestKey) : Prop :=
+  ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = true ∧ e.physicalAck = true
+
+private def ioEntryBufferReleased (s : IoSeamState) (key : RequestKey) : Prop :=
+  ∃ e ∈ s.requests, e.key = key ∧ e.bufferReleased = true
+
+private def ioRequestsKeyUnique (s : IoSeamState) : Prop :=
+  ∀ e1 ∈ s.requests, ∀ e2 ∈ s.requests, e1.key = e2.key → e1 = e2
+
+private theorem map_terminalAck {s : IoSeamState}
+    {f : IoRequestEntry → IoRequestEntry}
+    (hf : ∀ e, e.status.isTerminal = true → e.physicalAck = true →
+      (f e).key = e.key ∧ (f e).status.isTerminal = true ∧ (f e).physicalAck = true)
+    {key : RequestKey} (h : ioEntryTerminalAck s key) :
+    ioEntryTerminalAck { s with requests := s.requests.map f } key := by
+  rcases h with ⟨e, he, hk, ht, ha⟩
+  have hf' := hf e ht ha
+  refine ⟨f e, List.mem_map.mpr ⟨e, he, rfl⟩, ?_, hf'.2.1, hf'.2.2⟩
+  rw [hf'.1, hk]
+
+private theorem map_bufferReleased {s : IoSeamState}
+    {f : IoRequestEntry → IoRequestEntry}
+    (hkey : ∀ e, (f e).key = e.key)
+    (hrel : ∀ e, e.bufferReleased = true → (f e).bufferReleased = true)
+    {key : RequestKey} (h : ioEntryBufferReleased s key) :
+    ioEntryBufferReleased { s with requests := s.requests.map f } key := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  refine ⟨f e, List.mem_map.mpr ⟨e, he, rfl⟩, ?_, hrel e hbr⟩
+  rw [hkey e, hk]
+
+private theorem map_key_unique {s : IoSeamState}
+    {f : IoRequestEntry → IoRequestEntry}
+    (hkey : ∀ e, (f e).key = e.key)
+    (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique { s with requests := s.requests.map f } := by
+  intro e1 he1 e2 he2 hk
+  rcases List.mem_map.mp he1 with ⟨a1, ha1, rfl⟩
+  rcases List.mem_map.mp he2 with ⟨a2, ha2, rfl⟩
+  have hk' : a1.key = a2.key := by
+    rw [hkey a1, hkey a2] at hk
+    exact hk
+  have hEq := hu a1 ha1 a2 ha2 hk'
+  subst hEq
+  rfl
+
+private theorem append_terminalAck {s : IoSeamState} {entry : IoRequestEntry}
+    {key : RequestKey} (h : ioEntryTerminalAck s key) :
+    ioEntryTerminalAck { s with requests := s.requests ++ [entry] } key := by
+  rcases h with ⟨e, he, hk, ht, ha⟩
+  exact ⟨e, List.mem_append_left _ he, hk, ht, ha⟩
+
+private theorem append_bufferReleased {s : IoSeamState} {entry : IoRequestEntry}
+    {key : RequestKey} (h : ioEntryBufferReleased s key) :
+    ioEntryBufferReleased { s with requests := s.requests ++ [entry] } key := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  exact ⟨e, List.mem_append_left _ he, hk, hbr⟩
+
+private theorem append_key_unique {s : IoSeamState} {entry : IoRequestEntry}
+    (hfresh : ∀ e ∈ s.requests, e.key.canonical ≠ entry.key.canonical)
+    (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique { s with requests := s.requests ++ [entry] } := by
+  intro e1 he1 e2 he2 hk
+  simp only [List.mem_append, List.mem_singleton] at he1 he2
+  rcases he1 with h1 | rfl
+  · rcases he2 with h2 | rfl
+    · exact hu e1 h1 e2 h2 hk
+    · exfalso
+      exact hfresh e1 h1 (congrArg RequestKey.canonical hk)
+  · rcases he2 with h2 | rfl
+    · exfalso
+      exact hfresh e2 h2 (congrArg RequestKey.canonical hk).symm
+    · rfl
+
+private theorem setRequestStatus_terminalAck (s : IoSeamState) (k : RequestKey)
+    (st : IoRequestStatus) (key : RequestKey) :
+    ioEntryTerminalAck s key → ioEntryTerminalAck (s.setRequestStatus k st) key := by
+  intro h
+  unfold IoSeamState.setRequestStatus
+  apply map_terminalAck
+  intro e ht ha
+  have hnot : ¬ (e.key = k ∧ e.status.isTerminal = false) := by
+    intro hc
+    rw [hc.2] at ht
+    cases ht
+  rw [if_neg hnot]
+  exact ⟨rfl, ht, ha⟩
+  exact h
+
+private theorem setRequestTerminal_terminalAck (s : IoSeamState) (k : RequestKey)
+    (kind : IoTerminalKind) (ack : Bool) (key : RequestKey) :
+    ioEntryTerminalAck s key →
+      ioEntryTerminalAck (s.setRequestTerminal k kind ack) key := by
+  intro h
+  unfold IoSeamState.setRequestTerminal
+  apply map_terminalAck
+  intro e ht ha
+  have hnot : ¬ (e.key = k ∧ e.status.isTerminal = false) := by
+    intro hc
+    rw [hc.2] at ht
+    cases ht
+  rw [if_neg hnot]
+  exact ⟨rfl, ht, ha⟩
+  exact h
+
+private theorem setPhysicalAck_terminalAck (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryTerminalAck s key → ioEntryTerminalAck (s.setPhysicalAck k) key := by
+  intro h
+  unfold IoSeamState.setPhysicalAck
+  apply map_terminalAck
+  intro e ht ha
+  have hnot : ¬ (e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false) := by
+    intro hc
+    rw [hc.2.2] at ha
+    cases ha
+  rw [if_neg hnot]
+  exact ⟨rfl, ht, ha⟩
+  exact h
+
+private theorem setBufferReleased_terminalAck (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryTerminalAck s key → ioEntryTerminalAck (s.setBufferReleased k) key := by
+  intro h
+  unfold IoSeamState.setBufferReleased
+  apply map_terminalAck
+  intro e ht ha
+  by_cases hc : e.key = k ∧ e.status.isTerminal = true
+  · rw [if_pos hc]
+    exact ⟨rfl, ht, ha⟩
+  · rw [if_neg hc]
+    exact ⟨rfl, ht, ha⟩
+  exact h
+
+private theorem setBackendRetired_terminalAck (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryTerminalAck s key → ioEntryTerminalAck (s.setBackendRetired k) key := by
+  intro h
+  unfold IoSeamState.setBackendRetired
+  apply map_terminalAck
+  intro e ht ha
+  by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+  · rw [if_pos hc]
+    exact ⟨rfl, ht, ha⟩
+  · rw [if_neg hc]
+    exact ⟨rfl, ht, ha⟩
+  exact h
+
+private theorem setRequestStatus_bufferReleased (s : IoSeamState) (k : RequestKey)
+    (st : IoRequestStatus) (key : RequestKey) :
+    ioEntryBufferReleased s key → ioEntryBufferReleased (s.setRequestStatus k st) key := by
+  intro h
+  unfold IoSeamState.setRequestStatus
+  apply map_bufferReleased
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e hbr
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]; exact hbr
+    · rw [if_neg hc]; exact hbr
+  · exact h
+
+private theorem setRequestTerminal_bufferReleased (s : IoSeamState) (k : RequestKey)
+    (kind : IoTerminalKind) (ack : Bool) (key : RequestKey) :
+    ioEntryBufferReleased s key →
+      ioEntryBufferReleased (s.setRequestTerminal k kind ack) key := by
+  intro h
+  unfold IoSeamState.setRequestTerminal
+  apply map_bufferReleased
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e hbr
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]; exact hbr
+    · rw [if_neg hc]; exact hbr
+  · exact h
+
+private theorem setPhysicalAck_bufferReleased (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryBufferReleased s key → ioEntryBufferReleased (s.setPhysicalAck k) key := by
+  intro h
+  unfold IoSeamState.setPhysicalAck
+  apply map_bufferReleased
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e hbr
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false
+    · rw [if_pos hc]; exact hbr
+    · rw [if_neg hc]; exact hbr
+  · exact h
+
+private theorem setBufferReleased_bufferReleased (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryBufferReleased s key →
+      ioEntryBufferReleased (s.setBufferReleased k) key := by
+  intro h
+  unfold IoSeamState.setBufferReleased
+  apply map_bufferReleased
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e hbr
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]; exact hbr
+  · exact h
+
+private theorem setBackendRetired_bufferReleased (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryBufferReleased s key → ioEntryBufferReleased (s.setBackendRetired k) key := by
+  intro h
+  unfold IoSeamState.setBackendRetired
+  apply map_bufferReleased
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e hbr
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+    · rw [if_pos hc]; exact hbr
+    · rw [if_neg hc]; exact hbr
+  · exact h
+
+private theorem setRequestStatus_unique (s : IoSeamState) (k : RequestKey)
+    (st : IoRequestStatus) (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique (s.setRequestStatus k st) := by
+  unfold IoSeamState.setRequestStatus
+  apply map_key_unique
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · exact hu
+
+private theorem setRequestTerminal_unique (s : IoSeamState) (k : RequestKey)
+    (kind : IoTerminalKind) (ack : Bool) (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique (s.setRequestTerminal k kind ack) := by
+  unfold IoSeamState.setRequestTerminal
+  apply map_key_unique
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · exact hu
+
+private theorem setPhysicalAck_unique (s : IoSeamState) (k : RequestKey)
+    (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique (s.setPhysicalAck k) := by
+  unfold IoSeamState.setPhysicalAck
+  apply map_key_unique
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · exact hu
+
+private theorem setBufferReleased_unique (s : IoSeamState) (k : RequestKey)
+    (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique (s.setBufferReleased k) := by
+  unfold IoSeamState.setBufferReleased
+  apply map_key_unique
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · exact hu
+
+private theorem setBackendRetired_unique (s : IoSeamState) (k : RequestKey)
+    (hu : ioRequestsKeyUnique s) :
+    ioRequestsKeyUnique (s.setBackendRetired k) := by
+  unfold IoSeamState.setBackendRetired
+  apply map_key_unique
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · exact hu
+
+private theorem ioSeamApply?_preserves_order {ev : SeamEvent} {s t : IoSeamState}
+    (h : ioSeamApply? ev s = some t) :
+    ioRequestsKeyUnique s →
+      ioRequestsKeyUnique t ∧
+      (∀ key, ioEntryTerminalAck s key → ioEntryTerminalAck t key) ∧
+      (∀ key, ioEntryBufferReleased s key → ioEntryBufferReleased t key) := by
+  intro hu
+  have hs := ioSeamApply?_sound h
+  cases hs with
+  | registerHandle _ _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | registerClaimedChild _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | disposeChildClaim _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | reserveChild _ _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | reuseHandle _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | registerReadiness _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | cancelReadiness _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | observeReadiness _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | submit _ fresh _ _ =>
+      refine ⟨?_, fun _ h => append_terminalAck h,
+        fun _ h => append_bufferReleased h⟩
+      intro e1 he1 e2 he2 hk
+      simp only [List.mem_append, List.mem_singleton] at he1 he2
+      rcases he1 with h1 | rfl
+      · rcases he2 with h2 | rfl
+        · exact hu e1 h1 e2 h2 hk
+        · exfalso
+          exact fresh e1 h1 (congrArg RequestKey.canonical hk)
+      · rcases he2 with h2 | rfl
+        · exfalso
+          exact fresh e2 h2 (congrArg RequestKey.canonical hk).symm
+        · rfl
+  | submitTyped _ fresh _ _ =>
+      refine ⟨?_, fun _ h => append_terminalAck h,
+        fun _ h => append_bufferReleased h⟩
+      intro e1 he1 e2 he2 hk
+      simp only [List.mem_append, List.mem_singleton] at he1 he2
+      rcases he1 with h1 | rfl
+      · rcases he2 with h2 | rfl
+        · exact hu e1 h1 e2 h2 hk
+        · exfalso
+          exact fresh e1 h1 (congrArg RequestKey.canonical hk)
+      · rcases he2 with h2 | rfl
+        · exfalso
+          exact fresh e2 h2 (congrArg RequestKey.canonical hk).symm
+        · rfl
+  | requestCancel k _ _ =>
+      exact ⟨setRequestStatus_unique s k .cancelRequested hu,
+        fun key h => setRequestStatus_terminalAck s k .cancelRequested key h,
+        fun key h => setRequestStatus_bufferReleased s k .cancelRequested key h⟩
+  | winCancel k _ _ _ =>
+      refine ⟨?_, ?_, ?_⟩
+      · exact setRequestTerminal_unique s k .cancelled false hu
+      · intro key h
+        exact setRequestTerminal_terminalAck s k .cancelled false key h
+      · intro key h
+        exact setRequestTerminal_bufferReleased s k .cancelled false key h
+  | complete k kind _ _ _ _ _ =>
+      refine ⟨?_, ?_, ?_⟩
+      · exact setRequestTerminal_unique s k kind true hu
+      · intro key h
+        exact setRequestTerminal_terminalAck s k kind true key h
+      · intro key h
+        exact setRequestTerminal_bufferReleased s k kind true key h
+  | closeHandlePending _ _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | closeHandleEmpty _ _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | settleHandle _ _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | armTimer _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | fireTimer _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | cancelTimer _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | wakeCrossThread _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | drainLoopWake _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | releaseBuffer k _ =>
+      exact ⟨setBufferReleased_unique s k hu,
+        fun key h => setBufferReleased_terminalAck s k key h,
+        fun key h => setBufferReleased_bufferReleased s k key h⟩
+  | ackBackendCompletion k _ =>
+      exact ⟨setPhysicalAck_unique s k hu,
+        fun key h => setPhysicalAck_terminalAck s k key h,
+        fun key h => setPhysicalAck_bufferReleased s k key h⟩
+  | retireBackend k _ =>
+      exact ⟨setBackendRetired_unique s k hu,
+        fun key h => setBackendRetired_terminalAck s k key h,
+        fun key h => setBackendRetired_bufferReleased s k key h⟩
+  | advanceClock _ _ => exact ⟨hu, fun _ h => h, fun _ h => h⟩
+
+private theorem status_isTerminal_false_of_isPending {st : IoRequestStatus}
+    (h : st.isPending = true) : st.isTerminal = false := by
+  cases st <;> simp_all [IoRequestStatus.isPending, IoRequestStatus.isTerminal]
+
+private theorem ioSeamApply_ack_pre {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? (.backendAcknowledged key) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = true ∧
+      e.physicalAck = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    exact requestTerminalAckPending_of_bool hg
+  · simp at h
+
+private theorem ioSeamApply_release_pre {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? (.bufferReleased key) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = true ∧
+      e.physicalAck = true ∧ e.bufferReleased = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    exact requestReleasable_of_bool hg
+  · simp at h
+
+private theorem ioSeamApply_retire_pre {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? (.backendRetired key) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = true ∧
+      e.bufferReleased = true ∧ e.backendRetired = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    exact requestRetirable_of_bool hg
+  · simp at h
+
+private theorem ioSeamApply_cancelRequested_pre {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? (.cancelRequested key) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    simp only [Bool.and_eq_true, and_assoc] at hg
+    rcases hg with ⟨hpB, _⟩
+    rcases requestPending_of_bool hpB with ⟨e, he, hkey, hst⟩
+    exact ⟨e, he, hkey, by rw [hst]; rfl⟩
+  · simp at h
+
+private theorem ioSeamApply_terminal_pre {s t : IoSeamState} {key : RequestKey}
+    {kind : IoTerminalKind}
+    (h : ioSeamApply? (.terminal key kind) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    simp only [Bool.and_eq_true, and_assoc] at hg
+    rcases hg with ⟨hpB, _, _, _, _⟩
+    rcases requestPendingOrCancel_of_bool hpB with ⟨e, he, hkey, hpend⟩
+    exact ⟨e, he, hkey, status_isTerminal_false_of_isPending hpend⟩
+  · simp at h
+
+private theorem ioSeamApply_cancelWon_pre {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? (.cancelWon key) s = some t) :
+    ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = false := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    simp only [Bool.and_eq_true, and_assoc] at hg
+    rcases hg with ⟨hreqB, _, _⟩
+    rcases List.any_eq_true.mp hreqB with ⟨e, hemem, hprop⟩
+    rcases of_decide_eq_true hprop with ⟨hkey, hstat⟩
+    refine ⟨e, hemem, hkey, ?_⟩
+    rcases hstat with hc | ⟨hp, _⟩
+    · rw [hc]; rfl
+    · rw [hp]; rfl
+  · simp at h
+
+private theorem ioSeamApply_terminal_gives_terminalAck {s t : IoSeamState}
+    {key : RequestKey} {kind : IoTerminalKind}
+    (h : ioSeamApply? (.terminal key kind) s = some t) :
+    ioEntryTerminalAck t key := by
+  simp only [ioSeamApply?] at h
+  split at h
+  · rename_i hg
+    injection h with heq
+    subst t
+    simp only [Bool.and_eq_true, and_assoc] at hg
+    rcases hg with ⟨hpB, _, _, _, _⟩
+    rcases requestPendingOrCancel_of_bool hpB with ⟨e, he, hkey, hpend⟩
+    have htermfalse : e.status.isTerminal = false :=
+      status_isTerminal_false_of_isPending hpend
+    let f : IoRequestEntry → IoRequestEntry := fun x =>
+      if x.key = key ∧ x.status.isTerminal = false then
+        { x with status := .terminal kind, physicalAck := true } else x
+    have hfe : f e = { e with status := .terminal kind, physicalAck := true } := by
+      simp only [f, hkey, htermfalse, and_self, if_true]
+    refine ⟨f e, ?_, ?_, ?_, ?_⟩
+    · change f e ∈ (s.setRequestTerminal key kind true).requests
+      unfold IoSeamState.setRequestTerminal
+      simp only [List.mem_map]
+      exact ⟨e, he, rfl⟩
+    · simpa [hfe] using hkey
+    · rw [hfe]; rfl
+    · rw [hfe]
+  · simp at h
+
+private theorem readApplyCallSeam_preserves_order {rs rs' : ReadReplayState}
+    {c : ReadCall} (h : readApplyCallSeam? rs c = some rs')
+    (hu : ioRequestsKeyUnique rs.seam) :
+    ioRequestsKeyUnique rs'.seam ∧
+    (∀ key, ioEntryTerminalAck rs.seam key → ioEntryTerminalAck rs'.seam key) ∧
+    (∀ key, ioEntryBufferReleased rs.seam key →
+      ioEntryBufferReleased rs'.seam key) := by
+  rcases readApplyCallSeam_shape h with ⟨rfl, _⟩ | h2 | h3
+  · exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  · rcases h2 with ⟨ev, ns, hre, hio, hEq⟩
+    rw [hEq]
+    exact ioSeamApply?_preserves_order hio hu
+  · rcases h3 with ⟨ev, ns, cid, owner, hre, hio, hrelf, hcredit, hholder, hEq⟩
+    rw [hEq]
+    exact ioSeamApply?_preserves_order hio hu
+
+private theorem readApplyCore?_preserves_order {a : ReadReplayAction}
+    {s u : ReadReplayState}
+    (h : readApplyCore? a s = some u) (hu : ioRequestsKeyUnique s.seam) :
+    ioRequestsKeyUnique u.seam ∧
+    (∀ key, ioEntryTerminalAck s.seam key → ioEntryTerminalAck u.seam key) ∧
+    (∀ key, ioEntryBufferReleased s.seam key →
+      ioEntryBufferReleased u.seam key) := by
+  cases a with
+  | callInvoked c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · injection h with heq
+        subst u
+        exact ⟨hu, fun _ h => h, fun _ h => h⟩
+      · cases h
+  | callCommitted c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · cases hcs : readApplyCallSeam? s c with
+        | none => simp [hcs] at h
+        | some rs' =>
+            simp only [hcs] at h
+            injection h with heq
+            subst u
+            simpa using readApplyCallSeam_preserves_order hcs hu
+      · cases h
+  | callReturned c =>
+      simp only [readApplyCore?] at h
+      split at h
+      · cases hcm : c.committedAt with
+        | some t =>
+            simp only [hcm] at h
+            split at h
+            · injection h with heq
+              subst u
+              exact ⟨hu, fun _ h => h, fun _ h => h⟩
+            · cases h
+        | none =>
+            simp only [hcm] at h
+            cases hcs : readApplyCallSeam? s c with
+            | none => simp [hcs] at h
+            | some rs' =>
+                simp only [hcs] at h
+                injection h with heq
+                subst u
+                simpa using readApplyCallSeam_preserves_order hcs hu
+      · cases h
+  | external e =>
+      simp only [readApplyCore?] at h
+      by_cases hr : isReleaseEvent e.event = true
+      · simp only [hr, if_true] at h
+        by_cases hb : s.bufferCredit.isSome = true
+        · simp only [hb, if_true] at h
+          cases hio : ioSeamApply? e.event s.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with heq
+              subst u
+              simpa using ioSeamApply?_preserves_order hio hu
+        · have hbf : s.bufferCredit.isSome = false := by
+            cases hv : s.bufferCredit.isSome <;> simp_all
+          simp only [hbf, Bool.false_eq_true, if_false] at h
+          cases h
+      · have hrf : isReleaseEvent e.event = false := by
+          cases hv : isReleaseEvent e.event <;> simp_all
+        simp only [hrf, Bool.false_eq_true, if_false] at h
+        cases hio : ioSeamApply? e.event s.seam with
+        | none => simp [hio] at h
+        | some ns =>
+            simp only [hio] at h
+            injection h with heq
+            subst u
+            simpa using ioSeamApply?_preserves_order hio hu
+
+private theorem readApply?_preserves_order {a : ReadReplayAction}
+    {s t : ReadReplayState}
+    (h : readApply? a s = some t) (hu : ioRequestsKeyUnique s.seam) :
+    ioRequestsKeyUnique t.seam ∧
+    (∀ key, ioEntryTerminalAck s.seam key → ioEntryTerminalAck t.seam key) ∧
+    (∀ key, ioEntryBufferReleased s.seam key →
+      ioEntryBufferReleased t.seam key) := by
+  unfold readApply? at h
+  cases hc : readApplyCore? a s with
+  | none => simp [hc] at h
+  | some u =>
+      simp only [hc] at h
+      injection h with heq
+      subst t
+      have hord := readApplyCore?_preserves_order hc hu
+      simpa [ReadReplayState.finalize] using hord
+
+private theorem readRun_preserves_order {s u : ReadReplayState}
+    {actions : List ReadReplayAction}
+    (h : s.run actions = some u) (hu : ioRequestsKeyUnique s.seam) :
+    ioRequestsKeyUnique u.seam ∧
+    (∀ key, ioEntryTerminalAck s.seam key → ioEntryTerminalAck u.seam key) ∧
+    (∀ key, ioEntryBufferReleased s.seam key →
+      ioEntryBufferReleased u.seam key) := by
+  induction actions generalizing s with
+  | nil =>
+      simp only [ReadReplayState.run] at h
+      injection h with heq
+      subst u
+      exact ⟨hu, fun _ h => h, fun _ h => h⟩
+  | cons a rest ih =>
+      simp only [ReadReplayState.run] at h
+      cases ha : readApply? a s with
+      | none => simp [ha] at h
+      | some t =>
+          simp only [ha] at h
+          have hf := readApply?_preserves_order ha hu
+          have hr := ih (s := t) h hf.1
+          refine ⟨hr.1, ?_, ?_⟩
+          · intro key ht
+            exact hr.2.1 key (hf.2.1 key ht)
+          · intro key hbr
+            exact hr.2.2 key (hf.2.2 key hbr)
+
+private theorem map_bufferReleased_pre {s : IoSeamState}
+    {f : IoRequestEntry → IoRequestEntry}
+    (hkey : ∀ e, (f e).key = e.key)
+    (hpre : ∀ e, (f e).bufferReleased = true → e.bufferReleased = true)
+    {key : RequestKey}
+    (h : ioEntryBufferReleased { s with requests := s.requests.map f } key) :
+    ioEntryBufferReleased s key := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  rcases List.mem_map.mp he with ⟨e0, he0, rfl⟩
+  refine ⟨e0, he0, ?_, hpre e0 hbr⟩
+  rw [hkey e0] at hk
+  exact hk
+
+private theorem ioEntryBufferReleased_requests {s t : IoSeamState}
+    (hreq : s.requests = t.requests) {key : RequestKey}
+    (h : ioEntryBufferReleased s key) : ioEntryBufferReleased t key := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  rw [hreq] at he
+  exact ⟨e, he, hk, hbr⟩
+
+private theorem append_bufferReleased_pre {s : IoSeamState} {entry : IoRequestEntry}
+    {key : RequestKey} (hentry : entry.bufferReleased = false)
+    (h : ioEntryBufferReleased { s with requests := s.requests ++ [entry] } key) :
+    ioEntryBufferReleased s key := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  simp only [List.mem_append, List.mem_singleton] at he
+  rcases he with h1 | rfl
+  · exact ⟨e, h1, hk, hbr⟩
+  · rw [hentry] at hbr
+    cases hbr
+
+private theorem setRequestStatus_bufferReleased_pre (s : IoSeamState) (k : RequestKey)
+    (st : IoRequestStatus) (key : RequestKey) :
+    ioEntryBufferReleased (s.setRequestStatus k st) key →
+      ioEntryBufferReleased s key := by
+  intro h
+  unfold IoSeamState.setRequestStatus at h
+  refine map_bufferReleased_pre (s := s)
+    (f := fun e => if e.key = k ∧ e.status.isTerminal = false then
+      { e with status := st } else e) ?_ ?_ h
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e he
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc] at he; exact he
+    · rw [if_neg hc] at he; exact he
+
+private theorem setRequestTerminal_bufferReleased_pre (s : IoSeamState) (k : RequestKey)
+    (kind : IoTerminalKind) (ack : Bool) (key : RequestKey) :
+    ioEntryBufferReleased (s.setRequestTerminal k kind ack) key →
+      ioEntryBufferReleased s key := by
+  intro h
+  unfold IoSeamState.setRequestTerminal at h
+  refine map_bufferReleased_pre (s := s)
+    (f := fun e => if e.key = k ∧ e.status.isTerminal = false then
+      { e with status := .terminal kind, physicalAck := ack } else e) ?_ ?_ h
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e he
+    by_cases hc : e.key = k ∧ e.status.isTerminal = false
+    · rw [if_pos hc] at he; exact he
+    · rw [if_neg hc] at he; exact he
+
+private theorem setPhysicalAck_bufferReleased_pre (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryBufferReleased (s.setPhysicalAck k) key →
+      ioEntryBufferReleased s key := by
+  intro h
+  unfold IoSeamState.setPhysicalAck at h
+  refine map_bufferReleased_pre (s := s)
+    (f := fun e => if e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false then
+      { e with physicalAck := true } else e) ?_ ?_ h
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e he
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.physicalAck = false
+    · rw [if_pos hc] at he; exact he
+    · rw [if_neg hc] at he; exact he
+
+private theorem setBackendRetired_bufferReleased_pre (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey) :
+    ioEntryBufferReleased (s.setBackendRetired k) key →
+      ioEntryBufferReleased s key := by
+  intro h
+  unfold IoSeamState.setBackendRetired at h
+  refine map_bufferReleased_pre (s := s)
+    (f := fun e => if e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true then
+      { e with backendRetired := true } else e) ?_ ?_ h
+  · intro e
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  · intro e he
+    by_cases hc : e.key = k ∧ e.status.isTerminal = true ∧ e.bufferReleased = true
+    · rw [if_pos hc] at he; exact he
+    · rw [if_neg hc] at he; exact he
+
+private theorem setBufferReleased_bufferReleased_source (s : IoSeamState) (k : RequestKey)
+    (key : RequestKey)
+    (h : ioEntryBufferReleased (s.setBufferReleased k) key)
+    (hnot : ¬ ioEntryBufferReleased s key) : key = k := by
+  rcases h with ⟨e, he, hk, hbr⟩
+  unfold IoSeamState.setBufferReleased at he
+  rcases List.mem_map.mp he with ⟨e0, he0, rfl⟩
+  have hkey : (if e0.key = k ∧ e0.status.isTerminal = true then
+      { e0 with bufferReleased := true } else e0).key = e0.key := by
+    by_cases hc : e0.key = k ∧ e0.status.isTerminal = true
+    · rw [if_pos hc]
+    · rw [if_neg hc]
+  rw [hkey] at hk
+  by_cases hc : e0.key = k ∧ e0.status.isTerminal = true
+  · exact hk.symm.trans hc.1
+  · rw [if_neg hc] at hbr
+    exact False.elim (hnot ⟨e0, he0, hk, hbr⟩)
+
+private theorem ioSeamApply?_new_bufferReleased_source {ev : SeamEvent}
+    {s t : IoSeamState} {key : RequestKey}
+    (h : ioSeamApply? ev s = some t)
+    (hnew : ioEntryBufferReleased t key)
+    (hnot : ¬ ioEntryBufferReleased s key) :
+    ev = .bufferReleased key := by
+  cases ev with
+  | refused r => simp [ioSeamApply?] at h
+  | submitted k b => simp [ioSeamApply?] at h
+  | submittedTyped key0 kind bound =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        rcases hnew with ⟨e, he, hk, hbr⟩
+        simp only [List.mem_append, List.mem_singleton] at he
+        rcases he with h1 | rfl
+        · exact False.elim (hnot ⟨e, h1, hk, hbr⟩)
+        · simp at hbr
+      · simp at h
+  | readinessRegistered hid gen tok => simp [ioSeamApply?] at h
+  | readinessWithdrawn hid gen tok => simp [ioSeamApply?] at h
+  | readinessObserved hid gen tok => simp [ioSeamApply?] at h
+  | cancelRequested key0 =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        exact False.elim (hnot (setRequestStatus_bufferReleased_pre s key0
+          .cancelRequested key hnew))
+      · simp at h
+  | cancelWon key0 =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have ht : ioEntryBufferReleased
+            (s.setRequestTerminal key0 .cancelled false) key :=
+          ioEntryBufferReleased_requests (by rfl) hnew
+        exact False.elim (hnot (setRequestTerminal_bufferReleased_pre s key0
+          .cancelled false key ht))
+      · simp at h
+  | terminal key0 kind =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have ht : ioEntryBufferReleased
+            (s.setRequestTerminal key0 kind true) key :=
+          ioEntryBufferReleased_requests (by rfl) hnew
+        exact False.elim (hnot (setRequestTerminal_bufferReleased_pre s key0
+          kind true key ht))
+      · simp at h
+  | handleRegistered hid gen =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · split at h
+        · injection h with heq
+          subst t
+          have ht : ioEntryBufferReleased s key :=
+            ioEntryBufferReleased_requests (by rfl) hnew
+          exact False.elim (hnot ht)
+        · simp at h
+      · split at h
+        · injection h with heq
+          subst t
+          have ht : ioEntryBufferReleased s key :=
+            ioEntryBufferReleased_requests (by rfl) hnew
+          exact False.elim (hnot ht)
+        · simp at h
+  | handleReused hid gen => simp [ioSeamApply?] at h
+  | handleClosing hid gen =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have ht : ioEntryBufferReleased s key :=
+          ioEntryBufferReleased_requests (by rfl) hnew
+        exact False.elim (hnot ht)
+      · simp at h
+  | handleClosed hid gen =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have ht : ioEntryBufferReleased s key :=
+          ioEntryBufferReleased_requests (by rfl) hnew
+        exact False.elim (hnot ht)
+      · split at h
+        · injection h with heq
+          subst t
+          have ht : ioEntryBufferReleased s key :=
+            ioEntryBufferReleased_requests (by rfl) hnew
+          exact False.elim (hnot ht)
+        · simp at h
+  | timerArmed tid gen tok due => simp [ioSeamApply?] at h
+  | timerFired tid gen => simp [ioSeamApply?] at h
+  | timerCancelled tid gen tok => simp [ioSeamApply?] at h
+  | loopWakeQueued => simp [ioSeamApply?] at h
+  | loopWakeDrained => simp [ioSeamApply?] at h
+  | bufferReleased key0 =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have hk := setBufferReleased_bufferReleased_source s key0 key hnew hnot
+        rw [hk]
+      · simp at h
+  | backendRetired key0 =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        exact False.elim (hnot (setBackendRetired_bufferReleased_pre s key0
+          key hnew))
+      · simp at h
+  | backendAcknowledged key0 =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        exact False.elim (hnot (setPhysicalAck_bufferReleased_pre s key0
+          key hnew))
+      · simp at h
+  | clockAdvanced n =>
+      simp only [ioSeamApply?] at h
+      injection h with heq
+      subst t
+      have ht : ioEntryBufferReleased s key :=
+        ioEntryBufferReleased_requests (by rfl) hnew
+      exact False.elim (hnot ht)
+  | childReserved child => simp [ioSeamApply?] at h
+  | childClaimDisposed child =>
+      simp only [ioSeamApply?] at h
+      split at h
+      · injection h with heq
+        subst t
+        have ht : ioEntryBufferReleased s key :=
+          ioEntryBufferReleased_requests (by rfl) hnew
+        exact False.elim (hnot ht)
+      · simp at h
+
+private theorem readApply?_new_bufferReleased_source {a : ReadReplayAction}
+    {s t : ReadReplayState} {key : RequestKey}
+    (h : readApply? a s = some t)
+    (hnew : ioEntryBufferReleased t.seam key)
+    (hnot : ¬ ioEntryBufferReleased s.seam key) :
+    readActionEmits? a = some (.bufferReleased key) := by
+  unfold readApply? at h
+  cases hc : readApplyCore? a s with
+  | none => simp [hc] at h
+  | some u =>
+      simp only [hc] at h
+      injection h with heq
+      subst t
+      have hnewU : ioEntryBufferReleased u.seam key := by
+        simpa [ReadReplayState.finalize] using hnew
+      cases a with
+      | callInvoked c =>
+          simp only [readActionEmits?]
+          simp only [readApplyCore?] at hc
+          split at hc
+          · injection hc with heq2
+            subst u
+            exact False.elim (hnot hnewU)
+          · cases hc
+      | callCommitted c =>
+          simp only [readActionEmits?]
+          simp only [readApplyCore?] at hc
+          split at hc
+          · cases hcs : readApplyCallSeam? s c with
+            | none => simp [hcs] at hc
+            | some rs' =>
+                simp only [hcs] at hc
+                injection hc with heq2
+                subst u
+                rcases readApplyCallSeam_shape hcs with ⟨hEq, hnone⟩ | h2 | h3
+                · rw [hEq] at hnewU
+                  exact False.elim (hnot hnewU)
+                · rcases h2 with ⟨ev, ns, hre, hio, hEq⟩
+                  rw [hEq] at hnewU
+                  have hsrc := ioSeamApply?_new_bufferReleased_source hio hnewU hnot
+                  rw [hre, hsrc]
+                · rcases h3 with ⟨ev, ns, cid, owner, hre, hio, hrelf, hcred,
+                    hhold, hEq⟩
+                  rw [hEq] at hnewU
+                  have hsrc := ioSeamApply?_new_bufferReleased_source hio hnewU hnot
+                  rw [hre, hsrc]
+          · cases hc
+      | callReturned c =>
+          simp only [readActionEmits?]
+          simp only [readApplyCore?] at hc
+          split at hc
+          · cases hcm : c.committedAt with
+            | none =>
+                simp only [hcm] at hc
+                cases hcs : readApplyCallSeam? s c with
+                | none => simp [hcs] at hc
+                | some rs' =>
+                    simp only [hcs] at hc
+                    injection hc with heq2
+                    subst u
+                    rcases readApplyCallSeam_shape hcs with ⟨hEq, hnone⟩ | h2 | h3
+                    · rw [hEq] at hnewU
+                      exact False.elim (hnot hnewU)
+                    · rcases h2 with ⟨ev, ns, hre, hio, hEq⟩
+                      rw [hEq] at hnewU
+                      have hsrc := ioSeamApply?_new_bufferReleased_source hio hnewU hnot
+                      simp [hcm, hre, hsrc]
+                    · rcases h3 with ⟨ev, ns, cid, owner, hre, hio, hrelf, hcred,
+                        hhold, hEq⟩
+                      rw [hEq] at hnewU
+                      have hsrc := ioSeamApply?_new_bufferReleased_source hio hnewU hnot
+                      simp [hcm, hre, hsrc]
+            | some t' =>
+                simp only [hcm] at hc
+                split at hc
+                · injection hc with heq2
+                  subst u
+                  have h' : ioEntryBufferReleased s.seam key := by simpa using hnewU
+                  exact False.elim (hnot h')
+                · cases hc
+          · cases hc
+      | external e =>
+          simp only [readActionEmits?]
+          simp only [readApplyCore?] at hc
+          by_cases hr : isReleaseEvent e.event = true
+          · simp only [hr, if_true] at hc
+            by_cases hb : s.bufferCredit.isSome = true
+            · simp only [hb, if_true] at hc
+              cases hio : ioSeamApply? e.event s.seam with
+              | none => simp [hio] at hc
+              | some ns =>
+                  simp only [hio] at hc
+                  injection hc with heq2
+                  subst u
+                  have hns : ioEntryBufferReleased ns key := by simpa using hnewU
+                  have hsrc := ioSeamApply?_new_bufferReleased_source hio hns hnot
+                  exact congrArg some hsrc
+            · have hbf : s.bufferCredit.isSome = false := by
+                cases hv : s.bufferCredit.isSome <;> simp_all
+              simp only [hbf, Bool.false_eq_true, if_false] at hc
+              cases hc
+          · have hrf : isReleaseEvent e.event = false := by
+              cases hv : isReleaseEvent e.event <;> simp_all
+            simp only [hrf, Bool.false_eq_true, if_false] at hc
+            cases hio : ioSeamApply? e.event s.seam with
+            | none => simp [hio] at hc
+            | some ns =>
+                simp only [hio] at hc
+                injection hc with heq2
+                subst u
+                have hns : ioEntryBufferReleased ns key := by simpa using hnewU
+                have hsrc := ioSeamApply?_new_bufferReleased_source hio hns hnot
+                exact congrArg some hsrc
+
+private theorem readRun_bufferReleased_source :
+    ∀ (actions : List ReadReplayAction) (s u : ReadReplayState) (key : RequestKey),
+      s.run actions = some u →
+      ¬ ioEntryBufferReleased s.seam key →
+      ioEntryBufferReleased u.seam key →
+      ∃ i : Nat, ∃ hi : i < actions.length,
+        readActionEmits? (actions[i]'hi) = some (.bufferReleased key) := by
+  intro actions
+  induction actions with
+  | nil =>
+      intro s u key hrun hnot hnew
+      simp only [ReadReplayState.run] at hrun
+      injection hrun with heq
+      subst u
+      exact False.elim (hnot hnew)
+  | cons a rest ih =>
+      intro s u key hrun hnot hnew
+      simp only [ReadReplayState.run] at hrun
+      cases ha : readApply? a s with
+      | none => simp [ha] at hrun
+      | some t =>
+          simp only [ha] at hrun
+          by_cases hnt : ioEntryBufferReleased t.seam key
+          · have hsrc := readApply?_new_bufferReleased_source ha hnt hnot
+            refine ⟨0, by simp, ?_⟩
+            simpa using hsrc
+          · rcases ih t u key hrun hnt hnew with ⟨i, hi, hemp⟩
+            refine ⟨i + 1, by simp [hi], ?_⟩
+            simpa using hemp
+
+private theorem readApply?_emits_io_apply {a : ReadReplayAction}
+    {s t : ReadReplayState} {ev : SeamEvent}
+    (h : readApply? a s = some t) (hev : readActionEmits? a = some ev) :
+    ∃ ns : IoSeamState, ioSeamApply? ev s.seam = some ns ∧ t.seam = ns := by
+  unfold readApply? at h
+  cases hc : readApplyCore? a s with
+  | none => simp [hc] at h
+  | some u =>
+      simp only [hc] at h
+      injection h with heq
+      subst t
+      cases a with
+      | callInvoked c =>
+          simp [readActionEmits?] at hev
+      | callCommitted c =>
+          simp only [readActionEmits?] at hev
+          simp only [readApplyCore?] at hc
+          split at hc
+          · rename_i hcond
+            cases hcs : readApplyCallSeam? s c with
+            | none => simp [hcs] at hc
+            | some rs' =>
+                simp only [hcs] at hc
+                injection hc with heq2
+                subst u
+                rcases readApplyCallSeam_shape hcs with ⟨hEq, hnone⟩ | h2 | h3
+                · rw [hev] at hnone
+                  cases hnone
+                · rcases h2 with ⟨ev0, ns, hre, hio, hEq⟩
+                  have heqev : ev0 = ev := Option.some.inj (hre.symm.trans hev)
+                  subst heqev
+                  have hseam : rs'.seam = ns := by rw [hEq]
+                  refine ⟨ns, hio, ?_⟩
+                  simp [ReadReplayState.finalize, hseam]
+                · rcases h3 with ⟨ev0, ns, cid, owner, hre, hio, hrelf, hcred,
+                    hhold, hEq⟩
+                  have heqev : ev0 = ev := Option.some.inj (hre.symm.trans hev)
+                  subst heqev
+                  have hseam : rs'.seam = ns := by rw [hEq]
+                  refine ⟨ns, hio, ?_⟩
+                  simp [ReadReplayState.finalize, hseam]
+          · cases hc
+      | callReturned c =>
+          simp only [readActionEmits?] at hev
+          by_cases hcNone : c.committedAt = none
+          · simp only [hcNone, if_true] at hev
+            simp only [readApplyCore?] at hc
+            split at hc
+            · rename_i hcond
+              simp only [hcNone] at hc
+              cases hcs : readApplyCallSeam? s c with
+              | none => simp [hcs] at hc
+              | some rs' =>
+                  simp only [hcs] at hc
+                  injection hc with heq2
+                  subst u
+                  rcases readApplyCallSeam_shape hcs with ⟨hEq, hnone⟩ | h2 | h3
+                  · rw [hev] at hnone
+                    cases hnone
+                  · rcases h2 with ⟨ev0, ns, hre, hio, hEq⟩
+                    have heqev : ev0 = ev := Option.some.inj (hre.symm.trans hev)
+                    subst heqev
+                    have hseam : rs'.seam = ns := by rw [hEq]
+                    refine ⟨ns, hio, ?_⟩
+                    simp [ReadReplayState.finalize, hseam]
+                  · rcases h3 with ⟨ev0, ns, cid, owner, hre, hio, hrelf, hcred,
+                      hhold, hEq⟩
+                    have heqev : ev0 = ev := Option.some.inj (hre.symm.trans hev)
+                    subst heqev
+                    have hseam : rs'.seam = ns := by rw [hEq]
+                    refine ⟨ns, hio, ?_⟩
+                    simp [ReadReplayState.finalize, hseam]
+            · cases hc
+          · simp [hcNone] at hev
+      | external e =>
+          simp only [readActionEmits?] at hev
+          injection hev with heq
+          subst heq
+          simp only [readApplyCore?] at hc
+          by_cases hr : isReleaseEvent e.event = true
+          · simp only [hr, if_true] at hc
+            by_cases hb : s.bufferCredit.isSome = true
+            · simp only [hb, if_true] at hc
+              cases hio : ioSeamApply? e.event s.seam with
+              | none => simp [hio] at hc
+              | some ns =>
+                  simp only [hio] at hc
+                  injection hc with heq2
+                  subst u
+                  exact ⟨ns, rfl, by simp [ReadReplayState.finalize]⟩
+            · have hbf : s.bufferCredit.isSome = false := by
+                cases hv : s.bufferCredit.isSome <;> simp_all
+              simp only [hbf, Bool.false_eq_true, if_false] at hc
+              cases hc
+          · have hrf : isReleaseEvent e.event = false := by
+              cases hv : isReleaseEvent e.event <;> simp_all
+            simp only [hrf, Bool.false_eq_true, if_false] at hc
+            cases hio : ioSeamApply? e.event s.seam with
+            | none => simp [hio] at hc
+            | some ns =>
+                simp only [hio] at hc
+                injection hc with heq2
+                subst u
+                exact ⟨ns, rfl, by simp [ReadReplayState.finalize]⟩
+
+private theorem readReplayState_run_append (s : ReadReplayState)
+    (xs ys : List ReadReplayAction) :
+    s.run (xs ++ ys) =
+      match s.run xs with
+      | some u => u.run ys
+      | none => none := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons a as ih =>
+      simp only [List.cons_append, ReadReplayState.run]
+      cases h : readApply? a s with
+      | none => simp [h]
+      | some t =>
+          simp only [h]
+          exact ih t
+
+private theorem run_split_append {s final : ReadReplayState}
+    {pre post : List ReadReplayAction} {a : ReadReplayAction}
+    (h : s.run (pre ++ a :: post) = some final) :
+    ∃ u v : ReadReplayState,
+      s.run pre = some u ∧ readApply? a u = some v ∧
+        v.run post = some final := by
+  induction pre generalizing s with
+  | nil =>
+      simp only [List.nil_append, ReadReplayState.run] at h
+      cases ha : readApply? a s with
+      | none => simp [ha] at h
+      | some v =>
+          simp [ha] at h
+          exact ⟨s, v, rfl, ha, h⟩
+  | cons x xs ih =>
+      simp only [List.cons_append, ReadReplayState.run] at h
+      cases hx : readApply? x s with
+      | none => simp [hx] at h
+      | some s1 =>
+          simp only [hx] at h
+          rcases ih h with ⟨u, v, hu, ha, hv⟩
+          refine ⟨u, v, ?_, ha, hv⟩
+          simp only [ReadReplayState.run, hx]
+          exact hu
+
+private theorem list_take_succ_eq {α : Type} {l : List α} {i : Nat}
+    (hi : i < l.length) :
+    l.take (i + 1) = l.take i ++ [l[i]'hi] := by
+  induction l generalizing i with
+  | nil => simp at hi
+  | cons x xs ih =>
+      cases i with
+      | zero => simp
+      | succ j =>
+          simp only [List.length_cons] at hi
+          have hj : j < xs.length := by omega
+          simp only [List.take_succ_cons]
+          simp only [List.getElem_cons_succ]
+          exact congrArg (List.cons x) (ih hj)
+
+private theorem list_eq_take_getElem_drop {α : Type} {l : List α} {i : Nat}
+    (hi : i < l.length) :
+    l = l.take i ++ l[i]'hi :: l.drop (i + 1) := by
+  induction l generalizing i with
+  | nil => simp at hi
+  | cons x xs ih =>
+      cases i with
+      | zero => simp
+      | succ j =>
+          simp only [List.length_cons] at hi
+          have hj : j < xs.length := by omega
+          have hrec := ih hj
+          simp only [List.take_succ_cons, List.getElem_cons_succ]
+          have hdrop : (x :: xs).drop (j + 1 + 1) = xs.drop (j + 1) := by
+            show List.drop (Nat.succ (j + 1)) (x :: xs) = xs.drop (j + 1)
+            simp [List.drop_succ_cons]
+          rw [hdrop]
+          simp only [List.cons_append, List.cons.injEq, true_and]
+          exact hrec
+
+private theorem exists_index_of_mem {α : Type} {x : α} :
+    ∀ {l : List α}, x ∈ l →
+      ∃ i : Nat, ∃ hi : i < l.length, l[i]'hi = x := by
+  intro l h
+  induction l with
+  | nil => cases h
+  | cons a as ih =>
+      simp only [List.mem_cons] at h
+      rcases h with rfl | hmem
+      · exact ⟨0, by simp, rfl⟩
+      · rcases ih hmem with ⟨i, hi, hget⟩
+        refine ⟨i + 1, ?_, ?_⟩
+        · simpa using hi
+        · simpa using hget
+
+private theorem readEmitted_exists {actions : List ReadReplayAction} {ev : SeamEvent}
+    (h : readEmitted actions ev = true) :
+    ∃ i : Nat, ∃ hi : i < actions.length,
+      readActionEmits? (actions[i]'hi) = some ev := by
+  unfold readEmitted at h
+  rw [List.any_eq_true] at h
+  rcases h with ⟨a, ha, hdec⟩
+  have hval : readActionEmits? a = some ev := of_decide_eq_true hdec
+  rcases exists_index_of_mem ha with ⟨i, hi, hget⟩
+  refine ⟨i, hi, ?_⟩
+  rw [hget]
+  exact hval
+
+private theorem readPrecedesIn_of_indices {actions : List ReadReplayAction}
+    {e1 e2 : SeamEvent} {i j : Nat}
+    (hi : i < actions.length) (hj : j < actions.length) (hij : i < j)
+    (h1 : readActionEmits? (actions[i]'hi) = some e1)
+    (h2 : readActionEmits? (actions[j]'hj) = some e2) :
+    readPrecedesIn actions e1 e2 = true := by
+  unfold readPrecedesIn
+  rw [List.any_eq_true]
+  refine ⟨i, List.mem_range.mpr hi, ?_⟩
+  have hgi : actions[i]? = some (actions[i]'hi) := by simp
+  have hinner : ((List.range actions.length).any fun j' =>
+      decide (i < j') &&
+        match actions[j']? with
+        | some b => decide (readActionEmits? b = some e2)
+        | none => false) = true := by
+    rw [List.any_eq_true]
+    refine ⟨j, List.mem_range.mpr hj, ?_⟩
+    have hgj : actions[j]? = some (actions[j]'hj) := by simp
+    simp [hij, hgj, h2]
+  rw [hgi]
+  simp [h1, hinner]
+
+private theorem run_step_at {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final)
+    {i : Nat} (hi : i < actions.length) :
+    ∃ s t : ReadReplayState,
+      readInitialState.run (actions.take i) = some s ∧
+      readApply? (actions[i]'hi) s = some t := by
+  have hdecomp := list_eq_take_getElem_drop hi
+  have hsplit : readInitialState.run
+      (actions.take i ++ actions[i]'hi :: actions.drop (i + 1)) = some final := by
+    rw [← hdecomp]
+    exact hrun
+  rcases run_split_append hsplit with ⟨s, t, hs, ha, _⟩
+  exact ⟨s, t, hs, ha⟩
+
+private theorem run_between {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final)
+    {i j : Nat} (hi : i < actions.length) (hij : i < j)
+    (hj : j < actions.length) :
+    ∃ s_i t_i s_j t_j : ReadReplayState,
+      readInitialState.run (actions.take i) = some s_i ∧
+      readApply? (actions[i]'hi) s_i = some t_i ∧
+      readInitialState.run (actions.take j) = some s_j ∧
+      readApply? (actions[j]'hj) s_j = some t_j ∧
+      t_i.run ((actions.take j).drop (i + 1)) = some s_j := by
+  rcases run_step_at (final := final) hrun hi with ⟨s_i, t_i, hsi, hstep⟩
+  rcases run_step_at (final := final) hrun hj with ⟨s_j, t_j, hsj, hstepj⟩
+  have htake_i1 : actions.take (i + 1) =
+      actions.take i ++ [actions[i]'hi] := list_take_succ_eq hi
+  have hrun_i1 : readInitialState.run (actions.take (i + 1)) = some t_i := by
+    rw [htake_i1, readReplayState_run_append, hsi]
+    simp [ReadReplayState.run, hstep]
+  have hle : i + 1 ≤ j := by omega
+  have hdecomp : actions.take j =
+      actions.take (i + 1) ++ (actions.take j).drop (i + 1) := by
+    have htake : (actions.take j).take (i + 1) = actions.take (i + 1) := by
+      rw [List.take_take, Nat.min_eq_left hle]
+    rw [← htake]
+    exact (List.take_append_drop (i + 1) (actions.take j)).symm
+  have hrun_j : readInitialState.run
+      (actions.take (i + 1) ++ (actions.take j).drop (i + 1)) = some s_j := by
+    rw [← hdecomp]
+    exact hsj
+  rw [readReplayState_run_append, hrun_i1] at hrun_j
+  exact ⟨s_i, t_i, s_j, t_j, hsi, hstep, hsj, hstepj, by simpa using hrun_j⟩
+
+private theorem readInitialState_unique :
+    ioRequestsKeyUnique readInitialState.seam := by
+  intro e he
+  simp [readInitialState, ioSeamInitial] at he
+
+private theorem run_state_unique {actions : List ReadReplayAction}
+    {s : ReadReplayState} (h : readInitialState.run actions = some s) :
+    ioRequestsKeyUnique s.seam :=
+  (readRun_preserves_order h readInitialState_unique).1
+
+private theorem readInitialState_no_bufferReleased (key : RequestKey) :
+    ¬ ioEntryBufferReleased readInitialState.seam key := by
+  intro h
+  rcases h with ⟨e, he, _, _⟩
+  simp [readInitialState, ioSeamInitial] at he
+
+private theorem readAccepted_run_exists {h : ReadHistory}
+    (hacc : ReadHistoryAccepted h) :
+    ∃ final : ReadReplayState,
+      readInitialState.run (readSortedActions h) = some final := by
+  rcases (readHistoryAccepted_iff_ordered_replay.mp hacc) with
+    ⟨actions, start, final, hstart, htrace, hperm, horder, hcalls, hevents,
+      hterm, hcov, hpref, hprefix⟩
+  subst start
+  have hcanon : actions = readSortedActions h := horder.2.2.2.2
+  refine ⟨final, ?_⟩
+  rw [← hcanon]
+  exact readReplayTrace_run htrace
+
+private theorem terminalAck_and_nonterminal_conflict {s : IoSeamState}
+    (hu : ioRequestsKeyUnique s) {key : RequestKey}
+    (hnt : ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = false)
+    (hack : ioEntryTerminalAck s key) : False := by
+  rcases hnt with ⟨e1, he1, hk1, htermFalse⟩
+  rcases hack with ⟨e2, he2, hk2, htermTrue, _⟩
+  have hEq := hu e2 he2 e1 he1 (by rw [hk2, hk1])
+  rw [hEq] at htermTrue
+  rw [htermTrue] at htermFalse
+  cases htermFalse
+
+private theorem terminalAck_and_ackPending_conflict {s : IoSeamState}
+    (hu : ioRequestsKeyUnique s) {key : RequestKey}
+    (hp : ∃ e ∈ s.requests, e.key = key ∧ e.status.isTerminal = true ∧
+      e.physicalAck = false)
+    (hack : ioEntryTerminalAck s key) : False := by
+  rcases hp with ⟨e1, he1, hk1, hterm1, hackFalse⟩
+  rcases hack with ⟨e2, he2, hk2, hterm2, hackTrue⟩
+  have hEq := hu e2 he2 e1 he1 (by rw [hk2, hk1])
+  rw [hEq] at hackTrue
+  rw [hackTrue] at hackFalse
+  cases hackFalse
+
+private theorem read_order_ack_before_release {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final) {key : RequestKey}
+    (hack : readEmitted actions (.backendAcknowledged key) = true)
+    (hrel : readEmitted actions (.bufferReleased key) = true) :
+    readPrecedesIn actions (.backendAcknowledged key) (.bufferReleased key) = true := by
+  rcases readEmitted_exists hack with ⟨i, hi, hemi⟩
+  rcases readEmitted_exists hrel with ⟨j, hj, hemj⟩
+  by_cases hij : i < j
+  · exact readPrecedesIn_of_indices hi hj hij hemi hemj
+  · have hne : i ≠ j := by
+      intro heq
+      subst heq
+      rw [hemi] at hemj
+      cases hemj
+    have hji : j < i := by omega
+    exfalso
+    rcases run_between hrun hj hji hi with
+      ⟨s_j, t_j, s_i, t_i, hsj, stepj, hsi, stepi, hmid⟩
+    have hu_sj : ioRequestsKeyUnique s_j.seam := run_state_unique hsj
+    rcases readApply?_emits_io_apply stepj hemj with ⟨ns, hio, hseam⟩
+    rcases ioSeamApply_release_pre hio with ⟨e, he, hkey, ht, ha, _⟩
+    have htack_sj : ioEntryTerminalAck s_j.seam key := ⟨e, he, hkey, ht, ha⟩
+    have hord := ioSeamApply?_preserves_order hio hu_sj
+    have htack_tj : ioEntryTerminalAck t_j.seam key := by
+      rw [hseam]
+      exact hord.2.1 key htack_sj
+    have hu_tj : ioRequestsKeyUnique t_j.seam :=
+      (readApply?_preserves_order stepj hu_sj).1
+    have hr := readRun_preserves_order hmid hu_tj
+    have htack_si : ioEntryTerminalAck s_i.seam key := hr.2.1 key htack_tj
+    rcases readApply?_emits_io_apply stepi hemi with ⟨ns2, hio2, _⟩
+    rcases ioSeamApply_ack_pre hio2 with ⟨e2, he2, hkey2, ht2, hfalse⟩
+    exact terminalAck_and_ackPending_conflict (run_state_unique hsi)
+      ⟨e2, he2, hkey2, ht2, hfalse⟩ htack_si
+
+private theorem read_order_terminal_before_release {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final) {key : RequestKey}
+    {kind : IoTerminalKind}
+    (hterm : readEmitted actions (.terminal key kind) = true)
+    (hrel : readEmitted actions (.bufferReleased key) = true) :
+    readPrecedesIn actions (.terminal key kind) (.bufferReleased key) = true := by
+  rcases readEmitted_exists hterm with ⟨i, hi, hemi⟩
+  rcases readEmitted_exists hrel with ⟨j, hj, hemj⟩
+  by_cases hij : i < j
+  · exact readPrecedesIn_of_indices hi hj hij hemi hemj
+  · have hne : i ≠ j := by
+      intro heq
+      subst heq
+      rw [hemi] at hemj
+      cases hemj
+    have hji : j < i := by omega
+    exfalso
+    rcases run_between hrun hj hji hi with
+      ⟨s_j, t_j, s_i, t_i, hsj, stepj, hsi, stepi, hmid⟩
+    have hu_sj : ioRequestsKeyUnique s_j.seam := run_state_unique hsj
+    rcases readApply?_emits_io_apply stepj hemj with ⟨ns, hio, hseam⟩
+    rcases ioSeamApply_release_pre hio with ⟨e, he, hkey, ht, ha, _⟩
+    have htack_sj : ioEntryTerminalAck s_j.seam key := ⟨e, he, hkey, ht, ha⟩
+    have hord := ioSeamApply?_preserves_order hio hu_sj
+    have htack_tj : ioEntryTerminalAck t_j.seam key := by
+      rw [hseam]
+      exact hord.2.1 key htack_sj
+    have hu_tj : ioRequestsKeyUnique t_j.seam :=
+      (readApply?_preserves_order stepj hu_sj).1
+    have hr := readRun_preserves_order hmid hu_tj
+    have htack_si : ioEntryTerminalAck s_i.seam key := hr.2.1 key htack_tj
+    rcases readApply?_emits_io_apply stepi hemi with ⟨ns2, hio2, _⟩
+    rcases ioSeamApply_terminal_pre hio2 with ⟨e2, he2, hkey2, hnt⟩
+    exact terminalAck_and_nonterminal_conflict (run_state_unique hsi)
+      ⟨e2, he2, hkey2, hnt⟩ htack_si
+
+private theorem read_order_cancelWon_before_release {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final) {key : RequestKey}
+    (hcancel : readEmitted actions (.cancelWon key) = true)
+    (hrel : readEmitted actions (.bufferReleased key) = true) :
+    readPrecedesIn actions (.cancelWon key) (.bufferReleased key) = true := by
+  rcases readEmitted_exists hcancel with ⟨i, hi, hemi⟩
+  rcases readEmitted_exists hrel with ⟨j, hj, hemj⟩
+  by_cases hij : i < j
+  · exact readPrecedesIn_of_indices hi hj hij hemi hemj
+  · have hne : i ≠ j := by
+      intro heq
+      subst heq
+      rw [hemi] at hemj
+      cases hemj
+    have hji : j < i := by omega
+    exfalso
+    rcases run_between hrun hj hji hi with
+      ⟨s_j, t_j, s_i, t_i, hsj, stepj, hsi, stepi, hmid⟩
+    have hu_sj : ioRequestsKeyUnique s_j.seam := run_state_unique hsj
+    rcases readApply?_emits_io_apply stepj hemj with ⟨ns, hio, hseam⟩
+    rcases ioSeamApply_release_pre hio with ⟨e, he, hkey, ht, ha, _⟩
+    have htack_sj : ioEntryTerminalAck s_j.seam key := ⟨e, he, hkey, ht, ha⟩
+    have hord := ioSeamApply?_preserves_order hio hu_sj
+    have htack_tj : ioEntryTerminalAck t_j.seam key := by
+      rw [hseam]
+      exact hord.2.1 key htack_sj
+    have hu_tj : ioRequestsKeyUnique t_j.seam :=
+      (readApply?_preserves_order stepj hu_sj).1
+    have hr := readRun_preserves_order hmid hu_tj
+    have htack_si : ioEntryTerminalAck s_i.seam key := hr.2.1 key htack_tj
+    rcases readApply?_emits_io_apply stepi hemi with ⟨ns2, hio2, _⟩
+    rcases ioSeamApply_cancelWon_pre hio2 with ⟨e2, he2, hkey2, hnt⟩
+    exact terminalAck_and_nonterminal_conflict (run_state_unique hsi)
+      ⟨e2, he2, hkey2, hnt⟩ htack_si
+
+private theorem read_order_release_before_retire {actions : List ReadReplayAction}
+    {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final) {key : RequestKey}
+    (hrel : readEmitted actions (.bufferReleased key) = true)
+    (hretire : readEmitted actions (.backendRetired key) = true) :
+    readPrecedesIn actions (.bufferReleased key) (.backendRetired key) = true := by
+  rcases readEmitted_exists hretire with ⟨j, hj, hemj⟩
+  rcases run_step_at (final := final) hrun hj with ⟨s_j, t_j, hsj, stepj⟩
+  rcases readApply?_emits_io_apply stepj hemj with ⟨ns, hio, _⟩
+  rcases ioSeamApply_retire_pre hio with ⟨e, he, hkey, ht, hrelTrue, _⟩
+  have hnew : ioEntryBufferReleased s_j.seam key := ⟨e, he, hkey, hrelTrue⟩
+  have hnot : ¬ ioEntryBufferReleased readInitialState.seam key :=
+    readInitialState_no_bufferReleased key
+  rcases readRun_bufferReleased_source (actions.take j) readInitialState s_j key
+      hsj hnot hnew with ⟨i', hi', hemp⟩
+  have hi'j : i' < j := by
+    have hlen : (actions.take j).length ≤ j := by
+      rw [List.length_take]
+      exact Nat.min_le_left _ _
+    omega
+  have hi'len : i' < actions.length := by omega
+  have hget : (actions.take j)[i']'hi' = actions[i']'hi'len := by
+    simp [List.getElem_take]
+  have hemp' : readActionEmits? (actions[i']'hi'len) =
+      some (.bufferReleased key) := by
+    rw [← hget]
+    exact hemp
+  exact readPrecedesIn_of_indices hi'len hj hi'j hemp' hemj
+
+private theorem read_order_cancelRequested_before_terminal
+    {actions : List ReadReplayAction} {final : ReadReplayState}
+    (hrun : readInitialState.run actions = some final) {key : RequestKey}
+    {kind : IoTerminalKind}
+    (hcreq : readEmitted actions (.cancelRequested key) = true)
+    (hterm : readEmitted actions (.terminal key kind) = true) :
+    readPrecedesIn actions (.cancelRequested key) (.terminal key kind) = true := by
+  rcases readEmitted_exists hcreq with ⟨i, hi, hemi⟩
+  rcases readEmitted_exists hterm with ⟨j, hj, hemj⟩
+  by_cases hij : i < j
+  · exact readPrecedesIn_of_indices hi hj hij hemi hemj
+  · have hne : i ≠ j := by
+      intro heq
+      subst heq
+      rw [hemi] at hemj
+      cases hemj
+    have hji : j < i := by omega
+    exfalso
+    rcases run_between hrun hj hji hi with
+      ⟨s_j, t_j, s_i, t_i, hsj, stepj, hsi, stepi, hmid⟩
+    have hu_sj : ioRequestsKeyUnique s_j.seam := run_state_unique hsj
+    rcases readApply?_emits_io_apply stepj hemj with ⟨ns, hio, hseam⟩
+    have htack_ns : ioEntryTerminalAck ns key :=
+      ioSeamApply_terminal_gives_terminalAck hio
+    have htack_tj : ioEntryTerminalAck t_j.seam key := by
+      rw [hseam]
+      exact htack_ns
+    have hu_tj : ioRequestsKeyUnique t_j.seam :=
+      (readApply?_preserves_order stepj hu_sj).1
+    have hr := readRun_preserves_order hmid hu_tj
+    have htack_si : ioEntryTerminalAck s_i.seam key := hr.2.1 key htack_tj
+    rcases readApply?_emits_io_apply stepi hemi with ⟨ns2, hio2, _⟩
+    rcases ioSeamApply_cancelRequested_pre hio2 with ⟨e2, he2, hkey2, hnt⟩
+    exact terminalAck_and_nonterminal_conflict (run_state_unique hsi)
+      ⟨e2, he2, hkey2, hnt⟩ htack_si
+
+theorem read_replay_order_general {h : ReadHistory} (hacc : ReadHistoryAccepted h) :
+  let actions := readSortedActions h
+  (∀ key, readEmitted actions (.backendAcknowledged key) = true →
+      readEmitted actions (.bufferReleased key) = true →
+      readPrecedesIn actions (.backendAcknowledged key) (.bufferReleased key) = true) ∧
+  (∀ key kind, readEmitted actions (.terminal key kind) = true →
+      readEmitted actions (.bufferReleased key) = true →
+      readPrecedesIn actions (.terminal key kind) (.bufferReleased key) = true) ∧
+  (∀ key, readEmitted actions (.cancelWon key) = true →
+      readEmitted actions (.bufferReleased key) = true →
+      readPrecedesIn actions (.cancelWon key) (.bufferReleased key) = true) ∧
+  (∀ key, readEmitted actions (.bufferReleased key) = true →
+      readEmitted actions (.backendRetired key) = true →
+      readPrecedesIn actions (.bufferReleased key) (.backendRetired key) = true) ∧
+  (∀ key kind, readEmitted actions (.cancelRequested key) = true →
+      readEmitted actions (.terminal key kind) = true →
+      readPrecedesIn actions (.cancelRequested key) (.terminal key kind) = true) := by
+  rcases readAccepted_run_exists hacc with ⟨final, hrun⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro key hack hrel
+    exact read_order_ack_before_release hrun hack hrel
+  · intro key kind hterm hrel
+    exact read_order_terminal_before_release hrun hterm hrel
+  · intro key hcancel hrel
+    exact read_order_cancelWon_before_release hrun hcancel hrel
+  · intro key hrel hretire
+    exact read_order_release_before_retire hrun hrel hretire
+  · intro key kind hreq hterm
+    exact read_order_cancelRequested_before_terminal hrun hreq hterm
 
 theorem read_cancel_win_history_accepted :
     ReadHistoryAccepted readCancelWinHistory := by decide
@@ -24384,14 +28808,72 @@ theorem read_dual_terminal_history_accepted :
 theorem read_cancel_win_storage_perm_accepted :
     ReadHistoryAccepted (readStoragePermuted readCancelWinHistory) := by decide
 
+theorem read_unfinished_prefix_history_accepted :
+    ReadHistoryAccepted readUnfinishedPrefixHistoryA ∧
+      ReadHistoryAccepted readUnfinishedPrefixHistoryB := by decide
+
+theorem read_cancel_win_history_fully_retired :
+    ReadHistoryFullyRetired readCancelWinHistory := by
+  unfold ReadHistoryFullyRetired
+  let final : ReadReplayState :=
+    (readInitialState.run (readSortedActions readCancelWinHistory)).getD readInitialState
+  refine ⟨final, ?_, ?_, ?_⟩ <;> decide
+
+theorem read_completion_win_history_fully_retired :
+    ReadHistoryFullyRetired readCompletionWinHistory := by
+  unfold ReadHistoryFullyRetired
+  let final : ReadReplayState :=
+    (readInitialState.run (readSortedActions readCompletionWinHistory)).getD readInitialState
+  refine ⟨final, ?_, ?_, ?_⟩ <;> decide
+
+theorem read_dual_terminal_history_fully_retired :
+    ReadHistoryFullyRetired readDualTerminalHistory := by
+  unfold ReadHistoryFullyRetired
+  let final : ReadReplayState :=
+    (readInitialState.run (readSortedActions readDualTerminalHistory)).getD readInitialState
+  refine ⟨final, ?_, ?_, ?_⟩ <;> decide
+
+theorem read_cancel_win_history_no_debt :
+    ∀ final : ReadReplayState,
+      readInitialState.run (readSortedActions readCancelWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  fun final hrun =>
+    read_fully_retired_history_no_residual_debt read_cancel_win_history_accepted
+      read_cancel_win_history_fully_retired final hrun
+
+theorem read_completion_win_history_no_debt :
+    ∀ final : ReadReplayState,
+      readInitialState.run (readSortedActions readCompletionWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  fun final hrun =>
+    read_fully_retired_history_no_residual_debt read_completion_win_history_accepted
+      read_completion_win_history_fully_retired final hrun
+
+theorem read_dual_terminal_history_no_debt :
+    ∀ final : ReadReplayState,
+      readInitialState.run (readSortedActions readDualTerminalHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  fun final hrun =>
+    read_fully_retired_history_no_residual_debt read_dual_terminal_history_accepted
+      read_dual_terminal_history_fully_retired final hrun
+
 theorem read_cancel_win_requires_ack_before_release :
     ReadHistoryAccepted readCancelWinHistory →
       readPrecedesB readCancelWinHistory
         (.backendAcknowledged readKey) (.bufferReleased readKey) = true ∧
       readPrecedesB readCancelWinHistory
         (.bufferReleased readKey) (.backendRetired readKey) = true := by
-  intro _
-  decide
+  intro hacc
+  have hord := read_replay_order_general hacc
+  dsimp only at hord
+  have hack : readEmitted (readSortedActions readCancelWinHistory)
+      (.backendAcknowledged readKey) = true := by decide
+  have hrel : readEmitted (readSortedActions readCancelWinHistory)
+      (.bufferReleased readKey) = true := by decide
+  have hret : readEmitted (readSortedActions readCancelWinHistory)
+      (.backendRetired readKey) = true := by decide
+  exact ⟨by simpa [readPrecedesB] using hord.1 readKey hack hrel,
+    by simpa [readPrecedesB] using hord.2.2.2.1 readKey hrel hret⟩
 
 theorem read_completion_after_cancel_supplies_ack :
     ReadHistoryAccepted readCompletionWinHistory →
@@ -24399,8 +28881,19 @@ theorem read_completion_after_cancel_supplies_ack :
         (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false)) = true ∧
       readPrecedesB readCompletionWinHistory
         (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey) = true := by
-  intro _
-  decide
+  intro hacc
+  have hord := read_replay_order_general hacc
+  dsimp only at hord
+  have hcreq : readEmitted (readSortedActions readCompletionWinHistory)
+      (.cancelRequested readKey) = true := by decide
+  have hterm : readEmitted (readSortedActions readCompletionWinHistory)
+      (.terminal readKey (.readCompleted 4 false)) = true := by decide
+  have hrel : readEmitted (readSortedActions readCompletionWinHistory)
+      (.bufferReleased readKey) = true := by decide
+  exact ⟨by simpa [readPrecedesB] using
+      hord.2.2.2.2 readKey (.readCompleted 4 false) hcreq hterm,
+    by simpa [readPrecedesB] using
+      hord.2.1 readKey (.readCompleted 4 false) hterm hrel⟩
 
 theorem read_duplicate_terminal_rejected :
     ¬ ReadHistoryAccepted readDuplicateTerminalHistory := by decide
@@ -24429,44 +28922,99 @@ theorem read_future_credit_rejected :
 theorem read_post_close_submit_rejected :
     ¬ ReadHistoryAccepted readPostCloseSubmitHistory := by decide
 
-private theorem readNodupB_eq_true_iff {α : Type} [DecidableEq α] :
-    ∀ {l : List α}, readNodupB l = true ↔ l.Nodup := by
-  intro l
-  induction l with
-  | nil => simp [readNodupB]
-  | cons x xs ih =>
-      have hany : (xs.any fun y => decide (y = x)) = false ↔ x ∉ xs := by
-        constructor
-        · intro hf hx
-          have ht : (xs.any fun y => decide (y = x)) = true := by
-            rw [List.any_eq_true]
-            exact ⟨x, hx, by simp⟩
-          rw [hf] at ht
-          cases ht
-        · intro hx
-          cases hv : (xs.any fun y => decide (y = x)) with
-          | false => rfl
-          | true =>
-              rw [List.any_eq_true] at hv
-              rcases hv with ⟨y, hy, hyx⟩
-              have hyx' : y = x := of_decide_eq_true hyx
-              subst hyx'
-              exact absurd hy hx
-      constructor
-      · intro h
-        simp only [readNodupB, Bool.and_eq_true] at h
-        rw [List.nodup_cons]
-        refine ⟨?_, ?_⟩
-        · apply hany.mp
-          simpa using h.1
-        · exact ih.mp h.2
-      · intro hnd
-        rw [List.nodup_cons] at hnd
-        simp only [readNodupB, Bool.and_eq_true]
-        constructor
-        · have hfalse : (xs.any fun y => decide (y = x)) = false := hany.mpr hnd.1
-          simp [hfalse]
-        · exact ih.mpr hnd.2
+theorem read_masked_terminal_rejected :
+    ¬ ReadHistoryAccepted readMaskedTerminalHistory := by decide
+
+theorem read_mismatched_returned_credit_rejected :
+    ¬ ReadHistoryAccepted readMismatchedReturnedCreditHistory := by decide
+
+theorem read_mismatched_returned_owner_rejected :
+    ¬ ReadHistoryAccepted readMismatchedReturnedOwnerHistory := by decide
+
+theorem read_return_only_duplicate_rejected :
+    ¬ ReadHistoryAccepted readReturnOnlyDuplicateHistory := by decide
+
+theorem read_unsupported_effect_rejected :
+    ¬ ReadHistoryAccepted readUnsupportedEffectHistory := by decide
+
+theorem read_unjustified_refusal_rejected :
+    ¬ ReadHistoryAccepted readUnjustifiedRefusalHistory := by decide
+
+theorem read_over_bound_terminal_rejected :
+    ¬ ReadHistoryAccepted readOverBoundTerminalHistory := by decide
+
+theorem read_raw_terminal_coverage {h : ReadHistory}
+    (hacc : ReadHistoryAccepted h) :
+    ∃ actions : List ReadReplayAction,
+      actions = readSortedActions h ∧ ReadTerminalActionCoverage h actions := by
+  rcases (readHistoryAcceptedB_iff (h := h)).mp hacc with
+    ⟨_, _, _, _, _, _, _, hcovB, _, _⟩
+  exact ⟨readSortedActions h, rfl,
+    (readTerminalActionCoverageB_iff (h := h)
+      (actions := readSortedActions h)).mp hcovB⟩
+
+theorem read_terminal_prefix_unique {h : ReadHistory}
+    (hacc : ReadHistoryAccepted h) :
+    ∃ actions : List ReadReplayAction,
+      actions = readSortedActions h ∧ ReadTerminalPrefixUnique actions := by
+  rcases (readHistoryAcceptedB_iff (h := h)).mp hacc with
+    ⟨_, _, _, _, _, _, _, _, hprefB, _⟩
+  exact ⟨readSortedActions h, rfl,
+    (readTerminalPrefixUniqueB_iff (actions := readSortedActions h)).mp hprefB⟩
+
+theorem read_terminal_distinct_outcomes {h : ReadHistory}
+    {actions : List ReadReplayAction}
+    (hcov : ReadTerminalActionCoverage h actions) :
+    ∀ (a : ReadReplayAction) (obs1 obs2 : ReadTerminalObservation),
+      a.terminalObservation? = some obs1 →
+      a.terminalObservation? = some obs2 → obs1 = obs2 := by
+  intro _ obs1 obs2 h1 h2
+  exact Option.some.inj (h1.symm.trans h2)
+
+theorem read_terminal_action_has_source {h : ReadHistory}
+    {actions : List ReadReplayAction}
+    (hcov : ReadTerminalActionCoverage h actions) :
+    ∀ a ∈ actions, ∀ obs, a.terminalObservation? = some obs →
+      obs ∈ h.rawTerminalObservations :=
+  hcov.2
+
+private theorem readInitialState_fields_inv :
+    (readInitialState.bufferCredit = none ↔ readInitialState.bufferHolder = none) ∧
+      (readInitialState.released = true → readInitialState.bufferCredit = none) := by
+  constructor <;> simp [readInitialState]
+
+theorem read_replay_released_no_authority {h : ReadHistory} (hacc : ReadHistoryAccepted h)
+    {i : Nat} {rs : ReadReplayState}
+    (hrun : readInitialState.runPrefix (readSortedActions h) i = some rs) :
+    rs.released = true → rs.bufferCredit = none ∧ rs.bufferHolder = none ∧
+      rs.projection.bufferAuthority = false := by
+  have hrun' : readInitialState.run ((readSortedActions h).take i) = some rs := by
+    simpa [ReadReplayState.runPrefix] using hrun
+  have hinv := readRun_fields_inv hrun' readInitialState_fields_inv.1
+    readInitialState_fields_inv.2
+  intro hreleased
+  have hcredit : rs.bufferCredit = none := hinv.2 hreleased
+  have hholder : rs.bufferHolder = none := hinv.1.mp hcredit
+  have hauth : rs.projection.bufferAuthority = false := by
+    unfold ReadReplayState.projection
+    cases hr : rs.seam.requests.head? with
+    | none => simp [hr]
+    | some e => simp [hr, hcredit]
+  exact ⟨hcredit, hholder, hauth⟩
+
+theorem read_call_commit_return_consistent {h : ReadHistory}
+    (hacc : ReadHistoryAccepted h) {c : ReadCall} (hmem : c ∈ h.calls) :
+    c.commitReturnConsistent = true ∧ c.visibilityFieldsOK = true := by
+  rcases (readHistoryAcceptedB_iff (h := h)).mp hacc with
+    ⟨hstruct, _⟩
+  unfold readCallStructureOK at hstruct
+  simp only [Bool.and_eq_true, and_assoc] at hstruct
+  rcases hstruct with ⟨_, _, _, hfields, _, _, _⟩
+  unfold readCallFieldsOK at hfields
+  rw [List.all_eq_true] at hfields
+  have hc := hfields c hmem
+  simp only [Bool.and_eq_true] at hc
+  exact hc
 
 private theorem readNodupB_eq_of_perm {α : Type} [DecidableEq α]
     {l1 l2 : List α} (h : l1.Perm l2) : readNodupB l1 = readNodupB l2 := by
@@ -24480,6 +29028,8 @@ private theorem terminalFormsOKOn_perm
     (htc : tc'.Perm tc) (hte : te'.Perm te) :
     terminalFormsOKOn tc' te' = terminalFormsOKOn tc te := by
   unfold terminalFormsOKOn
+  have hct := readNodupB_eq_of_perm htc
+  have het := readNodupB_eq_of_perm hte
   have hcKey := readNodupB_eq_of_perm (List.Perm.map (fun p => p.1) htc)
   have heKey := readNodupB_eq_of_perm (List.Perm.map (fun p => p.1) hte)
   have h1 : (tc'.all fun x => te'.all fun y => terminalEntryCompat x y) =
@@ -24498,29 +29048,41 @@ private theorem terminalFormsOKOn_perm
       exact all_eq_of_perm htc _
     rw [hpred]
     exact all_eq_of_perm hte _
-  rw [hcKey, heKey, h1, h2]
+  rw [hct, het, hcKey, heKey, h1, h2]
 
 private theorem readTerminalFormsOK_perm {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events) :
     readTerminalFormsOK h' = readTerminalFormsOK h := by
-  unfold readTerminalFormsOK
-  exact terminalFormsOKOn_perm (List.Perm.flatMap_right _ hc)
-    (List.Perm.flatMap_right _ he)
+  unfold readTerminalFormsOK ReadHistory.terminalCallEntries ReadHistory.terminalEventEntries
+  exact terminalFormsOKOn_perm
+    (hc.filterMap fun c =>
+      match c.visibleTerminal? with
+      | some obs => some (obs.key, obs.kind, obs.time)
+      | none => none)
+    (he.filterMap fun e =>
+      match ReadExternalEvent.terminalObservation? e with
+      | some obs => some (obs.key, obs.kind, obs.time)
+      | none => none)
 
 private theorem readCallStructureOK_perm {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events) :
     readCallStructureOK h' = readCallStructureOK h := by
-  unfold readCallStructureOK
+  unfold readCallStructureOK readCallFieldsOK readCallEffectsEmpty readCreditTransfersOK
   have hids := readNodupB_eq_of_perm (List.Perm.map ReadCall.id hc)
   have hop := all_eq_of_perm hc readCallOpResultOK
   have htim := all_eq_of_perm hc readCallCommitBeforeReturn
+  have hfields := all_eq_of_perm hc
+    (fun c : ReadCall => c.commitReturnConsistent && c.visibilityFieldsOK)
+  have heffects := all_eq_of_perm hc
+    (fun c : ReadCall => decide (c.effects = [] ∧ c.committedEffects = []))
+  have hcredit := all_eq_of_perm hc readCallCreditOK
   have hlen1 := (List.Perm.filter isSubmitReadCall hc).length_eq
   have hlen2 := (List.Perm.filter isCloseHandleCall hc).length_eq
   have hlen3 := (List.Perm.filter isHandleRegisteredEvent he).length_eq
   have hprof : readCallProfileOK h' = readCallProfileOK h := by
     unfold readCallProfileOK
     rw [hlen1, hlen2, hlen3]
-  rw [hids, hop, htim, hprof]
+  rw [hids, hop, htim, hfields, heffects, hcredit, hprof]
 
 private theorem readCreditTransfersOK_perm {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) :
@@ -24554,15 +29116,65 @@ private theorem concreteSnapshotAt_perm {h h' : ReadHistory}
   unfold ReadHistory.concreteSnapshotAt readSortedActions
   rw [sortActions_eq_of_perm (readActions_perm_of_storage hc he)]
 
+private theorem rawTerminalObservations_perm {h h' : ReadHistory}
+    (he : h'.events.Perm h.events) :
+    h'.rawTerminalObservations.Perm h.rawTerminalObservations := by
+  unfold ReadHistory.rawTerminalObservations
+  exact he.filterMap ReadExternalEvent.terminalObservation?
+
+private theorem readTerminalActionCoverage_of_perm {h h' : ReadHistory}
+    {actions : List ReadReplayAction}
+    (hraw : h'.rawTerminalObservations.Perm h.rawTerminalObservations)
+    (hcov : ReadTerminalActionCoverage h actions) :
+    ReadTerminalActionCoverage h' actions := by
+  rcases hcov with ⟨h1, h2⟩
+  constructor
+  · intro obs hmem
+    exact h1 obs (hraw.mem_iff.mp hmem)
+  · intro a ha obs hobs
+    exact hraw.mem_iff.mpr (h2 a ha obs hobs)
+
+theorem read_order_storage_perm {h h' : ReadHistory}
+    (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events) :
+    ∀ actions, ReadOrderOK actions h →
+      ReadTerminalFormsMatched h actions →
+      ReadTerminalActionCoverage h actions →
+      ReadTerminalPrefixUnique actions →
+      ReadOrderOK actions h' ∧ ReadTerminalFormsMatched h' actions ∧
+        ReadTerminalActionCoverage h' actions ∧ ReadTerminalPrefixUnique actions := by
+  intro actions hord hterm hcov hpref
+  rcases hord with ⟨hperm, hpw, htim, hcross, hcanon⟩
+  have hact : (readActions h').Perm (readActions h) := readActions_perm_of_storage hc he
+  have horder' : ReadOrderOK actions h' := by
+    refine ⟨?_, hpw, ?_, ?_, ?_⟩
+    · exact hperm.trans (List.Perm.symm hact)
+    · unfold readCallTimingOK at htim ⊢
+      rw [all_eq_of_perm hc]
+      exact htim
+    · unfold readCrossOrderOK at hcross ⊢
+      simp only [List.all_eq_true] at hcross ⊢
+      intro c1 hc1 c2 hc2
+      exact hcross c1 ((hc.mem_iff).mp hc1) c2 ((hc.mem_iff).mp hc2)
+    · rw [hcanon]
+      exact (sortActions_eq_of_perm hact).symm
+  have hterm' : ReadTerminalFormsMatched h' actions := by
+    unfold ReadTerminalFormsMatched
+    rw [readTerminalFormsOK_perm hc he]
+    simpa [ReadTerminalFormsMatched] using hterm
+  have hcov' : ReadTerminalActionCoverage h' actions :=
+    readTerminalActionCoverage_of_perm (rawTerminalObservations_perm he) hcov
+  exact ⟨horder', hterm', hcov', hpref⟩
+
 theorem read_storage_permutation_accepted {h h' : ReadHistory}
     (hc : h'.calls.Perm h.calls) (he : h'.events.Perm h.events)
     (hacc : ReadHistoryAccepted h) :
     ReadHistoryAccepted h' := by
   rcases (readHistoryAccepted_iff_ordered_replay.mp hacc) with
     ⟨actions, start, final, hstart, htrace, hperm, horder, hcalls, hevents,
-      hterm, hprefix⟩
+      hterm, hcov, hpref, hprefix⟩
   have hact := readActions_perm_of_storage hc he
-  have horder' := read_order_storage_perm hc he actions horder
+  rcases read_order_storage_perm hc he actions horder hterm hcov hpref with
+    ⟨horder', hterm_pres, hcov_pres, _hpref_pres⟩
   rcases hcalls with ⟨hstruct, hcredit, hcallsB⟩
   have hstruct' : readCallStructureOK h' = true := by
     rw [readCallStructureOK_perm hc he]
@@ -24578,10 +29190,8 @@ theorem read_storage_permutation_accepted {h h' : ReadHistory}
       simpa [ReadEventsMatched] using hevents
     rw [readEventsMatchedB_perm hc he actions]
     exact hv
-  have hterm' : ReadTerminalFormsMatched h' actions := by
-    unfold ReadTerminalFormsMatched
-    rw [readTerminalFormsOK_perm hc he]
-    simpa [ReadTerminalFormsMatched] using hterm
+  have hterm' : ReadTerminalFormsMatched h' actions := hterm_pres
+  have hcov' : ReadTerminalActionCoverage h' actions := hcov_pres
   have hprefix' : ReadPrefixAgreement h' actions start := by
     intro i hile
     rcases hprefix i hile with ⟨st, htr, hsnap⟩
@@ -24591,7 +29201,7 @@ theorem read_storage_permutation_accepted {h h' : ReadHistory}
   exact readHistoryAccepted_iff_ordered_replay.mpr
     ⟨actions, start, final, hstart, htrace,
       hperm.trans (List.Perm.symm hact), horder',
-      ⟨hstruct', hcredit', hcallsB'⟩, heventsB', hterm', hprefix'⟩
+      ⟨hstruct', hcredit', hcallsB'⟩, heventsB', hterm', hcov', hpref, hprefix'⟩
 
 private theorem readApply_core_exists {a : ReadReplayAction} {s t : ReadReplayState}
     (h : readApply? a s = some t) :
@@ -24651,36 +29261,125 @@ private theorem readApplyCallSeam_io {rs rs' : ReadReplayState} {c : ReadCall}
     {ev : SeamEvent}
     (h : readApplyCallSeam? rs c = some rs')
     (hev : ReadCall.resultEvent? c = some ev) :
-    ∃ ns : IoSeamState, ioSeamApply? ev rs.seam = some ns := by
-  unfold readApplyCallSeam? at h
-  rw [hev] at h
-  cases hcr : c.creditResult? with
-  | none => simp [hcr] at h
-  | some credit =>
-      simp only [hcr] at h
-      cases credit with
-      | some cid =>
-          by_cases hcond : (isSubmitEvent ev && rs.seam.requests.isEmpty &&
-              decide (rs.bufferCredit = none)) = true
-          · simp only [hcond, if_true] at h
-            cases hio : ioSeamApply? ev rs.seam with
-            | none => simp [hio] at h
-            | some ns => exact ⟨ns, rfl⟩
-          · have hcondf : (isSubmitEvent ev && rs.seam.requests.isEmpty &&
-                decide (rs.bufferCredit = none)) = false := by
-              cases hv : (isSubmitEvent ev && rs.seam.requests.isEmpty &&
-                decide (rs.bufferCredit = none)) <;> simp_all
-            simp only [hcondf, Bool.false_eq_true, if_false] at h
-            cases h
-      | none =>
-          by_cases hs : isSubmitEvent ev = true
-          · simp [hs] at h
-          · have hsf : isSubmitEvent ev = false := by
-              cases hv : isSubmitEvent ev <;> simp_all
-            simp only [hsf, Bool.false_eq_true, if_false] at h
-            cases hio : ioSeamApply? ev rs.seam with
-            | none => simp [hio] at h
-            | some ns => exact ⟨ns, rfl⟩
+    ∃ ns : IoSeamState, ioSeamApply? ev rs.seam = some ns ∧ rs'.seam = ns := by
+  cases hcop : c.op with
+  | refuse attempt r =>
+      have hnone : ReadCall.resultEvent? c = none := by
+        cases hres : c.result <;> simp [ReadCall.resultEvent?, hcop, hres]
+      rw [hnone] at hev
+      cases hev
+  | submitRead key bound =>
+      unfold readApplyCallSeam? at h
+      rw [hcop] at h
+      rw [hev] at h
+      by_cases heff : decide (c.effectiveEffects = []) = true
+      · simp only [heff, if_true] at h
+        cases hsc : c.submitCredit? with
+        | none => simp [hsc] at h
+        | some pair =>
+            rcases pair with ⟨cid, owner⟩
+            simp only [hsc] at h
+            by_cases hcond : (decide (owner = c.actor) && isSubmitEvent ev &&
+                rs.seam.requests.isEmpty &&
+                decide (rs.bufferCredit = none) &&
+                decide (rs.bufferHolder = none) && !rs.released) = true
+            · simp only [hcond, if_true] at h
+              cases hio : ioSeamApply? ev rs.seam with
+              | none => simp [hio] at h
+              | some ns =>
+                  simp only [hio] at h
+                  injection h with hEq
+                  subst hEq
+                  exact ⟨ns, rfl, rfl⟩
+            · have hcf : (decide (owner = c.actor) && isSubmitEvent ev &&
+                  rs.seam.requests.isEmpty &&
+                  decide (rs.bufferCredit = none) &&
+                  decide (rs.bufferHolder = none) && !rs.released) = false := by
+                cases hv : (decide (owner = c.actor) && isSubmitEvent ev &&
+                    rs.seam.requests.isEmpty &&
+                    decide (rs.bufferCredit = none) &&
+                    decide (rs.bufferHolder = none) && !rs.released) <;> simp_all
+              simp only [hcf, Bool.false_eq_true, if_false] at h
+              cases h
+      · have hefff : decide (c.effectiveEffects = []) = false := by
+          cases hv : decide (c.effectiveEffects = []) <;> simp_all
+        simp only [hefff, Bool.false_eq_true, if_false] at h
+        cases h
+  | cancelRequest key =>
+      unfold readApplyCallSeam? at h
+      rw [hcop] at h
+      rw [hev] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        by_cases hs : isSubmitEvent ev = true
+        · simp [hs] at h
+        · have hsf : isSubmitEvent ev = false := by
+            cases hv : isSubmitEvent ev <;> simp_all
+          simp only [hsf, Bool.false_eq_true, if_false] at h
+          cases hio : ioSeamApply? ev rs.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with hEq
+              subst hEq
+              exact ⟨ns, rfl, rfl⟩
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
+  | closeHandle hid gen =>
+      unfold readApplyCallSeam? at h
+      rw [hcop] at h
+      rw [hev] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        by_cases hs : isSubmitEvent ev = true
+        · simp [hs] at h
+        · have hsf : isSubmitEvent ev = false := by
+            cases hv : isSubmitEvent ev <;> simp_all
+          simp only [hsf, Bool.false_eq_true, if_false] at h
+          cases hio : ioSeamApply? ev rs.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with hEq
+              subst hEq
+              exact ⟨ns, rfl, rfl⟩
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
+  | completeRead key kind =>
+      unfold readApplyCallSeam? at h
+      rw [hcop] at h
+      rw [hev] at h
+      by_cases hcond : (decide (c.effectiveEffects = []) &&
+          decide (c.effectiveTransfers = [])) = true
+      · simp only [hcond, if_true] at h
+        by_cases hs : isSubmitEvent ev = true
+        · simp [hs] at h
+        · have hsf : isSubmitEvent ev = false := by
+            cases hv : isSubmitEvent ev <;> simp_all
+          simp only [hsf, Bool.false_eq_true, if_false] at h
+          cases hio : ioSeamApply? ev rs.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with hEq
+              subst hEq
+              exact ⟨ns, rfl, rfl⟩
+      · have hcf : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) = false := by
+          cases hv : (decide (c.effectiveEffects = []) &&
+            decide (c.effectiveTransfers = [])) <;> simp_all
+        simp only [hcf, Bool.false_eq_true, if_false] at h
+        cases h
 
 private theorem readReplayTrace_mem_step {start : ReadReplayState}
     {actions : List ReadReplayAction} {final : ReadReplayState}
@@ -24707,48 +29406,116 @@ private theorem mem_of_mem_take' {α : Type} {l : List α} {i : Nat} {a : α}
           · exact List.mem_cons_self
           · exact List.mem_cons_of_mem _ (ih hx)
 
+private theorem readApplyCore?_emits_io_apply {a : ReadReplayAction}
+    {s u : ReadReplayState}
+    (h : readApplyCore? a s = some u) {ev : SeamEvent}
+    (hev : readActionEmits? a = some ev) :
+    ∃ ns : IoSeamState, ioSeamApply? ev s.seam = some ns ∧ u.seam = ns := by
+  cases a with
+  | callInvoked c =>
+      simp [readActionEmits?] at hev
+  | callCommitted c =>
+      simp only [readActionEmits?] at hev
+      simp only [readApplyCore?] at h
+      split at h
+      · rename_i hcond
+        cases hcs : readApplyCallSeam? s c with
+        | none => simp [hcs] at h
+        | some rs' =>
+            simp only [hcs] at h
+            injection h with hEq
+            rcases readApplyCallSeam_io hcs hev with ⟨ns, hio, hseam⟩
+            refine ⟨ns, hio, ?_⟩
+            subst hEq
+            exact hseam
+      · cases h
+  | callReturned c =>
+      simp only [readActionEmits?] at hev
+      by_cases hc : c.committedAt = none
+      · simp only [hc, if_true] at hev
+        simp only [readApplyCore?] at h
+        split at h
+        · rename_i hcond
+          simp only [hc] at h
+          cases hcs : readApplyCallSeam? s c with
+          | none => simp [hcs] at h
+          | some rs' =>
+              simp only [hcs] at h
+              injection h with hEq
+              rcases readApplyCallSeam_io hcs hev with ⟨ns, hio, hseam⟩
+              refine ⟨ns, hio, ?_⟩
+              subst hEq
+              exact hseam
+        · cases h
+      · simp [hc] at hev
+  | external e =>
+      simp only [readActionEmits?] at hev
+      injection hev with heq
+      subst heq
+      simp only [readApplyCore?] at h
+      by_cases hr : isReleaseEvent e.event = true
+      · simp only [hr, if_true] at h
+        by_cases hb : s.bufferCredit.isSome = true
+        · simp only [hb, if_true] at h
+          cases hio : ioSeamApply? e.event s.seam with
+          | none => simp [hio] at h
+          | some ns =>
+              simp only [hio] at h
+              injection h with hEq
+              subst hEq
+              exact ⟨ns, rfl, rfl⟩
+        · have hbf : s.bufferCredit.isSome = false := by
+            cases hv : s.bufferCredit.isSome <;> simp_all
+          simp only [hbf, Bool.false_eq_true, if_false] at h
+          cases h
+      · have hrf : isReleaseEvent e.event = false := by
+          cases hv : isReleaseEvent e.event <;> simp_all
+        simp only [hrf, Bool.false_eq_true, if_false] at h
+        cases hio : ioSeamApply? e.event s.seam with
+        | none => simp [hio] at h
+        | some ns =>
+            simp only [hio] at h
+            injection h with hEq
+            subst hEq
+            exact ⟨ns, rfl, rfl⟩
+
+theorem readApply?_emits_io_step {a : ReadReplayAction} {s t : ReadReplayState}
+    (h : readApply? a s = some t) :
+    ∀ ev, readActionEmits? a = some ev → IoSeamStep ev s.seam t.seam := by
+  intro ev hev
+  unfold readApply? at h
+  cases hcore : readApplyCore? a s with
+  | none => simp [hcore] at h
+  | some u =>
+      simp only [hcore] at h
+      injection h with ht
+      subst ht
+      rcases readApplyCore?_emits_io_apply hcore hev with ⟨ns, hio, hseam⟩
+      have hseam' : u.finalize.seam = ns := by
+        simpa [ReadReplayState.finalize] using hseam
+      rw [hseam']
+      exact ioSeamApply?_sound hio
+
 theorem read_replay_emits_legal_io_steps {h : ReadHistory}
     (hacc : ReadHistoryAccepted h) :
-    ∃ (actions : List ReadReplayAction) (start final : ReadReplayState),
-      ReadReplayTrace start actions final ∧
-        ∀ i ≤ actions.length, ∀ a, a ∈ actions.take i →
-          match a with
-          | .external e => ∃ s s', IoSeamStep e.event s s'
-          | .callCommitted c => ∀ ev, ReadCall.resultEvent? c = some ev →
-              ∃ s s', IoSeamStep ev s s'
-          | .callReturned c =>
-              c.committedAt = none → ∀ ev, ReadCall.resultEvent? c = some ev →
-                ∃ s s', IoSeamStep ev s s'
-          | _ => True := by
+    ∃ final : ReadReplayState,
+      ReadReplayTrace readInitialState (readSortedActions h) final ∧
+      ∀ (pre mid post : List ReadReplayAction) (a : ReadReplayAction)
+        (s t : ReadReplayState),
+        readSortedActions h = pre ++ a :: mid ++ post →
+        readInitialState.run pre = some s →
+        ReadReplayStep a s t →
+        ∀ ev, readActionEmits? a = some ev → IoSeamStep ev s.seam t.seam := by
   rcases (readHistoryAccepted_iff_ordered_replay.mp hacc) with
-    ⟨actions, start, final, _, htrace, _, _, _, _, _, _⟩
-  refine ⟨actions, start, final, htrace, ?_⟩
-  intro i _ a ha
-  have hamem : a ∈ actions := mem_of_mem_take' ha
-  rcases readReplayTrace_mem_step htrace hamem with ⟨s, t, hstep⟩
+    ⟨actions, start, final, hstart, htrace, hperm, horder, hcalls, hevents,
+      hterm, hcov, hpref, hprefix⟩
+  have hcanon : actions = readSortedActions h := horder.2.2.2.2
+  subst hstart
+  subst hcanon
+  refine ⟨final, htrace, ?_⟩
+  intro pre mid post a s t _ _ hstep ev hev
   cases hstep with
-  | apply happly =>
-      cases a with
-      | callInvoked c => trivial
-      | external e =>
-          rcases readApply_core_exists happly with ⟨u, hu⟩
-          rcases readApplyCore_external_io hu with ⟨ns, hio⟩
-          exact ⟨s.seam, ns, ioSeamApply?_sound hio⟩
-      | callCommitted c =>
-          intro ev hev
-          rcases readApply_core_exists happly with ⟨u, hu⟩
-          rcases readApplyCore_callCommitted_seam hu with ⟨rs', hcs⟩
-          rcases readApplyCallSeam_io hcs hev with ⟨ns, hio⟩
-          exact ⟨s.seam, ns, ioSeamApply?_sound hio⟩
-      | callReturned c =>
-          intro hcNone ev hev
-          cases hcm : c.committedAt with
-          | some t => simp [hcm] at hcNone
-          | none =>
-              rcases readApply_core_exists happly with ⟨u, hu⟩
-              rcases readApplyCore_callReturned_seam hcm hu with ⟨rs', hcs⟩
-              rcases readApplyCallSeam_io hcs hev with ⟨ns, hio⟩
-              exact ⟨s.seam, ns, ioSeamApply?_sound hio⟩
+  | apply happly => exact readApply?_emits_io_step happly ev hev
 
 private theorem readCallCreditOK_submit {c : ReadCall}
     (h : readCallCreditOK c = true) {key : RequestKey} {bound : Nat}
@@ -24790,8 +29557,8 @@ private theorem readCallCreditOK_nonsubmit_complete {c : ReadCall}
   exact of_decide_eq_true h
 
 private theorem readCallCreditOK_nonsubmit_refuse {c : ReadCall}
-    {tag : ReadTarget} {r : RefusalClass} (h : readCallCreditOK c = true)
-    (hop : c.op = .refuse tag r) : c.effectiveTransfers = [] := by
+    {attempt : ReadAttempt} {r : RefusalClass} (h : readCallCreditOK c = true)
+    (hop : c.op = .refuse attempt r) : c.effectiveTransfers = [] := by
   unfold readCallCreditOK at h
   simp only [hop] at h
   exact of_decide_eq_true h
@@ -24821,14 +29588,14 @@ theorem read_replay_credit_transition_exact {h : ReadHistory}
             ∃ cid owner, c.effectiveTransfers = [.creditCreated cid owner]
         | _ => c.effectiveTransfers = []) ∧
       (final.seam.requests.all (fun e => e.bufferReleased = true) →
-        final.bufferCredit = none) := by
+        final.bufferCredit = none ∧ final.bufferHolder = none) := by
   rcases (readHistoryAccepted_iff_ordered_replay.mp hacc) with
-    ⟨actions, start, final, hstart, htrace, _, _, hcalls, _, _, _⟩
+    ⟨actions, start, final, hstart, htrace, _, _, hcalls, _, _, _, _, _⟩
   rcases hcalls with ⟨_, hcredit, _⟩
   subst hstart
   have hinit : readInitialState.residualDebt = readResidualDebt readInitialState.seam ∧
       (readHasUnreleased readInitialState.seam = false →
-        readInitialState.bufferCredit = none) := by
+        readInitialState.bufferCredit = none ∧ readInitialState.bufferHolder = none) := by
     simp [readInitialState, readResidualDebt, readHasUnreleased, ioSeamInitial]
   have hfinal := readReplayTrace_state_ok htrace hinit
   refine ⟨actions, readInitialState, final, rfl, htrace, ?_, ?_⟩
@@ -24845,10 +29612,585 @@ theorem read_replay_credit_transition_exact {h : ReadHistory}
         exact readCallCreditOK_nonsubmit_close hc hcop
     | completeRead key kind =>
         exact readCallCreditOK_nonsubmit_complete hc hcop
-    | refuse tag r =>
+    | refuse attempt r =>
         exact readCallCreditOK_nonsubmit_refuse hc hcop
   · intro hall
     exact hfinal.2 (readHasUnreleased_eq_false_of_all_released hall)
+
+private theorem all_map_update {α : Type} [DecidableEq α]
+    (l : List α) (c c' : α) (p : α → Bool)
+    (hp : p c' = p c) :
+    (l.map fun d => if d = c then c' else d).all p = l.all p := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      by_cases hx : x = c
+      · subst x
+        rw [List.map_cons, if_pos rfl, List.all_cons, List.all_cons, hp, ih]
+      · rw [List.map_cons, if_neg hx, List.all_cons, List.all_cons, ih]
+
+private theorem any_map_update {α : Type} [DecidableEq α]
+    (l : List α) (c c' : α) (p : α → Bool)
+    (hp : p c' = p c) :
+    (l.map fun d => if d = c then c' else d).any p = l.any p := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      by_cases hx : x = c
+      · subst x
+        rw [List.map_cons, if_pos rfl, List.any_cons, List.any_cons, hp, ih]
+      · rw [List.map_cons, if_neg hx, List.any_cons, List.any_cons, ih]
+
+private theorem all_congr_pointwise {α : Type} {l : List α} {p q : α → Bool}
+    (h : ∀ x, p x = q x) : l.all p = l.all q := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      rw [List.all_cons, List.all_cons, h x, ih]
+
+private theorem any_congr_pointwise {α : Type} {l : List α} {p q : α → Bool}
+    (h : ∀ x, p x = q x) : l.any p = l.any q := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      rw [List.any_cons, List.any_cons, h x, ih]
+
+private theorem filter_congr_pointwise {α : Type} {l : List α} {p q : α → Bool}
+    (h : ∀ x, p x = q x) : l.filter p = l.filter q := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.filter]
+      rw [h x, ih]
+
+private theorem map_if_update_eq {α β : Type} [DecidableEq α]
+    (l : List α) (c c' : α)
+    (f : α → β) (hf : f c' = f c) :
+    (l.map fun d => if d = c then c' else d).map f = l.map f := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.map_cons]
+      by_cases hx : x = c
+      · subst x
+        rw [if_pos rfl, hf, ih]
+      · rw [if_neg hx, ih]
+
+private theorem filterMap_map_update {α β : Type} [DecidableEq α]
+    (l : List α) (c c' : α)
+    (f : α → Option β) (hf : f c' = f c) :
+    (l.map fun d => if d = c then c' else d).filterMap f = l.filterMap f := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.map_cons]
+      by_cases hx : x = c
+      · subst x
+        rw [if_pos rfl, List.filterMap_cons, List.filterMap_cons, hf, ih]
+      · rw [if_neg hx, List.filterMap_cons, List.filterMap_cons, ih]
+
+private theorem filter_length_map_update {α : Type} [DecidableEq α]
+    (l : List α) (c c' : α)
+    (p : α → Bool) (hp : p c' = p c) :
+    ((l.map fun d => if d = c then c' else d).filter p).length =
+      (l.filter p).length := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.map_cons]
+      rw [filter_cons_length, filter_cons_length]
+      by_cases hx : x = c
+      · subst x
+        rw [if_pos rfl, hp, ih]
+      · rw [if_neg hx, ih]
+
+private theorem flatMap_map_update {α β : Type} [DecidableEq α]
+    (l : List α) (c c' : α)
+    (f : α → List β) (hf : f c' = f c) :
+    (l.map fun d => if d = c then c' else d).flatMap f = l.flatMap f := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.map_cons]
+      by_cases hx : x = c
+      · subst x
+        rw [if_pos rfl, List.flatMap_cons, List.flatMap_cons, hf, ih]
+      · rw [if_neg hx, List.flatMap_cons, List.flatMap_cons, ih]
+
+private theorem update_id {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) : c'.id = c.id := by
+  rw [hc']
+
+private theorem update_committedAt {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) :
+    c'.committedAt = c.committedAt := by
+  rw [hc']
+
+private theorem update_returned {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) : c'.returned = c.returned := by
+  rw [hc']
+
+private theorem update_invokedAt {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) :
+    c'.invokedAt = c.invokedAt := by
+  rw [hc']
+
+private theorem update_op {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) : c'.op = c.op := by
+  rw [hc']
+
+private theorem update_result {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) : c'.result = c.result := by
+  rw [hc']
+
+private theorem readCallOpResultOK_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) :
+    readCallOpResultOK c' = readCallOpResultOK c := by
+  rw [hc']
+  rfl
+
+private theorem isSubmitReadCall_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) :
+    isSubmitReadCall c' = isSubmitReadCall c := by
+  rw [hc']
+  rfl
+
+private theorem isCloseHandleCall_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t }) :
+    isCloseHandleCall c' = isCloseHandleCall c := by
+  rw [hc']
+  rfl
+
+private theorem readCallCommitBeforeReturn_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) :
+    readCallCommitBeforeReturn c' = readCallCommitBeforeReturn c := by
+  rw [hc']
+  unfold readCallCommitBeforeReturn
+  simp [hcomm]
+
+private theorem commitReturnConsistent_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) :
+    c'.commitReturnConsistent = c.commitReturnConsistent := by
+  rw [hc']
+  unfold ReadCall.commitReturnConsistent
+  simp [hcomm]
+
+private theorem visibilityFieldsOK_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    c'.visibilityFieldsOK = c.visibilityFieldsOK := by
+  rw [hc']
+  unfold ReadCall.visibilityFieldsOK ReadCall.visibleTime?
+  simp [hcomm, hret]
+
+private theorem readCallCreditOK_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) :
+    readCallCreditOK c' = readCallCreditOK c := by
+  have hop := update_op hc'
+  have hactor : c'.actor = c.actor := by rw [hc']
+  have heff : c'.effectiveTransfers = c.effectiveTransfers := by
+    rw [hc']
+    unfold ReadCall.effectiveTransfers
+    simp [hcomm]
+  unfold readCallCreditOK
+  rw [hop, heff, hactor]
+
+private theorem visibleTerminal_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    c'.visibleTerminal? = c.visibleTerminal? := by
+  have hnorm := actionNormal_eq_of_update hc' hcomm hret
+  rw [← actionNormal_visibleTerminal? c', ← actionNormal_visibleTerminal? c, hnorm]
+
+private theorem readCallMatchedEntryB_update {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false)
+    (actions : List ReadReplayAction) :
+    readCallMatchedEntryB c' actions = readCallMatchedEntryB c actions := by
+  have hnorm := actionNormal_eq_of_update hc' hcomm hret
+  have hcomm' := update_committedAt hc'
+  have hret' := update_returned hc'
+  unfold readCallMatchedEntryB
+  rw [hnorm, hcomm', hret']
+
+private theorem readCrossOrderPair_left {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hnorm : c'.actionNormal = c.actionNormal)
+    (hret : c.returned = false)
+    (c2 : ReadCall) (actions : List ReadReplayAction) :
+    readCrossOrderPair c' c2 actions = readCrossOrderPair c c2 actions := by
+  unfold readCrossOrderPair
+  rw [update_returned hc', hnorm, hret]
+  simp
+
+private theorem readCrossOrderPair_right {c c' : ReadCall} {t : Nat}
+    (hc' : c' = { c with returnedAt := t })
+    (hnorm : c'.actionNormal = c.actionNormal)
+    (c1 : ReadCall) (actions : List ReadReplayAction) :
+    readCrossOrderPair c1 c' actions = readCrossOrderPair c1 c actions := by
+  unfold readCrossOrderPair
+  rw [hnorm, update_invokedAt hc']
+
+private theorem eventMatchedTerminalCall_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false)
+    (e : ReadExternalEvent) :
+    h'.eventMatchedTerminalCall e = h.eventMatchedTerminalCall e := by
+  have hvis := visibleTerminal_update hc' hcomm hret
+  unfold ReadHistory.eventMatchedTerminalCall
+  rw [hcalls]
+  cases ReadExternalEvent.terminalObservation? e with
+  | none => rfl
+  | some obs =>
+      exact any_map_update h.calls c c'
+        (fun d => decide (d.visibleTerminal? = some obs))
+        (by rw [hvis])
+
+private theorem readCallStructureOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hevents : h'.events = h.events)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    readCallStructureOK h' = readCallStructureOK h := by
+  unfold readCallStructureOK readCallFieldsOK readCallEffectsEmpty readCreditTransfersOK
+  have hop := readCallOpResultOK_update hc'
+  have htim := readCallCommitBeforeReturn_update hc' hcomm
+  have hfields_c :
+      (c'.commitReturnConsistent && c'.visibilityFieldsOK) =
+        (c.commitReturnConsistent && c.visibilityFieldsOK) := by
+    rw [commitReturnConsistent_update hc' hcomm,
+      visibilityFieldsOK_update hc' hcomm hret]
+  have heff_c :
+      decide (c'.effects = [] ∧ c'.committedEffects = []) =
+        decide (c.effects = [] ∧ c.committedEffects = []) := by
+    rw [hc']
+  have hcr_c := readCallCreditOK_update hc' hcomm
+  have hsub := isSubmitReadCall_update hc'
+  have hclose := isCloseHandleCall_update hc'
+  rw [hcalls]
+  have hids : (h.calls.map fun d => if d = c then c' else d).map ReadCall.id =
+      h.calls.map ReadCall.id :=
+    map_if_update_eq h.calls c c' ReadCall.id (update_id hc')
+  rw [hids]
+  have hallop := all_map_update h.calls c c' readCallOpResultOK hop
+  rw [hallop]
+  have halltim := all_map_update h.calls c c' readCallCommitBeforeReturn htim
+  rw [halltim]
+  have hallfields := all_map_update h.calls c c'
+    (fun d => d.commitReturnConsistent && d.visibilityFieldsOK) hfields_c
+  rw [hallfields]
+  have halleff := all_map_update h.calls c c'
+    (fun d => decide (d.effects = [] ∧ d.committedEffects = [])) heff_c
+  rw [halleff]
+  have hallcredit := all_map_update h.calls c c' readCallCreditOK hcr_c
+  rw [hallcredit]
+  unfold readCallProfileOK
+  rw [hcalls, hevents]
+  have hslen : ((h.calls.map fun d => if d = c then c' else d).filter
+      isSubmitReadCall).length = (h.calls.filter isSubmitReadCall).length :=
+    filter_length_map_update h.calls c c' isSubmitReadCall hsub
+  have hcllen : ((h.calls.map fun d => if d = c then c' else d).filter
+      isCloseHandleCall).length = (h.calls.filter isCloseHandleCall).length :=
+    filter_length_map_update h.calls c c' isCloseHandleCall hclose
+  rw [hslen, hcllen]
+
+private theorem readCallFieldsOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    readCallFieldsOK h' = readCallFieldsOK h := by
+  unfold readCallFieldsOK
+  rw [hcalls]
+  have hcfield :
+      (c'.commitReturnConsistent && c'.visibilityFieldsOK) =
+        (c.commitReturnConsistent && c.visibilityFieldsOK) := by
+    rw [commitReturnConsistent_update hc' hcomm,
+      visibilityFieldsOK_update hc' hcomm hret]
+  exact all_map_update h.calls c c'
+    (fun d => d.commitReturnConsistent && d.visibilityFieldsOK) hcfield
+
+private theorem readCallEffectsEmpty_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t }) :
+    readCallEffectsEmpty h' = readCallEffectsEmpty h := by
+  unfold readCallEffectsEmpty
+  rw [hcalls]
+  have hcfield :
+      decide (c'.effects = [] ∧ c'.committedEffects = []) =
+        decide (c.effects = [] ∧ c.committedEffects = []) := by
+    rw [hc']
+  exact all_map_update h.calls c c'
+    (fun d => decide (d.effects = [] ∧ d.committedEffects = [])) hcfield
+
+private theorem readCreditTransfersOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) :
+    readCreditTransfersOK h' = readCreditTransfersOK h := by
+  unfold readCreditTransfersOK
+  rw [hcalls]
+  exact all_map_update h.calls c c' readCallCreditOK
+    (readCallCreditOK_update hc' hcomm)
+
+private theorem readCallTimingOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) :
+    readCallTimingOK h' = readCallTimingOK h := by
+  unfold readCallTimingOK
+  rw [hcalls]
+  exact all_map_update h.calls c c' readCallCommitBeforeReturn
+    (readCallCommitBeforeReturn_update hc' hcomm)
+
+private theorem readTerminalFormsOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hevents : h'.events = h.events)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    readTerminalFormsOK h' = readTerminalFormsOK h := by
+  unfold readTerminalFormsOK ReadHistory.terminalCallEntries
+    ReadHistory.terminalEventEntries
+  rw [hcalls, hevents]
+  have hvis := visibleTerminal_update hc' hcomm hret
+  let f : ReadCall → Option (RequestKey × IoTerminalKind × Nat) := fun d =>
+    match d.visibleTerminal? with
+    | some obs => some (obs.key, obs.kind, obs.time)
+    | none => none
+  have hf : f c' = f c := by
+    simp [f, hvis]
+  rw [filterMap_map_update h.calls c c' f hf]
+
+private theorem readCallsMatchedB_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false)
+    (actions : List ReadReplayAction) :
+    readCallsMatchedB h' actions = readCallsMatchedB h actions := by
+  unfold readCallsMatchedB
+  rw [hcalls]
+  exact all_map_update h.calls c c' (fun d => readCallMatchedEntryB d actions)
+    (readCallMatchedEntryB_update hc' hcomm hret actions)
+
+private theorem readCrossOrderOK_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false)
+    (actions : List ReadReplayAction) :
+    readCrossOrderOK h' actions = readCrossOrderOK h actions := by
+  have hnorm := actionNormal_eq_of_update hc' hcomm hret
+  unfold readCrossOrderOK
+  rw [hcalls]
+  have hinner : ∀ c1, ((h.calls.map fun d => if d = c then c' else d).all
+      fun c2 => readCrossOrderPair c1 c2 actions) =
+      h.calls.all fun c2 => readCrossOrderPair c1 c2 actions := by
+    intro c1
+    exact all_map_update h.calls c c'
+      (fun c2 => readCrossOrderPair c1 c2 actions)
+      (readCrossOrderPair_right hc' hnorm c1 actions)
+  have hleft : h.calls.all (fun c2 => readCrossOrderPair c' c2 actions) =
+      h.calls.all (fun c2 => readCrossOrderPair c c2 actions) :=
+    all_congr_pointwise (fun c2 => readCrossOrderPair_left hc' hnorm hret c2 actions)
+  have hpOuter :
+      (fun c1 => (h.calls.map fun d => if d = c then c' else d).all
+        fun c2 => readCrossOrderPair c1 c2 actions) c' =
+      (fun c1 => (h.calls.map fun d => if d = c then c' else d).all
+        fun c2 => readCrossOrderPair c1 c2 actions) c := by
+    simp only
+    rw [hinner c', hinner c, hleft]
+  have houter :
+      (h.calls.map fun d => if d = c then c' else d).all
+        (fun c1 => (h.calls.map fun d => if d = c then c' else d).all
+          fun c2 => readCrossOrderPair c1 c2 actions) =
+      h.calls.all (fun c1 => h.calls.all fun c2 => readCrossOrderPair c1 c2 actions) := by
+    rw [all_map_update h.calls c c'
+      (fun c1 => (h.calls.map fun d => if d = c then c' else d).all
+        fun c2 => readCrossOrderPair c1 c2 actions) hpOuter]
+    exact all_congr_pointwise hinner
+  rw [houter]
+
+private theorem readEventsMatchedB_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hevents : h'.events = h.events)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false)
+    (actions : List ReadReplayAction) :
+    readEventsMatchedB h' actions = readEventsMatchedB h actions := by
+  unfold readEventsMatchedB
+  rw [hevents]
+  apply all_congr_pointwise
+  intro e
+  unfold readEventMatchedEntryB
+  rw [eventMatchedTerminalCall_update hcalls hc' hcomm hret e]
+
+private theorem readActions_update {h h' : ReadHistory}
+    {c c' : ReadCall} {t : Nat}
+    (hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d)
+    (hevents : h'.events = h.events)
+    (hc' : c' = { c with returnedAt := t })
+    (hcomm : c.committedAt = none) (hret : c.returned = false) :
+    readActions h' = readActions h := by
+  unfold readActions
+  rw [hcalls]
+  have hcall_eq : readCallListActions c' = readCallListActions c := by
+    unfold readCallListActions
+    rw [actionNormal_eq_of_update hc' hcomm hret]
+  have hflat := flatMap_map_update h.calls c c' readCallListActions hcall_eq
+  rw [hflat]
+  have hee : readEffectiveEvents h' = readEffectiveEvents h := by
+    unfold readEffectiveEvents
+    rw [hevents]
+    apply filter_congr_pointwise
+    intro e
+    rw [eventMatchedTerminalCall_update hcalls hc' hcomm hret e]
+  rw [hee]
+
+theorem read_unused_returnedAt_preserves_observable_replay
+    {h : ReadHistory} {c : ReadCall} (hmem : c ∈ h.calls)
+    (hret : c.returned = false) (hcomm : c.committedAt = none) (t : Nat)
+    (hacc : ReadHistoryAccepted h) :
+    let h' := { h with calls := h.calls.map fun c' =>
+      if c' = c then { c' with returnedAt := t } else c' }
+    ReadHistoryAccepted h' ∧
+    (∀ i ≤ (readSortedActions h).length,
+      (readInitialState.runPrefix (readSortedActions h) i).map ReadReplayState.projection =
+      (readInitialState.runPrefix (readSortedActions h') i).map ReadReplayState.projection) ∧
+    (readSortedActions h').map ReadReplayAction.terminalObservation? =
+      (readSortedActions h).map ReadReplayAction.terminalObservation? := by
+  let c' : ReadCall := { c with returnedAt := t }
+  let g : ReadCall → ReadCall := fun d => if d = c then c' else d
+  have hmapfun : (fun d : ReadCall => if d = c then c' else d) =
+      (fun d : ReadCall => if d = c then { d with returnedAt := t } else d) := by
+    funext d
+    by_cases hd : d = c
+    · subst hd
+      rfl
+    · rw [if_neg hd, if_neg hd]
+  let h' : ReadHistory := { h with calls := h.calls.map g }
+  have hplan : ({ h with calls := h.calls.map fun d =>
+      if d = c then { d with returnedAt := t } else d } : ReadHistory) = h' := by
+    unfold h'
+    rw [← hmapfun]
+  dsimp only
+  rw [hplan]
+  have hc' : c' = { c with returnedAt := t } := rfl
+  have hcalls : h'.calls = h.calls.map fun d => if d = c then c' else d := rfl
+  have hevents : h'.events = h.events := rfl
+  have hactions : readActions h' = readActions h :=
+    readActions_update hcalls hevents hc' hcomm hret
+  have hsort : readSortedActions h' = readSortedActions h := by
+    unfold readSortedActions
+    rw [hactions]
+  have hstruct := readCallStructureOK_update hcalls hevents hc' hcomm hret
+  have hterm := readTerminalFormsOK_update hcalls hevents hc' hcomm hret
+  have hcredit := readCreditTransfersOK_update hcalls hc' hcomm
+  have htim := readCallTimingOK_update hcalls hc' hcomm
+  have hcross : readCrossOrderOK h' (readSortedActions h') =
+      readCrossOrderOK h (readSortedActions h) := by
+    rw [hsort]
+    exact readCrossOrderOK_update hcalls hc' hcomm hret _
+  have hcallsM : readCallsMatchedB h' (readSortedActions h') =
+      readCallsMatchedB h (readSortedActions h) := by
+    rw [hsort]
+    exact readCallsMatchedB_update hcalls hc' hcomm hret _
+  have heventsM : readEventsMatchedB h' (readSortedActions h') =
+      readEventsMatchedB h (readSortedActions h) := by
+    rw [hsort]
+    exact readEventsMatchedB_update hcalls hevents hc' hcomm hret _
+  have hcov : readTerminalActionCoverageB h' (readSortedActions h') =
+      readTerminalActionCoverageB h (readSortedActions h) := by
+    unfold readTerminalActionCoverageB ReadHistory.rawTerminalObservations
+    rw [hsort, hevents]
+  have hpref : readTerminalPrefixUniqueB (readSortedActions h') =
+      readTerminalPrefixUniqueB (readSortedActions h) := by
+    rw [hsort]
+  have hprefix : readPrefixOKB (readSortedActions h') readInitialState h' =
+      readPrefixOKB (readSortedActions h) readInitialState h := by
+    unfold readPrefixOKB ReadHistory.concreteSnapshotAt
+    rw [hsort]
+  have hacc' : ReadHistoryAccepted h' := by
+    unfold ReadHistoryAccepted
+    rcases (readHistoryAcceptedB_iff (h := h)).mp hacc with
+      ⟨hs, ht, hcr, hti, hx, hcm, hem, hcv, hpf, hpx⟩
+    exact (readHistoryAcceptedB_iff (h := h')).mpr
+      ⟨by rw [hstruct]; exact hs,
+       by rw [hterm]; exact ht,
+       by rw [hcredit]; exact hcr,
+       by rw [htim]; exact hti,
+       by rw [hcross]; exact hx,
+       by rw [hcallsM]; exact hcm,
+       by rw [heventsM]; exact hem,
+       by rw [hcov]; exact hcv,
+       by rw [hpref]; exact hpf,
+       by rw [hprefix]; exact hpx⟩
+  refine ⟨hacc', ?_, ?_⟩
+  · intro i _
+    rw [hsort]
+  · rw [hsort]
+
+theorem read_unfinished_prefix_returnedAt_irrelevant :
+    (∀ i ≤ (readSortedActions readUnfinishedPrefixHistoryA).length,
+      (readInitialState.runPrefix (readSortedActions readUnfinishedPrefixHistoryA) i).map
+          ReadReplayState.projection =
+        (readInitialState.runPrefix (readSortedActions readUnfinishedPrefixHistoryB) i).map
+          ReadReplayState.projection) ∧
+    (readSortedActions readUnfinishedPrefixHistoryA).map
+        ReadReplayAction.terminalObservation? =
+      (readSortedActions readUnfinishedPrefixHistoryB).map
+        ReadReplayAction.terminalObservation? := by
+  have hmem : readPendingCancelInvocation (CallId.mk 4) 8 ∈
+      readUnfinishedPrefixHistoryA.calls := by decide
+  have hgen := read_unused_returnedAt_preserves_observable_replay
+    (h := readUnfinishedPrefixHistoryA) (c := readPendingCancelInvocation (CallId.mk 4) 8)
+    hmem rfl rfl 9 read_unfinished_prefix_history_accepted.1
+  have hEq : ({ readUnfinishedPrefixHistoryA with
+      calls := readUnfinishedPrefixHistoryA.calls.map fun c' =>
+        if c' = readPendingCancelInvocation (CallId.mk 4) 8 then
+          { c' with returnedAt := 9 } else c' } : ReadHistory) =
+      readUnfinishedPrefixHistoryB := by decide
+  dsimp only at hgen
+  rw [hEq] at hgen
+  have _ := hmem
+  exact ⟨hgen.2.1, hgen.2.2.symm⟩
+
+@[expose] def readOpenPrefixHistory : ReadHistory :=
+  { readCancelWinHistory with
+    events :=
+      [ readHandleRegistered,
+        { time := 8, event := .cancelWon readKey } ] }
+
+theorem read_unfinished_prefix_need_not_fully_retired :
+    ReadHistoryAccepted readOpenPrefixHistory ∧
+      ¬ ReadHistoryFullyRetired readOpenPrefixHistory := by
+  constructor
+  · decide
+  · intro hfull
+    rcases hfull with ⟨final, hrun, _hclosed, hreq⟩
+    let f : ReadReplayState :=
+      (readInitialState.run (readSortedActions readOpenPrefixHistory)).getD readInitialState
+    have hf : readInitialState.run (readSortedActions readOpenPrefixHistory) = some f := by
+      decide
+    have hEq : f = final := by
+      rw [hf] at hrun
+      injection hrun
+    subst final
+    have hfalse : f.seam.requests.all (fun e => e.status.isTerminal = true &&
+        e.physicalAck && e.bufferReleased && e.backendRetired) = false := by decide
+    rw [hfalse] at hreq
+    cases hreq
 
 end LeanIn.Model.RuntimeContract
 

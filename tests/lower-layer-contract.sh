@@ -336,7 +336,7 @@ ll1_match() {
   need_exact sec7 "$frag_s7"
 
   # §8: backend-neutral capability seam names, adapter statement and identity-keyed history rules.
-  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering" "RefusalTarget" "RefusalCauseValid" "OutcomeAgrees" "externalFailure" "state/target/input/external-failure-justified" "reachable : IoSeamState → Prop" "reachable success existentials" "accepted input in a reachable state" "capability_success_existentials_reachable" "capability_unreachable_success_seam_rejected" "authoritative handle/token arguments" "tokenOf" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "fresh or explicitly reserved child handle" "reservedChildren" "ChildFreshOrReserved" "reserveChild" "childReserved" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "requested duration in the due equation" "capability_timer_arm_due" "capability_zero_duration_timer_seam_rejected" "capability_refusal_state_justified" "capability_always_closed_cancel_seam_rejected" "one ordered replay" "ReadHistoryAccepted" "cancel-win" "completion-win" "prefix projection" "storage permutation" "ReadPrefixAgreement" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_storage_permutation_accepted" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "nine single-fault mutations"; do
+  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering" "RefusalTarget" "RefusalCauseValid" "OutcomeAgrees" "externalFailure" "state/target/input/external-failure-justified" "reachable : IoSeamState → Prop" "reachable success existentials" "accepted input in a reachable state" "capability_success_existentials_reachable" "capability_unreachable_success_seam_rejected" "authoritative handle/token arguments" "tokenOf" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "fresh or explicitly reserved child handle" "reservedChildren" "ChildFreshOrReserved" "reserveChild" "childReserved" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "requested duration in the due equation" "capability_timer_arm_due" "capability_zero_duration_timer_seam_rejected" "capability_refusal_state_justified" "capability_always_closed_cancel_seam_rejected" "one ordered replay" "ReadHistoryAccepted" "cancel-win" "completion-win" "prefix projection" "storage permutation" "ReadPrefixAgreement" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_storage_permutation_accepted" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "nine original read-replay rejection controls"; do
     need sec8 "$lit"
   done
   need_exact sec8 "$frag_s8_241a"
@@ -707,13 +707,13 @@ run_ll2() {
       failed=1
     fi
   done
-  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused" "RefusalTarget" "RefusalCauseValid" "IoSeamState.hasDuplicateHandleId" "IoSeamState.handlePhaseAtGen" "IoSeamState.handleClosedOrClosingAnyGen" "reservedChildren : List HandleId" "IoSeamState.ChildFreshOrReserved" "reserveChild" "childReserved" "zeroDurationTimerSeam" "alwaysClosedCancelSeam" "unreachableSuccessSeam" "ignoredReadHandleSeam" "ignoredCancelTokenSeam" "capability_timer_arm_due" "capability_refusal_state_justified" "capability_success_existentials_reachable" "capability_zero_duration_timer_seam_rejected" "capability_always_closed_cancel_seam_rejected" "capability_unreachable_success_seam_rejected" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "ioSeam_handles_id_unique" "ioSeam_no_duplicate_handle_id" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness"; do
+  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused" "RefusalTarget" "RefusalCauseValid" "IoSeamState.hasDuplicateHandleId" "IoSeamState.handlePhaseAtGen" "IoSeamState.handleClosedOrClosingAnyGen" "reservedChildren : List HandleId" "claimedChildren : List HandleId" "IoSeamState.ChildFreshOrReserved" "reserveChild" "childReserved" "childClaimDisposed" "registerClaimedChild" "disposeChildClaim" "zeroDurationTimerSeam" "alwaysClosedCancelSeam" "unreachableSuccessSeam" "ignoredReadHandleSeam" "ignoredCancelTokenSeam" "capability_timer_arm_due" "capability_refusal_state_justified" "capability_success_existentials_reachable" "capability_zero_duration_timer_seam_rejected" "capability_always_closed_cancel_seam_rejected" "capability_unreachable_success_seam_rejected" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "ioSeam_handles_id_unique" "ioSeam_no_duplicate_handle_id" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "io_accept_completed_claims_child" "io_accept_completed_claimed_child_refused" "io_register_claimed_child_consumes_claim" "io_register_reserved_child_refused" "io_unrelated_registration_preserves_claimed_child" "io_dispose_claim_releases_child" "io_two_distinct_accept_children_witness" "io_duplicate_accept_child_rejected_witness" "io_reserved_child_direct_register_refused_witness" "io_claim_disposal_witness"; do
     if ! grep -Fq -- "$lit" "$work/modelcap"; then
       printf 'model capability region missing I/O state-history vocabulary: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
-  for lit in "ReadOp" "ReadTarget" "ReadCallResult" "ReadCall" "ReadExternalEvent" "ReadHistory" "ReadSnapshot" "ReadReplayAction" "ReadReplayState" "ReadReplayStep" "ReadReplayTrace" "ReadOrderOK" "ReadPrefixAgreement" "ReadHistoryAccepted" "readSortedActions" "readActions" "readActionKey" "ReadCallsMatched" "ReadEventsMatched" "ReadTerminalFormsMatched" "readHistoryAccepted_iff_ordered_replay" "ReadCall.resultEvent?" "ReadReplayState.projection" "ReadHistory.concreteSnapshotAt" "readCancelWinHistory" "readCompletionWinHistory" "readDualTerminalHistory" "readStoragePermuted" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_dual_terminal_history_accepted" "read_cancel_win_requires_ack_before_release" "read_completion_after_cancel_supplies_ack" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "read_storage_permutation_accepted" "read_replay_emits_legal_io_steps" "read_replay_credit_transition_exact"; do
+  for lit in "ReadOp" "ReadAttempt" "ReadTarget" "ReadCallResult" "ReadCall" "ReadExternalEvent" "ReadTerminalObservation" "ReadHistory" "ReadSnapshot" "ReadReplayAction" "ReadReplayState" "ReadReplayStep" "ReadReplayTrace" "ReadOrderOK" "ReadTerminalActionCoverage" "ReadTerminalPrefixUnique" "ReadHistoryFullyRetired" "ReadPrefixAgreement" "ReadHistoryAccepted" "readSortedActions" "readActions" "readActionKey" "readRefusalValid" "readCallFieldsOK" "readTerminalActionCoverageB" "readTerminalPrefixUniqueB" "ReadCallsMatched" "ReadEventsMatched" "ReadTerminalFormsMatched" "readHistoryAccepted_iff_ordered_replay" "ReadCall.resultEvent?" "ReadReplayState.projection" "ReadHistory.concreteSnapshotAt" "readCancelWinHistory" "readCompletionWinHistory" "readDualTerminalHistory" "readUnfinishedPrefixHistoryA" "readUnfinishedPrefixHistoryB" "readStoragePermuted" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_dual_terminal_history_accepted" "read_cancel_win_requires_ack_before_release" "read_completion_after_cancel_supplies_ack" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "read_raw_terminal_coverage" "read_terminal_prefix_unique" "read_replay_order_general" "read_fully_retired_history_no_residual_debt" "read_unused_returnedAt_preserves_observable_replay" "read_storage_permutation_accepted" "read_replay_emits_legal_io_steps" "read_replay_credit_transition_exact"; do
     if ! grep -Fq -- "$lit" "$work/modelread"; then
       printf 'model read-replay region missing declaration: %s\n' "$lit" >>"$real_log"
       failed=1
@@ -1720,6 +1720,37 @@ run_ll4() {
     readResidualDebt readHasUnreleased readNodupB readCallCreditOK
     ReadCallsMatched ReadEventsMatched ReadTerminalFormsMatched readHistoryAcceptedB
     readCallStructureOK readTerminalFormsOK readCreditTransfersOK readPrefixOKB
+    ReadAttempt ReadTerminalObservation ReadTerminalActionCoverage ReadTerminalPrefixUnique
+    ReadHistoryFullyRetired readRefusalValid readCallFieldsOK readTerminalActionCoverageB
+    readTerminalPrefixUniqueB readCallEffectsEmpty readCallCommitBeforeReturn readCallTimingOK
+    readCrossOrderOK readCallProfileOK readCallOpResultOK readCallMatchedEntryB
+    readCallsMatchedB readEventsMatchedB countActions readTerminalKeyList readEmitted
+    ReadCall.visibleTime? ReadCall.visibleTerminal? ReadExternalEvent.terminalObservation?
+    ReadHistory.rawTerminalObservations ReadCall.commitReturnConsistent
+    ReadCall.visibilityFieldsOK ReadCall.actionNormal ReadReplayAction.terminalObservation?
+    ReadReplayAction.time ReadReplayAction.rank ReadReplayAction.keyLe
+    ReadCall.effectiveTransfers ReadCall.effectiveEffects ReadCall.submitCredit?
+    readUnfinishedPrefixHistoryA readUnfinishedPrefixHistoryB readMaskedTerminalHistory
+    readMismatchedReturnedCreditHistory readMismatchedReturnedOwnerHistory
+    readReturnOnlyDuplicateHistory readUnsupportedEffectHistory readUnjustifiedRefusalHistory
+    readOverBoundTerminalHistory readOpenPrefixHistory
+    channelSliceStaleCancelRetireOps channelSliceClosingDrainOps channelSliceClosingDrainNoTakeOps
+    ChannelState.recheckDisposedBool
+    HistoryCompletionStep AbstractEvent AbstractReplay interleaveAbstractEvents
+    splitCompletionsBefore ConcreteCall.commitPoint HistoryState.requestCredits
+    AbstractEvent.time AbstractEvent.rank ConcreteCompletion.visibleEntry
+    AbstractCompletion.visibleEntry historyClosedTakeEmptyRefusal
+    historyClosedTakeEmptyRefusalAbstract historyCompletionWrongCredit historyCompletionCreation
+    historySubmitEffect historySubmitConsumedTransfer historyCloseCommitOverlapSubmit
+    historyClosedTakeBuffered historyPairedTransfer
+    IoSeamState.claimedChildren IoSeamStep.registerClaimedChild IoSeamStep.disposeChildClaim
+    SeamEvent.childReserved SeamEvent.childClaimDisposed
+    ComposedInv.residual_credit_payload_refs_positive
+    concreteSuccessfulFieldsOK concreteSuccessfulFieldsOKAll concreteCompletionChecks
+    concreteHistoryOK concreteCompletionCreditBound concreteCompletionTransferOK
+    concreteCompletionPairedFree ReadSnapshot.applySubmitCredit ReadAttempt.attemptNats
+    ReadAttempt.capability ReadAttempt.target readAttemptCapability readAttemptTarget
+    readCrossOrderPair
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -1971,6 +2002,45 @@ run_ll4() {
     read_duplicate_credit_rejected read_future_credit_rejected
     read_post_close_submit_rejected read_replay_emits_legal_io_steps
     read_replay_credit_transition_exact
+    read_fully_retired_history_no_residual_debt read_replay_order_general
+    read_unfinished_prefix_history_accepted read_cancel_win_history_fully_retired
+    read_completion_win_history_fully_retired read_dual_terminal_history_fully_retired
+    read_cancel_win_history_no_debt read_completion_win_history_no_debt
+    read_dual_terminal_history_no_debt read_masked_terminal_rejected
+    read_mismatched_returned_credit_rejected read_mismatched_returned_owner_rejected
+    read_return_only_duplicate_rejected read_unsupported_effect_rejected
+    read_unjustified_refusal_rejected read_over_bound_terminal_rejected
+    read_raw_terminal_coverage read_terminal_prefix_unique read_terminal_distinct_outcomes
+    read_terminal_action_has_source read_replay_released_no_authority
+    read_call_commit_return_consistent readApply?_emits_io_step
+    read_unused_returnedAt_preserves_observable_replay
+    read_unfinished_prefix_returnedAt_irrelevant
+    read_unfinished_prefix_need_not_fully_retired
+    channel_repark_requires_old_generation_disposed channel_settle_close_requires_empty_buffer
+    channel_cancel_retire_requires_same_generation_cancelled
+    channel_fresh_register_closing_requires_buffer
+    channel_slice_stale_cancel_retire_rejected channel_closing_drain_slice_accepted
+    channel_closing_drain_witness channel_closing_drain_without_take_rejected
+    AbstractTrace.toReplay AbstractReplay.toTrace
+    history_commit_point_binds_linearization
+    history_closed_take_refusal_requires_empty_queue history_closed_take_buffered_rejected
+    history_closed_take_empty_refusal_witness
+    history_completion_read_credit_released_once
+    history_completion_step_releases_bound_read_credit
+    history_completion_credit_bound_to_submit history_completion_paired_transfer_free
+    history_completion_wrong_credit_rejected history_completion_creation_rejected
+    history_submit_effect_rejected history_submit_consumed_transfer_rejected
+    history_close_commit_overlap_submit_rejected history_paired_transfer_rejected
+    io_accept_completed_claims_child io_accept_completed_claimed_child_refused
+    io_register_claimed_child_consumes_claim io_register_reserved_child_refused
+    io_unrelated_registration_preserves_claimed_child io_dispose_claim_releases_child
+    io_two_distinct_accept_children_witness io_duplicate_accept_child_rejected_witness
+    io_reserved_child_direct_register_refused_witness io_claim_disposal_witness
+    composed_reachable_residual_credit_refs_positive
+    composed_last_payload_release_with_residual_credit_refused
+    composed_credit_creation_requires_live_payload_root
+    composed_last_release_residual_credit_refused_witness
+    composed_residual_credit_refs_witness
   )
 
   {
@@ -2480,10 +2550,31 @@ example := @channel_resolutions_require_unlock
 example := @channel_refusal_preserves_commit
 example := @channel_resolve_entry_strict_refusal_cleanup
 example := @channel_stale_notice_generation_substitution_refused
+example : ¬ ChannelSliceAccepted channelSliceStaleCancelRetireOps :=
+  channel_slice_stale_cancel_retire_rejected
+example : ChannelSliceAccepted channelSliceClosingDrainOps :=
+  channel_closing_drain_slice_accepted
+example : ¬ ChannelSliceAccepted channelSliceClosingDrainNoTakeOps :=
+  channel_closing_drain_without_take_rejected
+example := @channel_closing_drain_witness
+example := @channel_settle_close_requires_empty_buffer
+example := @channel_settle_close_clean
+example := @channel_cancel_retire_requires_same_generation_cancelled
+example := @channel_repark_requires_old_generation_disposed
+example := @channel_fresh_register_closing_requires_buffer
 
 def rcChannelRecord : String :=
   let s := channelSliceGoodTerminal
   let swapped := channelSliceSwappedTerminal
+  let closingRun := channelRun? channelInitial channelSliceClosingDrainOps
+  let closingNoTakeRun := channelRun? channelInitial channelSliceClosingDrainNoTakeOps
+  let staleCancelRun := channelRun? channelInitial channelSliceStaleCancelRetireOps
+  let closingOk : Bool := match closingRun with
+    | some t => t.phase == .closed && t.closed && t.buffer.isEmpty &&
+        t.deliveredPayloads == [(PayloadId.mk 1, WaiterId.mk 0)]
+    | none => false
+  let closingNoTakeRejected := closingNoTakeRun.isNone
+  let staleCancelRejected := staleCancelRun.isNone
   let phaseTag : Option WaiterPhase → String
     | some .closed => "closed"
     | some .done => "done"
@@ -2512,7 +2603,7 @@ def rcChannelRecord : String :=
     | .open => "open"
     | .closing => "closing"
     | .closed => "closed"
-  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|entriesDisposed={s.notices.all (fun n => decide (n.status = .detached) || n.captured.all (fun dw => dw.resolution.isSome || dw.retired))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|mixedBulkOps={channelSliceMixedBulkOps.length}|mixedCancelRetireOps={channelSliceMixedCancelRetireOps.length}|freshReceiveOps={channelSliceFreshReceiveOps.length}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
+  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|entriesDisposed={s.notices.all (fun n => decide (n.status = .detached) || n.captured.all (fun dw => dw.resolution.isSome || dw.retired))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|mixedBulkOps={channelSliceMixedBulkOps.length}|mixedCancelRetireOps={channelSliceMixedCancelRetireOps.length}|freshReceiveOps={channelSliceFreshReceiveOps.length}|closingDrainOps={channelSliceClosingDrainOps.length}|closingDrainNoTakeOps={channelSliceClosingDrainNoTakeOps.length}|staleCancelRetireOps={channelSliceStaleCancelRetireOps.length}|closingDrainOk={closingOk}|closingDrainNoTakeRejected={closingNoTakeRejected}|staleCancelRetireRejected={staleCancelRejected}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
 
 -- C7 identity-keyed I/O histories: the record and compiled checks read the model's reachable
 -- positive sample and the pure reference capability instance.
@@ -2570,6 +2661,16 @@ example := @ioSeam_no_duplicate_handle_id
 example := @io_accept_completed_requires_fresh_or_reserved
 example := @io_accept_completed_listener_self_refused
 example := @io_accept_reserved_child_witness
+example := @io_accept_completed_claims_child
+example := @io_accept_completed_claimed_child_refused
+example := @io_register_claimed_child_consumes_claim
+example := @io_register_reserved_child_refused
+example := @io_unrelated_registration_preserves_claimed_child
+example := @io_dispose_claim_releases_child
+example := @io_two_distinct_accept_children_witness
+example := @io_duplicate_accept_child_rejected_witness
+example := @io_reserved_child_direct_register_refused_witness
+example := @io_claim_disposal_witness
 example := @reference_listener_accept_child_path
 example := @reference_stream_connect_completed_path
 example := @reference_write_suffix_path
@@ -2597,7 +2698,7 @@ def rcIoSeamRecord : String :=
   let ack := match s.requests.find? (fun e => e.key = ioKey1) with
     | some e => e.physicalAck
     | none => false
-  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}|duplicateHandleId={s.hasDuplicateHandleId}|reservedChildren={s.reservedChildren.length}"
+  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}|duplicateHandleId={s.hasDuplicateHandleId}|reservedChildren={s.reservedChildren.length}|claimedChildren={s.claimedChildren.length}"
 
 -- C11 quantified transition properties with positive reachability of their premises.
 example : ClosePhase.rank mailboxInitial.phase ≤ ClosePhase.rank mailboxInitial.close.phase :=
@@ -2825,10 +2926,41 @@ example :
         recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1) }
       historyInitial { historyInitial with submittedKeys := [RequestId.mk 1] } := by
   exact HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) rfl rfl
-    (by decide) (by decide)
+    (by decide) (by decide) rfl rfl
 example : ∀ abs, ¬ HistoryAccepted historyRefusalEffectful abs :=
   history_refusal_effectful_rejected
 example := @history_refusal_transition_witness
+example : ∃ abs, HistoryAccepted historyClosedTakeEmptyRefusal abs :=
+  history_closed_take_empty_refusal_witness
+example : ∀ abs, ¬ HistoryAccepted historyClosedTakeBuffered abs :=
+  history_closed_take_buffered_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionWrongCredit abs :=
+  history_completion_wrong_credit_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionCreation abs :=
+  history_completion_creation_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitEffect abs :=
+  history_submit_effect_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitConsumedTransfer abs :=
+  history_submit_consumed_transfer_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCloseCommitOverlapSubmit abs :=
+  history_close_commit_overlap_submit_rejected
+example : ∀ abs, ¬ HistoryAccepted historyPairedTransfer abs :=
+  history_paired_transfer_rejected
+example := @history_commit_point_binds_linearization
+example := @history_closed_take_refusal_requires_empty_queue
+example := @history_completion_read_credit_released_once
+example := @history_completion_step_releases_bound_read_credit
+example := @history_completion_credit_bound_to_submit
+example := @history_completion_paired_transfer_free
+example := @AbstractTrace.toReplay
+example := @AbstractReplay.toTrace
+example : concreteHistoryOK historyClosedTakeEmptyRefusal = true := by decide
+example : concreteHistoryOK historyCompletionWrongCredit = false := by decide
+example : concreteHistoryOK historyCompletionCreation = false := by decide
+example : concreteHistoryOK historySubmitEffect = false := by decide
+example : concreteHistoryOK historySubmitConsumedTransfer = false := by decide
+example : concreteHistoryOK historyCloseCommitOverlapSubmit = false := by decide
+example : concreteHistoryOK historyPairedTransfer = false := by decide
 example : ∀ abs, ¬ HistoryAccepted historyProjectionMismatch abs :=
   history_projection_disagreement_rejected
 example :
@@ -2938,6 +3070,11 @@ example := @composed_backing_continuous
 example := @composed_live_credit_keeps_payload_obj_live
 example := @composed_interchangeable_backing_witness
 example := @composed_specific_credit_identity_not_bound
+example := @composed_reachable_residual_credit_refs_positive
+example := @composed_last_payload_release_with_residual_credit_refused
+example := @composed_credit_creation_requires_live_payload_root
+example := @composed_last_release_residual_credit_refused_witness
+example := @composed_residual_credit_refs_witness
 example := @composed_teardown_finish_inv
 example := @composed_teardown_finish_step_inv
 example := @composed_teardown_finish_requires_quiescent
@@ -2979,7 +3116,18 @@ def rcNewEvidenceRecord : String :=
   let refusedCloseOpen := concreteHistoryOK historyRefusedCloseThenSubmit == true
   let submitAfterCloseRefused := concreteHistoryOK historySubmitAfterCloseRefused == true
   let refusedTakeEmpty := concreteHistoryOK historyRefusedTakeEmpty == true
-  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyFifoRejected={fifoRejected}|historyRefusedBackingRejected={refusedBackingRejected}|historyCloseResultRejected={closeResultRejected}|historyBadEffectRejected={badEffectRejected}|historyRefusedCloseOpen={refusedCloseOpen}|historySubmitAfterCloseRefused={submitAfterCloseRefused}|historyRefusedTakeEmpty={refusedTakeEmpty}"
+  let completionTransferAccepted := concreteHistoryOK historyCompletionTransferAccepted == true
+  let completionFutureRejected := concreteHistoryOK historyCompletionFutureTransfer == false
+  let completionDoubleConsumeRejected := concreteHistoryOK historyCompletionDoubleConsume == false
+  let completionWrongCreditRejected := concreteHistoryOK historyCompletionWrongCredit == false
+  let completionCreationRejected := concreteHistoryOK historyCompletionCreation == false
+  let submitEffectRejected := concreteHistoryOK historySubmitEffect == false
+  let submitConsumedTransferRejected :=
+    concreteHistoryOK historySubmitConsumedTransfer == false
+  let closeCommitOverlapRejected := concreteHistoryOK historyCloseCommitOverlapSubmit == false
+  let closedTakeEmptyAccepted := concreteHistoryOK historyClosedTakeEmptyRefusal == true
+  let pairedTransferRejected := concreteHistoryOK historyPairedTransfer == false
+  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyFifoRejected={fifoRejected}|historyRefusedBackingRejected={refusedBackingRejected}|historyCloseResultRejected={closeResultRejected}|historyBadEffectRejected={badEffectRejected}|historyRefusedCloseOpen={refusedCloseOpen}|historySubmitAfterCloseRefused={submitAfterCloseRefused}|historyRefusedTakeEmpty={refusedTakeEmpty}|completionTransferAccepted={completionTransferAccepted}|completionFutureRejected={completionFutureRejected}|completionDoubleConsumeRejected={completionDoubleConsumeRejected}|completionWrongCreditRejected={completionWrongCreditRejected}|completionCreationRejected={completionCreationRejected}|submitEffectRejected={submitEffectRejected}|submitConsumedTransferRejected={submitConsumedTransferRejected}|closeCommitOverlapRejected={closeCommitOverlapRejected}|closedTakeEmptyAccepted={closedTakeEmptyAccepted}|pairedTransferRejected={pairedTransferRejected}"
 
 #eval IO.println rcTrustedBaseRecord
 #eval IO.println rcNewEvidenceRecord
@@ -3053,6 +3201,52 @@ example := @read_cancel_win_requires_ack_before_release
 example := @read_completion_after_cancel_supplies_ack
 example := @read_replay_emits_legal_io_steps
 example := @read_replay_credit_transition_exact
+example : ReadHistoryAccepted readUnfinishedPrefixHistoryA :=
+  read_unfinished_prefix_history_accepted.1
+example : ReadHistoryAccepted readUnfinishedPrefixHistoryB :=
+  read_unfinished_prefix_history_accepted.2
+example : ReadHistoryFullyRetired readCancelWinHistory := read_cancel_win_history_fully_retired
+example : ReadHistoryFullyRetired readCompletionWinHistory :=
+  read_completion_win_history_fully_retired
+example : ReadHistoryFullyRetired readDualTerminalHistory :=
+  read_dual_terminal_history_fully_retired
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readCancelWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_cancel_win_history_no_debt
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readCompletionWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_completion_win_history_no_debt
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readDualTerminalHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_dual_terminal_history_no_debt
+example : ¬ ReadHistoryAccepted readMaskedTerminalHistory := read_masked_terminal_rejected
+example : ¬ ReadHistoryAccepted readMismatchedReturnedCreditHistory :=
+  read_mismatched_returned_credit_rejected
+example : ¬ ReadHistoryAccepted readMismatchedReturnedOwnerHistory :=
+  read_mismatched_returned_owner_rejected
+example : ¬ ReadHistoryAccepted readReturnOnlyDuplicateHistory :=
+  read_return_only_duplicate_rejected
+example : ¬ ReadHistoryAccepted readUnsupportedEffectHistory := read_unsupported_effect_rejected
+example : ¬ ReadHistoryAccepted readUnjustifiedRefusalHistory :=
+  read_unjustified_refusal_rejected
+example : ¬ ReadHistoryAccepted readOverBoundTerminalHistory := read_over_bound_terminal_rejected
+example := @read_raw_terminal_coverage
+example := @read_terminal_prefix_unique
+example := @read_terminal_distinct_outcomes
+example := @read_terminal_action_has_source
+example := @read_replay_released_no_authority
+example := @read_call_commit_return_consistent
+example := @read_replay_order_general
+example := @read_fully_retired_history_no_residual_debt
+example := @readApply?_emits_io_step
+example := @read_unused_returnedAt_preserves_observable_replay
+example := @read_unfinished_prefix_returnedAt_irrelevant
+example : ReadHistoryAccepted readOpenPrefixHistory ∧
+    ¬ ReadHistoryFullyRetired readOpenPrefixHistory :=
+  read_unfinished_prefix_need_not_fully_retired
 
 def rcReadReplayRecord : String :=
   let cWin := readCancelWinHistory
@@ -3076,6 +3270,19 @@ def rcReadReplayRecord : String :=
   let creditTag : Option CreditId → String
     | some c => s!"some:{c.val}"
     | none => "none"
+  let holderTag : Option OwnerId → String
+    | some o => s!"some:{o.val}"
+    | none => "none"
+  let holderOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => holderTag rs.bufferHolder | none => "run-none"
+  let releasedOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.released | none => false
+  let retiredOf (o : Option ReadReplayState) : Bool :=
+    match o with
+    | some rs => rs.seam.handles.all (fun h => decide (h.phase = .closed)) &&
+        rs.seam.requests.all (fun e =>
+          e.status.isTerminal && e.physicalAck && e.bufferReleased && e.backendRetired)
+    | none => false
   let statusOf (o : Option ReadReplayState) : String :=
     match o with | some rs => statusTag rs.projection.status | none => "run-none"
   let phaseOf (o : Option ReadReplayState) : String :=
@@ -3091,6 +3298,7 @@ def rcReadReplayRecord : String :=
   let cancelRun := runOf cWin
   let compRun := runOf comp
   let dualRun := runOf dual
+  let openRun := runOf readOpenPrefixHistory
   let negBools : List Bool :=
     [ readHistoryAcceptedB readDuplicateTerminalHistory,
       readHistoryAcceptedB readSwappedTokenHistory,
@@ -3100,8 +3308,15 @@ def rcReadReplayRecord : String :=
       readHistoryAcceptedB readReleaseBeforeAckHistory,
       readHistoryAcceptedB readDuplicateCreditHistory,
       readHistoryAcceptedB readFutureCreditHistory,
-      readHistoryAcceptedB readPostCloseSubmitHistory ]
-  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}"
+      readHistoryAcceptedB readPostCloseSubmitHistory,
+      readHistoryAcceptedB readMaskedTerminalHistory,
+      readHistoryAcceptedB readMismatchedReturnedCreditHistory,
+      readHistoryAcceptedB readMismatchedReturnedOwnerHistory,
+      readHistoryAcceptedB readReturnOnlyDuplicateHistory,
+      readHistoryAcceptedB readUnsupportedEffectHistory,
+      readHistoryAcceptedB readUnjustifiedRefusalHistory,
+      readHistoryAcceptedB readOverBoundTerminalHistory ]
+  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|unfinishedAccepted={readHistoryAcceptedB readUnfinishedPrefixHistoryA && readHistoryAcceptedB readUnfinishedPrefixHistoryB}|openPrefixAccepted={readHistoryAcceptedB readOpenPrefixHistory}|openPrefixRetired={retiredOf openRun}|cancelHolder={holderOf cancelRun}|cancelReleased={releasedOf cancelRun}|cancelCoverage={readTerminalActionCoverageB cWin (readSortedActions cWin)}|cancelPrefixUnique={readTerminalPrefixUniqueB (readSortedActions cWin)}|cancelRetired={retiredOf cancelRun}|completionHolder={holderOf compRun}|completionReleased={releasedOf compRun}|completionCoverage={readTerminalActionCoverageB comp (readSortedActions comp)}|completionPrefixUnique={readTerminalPrefixUniqueB (readSortedActions comp)}|completionRetired={retiredOf compRun}|dualHolder={holderOf dualRun}|dualReleased={releasedOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}"
 
 #eval IO.println rcReadReplayRecord
 
@@ -3118,7 +3333,12 @@ LEAN
     setup_error "the temporary LL4 checker exceeded its watchdog ($build_watchdog s)"
   fi
   [ "$checker_rc" -eq 0 ] ||
-    setup_error "the temporary LL4 checker did not compile (missing declaration or failed proof)" "$(tail -n 60 "$work/checker.log")"
+    setup_error "the temporary LL4 checker did not compile (missing declaration or failed proof)" \
+      "$(grep -n -m 40 -E 'error:|unknown identifier|type mismatch' "$work/checker.log" || true)" \
+      "$(grep -n -m 1 'LL4Checker\.lean:[0-9]*:' "$work/checker.log" \
+        | sed -E 's/.*LL4Checker\.lean:([0-9]+):.*/\1/' \
+        | while read -r ln; do [ -n "$ln" ] && sed -n "$((ln - 4)),$((ln + 4))p" "$work/LL4Checker.lean"; done)" \
+      "$(tail -n 20 "$work/checker.log")"
 
   # Model behavior records from #eval.
   local sem_rec mailbox_rec breaking_rec handoff_rec
@@ -3337,6 +3557,12 @@ LEAN
   assert_field "$channel_rec" mixedBulkOps 12
   assert_field "$channel_rec" mixedCancelRetireOps 14
   assert_field "$channel_rec" freshReceiveOps 8
+  assert_field "$channel_rec" closingDrainOps 8
+  assert_field "$channel_rec" closingDrainNoTakeOps 7
+  assert_field "$channel_rec" staleCancelRetireOps 14
+  assert_field "$channel_rec" closingDrainOk true
+  assert_field "$channel_rec" closingDrainNoTakeRejected true
+  assert_field "$channel_rec" staleCancelRetireRejected true
   assert_field "$channel_rec" wakeNotice retired
   assert_field "$channel_rec" closeNotice retired
   assert_field "$channel_rec" resolutionRoute '[strictRefused:7, accepted:8]'
@@ -3346,7 +3572,7 @@ LEAN
   assert_field "$channel_rec" swappedBuffer '[1]'
   assert_field "$channel_rec" swappedPending '[1]'
   assert_field "$channel_rec" swappedDelivered 0
-  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|entriesDisposed=true|mixedBulkOps=12|mixedCancelRetireOps=14|freshReceiveOps=8|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
+  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|entriesDisposed=true|mixedBulkOps=12|mixedCancelRetireOps=14|freshReceiveOps=8|closingDrainOps=8|closingDrainNoTakeOps=7|staleCancelRetireOps=14|closingDrainOk=true|closingDrainNoTakeRejected=true|staleCancelRetireRejected=true|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
 
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
@@ -3369,12 +3595,13 @@ LEAN
   assert_field "$io_seam_rec" terminalKeysUnique true
   assert_field "$io_seam_rec" duplicateHandleId false
   assert_field "$io_seam_rec" reservedChildren 0
+  assert_field "$io_seam_rec" claimedChildren 0
   assert_field "$read_replay_rec" cancelAccepted true
   assert_field "$read_replay_rec" completionAccepted true
   assert_field "$read_replay_rec" dualAccepted true
   assert_field "$read_replay_rec" permAccepted true
   assert_field "$read_replay_rec" negRejected true
-  assert_field "$read_replay_rec" negCount 9
+  assert_field "$read_replay_rec" negCount 16
   assert_field "$read_replay_rec" cancelStatus terminal:cancelled
   assert_field "$read_replay_rec" cancelDebt 0
   assert_field "$read_replay_rec" cancelCredit none
@@ -3391,6 +3618,21 @@ LEAN
   assert_field "$read_replay_rec" dualDebt 0
   assert_field "$read_replay_rec" dualCredit none
   assert_field "$read_replay_rec" dualPhase closed
+  assert_field "$read_replay_rec" unfinishedAccepted true
+  assert_field "$read_replay_rec" openPrefixAccepted true
+  assert_field "$read_replay_rec" openPrefixRetired false
+  assert_field "$read_replay_rec" cancelHolder none
+  assert_field "$read_replay_rec" cancelReleased true
+  assert_field "$read_replay_rec" cancelCoverage true
+  assert_field "$read_replay_rec" cancelPrefixUnique true
+  assert_field "$read_replay_rec" cancelRetired true
+  assert_field "$read_replay_rec" completionHolder none
+  assert_field "$read_replay_rec" completionReleased true
+  assert_field "$read_replay_rec" completionCoverage true
+  assert_field "$read_replay_rec" completionPrefixUnique true
+  assert_field "$read_replay_rec" completionRetired true
+  assert_field "$read_replay_rec" dualHolder none
+  assert_field "$read_replay_rec" dualReleased true
   assert_field "$read_replay_rec" ackBeforeRelease true
   assert_field "$read_replay_rec" releaseBeforeRetire true
   assert_field "$read_replay_rec" cancelBeforeTerminal true
@@ -3410,9 +3652,19 @@ LEAN
   assert_field "$new_evidence_rec" historyRefusedCloseOpen true
   assert_field "$new_evidence_rec" historySubmitAfterCloseRefused true
   assert_field "$new_evidence_rec" historyRefusedTakeEmpty true
-  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=9|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|done=1\n'
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|done=1\n'
-  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|done=1\n'
+  assert_field "$new_evidence_rec" completionTransferAccepted true
+  assert_field "$new_evidence_rec" completionFutureRejected true
+  assert_field "$new_evidence_rec" completionDoubleConsumeRejected true
+  assert_field "$new_evidence_rec" completionWrongCreditRejected true
+  assert_field "$new_evidence_rec" completionCreationRejected true
+  assert_field "$new_evidence_rec" submitEffectRejected true
+  assert_field "$new_evidence_rec" submitConsumedTransferRejected true
+  assert_field "$new_evidence_rec" closeCommitOverlapRejected true
+  assert_field "$new_evidence_rec" closedTakeEmptyAccepted true
+  assert_field "$new_evidence_rec" pairedTransferRejected true
+  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=16|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|unfinishedAccepted=true|openPrefixAccepted=true|openPrefixRetired=false|cancelHolder=none|cancelReleased=true|cancelCoverage=true|cancelPrefixUnique=true|cancelRetired=true|completionHolder=none|completionReleased=true|completionCoverage=true|completionPrefixUnique=true|completionRetired=true|dualHolder=none|dualReleased=true|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|done=1\n'
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|completionTransferAccepted=true|completionFutureRejected=true|completionDoubleConsumeRejected=true|completionWrongCreditRejected=true|completionCreationRejected=true|submitEffectRejected=true|submitConsumedTransferRejected=true|closeCommitOverlapRejected=true|closedTakeEmptyAccepted=true|pairedTransferRejected=true|done=1\n'
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|claimedChildren=0|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
 
 
