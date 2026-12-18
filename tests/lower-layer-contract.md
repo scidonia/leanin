@@ -707,13 +707,19 @@ a.result = .refused r`), `history_close_completed_result_rejected`,
 `AbstractLegal.completions_legal`/`completions_nodup`/`completion_results_valid` and
 `HistoryMatches.submitCompletion` (no separate structure is claimed). Completion-transfer
 acceptance is checked by `history_completion_transfer_accepted_witness` over
-`historyCompletionTransferAccepted`, and its negative fixtures are single-fault: future-transfer
-timing without another consumer (`historyCompletionFutureTransfer`), duplicate consumption rebased
-on the accepted history (`historyCompletionDoubleConsume`), justified `validInput = false`
-refused-send backing (`historyRefusedSendBacking`), call-free pre-credit buffer release
-(`readFutureCreditHistory`) and one post-close submit (`readPostCloseSubmitHistory`); compiled
-examples confirm `concreteHistoryOK` and `readCallStructureOK` hold for the positive cases while
-the future/double-consume concretions and read prefix replays fail. `concreteCompletionChecks`
+`historyCompletionTransferAccepted`; compiled examples confirm `concreteHistoryOK` holds for that
+positive completion history while `concreteHistoryOK` rejects the future-transfer timing and
+duplicate-consumption histories (`historyCompletionFutureTransfer`,
+`historyCompletionDoubleConsume`). The remaining negative fixtures are single-fault: justified
+`validInput = false` refused-send backing (`historyRefusedSendBacking`), call-free pre-credit
+buffer release (`readFutureCreditHistory`) and one post-close submit
+(`readPostCloseSubmitHistory`). The future-credit read history has no call but carries external
+handle registration, typed submission and terminal completion events, so its request is terminal
+with physical acknowledgment and the seam accepts the release; it fails only because no
+submit-read call created a buffer credit, with the replay succeeding through the terminal event
+and stopping at `bufferReleased`. Compiled read examples confirm `readCallStructureOK` holds for
+the negative read fixtures (`readFutureCreditHistory`, `readPostCloseSubmitHistory`) and their
+prefix/replay checks fail. `concreteCompletionChecks`
 checks call authority, prior-observation transfer backing and cross-form consumption uniqueness.
 The common-history state's `bufferFull` and `failureEvidence` fields are never set by a
 `HistoryStep` from `historyInitial`, so `.backpressure`, `.attemptFailed` and `.unrecoverable`

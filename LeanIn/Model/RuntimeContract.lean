@@ -24318,14 +24318,18 @@ theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
                                         .creditCreated readCredit readActor] }
       else c }
 
-/-- A history whose only fault is consuming a buffer credit before any submit or credit creation:
-`bufferReleased` is rejected by the replay while `bufferCredit = none`, and every call/event
-structural and matching check passes vacuously. -/
+/-- A history whose only fault is consuming a buffer credit before any credit creation: the
+handle registration, typed submission and terminal completion are ordinary external seam events,
+so the seam accepts them and the request is terminal with physical acknowledgment, and
+`ioSeamApply? (.bufferReleased readKey)` would accept the release; the replay fails only at
+`bufferReleased` because `bufferCredit = none`, since no submit-read call created a credit. -/
 @[expose] def readFutureCreditHistory : ReadHistory :=
   { calls := [],
     events :=
       [ readHandleRegistered,
-        { time := 2, event := .bufferReleased readKey } ] }
+        { time := 2, event := .submittedTyped readKey .streamRead 4 },
+        { time := 3, event := .terminal readKey (.readCompleted 4 false) },
+        { time := 4, event := .bufferReleased readKey } ] }
 
 /-- One submit-read call after `handleRegistered` and `handleClosed` events; the call profile,
 credit shape, event matching and prefix up to invocation are valid, and the replay fails only at

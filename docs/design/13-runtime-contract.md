@@ -1181,9 +1181,12 @@ future-transfer history has no other call consuming the credit and fails only be
 observed after completion, the double-consume history is based on the accepted completion-transfer
 history and duplicates only its consumption, the refused-send-backing history sets
 `validInput = false` so its send refusal is justified and only take backing/credit binding fails,
-the future-credit read history has no call and fails only on replaying `bufferReleased` with no
-buffer credit, and the post-close-submit read history has one submit call and fails only at the
-commit replay step on the closed handle.
+the future-credit read history has no call but carries external handle registration, typed
+submission and terminal completion events, so its request is terminal with physical
+acknowledgment and the seam accepts the release; it fails only because no submit-read call
+created a buffer credit for `bufferReleased` (the replay succeeds through the terminal event and
+stops at the release with `bufferCredit = none`), and the post-close-submit read history has one
+submit call and fails only at the commit replay step on the closed handle.
 `HistoryMatches` checks matching invocation ids, arguments, outcomes, effects and identity
 transfers through `CallSignature` bijections, linearization inside call intervals bounded by
 `ConcreteCall.observedEnd`, real-time order for nonoverlapping concrete calls, submit/completion

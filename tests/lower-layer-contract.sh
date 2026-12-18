@@ -3003,6 +3003,15 @@ example : ¬ ReadHistoryAccepted readPostCloseSubmitHistory := read_post_close_s
 example : readCallStructureOK readFutureCreditHistory = true := by decide
 example : readPrefixOKB (readSortedActions readFutureCreditHistory) readInitialState
     readFutureCreditHistory = false := by decide
+example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 3).isSome = true := by
+  decide
+example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 4) = none := by
+  decide
+example :
+    (match readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 3 with
+     | some rs => (ioSeamApply? (.bufferReleased readKey) rs.seam).isSome
+     | none => false) = true := by
+  decide
 example : readCallStructureOK readPostCloseSubmitHistory = true := by decide
 example : readPrefixOKB (readSortedActions readPostCloseSubmitHistory) readInitialState
     readPostCloseSubmitHistory = false := by decide
