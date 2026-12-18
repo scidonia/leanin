@@ -37,6 +37,18 @@
 # compiled machine, observing owner-lane resume and cleanup delivery, the failure-sink finalizer-failure arm,
 # and cancellation preservation.
 #
+# MA14-MA16: machine-awaitable pinned sends. MA14 awaits `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` from a
+# compiled PinnedConn-carried machine, direct `.step` calls and retained `PinnedConn.send`/`sendAll` controls,
+# checking full-write bytes, array order, empty no-op settlement and owner-lane resume over loopback peers. MA15
+# checks typed `.io`/`.closed` outcomes for absent/foreign-lane refusals, an owner executor stop, an explicit
+# `PinnedConn.close` on a live owner (`.io`) and an owner executor stop while a large write is parked. MA16
+# checks direct cancellation, compiled route stop/abort and a parked direct-path owner executor stop with
+# exact-once withdrawal, owner-lane settlement and inert late completion.
+#
+# MA17 is a pure-text documentation and awaitability-surface detector over the owned reader pages. It runs no
+# Lean build, caller, loopback peer, network or clock; it checks the same-run affirmative control anchors before
+# the required machine-awaitable pinned send rows, notes, claims and the S2 deferral, then the retained anchors.
+#
 # Exit: 0 when the selected scenario's record and same-run controls hold; 1 when the scenario's own Then fails;
 # 2 on a setup error (build, compile, link, run, watchdog, connection, missing/repeated/malformed record, or a
 # detector self-control that did not reject its near miss).
@@ -54,9 +66,9 @@ readonly watchdog="${LEANIN_MACHINE_AWAIT_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_MACHINE_AWAIT_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13) ;;
+  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13 | MA14 | MA15 | MA16 | MA17) ;;
   *)
-    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11|MA12|MA13\n' "$0" >&2
+    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11|MA12|MA13|MA14|MA15|MA16|MA17\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -90,6 +102,500 @@ is_nat() {
     *) return 0 ;;
   esac
 }
+
+# --- MA17: pure-text documentation and awaitability-surface detector (no Lean build) ---
+ma17_bit() {
+  if grep -Fq -- "$2" "$1"; then printf 1; else printf 0; fi
+}
+
+ma17_exact_bit() {
+  if grep -Fxq -- "$2" "$1"; then printf 1; else printf 0; fi
+}
+
+ma17_in_note_bit() {
+  if awk -v pfx="$2" -v phrase="$3" '
+    BEGIN { inblock = 0; buf = ""; found = 0 }
+    {
+      if (!inblock && index($0, pfx) == 1) {
+        inblock = 1
+        buf = $0
+      } else if (inblock) {
+        if ($0 == "") {
+          if (index(buf, phrase) > 0) found = 1
+          inblock = 0
+          buf = ""
+        } else {
+          buf = buf " " $0
+        }
+      }
+    }
+    END {
+      if (inblock && index(buf, phrase) > 0) found = 1
+      exit(found ? 0 : 1)
+    }
+  ' "$1"; then
+    printf 1
+  else
+    printf 0
+  fi
+}
+
+ma17_in_row_bit() {
+  if awk -v pfx="$2" -v phrase="$3" '
+    index($0, pfx) == 1 && index($0, phrase) > 0 { found = 1 }
+    END { exit(found ? 0 : 1) }
+  ' "$1"; then
+    printf 1
+  else
+    printf 0
+  fi
+}
+
+ma17_spec_row_bit() {
+  if awk -v pfx="$2" '
+    index($0, pfx) == 1 {
+      line = $0
+      n = gsub(/\|/, "|", line)
+      if (n == 7 && substr($0, length($0), 1) == "|") found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$1"; then
+    printf 1
+  else
+    printf 0
+  fi
+}
+
+ma17_keys=(
+  ctlIfaceRecvAsyncRow ctlIfaceRecvWithRow ctlIfaceSendRow ctlIfaceSendAllRow
+  ctlAsyncControlledHeading ctlAsyncPlainHeading ctlAsyncPinnedBody ctlSpecOpRouteRow
+  ctlSpecControlledRow ctlSpecPlainRow ctlSpecChannelMatrixExclusion ctlPinnedIntro
+  ctlDesign04StreamNote ctlDesign06ControlledReceive ctlDecisionsD39 ctlDecisionsLastEntry
+  ifaceSendAsyncRow ifaceSendAllAsyncRow ifaceSendNoteHeading ifaceSendAsyncSig
+  ifaceSendAllAsyncSig ifaceNoClock ifaceFullWrite ifaceEmptyNoop ifaceTypedIo
+  ifaceTypedClosedOwnerStop ifaceExplicitCloseIo ifaceTypedCancelled ifaceNoDeadlineBusy
+  ifaceOwnerLane ifaceRouteLoweringAbort ifaceOrderNoCoalesce ifaceExistingUnchanged
+  ifaceWithdrawalLimit ifaceS2Deferral ifaceS2Constraints ifaceS2Measurement ifaceContractCitation
+  asyncSendHeading asyncSendAsyncSig asyncSendAllAsyncSig asyncRouteLowering asyncNoClock
+  asyncFullWriteEmpty asyncTypedIo asyncTypedClosedOwnerStop asyncExplicitCloseIo
+  asyncTypedCancelled asyncNoDeadlineBusy asyncOwnerLane asyncRouteAbort asyncOrderNoCoalesce
+  asyncExistingUnchanged asyncWithdrawalLimit asyncS2Deferral asyncS2Constraints asyncS2Measurement
+  connSendSectionHeading connSendAsyncSig connSendAllAsyncSig connNoClock connFullWrite connEmptyNoop
+  connTypedClosedOwnerStop connExplicitCloseIo connNoDeadlineBusy connOwnerLane connWithdrawalLimit
+  connOrderNoCoalesce connExistingUnchanged connS2Heading connS2Deferred connS2Constraints
+  connS2Measurement connLimitsBullet connLimitsOwnerStopClosed connIntroSend
+  pinningSendHeading pinningRouteLowering pinningOwnerStopClosed pinningExplicitCloseIo
+  pinningOwnerLane pinningOrderNoCoalesce pinningWithdrawal pinningS2 pinningS2Constraints
+  pinningS2Measurement
+  ioTimersSendHeading ioTimersRouteLowering ioTimersEmptyNoop ioTimersOwnerLane ioTimersWithdrawal
+  ioTimersS2 ioTimersS2Constraints ioTimersS2Measurement
+  specSendAsyncRow specSendAsyncRowStructure specSendAllAsyncRow specSendAllAsyncRowStructure
+  specSendAsyncRowRoute specSendAsyncRowOwnerLane specSendAsyncRowExplicitCloseIo
+  specSendAsyncRowLimit specSendAllAsyncRowOrder specSendAllAsyncRowLimit specSendStatusHeading
+  specStatusNoNewForm specStatusLoweringUnchanged specStatusNoClock specStatusFullEmpty
+  specStatusExplicitCloseIo specStatusOwnerStop specStatusCancelled specStatusOrderNoCoalesce
+  specStatusOwnerLane specStatusWithdrawal specStatusRouteAbort specStatusExistingUnchanged
+  specS2Heading specS2Constraints specS2Scope specS2Measurement
+  readmeContractRange readmeContractSend readmeDocIndexSend agentsRange agentsSend agentsMa17
+  agentsDocsDetector
+  retainedIfaceStreamNote retainedIfaceControlledNote retainedIfacePlainNote
+  retainedIfaceRecvWithRow retainedIfaceRecvAsyncRow retainedIfaceSendRow retainedIfaceSendAllRow
+  retainedIfaceRefusalTable retainedAsyncControlledHeading retainedAsyncPlainHeading
+  retainedAsyncPinnedBody retainedAsyncPinnedOnly retainedSpecOpRouteRow retainedSpecControlledRow
+  retainedSpecPlainRow retainedSpecControlledStatus retainedSpecPlainStatus retainedSpecChannelMatrix
+  retainedSpecChannelMatrixExclusion retainedConnControlledSection retainedConnPlainSection
+  retainedDesign04StreamNote retainedDesign06Controlled retainedDecisionsLastEntry done
+)
+
+ma17_value() {
+  local iface="docs/interface.md"
+  local async="docs/async-guide.md"
+  local conn="docs/pinned-conn.md"
+  local pinning="docs/design/04-pinning.md"
+  local iotimers="docs/design/06-io-and-timers.md"
+  local spec="docs/design/12-machine-spec.md"
+  local readme="README.md"
+  local agents="AGENTS.md"
+  local decisions="docs/decisions.md"
+  local ifaceNote='**A pinned connection exposes machine-awaitable pinned sends.**'
+  local asyncNote='**Pinned send through the op route.**'
+  local connResult='The result is typed directly on `LeanIn.Net.Error`:'
+  local connSettle='Settlement is single and committed on the connection owner lane through the connection owner-stop registration'
+  local pinningNote='**The machine-awaitable pinned sends are `PinnedConn.sendAsync` and `PinnedConn.sendAllAsync`.**'
+  local ioTimersNote="$pinningNote"
+  local specStatus='**Machine-awaitable pinned send status.**'
+  local specS2='**Owner-origin commit fast-path deferral (S2).**'
+  local s2Constraints='post-R228 stop-versus-commit, owner-affinity, accepted-prefix/remaining-suffix, in-flight buffer lifetime, no-resend and readiness-versus-completion conditions left to the #185/#188 scope'
+  local s2Measurement='downstream writer-bridge and h2-serve-4 paired measurement belongs to sc-http-lean #123/#232, and this repository makes no local timing claim'
+  local sendAsyncSig='PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit'
+  local sendAllAsyncSig='PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit'
+  case "$1" in
+    ctlIfaceRecvAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    ctlIfaceRecvWithRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    ctlIfaceSendRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |' ;;
+    ctlIfaceSendAllRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |' ;;
+    ctlAsyncControlledHeading) ma17_bit "$async" '**Controlled pinned receive through the op route.**' ;;
+    ctlAsyncPlainHeading) ma17_bit "$async" '**Plain pinned receive through the op route.**' ;;
+    ctlAsyncPinnedBody) ma17_bit "$async" '**Pinned-body machines.**' ;;
+    ctlSpecOpRouteRow) ma17_bit "$spec" '| Op-route await |' ;;
+    ctlSpecControlledRow) ma17_bit "$spec" '| Controlled pinned receive (`PinnedConn.recvWith?`) |' ;;
+    ctlSpecPlainRow) ma17_bit "$spec" '| Plain pinned receive (`PinnedConn.recvAsync`) |' ;;
+    ctlSpecChannelMatrixExclusion) ma17_bit "$spec" '| Raw IO step throws | **documented exclusion retained (not covered)**' ;;
+    ctlPinnedIntro) ma17_bit "$conn" 'A downstream Lean server engine hands `Runtime.serveGroupCarriers`' ;;
+    ctlDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
+    ctlDesign06ControlledReceive) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
+    ctlDecisionsD39) ma17_bit "$decisions" '### D39 —' ;;
+    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D39 is this register's last entry" ;;
+    ifaceSendAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    ifaceSendAllAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    ifaceSendNoteHeading) ma17_bit "$iface" "$ifaceNote" ;;
+    ifaceSendAsyncSig) ma17_in_note_bit "$iface" "$ifaceNote" "$sendAsyncSig" ;;
+    ifaceSendAllAsyncSig) ma17_in_note_bit "$iface" "$ifaceNote" "$sendAllAsyncSig" ;;
+    ifaceNoClock) ma17_in_note_bit "$iface" "$ifaceNote" 'They take no `Clock`, no deadline, no timer, no controls and no per-call stop handle.' ;;
+    ifaceFullWrite) ma17_in_note_bit "$iface" "$ifaceNote" 'Success is `.ok ()` only when every byte or every chunk was written in array order, with no short-write count in success' ;;
+    ifaceEmptyNoop) ma17_in_note_bit "$iface" "$ifaceNote" 'an empty `ByteArray` or empty chunks array settles `.ok ()` once on the calling owner-lane step as an explicit no-op after the connection owner check, without a socket submission or stop registration' ;;
+    ifaceTypedIo) ma17_in_note_bit "$iface" "$ifaceNote" '`.error (.io ...)` for a raw write or loop failure (including registration-ticket exhaustion, a refused submission, or an absent or foreign-lane refusal before any socket writes)' ;;
+    ifaceTypedClosedOwnerStop) ma17_in_note_bit "$iface" "$ifaceNote" '`.error .closed` for the owner-stop settlement — the owner executor stopped, the owner stop registration was refused before submission, or the registered closed settlement was published' ;;
+    ifaceExplicitCloseIo) ma17_in_note_bit "$iface" "$ifaceNote" 'An explicit `PinnedConn.close` on a live owner executor closes the handle, so a following send submits against the closed handle and reports `.error (.io detail)` with non-empty carrier detail rather than `.closed`.' ;;
+    ifaceTypedCancelled) ma17_in_note_bit "$iface" "$ifaceNote" '`.error .cancelled` for operation-context cancellation through `Task.Task.cancel`/`Runtime.Leaf.cancel`, whose pre-settlement drain runs the operation' ;;
+    ifaceNoDeadlineBusy) ma17_in_note_bit "$iface" "$ifaceNote" 'no `.deadline` or `.busy` is produced' ;;
+    ifaceOwnerLane) ma17_in_note_bit "$iface" "$ifaceNote" 'commits one first-wins settlement through the connection owner-stop registration onto the connection owner lane, so the first resumed caller or continuation runs there' ;;
+    ifaceRouteLoweringAbort) ma17_in_note_bit "$iface" "$ifaceNote" 'A compiled pinned-body await lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change; the compiled pinned-body `PinnedConnRoute.awaitOp` closed abort (MA8, MA10, MA11) is preserved unchanged.' ;;
+    ifaceOrderNoCoalesce) ma17_in_note_bit "$iface" "$ifaceNote" 'Each call is one write submission in program order: no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
+    ifaceExistingUnchanged) ma17_in_note_bit "$iface" "$ifaceNote" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
+    ifaceWithdrawalLimit) ma17_in_note_bit "$iface" "$ifaceNote" '**Withdrawal limit:** an accepted native libuv write request cannot be recalled; withdrawal removes this operation' ;;
+    ifaceS2Deferral) ma17_in_note_bit "$iface" "$ifaceNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
+    ifaceS2Constraints) ma17_in_note_bit "$iface" "$ifaceNote" "$s2Constraints" ;;
+    ifaceS2Measurement) ma17_in_note_bit "$iface" "$ifaceNote" "$s2Measurement" ;;
+    ifaceContractCitation) ma17_in_note_bit "$iface" "$ifaceNote" '(MA14–MA17)' ;;
+    asyncSendHeading) ma17_bit "$async" "$asyncNote" ;;
+    asyncSendAsyncSig) ma17_in_note_bit "$async" "$asyncNote" "$sendAsyncSig" ;;
+    asyncSendAllAsyncSig) ma17_in_note_bit "$async" "$asyncNote" "$sendAllAsyncSig" ;;
+    asyncRouteLowering) ma17_in_note_bit "$async" "$asyncNote" 'lower through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    asyncNoClock) ma17_in_note_bit "$async" "$asyncNote" 'They take no `Clock`, no deadline, no timer, no controls and no per-call stop handle.' ;;
+    asyncFullWriteEmpty) ma17_in_note_bit "$async" "$asyncNote" '`.ok ()` means every byte or every chunk was written in array order with no short-write count; an empty `ByteArray` or empty chunks array settles `.ok ()` once on the owner lane as an explicit no-op after the owner-lane check without a socket submission or stop registration' ;;
+    asyncTypedIo) ma17_in_note_bit "$async" "$asyncNote" '`.error (.io ...)` for a raw write or loop failure, registration-ticket exhaustion, a refused submission, or an absent or foreign-lane refusal before any socket writes' ;;
+    asyncTypedClosedOwnerStop) ma17_in_note_bit "$async" "$asyncNote" '`.error .closed` for the owner-stop settlement (the owner executor stopped, the owner stop registration was refused before submission, or the registered closed settlement was published)' ;;
+    asyncExplicitCloseIo) ma17_in_note_bit "$async" "$asyncNote" 'An explicit `PinnedConn.close` on a live owner executor yields `.error (.io detail)` with non-empty carrier detail on a later send, not `.closed`.' ;;
+    asyncTypedCancelled) ma17_in_note_bit "$async" "$asyncNote" '`.error .cancelled` for operation-context cancellation through `Task.Task.cancel`/`Runtime.Leaf.cancel`, whose pre-settlement drain runs the operation' ;;
+    asyncNoDeadlineBusy) ma17_in_note_bit "$async" "$asyncNote" '`.deadline` and `.busy` are not produced' ;;
+    asyncOwnerLane) ma17_in_note_bit "$async" "$asyncNote" 'Owner-lane delivery holds: the connection owner-stop registration commits the single settlement item onto the connection owner lane' ;;
+    asyncRouteAbort) ma17_in_note_bit "$async" "$asyncNote" 'a compiled pinned-body `route.awaitOp` stop preserves its existing closed abort (MA8, MA10, MA11)' ;;
+    asyncOrderNoCoalesce) ma17_in_note_bit "$async" "$asyncNote" 'Each call is one write submission in program order with no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
+    asyncExistingUnchanged) ma17_in_note_bit "$async" "$asyncNote" 'Existing pinned `PinnedConn.send`/`sendAll` keep their signatures and behavior unchanged.' ;;
+    asyncWithdrawalLimit) ma17_in_note_bit "$async" "$asyncNote" '**Withdrawal limit:** a native libuv write request already accepted by a loop cannot be recalled; withdrawal removes this operation' ;;
+    asyncS2Deferral) ma17_in_note_bit "$async" "$asyncNote" '**S2 deferral:** the owner-origin commit fast path is not implemented;' ;;
+    asyncS2Constraints) ma17_in_note_bit "$async" "$asyncNote" "$s2Constraints" ;;
+    asyncS2Measurement) ma17_in_note_bit "$async" "$asyncNote" 'downstream writer-bridge and h2-serve-4 paired measurement is owned by sc-http-lean #123/#232 and this repository makes no local timing claim' ;;
+    connSendSectionHeading) ma17_bit "$conn" '## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)' ;;
+    connSendAsyncSig) ma17_bit "$conn" "$sendAsyncSig" ;;
+    connSendAllAsyncSig) ma17_bit "$conn" "$sendAllAsyncSig" ;;
+    connNoClock) ma17_in_note_bit "$conn" 'Their declarations and contract are in `LeanIn/Runtime/Net.lean`' 'They take no `Clock`, no deadline, no timer, no controls and no per-call stop handle.' ;;
+    connFullWrite) ma17_in_note_bit "$conn" "$connResult" '`.ok ()` means every byte or every chunk was written in array order, with no short-write count in success.' ;;
+    connEmptyNoop) ma17_in_note_bit "$conn" "$connResult" 'An empty `ByteArray` (`data.size = 0`) or empty chunks array (`chunks.size = 0`) settles `.ok ()` once on the calling owner-lane step as an explicit no-op after the connection owner-lane check, without a socket submission or stop registration' ;;
+    connTypedClosedOwnerStop) ma17_in_note_bit "$conn" "$connResult" '`.error .closed` is the owner-stop settlement — the owner executor stopped, the owner stop registration was refused before submission, or the registered closed settlement was published' ;;
+    connExplicitCloseIo) ma17_in_note_bit "$conn" "$connResult" 'an explicit `PinnedConn.close` on a live owner executor closes the handle, so a following send submits against that closed handle and reports `.error (.io detail)` with non-empty carrier detail rather than `.closed`' ;;
+    connNoDeadlineBusy) ma17_in_note_bit "$conn" "$connResult" '`.deadline` and `.busy` are not produced' ;;
+    connOwnerLane) ma17_in_note_bit "$conn" "$connSettle" 'so the first resumed caller or continuation runs there' ;;
+    connWithdrawalLimit) ma17_in_note_bit "$conn" "$connSettle" '**Limit:** withdrawing this operation' ;;
+    connOrderNoCoalesce) ma17_in_note_bit "$conn" "$connSettle" 'Each call is one write submission in program order with no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
+    connExistingUnchanged) ma17_in_note_bit "$conn" "$connSettle" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
+    connS2Heading) ma17_bit "$conn" '**S2 deferral.**' ;;
+    connS2Deferred) ma17_in_note_bit "$conn" '**S2 deferral.**' 'The owner-origin commit fast path is deferred:' ;;
+    connS2Constraints) ma17_in_note_bit "$conn" '**S2 deferral.**' "$s2Constraints" ;;
+    connS2Measurement) ma17_in_note_bit "$conn" '**S2 deferral.**' "$s2Measurement" ;;
+    connLimitsBullet) ma17_in_note_bit "$conn" '- `PinnedConn.sendAsync`' 'write every byte or chunk in program order with no hidden coalescing, reordering, retry or resend' ;;
+    connLimitsOwnerStopClosed) ma17_in_note_bit "$conn" '- `PinnedConn.sendAsync`' 'Their owner-stop settlement is `.error .closed`, while an explicit `PinnedConn.close` on a live owner executor reports `.error (.io detail)`' ;;
+    connIntroSend) ma17_bit "$conn" 'that a machine-awaitable send writes every byte or chunk in order and settles an empty payload as an explicit no-op' ;;
+    pinningSendHeading) ma17_bit "$pinning" "$pinningNote" ;;
+    pinningRouteLowering) ma17_in_note_bit "$pinning" "$pinningNote" 'lowered through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    pinningOwnerStopClosed) ma17_in_note_bit "$pinning" "$pinningNote" '`.error .closed` is the owner-stop settlement (owner executor stopped, stop registration refused or registered closed settlement published)' ;;
+    pinningExplicitCloseIo) ma17_in_note_bit "$pinning" "$pinningNote" 'an explicit `PinnedConn.close` on a live owner reports `.error (.io detail)` with non-empty carrier detail rather than `.closed`' ;;
+    pinningOwnerLane) ma17_in_note_bit "$pinning" "$pinningNote" 'commits the single first-wins settlement on the connection owner lane' ;;
+    pinningOrderNoCoalesce) ma17_in_note_bit "$pinning" "$pinningNote" 'one write submission in program order with no hidden coalescing, reordering, retry or resend' ;;
+    pinningWithdrawal) ma17_in_note_bit "$pinning" "$pinningNote" 'Withdrawing the Lean registration makes completion inert, but an accepted native libuv write request cannot be recalled' ;;
+    pinningS2) ma17_in_note_bit "$pinning" "$pinningNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
+    pinningS2Constraints) ma17_in_note_bit "$pinning" "$pinningNote" "$s2Constraints" ;;
+    pinningS2Measurement) ma17_in_note_bit "$pinning" "$pinningNote" "$s2Measurement" ;;
+    ioTimersSendHeading) ma17_bit "$iotimers" "$ioTimersNote" ;;
+    ioTimersRouteLowering) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'lowered in a `PinnedConn`-carried compiled machine through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    ioTimersEmptyNoop) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'an empty `ByteArray` or empty chunks array settles `.ok ()` once on the calling owner-lane step as an explicit no-op after the connection owner-lane check without a socket submission' ;;
+    ioTimersOwnerLane) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'Settlement is single and committed on the connection owner lane through the connection owner-stop registration' ;;
+    ioTimersWithdrawal) ma17_in_note_bit "$iotimers" "$ioTimersNote" '**Withdrawal limit:** a native libuv write request already accepted by a loop cannot be recalled' ;;
+    ioTimersS2) ma17_in_note_bit "$iotimers" "$ioTimersNote" 'The owner-origin commit fast path (S2) is deferred:' ;;
+    ioTimersS2Constraints) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$s2Constraints" ;;
+    ioTimersS2Measurement) ma17_in_note_bit "$iotimers" "$ioTimersNote" "$s2Measurement" ;;
+    specSendAsyncRow) ma17_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' ;;
+    specSendAsyncRowStructure) ma17_spec_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' ;;
+    specSendAllAsyncRow) ma17_bit "$spec" '| Vectored pinned send (`PinnedConn.sendAllAsync`) |' ;;
+    specSendAllAsyncRowStructure) ma17_spec_row_bit "$spec" '| Vectored pinned send (`PinnedConn.sendAllAsync`) |' ;;
+    specSendAsyncRowRoute) ma17_in_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' 'lowers through `(PinnedConn.route c).awaitOp` with no compiler or classifier change' ;;
+    specSendAsyncRowOwnerLane) ma17_in_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' 'runs on the connection owner lane via the owner-stop commit' ;;
+    specSendAsyncRowExplicitCloseIo) ma17_in_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' 'an explicit `PinnedConn.close` on a live owner yields `.error (.io detail)` with non-empty carrier detail' ;;
+    specSendAsyncRowLimit) ma17_in_row_bit "$spec" '| Plain pinned send (`PinnedConn.sendAsync`) |' 'Limit: an accepted native libuv write request cannot be recalled; withdrawal removes this operation' ;;
+    specSendAllAsyncRowOrder) ma17_in_row_bit "$spec" '| Vectored pinned send (`PinnedConn.sendAllAsync`) |' 'every chunk was written in array order as one submission with no short-write count in success' ;;
+    specSendAllAsyncRowLimit) ma17_in_row_bit "$spec" '| Vectored pinned send (`PinnedConn.sendAllAsync`) |' 'shim owns a copy of the chunks and a peer may still receive bytes submitted before close or cancellation' ;;
+    specSendStatusHeading) ma17_bit "$spec" "$specStatus" ;;
+    specStatusNoNewForm) ma17_in_note_bit "$spec" "$specStatus" 'add no channel or compiler form' ;;
+    specStatusLoweringUnchanged) ma17_in_note_bit "$spec" "$specStatus" 'with the pinned-body `route.awaitOp` lowering unchanged and no compiler or classifier change' ;;
+    specStatusNoClock) ma17_in_note_bit "$spec" "$specStatus" 'They take no `Clock`, no deadline, no timer, no controls and no per-call stop handle.' ;;
+    specStatusFullEmpty) ma17_in_note_bit "$spec" "$specStatus" '`.ok ()` is a full write with every byte or chunk written in array order and no short-write count in success; an empty `ByteArray` or empty chunks array settles `.ok ()` once on the owner lane as an explicit no-op after the owner-lane check without a socket submission or stop registration' ;;
+    specStatusExplicitCloseIo) ma17_in_note_bit "$spec" "$specStatus" 'an explicit `PinnedConn.close` on a live owner executor yields `.error (.io detail)` with non-empty carrier detail' ;;
+    specStatusOwnerStop) ma17_in_note_bit "$spec" "$specStatus" '`.error .closed` is the owner-stop settlement (owner executor stopped, stop registration refused or registered closed settlement published)' ;;
+    specStatusCancelled) ma17_in_note_bit "$spec" "$specStatus" '`.error .cancelled` is operation-context cancellation through `Task.Task.cancel`/`Runtime.Leaf.cancel`' ;;
+    specStatusOrderNoCoalesce) ma17_in_note_bit "$spec" "$specStatus" 'Each call is one write submission in program order with no hidden coalescing, reordering, retry or resend; callers coalesce explicitly with `sendAllAsync`.' ;;
+    specStatusOwnerLane) ma17_in_note_bit "$spec" "$specStatus" 'Owner-lane delivery commits the single first-wins settlement through the connection owner-stop registration' ;;
+    specStatusWithdrawal) ma17_in_note_bit "$spec" "$specStatus" 'Limit: an accepted native libuv write request cannot be recalled' ;;
+    specStatusRouteAbort) ma17_in_note_bit "$spec" "$specStatus" 'a compiled pinned-body `route.awaitOp` closed abort (MA8, MA10, MA11) is preserved' ;;
+    specStatusExistingUnchanged) ma17_in_note_bit "$spec" "$specStatus" 'Existing pinned `PinnedConn.send`/`sendAll` keep their `Pinned Unit` signatures, `IO.Error` channel and behavior unchanged.' ;;
+    specS2Heading) ma17_bit "$spec" "$specS2" ;;
+    specS2Constraints) ma17_in_note_bit "$spec" "$specS2" 'post-R228 stop-versus-commit arbitration, owner-affinity, accepted-prefix/remaining-suffix across short writes, in-flight buffer lifetime after a losing select arm, no-resend from a refused resume and readiness-versus-completion in machine effects' ;;
+    specS2Scope) ma17_in_note_bit "$spec" "$specS2" 'D39 supplies no socket refinement proof, and these conditions remain with the #185/#188 scope decision' ;;
+    specS2Measurement) ma17_in_note_bit "$spec" "$specS2" 'Downstream writer-bridge and h2-serve-4 paired measurement is owned by sc-http-lean #123/#232, while this repository provides the API, local behavior contracts and regression evidence and makes no local timing claim.' ;;
+    readmeContractRange) ma17_bit "$readme" '(MA1–MA17)' ;;
+    readmeContractSend) ma17_bit "$readme" 'machine-awaitable pinned sends' ;;
+    readmeDocIndexSend) ma17_bit "$readme" 'the controlled and plain machine-awaitable receives and the machine-awaitable pinned sends' ;;
+    agentsRange) ma17_bit "$agents" '(also MA2–MA17)' ;;
+    agentsSend) ma17_bit "$agents" 'machine-awaitable pinned sends' ;;
+    agentsMa17) ma17_bit "$agents" 'MA17' ;;
+    agentsDocsDetector) ma17_bit "$agents" 'documentation and awaitability detector' ;;
+    retainedIfaceStreamNote) ma17_bit "$iface" '**A pinned connection exposes a stream record that generic readers compose over.**' ;;
+    retainedIfaceControlledNote) ma17_bit "$iface" '**A pinned connection exposes a controlled machine-awaitable receive.**' ;;
+    retainedIfacePlainNote) ma17_bit "$iface" '**A pinned connection exposes a plain machine-awaitable receive.**' ;;
+    retainedIfaceRecvWithRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvWith?` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    retainedIfaceRecvAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.recvAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
+    retainedIfaceSendRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.send` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |' ;;
+    retainedIfaceSendAllRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAll` | pinned | Pinned monad; not machine-awaitable (no Awaitable instance). |' ;;
+    retainedIfaceRefusalTable) ma17_bit "$iface" '82 concrete rows over MT01–MT48' ;;
+    retainedAsyncControlledHeading) ma17_bit "$async" '**Controlled pinned receive through the op route.**' ;;
+    retainedAsyncPlainHeading) ma17_bit "$async" '**Plain pinned receive through the op route.**' ;;
+    retainedAsyncPinnedBody) ma17_bit "$async" '**Pinned-body machines.**' ;;
+    retainedAsyncPinnedOnly) ma17_bit "$async" 'its lowering is pinned-only' ;;
+    retainedSpecOpRouteRow) ma17_bit "$spec" '| Op-route await |' ;;
+    retainedSpecControlledRow) ma17_bit "$spec" '| Controlled pinned receive (`PinnedConn.recvWith?`) |' ;;
+    retainedSpecPlainRow) ma17_bit "$spec" '| Plain pinned receive (`PinnedConn.recvAsync`) |' ;;
+    retainedSpecControlledStatus) ma17_bit "$spec" '**Controlled pinned receive machine-op status.**' ;;
+    retainedSpecPlainStatus) ma17_bit "$spec" '**Plain pinned receive machine-op status.**' ;;
+    retainedSpecChannelMatrix) ma17_bit "$spec" '**Channel matrix — status of the seven cases.**' ;;
+    retainedSpecChannelMatrixExclusion) ma17_bit "$spec" '| Raw IO step throws | **documented exclusion retained (not covered)**' ;;
+    retainedConnControlledSection) ma17_bit "$conn" '## The controlled, machine-awaitable receive (PinnedConn.recvWith?)' ;;
+    retainedConnPlainSection) ma17_bit "$conn" '## The plain, machine-awaitable receive (PinnedConn.recvAsync)' ;;
+    retainedDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
+    retainedDesign06Controlled) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
+    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D39 is this register's last entry" ;;
+    done) printf 1 ;;
+    *) printf 0 ;;
+  esac
+}
+
+ma17_detect() {
+  local key out="record:ma17"
+  for key in "${ma17_keys[@]}"; do
+    out="$out|$key=$(ma17_value "$key")"
+  done
+  printf '%s\n' "$out"
+}
+
+load_ma17_record() {
+  local tokens=() i key tok
+  IFS='|' read -r -a tokens <<<"$record"
+  [ "${tokens[0]:-}" = "record:ma17" ] ||
+    setup_error "MA17 record does not begin with record:ma17" "record=[$record]"
+  [ "${#tokens[@]}" -eq "$((1 + ${#ma17_keys[@]}))" ] ||
+    setup_error "MA17 record has ${#tokens[@]} members, expected $((1 + ${#ma17_keys[@]}))" "record=[$record]"
+  for i in "${!ma17_keys[@]}"; do
+    key="${ma17_keys[$i]}"
+    tok="${tokens[$((i + 1))]}"
+    case "$tok" in
+      "$key=0" | "$key=1") ;;
+      *) setup_error "MA17 record member $((i + 1)) is not a $key field carrying 0 or 1" "record=[$record]" ;;
+    esac
+  done
+}
+
+ma17_assert() { # <key> <want> <what>
+  local key="$1" want="$2" what="$3" got
+  got="$(field "$record" "$key")"
+  [ "$got" = "$want" ] ||
+    assertion_failed "$what (field $key=$got, want $want)" "record=[$record]"
+}
+
+run_ma17() {
+  local f
+  for f in docs/interface.md docs/async-guide.md docs/pinned-conn.md \
+    docs/design/04-pinning.md docs/design/06-io-and-timers.md \
+    docs/design/12-machine-spec.md README.md AGENTS.md docs/decisions.md; do
+    [ -f "$f" ] || setup_error "$f is absent"
+  done
+  record="$(ma17_detect)" || setup_error "MA17 detector did not produce a record"
+  load_ma17_record
+
+  # Pass 1: same-detector affirmative controls over existing anchors.
+  ma17_assert ctlIfaceRecvAsyncRow 1 "docs/interface.md does not contain the existing exact PinnedConn.recvAsync machine-op row"
+  ma17_assert ctlIfaceRecvWithRow 1 "docs/interface.md does not contain the existing exact PinnedConn.recvWith? machine-op row"
+  ma17_assert ctlIfaceSendRow 1 "docs/interface.md does not contain the existing exact PinnedConn.send pinned row"
+  ma17_assert ctlIfaceSendAllRow 1 "docs/interface.md does not contain the existing exact PinnedConn.sendAll pinned row"
+  ma17_assert ctlAsyncControlledHeading 1 "docs/async-guide.md does not contain the existing controlled pinned receive note"
+  ma17_assert ctlAsyncPlainHeading 1 "docs/async-guide.md does not contain the existing plain pinned receive note"
+  ma17_assert ctlAsyncPinnedBody 1 "docs/async-guide.md does not contain the existing pinned-body machines note"
+  ma17_assert ctlSpecOpRouteRow 1 "docs/design/12-machine-spec.md does not contain the existing | Op-route await | row"
+  ma17_assert ctlSpecControlledRow 1 "docs/design/12-machine-spec.md does not contain the existing controlled pinned receive row"
+  ma17_assert ctlSpecPlainRow 1 "docs/design/12-machine-spec.md does not contain the existing plain pinned receive row"
+  ma17_assert ctlSpecChannelMatrixExclusion 1 "docs/design/12-machine-spec.md does not contain the existing channel matrix raw-IO exclusion row"
+  ma17_assert ctlPinnedIntro 1 "docs/pinned-conn.md does not contain the existing accepted-connection intro anchor"
+  ma17_assert ctlDesign04StreamNote 1 "docs/design/04-pinning.md does not contain the existing pinned stream record note"
+  ma17_assert ctlDesign06ControlledReceive 1 "docs/design/06-io-and-timers.md does not contain the existing controlled pinned receive note"
+  ma17_assert ctlDecisionsD39 1 "docs/decisions.md does not contain the retained D39 heading"
+  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D39 last-entry sentence"
+
+  # Pass 2: required new rows, notes, claims and the S2 deferral.
+  ma17_assert ifaceSendAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAsync machine-op row"
+  ma17_assert ifaceSendAllAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAllAsync machine-op row"
+  ma17_assert ifaceSendNoteHeading 1 "docs/interface.md is missing the machine-awaitable pinned sends note heading"
+  ma17_assert ifaceSendAsyncSig 1 "docs/interface.md note does not record the sendAsync signature"
+  ma17_assert ifaceSendAllAsyncSig 1 "docs/interface.md note does not record the sendAllAsync signature"
+  ma17_assert ifaceNoClock 1 "docs/interface.md note does not record the absence of Clock, deadline, timer, controls and stop handle"
+  ma17_assert ifaceFullWrite 1 "docs/interface.md note does not record full-write semantics without a short-write count"
+  ma17_assert ifaceEmptyNoop 1 "docs/interface.md note does not record the empty payload explicit no-op after the owner check"
+  ma17_assert ifaceTypedIo 1 "docs/interface.md note does not record the typed .io outcomes and pre-submission lane refusal"
+  ma17_assert ifaceTypedClosedOwnerStop 1 "docs/interface.md note does not record the owner-stop .closed settlement"
+  ma17_assert ifaceExplicitCloseIo 1 "docs/interface.md note does not distinguish explicit PinnedConn.close on a live owner as .io detail"
+  ma17_assert ifaceTypedCancelled 1 "docs/interface.md note does not record the typed .cancelled cancellation outcome"
+  ma17_assert ifaceNoDeadlineBusy 1 "docs/interface.md note does not record that .deadline and .busy are not produced"
+  ma17_assert ifaceOwnerLane 1 "docs/interface.md note does not record owner-lane settlement delivery"
+  ma17_assert ifaceRouteLoweringAbort 1 "docs/interface.md note does not record route.awaitOp lowering and preserved closed abort"
+  ma17_assert ifaceOrderNoCoalesce 1 "docs/interface.md note does not record program order and no hidden coalescing or retry"
+  ma17_assert ifaceExistingUnchanged 1 "docs/interface.md note does not record unchanged existing send/sendAll"
+  ma17_assert ifaceWithdrawalLimit 1 "docs/interface.md note does not record the withdrawal and native-write limit"
+  ma17_assert ifaceS2Deferral 1 "docs/interface.md note does not record the S2 fast-path deferral"
+  ma17_assert ifaceS2Constraints 1 "docs/interface.md note does not record the post-R228 constraints and #185/#188 scope"
+  ma17_assert ifaceS2Measurement 1 "docs/interface.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert ifaceContractCitation 1 "docs/interface.md note does not cite MA14–MA17"
+  ma17_assert asyncSendHeading 1 "docs/async-guide.md is missing the Pinned send through the op route. note"
+  ma17_assert asyncSendAsyncSig 1 "docs/async-guide.md note does not record the sendAsync signature"
+  ma17_assert asyncSendAllAsyncSig 1 "docs/async-guide.md note does not record the sendAllAsync signature"
+  ma17_assert asyncRouteLowering 1 "docs/async-guide.md note does not record the route.awaitOp lowering with no compiler or classifier change"
+  ma17_assert asyncNoClock 1 "docs/async-guide.md note does not record the absence of Clock, deadline, timer, controls and stop handle"
+  ma17_assert asyncFullWriteEmpty 1 "docs/async-guide.md note does not record full-write, empty no-op and order semantics"
+  ma17_assert asyncTypedIo 1 "docs/async-guide.md note does not record the typed .io outcomes"
+  ma17_assert asyncTypedClosedOwnerStop 1 "docs/async-guide.md note does not record the owner-stop .closed outcome"
+  ma17_assert asyncExplicitCloseIo 1 "docs/async-guide.md note does not distinguish explicit PinnedConn.close on a live owner as .io"
+  ma17_assert asyncTypedCancelled 1 "docs/async-guide.md note does not record the typed .cancelled outcome"
+  ma17_assert asyncNoDeadlineBusy 1 "docs/async-guide.md note does not record that .deadline and .busy are not produced"
+  ma17_assert asyncOwnerLane 1 "docs/async-guide.md note does not record owner-lane settlement delivery"
+  ma17_assert asyncRouteAbort 1 "docs/async-guide.md note does not record the preserved compiled route closed abort"
+  ma17_assert asyncOrderNoCoalesce 1 "docs/async-guide.md note does not record order and no hidden coalescing or retry"
+  ma17_assert asyncExistingUnchanged 1 "docs/async-guide.md note does not record unchanged existing send/sendAll"
+  ma17_assert asyncWithdrawalLimit 1 "docs/async-guide.md note does not record the withdrawal and native-write limit"
+  ma17_assert asyncS2Deferral 1 "docs/async-guide.md note does not record the S2 deferral"
+  ma17_assert asyncS2Constraints 1 "docs/async-guide.md note does not record the post-R228 constraints and #185/#188 scope"
+  ma17_assert asyncS2Measurement 1 "docs/async-guide.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert connSendSectionHeading 1 "docs/pinned-conn.md is missing the machine-awaitable pinned sends section"
+  ma17_assert connSendAsyncSig 1 "docs/pinned-conn.md section does not record the sendAsync signature"
+  ma17_assert connSendAllAsyncSig 1 "docs/pinned-conn.md section does not record the sendAllAsync signature"
+  ma17_assert connNoClock 1 "docs/pinned-conn.md section does not record the absence of Clock, deadline, timer, controls and stop handle"
+  ma17_assert connFullWrite 1 "docs/pinned-conn.md section does not record full-write semantics"
+  ma17_assert connEmptyNoop 1 "docs/pinned-conn.md section does not record the empty payload explicit no-op"
+  ma17_assert connTypedClosedOwnerStop 1 "docs/pinned-conn.md section does not record the owner-stop .closed settlement"
+  ma17_assert connExplicitCloseIo 1 "docs/pinned-conn.md section does not distinguish explicit PinnedConn.close as .io detail"
+  ma17_assert connNoDeadlineBusy 1 "docs/pinned-conn.md section does not record that .deadline and .busy are not produced"
+  ma17_assert connOwnerLane 1 "docs/pinned-conn.md section does not record owner-lane settlement delivery"
+  ma17_assert connWithdrawalLimit 1 "docs/pinned-conn.md section does not record the withdrawal and native-write limit"
+  ma17_assert connOrderNoCoalesce 1 "docs/pinned-conn.md section does not record order and no hidden coalescing or retry"
+  ma17_assert connExistingUnchanged 1 "docs/pinned-conn.md section does not record unchanged existing send/sendAll"
+  ma17_assert connS2Heading 1 "docs/pinned-conn.md is missing the S2 deferral note"
+  ma17_assert connS2Deferred 1 "docs/pinned-conn.md does not record the S2 deferral"
+  ma17_assert connS2Constraints 1 "docs/pinned-conn.md does not record the post-R228 constraints and #185/#188 scope"
+  ma17_assert connS2Measurement 1 "docs/pinned-conn.md does not record downstream measurement ownership and no local timing claim"
+  ma17_assert connLimitsBullet 1 "docs/pinned-conn.md limits does not record the pinned send no-coalescing/order contract"
+  ma17_assert connLimitsOwnerStopClosed 1 "docs/pinned-conn.md limits does not record owner-stop .closed versus explicit close .io"
+  ma17_assert connIntroSend 1 "docs/pinned-conn.md intro does not record the machine-awaitable pinned send contract"
+  ma17_assert pinningSendHeading 1 "docs/design/04-pinning.md is missing the machine-awaitable pinned sends note"
+  ma17_assert pinningRouteLowering 1 "docs/design/04-pinning.md note does not record route.awaitOp lowering"
+  ma17_assert pinningOwnerStopClosed 1 "docs/design/04-pinning.md note does not record owner-stop .closed"
+  ma17_assert pinningExplicitCloseIo 1 "docs/design/04-pinning.md note does not record explicit close .io detail"
+  ma17_assert pinningOwnerLane 1 "docs/design/04-pinning.md note does not record owner-lane settlement"
+  ma17_assert pinningOrderNoCoalesce 1 "docs/design/04-pinning.md note does not record order and no coalescing or retry"
+  ma17_assert pinningWithdrawal 1 "docs/design/04-pinning.md note does not record the native-write withdrawal limit"
+  ma17_assert pinningS2 1 "docs/design/04-pinning.md note does not record the S2 deferral"
+  ma17_assert pinningS2Constraints 1 "docs/design/04-pinning.md note does not record the post-R228 constraints and #185/#188 scope"
+  ma17_assert pinningS2Measurement 1 "docs/design/04-pinning.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert ioTimersSendHeading 1 "docs/design/06-io-and-timers.md is missing the machine-awaitable pinned sends note"
+  ma17_assert ioTimersRouteLowering 1 "docs/design/06-io-and-timers.md note does not record route.awaitOp lowering"
+  ma17_assert ioTimersEmptyNoop 1 "docs/design/06-io-and-timers.md note does not record the empty payload explicit no-op"
+  ma17_assert ioTimersOwnerLane 1 "docs/design/06-io-and-timers.md note does not record owner-lane settlement"
+  ma17_assert ioTimersWithdrawal 1 "docs/design/06-io-and-timers.md note does not record the withdrawal and native-write limit"
+  ma17_assert ioTimersS2 1 "docs/design/06-io-and-timers.md note does not record the S2 deferral"
+  ma17_assert ioTimersS2Constraints 1 "docs/design/06-io-and-timers.md note does not record the post-R228 constraints and #185/#188 scope"
+  ma17_assert ioTimersS2Measurement 1 "docs/design/06-io-and-timers.md note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert specSendAsyncRow 1 "docs/design/12-machine-spec.md is missing the Plain pinned send (PinnedConn.sendAsync) row"
+  ma17_assert specSendAsyncRowStructure 1 "docs/design/12-machine-spec.md sendAsync row is not a structured six-column table row"
+  ma17_assert specSendAllAsyncRow 1 "docs/design/12-machine-spec.md is missing the Vectored pinned send (PinnedConn.sendAllAsync) row"
+  ma17_assert specSendAllAsyncRowStructure 1 "docs/design/12-machine-spec.md sendAllAsync row is not a structured six-column table row"
+  ma17_assert specSendAsyncRowRoute 1 "docs/design/12-machine-spec.md sendAsync row does not record route.awaitOp lowering"
+  ma17_assert specSendAsyncRowOwnerLane 1 "docs/design/12-machine-spec.md sendAsync row does not record owner-lane delivery"
+  ma17_assert specSendAsyncRowExplicitCloseIo 1 "docs/design/12-machine-spec.md sendAsync row does not record explicit close .io detail"
+  ma17_assert specSendAsyncRowLimit 1 "docs/design/12-machine-spec.md sendAsync row does not record the withdrawal limit"
+  ma17_assert specSendAllAsyncRowOrder 1 "docs/design/12-machine-spec.md sendAllAsync row does not record array-order full write"
+  ma17_assert specSendAllAsyncRowLimit 1 "docs/design/12-machine-spec.md sendAllAsync row does not record the chunk-copy native-write limit"
+  ma17_assert specSendStatusHeading 1 "docs/design/12-machine-spec.md is missing the Machine-awaitable pinned send status note"
+  ma17_assert specStatusNoNewForm 1 "docs/design/12-machine-spec.md status does not record that no channel or compiler form is added"
+  ma17_assert specStatusLoweringUnchanged 1 "docs/design/12-machine-spec.md status does not record the pinned-body route.awaitOp lowering unchanged"
+  ma17_assert specStatusNoClock 1 "docs/design/12-machine-spec.md status does not record the absence of Clock, deadline, timer, controls and stop handle"
+  ma17_assert specStatusFullEmpty 1 "docs/design/12-machine-spec.md status does not record full-write, empty no-op and order semantics"
+  ma17_assert specStatusExplicitCloseIo 1 "docs/design/12-machine-spec.md status does not record explicit close .io detail"
+  ma17_assert specStatusOwnerStop 1 "docs/design/12-machine-spec.md status does not record the owner-stop .closed settlement"
+  ma17_assert specStatusCancelled 1 "docs/design/12-machine-spec.md status does not record the typed .cancelled outcome"
+  ma17_assert specStatusOrderNoCoalesce 1 "docs/design/12-machine-spec.md status does not record order and no hidden coalescing or retry"
+  ma17_assert specStatusOwnerLane 1 "docs/design/12-machine-spec.md status does not record owner-lane single settlement"
+  ma17_assert specStatusWithdrawal 1 "docs/design/12-machine-spec.md status does not record the withdrawal and native-write limit"
+  ma17_assert specStatusRouteAbort 1 "docs/design/12-machine-spec.md status does not record the preserved compiled route closed abort"
+  ma17_assert specStatusExistingUnchanged 1 "docs/design/12-machine-spec.md status does not record unchanged existing send/sendAll"
+  ma17_assert specS2Heading 1 "docs/design/12-machine-spec.md is missing the S2 deferral note"
+  ma17_assert specS2Constraints 1 "docs/design/12-machine-spec.md S2 note does not record the post-R228 constraints"
+  ma17_assert specS2Scope 1 "docs/design/12-machine-spec.md S2 note does not record the #185/#188 scope and D39 limit"
+  ma17_assert specS2Measurement 1 "docs/design/12-machine-spec.md S2 note does not record downstream measurement ownership and no local timing claim"
+  ma17_assert readmeContractRange 1 "README.md contract command does not name MA1–MA17"
+  ma17_assert readmeContractSend 1 "README.md contract command does not name machine-awaitable pinned sends"
+  ma17_assert readmeDocIndexSend 1 "README.md pinned-conn index row does not name machine-awaitable pinned sends"
+  ma17_assert agentsRange 1 "AGENTS.md machine-await paragraph does not name MA2–MA17"
+  ma17_assert agentsSend 1 "AGENTS.md machine-await paragraph does not name machine-awaitable pinned sends"
+  ma17_assert agentsMa17 1 "AGENTS.md machine-await paragraph does not describe MA17"
+  ma17_assert agentsDocsDetector 1 "AGENTS.md machine-await paragraph does not describe the documentation and awaitability detector"
+
+  # Pass 3: retained anchors.
+  ma17_assert retainedIfaceStreamNote 1 "docs/interface.md lost the retained PinnedConn stream note"
+  ma17_assert retainedIfaceControlledNote 1 "docs/interface.md lost the retained controlled machine-awaitable receive note"
+  ma17_assert retainedIfacePlainNote 1 "docs/interface.md lost the retained plain machine-awaitable receive note"
+  ma17_assert retainedIfaceRecvWithRow 1 "docs/interface.md changed or lost the retained PinnedConn.recvWith? row"
+  ma17_assert retainedIfaceRecvAsyncRow 1 "docs/interface.md changed or lost the retained PinnedConn.recvAsync row"
+  ma17_assert retainedIfaceSendRow 1 "docs/interface.md changed or lost the retained PinnedConn.send pinned row"
+  ma17_assert retainedIfaceSendAllRow 1 "docs/interface.md changed or lost the retained PinnedConn.sendAll pinned row"
+  ma17_assert retainedIfaceRefusalTable 1 "docs/interface.md lost the retained 82-row refusal table statement"
+  ma17_assert retainedAsyncControlledHeading 1 "docs/async-guide.md lost the retained controlled pinned receive note"
+  ma17_assert retainedAsyncPlainHeading 1 "docs/async-guide.md lost the retained plain pinned receive note"
+  ma17_assert retainedAsyncPinnedBody 1 "docs/async-guide.md lost the retained pinned-body machines note"
+  ma17_assert retainedAsyncPinnedOnly 1 "docs/async-guide.md lost the retained pinned-only lowering text"
+  ma17_assert retainedSpecOpRouteRow 1 "docs/design/12-machine-spec.md lost the retained | Op-route await | row"
+  ma17_assert retainedSpecControlledRow 1 "docs/design/12-machine-spec.md lost the retained controlled pinned receive row"
+  ma17_assert retainedSpecPlainRow 1 "docs/design/12-machine-spec.md lost the retained plain pinned receive row"
+  ma17_assert retainedSpecControlledStatus 1 "docs/design/12-machine-spec.md lost the retained controlled pinned receive status note"
+  ma17_assert retainedSpecPlainStatus 1 "docs/design/12-machine-spec.md lost the retained plain pinned receive status note"
+  ma17_assert retainedSpecChannelMatrix 1 "docs/design/12-machine-spec.md lost the retained channel matrix heading"
+  ma17_assert retainedSpecChannelMatrixExclusion 1 "docs/design/12-machine-spec.md lost the retained raw IO step exclusion row"
+  ma17_assert retainedConnControlledSection 1 "docs/pinned-conn.md lost the retained controlled pinned receive section"
+  ma17_assert retainedConnPlainSection 1 "docs/pinned-conn.md lost the retained plain pinned receive section"
+  ma17_assert retainedDesign04StreamNote 1 "docs/design/04-pinning.md lost the retained pinned stream record note"
+  ma17_assert retainedDesign06Controlled 1 "docs/design/06-io-and-timers.md lost the retained controlled pinned receive note"
+  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D39 last-entry sentence"
+  ma17_assert done 1 "the MA17 detector record did not complete"
+  printf 'machine-await-contract|MA17|ok=1\n'
+}
+
+if [ "$scenario" = "MA17" ]; then
+  run_ma17
+  exit 0
+fi
 
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
@@ -134,6 +640,35 @@ import sys
 port = int(sys.argv[1])
 mode = sys.argv[2]
 
+if mode == "stall":
+    drain_path = sys.argv[3]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(60)
+    sock.connect(("127.0.0.1", port))
+    print("client|mode=stall|connected", flush=True)
+    sock.settimeout(None)
+    with open(drain_path, "r") as f:
+        f.read(1)
+    head = b""
+    total = 0
+    eof = 0
+    while True:
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            break
+        if not chunk:
+            eof = 1
+            break
+        if len(head) < 64:
+            head += chunk[:64 - len(head)]
+        total += len(chunk)
+    print("client|mode=stall|sentHex=|sentLen=0|replyHex=%s|replyLen=%d|eof=%d|drained=yes"
+          % (head.hex(), total, eof))
+    sock.close()
+    sys.exit(0)
+
 sock = socket.create_connection(("127.0.0.1", port), timeout=60)
 try:
     sock.settimeout(None)
@@ -164,7 +699,7 @@ import LeanIn.Runtime.Net
 LEAN
   case "$scenario" in
     MA1 | MA2) ;;
-    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13)
+    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13 | MA14 | MA15 | MA16)
       cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
 import LeanIn.Async
 import LeanIn.Async.Op
@@ -2129,6 +2664,660 @@ public def main (args : List String) : IO UInt32 :=
     IO.Process.exit 2
 LEAN
       ;;
+    MA14 | MA15 | MA16)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+private def bump (r : Rec) (k : String) (delta : Nat := 1) : IO Nat :=
+  r.m.atomically do
+    let lst ← get
+    let cur := match lst.find? (fun kv => kv.1 == k) with
+      | some (_, v) => (v.toNat?).getD 0
+      | none        => 0
+    let n := cur + delta
+    set ((k, toString n) :: lst.filter (fun kv => kv.1 != k))
+    return n
+
+private def readNatKey (r : Rec) (k : String) : IO Nat := do
+  let v ← r.finding k
+  pure ((v.toNat?).getD 0)
+
+private def netTag : LeanIn.Net.Error → String
+  | .closed     => "closed"
+  | .cancelled  => "cancelled"
+  | .deadline   => "deadline"
+  | .busy       => "busy"
+  | .connect _  => "connect"
+  | .dns _      => "dns"
+  | .io _       => "io"
+
+private def netDetail : LeanIn.Net.Error → String
+  | .io m      => m
+  | .connect m => m
+  | .dns m     => m
+  | _          => ""
+
+private def recordNet (rec : Rec) (pfx : String) (r : Except LeanIn.Net.Error Unit) : IO Unit := do
+  match r with
+  | .ok () =>
+      rec.put (pfx ++ "Class") "ok"
+      rec.put (pfx ++ "Kind") "none"
+      rec.put (pfx ++ "DetailLen") "0"
+  | .error e =>
+      rec.put (pfx ++ "Class") "error"
+      rec.put (pfx ++ "Kind") (netTag e)
+      rec.put (pfx ++ "DetailLen") (toString (netDetail e).toUTF8.size)
+
+private def bumpAction (r : Rec) (ownerKey : String) : IO Unit := do
+  let tid := toString (← tidNow)
+  let owner ← r.finding "ownerTid"
+  if tid == owner then
+    let _ ← bump r ownerKey 1
+    pure ()
+  else
+    let _ ← bump r "nonOwnerActionCount" 1
+    pure ()
+
+private def maAction (r : Rec) : IO Unit := do
+  r.put "resumeTid" (toString (← tidNow))
+  let _ ← bump r "resumeCount" 1
+  bumpAction r "ownerActionCount"
+
+private def printActorsArm (arm : String) (e : Ex) : IO Unit := do
+  let w0 ← actorTid e 0
+  let w1 ← actorTid e 1
+  let caller ← tidNow
+  say s!"ma|actors|arm={arm}|worker0Tid={w0}|worker1Tid={w1}|callerTid={caller}"
+
+private def ownerCtxWith (e : Ex) (cancel : LeanIn.Task.Cancel) : IO LeanIn.Task.Ctx := do
+  let shared := Runtime.sharedPush e
+  let ownerWake : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e n it
+  let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e 0)
+  pure (LeanIn.Task.Ctx.at cancel (fun _ it => shared it) shared ownerWake
+    (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 none (some cap)
+    (Runtime.ownerIdentities e))
+
+private def foreignCtxWith (e2 : Ex) (worker : Nat) (cancel : LeanIn.Task.Cancel) :
+    IO LeanIn.Task.Ctx := do
+  let shared2 := Runtime.sharedPush e2
+  let wake2 : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e2 n it
+  pure (LeanIn.Task.Ctx.at cancel (fun _ it => shared2 it) shared2 wake2
+    (Sched.Executor.ownerToken e2) ({} : LeanIn.Task.Local) worker none
+    (some (Sched.Executor.ownerStop e2 (Sched.Executor.workerId e2 worker)))
+    (Runtime.ownerIdentities e2))
+
+private def ownerFence (e : Ex) : IO Event := do
+  let ev ← Event.new
+  let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Event.signal ev)
+  match ← Sched.Executor.tryPushPinnedRaw e 0 item with
+  | .accepted => pure ev
+  | .refused => throw (IO.userError "MA14-MA16: owner-lane fence push was refused")
+
+private def parkHandler (e : Ex) (rec : Rec) (entered : Event)
+    (pcSlot : Std.Mutex (Option Runtime.PinnedConn))
+    (resumeSlot : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    rec.put "ownerTid" (toString (← actorTid e 0))
+    pcSlot.atomically do set (some pc : Option Runtime.PinnedConn)
+    resumeSlot.atomically do set (some (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit))
+    Event.signal entered)
+  pure ()
+
+private def takePc (pcSlot : Std.Mutex (Option Runtime.PinnedConn)) : IO Runtime.PinnedConn := do
+  let some pc ← pcSlot.atomically do pure (← get)
+    | throw (IO.userError "MA14-MA16: the connection slot was not recorded")
+  pure pc
+
+private def releaseHandler
+    (resumeSlot : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) : IO Unit := do
+  match ← resumeSlot.atomically do pure (← get) with
+  | some resume => resume (.value ())
+  | none => throw (IO.userError "MA14-MA16: the handler resume slot was not recorded")
+
+private def directCallback (rec : Rec) (pfx : String) (ev : Event)
+    (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit := do
+  rec.put (pfx ++ "ResumeTid") (toString (← tidNow))
+  let _ ← bump rec (pfx ++ "Count") 1
+  recordNet rec pfx r
+  Event.signal ev
+
+private def bigPayload : ByteArray :=
+  ByteArray.mk (Array.replicate (8 * 1024 * 1024) (0x5A : UInt8))
+
+private def bigChunks : Array ByteArray :=
+  let chunk : ByteArray := ByteArray.mk (Array.replicate (1024 * 1024) (0x5A : UInt8))
+  Array.replicate 16 chunk
+
+async def ma14Machine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec) : String := do
+  let r1 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-one\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "sendOne" r1)
+  let r2 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-two\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "sendTwo" r2)
+  let r3 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.sendAllAsync c #["ma14-a\n".toUTF8, "ma14-b\n".toUTF8, "ma14-c\n".toUTF8]))
+  (do
+    maAction rec
+    recordNet rec "sendAll" r3)
+  let r4 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c ByteArray.empty))
+  (do
+    maAction rec
+    recordNet rec "emptySend" r4)
+  let r5 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAllAsync c #[]))
+  (do
+    maAction rec
+    recordNet rec "emptyAll" r5)
+  let r6 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-after-empty\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "afterEmpty" r6)
+  let out : String := "ma14-compiled-value"
+  (do rec.put "bodyValue" out)
+  return out
+
+async def ma16StopMachine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (big : ByteArray) (nearSend : Event) : String := do
+  (do Event.signal nearSend)
+  let r : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c big))
+  let out : String := "ma16-stop-value"
+  (do
+    rec.put "bodyResumeTid" (toString (← tidNow))
+    let _ ← bump rec "bodyResumeCount" 1
+    recordNet rec "body" r)
+  return out
+
+private def runMA14Compiled : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("resumeTid", "none"), ("resumeCount", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("sendOneClass", "none"), ("sendOneKind", "none"), ("sendOneDetailLen", "0"),
+    ("sendTwoClass", "none"), ("sendTwoKind", "none"), ("sendTwoDetailLen", "0"),
+    ("sendAllClass", "none"), ("sendAllKind", "none"), ("sendAllDetailLen", "0"),
+    ("emptySendClass", "none"), ("emptySendKind", "none"), ("emptySendDetailLen", "0"),
+    ("emptyAllClass", "none"), ("emptyAllKind", "none"), ("emptyAllDetailLen", "0"),
+    ("afterEmptyClass", "none"), ("afterEmptyKind", "none"), ("afterEmptyDetailLen", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none")]
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => ma14Machine pc' (Runtime.sharedPush e) rec)
+    let _ ← ownerTry pc (do
+      match res with
+      | .error err =>
+          rec.put "error" (errorKind err)
+          rec.put "resultChannel" "thrown"
+          rec.put "errorMessage" (errorText err)
+      | .ok v =>
+          rec.put "error" "none"
+          rec.put "resultChannel" "ok"
+          rec.put "resultValue" v)
+    pure ()
+  let server ← startRoute e 2 "compiled" handler []
+  let _ ← IO.wait server
+  printActorsArm "compiled" e
+  let line ← rowLine rec "ma14|arm=compiled" [
+    "ownerTid", "resumeTid", "resumeCount", "ownerActionCount", "nonOwnerActionCount",
+    "sendOneClass", "sendOneKind", "sendOneDetailLen",
+    "sendTwoClass", "sendTwoKind", "sendTwoDetailLen",
+    "sendAllClass", "sendAllKind", "sendAllDetailLen",
+    "emptySendClass", "emptySendKind", "emptySendDetailLen",
+    "emptyAllClass", "emptyAllKind", "emptyAllDetailLen",
+    "afterEmptyClass", "afterEmptyKind", "afterEmptyDetailLen",
+    "resultChannel", "resultValue", "bodyValue", "error", "errorMessage", "closed"]
+  say line
+  pure ()
+
+private def runMA14Direct : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"),
+    ("directSendResumeTid", "none"), ("directSendCount", "0"),
+    ("directSendClass", "none"), ("directSendKind", "none"), ("directSendDetailLen", "0"),
+    ("directAllResumeTid", "none"), ("directAllCount", "0"),
+    ("directAllClass", "none"), ("directAllKind", "none"), ("directAllDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "direct" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneSend ← Event.new
+  let doneAll ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma14-direct-one\n".toUTF8).step
+    (directCallback rec "directSend" doneSend) ctx
+  (Runtime.PinnedConn.sendAllAsync pc
+      #["ma14-direct-a\n".toUTF8, "ma14-direct-b\n".toUTF8]).step
+    (directCallback rec "directAll" doneAll) ctx
+  let _ ← Event.wait doneSend
+  let _ ← Event.wait doneAll
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  printActorsArm "direct" e
+  let line ← rowLine rec "ma14|arm=direct" [
+    "ownerTid",
+    "directSendResumeTid", "directSendCount", "directSendClass", "directSendKind",
+    "directSendDetailLen", "directAllResumeTid", "directAllCount",
+    "directAllClass", "directAllKind", "directAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA14Control : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("controlTid", "none"), ("controlCount", "0")]
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do
+      rec.put "ownerTid" (← actorTid e 0)
+      rec.put "controlTid" (toString (← tidNow))
+      let _ ← bump rec "controlCount" 1)
+    let _ ← Runtime.PinnedConn.send pc "ma14-control-send\n".toUTF8
+    let _ ← Runtime.PinnedConn.sendAll pc
+      #["ma14-control-a\n".toUTF8, "ma14-control-b\n".toUTF8]
+    pure ()
+  let server ← startRoute e 2 "control" handler []
+  let _ ← IO.wait server
+  printActorsArm "control" e
+  let line ← rowLine rec "ma14|arm=control" ["ownerTid", "controlTid", "controlCount"]
+  say line
+  pure ()
+
+private def runMA14 : IO UInt32 := do
+  runMA14Compiled
+  runMA14Direct
+  runMA14Control
+  return 0
+
+private def runMA15Refuse : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"),
+    ("absentSendResumeTid", "none"), ("absentSendCount", "0"),
+    ("absentSendClass", "none"), ("absentSendKind", "none"), ("absentSendDetailLen", "0"),
+    ("absentAllResumeTid", "none"), ("absentAllCount", "0"),
+    ("absentAllClass", "none"), ("absentAllKind", "none"), ("absentAllDetailLen", "0"),
+    ("foreignSendResumeTid", "none"), ("foreignSendCount", "0"),
+    ("foreignSendClass", "none"), ("foreignSendKind", "none"), ("foreignSendDetailLen", "0"),
+    ("foreignAllResumeTid", "none"), ("foreignAllCount", "0"),
+    ("foreignAllClass", "none"), ("foreignAllKind", "none"), ("foreignAllDetailLen", "0"),
+    ("refuseControlResumeTid", "none"), ("refuseControlCount", "0"),
+    ("refuseControlClass", "none"), ("refuseControlKind", "none"),
+    ("refuseControlDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "refuse" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA := LeanIn.Task.Ctx.unbound tokenA (Runtime.sharedPush e)
+  let evAS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refused-absent\n".toUTF8).step
+    (directCallback rec "absentSend" evAS) ctxA
+  let _ ← Event.wait evAS
+  let evAA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-refused-absent-all\n".toUTF8]).step
+    (directCallback rec "absentAll" evAA) ctxA
+  let _ ← Event.wait evAA
+  let e2 ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let tokenF ← LeanIn.Task.Cancel.new
+  let ctxF ← foreignCtxWith e2 1 tokenF
+  let evFS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refused-foreign\n".toUTF8).step
+    (directCallback rec "foreignSend" evFS) ctxF
+  let _ ← Event.wait evFS
+  let evFA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-refused-foreign-all\n".toUTF8]).step
+    (directCallback rec "foreignAll" evFA) ctxF
+  let _ ← Event.wait evFA
+  let tokenL ← LeanIn.Task.Cancel.new
+  let ctxL ← ownerCtxWith e tokenL
+  let evLC ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refuse-control\n".toUTF8).step
+    (directCallback rec "refuseControl" evLC) ctxL
+  let _ ← Event.wait evLC
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  printActorsArm "refuse" e
+  let line ← rowLine rec "ma15|arm=refuse" [
+    "ownerTid",
+    "absentSendResumeTid", "absentSendCount", "absentSendClass", "absentSendKind",
+    "absentSendDetailLen", "absentAllResumeTid", "absentAllCount", "absentAllClass",
+    "absentAllKind", "absentAllDetailLen", "foreignSendResumeTid",
+    "foreignSendCount", "foreignSendClass", "foreignSendKind", "foreignSendDetailLen",
+    "foreignAllResumeTid", "foreignAllCount", "foreignAllClass", "foreignAllKind",
+    "foreignAllDetailLen", "refuseControlResumeTid", "refuseControlCount",
+    "refuseControlClass", "refuseControlKind", "refuseControlDetailLen"]
+  say line
+  pure ()
+
+private def runMA15Stopped : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("routeSettledCount", "0"),
+    ("stoppedSendResumeTid", "none"), ("stoppedSendCount", "0"),
+    ("stoppedSendClass", "none"), ("stoppedSendKind", "none"), ("stoppedSendDetailLen", "0"),
+    ("stoppedAllResumeTid", "none"), ("stoppedAllCount", "0"),
+    ("stoppedAllClass", "none"), ("stoppedAllKind", "none"), ("stoppedAllDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "stopped" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let tokenS ← LeanIn.Task.Cancel.new
+  let ctxS ← ownerCtxWith e tokenS
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA ← ownerCtxWith e tokenA
+  Sched.Executor.stop e
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  let evS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-stopped\n".toUTF8).step
+    (directCallback rec "stoppedSend" evS) ctxS
+  let _ ← Event.wait evS
+  let evA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-stopped-all\n".toUTF8]).step
+    (directCallback rec "stoppedAll" evA) ctxA
+  let _ ← Event.wait evA
+  printActorsArm "stopped" e
+  let line ← rowLine rec "ma15|arm=stopped" [
+    "ownerTid", "routeSettledCount",
+    "stoppedSendResumeTid", "stoppedSendCount", "stoppedSendClass",
+    "stoppedSendKind", "stoppedSendDetailLen", "stoppedAllResumeTid",
+    "stoppedAllCount", "stoppedAllClass", "stoppedAllKind", "stoppedAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA15Close : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("routeSettledCount", "0"),
+    ("afterCloseSendResumeTid", "none"), ("afterCloseSendCount", "0"),
+    ("afterCloseSendClass", "none"), ("afterCloseSendKind", "none"),
+    ("afterCloseSendDetailLen", "0"),
+    ("afterCloseAllResumeTid", "none"), ("afterCloseAllCount", "0"),
+    ("afterCloseAllClass", "none"), ("afterCloseAllKind", "none"),
+    ("afterCloseAllDetailLen", "0")]
+  let closedEv ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do
+      rec.put "ownerTid" (toString (← actorTid e 0))
+      pcSlot.atomically do set (some pc : Option Runtime.PinnedConn))
+    let _ ← Runtime.PinnedConn.close pc
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+      resumeSlot.atomically do
+        set (some (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit))
+      Event.signal closedEv)
+    pure ()
+  let server ← startRoute e 2 "close" handler []
+  let _ ← Event.wait closedEv
+  let pc ← takePc pcSlot
+  let tokenS ← LeanIn.Task.Cancel.new
+  let ctxS ← ownerCtxWith e tokenS
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA ← ownerCtxWith e tokenA
+  let evS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-after-close\n".toUTF8).step
+    (directCallback rec "afterCloseSend" evS) ctxS
+  let _ ← Event.wait evS
+  let evA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-after-close-all\n".toUTF8]).step
+    (directCallback rec "afterCloseAll" evA) ctxA
+  let _ ← Event.wait evA
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  printActorsArm "close" e
+  let line ← rowLine rec "ma15|arm=close" [
+    "ownerTid", "routeSettledCount",
+    "afterCloseSendResumeTid", "afterCloseSendCount", "afterCloseSendClass",
+    "afterCloseSendKind", "afterCloseSendDetailLen", "afterCloseAllResumeTid",
+    "afterCloseAllCount", "afterCloseAllClass", "afterCloseAllKind",
+    "afterCloseAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA15ParkedClose : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"), ("routeSettledCount", "0"),
+    ("closedResumeTid", "none"), ("closedCount", "0"),
+    ("closedClass", "none"), ("closedKind", "none"), ("closedDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "parkedclose"
+    (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  (Runtime.PinnedConn.sendAsync pc bigPayload).step
+    (directCallback rec "closed" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "closedCount"))
+  Sched.Executor.stop e
+  let _ ← Event.wait doneEv
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "closedCount"))
+  say "ma|drainparkedclose=ready"
+  printActorsArm "parkedclose" e
+  let line ← rowLine rec "ma15|arm=parkedclose" [
+    "ownerTid", "parkedBeforeStop", "routeSettledCount", "closedResumeTid",
+    "closedCount", "closedClass", "closedKind", "closedDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA15 : IO UInt32 := do
+  runMA15Refuse
+  runMA15Stopped
+  runMA15Close
+  runMA15ParkedClose
+  return 0
+
+private def runMA16CancelArm (arm : String) (useAll : Bool) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeCancel", "0"), ("routeSettledCount", "0"),
+    ("cancelResumeTid", "none"), ("cancelCount", "0"),
+    ("cancelClass", "none"), ("cancelKind", "none"), ("cancelDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 arm (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  if useAll then
+    (Runtime.PinnedConn.sendAllAsync pc bigChunks).step
+      (directCallback rec "cancel" doneEv) ctx
+  else
+    (Runtime.PinnedConn.sendAsync pc bigPayload).step
+      (directCallback rec "cancel" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeCancel" (toString (← readNatKey rec "cancelCount"))
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let task : LeanIn.Task.Task Unit := LeanIn.Task.Task.mk cell token
+  LeanIn.Task.Task.cancel task (Runtime.sharedPush e) ()
+  let _ ← Event.wait doneEv
+  say s!"ma|drain{arm}=ready"
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "cancelCount"))
+  printActorsArm arm e
+  let line ← rowLine rec s!"ma16|arm={arm}" [
+    "ownerTid", "parkedBeforeCancel", "routeSettledCount", "cancelResumeTid",
+    "cancelCount", "cancelClass", "cancelKind", "cancelDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA16CompiledStop : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"),
+    ("bodyResumeTid", "none"), ("bodyResumeCount", "0"),
+    ("bodyClass", "none"), ("bodyKind", "none"), ("bodyDetailLen", "0"),
+    ("abortTid", "none"), ("abortCount", "0"), ("abortReasonKind", "none"),
+    ("abortReasonMatchesClosed", "none"),
+    ("handlerClosedCount", "0"), ("handlerClosedKind", "none"),
+    ("routeSettledCount", "0"), ("resultChannel", "none"), ("resultValue", "none"),
+    ("routeOuterMatchesClosed", "none"),
+    ("bodyValue", "none"), ("error", "none"), ("errorMessage", ""), ("closed", "none")]
+  let nearSend ← Event.new
+  let parkedFence ← Event.new
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let route := Runtime.PinnedConn.route pc
+    let closedText := errorText route.closedError
+    let abortCb : LeanIn.Async.AbortDestination := fun reason => do
+      rec.put "abortTid" (toString (← tidNow))
+      rec.put "abortReasonKind" (errorKind reason)
+      rec.put "abortReasonMatchesClosed"
+        (if errorText reason == closedText then "yes" else "no")
+      let _ ← bump rec "abortCount" 1
+    let routeVal ← route.run
+      (fun pc' => ⟨fun k ctx =>
+        ma16StopMachine.runWithAbort pc' (Runtime.sharedPush e) rec bigPayload nearSend
+          ({ done := fun v => k (.ok v) ctx,
+             fail := fun err => k (.error err) ctx } :
+            LeanIn.Async.CompletionOf IO.Error String)
+          abortCb⟩)
+    let _ ← ownerTry pc (do
+      match routeVal with
+      | .ok v =>
+          rec.put "resultChannel" "ok"
+          rec.put "resultValue" v
+          rec.put "error" "none"
+          rec.put "closed" "none"
+      | .error err =>
+          rec.put "resultChannel" "error"
+          rec.put "error" (errorKind err)
+          rec.put "errorMessage" (errorText err)
+          rec.put "closed" "yes"
+          rec.put "routeOuterMatchesClosed"
+            (if errorText err == closedText then "yes" else "no")
+          rec.put "handlerClosedKind" (errorKind err)
+          let _ ← bump rec "handlerClosedCount" 1)
+    pure ()
+  let server ← startRoute e 2 "compiledStop" handler []
+  let _ ← Event.wait nearSend
+  let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Event.signal parkedFence)
+  let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+  let _ ← Event.wait parkedFence
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "bodyResumeCount"))
+  Sched.Executor.stop e
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  say "ma|draincompiledStop=ready"
+  printActorsArm "compiledStop" e
+  let line ← rowLine rec "ma16|arm=compiledStop" [
+    "ownerTid", "parkedBeforeStop",
+    "bodyResumeTid", "bodyResumeCount", "bodyClass", "bodyKind", "bodyDetailLen",
+    "abortTid", "abortCount", "abortReasonKind", "abortReasonMatchesClosed",
+    "handlerClosedCount", "handlerClosedKind", "routeSettledCount",
+    "resultChannel", "resultValue", "routeOuterMatchesClosed",
+    "bodyValue", "error", "errorMessage", "closed"]
+  say line
+  pure ()
+
+private def runMA16DirectClose : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"), ("routeSettledCount", "0"),
+    ("closedResumeTid", "none"), ("closedCount", "0"),
+    ("closedClass", "none"), ("closedKind", "none"), ("closedDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "directClose"
+    (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  (Runtime.PinnedConn.sendAsync pc bigPayload).step
+    (directCallback rec "closed" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "closedCount"))
+  Sched.Executor.stop e
+  let _ ← Event.wait doneEv
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "closedCount"))
+  say "ma|draindirectClose=ready"
+  printActorsArm "directClose" e
+  let line ← rowLine rec "ma16|arm=directClose" [
+    "ownerTid", "parkedBeforeStop", "routeSettledCount", "closedResumeTid",
+    "closedCount", "closedClass", "closedKind", "closedDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA16 : IO UInt32 := do
+  runMA16CancelArm "cancelSend" false
+  runMA16CancelArm "cancelAll" true
+  runMA16CompiledStop
+  runMA16DirectClose
+  return 0
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MA14" :: _ => runMA14
+  | "MA15" :: _ => runMA15
+  | "MA16" :: _ => runMA16
+  | _ =>
+      say "ma|usage=MA14|MA15|MA16"
+      return 2
+
+end MachineAwaitContract
+
+public def main (args : List String) : IO UInt32 :=
+  try
+    MachineAwaitContract.main args
+  catch err =>
+    IO.eprintln s!"machine-await-contract: setup failure: {err}"
+    IO.Process.exit 2
+LEAN
+      ;;
   esac
 }
 
@@ -2180,8 +3369,12 @@ client_run() {
 }
 
 start_client() {
-  local port="$1" mode="$2" out="$3"
-  timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" >"$out" 2>&1 &
+  local port="$1" mode="$2" out="$3" extra="${4:-}"
+  if [ -n "$extra" ]; then
+    timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" "$extra" >"$out" 2>&1 &
+  else
+    timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" >"$out" 2>&1 &
+  fi
   client_pids+=("$!")
 }
 
@@ -3980,6 +5173,525 @@ run_ma13() {
   check_ma13 "$log"
 }
 
+# hex_of <text> — the lowercase hex encoding of the text's bytes.
+hex_of() {
+  printf '%s' "$1" | od -An -tx1 | tr -d '[:space:]'
+}
+
+check_hold_client_hex() { # <file> <expected-text> <arm> <what>
+  local file="$1" expected="$2" arm="$3" what="$4" row want len
+  row="$(one_row "$file" '^client\|mode=hold\|' "the loopback client row for $arm $what")"
+  want="$(hex_of "$expected")"
+  len="$(printf '%s' "$expected" | wc -c | tr -d ' ')"
+  ma_expect "$row" replyHex "$want" "$arm $what peer bytes"
+  ma_expect "$row" replyLen "$len" "$arm $what peer length"
+  ma_expect "$row" eof 1 "$arm $what peer eof"
+}
+
+check_stall_client() { # <file> <arm>
+  local file="$1" arm="$2" row
+  row="$(one_row "$file" '^client\|mode=stall\|sentHex=' "the stalled loopback peer row for $arm")"
+  ma_expect "$row" drained yes "$arm stalled peer drain"
+}
+
+run_stall_arm() { # <log> <scenario> <tag>
+  local log="$1" name="$2" tag="$3" port cout fifo cpid wrc
+  port="$(ready_port "$log" "$tag")"
+  cout="$tmp/${name}-${tag}-client.log"
+  fifo="$tmp/${name}-${tag}-drain.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || setup_error "$name $tag: cannot create the stalled-peer drain fifo"
+  start_client "$port" stall "$cout" "$fifo"
+  cpid="${client_pids[${#client_pids[@]}-1]}"
+  wait_for_line "$log" "^ma\\|drain${tag}=ready\$" "$helper_pid"
+  wrc=$?
+  if [ "$wrc" -ne 0 ]; then
+    cleanup_helper
+    if [ "$wrc" -eq 2 ]; then
+      setup_error "$name $tag: the caller did not reach the drain point" "$(tail -n 20 "$log")"
+    fi
+    setup_error "$name $tag: the caller exited before reaching the drain point" "$(tail -n 20 "$log")"
+  fi
+  exec 3<>"$fifo" || setup_error "$name $tag: cannot open the stalled-peer drain fifo"
+  printf 'd' >&3 || setup_error "$name $tag: cannot release the stalled peer"
+  exec 3>&-
+  exec 3<&-
+  wait_client "$cpid" "$cout"
+  check_stall_client "$cout" "$name-$tag"
+}
+
+# ma14_core <record> <arm> <actors> — MA14's own relational assertions.
+ma14_core() {
+  local line="$1" arm="$2" actors="$3" w0 p detail body_value
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    compiled)
+      require_nat "$line" "MA14 compiled record" resumeCount ownerActionCount nonOwnerActionCount
+      ma_expect "$line" ownerTid "$w0" "compiled ownerTid vs worker0Tid"
+      ma_expect "$line" resumeTid "$w0" "compiled resume thread"
+      ma_expect "$line" resumeCount 6 "compiled settlement count"
+      ma_expect "$line" ownerActionCount 6 "compiled owner-lane continuation count"
+      ma_expect "$line" nonOwnerActionCount 0 "compiled off-owner continuation count"
+      for p in sendOne sendTwo sendAll emptySend emptyAll afterEmpty; do
+        ma_expect "$line" "${p}Class" ok "$arm ${p} channel"
+        ma_expect "$line" "${p}Kind" none "$arm ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "$arm ${p} detail length"
+      done
+      ma_expect "$line" resultChannel ok "compiled placement channel"
+      ma_expect "$line" error none "compiled placement outer error"
+      ma_expect "$line" closed none "compiled closed settlement"
+      body_value="$(field "$line" bodyValue)"
+      [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+        setup_error "MA14 compiled: the machine recorded no body value" "record: $line"
+      ma_expect "$line" resultValue "$body_value" "compiled result value relation"
+      ;;
+    direct)
+      require_nat "$line" "MA14 direct record" directSendCount directAllCount
+      ma_expect "$line" ownerTid "$w0" "direct ownerTid vs worker0Tid"
+      for p in directSend directAll; do
+        ma_expect "$line" "${p}Class" ok "$arm ${p} channel"
+        ma_expect "$line" "${p}Kind" none "$arm ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "$arm ${p} detail length"
+        ma_expect "$line" "${p}Count" 1 "$arm ${p} settlement count"
+        ma_expect "$line" "${p}ResumeTid" "$w0" "$arm ${p} resume thread"
+      done
+      ;;
+    control)
+      require_nat "$line" "MA14 control record" controlCount
+      ma_expect "$line" ownerTid "$w0" "control ownerTid vs worker0Tid"
+      ma_expect "$line" controlTid "$w0" "control send thread"
+      ma_expect "$line" controlCount 1 "control sendAll count"
+      ;;
+    *) setup_error "unknown MA14 arm: $arm" ;;
+  esac
+}
+
+expect_ma14_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma14_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA14 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma14_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    compiled)
+      mutant="$(printf '%s' "$line" | sed 's/|resumeCount=[^|]*/|resumeCount=5/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resumeCount"
+      mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=5/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "ownerActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "nonOwnerActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|sendOneClass=[^|]*/|sendOneClass=error/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "sendOneClass"
+      mutant="$(printf '%s' "$line" | sed 's/|sendOneKind=[^|]*/|sendOneKind=io/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "sendOneKind"
+      mutant="$(printf '%s' "$line" | sed 's/|emptySendKind=[^|]*/|emptySendKind=closed/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "emptySendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|resumeTid=[^|]*/|resumeTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resultValue"
+      ;;
+    direct)
+      mutant="$(printf '%s' "$line" | sed 's/|directSendCount=[^|]*/|directSendCount=2/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directSendCount"
+      mutant="$(printf '%s' "$line" | sed 's/|directAllClass=[^|]*/|directAllClass=error/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directAllClass"
+      mutant="$(printf '%s' "$line" | sed 's/|directSendResumeTid=[^|]*/|directSendResumeTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directSendResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|directAllKind=[^|]*/|directAllKind=io/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directAllKind"
+      ;;
+    control)
+      mutant="$(printf '%s' "$line" | sed 's/|controlCount=[^|]*/|controlCount=0/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "controlCount"
+      mutant="$(printf '%s' "$line" | sed 's/|controlTid=[^|]*/|controlTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "controlTid"
+      mutant="$(printf '%s' "$line" | sed 's/|ownerTid=[^|]*/|ownerTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "ownerTid"
+      ;;
+  esac
+}
+
+check_ma14() {
+  local log="$1" arm line actors want
+  for arm in compiled direct control; do
+    line="$(one_row "$log" "^ma14\\|arm=${arm}\\|" "MA14's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma14_self_controls "$line" "$arm" "$actors"
+    ma14_core "$line" "$arm" "$actors"
+    case "$arm" in
+      compiled)
+        want=$'ma14-one\nma14-two\nma14-a\nma14-b\nma14-c\nma14-after-empty\n'
+        check_hold_client_hex "$tmp/ma14-compiled-client.log" "$want" "$arm" "compiled payload"
+        ;;
+      direct)
+        want=$'ma14-direct-one\nma14-direct-a\nma14-direct-b\n'
+        check_hold_client_hex "$tmp/ma14-direct-client.log" "$want" "$arm" "direct payload"
+        ;;
+      control)
+        want=$'ma14-control-send\nma14-control-a\nma14-control-b\n'
+        check_hold_client_hex "$tmp/ma14-control-client.log" "$want" "$arm" "control payload"
+        ;;
+    esac
+    printf 'machine-await-contract|MA14|arm=%s|ownerTid=%s\n' \
+      "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+# ma15_core <record> <arm> <actors> — MA15's own relational assertions.
+ma15_core() {
+  local line="$1" arm="$2" actors="$3" w0 p detail
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    refuse)
+      require_nat "$line" "MA15 refuse record" absentSendCount absentAllCount \
+        foreignSendCount foreignAllCount refuseControlCount
+      ma_expect "$line" ownerTid "$w0" "refuse ownerTid vs worker0Tid"
+      ma_expect "$line" refuseControlClass ok "refuse valid owner-lane control channel"
+      ma_expect "$line" refuseControlKind none "refuse valid owner-lane control error kind"
+      ma_expect "$line" refuseControlDetailLen 0 "refuse valid owner-lane control detail length"
+      ma_expect "$line" refuseControlCount 1 "refuse valid owner-lane control settlement count"
+      ma_expect "$line" refuseControlResumeTid "$w0" "refuse valid control resume thread"
+      for p in absentSend absentAll foreignSend foreignAll; do
+        ma_expect "$line" "${p}Class" error "refuse ${p} channel"
+        ma_expect "$line" "${p}Kind" io "refuse ${p} error kind"
+        ma_expect "$line" "${p}Count" 1 "refuse ${p} settlement count"
+        detail="$(field "$line" "${p}DetailLen")"
+        is_nat "$detail" && [ "$detail" -gt 0 ] ||
+          assertion_failed "refuse ${p} detail length was '${detail}', not a positive decimal" \
+            "record: $line"
+      done
+      ;;
+    stopped)
+      require_nat "$line" "MA15 stopped record" routeSettledCount stoppedSendCount stoppedAllCount
+      ma_expect "$line" ownerTid "$w0" "stopped ownerTid vs worker0Tid"
+      ma_expect "$line" routeSettledCount 1 "stopped route settled count"
+      for p in stoppedSend stoppedAll; do
+        ma_expect "$line" "${p}Class" error "stopped ${p} channel"
+        ma_expect "$line" "${p}Kind" closed "stopped ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "stopped ${p} detail length"
+        ma_expect "$line" "${p}Count" 1 "stopped ${p} settlement count"
+      done
+      ;;
+    close)
+      require_nat "$line" "MA15 close record" routeSettledCount afterCloseSendCount afterCloseAllCount
+      ma_expect "$line" ownerTid "$w0" "close ownerTid vs worker0Tid"
+      ma_expect "$line" routeSettledCount 1 "close route settled count"
+      for p in afterCloseSend afterCloseAll; do
+        ma_expect "$line" "${p}Class" error "close ${p} channel"
+        ma_expect "$line" "${p}Kind" io "close ${p} error kind"
+        ma_expect "$line" "${p}Count" 1 "close ${p} settlement count"
+        detail="$(field "$line" "${p}DetailLen")"
+        is_nat "$detail" && [ "$detail" -gt 0 ] ||
+          assertion_failed "close ${p} detail length was '${detail}', not a positive decimal" \
+            "record: $line"
+      done
+      ;;
+    parkedclose)
+      require_nat "$line" "MA15 parkedclose record" parkedBeforeStop closedCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "parkedclose ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "parkedclose premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "parkedclose route settled count"
+      ma_expect "$line" closedClass error "parkedclose channel"
+      ma_expect "$line" closedKind closed "parkedclose error kind"
+      ma_expect "$line" closedDetailLen 0 "parkedclose detail length"
+      ma_expect "$line" closedCount 1 "parkedclose settlement count"
+      ma_expect "$line" closedResumeTid "$w0" "parkedclose resume thread"
+      ma_expect "$line" afterLateCount 1 "parkedclose count after late completion"
+      ;;
+    *) setup_error "unknown MA15 arm: $arm" ;;
+  esac
+}
+
+expect_ma15_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma15_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA15 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma15_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    refuse)
+      mutant="$(printf '%s' "$line" | sed 's/|refuseControlClass=[^|]*/|refuseControlClass=error/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "refuseControlClass"
+      mutant="$(printf '%s' "$line" | sed 's/|refuseControlCount=[^|]*/|refuseControlCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "refuseControlCount"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendClass=[^|]*/|absentSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendKind=[^|]*/|absentSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendDetailLen=[^|]*/|absentSendDetailLen=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|foreignAllCount=[^|]*/|foreignAllCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "foreignAllCount"
+      mutant="$(printf '%s' "$line" | sed 's/|foreignSendKind=[^|]*/|foreignSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "foreignSendKind"
+      ;;
+    stopped)
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedSendClass=[^|]*/|stoppedSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedSendKind=[^|]*/|stoppedSendKind=io/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedAllDetailLen=[^|]*/|stoppedAllDetailLen=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedAllDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedAllCount=[^|]*/|stoppedAllCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedAllCount"
+      ;;
+    close)
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendClass=[^|]*/|afterCloseSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendKind=[^|]*/|afterCloseSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendDetailLen=[^|]*/|afterCloseSendDetailLen=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseAllCount=[^|]*/|afterCloseAllCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseAllCount"
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      ;;
+    parkedclose)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|closedClass=[^|]*/|closedClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedClass"
+      mutant="$(printf '%s' "$line" | sed 's/|closedKind=[^|]*/|closedKind=io/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|closedDetailLen=[^|]*/|closedDetailLen=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|closedCount=[^|]*/|closedCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|closedResumeTid=[^|]*/|closedResumeTid=999999/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+  esac
+}
+
+check_ma15() {
+  local log="$1" arm line actors
+  for arm in refuse stopped close parkedclose; do
+    line="$(one_row "$log" "^ma15\\|arm=${arm}\\|" "MA15's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma15_self_controls "$line" "$arm" "$actors"
+    ma15_core "$line" "$arm" "$actors"
+    case "$arm" in
+      refuse)
+        check_hold_client_hex "$tmp/ma15-refuse-client.log" \
+          $'ma15-refuse-control\n' "$arm" "owner-lane control payload"
+        ;;
+      stopped)
+        check_hold_client_hex "$tmp/ma15-stopped-client.log" '' "$arm" "stopped peer payload"
+        ;;
+      close)
+        check_hold_client_hex "$tmp/ma15-close-client.log" '' "$arm" "closed peer payload"
+        ;;
+    esac
+    printf 'machine-await-contract|MA15|arm=%s|ownerTid=%s\n' "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+# ma16_core <record> <arm> <actors> — MA16's own relational assertions.
+ma16_core() {
+  local line="$1" arm="$2" actors="$3" w0
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    cancelSend | cancelAll)
+      require_nat "$line" "MA16 $arm record" parkedBeforeCancel cancelCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "$arm ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeCancel 0 "$arm premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "$arm route settled count"
+      ma_expect "$line" cancelClass error "$arm channel"
+      ma_expect "$line" cancelKind cancelled "$arm error kind"
+      ma_expect "$line" cancelDetailLen 0 "$arm detail length"
+      ma_expect "$line" cancelCount 1 "$arm settlement count"
+      ma_expect "$line" cancelResumeTid "$w0" "$arm resume thread"
+      ma_expect "$line" afterLateCount 1 "$arm count after late completion"
+      ;;
+    compiledStop)
+      require_nat "$line" "MA16 compiledStop record" parkedBeforeStop bodyResumeCount \
+        abortCount handlerClosedCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "compiledStop ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "compiledStop premature resume count"
+      ma_expect "$line" bodyResumeTid none "compiledStop body resume thread"
+      ma_expect "$line" bodyResumeCount 0 "compiledStop body resume count"
+      ma_expect "$line" abortTid "$w0" "compiledStop abort thread"
+      ma_expect "$line" abortCount 1 "compiledStop abort count"
+      ma_expect "$line" abortReasonKind userError "compiledStop abort reason kind"
+      ma_expect "$line" abortReasonMatchesClosed yes "compiledStop abort reason vs closedError"
+      ma_expect "$line" handlerClosedCount 1 "compiledStop handler closed count"
+      ma_expect "$line" handlerClosedKind userError "compiledStop handler closed kind"
+      ma_expect "$line" routeSettledCount 1 "compiledStop route settled count"
+      ma_expect "$line" resultChannel error "compiledStop route outer settlement channel"
+      ma_expect "$line" error userError "compiledStop outer error kind"
+      ma_expect "$line" routeOuterMatchesClosed yes "compiledStop route outer closedError match"
+      ma_expect "$line" closed yes "compiledStop closed settlement"
+      ;;
+    directClose)
+      require_nat "$line" "MA16 directClose record" parkedBeforeStop closedCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "directClose ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "directClose premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "directClose route settled count"
+      ma_expect "$line" closedClass error "directClose channel"
+      ma_expect "$line" closedKind closed "directClose error kind"
+      ma_expect "$line" closedDetailLen 0 "directClose detail length"
+      ma_expect "$line" closedCount 1 "directClose settlement count"
+      ma_expect "$line" closedResumeTid "$w0" "directClose resume thread"
+      ma_expect "$line" afterLateCount 1 "directClose count after late completion"
+      ;;
+    *) setup_error "unknown MA16 arm: $arm" ;;
+  esac
+}
+
+expect_ma16_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma16_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA16 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma16_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    cancelSend | cancelAll)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeCancel=[^|]*/|parkedBeforeCancel=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeCancel"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelClass=[^|]*/|cancelClass=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelClass"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelKind=[^|]*/|cancelKind=closed/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelKind"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelDetailLen=[^|]*/|cancelDetailLen=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelCount=[^|]*/|cancelCount=2/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelCount"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelResumeTid=[^|]*/|cancelResumeTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+    compiledStop)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|bodyResumeCount=[^|]*/|bodyResumeCount=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "bodyResumeCount"
+      mutant="$(printf '%s' "$line" | sed 's/|abortCount=[^|]*/|abortCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortCount"
+      mutant="$(printf '%s' "$line" | sed 's/|abortTid=[^|]*/|abortTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortTid"
+      mutant="$(printf '%s' "$line" | sed 's/|abortReasonKind=[^|]*/|abortReasonKind=other/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortReasonKind"
+      mutant="$(printf '%s' "$line" | sed 's/|abortReasonMatchesClosed=[^|]*/|abortReasonMatchesClosed=no/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortReasonMatchesClosed"
+      mutant="$(printf '%s' "$line" | sed 's/|handlerClosedCount=[^|]*/|handlerClosedCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "handlerClosedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|handlerClosedKind=[^|]*/|handlerClosedKind=other/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "handlerClosedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      mutant="$(printf '%s' "$line" | sed 's/|resultChannel=[^|]*/|resultChannel=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "resultChannel"
+      mutant="$(printf '%s' "$line" | sed 's/|routeOuterMatchesClosed=[^|]*/|routeOuterMatchesClosed=no/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "routeOuterMatchesClosed"
+      mutant="$(printf '%s' "$line" | sed 's/|error=[^|]*/|error=none/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "error"
+      mutant="$(printf '%s' "$line" | sed 's/|closed=[^|]*/|closed=none/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closed"
+      ;;
+    directClose)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|closedClass=[^|]*/|closedClass=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedClass"
+      mutant="$(printf '%s' "$line" | sed 's/|closedKind=[^|]*/|closedKind=io/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|closedDetailLen=[^|]*/|closedDetailLen=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|closedCount=[^|]*/|closedCount=2/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|closedResumeTid=[^|]*/|closedResumeTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+  esac
+}
+
+check_ma16() {
+  local log="$1" arm line actors
+  for arm in cancelSend cancelAll compiledStop directClose; do
+    line="$(one_row "$log" "^ma16\\|arm=${arm}\\|" "MA16's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma16_self_controls "$line" "$arm" "$actors"
+    ma16_core "$line" "$arm" "$actors"
+    printf 'machine-await-contract|MA16|arm=%s|ownerTid=%s\n' "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+run_ma14() {
+  local log="$tmp/ma14.log" arm port
+  out="$log"
+  start_scenario MA14 "$log"
+  for arm in compiled direct control; do
+    port="$(ready_port "$log" "$arm")"
+    client_run "$port" hold "$tmp/ma14-${arm}-client.log"
+  done
+  finish_scenario "$log"
+  for arm in compiled direct control; do
+    require_group_ok "$log" "$arm"
+  done
+  check_ma14 "$log"
+}
+
+run_ma15() {
+  local log="$tmp/ma15.log" port
+  out="$log"
+  start_scenario MA15 "$log"
+  port="$(ready_port "$log" refuse)"
+  client_run "$port" hold "$tmp/ma15-refuse-client.log"
+  port="$(ready_port "$log" stopped)"
+  client_run "$port" hold "$tmp/ma15-stopped-client.log"
+  port="$(ready_port "$log" close)"
+  client_run "$port" hold "$tmp/ma15-close-client.log"
+  run_stall_arm "$log" ma15 parkedclose
+  finish_scenario "$log"
+  require_group_ok "$log" refuse
+  require_group_ok "$log" close
+  check_ma15 "$log"
+}
+
+run_ma16() {
+  local log="$tmp/ma16.log"
+  out="$log"
+  start_scenario MA16 "$log"
+  run_stall_arm "$log" ma16 cancelSend
+  run_stall_arm "$log" ma16 cancelAll
+  run_stall_arm "$log" ma16 compiledStop
+  run_stall_arm "$log" ma16 directClose
+  finish_scenario "$log"
+  require_group_ok "$log" cancelSend
+  require_group_ok "$log" cancelAll
+  check_ma16 "$log"
+}
+
 write_client_script
 build_driver
 
@@ -3997,4 +5709,7 @@ case "$scenario" in
   MA11) run_ma11 ;;
   MA12) run_ma12 ;;
   MA13) run_ma13 ;;
+  MA14) run_ma14 ;;
+  MA15) run_ma15 ;;
+  MA16) run_ma16 ;;
 esac
