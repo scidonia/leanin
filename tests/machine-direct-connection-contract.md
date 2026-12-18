@@ -1,0 +1,433 @@
+# Single-owner machine-direct connection contract
+
+This page pins the observable behavior of `Runtime.serveSingleOwner`, the direct-view `Conn` raw fast
+path, its limits and general-path fallback, and the VM integration over that route, plus the
+non-asserting measurement mode for `docs/PERFORMANCE.md` §17. The executable checks live in
+`tests/machine-direct-connection-contract.sh`.
+
+Run one scenario from the repository root through the pinned dev shell:
+
+```bash
+nix develop -c bash tests/machine-direct-connection-contract.sh MD1
+nix develop -c bash tests/machine-direct-connection-contract.sh MD2
+nix develop -c bash tests/machine-direct-connection-contract.sh MD3
+nix develop -c bash tests/machine-direct-connection-contract.sh MD4
+nix develop -c bash tests/machine-direct-connection-contract.sh MD5
+nix develop -c bash tests/machine-direct-connection-contract.sh MD6
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
+```
+
+Exit status: `0` every assertion of the selected scenario holds or `MEASURE` printed its record;
+`1` the selected scenario's own `Then` failed; `2` a setup failure before or around the assertion
+(build, compile or link failure, missing executable, unknown selector, missing or malformed record,
+absent expected record, missing measurement tool, or watchdog expiry). A watchdog expiry is a setup
+error and never a pass or a `Then`.
+
+Every scenario compiles a temporary public LeanIn caller from an embedded heredoc into `mktemp`
+scratch and links it against the checkout's objects through the `controls` link response (minus its
+controls export); no tracked Lean source is created. The only peer is a deterministic Python loopback
+client on `127.0.0.1` port 0; ordering is by marker files and promises; bounded polling waits only
+detect markers/setup and never decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
+asserts a timing/throughput threshold. The fixture writes only its temporary directory and stdout/stderr;
+the `MEASURE` mode writes only to the caller's `--out` directory outside the repository.
+
+## Public boundary and common limits
+
+**Boundary.** `Runtime.serveSingleOwner`, the direct-view `Conn` handed to its body, the public raw
+leaves `Io.recvRaw`/`Io.recvStallRaw`/`Io.sendAllRaw`/`Io.sendRaw`/`Io.recvWithdrawable`/`Io.closeRaw`,
+public awaited `Conn.recv`/`Conn.sendAll`, `Conn.setDelivery`, `Io.CarrierLoop.directOpCounts`,
+`Runtime.serveShared` for the base-validity controls, and the VM public effects. No scenario reads a
+private field, registry, listener field or internal helper; `Io.directViewPlan` is not called.
+
+**Counters.** `directOpCounts lp` returns `(directHits, fallbacks)` per loop: `directHits` counts raw
+leaves on a direct-view `Conn` that registered in the owner-only direct slot table; `fallbacks`
+counts raw leaves on a direct-view `Conn` that took the general ticketed path. `closeRaw` is
+synchronous and uncounted. Awaited `Conn.*` general-path operations do not increment either raw-leaf
+counter. Each arm uses a fresh loop/process so counters start at zero.
+
+**Common limits.**
+
+- The direct route is opt-in; `serveShared`, group routes, pinned connections and the default context
+  keep their existing behavior.
+- Limits are: default context, group/pinned/owner-lane connections, non-owner-thread calls, an
+  already-occupied same-direction slot, withdrawable/timeout/control forms, unswept harness reads,
+  awaited `Conn.*`, and `Conn.setDelivery` on a direct view (refused with the typed message). The
+  direct route is local loopback only.
+- Overlapping same-direction **writes** are supported through the general fallback and are pinned by
+  MD2a. Overlapping **reads** on one connection are not supported by the C shim's single native read
+  slot; an occupied direct read slot falls back, but two overlapping reads are not promised to both
+  complete and are excluded from this contract.
+- Deadline expiry on a swept direct read is not exercised: MD1/MD5 arm a long harness timer so the
+  wheel reading is virtual 0 and the client data completes the read before any advance; no assertion
+  advances the clock or bounds elapsed time.
+- H1-shaped bodies here are local fixtures, not the `sc-http-lean` codec; H1 codec-level cost remains
+  in sc-http-lean (#141/#142/#143).
+
+## Base observations — `new surface` at 86ff04b
+
+The intended direct entry and observation do not exist at the nominated base
+`86ff04b280e12ec58fec810054a1bd214aacf4ec` under any name. The base observation was taken in an
+isolated copy outside the repository:
+
+```bash
+tmp_base=$(mktemp -d)
+git archive 86ff04b280e12ec58fec810054a1bd214aacf4ec | tar -x -C "$tmp_base"
+```
+
+**Absence evidence (search detector).** The same base tree was searched for every direct name:
+
+```bash
+LC_ALL=C grep -R -n -E 'serveSingleOwner|directOpCounts|directViewPlan|np_ctx_direct' "$tmp_base/LeanIn" "$tmp_base/c"
+```
+
+- exit status `1`; zero output lines. The direct entry, counter accessor, bridge helper and native
+  `np_ctx_direct*` symbols are all absent from `LeanIn/` and `c/`.
+
+**Absence evidence (compile detector).** A temporary `module` probe in the isolated base copy:
+
+```lean
+module
+import LeanIn
+#check LeanIn.Runtime.serveSingleOwner
+#check LeanIn.Runtime.Io.CarrierLoop.directOpCounts
+```
+
+compiled with `nix develop -c lake env lean -c f246-base-probe.c f246-base-probe.lean` exited `1`
+with:
+
+```
+f246-base-probe.lean:3:7: error(lean.unknownIdentifier): Unknown identifier `LeanIn.Runtime.serveSingleOwner`
+f246-base-probe.lean:4:7: error(lean.unknownIdentifier): Unknown constant `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`
+```
+
+**Equivalent-exposure check.** The base surface offers only `serveShared` and its group/pinned
+general routes and the general ticketed raw leaves; there is no public entry or read-only observation
+that exposes a direct single-owner view or direct/fallback counters. The absence search and compile
+refusal cover the intended public names and internal direct symbols, so no equivalent direct
+boundary exists under another name.
+
+**Detector-validity controls (separate role, same detectors).**
+
+1. The same search detector on the same base tree finds `serveShared`: 44 matching lines in
+   `LeanIn/`, proving the detector reads a present public name in the same checkout.
+2. `nix develop -c bash tests/caller-loop-serve-contract.sh CL1` in the isolated base copy exited
+   `0`, reporting `CL1|ok|loopOwnerTid=...|handlerTid=...|response=cl1-scripted-response|...`.
+   This shows the compile/link/serveShared/loopback/record detector accepts a correct general route
+   exchange.
+3. A temporary base-adapted `serveShared` caller compiled and ran green in the isolated base copy
+   over the same loopback client/record detector:
+   - raw leaves `recvWithdrawable` (immediately withdrawn) + awaited `recvRaw` + `sendRaw` +
+     `closeRaw`: exact client bytes `Cbase-reply` and EOF, `serve=ok`;
+   - `Conn.setDelivery` on a general adopted pipe connection: accepted (`setDelivery=accepted`);
+   - the same compiled `async def` `Op.Interface` codec over `serveShared` with `Clock.live`:
+     exact bytes `md5-request\nmd5-reply\n` and EOF, `serve=ok`;
+   - a no-scope VM machine performing `recv`/`sendAll`/`close` over `serveShared`: exact bytes
+     `vm-request\nbase-vm-reply\n` and EOF, `serve=ok`.
+4. `nix develop -c bash tests/raw-vm-multi-carrier-contract.sh RV1` in the isolated base copy exited
+   `0` (`value=7`, waiter and resolver on distinct carriers), and
+   `nix develop -c bash tests/cancel-handler-contract.sh CH2` / `CH3` exited `0`
+   (`CH2 Then holds — forms=..., control=sleepE`; `CH3 Then holds — phases=...`).
+
+These controls establish the compile/link/loopback/close/VM/record detectors are sensitive on the
+base tree; they are not equivalent direct boundaries. No reconstructed cut was staged and the
+scenarios are `new surface`, not `red`.
+
+## MD1 — direct raw loopback echo, thread identity, counters, and close
+
+**Actor.** A standalone compiled LeanIn application serving one listener through
+`Runtime.serveSingleOwner` inside `Runtime.withCarrierLoop`/`Runtime.runOn`, and the fixture's
+deterministic loopback client.
+
+**Boundary.** `Runtime.serveSingleOwner`, the direct-view `Conn`, `Io.recvStallRaw`, `Io.sendAllRaw`,
+`Io.closeRaw`, `Io.CarrierLoop.directOpCounts`, the announced address, and client-observed bytes/EOF.
+
+**Given.** One listener on loopback port 0 announced to the fixture; a fresh loop and one-worker
+executor; a `HarnessClock` whose 60 s timer is armed on the loop so its wheel reads virtual 0.
+
+**When.** The client connects after the announcement and sends the fixed request `md1-request\n`;
+the body reads it with `Io.recvStallRaw c (60s) 1024`, derives a reply `md1-request\nmd1-reply\n`,
+sends it with `Io.sendAllRaw c #[reply]`, records `Io.closeRaw c`, and calls `completion.done ()`.
+
+**Then.**
+
+- The client receives exactly the derived reply bytes and then EOF.
+- The body, the read callback and the write callback all ran on the loop owner thread recorded
+  before the route; the request/response hex values are the derived values.
+- `directOpCounts` satisfies `afterHits = beforeHits + 2` (one direct read and one direct `sendAll`;
+  `closeRaw` is uncounted) and `afterFallbacks = beforeFallbacks`.
+- The route returns `.ok ()`.
+- After one no-op `Runtime.runOn` on the loop, binding the exact announced address succeeds (the
+  affirmative listener-close control), and the rebound listener is closed.
+
+**Reachability / Base observation — `new surface`.** Public `serveSingleOwner` and `directOpCounts`
+are absent at `86ff04b`; the absence search and compile-refusal observations above establish that.
+Detector-validity controls: base `serveShared` exact loopback exchange (CL1 and the base-adapted raw
+echo) are green on the same bytes/EOF/close/rebind detector.
+
+**Explicit limits.** One connection, one request/response; no deadline expiry; no timing or H1 codec
+claim.
+
+**Why.** The normal single-owner echo path must move bytes on the loop owner thread through the
+direct table without tickets, routes or extra counted fallbacks, and close its connection and
+listener exactly once.
+
+## MD2 — fallback: cross-thread, occupied direction, control/withdrawable counter and result semantics
+
+**Actor.** A standalone compiled LeanIn caller serving one connection per fresh arm through
+`Runtime.serveSingleOwner`, a deterministic loopback client, and (MD2c) a dedicated OS thread owning
+no carrier loop.
+
+**Boundary.** `Runtime.serveSingleOwner`, public raw leaves `sendRaw`, `recvRaw`, `sendAllRaw`,
+`recvWithdrawable`, `Io.CarrierLoop.directOpCounts`, callback thread ids, and client bytes.
+
+**Given / When / Then (separate caller process and loop per arm).**
+
+- **MD2a occupied same-direction write.** Body issues two back-to-back `sendRaw c #[A]` and
+  `sendRaw c #[B]` on the owner thread; the first takes the direct write slot, the second sees it
+  occupied and falls back to the general ticketed path. Both callbacks return `.ok ()` on tids equal
+  to the body's loop-owner tid; the client reads to EOF and receives exactly `AB` in order;
+  `directHits` delta is `1`, `fallbacks` delta is `1`; the body closes after both callbacks.
+- **MD2b control/withdrawable fallback.** Body calls `recvWithdrawable c 1 resume` (fallback), invokes
+  the returned withdrawal action before the client sends, then calls `recvRaw c 1` (direct). The
+  withdrawable resume count is `0`; the direct read returns exactly one byte `C` on the loop-owner
+  tid; the client receives zero further bytes and EOF; counters are `directHits=1, fallbacks=1`.
+- **MD2c cross-thread raw leaf.** Body registers a direct `recvRaw c 1` and releases a gate to a
+  dedicated non-owner OS thread; that thread calls `sendRaw c #[md2c-foreign]`. The client waits for
+  the read-armed marker, sends `R`, and reads exactly `md2c-foreign` then EOF; both the read callback
+  and the foreign write callback run on the loop owner tid, the foreign caller tid differs from the
+  loop owner tid, both results are `.ok`, and counters are `directHits=1, fallbacks=1`. A foreign
+  failure is reported as a scenario failure, not a pass.
+
+**Reachability / Base observation — `new surface`.** The direct-view `Conn` and `directOpCounts` are
+absent at `86ff04b`. The base-adapted raw control (withdrawable, `recvRaw`, `sendRaw`, `closeRaw`)
+and CL1 pass green over `serveShared`, proving the detector reaches these operations on the general
+path; no equivalent direct/fallback boundary exists.
+
+**Explicit limits.** Counts are per fresh loop; overlapping same-direction writes only (overlapping
+reads excluded by the common limit); the cross-thread callback-on-loop-thread claim is for this
+empty-route general fallback shape; withdrawable semantics follow the existing general raw contract
+(late completion after withdrawal is ignored); no timer, scope or performance assertion.
+
+**Why.** Every unsupported shape must fall back to the unchanged general path while delivering the
+same bytes, order and result semantics, and the direct/fallback counters must distinguish them.
+
+## MD3 — close-on-exit, failure precedence, and stop no-loss
+
+**Actor.** A standalone compiled LeanIn caller serving connections through
+`Runtime.serveSingleOwner`, deterministic loopback clients, and a steward thread using
+`Sched.Executor.stop`.
+
+**Boundary.** `Runtime.serveSingleOwner` return `Except IO.Error Unit`, body `CompletionOf` terminal
+(`done`/`fail`), peer EOF, listener close/rebind, `Sched.Executor.stop`, and loopback bytes/markers.
+
+**Given / When / Then.**
+
+- **MD3a body failure / raw throw / close-on-exit.** One invocation admits two connections
+  (`count? = some 2`). Body 1 reads one request byte with direct `recvRaw`, sends the derived reply
+  with direct `sendAllRaw`, then `completion.fail (IO.userError "md3-body-fail")`; body 2 reads its
+  request byte and throws `IO.userError "md3-raw-throw"` from the raw callback without calling
+  completion. Both clients are connected before body 1 fails (body-1/body-2 markers and the reply
+  marker order the requests deterministically). The route returns `.error` with `userError`
+  `[md3-body-fail]`; both clients observe EOF (client 1 after the derived reply, client 2 with no
+  bytes); direct counters record three direct raw registrations (`recvRaw`×2 + `sendAllRaw`) and zero
+  fallbacks; after one no-op `runOn` the announced address binds again; the route drained only after
+  both bodies reached their terminal.
+- **MD3b stop no-loss.** One direct body registers a direct `recvRaw c 1`, writes `bodyReadArmed`
+  after the raw leaf returns; the steward waits for that marker, calls `Executor.stop`, then writes
+  `stopped`; the client waits for `stopped` before sending `Q`. The body's read completes with `Q`,
+  replies `Q-md3b-reply` via direct `sendAllRaw`, calls `completion.done ()` once. The serving call
+  returns `.ok ()` after the drain (not early, not hung), the client receives the exact reply and EOF,
+  the body terminal count is `1`, the steward reports no error, and counters are `hits=2,
+  fallbacks=0`.
+- **MD3c explicit body close.** A separate arm whose body calls `Io.closeRaw c` (returns `true`) and
+  `completion.done ()`: the route returns `.ok ()`, the client observes EOF with no bytes, and
+  counters are `hits=0, fallbacks=0` (close is uncounted).
+
+**Reachability / Base observation — `new surface`.** `Runtime.serveSingleOwner` and
+`directOpCounts` are absent at `86ff04b`. CL1 passes green on the same loopback/close/serve-return
+detector; the base `serveShared` stop/drain semantics are the existing boundary, not an equivalent
+direct entry.
+
+**Explicit limits.** Close-refusal precedence is not force-induced here (covered by `Conn.serve` and
+the existing stop/no-loss contracts). MD3b releases the pending direct read through client data after
+the stop marker; it does not force abort of a pending direct read by loop teardown. The stop arm uses
+the public `Executor.stop` shape, not an internal stop hook. No timing threshold.
+
+**Why.** A body terminating successfully, failing, or throwing before completion must close its
+connection once with the same precedence and no lost body, and an executor stop must not drop a
+pending direct body or its terminal.
+
+## MD4 — `Conn.setDelivery` refusal on a direct view and awaited `Conn` general fallback
+
+**Actor.** A standalone compiled LeanIn caller whose body receives the direct-view `Conn` from
+`Runtime.serveSingleOwner` and the deterministic loopback client.
+
+**Boundary.** `Runtime.serveSingleOwner`, `Conn.setDelivery`, awaited `Conn.recv` (driven through
+`Runtime.runOn lp e`), direct `Io.sendAllRaw`, `Io.CarrierLoop.directOpCounts`, and client bytes.
+
+**Given / When / Then.**
+
+- The body calls `Conn.setDelivery c (ownerPush) (foreignPush)` with dummy pushes and catches the
+  thrown `IO.Error`. The constructor is `userError` and the message is exactly
+  `Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop thread and it has no installable delivery route`.
+- The refusal leaves the direct view usable: the body awaits `Conn.recv c hooks 1024` on the loop,
+  reads the fixed request, sends the derived reply through direct `Io.sendAllRaw`, and completes.
+  The client receives exactly `md4-request\nmd4-reply\n` then EOF.
+- `directOpCounts` delta is `hits=1, fallbacks=0`: awaited `Conn.recv` did not increment the raw
+  counters, and the following direct `sendAllRaw` still took the direct path on the loop owner tid,
+  proving no delivery route was published on the direct view. The body and write callback tids equal
+  the loop owner tid.
+
+**Reachability / Base observation — `new surface`.** `serveSingleOwner`/direct view is absent at
+`86ff04b`. Base `Conn.setDelivery` exists on general connections; the base-adapted control accepted
+its route on a general pipe connection, and CL1 plus the base adapted raw echo showed awaited/raw
+general-path exchanges green on the same detector.
+
+**Explicit limits.** The exact refusal text is pinned; the fixed 82-row refusal table is not edited
+or extended. Awaited `Conn` machine-op wrappers stay on the general Task/Join path and are not
+counted in raw-leaf counters. No timing.
+
+**Why.** A direct view must refuse route installation with a typed invariant error without breaking
+its subsequent operations, and awaited general operations must keep their existing bytes and
+counter semantics.
+
+## MD5 — compiled `Op.Interface` body: direct swept read + unswept fallback
+
+**Actor.** A standalone compiled LeanIn caller running an `async def` handler declared over
+`LeanIn.Async.Op.Interface` (using `Op.read`, `Op.sendAll`, `Op.close`), served through
+`Runtime.serveSingleOwner` with `Op.leanIn c clock`, and the deterministic loopback client.
+
+**Boundary.** `Runtime.serveSingleOwner`, `LeanIn.Async.Op.Interface`, `Op.read`/`Op.sendAll`/`Op.close`,
+`Async.Op.leanIn`, `Io.CarrierLoop.directOpCounts`, and client bytes.
+
+**Given / When / Then.**
+
+- **MD5a swept direct arm.** The body arms a long harness timer on the loop so the wheel reads virtual
+  0, builds `clock := { HarnessClock.clock hc with swept := true }`, and runs
+  `md5Codec.run (Op.leanIn c clock) completion`. The handler records its entry tid, awaits
+  `Op.read` with a 60 s deadline, derives and sends `md5-request\nmd5-reply\n` with `Op.sendAll`, and
+  closes with `Op.close`. The client receives those exact bytes and EOF; `serve=ok`; entry, body
+  and completion tids equal the loop owner tid; `closeRaw` reported `true`; `directOpCounts` delta is
+  `hits=2, fallbacks=0` (direct read + direct `sendAll`; `closeRaw` uncounted).
+- **MD5b unswept fallback arm.** The same compiled handler is served with
+  `clock := HarnessClock.clock hc` (`swept = false`), whose `Op.read` takes `recvTimeoutRaw` on the
+  general path. The request arrives before any deadline advance; the response is sent through direct
+  `Op.sendAll`; the client receives the exact derived bytes and EOF; `serve=ok`; tids equal the loop
+  owner; `closeRaw` reported `true`; counters are `hits=1, fallbacks=1`.
+
+**Reachability / Base observation — `new surface`.** The direct `serveSingleOwner` boundary and
+counters are absent at `86ff04b`. The base-adapted compiled codec over `serveShared` with
+`Clock.live` returned the exact loopback response (`md5-request\nmd5-reply\n`, `serve=ok`), and CL1
+passes on the same compiled-body/`Op.Interface`/loopback detector.
+
+**Explicit limits.** Local H1-shaped fixture, not the sc-http-lean codec; deadline expiry is not
+exercised (the harness instant is not advanced); loopback scheduling is deterministic; no timing
+threshold; counts assume no other raw leaves on that fresh loop.
+
+**Why.** The existing `Async.Op.Interface` contract and `Op.leanIn` adapter must run a compiled
+machine on the direct path for swept reads and direct sends, and keep the general timeout path for
+unswept reads without changing interface types or result bytes.
+
+## MD6 — VM no-scope/runAsync integration, cross-thread first-wins, scoped control, and pure-attempt inline
+
+**Actor.** A standalone compiled LeanIn caller serving a compiled VM machine over the direct route
+through `Runtime.serveSingleOwner`, dedicated helper/steward thread(s), and the deterministic
+loopback client.
+
+**Boundary.** `Runtime.serveSingleOwner`, public VM/VMOf effects (`VM.recv`, `VM.sendAll`, `VM.ioE`,
+`VM.close`, `VM.throw`, `VM.attempt`, `VM.abort`, `VM.requestScope`, `VM.withScope`, `VM.runAsync`,
+`VM.runAsyncScoped`, `Scope.*`, `HarnessClock`), `directOpCounts`, and client bytes.
+
+**Given / When / Then.**
+
+- **MD6a no-scope machine over the direct route.** The body builds a `VM` machine doing `VM.recv`,
+  `VM.sendAll`, an `ioLeaf` value check and `VM.close`, runs it with `VM.runAsync`, and resumes on
+  the loop owner tid exactly once. The client sends `md6a-request\n` and receives exactly
+  `md6a-request\nmd6a-reply\n` then EOF; `serve=ok`; `directOpCounts` delta is `hits=2,
+  fallbacks=0`; the machine read/reply hex values are the derived values.
+- **MD6b raise/abort/ioLeaf outcomes under `requestScope`.** The direct body runs, in one request,
+  a `VM.requestScope` machine that throws a user error, one that calls `VM.abort` with a reason, an
+  `ioLeaf` value machine returning `11`, and an `ioLeaf` throwing machine, each counted; the response
+  bytes carry the exact outcomes `userError:md6b-raise`, `userError:md6b-abort-reason`, `io:11`,
+  `userError:md6b-io-throw`, and each machine resumed exactly once (`resumeCounts=1,1,1,1`). The
+  client receives the exact derived response + EOF; `serve=ok`; counters `hits=2, fallbacks=0`.
+- **MD6c cross-thread `VM.runAsync` first-wins.** A machine suspends on a public `ioLeaf` storing its
+  completion callback; a dedicated helper OS thread (owning no carrier loop) invokes the stored
+  callback with `7` then `9`. `VM.runAsync`'s resume runs exactly once with value `7` on the
+  resolver's tid (equal to the helper tid and different from the registration tid); the duplicate
+  resolution is ignored (`resumeCount=1`, `helperFinished=1`, no helper error).
+- **MD6d scoped guarded control.** A non-cancelled arm runs a machine under `VM.withScope` +
+  `VM.requestScope` through `VM.runAsyncScoped`: it returns `.ok 5`, resumes once, and its
+  `Scope.onExit` cleanup runs once. A cancelled arm parks an `ioLeaf` on a gate; a steward thread
+  calls `Scope.cancelNow` after the leaf-parked marker; the machine settles `.aborted` with
+  `userError:VM: the scope was cancelled`, cleanup runs exactly once across repeated cancel/exit,
+  the resume runs once on the steward thread, and a late stored-callback completion after
+  cancellation advances no post-step (`postSteps=0`, `lateAccepted=0`).
+- **MD6e pure-attempt inline arm.** The direct body runs
+  `VM.runAsync (VM.attempt (pure (1 : Nat)))` and records the outcome, resume count, inline/resume
+  tid; the result is `ok:1` with exactly one resume that ran inline during the call on the
+  loop-owner thread. The body sends a response derived from that value over the direct raw path;
+  the client receives `md6e-request\n|md6e|ok:1|inline=1\n` then EOF; `serve=ok`; counters `hits=2,
+  fallbacks=0`.
+
+**Reachability / Base observation — `new surface`.** `serveSingleOwner` integration and
+`directOpCounts` are absent at `86ff04b`. The VM behavior arms themselves exist at base and are
+covered by the base `RV1`, `CH2`/`CH3` controls and by the base-adapted VM machine over
+`serveShared` returning exact `vm-request\nbase-vm-reply\n`; the absent boundary is the direct route,
+not VM semantics.
+
+**Explicit limits.** VM no-scope semantics and the guarded scoped path are asserted through public
+outcomes; MD6e is behavior-only (the no-cell cost is the `MEASURE vm` pure-attempt callgrind arm);
+MD6c uses gated ordering rather than a race claim beyond first-wins/one delivery; the scoped arm
+mirrors existing CH/RV semantics and adds no cancellation contract; loopback only; no live clock or
+timing threshold.
+
+**Why.** The direct route must compose with the VM no-scope leaf path, preserve raise/abort/ioLeaf
+outcomes and request-scope cleanup, keep cross-thread first-wins and resolver-thread resumption, and
+retain the guarded scoped path and the pure-attempt inline result.
+
+## Measurement mode (`MEASURE`) — non-asserting
+
+`MEASURE` is not a scenario and asserts no timing, throughput or ratio bound. It builds temporary
+callers from the same embedded sources and link response and prints one `mdmeasure|...` record per
+measured row with fixed field order:
+
+`workload`, `side`, `commit`, `shortCommit`, `date` (UTC), `host`, `kernel`, `cpu`, `cpus`,
+`loadBefore`, `loadAfter`, `command`, `conns`/`rounds`/`payload`/`iterations`/`cycles` as applicable,
+`out`, `ir`, `locks`, `keyCounts`, `decision`, `limits`.
+
+Options: `--workload echo|h1|vm|paired`, `--side base|head` (single-side), `--tree <repo-root>`,
+`--out <scratch-dir-outside-repo>`, `--commit <sha>` (for paired, the base commit when the base tree
+archive has no `.git`; the head commit is read from the head tree), `--conns`, `--rounds`, `--payload`,
+`--iterations`, `--cycles`, plus `--base-tree <base-tree>` for paired when `--tree` is the head
+tree. Missing required options, its required tools (`valgrind`, `callgrind_control`,
+`callgrind_annotate`, `python3`, `lake`), a setup timeout, a missing commit, an output directory
+inside the repository, or a missing expected record exits `2`.
+
+- `echo`: base `serveShared` general raw body (`recvStallRaw`/`sendAllRaw`/`closeRaw`) and head
+  `serveSingleOwner` direct raw body, same compiled async handler and deterministic client
+  (`conns × rounds`, `payload` bytes); callgrind protocol enables instrumentation around the client
+  phase, dumps, and annotates `$out/echo-$side.cg.$side`.
+- `h1`: same compiled `async def` `Op.Interface` handler (`Op.read`/`Op.sendAll`/`Op.close`) served
+  by base `serveShared` and head `serveSingleOwner`. Both arms use the same deterministic
+  `HarnessClock` with `swept = true` and a long timer armed on the loop owner thread before serving,
+  so both read against the same virtual wheel reading (0) and only the route/data-path differs;
+  same callgrind protocol. Local H1-shaped fixture only; H1 codec cost remains in sc-http-lean.
+- `vm`: standalone temporary executable with arms `runK` (no-scope pipe-pair `recv`/`send` leaves),
+  `runAsync` (per-call leaf machine), `pure-attempt`
+  (`VM.runAsync (VM.attempt (pure (1 : Nat)))` in a bounded loop, with the no-cell pure return
+  measured post-change as well as base), and `scoped` (`VM.withScope` guarded control). Each arm
+  runs under `valgrind --tool=callgrind --callgrind-out-file=$out/vm-$side-$arm.cg <exe> <arm>
+  <iterations>` and annotates to `$out/vm-$side-$arm.annotate.txt`; the record carries `ir`, `locks`
+  (`pthread_mutex_lock` + `pthread_mutex_unlock` sum, recorded symbol), and `keyCounts` for the
+  wrapper/registry/direct/VM symbols present (`n/a` when folded or hidden) plus `arm=<arm>`.
+- `paired`: one invocation alternates fresh base/head echo servers with the same compiled client for
+  `cycles` (odd `base,head`, even `head,base`), recording each cycle's order, raw rates, ratio,
+  host/load/commit/command; `decision=inconclusive; no throughput claim` and no ratio/duration bound
+  is asserted. Raw logs go only to `--out`.
+
+`ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
+function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.
+The raw annotate file is the source of truth; timing/count fields are diagnostic evidence only.
+MD7 (the documentation and measurement-record pin over `docs/PERFORMANCE.md` §17 and the owned
+docs) is drafted once the measurements and documentation exist.

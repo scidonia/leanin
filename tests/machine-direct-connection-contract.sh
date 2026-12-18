@@ -1,0 +1,3164 @@
+#!/usr/bin/env bash
+#
+# Single-owner machine-direct connection contract. See tests/machine-direct-connection-contract.md.
+#
+# Select one scenario, from the repository root:
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD1
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD2
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD3
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD4
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD5
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD6
+#
+# The non-asserting measurement mode prints callgrind/paired records for docs/PERFORMANCE.md §17:
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE \
+#     --workload echo --side head --tree . --out /tmp/mdmeasure --conns 1 --rounds 1000 --payload 1024
+#
+# Each scenario compiles a temporary public LeanIn caller from an embedded heredoc into mktemp scratch,
+# links it against the checkout's objects through the `controls` link response (minus the controls
+# export), and drives it with a deterministic local loopback client. No tracked Lean source is written.
+# No scenario reaches an external service, model, external network or live clock as evidence; a bounded
+# watchdog only turns a hang into a setup error.
+#
+# Exit status: 0 the selected scenario's Then holds or MEASURE printed its record; 1 the selected
+# scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
+# failure, missing executable, unknown selector, missing or malformed record, absent expected record,
+# missing measurement tool, or watchdog expiry).
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || {
+  printf 'setup error: cannot locate the repository root\n' >&2
+  exit 2
+}
+cd "$repo_root" || {
+  printf 'setup error: cannot enter %s\n' "$repo_root" >&2
+  exit 2
+}
+
+readonly selector="${1:-}"
+case "$selector" in
+  MD1 | MD2 | MD3 | MD4 | MD5 | MD6) ;;
+  MEASURE) ;;
+  *)
+    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MEASURE [options]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+readonly build_watchdog="${LEANIN_MD_BUILD_WATCHDOG:-1800}"
+readonly watchdog="${LEANIN_MD_WATCHDOG:-120}"
+readonly announce_bound="${LEANIN_MD_ANNOUNCE_BOUND:-30}"
+readonly client_bound="${LEANIN_MD_CLIENT_BOUND:-30}"
+readonly marker_bound="${LEANIN_MD_MARKER_BOUND:-20}"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/machine-direct-connection-contract.XXXXXX")" || {
+  printf 'setup error: cannot create a temporary directory\n' >&2
+  exit 2
+}
+caller_pid=""
+client_pid=""
+aux_pid=""
+cleanup() {
+  local pid
+  for pid in "$caller_pid" "$client_pid" "$aux_pid"; do
+    if [ -n "$pid" ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+setup_error() {
+  printf '%s: SETUP ERROR: %s\n' "$selector" "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 2
+}
+
+then_failed() {
+  printf '%s Then failed: %s\n' "$selector" "$1" >&2
+  shift
+  for detail in "$@"; do printf '  %s\n' "$detail" >&2; done
+  exit 1
+}
+
+bounded_build() {
+  timeout "$build_watchdog" "$@"
+}
+
+# tokens <record> — the |-separated fields of a record, one per line, newline terminated.
+tokens() {
+  printf '%s\n' "$1" | tr '|' '\n'
+}
+
+# field <key> <record> — the value of the record's single nonempty `key=` field; nonzero when the key is
+# absent, repeated or empty.
+field() {
+  local key="$1" rec="$2" tok n=0 val=""
+  while IFS= read -r tok; do
+    case "$tok" in
+    "$key="*)
+      n=$((n + 1))
+      val="${tok#"$key="}"
+      ;;
+    esac
+  done < <(tokens "$rec")
+  [ "$n" -eq 1 ] && [ -n "$val" ] || return 1
+  printf '%s' "$val"
+}
+
+# record_is <record> <field>... — true when <record> splits into exactly the named `key=value` fields, in
+# that order, each nonempty and once.
+record_is() {
+  local rec="$1"
+  shift
+  local -a want=("$@")
+  local tok n=0 k
+  while IFS= read -r tok; do
+    k="${want[$n]:-}"
+    [ -n "$k" ] || return 1
+    case "$tok" in
+    "$k="?*) : ;;
+    *) return 1 ;;
+    esac
+    n=$((n + 1))
+  done < <(tokens "$rec")
+  [ "$n" -eq "${#want[@]}" ]
+}
+
+hex_of() {
+  printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n'
+}
+
+hex_field() {
+  local h
+  h="$(hex_of "$1")"
+  if [ -n "$h" ]; then printf '%s' "$h"; else printf '-'; fi
+}
+
+bool_text() {
+  if [ "$1" = "true" ] || [ "$1" = "1" ]; then printf '1'; else printf '0'; fi
+}
+
+# one_complete_record <log> <prefix> — print the payload of the single record line starting with <prefix>,
+# rejecting absent or repeated records as setup errors.
+one_complete_record() {
+  local log="$1" prefix="$2" count line
+  count="$(grep -c "^${prefix}|" "$log" 2>/dev/null || true)"
+  [ "$count" -eq 1 ] ||
+    setup_error "expected exactly one ${prefix}| record, saw ${count}" \
+      "log: $(tr '\n' ' ' <"$log" 2>/dev/null | cut -c1-500)"
+  line="$(grep "^${prefix}|" "$log" | head -n 1)"
+  local tag="${prefix}|"
+  printf '%s' "${line#"$tag"}"
+}
+
+# parse_addr <announce-file> — sets addr_port from the announced loopback address; a malformed announced
+# value is the route's own output and reported by the caller as a Then failure.
+parse_addr() {
+  local file="$1" text port
+  addr_port=""
+  addr_problem=""
+  if [ ! -s "$file" ] || [ -n "$(tail -c 1 "$file" 2>/dev/null)" ]; then
+    addr_problem="no complete announced address"
+    return 1
+  fi
+  text="$(head -n 1 "$file" 2>/dev/null)"
+  case "$text" in
+  127.0.0.1:*) port="${text#127.0.0.1:}" ;;
+  *)
+    addr_problem="announced address [$text] is not a loopback address"
+    return 1
+    ;;
+  esac
+  case "$port" in
+  '' | *[!0-9]*)
+    addr_problem="announced address [$text] has no numeric port"
+    return 1
+    ;;
+  esac
+  addr_port="$port"
+  return 0
+}
+
+# wait_announce <file> <pid> <bound> — wait for either the announce file or the caller's exit.
+wait_announce() {
+  local file="$1" pid="$2" bound="$3" deadline=$((SECONDS + $3))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$file" ] && [ -z "$(tail -c 1 "$file" 2>/dev/null)" ]; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.02
+  done
+  [ -s "$file" ] && [ -z "$(tail -c 1 "$file" 2>/dev/null)" ] && return 0
+  return 1
+}
+
+write_common_lean() {
+  local file="$1"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private def say (line : String) : IO Unit := do
+  IO.println line
+  (← IO.getStdout).flush
+
+private def oneLine (text : String) : String :=
+  (text.replace "|" "/").replace "\n" " "
+
+private def orDash (text : String) : String :=
+  if text.isEmpty then "-" else oneLine text
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "otherError"
+
+private def errorText : IO.Error → String
+  | .userError message => oneLine message
+  | other => oneLine (toString other)
+
+private def hexDigit (n : Nat) : Char :=
+  Char.ofNat (if n < 10 then 48 + n else 87 + n)
+
+private def hexBytes (b : ByteArray) : String :=
+  b.toList.foldl
+    (fun (s : String) (x : UInt8) =>
+      s.push (hexDigit (x.toNat / 16)) |>.push (hexDigit (x.toNat % 16)))
+    ""
+
+private def boolText (b : Bool) : String := if b then "1" else "0"
+
+private def offset (ms : Nat) : Std.Time.Millisecond.Offset :=
+  Std.Time.Millisecond.Offset.ofNat ms
+
+private def writeMarker (dir name : String) : IO Unit :=
+  IO.FS.writeFile ⟨dir ++ "/" ++ name⟩ (name ++ "\n")
+
+private def markerIs (dir name : String) : IO Bool := do
+  try
+    let text ← IO.FS.readFile ⟨dir ++ "/" ++ name⟩
+    pure (text == name ++ "\n")
+  catch _ => pure false
+
+private partial def waitMarker (dir name : String) (remaining : Nat) : IO Unit := do
+  if ← markerIs dir name then
+    pure ()
+  else if remaining == 0 then
+    throw (IO.userError s!"the {name} marker was not observed within the bound")
+  else do
+    IO.sleep 1
+    waitMarker dir name (remaining - 1)
+
+private def addrText (addr : Std.Net.SocketAddress) : String :=
+  match addr with
+  | .v4 a => s!"127.0.0.1:{a.port}"
+  | .v6 _ => "127.0.0.1:0"
+
+private def runVmNow {α : Type} (m : Runtime.VM α) : IO α := do
+  let cell ← IO.Promise.new (α := Option α)
+  Runtime.VM.runAsync m (fun v => IO.Promise.resolve (some v) cell)
+  match ← IO.wait (IO.Promise.result? cell) with
+  | some (some v) => pure v
+  | _ => throw (IO.userError "the VM machine completed with no value")
+
+end MachineDirectContract
+LEAN
+}
+
+# prepare_caller <source.lean> <out-executable> — build controls/link response and compile+link the caller.
+prepare_caller() {
+  local src="$1" exe="$2" cfile="$tmp/caller.c" rsp="$tmp/link.rsp" out_rsp
+  local bdir="$repo_root/.lake/build/bin"
+  bounded_build lake build controls >"$tmp/build.log" 2>&1 ||
+    setup_error "lake build controls failed" "$(tail -n 20 "$tmp/build.log")"
+  out_rsp="$bdir/controls.rsp"
+  [ -f "$out_rsp" ] ||
+    setup_error "missing link response file: $out_rsp" "run: nix develop -c lake build controls"
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$out_rsp" >"$rsp" ||
+    setup_error "could not filter the link response: $out_rsp"
+  bounded_build lake env lean --stdin -c "$cfile" <"$src" >"$tmp/lean.log" 2>&1 ||
+    setup_error "the scenario caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
+  [ -s "$cfile" ] ||
+    setup_error "the scenario caller produced no C output" "expected nonempty $cfile"
+  bounded_build lake env leanc -o "$exe" "$cfile" "@$rsp" >"$tmp/link.log" 2>&1 ||
+    setup_error "the scenario caller did not link" "$(tail -n 30 "$tmp/link.log")"
+  [ -x "$exe" ] ||
+    setup_error "the scenario caller was not produced" "expected $exe to be executable"
+}
+
+write_client_py() {
+  local file="$1"
+  cat >"$file" <<'PY'
+import socket
+import sys
+import time
+
+
+def mark_present(marker_dir, name):
+    try:
+        with open(marker_dir + "/" + name, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    return text.endswith("\n") and text[:-1] == name
+
+
+def wait_markers(marker_dir, names, bound):
+    deadline = time.monotonic() + bound
+    for name in names:
+        while True:
+            if mark_present(marker_dir, name):
+                break
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+    return True
+
+
+def main():
+    mode = sys.argv[1]
+    if mode == "simple":
+        port = int(sys.argv[2])
+        marker_dir = sys.argv[3]
+        wait_csv = sys.argv[4]
+        send_hex = sys.argv[5]
+        bound = float(sys.argv[6])
+        names = [n for n in wait_csv.split(",") if n]
+        sock = socket.socket()
+        try:
+            sock.settimeout(bound)
+            sock.connect(("127.0.0.1", port))
+        except OSError as err:
+            sys.stderr.write("client: the serving listener refused the connection: %s\n" % (err,))
+            sys.exit(3)
+        if names and not wait_markers(marker_dir, names, bound):
+            try:
+                sock.close()
+            except OSError:
+                pass
+            sys.stdout.write("client|result=missing-marker|len=0|hex=-\n")
+            sys.stdout.flush()
+            return
+        if send_hex:
+            try:
+                sock.sendall(bytes.fromhex(send_hex))
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        buf = b""
+        result = "eof"
+        deadline = time.monotonic() + bound
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sys.stderr.write("client: read bound expired before EOF\n")
+                sys.exit(4)
+            sock.settimeout(remaining)
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                sys.stderr.write("client: read bound expired before EOF\n")
+                sys.exit(4)
+            except OSError:
+                result = "reset"
+                break
+            if not chunk:
+                result = "eof"
+                break
+            buf += chunk
+        try:
+            sock.close()
+        except OSError:
+            pass
+        sys.stdout.write("client|result=%s|len=%d|hex=%s\n" % (result, len(buf), buf.hex() or "-"))
+        sys.stdout.flush()
+        return
+    if mode == "echo":
+        port = int(sys.argv[2])
+        conns = int(sys.argv[3])
+        rounds = int(sys.argv[4])
+        payload = int(sys.argv[5])
+        bound = float(sys.argv[6])
+        chunk = bytes((i % 251) + 1 for i in range(payload))
+        for _ in range(conns):
+            sock = socket.socket()
+            sock.settimeout(bound)
+            sock.connect(("127.0.0.1", port))
+            for _ in range(rounds):
+                sock.sendall(chunk)
+                got = b""
+                while len(got) < payload:
+                    part = sock.recv(payload - len(got))
+                    if not part:
+                        sys.stderr.write("client: EOF before full echo\n")
+                        sys.exit(4)
+                    got += part
+                if got != chunk:
+                    sys.stderr.write("client: echo payload mismatch\n")
+                    sys.exit(6)
+            sock.close()
+        sys.stdout.write("client|echo=ok|conns=%d|rounds=%d|payload=%d\n" % (conns, rounds, payload))
+        sys.stdout.flush()
+        return
+    if mode == "h1":
+        port = int(sys.argv[2])
+        conns = int(sys.argv[3])
+        rounds = int(sys.argv[4])
+        payload = int(sys.argv[5])
+        bound = float(sys.argv[6])
+        expected = bytes([0x41]) * payload
+        for _ in range(conns):
+            sock = socket.socket()
+            sock.settimeout(bound)
+            sock.connect(("127.0.0.1", port))
+            for _ in range(rounds):
+                sock.sendall(b"r")
+                got = b""
+                while len(got) < payload:
+                    part = sock.recv(payload - len(got))
+                    if not part:
+                        sys.stderr.write("client: EOF before full h1 response\n")
+                        sys.exit(4)
+                    got += part
+                if got != expected:
+                    sys.stderr.write("client: h1 response payload mismatch\n")
+                    sys.exit(6)
+            sock.close()
+        sys.stdout.write("client|h1=ok|conns=%d|rounds=%d|payload=%d\n" % (conns, rounds, payload))
+        sys.stdout.flush()
+        return
+    sys.stderr.write("client: unknown mode %s\n" % (mode,))
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
+PY
+}
+
+# start_caller <exe> <log> <args...> — run the caller in the background and wait for its announce file.
+start_caller_and_wait_addr() {
+  local exe="$1" log="$2" announce="$3"
+  shift 3
+  rm -f "$announce" "$log"
+  timeout -k 5 "$watchdog" "$exe" "$@" >"$log" 2>&1 &
+  caller_pid=$!
+  if ! wait_announce "$announce" "$caller_pid" "$announce_bound"; then
+    kill -TERM "$caller_pid" 2>/dev/null || true
+    wait "$caller_pid" 2>/dev/null || true
+    caller_pid=""
+    setup_error "the caller neither announced a loopback address nor stopped within ${announce_bound}s" \
+      "log: $(tr '\n' ' ' <"$log" 2>/dev/null | cut -c1-500)"
+  fi
+  if ! parse_addr "$announce"; then
+    then_failed "$addr_problem" \
+      "the announced address is the route's own output"
+  fi
+}
+
+# run_client_simple <port> <marker-dir> <wait-csv> <send-hex> <log>
+run_client_simple() {
+  local port="$1" mdir="$2" waits="$3" send_hex="$4" log="$5" status=0
+  timeout "$client_bound" python3 "$tmp/client.py" simple "$port" "$mdir" "$waits" "$send_hex" \
+    "$client_bound" >"$log" 2>"$log.err" || status=$?
+  if [ "$status" -eq 3 ]; then
+    then_failed "the announced listener refused the client connection" \
+      "client stderr: $(tr '\n' ' ' <"$log.err" | cut -c1-300)"
+  fi
+  [ "$status" -eq 0 ] ||
+    setup_error "the client exited $status before reporting its exchange" \
+      "client stderr: $(tr '\n' ' ' <"$log.err" | cut -c1-300)"
+}
+
+# finish_caller <log> — wait for the caller and return its exit status; a watchdog expiry is setup.
+finish_caller() {
+  local log="$1" status=0
+  wait "$caller_pid" || status=$?
+  caller_pid=""
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+    setup_error "the caller did not return within ${watchdog}s (bounded invocation)" \
+      "log: $(tr '\n' ' ' <"$log" 2>/dev/null | cut -c1-500)"
+  fi
+  return "$status"
+}
+
+write_client_py "$tmp/client.py"
+
+write_lean_header() {
+  local file="$1"
+  cat >"$file" <<'LEAN'
+module
+
+import LeanIn
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.VM
+import LeanIn.Sched.Executor
+
+open LeanIn
+LEAN
+  write_common_lean "$file"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD1 — direct raw loopback echo, thread identity, counters, and close
+# ---------------------------------------------------------------------------------------------------
+md1_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md1Obs where
+  bodyTid : Nat := 0
+  readTid : Nat := 0
+  writeTid : Nat := 0
+  requestHex : String := ""
+  responseHex : String := ""
+  closeOk : Bool := false
+  readError : String := ""
+  writeError : String := ""
+deriving Inhabited
+
+private def runMd1 (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let obs ← Std.Mutex.new ({} : Md1Obs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let addrRef ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      addrRef.atomically do set (some addr)
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let hcClock := Runtime.HarnessClock.clock hc
+        let noFire ← LeanIn.Task.Cancel.new
+        let _ ← hcClock.scheduleCancel (offset 60000) noFire (pure ()) (pure ())
+        Runtime.Io.recvStallRaw c (offset 60000) 1024 (fun r => do
+          let readTid := (← IO.getTID).toNat
+          match r with
+          | none =>
+              obs.atomically do modify (fun o => { o with readTid := readTid, readError := "stall" })
+              completion.fail (IO.userError "md1: read stalled")
+          | some (.error err) =>
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, readError := errorKind err ++ ":" ++ errorText err })
+              completion.fail err
+          | some (.ok none) =>
+              obs.atomically do modify (fun o => { o with readTid := readTid, readError := "eof" })
+              completion.fail (IO.userError "md1: eof before request")
+          | some (.ok (some req)) =>
+              let reply := req ++ "md1-reply\n".toUTF8
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, requestHex := hexBytes req, responseHex := hexBytes reply })
+              Runtime.Io.sendAllRaw c #[reply] (fun w => do
+                let writeTid := (← IO.getTID).toNat
+                match w with
+                | .error err =>
+                    obs.atomically do modify (fun o =>
+                      { o with writeTid := writeTid, writeError := errorKind err ++ ":" ++ errorText err })
+                    completion.fail err
+                | .ok () =>
+                    let closeOk ← Runtime.Io.closeRaw c
+                    obs.atomically do modify (fun o =>
+                      { o with writeTid := writeTid, closeOk := closeOk })
+                    completion.done ()))
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let _ ← Runtime.runOn lp e (pure ())
+    let addr? ← addrRef.atomically do pure (← get)
+    let rebind ← match addr? with
+      | none => pure "noaddr"
+      | some addr =>
+          try
+            let l2 ← Runtime.Listener.bind addr
+            Runtime.Listener.close l2
+            let _ ← Runtime.runOn lp e (pure ())
+            pure "ok"
+          catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, rebind, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, rebind, o) =>
+      say (s!"md1|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|readTid={o.readTid}" ++
+        s!"|writeTid={o.writeTid}|requestHex={orDash o.requestHex}|responseHex={orDash o.responseHex}" ++
+        s!"|closeOk={boolText o.closeOk}|readError={orDash o.readError}" ++
+        s!"|writeError={orDash o.writeError}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}|rebind={rebind}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | path :: _ => MachineDirectContract.runMd1 path
+  | _ => IO.println "md|usage=MD1 <announce>"; return 2
+LEAN
+}
+
+run_md1() {
+  local src="$tmp/Md1.lean" exe="$tmp/md1" log="$tmp/md1.log"
+  local announce="$tmp/md1.announce" marker_dir="$tmp/md1.markers"
+  local request=$'md1-request\n' expected=$'md1-request\nmd1-reply\n'
+  local rec fields
+  local loop_owner body_tid read_tid write_tid req_hex resp_hex close_ok serve rebind
+  local bh bf ah af want_req_hex want_resp_hex
+  mkdir -p "$marker_dir"
+  md1_source "$src"
+  prepare_caller "$src" "$exe"
+  start_caller_and_wait_addr "$exe" "$log" "$announce" "$announce"
+  run_client_simple "$addr_port" "$marker_dir" "" "$(hex_of "$request")" "$tmp/md1.client"
+  finish_caller "$log" || then_failed "the MD1 caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md1)"
+  record_is "$rec" loopOwnerTid bodyTid readTid writeTid requestHex responseHex closeOk \
+    readError writeError beforeHits beforeFallbacks afterHits afterFallbacks serve rebind ||
+    setup_error "the MD1 caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD1 loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD1 bodyTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD1 readTid absent" "$rec"
+  write_tid="$(field writeTid "$rec")" || setup_error "MD1 writeTid absent" "$rec"
+  req_hex="$(field requestHex "$rec")" || setup_error "MD1 requestHex absent" "$rec"
+  resp_hex="$(field responseHex "$rec")" || setup_error "MD1 responseHex absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "MD1 closeOk absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD1 serve absent" "$rec"
+  rebind="$(field rebind "$rec")" || setup_error "MD1 rebind absent" "$rec"
+  bh="$(field beforeHits "$rec")" || setup_error "MD1 beforeHits absent" "$rec"
+  bf="$(field beforeFallbacks "$rec")" || setup_error "MD1 beforeFallbacks absent" "$rec"
+  ah="$(field afterHits "$rec")" || setup_error "MD1 afterHits absent" "$rec"
+  af="$(field afterFallbacks "$rec")" || setup_error "MD1 afterFallbacks absent" "$rec"
+  [ "$serve" = "ok" ] ||
+    then_failed "serveSingleOwner returned [$serve], expected ok" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] ||
+    then_failed "body/read/write tids $body_tid/$read_tid/$write_tid are not all loop owner tid $loop_owner" \
+      "record: [$rec]"
+  want_req_hex="$(hex_field "$request")"
+  want_resp_hex="$(hex_field "$expected")"
+  [ "$req_hex" = "$want_req_hex" ] ||
+    then_failed "body recorded request hex $req_hex, expected $want_req_hex from the sent request" "record: [$rec]"
+  [ "$resp_hex" = "$want_resp_hex" ] ||
+    then_failed "body recorded response hex $resp_hex, expected $want_resp_hex" "record: [$rec]"
+  [ "$close_ok" = "1" ] ||
+    then_failed "closeRaw returned $close_ok, expected 1" "record: [$rec]"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "directOpCounts delta is hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  [ "$rebind" = "ok" ] ||
+    then_failed "rebinding the announced address after one no-op runOn failed: [$rebind]" \
+      "the listener was not closed once"
+  fields="$(one_complete_record "$tmp/md1.client" client)"
+  record_is "$fields" result len hex ||
+    setup_error "the MD1 client record is not the declared field list" "record: [$fields]"
+  [ "$(field result "$fields")" = "eof" ] ||
+    then_failed "the client observed $(field result "$fields"), expected eof"
+  [ "$(field len "$fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$fields")" = "$want_resp_hex" ] ||
+    then_failed "the client received len=$(field len "$fields") hex=$(field hex "$fields"), expected the derived response $expected" \
+      "record: [$fields]"
+  printf 'MD1 Then holds — loopOwnerTid=%s hits=2 fallbacks=0 closeRaw=1 rebind=ok response=%s\n' \
+    "$loop_owner" "$resp_hex"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD2 — fallback: occupied write, control/withdrawable, cross-thread raw leaf
+# ---------------------------------------------------------------------------------------------------
+md2_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md2aObs where
+  bodyTid : Nat := 0
+  cb1Tid : Nat := 0
+  cb2Tid : Nat := 0
+  okCount : Nat := 0
+  failText : String := ""
+  closeOk : Bool := false
+deriving Inhabited
+
+private structure Md2bObs where
+  bodyTid : Nat := 0
+  withdrawableResumeCount : Nat := 0
+  readTid : Nat := 0
+  readHex : String := ""
+  failText : String := ""
+  closeOk : Bool := false
+deriving Inhabited
+
+private structure Md2cObs where
+  bodyTid : Nat := 0
+  foreignCallerTid : Nat := 0
+  readTid : Nat := 0
+  writeTid : Nat := 0
+  readHex : String := ""
+  readDone : Bool := false
+  writeDone : Bool := false
+  readOk : Bool := false
+  writeOk : Bool := false
+  failText : String := ""
+  closeOk : Bool := false
+deriving Inhabited
+
+private def runMd2a (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md2aObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let finishWrite (idx : Nat) (r : Except IO.Error Unit) : IO Unit := do
+          let tid := (← IO.getTID).toNat
+          match r with
+          | .error err =>
+              obs.atomically do modify (fun o =>
+                { o with failText := errorKind err ++ ":" ++ errorText err })
+              completion.fail err
+          | .ok () =>
+              let done ← obs.atomically do
+                let o ← get
+                if idx == 1 then
+                  set { o with cb1Tid := tid, okCount := o.okCount + 1 }
+                else
+                  set { o with cb2Tid := tid, okCount := o.okCount + 1 }
+                let o2 ← get
+                pure o2.okCount
+              if done == 2 then
+                let closeOk ← Runtime.Io.closeRaw c
+                obs.atomically do modify (fun o => { o with closeOk := closeOk })
+                completion.done ()
+        Runtime.Io.sendRaw c "A".toUTF8 (finishWrite 1)
+        Runtime.Io.sendRaw c "B".toUTF8 (finishWrite 2)
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, o) =>
+      say (s!"md2a|bodyTid={o.bodyTid}|cb1Tid={o.cb1Tid}|cb2Tid={o.cb2Tid}|okCount={o.okCount}" ++
+        s!"|failText={orDash o.failText}|closeOk={boolText o.closeOk}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd2b (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md2bObs)
+  let resumeCount ← Std.Mutex.new (0 : Nat)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let resume : Except IO.Error (Option ByteArray) → IO Unit := fun _ =>
+          resumeCount.atomically do modify (· + 1)
+        let withdraw ← Runtime.Io.recvWithdrawable c 1 resume
+        withdraw
+        let afterWithdraw ← resumeCount.atomically do pure (← get)
+        obs.atomically do modify (fun o => { o with withdrawableResumeCount := afterWithdraw })
+        Runtime.Io.recvRaw c 1 (fun r => do
+          let readTid := (← IO.getTID).toNat
+          match r with
+          | .error err =>
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, failText := errorKind err ++ ":" ++ errorText err })
+              completion.fail err
+          | .ok none =>
+              obs.atomically do modify (fun o => { o with readTid := readTid, failText := "eof" })
+              completion.fail (IO.userError "md2b: eof before byte")
+          | .ok (some bytes) =>
+              let lateCount ← resumeCount.atomically do pure (← get)
+              let closeOk ← Runtime.Io.closeRaw c
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, readHex := hexBytes bytes,
+                         withdrawableResumeCount := lateCount, closeOk := closeOk })
+              completion.done ())
+        writeMarker markerDir "md2b-read-ordered"
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, o) =>
+      say (s!"md2b|bodyTid={o.bodyTid}|withdrawableResumeCount={o.withdrawableResumeCount}" ++
+        s!"|readTid={o.readTid}|readHex={orDash o.readHex}|failText={orDash o.failText}" ++
+        s!"|closeOk={boolText o.closeOk}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd2c (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md2cObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let checkFinish : IO Unit := do
+          let ready ← obs.atomically do
+            let o ← get
+            pure (o.readDone && o.writeDone && o.readOk && o.writeOk && o.closeOk == false)
+          if ready then
+            let closeOk ← Runtime.Io.closeRaw c
+            obs.atomically do modify (fun o => { o with closeOk := closeOk })
+            completion.done ()
+        let gate ← IO.Promise.new (α := Unit)
+        Runtime.Io.recvRaw c 1 (fun r => do
+          let readTid := (← IO.getTID).toNat
+          match r with
+          | .error err =>
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, failText := errorKind err ++ ":" ++ errorText err })
+              completion.fail err
+          | .ok none =>
+              obs.atomically do modify (fun o => { o with readTid := readTid, failText := "eof" })
+              completion.fail (IO.userError "md2c: eof before request byte")
+          | .ok (some bytes) =>
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, readHex := hexBytes bytes, readDone := true, readOk := true })
+              checkFinish)
+        writeMarker markerDir "md2c-read-ordered"
+        let _ ← IO.asTask (do
+            let _ ← IO.wait (IO.Promise.result? gate)
+            let ftid := (← IO.getTID).toNat
+            obs.atomically do modify (fun o => { o with foreignCallerTid := ftid })
+            Runtime.Io.sendRaw c "md2c-foreign".toUTF8 (fun w => do
+              let writeTid := (← IO.getTID).toNat
+              match w with
+              | .error err =>
+                  obs.atomically do modify (fun o =>
+                    { o with writeTid := writeTid, failText := errorKind err ++ ":" ++ errorText err })
+                  completion.fail err
+              | .ok () =>
+                  obs.atomically do modify (fun o =>
+                    { o with writeTid := writeTid, writeDone := true, writeOk := true })
+                  checkFinish)) _root_.Task.Priority.dedicated
+        IO.Promise.resolve () gate
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, o) =>
+      say (s!"md2c|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|foreignCallerTid={o.foreignCallerTid}" ++
+        s!"|readTid={o.readTid}|writeTid={o.writeTid}|readHex={orDash o.readHex}" ++
+        s!"|readOk={boolText o.readOk}|writeOk={boolText o.writeOk}|failText={orDash o.failText}" ++
+        s!"|closeOk={boolText o.closeOk}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MD2a" :: announce :: _ => MachineDirectContract.runMd2a announce
+  | "MD2b" :: announce :: marker :: _ => MachineDirectContract.runMd2b announce marker
+  | "MD2c" :: announce :: marker :: _ => MachineDirectContract.runMd2c announce marker
+  | _ => IO.println "md|usage=MD2a|MD2b|MD2c <announce> [marker-dir]"; return 2
+LEAN
+}
+
+# run_md2_arm <arm> <wait-csv> <send-hex> <expected-bytes> <prefix> <field...>
+run_md2_arm() {
+  local arm="$1" waits="$2" send_hex="$3" expected="$4" prefix="$5"
+  shift 5
+  local log="$tmp/$arm.log" announce="$tmp/$arm.announce" mdir="$tmp/$arm.markers"
+  local client_log="$tmp/$arm.client" rec client fields want_len expected_hex
+  local bh bf ah af serve
+  local -a req=("$@")
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md2" "$log" "$announce" "$arm" "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "$waits" "$send_hex" "$client_log"
+  finish_caller "$log" || then_failed "the $arm caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" "$prefix")"
+  record_is "$rec" "${req[@]}" ||
+    setup_error "the $arm caller record is not the declared field list" "record: [$rec]"
+  serve="$(field serve "$rec")" || setup_error "$arm serve field absent" "$rec"
+  [ "$serve" = "ok" ] || then_failed "$arm serveSingleOwner returned [$serve], expected ok" "record: [$rec]"
+  bh="$(field beforeHits "$rec")" || setup_error "$arm beforeHits absent" "$rec"
+  bf="$(field beforeFallbacks "$rec")" || setup_error "$arm beforeFallbacks absent" "$rec"
+  ah="$(field afterHits "$rec")" || setup_error "$arm afterHits absent" "$rec"
+  af="$(field afterFallbacks "$rec")" || setup_error "$arm afterFallbacks absent" "$rec"
+  [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 1 ] ||
+    then_failed "$arm directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=1" \
+      "record: [$rec]"
+  client="$(one_complete_record "$client_log" client)"
+  record_is "$client" result len hex ||
+    setup_error "$arm client record is not the declared field list" "record: [$client]"
+  [ "$(field result "$client")" = "eof" ] ||
+    then_failed "$arm client observed $(field result "$client"), expected eof"
+  want_len="$(printf '%s' "$expected" | wc -c | tr -d ' ')"
+  expected_hex="$(hex_field "$expected")"
+  [ "$(field len "$client")" = "$want_len" ] && [ "$(field hex "$client")" = "$expected_hex" ] ||
+    then_failed "$arm client received len=$(field len "$client") hex=$(field hex "$client"), expected [$expected]" \
+      "record: [$client]"
+  printf '%s\n' "$rec"
+}
+
+run_md2() {
+  local src="$tmp/Md2.lean" exe="$tmp/md2" out
+  local loop_owner body_tid fc_tid read_tid write_tid req_hex
+  md2_source "$src"
+  prepare_caller "$src" "$exe"
+
+  # MD2a occupied same-direction write: sendRaw A direct then sendRaw B fallback; exact bytes AB in order.
+  out="$(run_md2_arm MD2a "" "" "AB" md2a \
+    bodyTid cb1Tid cb2Tid okCount failText closeOk beforeHits beforeFallbacks afterHits afterFallbacks serve)" ||
+    exit 1
+  loop_owner=""
+  [ "$(field okCount "$out")" = "2" ] ||
+    then_failed "MD2a okCount=$(field okCount "$out"), expected both write callbacks to return ok" "record: [$out]"
+  [ "$(field closeOk "$out")" = "1" ] ||
+    then_failed "MD2a closeRaw returned $(field closeOk "$out"), expected 1" "record: [$out]"
+  [ "$(field failText "$out")" = "-" ] ||
+    then_failed "MD2a recorded a write failure: $(field failText "$out")" "record: [$out]"
+  [ "$(field bodyTid "$out")" = "$(field cb1Tid "$out")" ] &&
+    [ "$(field bodyTid "$out")" = "$(field cb2Tid "$out")" ] ||
+    then_failed "MD2a callbacks ran on tids $(field cb1Tid "$out")/$(field cb2Tid "$out"), not body tid $(field bodyTid "$out")"
+
+  # MD2b control/withdrawable fallback then direct one-byte read.
+  out="$(run_md2_arm MD2b "md2b-read-ordered" "$(hex_of "C")" "" md2b \
+    bodyTid withdrawableResumeCount readTid readHex failText closeOk beforeHits beforeFallbacks \
+    afterHits afterFallbacks serve)" || exit 1
+  [ "$(field withdrawableResumeCount "$out")" = "0" ] ||
+    then_failed "MD2b withdrawable resume ran $(field withdrawableResumeCount "$out") times, expected 0" \
+      "record: [$out]"
+  [ "$(field readHex "$out")" = "$(hex_of "C")" ] ||
+    then_failed "MD2b direct read got hex $(field readHex "$out"), expected $(hex_of "C")" "record: [$out]"
+  [ "$(field readTid "$out")" = "$(field bodyTid "$out")" ] ||
+    then_failed "MD2b read callback ran on tid $(field readTid "$out"), not body tid $(field bodyTid "$out")"
+  [ "$(field failText "$out")" = "-" ] ||
+    then_failed "MD2b recorded a failure: $(field failText "$out")" "record: [$out]"
+  [ "$(field closeOk "$out")" = "1" ] || then_failed "MD2b closeRaw was not 1" "record: [$out]"
+
+  # MD2c cross-thread raw leaf: direct read on the owner, foreign sendRaw fallback on a dedicated thread.
+  out="$(run_md2_arm MD2c "md2c-read-ordered" "$(hex_of "R")" "md2c-foreign" md2c \
+    loopOwnerTid bodyTid foreignCallerTid readTid writeTid readHex readOk writeOk failText closeOk \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve)" || exit 1
+  loop_owner="$(field loopOwnerTid "$out")" || setup_error "MD2c loopOwnerTid absent" "$out"
+  body_tid="$(field bodyTid "$out")" || setup_error "MD2c bodyTid absent" "$out"
+  fc_tid="$(field foreignCallerTid "$out")" || setup_error "MD2c foreignCallerTid absent" "$out"
+  read_tid="$(field readTid "$out")" || setup_error "MD2c readTid absent" "$out"
+  write_tid="$(field writeTid "$out")" || setup_error "MD2c writeTid absent" "$out"
+  req_hex="$(field readHex "$out")" || setup_error "MD2c readHex absent" "$out"
+  [ "$read_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] && [ "$body_tid" = "$loop_owner" ] ||
+    then_failed "MD2c read/write/body tids $read_tid/$write_tid/$body_tid are not loop owner tid $loop_owner" \
+      "record: [$out]"
+  [ "$fc_tid" != "$loop_owner" ] ||
+    then_failed "MD2c foreign caller tid $fc_tid equals loop owner tid $loop_owner; the call was not cross-thread" \
+      "record: [$out]"
+  [ "$req_hex" = "$(hex_of "R")" ] ||
+    then_failed "MD2c read hex $req_hex, expected $(hex_of "R")" "record: [$out]"
+  [ "$(field readOk "$out")" = "1" ] && [ "$(field writeOk "$out")" = "1" ] ||
+    then_failed "MD2c callbacks did not both return ok" "record: [$out]"
+  [ "$(field closeOk "$out")" = "1" ] || then_failed "MD2c closeRaw was not 1" "record: [$out]"
+  [ "$(field failText "$out")" = "-" ] ||
+    then_failed "MD2c recorded a failure: $(field failText "$out")" "record: [$out]"
+  printf 'MD2 Then holds — occupied-write AB, withdrawable-withdrawn direct C, cross-thread fallback owner-tid\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD3 — close-on-exit, failure precedence, and stop no-loss
+# ---------------------------------------------------------------------------------------------------
+md3_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md3Obs where
+  bodyTid : Nat := 0
+  readTid : Nat := 0
+  writeTid : Nat := 0
+  requestHex : String := ""
+  replyHex : String := ""
+  closeOk : Bool := false
+  failText : String := ""
+  terminalCalls : Nat := 0
+  stoppedWrote : Bool := false
+deriving Inhabited
+
+private def runMd3a (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let addrRef ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      addrRef.atomically do set (some addr)
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body1 : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        writeMarker markerDir "md3-body1"
+        Runtime.Io.recvRaw c 1 (fun r => do
+          match r with
+          | .error err => completion.fail err
+          | .ok none => completion.fail (IO.userError "md3: body1 eof")
+          | .ok (some bytes) =>
+              let reply := bytes ++ "md3-reply".toUTF8
+              Runtime.Io.sendAllRaw c #[reply] (fun w => do
+                match w with
+                | .error err => completion.fail err
+                | .ok () =>
+                    writeMarker markerDir "md3-body1-replied"
+                    completion.fail (IO.userError "md3-body-fail")))
+        pure ()
+      catch err =>
+        completion.fail err
+    let body2 : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c _completion => do
+      try
+        writeMarker markerDir "md3-body2"
+        Runtime.Io.recvRaw c 1 (fun r => do
+          match r with
+          | .error err => throw err
+          | .ok none => throw (IO.userError "md3: body2 eof")
+          | .ok (some _) => throw (IO.userError "md3-raw-throw"))
+        pure ()
+      catch err =>
+        throw err
+    let admitted ← Std.Mutex.new (0 : Nat)
+    let launch : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      let which ← admitted.atomically do
+        let n ← get
+        set (n + 1)
+        pure n
+      if which == 0 then body1 c completion else body2 c completion
+    let serveKind ← Std.Mutex.new "none"
+    let serveText ← Std.Mutex.new "-"
+    let serve ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 2) announce launch with
+        | .ok () =>
+            serveKind.atomically do set "ok"
+            pure "ok"
+        | .error err =>
+            serveKind.atomically do set (errorKind err)
+            serveText.atomically do set (errorText err)
+            pure "error"
+      catch err =>
+        serveKind.atomically do set (errorKind err)
+        serveText.atomically do set (errorText err)
+        pure "throw"
+    let kind ← serveKind.atomically do pure (← get)
+    let text ← serveText.atomically do pure (← get)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let _ ← Runtime.runOn lp e (pure ())
+    let addr? ← addrRef.atomically do pure (← get)
+    let rebind ← match addr? with
+      | none => pure "noaddr"
+      | some addr =>
+          try
+            let l2 ← Runtime.Listener.bind addr
+            Runtime.Listener.close l2
+            let _ ← Runtime.runOn lp e (pure ())
+            pure "ok"
+          catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, kind, text, rebind)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, kind, text, rebind) =>
+      say (s!"md3a|serve={serve}|serveKind={kind}|serveText={orDash text}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}" ++
+        s!"|rebind={rebind}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd3b (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md3Obs)
+  let stewardErr ← Std.Mutex.new (none : Option String)
+  let steward ← IO.asTask (do
+      try
+        waitMarker markerDir "bodyReadArmed" 20000
+        e.stop
+        writeMarker markerDir "stopped"
+        obs.atomically do modify (fun o => { o with stoppedWrote := true })
+      catch err =>
+        stewardErr.atomically do set (some (errorKind err ++ ":" ++ errorText err))) _root_.Task.Priority.dedicated
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        Runtime.Io.recvRaw c 1 (fun r => do
+          let readTid := (← IO.getTID).toNat
+          match r with
+          | .error err =>
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, failText := errorKind err ++ ":" ++ errorText err })
+              completion.fail err
+          | .ok none =>
+              obs.atomically do modify (fun o => { o with readTid := readTid, failText := "eof" })
+              completion.fail (IO.userError "md3b: eof before request byte")
+          | .ok (some bytes) =>
+              let reply := bytes ++ "-md3b-reply".toUTF8
+              obs.atomically do modify (fun o =>
+                { o with readTid := readTid, requestHex := hexBytes bytes,
+                         replyHex := hexBytes reply })
+              Runtime.Io.sendAllRaw c #[reply] (fun w => do
+                let writeTid := (← IO.getTID).toNat
+                match w with
+                | .error err =>
+                    obs.atomically do modify (fun o =>
+                      { o with writeTid := writeTid, failText := errorKind err ++ ":" ++ errorText err })
+                    completion.fail err
+                | .ok () =>
+                    let closeOk ← Runtime.Io.closeRaw c
+                    let calls ← obs.atomically do
+                      let o ← get
+                      let o' := { o with writeTid := writeTid, closeOk := closeOk,
+                                           terminalCalls := o.terminalCalls + 1 }
+                      set o'
+                      pure o'.terminalCalls
+                    if calls == 1 then completion.done ()))
+        writeMarker markerDir "bodyReadArmed"
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve) =>
+      let _ ← IO.wait steward
+      let o ← obs.atomically do pure (← get)
+      let err ← stewardErr.atomically do pure ((← get).getD "-")
+      say (s!"md3b|serve={serve}|bodyTid={o.bodyTid}|readTid={o.readTid}|writeTid={o.writeTid}" ++
+        s!"|requestHex={orDash o.requestHex}|replyHex={orDash o.replyHex}" ++
+        s!"|closeOk={boolText o.closeOk}|failText={orDash o.failText}" ++
+        s!"|terminalCalls={o.terminalCalls}|stoppedWrote={boolText o.stoppedWrote}" ++
+        s!"|stewardError={orDash err}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}")
+      Runtime.Io.stop
+      return 0
+
+private structure Md3cObs where
+  bodyTid : Nat := 0
+  closeOk : Bool := false
+deriving Inhabited
+
+private def runMd3c (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md3cObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let closeOk ← Runtime.Io.closeRaw c
+        obs.atomically do modify (fun o => { o with closeOk := closeOk })
+        completion.done ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, o) =>
+      say (s!"md3c|serve={serve}|bodyTid={o.bodyTid}|closeOk={boolText o.closeOk}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MD3a" :: announce :: marker :: _ => MachineDirectContract.runMd3a announce marker
+  | "MD3b" :: announce :: marker :: _ => MachineDirectContract.runMd3b announce marker
+  | "MD3c" :: announce :: _ => MachineDirectContract.runMd3c announce
+  | _ => IO.println "md|usage=MD3a|MD3b|MD3c <announce> [marker-dir]"; return 2
+LEAN
+}
+
+wait_marker_file() {
+  local marker="$1" bound="$2"
+  local deadline=$((SECONDS + bound))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -f "$marker" ] && [ -s "$marker" ] && [ -z "$(tail -c 1 "$marker" 2>/dev/null)" ]; then
+      return 0
+    fi
+    sleep 0.02
+  done
+  [ -f "$marker" ] && [ -s "$marker" ] && [ -z "$(tail -c 1 "$marker" 2>/dev/null)" ]
+}
+
+run_md3a() {
+  local log="$tmp/md3a.log" announce="$tmp/md3a.announce" mdir="$tmp/md3a.markers"
+  local c1_log="$tmp/md3a.c1" c2_log="$tmp/md3a.c2"
+  local rec fields serve kind text rebind bh bf ah af
+  local c1_fields c2_fields
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md3" "$log" "$announce" MD3a "$announce" "$mdir"
+  timeout "$client_bound" python3 "$tmp/client.py" simple "$addr_port" "$mdir" "md3-body2" \
+    "$(hex_of "1")" "$client_bound" >"$c1_log" 2>"$c1_log.err" &
+  client_pid=$!
+  wait_marker_file "$mdir/md3-body1" "$marker_bound" ||
+    setup_error "MD3a body1 did not start" "log: $(tr '\n' ' ' <"$log" | cut -c1-400)"
+  timeout "$client_bound" python3 "$tmp/client.py" simple "$addr_port" "$mdir" "md3-body1-replied" \
+    "$(hex_of "2")" "$client_bound" >"$c2_log" 2>"$c2_log.err" &
+  aux_pid=$!
+  wait "$client_pid" || setup_error "MD3a client1 exited nonzero" "$(cat "$c1_log.err" 2>/dev/null)"
+  client_pid=""
+  wait "$aux_pid" || setup_error "MD3a client2 exited nonzero" "$(cat "$c2_log.err" 2>/dev/null)"
+  aux_pid=""
+  finish_caller "$log" || then_failed "the MD3a caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md3a)"
+  record_is "$rec" serve serveKind serveText beforeHits beforeFallbacks afterHits afterFallbacks rebind ||
+    setup_error "the MD3a caller record is not the declared field list" "record: [$rec]"
+  serve="$(field serve "$rec")" || setup_error "MD3a serve absent" "$rec"
+  kind="$(field serveKind "$rec")" || setup_error "MD3a serveKind absent" "$rec"
+  text="$(field serveText "$rec")" || setup_error "MD3a serveText absent" "$rec"
+  rebind="$(field rebind "$rec")" || setup_error "MD3a rebind absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$serve" = "error" ] ||
+    then_failed "serveSingleOwner returned [$serve], expected the body error" "record: [$rec]"
+  [ "$kind" = "userError" ] && [ "$text" = "md3-body-fail" ] ||
+    then_failed "serveSingleOwner returned $kind [$text], expected userError [md3-body-fail]" "record: [$rec]"
+  [ $((ah - bh)) -eq 3 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD3a directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=3 fallbacks=0" \
+      "record: [$rec]"
+  [ "$rebind" = "ok" ] ||
+    then_failed "MD3a rebinding the announced address after one no-op runOn failed: [$rebind]"
+  c1_fields="$(one_complete_record "$c1_log" client)"
+  c2_fields="$(one_complete_record "$c2_log" client)"
+  record_is "$c1_fields" result len hex || setup_error "MD3a client1 record malformed" "record: [$c1_fields]"
+  record_is "$c2_fields" result len hex || setup_error "MD3a client2 record malformed" "record: [$c2_fields]"
+  [ "$(field result "$c1_fields")" = "eof" ] ||
+    then_failed "MD3a client1 observed $(field result "$c1_fields"), expected eof" "record: [$c1_fields]"
+  [ "$(field result "$c2_fields")" = "eof" ] ||
+    then_failed "MD3a client2 observed $(field result "$c2_fields"), expected eof" "record: [$c2_fields]"
+  local exp1
+  exp1="1md3-reply"
+  [ "$(field len "$c1_fields")" = "$(printf '%s' "$exp1" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$c1_fields")" = "$(hex_field "$exp1")" ] ||
+    then_failed "MD3a client1 received len=$(field len "$c1_fields") hex=$(field hex "$c1_fields"), expected $exp1" \
+      "record: [$c1_fields]"
+  [ "$(field len "$c2_fields")" = "0" ] && [ "$(field hex "$c2_fields")" = "-" ] ||
+    then_failed "MD3a client2 received bytes from a throwing body: record [$c2_fields]" "expected EOF and no bytes"
+  printf 'MD3a Then holds — serve=error userError [md3-body-fail] both peers EOF hits=3 rebind=ok\n'
+}
+
+run_md3b() {
+  local log="$tmp/md3b.log" announce="$tmp/md3b.announce" mdir="$tmp/md3b.markers"
+  local client_log="$tmp/md3b.client" rec fields client_fields
+  local exp="Q-md3b-reply"
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md3" "$log" "$announce" MD3b "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "stopped" "$(hex_of "Q")" "$client_log"
+  finish_caller "$log" || then_failed "the MD3b caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md3b)"
+  record_is "$rec" serve bodyTid readTid writeTid requestHex replyHex closeOk failText terminalCalls \
+    stoppedWrote stewardError beforeHits beforeFallbacks afterHits afterFallbacks ||
+    setup_error "the MD3b caller record is not the declared field list" "record: [$rec]"
+  fields="$(field serve "$rec")"
+  [ "$fields" = "ok" ] || then_failed "MD3b serveSingleOwner returned [$fields], expected ok" "record: [$rec]"
+  [ "$(field stoppedWrote "$rec")" = "1" ] ||
+    then_failed "MD3b steward did not write the stopped marker after Executor.stop" "record: [$rec]"
+  [ "$(field stewardError "$rec")" = "-" ] ||
+    then_failed "MD3b steward reported an error: $(field stewardError "$rec")" "record: [$rec]"
+  [ "$(field terminalCalls "$rec")" = "1" ] ||
+    then_failed "MD3b body terminal count is $(field terminalCalls "$rec"), expected 1" "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD3b body recorded a failure: $(field failText "$rec")" "record: [$rec]"
+  [ "$(field requestHex "$rec")" = "$(hex_field "Q")" ] ||
+    then_failed "MD3b body read hex $(field requestHex "$rec"), expected $(hex_field "Q")" "record: [$rec]"
+  [ "$(field replyHex "$rec")" = "$(hex_field "$exp")" ] ||
+    then_failed "MD3b body reply hex $(field replyHex "$rec"), expected $(hex_field "$exp")" "record: [$rec]"
+  [ "$(field closeOk "$rec")" = "1" ] ||
+    then_failed "MD3b closeRaw was not 1" "record: [$rec]"
+  [ "$(field bodyTid "$rec")" = "$(field readTid "$rec")" ] &&
+    [ "$(field bodyTid "$rec")" = "$(field writeTid "$rec")" ] ||
+    then_failed "MD3b callbacks ran on tids $(field readTid "$rec")/$(field writeTid "$rec"), not body tid $(field bodyTid "$rec")"
+  local bh bf ah af
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD3b directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD3b client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD3b client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$exp" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$exp")" ] ||
+    then_failed "MD3b client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $exp" \
+      "record: [$client_fields]"
+  printf 'MD3b Then holds — stop relieved pending direct read, serve=ok, exact reply+EOF, terminalCalls=1\n'
+}
+
+run_md3c() {
+  local log="$tmp/md3c.log" announce="$tmp/md3c.announce" mdir="$tmp/md3c.markers"
+  local client_log="$tmp/md3c.client" rec client_fields bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md3" "$log" "$announce" MD3c "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "" "$client_log"
+  finish_caller "$log" || then_failed "the MD3c caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md3c)"
+  record_is "$rec" serve bodyTid closeOk beforeHits beforeFallbacks afterHits afterFallbacks ||
+    setup_error "the MD3c caller record is not the declared field list" "record: [$rec]"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "MD3c serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$(field closeOk "$rec")" = "1" ] ||
+    then_failed "MD3c closeRaw returned $(field closeOk "$rec"), expected 1" "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 0 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD3c directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected 0/0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD3c client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD3c client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "0" ] && [ "$(field hex "$client_fields")" = "-" ] ||
+    then_failed "MD3c client observed unexpected bytes: record [$client_fields]"
+  printf 'MD3c Then holds — explicit closeRaw=1 with completion.done, serve=ok, peer EOF\n'
+}
+
+run_md3() {
+  local src="$tmp/Md3.lean" exe="$tmp/md3"
+  md3_source "$src"
+  prepare_caller "$src" "$exe"
+  run_md3a
+  run_md3b
+  run_md3c
+  printf 'MD3 Then holds\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD4 — Conn.setDelivery refusal on a direct view and awaited Conn general fallback
+# ---------------------------------------------------------------------------------------------------
+md4_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md4Obs where
+  entryTid : Nat := 0
+  refusalKind : String := "-"
+  refusalText : String := "-"
+  requestHex : String := ""
+  replyHex : String := ""
+  writeTid : Nat := 0
+  closeOk : Bool := false
+  failText : String := ""
+deriving Inhabited
+
+private def runMd4 (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md4Obs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let entryTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with entryTid := entryTid })
+        try
+          LeanIn.Runtime.Conn.setDelivery c
+            (fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit))
+            (fun (_ : LeanIn.Task.Item) => (pure () : BaseIO Unit))
+          obs.atomically do modify (fun o => { o with refusalKind := "accepted", refusalText := "-" })
+        catch err =>
+          obs.atomically do modify (fun o =>
+            { o with refusalKind := errorKind err, refusalText := errorText err })
+        let reqRes ← Runtime.runOn lp e (LeanIn.Runtime.Conn.recv c hooks 1024)
+        match reqRes with
+        | .error err =>
+            obs.atomically do modify (fun o =>
+              { o with failText := errorKind err ++ ":" ++ errorText err })
+            completion.fail err
+        | .ok none =>
+            obs.atomically do modify (fun o => { o with failText := "eof" })
+            completion.fail (IO.userError "md4: eof before request")
+        | .ok (some req) =>
+            let reply := req ++ "md4-reply\n".toUTF8
+            obs.atomically do modify (fun o =>
+              { o with requestHex := hexBytes req, replyHex := hexBytes reply })
+            Runtime.Io.sendAllRaw c #[reply] (fun w => do
+              let writeTid := (← IO.getTID).toNat
+              match w with
+              | .error err =>
+                  obs.atomically do modify (fun o =>
+                    { o with writeTid := writeTid, failText := errorKind err ++ ":" ++ errorText err })
+                  completion.fail err
+              | .ok () =>
+                  let closeOk ← Runtime.Io.closeRaw c
+                  obs.atomically do modify (fun o =>
+                    { o with writeTid := writeTid, closeOk := closeOk })
+                  completion.done ())
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, o) =>
+      say (s!"md4|loopOwnerTid={loopOwner}|entryTid={o.entryTid}" ++
+        s!"|refusalKind={orDash o.refusalKind}|refusalText={orDash o.refusalText}" ++
+        s!"|requestHex={orDash o.requestHex}|replyHex={orDash o.replyHex}|writeTid={o.writeTid}" ++
+        s!"|closeOk={boolText o.closeOk}|failText={orDash o.failText}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | announce :: _ => MachineDirectContract.runMd4 announce
+  | _ => IO.println "md|usage=MD4 <announce>"; return 2
+LEAN
+}
+
+run_md4() {
+  local src="$tmp/Md4.lean" exe="$tmp/md4" log="$tmp/md4.log"
+  local announce="$tmp/md4.announce" mdir="$tmp/md4.markers" client_log="$tmp/md4.client"
+  local request=$'md4-request\n' expected=$'md4-request\nmd4-reply\n'
+  local rec client_fields loop_owner entry_tid write_tid refusal_kind refusal_text
+  local request_hex reply_hex bh bf ah af
+  readonly md4_refusal='Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop thread and it has no installable delivery route'
+  mkdir -p "$mdir"
+  md4_source "$src"
+  prepare_caller "$src" "$exe"
+  start_caller_and_wait_addr "$exe" "$log" "$announce" "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "$request")" "$client_log"
+  finish_caller "$log" || then_failed "the MD4 caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md4)"
+  record_is "$rec" loopOwnerTid entryTid refusalKind refusalText requestHex replyHex writeTid \
+    closeOk failText beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD4 caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD4 loopOwnerTid absent" "$rec"
+  entry_tid="$(field entryTid "$rec")" || setup_error "MD4 entryTid absent" "$rec"
+  write_tid="$(field writeTid "$rec")" || setup_error "MD4 writeTid absent" "$rec"
+  refusal_kind="$(field refusalKind "$rec")" || setup_error "MD4 refusalKind absent" "$rec"
+  refusal_text="$(field refusalText "$rec")" || setup_error "MD4 refusalText absent" "$rec"
+  request_hex="$(field requestHex "$rec")" || setup_error "MD4 requestHex absent" "$rec"
+  reply_hex="$(field replyHex "$rec")" || setup_error "MD4 replyHex absent" "$rec"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "MD4 serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$refusal_kind" = "userError" ] && [ "$refusal_text" = "$md4_refusal" ] ||
+    then_failed "setDelivery refusal was $refusal_kind [$refusal_text], expected userError with the pinned text" \
+      "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD4 body recorded a failure: $(field failText "$rec")" "record: [$rec]"
+  [ "$entry_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] ||
+    then_failed "MD4 entry/write tids $entry_tid/$write_tid are not loop owner tid $loop_owner" "record: [$rec]"
+  [ "$request_hex" = "$(hex_field "$request")" ] ||
+    then_failed "MD4 awaited recv recorded hex $request_hex, expected $(hex_field "$request")" "record: [$rec]"
+  [ "$reply_hex" = "$(hex_field "$expected")" ] ||
+    then_failed "MD4 response hex $reply_hex, expected $(hex_field "$expected")" "record: [$rec]"
+  [ "$(field closeOk "$rec")" = "1" ] || then_failed "MD4 closeRaw was not 1" "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD4 directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD4 client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD4 client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD4 client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $expected" \
+      "record: [$client_fields]"
+  printf 'MD4 Then holds — setDelivery refused with pinned text, awaited recv + direct sendAllRaw replied\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD5 — compiled Op.Interface body: direct swept read + unswept fallback
+# ---------------------------------------------------------------------------------------------------
+md5_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private initialize md5EntryTid : IO.Ref (Option Nat) ← IO.mkRef none
+private initialize md5CloseOk : IO.Ref Bool ← IO.mkRef false
+
+async def md5Codec (ops : LeanIn.Async.Op.Interface) : Unit := do
+  (do
+    let tid ← IO.getTID
+    md5EntryTid.set (some tid.toNat))
+  let r : LeanIn.Async.Op.ReadResult :=
+    await (LeanIn.Async.Op.read ops (offset 60000) 1024)
+  match r with
+  | some (.ok (some data)) =>
+      let reply := data ++ "md5-reply\n".toUTF8
+      let sent : Except IO.Error Unit := await (LeanIn.Async.Op.sendAll ops #[reply])
+      match sent with
+      | .ok () =>
+          let closed : Bool := await (LeanIn.Async.Op.close ops)
+          (do md5CloseOk.set closed)
+          return ()
+      | .error e => throw e
+  | some (.ok none) => throw (IO.userError "md5: eof before request")
+  | some (.error e) => throw e
+  | none => throw (IO.userError "md5: read stalled")
+
+private structure Md5Obs where
+  bodyTid : Nat := 0
+  doneTid : Nat := 0
+  failText : String := ""
+deriving Inhabited
+
+private def runMd5 (arm announcePath : String) : IO UInt32 := do
+  md5EntryTid.set none
+  md5CloseOk.set false
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let obs ← Std.Mutex.new ({} : Md5Obs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let hcClock := Runtime.HarnessClock.clock hc
+        let noFire ← LeanIn.Task.Cancel.new
+        let _ ← hcClock.scheduleCancel (offset 60000) noFire (pure ()) (pure ())
+        let clock : Runtime.Clock :=
+          if arm == "MD5a" then { hcClock with swept := true } else hcClock
+        let inner : LeanIn.Async.CompletionOf IO.Error Unit :=
+          { done := fun () => do
+              let tid := (← IO.getTID).toNat
+              obs.atomically do modify (fun o => { o with doneTid := tid })
+              completion.done ()
+            fail := fun err => do
+              obs.atomically do modify (fun o =>
+                { o with failText := errorKind err ++ ":" ++ errorText err })
+              completion.fail err }
+        md5Codec.run (LeanIn.Async.Op.leanIn c clock) inner
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let entry? ← md5EntryTid.get
+    let closeOk ← md5CloseOk.get
+    let o ← obs.atomically do pure (← get)
+    let entry := match entry? with
+      | some tid => tid
+      | none => 0
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks,
+      serve, entry, closeOk, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, entry, closeOk, o) =>
+      say (s!"md5|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|entryTid={entry}" ++
+        s!"|doneTid={o.doneTid}|closeOk={boolText closeOk}|failText={orDash o.failText}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | arm :: announce :: _ => MachineDirectContract.runMd5 arm announce
+  | _ => IO.println "md|usage=MD5a|MD5b <announce>"; return 2
+LEAN
+}
+
+run_md5_arm() {
+  local arm="$1"
+  local log="$tmp/$arm.log" announce="$tmp/$arm.announce"
+  local mdir="$tmp/$arm.markers" client_log="$tmp/$arm.client"
+  local request=$'md5-request\n' expected=$'md5-request\nmd5-reply\n'
+  local rec client_fields loop_owner body_tid entry_tid done_tid close_ok bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md5" "$log" "$announce" "$arm" "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "$request")" "$client_log"
+  finish_caller "$log" || then_failed "the $arm caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md5)"
+  record_is "$rec" loopOwnerTid bodyTid entryTid doneTid closeOk failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the $arm caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "$arm loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "$arm bodyTid absent" "$rec"
+  entry_tid="$(field entryTid "$rec")" || setup_error "$arm entryTid absent" "$rec"
+  done_tid="$(field doneTid "$rec")" || setup_error "$arm doneTid absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "$arm closeOk absent" "$rec"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "$arm serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "$arm handler failed: $(field failText "$rec")" "record: [$rec]"
+  [ "$entry_tid" = "$loop_owner" ] && [ "$done_tid" = "$loop_owner" ] && [ "$body_tid" = "$loop_owner" ] ||
+    then_failed "$arm handler tids entry=$entry_tid done=$done_tid body=$body_tid, expected loop owner $loop_owner" \
+      "record: [$rec]"
+  [ "$close_ok" = "1" ] || then_failed "$arm Op.close reported $close_ok, expected 1" "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  if [ "$arm" = "MD5a" ]; then
+    [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+      then_failed "$arm directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+        "record: [$rec]"
+  else
+    [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 1 ] ||
+      then_failed "$arm directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=1" \
+        "record: [$rec]"
+  fi
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "$arm client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "$arm client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "$arm client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $expected" \
+      "record: [$client_fields]"
+  printf '%s\n' "$rec"
+}
+
+run_md5() {
+  local src="$tmp/Md5.lean" exe="$tmp/md5"
+  md5_source "$src"
+  prepare_caller "$src" "$exe"
+  run_md5_arm MD5a >/dev/null
+  run_md5_arm MD5b >/dev/null
+  printf 'MD5 Then holds — MD5a swept direct read+sendAll (hits=2, fallbacks=0), MD5b unswept fallback read+direct sendAll (hits=1, fallbacks=1)\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD6 — VM no-scope/runAsync integration, cross-thread first-wins, scoped control, pure-attempt inline
+# ---------------------------------------------------------------------------------------------------
+md6_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private def vmIoLift (act : IO Unit) : Runtime.VM Unit :=
+  Runtime.VM.ioE (fun kok kerr => do
+    try
+      act
+      kok ()
+    catch err => kerr err)
+
+private def runVmCounted {α : Type} (m : Runtime.VM α) : IO (α × Nat) := do
+  let cell ← IO.Promise.new (α := Option α)
+  let count ← Std.Mutex.new (0 : Nat)
+  Runtime.VM.runAsync m (fun v => do
+    let n ← count.atomically do
+      let c ← get
+      set (c + 1)
+      pure (c + 1)
+    if n == 1 then IO.Promise.resolve (some v) cell)
+  match ← IO.wait (IO.Promise.result? cell) with
+  | some (some v) =>
+      let n ← count.atomically do pure (← get)
+      pure (v, n)
+  | _ => throw (IO.userError "the VM machine completed with no value")
+
+private structure Md6aObs where
+  bodyTid : Nat := 0
+  resumeTid : Nat := 0
+  resumeCount : Nat := 0
+  requestHex : String := ""
+  replyHex : String := ""
+  failText : String := ""
+deriving Inhabited
+
+private def runMd6a (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md6aObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        let machine : Runtime.VM ByteArray := do
+          let req? ← Runtime.VM.recv c
+          match req? with
+          | none => throw (IO.userError "md6a: eof before request")
+          | some req =>
+              let _ ← vmIoLift (obs.atomically do modify (fun o => { o with requestHex := hexBytes req }))
+              let reply := req ++ "md6a-reply\n".toUTF8
+              Runtime.VM.sendAll c #[reply]
+              let leafValue : Nat ← Runtime.VM.ioE (fun kok _ => kok 7)
+              if leafValue != 7 then
+                throw (IO.userError "md6a: ioLeaf value mismatch")
+              Runtime.VM.close c
+              return reply
+        Runtime.VM.runAsync machine (fun reply => do
+          let tid := (← IO.getTID).toNat
+          let n ← obs.atomically do
+            let o ← get
+            let o' := { o with resumeTid := tid, replyHex := hexBytes reply,
+                               resumeCount := o.resumeCount + 1 }
+            set o'
+            pure o'.resumeCount
+          if n == 1 then completion.done ())
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, o) =>
+      say (s!"md6a|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|resumeTid={o.resumeTid}" ++
+        s!"|resumeCount={o.resumeCount}|requestHex={orDash o.requestHex}|replyHex={orDash o.replyHex}" ++
+        s!"|failText={orDash o.failText}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private structure Md6bObs where
+  bodyTid : Nat := 0
+  requestHex : String := ""
+  replyHex : String := ""
+  resumeCounts : String := "-"
+  failText : String := ""
+deriving Inhabited
+
+private def runMd6b (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md6bObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        Runtime.Io.recvRaw c 64 (fun r => do
+          match r with
+          | .error err => completion.fail err
+          | .ok none => completion.fail (IO.userError "md6b: eof before request")
+          | .ok (some req) =>
+              try
+                let raiseOut ← runVmCounted
+                  (Runtime.VM.requestScope (show Runtime.VM Unit from do throw (IO.userError "md6b-raise")))
+                let abortOut ← runVmCounted
+                  (Runtime.VM.requestScope
+                    ((Runtime.VM.abort (IO.userError "md6b-abort-reason") : Runtime.VM Unit)))
+                let ioOut ← runVmCounted
+                  (show Runtime.VM Nat from do
+                    let v : Nat ← Runtime.VM.ioE (fun kok _ => kok 11)
+                    return v)
+                let ioThrowOut ← runVmCounted
+                  (Runtime.VM.requestScope
+                    ((Runtime.VM.ioE (fun _ kerr => kerr (IO.userError "md6b-io-throw")) :
+                      Runtime.VM Unit)))
+                let raiseTxt := match raiseOut.1 with
+                  | .error err => errorKind err ++ ":" ++ errorText err
+                  | .ok _ => "unexpected-ok"
+                  | .aborted err => "unexpected-abort:" ++ errorText err
+                let abortTxt := match abortOut.1 with
+                  | .aborted err => errorKind err ++ ":" ++ errorText err
+                  | .ok _ => "unexpected-ok"
+                  | .error err => "unexpected-error:" ++ errorText err
+                let ioTxt := "io:" ++ toString ioOut.1
+                let ioThrowTxt := match ioThrowOut.1 with
+                  | .error err => errorKind err ++ ":" ++ errorText err
+                  | .ok _ => "unexpected-ok"
+                  | .aborted err => "unexpected-abort:" ++ errorText err
+                let counts := s!"{raiseOut.2},{abortOut.2},{ioOut.2},{ioThrowOut.2}"
+                let reply := req ++
+                  ("|md6b-response|" ++ raiseTxt ++ "|" ++ abortTxt ++ "|" ++ ioTxt ++ "|" ++
+                    ioThrowTxt ++ "\n").toUTF8
+                obs.atomically do modify (fun o =>
+                  { o with requestHex := hexBytes req, replyHex := hexBytes reply,
+                           resumeCounts := counts })
+                Runtime.Io.sendAllRaw c #[reply] (fun w => do
+                  match w with
+                  | .error err =>
+                      obs.atomically do modify (fun o =>
+                        { o with failText := errorKind err ++ ":" ++ errorText err })
+                      completion.fail err
+                  | .ok () =>
+                      let _ ← Runtime.Io.closeRaw c
+                      completion.done ())
+              catch err =>
+                obs.atomically do modify (fun o =>
+                  { o with failText := errorKind err ++ ":" ++ errorText err })
+                completion.fail err)
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, o) =>
+      say (s!"md6b|bodyTid={o.bodyTid}|requestHex={orDash o.requestHex}" ++
+        s!"|replyHex={orDash o.replyHex}|resumeCounts={orDash o.resumeCounts}" ++
+        s!"|failText={orDash o.failText}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private structure Md6cObs where
+  registrationTid : Nat := 0
+  helperTid : Nat := 0
+  resumeTid : Nat := 0
+  resumeValue : Nat := 0
+  resumeCount : Nat := 0
+  helperFinished : Bool := false
+  failText : String := ""
+deriving Inhabited
+
+private def runMd6c : IO UInt32 := do
+  let stored ← Std.Mutex.new (none : Option (Nat → IO Unit))
+  let storedReady ← IO.Promise.new (α := Unit)
+  let machine : Runtime.VM Nat := do
+    let v : Nat ← Runtime.VM.ioE (fun kok _ => do
+      stored.atomically do set (some kok)
+      IO.Promise.resolve () storedReady)
+    return v
+  let obs ← Std.Mutex.new ({} : Md6cObs)
+  let obsSet (f : Md6cObs → Md6cObs) : IO Unit := obs.atomically do modify f
+  let registrationTid := (← IO.getTID).toNat
+  obsSet (fun o => { o with registrationTid := registrationTid })
+  let resumeCount ← Std.Mutex.new (0 : Nat)
+  let resumed ← IO.Promise.new (α := Unit)
+  Runtime.VM.runAsync machine (fun v => do
+    let tid := (← IO.getTID).toNat
+    let n ← resumeCount.atomically do
+      let c ← get
+      set (c + 1)
+      pure (c + 1)
+    if n == 1 then
+      obsSet (fun o => { o with resumeTid := tid, resumeValue := v })
+      IO.Promise.resolve () resumed)
+  let _ ← IO.wait (IO.Promise.result? storedReady)
+  let helperDone ← IO.Promise.new (α := Unit)
+  let helperFail ← Std.Mutex.new (none : Option String)
+  let helper ← IO.asTask (do
+      try
+        let htid := (← IO.getTID).toNat
+        obsSet (fun o => { o with helperTid := htid })
+        let stored? ← stored.atomically do pure (← get)
+        match stored? with
+        | none => throw (IO.userError "md6c: no stored leaf callback")
+        | some kok =>
+            kok 7
+            kok 9
+        obsSet (fun o => { o with helperFinished := true })
+        IO.Promise.resolve () helperDone
+      catch err =>
+        helperFail.atomically do set (some (errorKind err ++ ":" ++ errorText err))
+        IO.Promise.resolve () helperDone) _root_.Task.Priority.dedicated
+  let _ ← IO.wait (IO.Promise.result? helperDone)
+  let _ ← IO.wait helper
+  let _ ← IO.wait (IO.Promise.result? resumed)
+  let o ← obs.atomically do pure (← get)
+  let count ← resumeCount.atomically do pure (← get)
+  let fail ← helperFail.atomically do pure ((← get).getD "-")
+  let merged := { o with resumeCount := count, failText := fail }
+  say (s!"md6c|registrationTid={merged.registrationTid}|helperTid={merged.helperTid}" ++
+    s!"|resumeTid={merged.resumeTid}|resumeValue={merged.resumeValue}" ++
+    s!"|resumeCount={merged.resumeCount}|helperFinished={boolText merged.helperFinished}" ++
+    s!"|failText={orDash merged.failText}")
+  return 0
+
+private structure Md6dObs where
+  nonCancelledOutcomeKind : String := "-"
+  nonCancelledOutcomeValue : String := "-"
+  nonCancelledResumes : Nat := 0
+  nonCancelledCleanups : Nat := 0
+  cancelledOutcomeKind : String := "-"
+  cancelledOutcomeText : String := "-"
+  cancelledResumes : Nat := 0
+  cancelledCleanups : Nat := 0
+  cancelledPostSteps : Nat := 0
+  cancelledLateAccepted : Bool := false
+  cancelledResumeTid : Nat := 0
+  stewardTid : Nat := 0
+  stewardError : String := "-"
+deriving Inhabited
+
+private def runMd6d : IO UInt32 := do
+  -- Non-cancelled scoped arm.
+  let scope1 ← Runtime.Scope.new
+  let cleanup1 ← Std.Mutex.new (0 : Nat)
+  let out1 ← Std.Mutex.new (none : Option (Runtime.Outcome Nat))
+  let res1 ← Std.Mutex.new (0 : Nat)
+  let machine1 : Runtime.VM (Runtime.Outcome Nat) :=
+    Runtime.VM.requestScope (Runtime.VM.withScope
+      (fun s => Runtime.Scope.onExit s (cleanup1.atomically do modify (· + 1)))
+      (show Runtime.VM Nat from do
+        let v : Nat ← Runtime.VM.ioE (fun kok _ => kok 5)
+        return v))
+  Runtime.VM.runAsyncScoped scope1 machine1 (fun o => do
+    let n ← res1.atomically do
+      let c ← get
+      set (c + 1)
+      pure (c + 1)
+    if n == 1 then out1.atomically do set (some o))
+  let c1 ← cleanup1.atomically do pure (← get)
+  let r1 ← res1.atomically do pure (← get)
+  let o1? ← out1.atomically do pure (← get)
+  let (k1, v1) := match o1? with
+    | some (.ok v) => ("ok", toString v)
+    | some (.error e) => ("error", errorKind e ++ ":" ++ errorText e)
+    | some (.aborted e) => ("aborted", errorKind e ++ ":" ++ errorText e)
+    | none => ("none", "-")
+  -- Cancelled scoped arm.
+  let outer ← Runtime.Scope.new
+  let scopeRef ← Std.Mutex.new (none : Option Runtime.Scope)
+  let leafParked ← IO.Promise.new (α := Unit)
+  let cancelled ← IO.Promise.new (α := Unit)
+  let resumed ← IO.Promise.new (α := Unit)
+  let stored ← Std.Mutex.new (none : Option (Nat → IO Unit))
+  let cleanup2 ← Std.Mutex.new (0 : Nat)
+  let postSteps ← Std.Mutex.new (0 : Nat)
+  let out2 ← Std.Mutex.new (none : Option (Runtime.Outcome Nat))
+  let res2 ← Std.Mutex.new (0 : Nat)
+  let resumeTid2 ← Std.Mutex.new (0 : Nat)
+  let stewardErr ← Std.Mutex.new (none : Option String)
+  let stewardTidRef ← Std.Mutex.new (0 : Nat)
+  let machine2 : Runtime.VM (Runtime.Outcome Nat) :=
+    Runtime.VM.requestScope (Runtime.VM.withScope
+      (fun s => do
+        scopeRef.atomically do set (some s)
+        Runtime.Scope.onExit s (cleanup2.atomically do modify (· + 1)))
+      (show Runtime.VM Nat from do
+        let v : Nat ← Runtime.VM.ioE (fun kok _ => do
+          stored.atomically do set (some kok)
+          IO.Promise.resolve () leafParked)
+        postSteps.atomically do modify (· + 1)
+        return v))
+  let steward ← IO.asTask (do
+      try
+        stewardTidRef.atomically do set ((← IO.getTID).toNat)
+        let _ ← IO.wait (IO.Promise.result? leafParked)
+        let s? ← scopeRef.atomically do pure (← get)
+        match s? with
+        | none => throw (IO.userError "md6d: no scope was published")
+        | some s => Runtime.Scope.cancelNow s
+        IO.Promise.resolve () cancelled
+      catch err =>
+        stewardErr.atomically do set (some (errorKind err ++ ":" ++ errorText err))
+        IO.Promise.resolve () cancelled) _root_.Task.Priority.dedicated
+  Runtime.VM.runAsyncScoped outer machine2 (fun o => do
+    let n ← res2.atomically do
+      let c ← get
+      set (c + 1)
+      pure (c + 1)
+    if n == 1 then
+      out2.atomically do set (some o)
+      resumeTid2.atomically do set ((← IO.getTID).toNat)
+      IO.Promise.resolve () resumed)
+  let _ ← IO.wait (IO.Promise.result? leafParked)
+  let _ ← IO.wait (IO.Promise.result? cancelled)
+  let _ ← IO.wait (IO.Promise.result? resumed)
+  -- Late completion after cancellation: must not run the machine continuation.
+  let postBefore ← postSteps.atomically do pure (← get)
+  let stored? ← stored.atomically do pure (← get)
+  match stored? with
+  | none => pure ()
+  | some kok => kok 99
+  let postAfter ← postSteps.atomically do pure (← get)
+  let lateAccepted := postAfter > postBefore
+  -- Repeat cancel and exit must leave cleanup count at one.
+  let s? ← scopeRef.atomically do pure (← get)
+  match s? with
+  | none => pure ()
+  | some s => do
+      Runtime.Scope.cancelNow s
+      Runtime.Scope.exit s
+  let _ ← IO.wait steward
+  let c2 ← cleanup2.atomically do pure (← get)
+  let r2 ← res2.atomically do pure (← get)
+  let tid2 ← resumeTid2.atomically do pure (← get)
+  let o2? ← out2.atomically do pure (← get)
+  let (k2, v2) := match o2? with
+    | some (.ok v) => ("ok", toString v)
+    | some (.error e) => ("error", errorKind e ++ ":" ++ errorText e)
+    | some (.aborted e) => ("aborted", errorKind e ++ ":" ++ errorText e)
+    | none => ("none", "-")
+  let stid ← stewardTidRef.atomically do pure (← get)
+  let serr ← stewardErr.atomically do pure ((← get).getD "-")
+  say (s!"md6d|nonCancelledOutcomeKind={k1}|nonCancelledOutcomeValue={v1}" ++
+    s!"|nonCancelledResumes={r1}|nonCancelledCleanups={c1}" ++
+    s!"|cancelledOutcomeKind={k2}|cancelledOutcomeText={orDash v2}" ++
+    s!"|cancelledResumes={r2}|cancelledCleanups={c2}" ++
+    s!"|cancelledPostSteps={postAfter}|cancelledLateAccepted={boolText lateAccepted}" ++
+    s!"|cancelledResumeTid={tid2}|stewardTid={stid}|stewardError={orDash serr}")
+  return 0
+
+private structure Md6eObs where
+  bodyTid : Nat := 0
+  resumeTid : Nat := 0
+  resumeCount : Nat := 0
+  inlineResume : Bool := false
+  outcomeText : String := "-"
+  replyHex : String := ""
+  failText : String := ""
+deriving Inhabited
+
+private def runMd6e (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md6eObs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some _owner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let bodyTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+        Runtime.Io.recvRaw c 64 (fun r => do
+          match r with
+          | .error err => completion.fail err
+          | .ok none => completion.fail (IO.userError "md6e: eof before request")
+          | .ok (some req) =>
+              try
+                let inCall ← Std.Mutex.new true
+                Runtime.VM.runAsync
+                  (Runtime.VM.attempt ((pure (1 : Nat)) : Runtime.VM Nat))
+                  (fun outcome => do
+                    let tid := (← IO.getTID).toNat
+                    let wasInCall ← inCall.atomically do pure (← get)
+                    let txt := match outcome with
+                      | .ok v => "ok:" ++ toString v
+                      | .error err => "error:" ++ errorKind err ++ ":" ++ errorText err
+                    let n ← obs.atomically do
+                      let o ← get
+                      let o' := { o with resumeTid := tid, resumeCount := o.resumeCount + 1,
+                                         inlineResume := wasInCall, outcomeText := txt }
+                      set o'
+                      pure o'.resumeCount
+                    if n != 1 then pure ())
+                inCall.atomically do set false
+                let o ← obs.atomically do pure (← get)
+                let reply := req ++
+                  ("|md6e|" ++ o.outcomeText ++ "|inline=" ++ boolText o.inlineResume ++ "\n").toUTF8
+                obs.atomically do modify (fun x => { x with replyHex := hexBytes reply })
+                Runtime.Io.sendAllRaw c #[reply] (fun w => do
+                  match w with
+                  | .error err =>
+                      obs.atomically do modify (fun x =>
+                        { x with failText := errorKind err ++ ":" ++ errorText err })
+                      completion.fail err
+                  | .ok () =>
+                      let _ ← Runtime.Io.closeRaw c
+                      completion.done ())
+              catch err =>
+                obs.atomically do modify (fun x =>
+                  { x with failText := errorKind err ++ ":" ++ errorText err })
+                completion.fail err)
+        pure ()
+      catch err =>
+        completion.fail err
+    let serve : String ← try
+        match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (bh, bf, ah, af, serve, o) =>
+      say (s!"md6e|bodyTid={o.bodyTid}|resumeTid={o.resumeTid}|resumeCount={o.resumeCount}" ++
+        s!"|inlineResume={boolText o.inlineResume}|outcomeText={orDash o.outcomeText}" ++
+        s!"|replyHex={orDash o.replyHex}|failText={orDash o.failText}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MD6a" :: announce :: _ => MachineDirectContract.runMd6a announce
+  | "MD6b" :: announce :: _ => MachineDirectContract.runMd6b announce
+  | "MD6c" :: _ => MachineDirectContract.runMd6c
+  | "MD6d" :: _ => MachineDirectContract.runMd6d
+  | "MD6e" :: announce :: _ => MachineDirectContract.runMd6e announce
+  | _ => IO.println "md|usage=MD6a|MD6b|MD6c|MD6d|MD6e ..."; return 2
+LEAN
+}
+
+run_md6a() {
+  local log="$tmp/md6a.log" announce="$tmp/md6a.announce" mdir="$tmp/md6a.markers"
+  local client_log="$tmp/md6a.client" rec client_fields
+  local request=$'md6a-request\n' expected=$'md6a-request\nmd6a-reply\n'
+  local loop_owner body_tid resume_tid bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md6" "$log" "$announce" MD6a "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "$request")" "$client_log"
+  finish_caller "$log" || then_failed "the MD6a caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md6a)"
+  record_is "$rec" loopOwnerTid bodyTid resumeTid resumeCount requestHex replyHex failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD6a caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD6a loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD6a bodyTid absent" "$rec"
+  resume_tid="$(field resumeTid "$rec")" || setup_error "MD6a resumeTid absent" "$rec"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "MD6a serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD6a machine failed: $(field failText "$rec")" "record: [$rec]"
+  [ "$(field resumeCount "$rec")" = "1" ] ||
+    then_failed "MD6a runAsync resume ran $(field resumeCount "$rec") times, expected 1" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$resume_tid" = "$loop_owner" ] ||
+    then_failed "MD6a body/resume tids $body_tid/$resume_tid are not loop owner $loop_owner" "record: [$rec]"
+  [ "$(field requestHex "$rec")" = "$(hex_field "$request")" ] ||
+    then_failed "MD6a machine read hex $(field requestHex "$rec"), expected $(hex_field "$request")" "record: [$rec]"
+  [ "$(field replyHex "$rec")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6a machine reply hex $(field replyHex "$rec"), expected $(hex_field "$expected")" "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD6a directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD6a client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD6a client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6a client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $expected" \
+      "record: [$client_fields]"
+  printf 'MD6a Then holds — VM no-scope direct recv/sendAll/ioLeaf/close over direct route, hits=2\n'
+}
+
+run_md6b() {
+  local log="$tmp/md6b.log" announce="$tmp/md6b.announce" mdir="$tmp/md6b.markers"
+  local client_log="$tmp/md6b.client" rec client_fields
+  local request=$'md6b-request' expected request_hex bh bf ah af
+  expected="${request}|md6b-response|userError:md6b-raise|userError:md6b-abort-reason|io:11|userError:md6b-io-throw"$'\n'
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md6" "$log" "$announce" MD6b "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "$request")" "$client_log"
+  finish_caller "$log" || then_failed "the MD6b caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md6b)"
+  record_is "$rec" bodyTid requestHex replyHex resumeCounts failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD6b caller record is not the declared field list" "record: [$rec]"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "MD6b serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD6b body recorded a failure: $(field failText "$rec")" "record: [$rec]"
+  request_hex="$(hex_field "$request")"
+  [ "$(field requestHex "$rec")" = "$request_hex" ] ||
+    then_failed "MD6b request hex $(field requestHex "$rec"), expected $request_hex" "record: [$rec]"
+  [ "$(field replyHex "$rec")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6b reply hex $(field replyHex "$rec"), expected $(hex_field "$expected")" "record: [$rec]"
+  [ "$(field resumeCounts "$rec")" = "1,1,1,1" ] ||
+    then_failed "MD6b requestScope resume counts are $(field resumeCounts "$rec"), expected 1,1,1,1 (no duplicate terminal)" \
+      "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD6b directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD6b client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD6b client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6b client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $expected" \
+      "record: [$client_fields]"
+  printf 'MD6b Then holds — requestScope raise/abort/ioLeaf outcomes exact over loopback, no duplicate terminal\n'
+}
+
+run_md6c() {
+  local out="$tmp/md6c.out" rec reg_tid helper_tid resume_tid
+  timeout "$watchdog" "$tmp/md6" MD6c >"$out" 2>&1 || {
+    local st=$?
+    if [ "$st" -eq 124 ] || [ "$st" -eq 137 ]; then
+      setup_error "the MD6c caller did not return within ${watchdog}s" "$(tr '\n' ' ' <"$out" | cut -c1-400)"
+    fi
+    then_failed "the MD6c caller exited $st" "log: $(tr '\n' ' ' <"$out" | cut -c1-400)"
+  }
+  rec="$(one_complete_record "$out" md6c)"
+  record_is "$rec" registrationTid helperTid resumeTid resumeValue resumeCount helperFinished failText ||
+    setup_error "the MD6c caller record is not the declared field list" "record: [$rec]"
+  reg_tid="$(field registrationTid "$rec")" || setup_error "MD6c registrationTid absent" "$rec"
+  helper_tid="$(field helperTid "$rec")" || setup_error "MD6c helperTid absent" "$rec"
+  resume_tid="$(field resumeTid "$rec")" || setup_error "MD6c resumeTid absent" "$rec"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD6c helper failed: $(field failText "$rec")" "record: [$rec]"
+  [ "$(field helperFinished "$rec")" = "1" ] ||
+    then_failed "MD6c helper did not finish" "record: [$rec]"
+  [ "$(field resumeCount "$rec")" = "1" ] ||
+    then_failed "MD6c runAsync resume ran $(field resumeCount "$rec") times, expected 1" "record: [$rec]"
+  [ "$(field resumeValue "$rec")" = "7" ] ||
+    then_failed "MD6c resume value is $(field resumeValue "$rec"), expected first value 7" "record: [$rec]"
+  [ "$resume_tid" = "$helper_tid" ] && [ "$helper_tid" != "$reg_tid" ] ||
+    then_failed "MD6c resume tid $resume_tid should equal resolver helper tid $helper_tid and differ from registration tid $reg_tid" \
+      "record: [$rec]"
+  printf 'MD6c Then holds — cross-thread first-wins resume count=1 value=7 on resolver tid\n'
+}
+
+run_md6d() {
+  local out="$tmp/md6d.out" rec
+  timeout "$watchdog" "$tmp/md6" MD6d >"$out" 2>&1 || {
+    local st=$?
+    if [ "$st" -eq 124 ] || [ "$st" -eq 137 ]; then
+      setup_error "the MD6d caller did not return within ${watchdog}s" "$(tr '\n' ' ' <"$out" | cut -c1-400)"
+    fi
+    then_failed "the MD6d caller exited $st" "log: $(tr '\n' ' ' <"$out" | cut -c1-400)"
+  }
+  rec="$(one_complete_record "$out" md6d)"
+  record_is "$rec" nonCancelledOutcomeKind nonCancelledOutcomeValue nonCancelledResumes nonCancelledCleanups \
+    cancelledOutcomeKind cancelledOutcomeText cancelledResumes cancelledCleanups cancelledPostSteps \
+    cancelledLateAccepted cancelledResumeTid stewardTid stewardError ||
+    setup_error "the MD6d caller record is not the declared field list" "record: [$rec]"
+  [ "$(field nonCancelledOutcomeKind "$rec")" = "ok" ] &&
+    [ "$(field nonCancelledOutcomeValue "$rec")" = "5" ] ||
+    then_failed "MD6d non-cancelled scoped arm returned $(field nonCancelledOutcomeKind "$rec"):$(field nonCancelledOutcomeValue "$rec"), expected ok:5" \
+      "record: [$rec]"
+  [ "$(field nonCancelledResumes "$rec")" = "1" ] &&
+    [ "$(field nonCancelledCleanups "$rec")" = "1" ] ||
+    then_failed "MD6d non-cancelled scoped arm resumes=$(field nonCancelledResumes "$rec") cleanups=$(field nonCancelledCleanups "$rec"), expected 1/1" \
+      "record: [$rec]"
+  [ "$(field stewardError "$rec")" = "-" ] ||
+    then_failed "MD6d steward error: $(field stewardError "$rec")" "record: [$rec]"
+  [ "$(field cancelledOutcomeKind "$rec")" = "aborted" ] &&
+    [ "$(field cancelledOutcomeText "$rec")" = "userError:VM: the scope was cancelled" ] ||
+    then_failed "MD6d cancelled scoped arm returned $(field cancelledOutcomeKind "$rec"):$(field cancelledOutcomeText "$rec"), expected aborted with the scope-cancelled reason" \
+      "record: [$rec]"
+  [ "$(field cancelledResumes "$rec")" = "1" ] &&
+    [ "$(field cancelledCleanups "$rec")" = "1" ] ||
+    then_failed "MD6d cancelled scoped arm resumes=$(field cancelledResumes "$rec") cleanups=$(field cancelledCleanups "$rec"), expected 1/1" \
+      "record: [$rec]"
+  [ "$(field cancelledPostSteps "$rec")" = "0" ] &&
+    [ "$(field cancelledLateAccepted "$rec")" = "0" ] ||
+    then_failed "MD6d late completion advanced postSteps=$(field cancelledPostSteps "$rec") lateAccepted=$(field cancelledLateAccepted "$rec"), expected 0/0" \
+      "record: [$rec]"
+  [ "$(field cancelledResumeTid "$rec")" = "$(field stewardTid "$rec")" ] ||
+    then_failed "MD6d cancelled resume tid $(field cancelledResumeTid "$rec") is not steward tid $(field stewardTid "$rec")" \
+      "record: [$rec]"
+  printf 'MD6d Then holds — scoped non-cancelled value/cleanup once; cancel aborts with cleanup once and late inert\n'
+}
+
+run_md6e() {
+  local log="$tmp/md6e.log" announce="$tmp/md6e.announce" mdir="$tmp/md6e.markers"
+  local client_log="$tmp/md6e.client" rec client_fields
+  local request=$'md6e-request\n' expected=$'md6e-request\n|md6e|ok:1|inline=1\n'
+  local request_hex body_tid resume_tid bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md6" "$log" "$announce" MD6e "$announce"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "$request")" "$client_log"
+  finish_caller "$log" || then_failed "the MD6e caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md6e)"
+  record_is "$rec" bodyTid resumeTid resumeCount inlineResume outcomeText replyHex failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD6e caller record is not the declared field list" "record: [$rec]"
+  [ "$(field serve "$rec")" = "ok" ] ||
+    then_failed "MD6e serveSingleOwner returned [$(field serve "$rec")], expected ok" "record: [$rec]"
+  [ "$(field failText "$rec")" = "-" ] ||
+    then_failed "MD6e body recorded a failure: $(field failText "$rec")" "record: [$rec]"
+  [ "$(field outcomeText "$rec")" = "ok:1" ] ||
+    then_failed "MD6e pure-attempt outcome is $(field outcomeText "$rec"), expected ok:1" "record: [$rec]"
+  [ "$(field resumeCount "$rec")" = "1" ] ||
+    then_failed "MD6e resume count is $(field resumeCount "$rec"), expected 1" "record: [$rec]"
+  [ "$(field inlineResume "$rec")" = "1" ] ||
+    then_failed "MD6e resume did not run inline during VM.runAsync" "record: [$rec]"
+  body_tid="$(field bodyTid "$rec")"; resume_tid="$(field resumeTid "$rec")"
+  [ "$body_tid" = "$resume_tid" ] ||
+    then_failed "MD6e resume tid $resume_tid differs from loop-owner body tid $body_tid" "record: [$rec]"
+  request_hex="$(hex_field "$request")"
+  [ "$(field replyHex "$rec")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6e reply hex $(field replyHex "$rec"), expected $(hex_field "$expected") (request $request_hex)" \
+      "record: [$rec]"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD6e directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  client_fields="$(one_complete_record "$client_log" client)"
+  record_is "$client_fields" result len hex ||
+    setup_error "the MD6e client record is not the declared field list" "record: [$client_fields]"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "MD6e client observed $(field result "$client_fields"), expected eof" "record: [$client_fields]"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "MD6e client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected $expected" \
+      "record: [$client_fields]"
+  printf 'MD6e Then holds — pure-attempt attempt resumes inline ok:1 on loop owner, response derived over direct route\n'
+}
+
+run_md6() {
+  local src="$tmp/Md6.lean" exe="$tmp/md6"
+  md6_source "$src"
+  prepare_caller "$src" "$exe"
+  run_md6a
+  run_md6b
+  run_md6c
+  run_md6d
+  run_md6e
+  printf 'MD6 Then holds\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MEASURE — non-asserting callgrind and paired measurement mode
+# ---------------------------------------------------------------------------------------------------
+measure_usage() {
+  cat <<'EOF'
+usage: tests/machine-direct-connection-contract.sh MEASURE --workload echo|h1|vm|paired
+         --side base|head --tree <repo-root> --out <scratch-dir-outside-repo>
+         [--commit <sha>] [--conns <n>] [--rounds <n>] [--payload <bytes>]
+         [--iterations <n>] [--cycles <n>] [--base-tree <repo-root>]
+
+Single-side workloads (echo, h1, vm) build a temporary caller against --tree and print one or more
+`mdmeasure|...` records with callgrind Ir/lock/key-count evidence and host/load/commit metadata.
+`--side base` is for an isolated base archive tree; `--side head` is for the implementation tree.
+`paired` alternates fresh base/head echo servers for --cycles and records per-cycle order, rates and
+load; it takes the base tree from --base-tree (or --tree when --tree is a base tree) and the head tree
+from the invoking checkout or --tree. For paired, `--commit <sha>` supplies the base tree commit when
+the base tree is an isolated archive with no `.git`; the head commit is still read from the head tree.
+No field is compared against a timing threshold or ratio bound.
+EOF
+}
+
+measure_safe() {
+  local s="$1"
+  s="${s//|//}"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
+measure_extract() {
+  local annotate="$1" syms="$2" ir locks keycounts sym count
+  ir="$(awk '/PROGRAM TOTALS/ { gsub(/,/, "", $1); print $1; exit }' "$annotate" 2>/dev/null)"
+  [ -n "$ir" ] || setup_error "callgrind annotate output has no PROGRAM TOTALS line: $annotate"
+  locks="$(awk '
+    function num(s,  t) { t = s; gsub(/,/, "", t); return t + 0 }
+    /^[ ]*[0-9][0-9,]*[ ]+\(/ {
+      if (index($0, "pthread_mutex_lock") > 0 || index($0, "pthread_mutex_unlock") > 0) {
+        sum += num($1)
+      }
+    }
+    END { printf "%d", sum + 0 }
+  ' "$annotate" 2>/dev/null)"
+  keycounts=""
+  for sym in $syms; do
+    count="$(awk -v sym="$sym" '
+      function num(s,  t) { t = s; gsub(/,/, "", t); return t + 0 }
+      /^[ ]*[0-9][0-9,]*[ ]+\(/ {
+        if (index($0, sym) > 0) { sum += num($1); found = 1 }
+      }
+      END { if (found) printf "%d", sum; else printf "n/a" }
+    ' "$annotate" 2>/dev/null)"
+    keycounts="${keycounts:+$keycounts;}${sym}=$count"
+  done
+  keycounts="${keycounts};lockSymbol=pthread_mutex_lock+pthread_mutex_unlock"
+  printf '%s\t%s\t%s' "$ir" "$locks" "$keycounts"
+}
+
+measure_host_fields() {
+  measure_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  measure_host="$(measure_safe "$(hostname 2>/dev/null || uname -n)")"
+  measure_kernel="$(measure_safe "$(uname -r)")"
+  measure_cpu="$(measure_safe "$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || printf n/a)")"
+  [ -n "$measure_cpu" ] || measure_cpu="n/a"
+  measure_cpus="$(nproc 2>/dev/null || printf n/a)"
+  measure_load_before="$(measure_safe "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' ',')")"
+  [ -n "$measure_load_before" ] || measure_load_before="n/a"
+}
+
+measure_load_after() {
+  measure_load_after_value="$(measure_safe "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null | tr ' ' ',')")"
+  [ -n "$measure_load_after_value" ] || measure_load_after_value="n/a"
+}
+
+# measure_build_lean <tree> <src> <exe> — compile and link one temporary measure caller against <tree>.
+measure_build_lean() {
+  local tree="$1" src="$2" exe="$3" cfile="$tmp/measure.c" rsp="$tmp/measure.rsp"
+  local out_rsp="$tree/.lake/build/bin/controls.rsp"
+  [ -f "$tree/lakefile.lean" ] || setup_error "measure tree has no lakefile.lean: $tree"
+  (cd "$tree" && bounded_build lake build controls) >"$tmp/measure-build.log" 2>&1 ||
+    setup_error "measure: lake build controls failed in $tree" "$(tail -n 20 "$tmp/measure-build.log")"
+  [ -f "$out_rsp" ] ||
+    setup_error "measure: missing link response $out_rsp"
+  grep -v 'LeanIn/Exe/Controls\.c\.o\.export' "$out_rsp" >"$rsp" ||
+    setup_error "measure: could not filter $out_rsp"
+  (cd "$tree" && bounded_build lake env lean --stdin -c "$cfile") <"$src" >"$tmp/measure-lean.log" 2>&1 ||
+    setup_error "measure: caller did not compile against $tree" "$(tail -n 30 "$tmp/measure-lean.log")"
+  [ -s "$cfile" ] || setup_error "measure: caller produced no C output"
+  (cd "$tree" && bounded_build lake env leanc -o "$exe" "$cfile" "@$rsp") >"$tmp/measure-link.log" 2>&1 ||
+    setup_error "measure: caller did not link against $tree" "$(tail -n 30 "$tmp/measure-link.log")"
+  [ -x "$exe" ] || setup_error "measure: executable missing: $exe"
+}
+
+measure_write_header() {
+  local file="$1"
+  cat >"$file" <<'LEAN'
+module
+
+import LeanIn
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.VM
+import LeanIn.Net.Pipe
+import LeanIn.Sched.Executor
+
+open LeanIn
+
+namespace MeasureContract
+
+private def offset (ms : Nat) : Std.Time.Millisecond.Offset :=
+  Std.Time.Millisecond.Offset.ofNat ms
+
+private def addrText (addr : Std.Net.SocketAddress) : String :=
+  match addr with
+  | .v4 a => s!"127.0.0.1:{a.port}"
+  | .v6 _ => "127.0.0.1:0"
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _ => "otherError"
+
+private def errorText : IO.Error → String
+  | .userError m => m
+  | other => toString other
+
+private def parseNat (s : String) (d : Nat) : Nat := (s.toNat?).getD d
+
+private partial def waitStop (path : String) : IO Unit := do
+  if ← BaseIO.toIO (System.FilePath.pathExists (⟨path⟩ : System.FilePath)) then
+    pure ()
+  else do
+    IO.sleep 10
+    waitStop path
+
+end MeasureContract
+LEAN
+}
+
+measure_echo_source() {
+  local file="$1" side="$2"
+  measure_write_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MeasureContract
+
+async def echoHandler (c : Runtime.Conn) (rounds : Nat) (payload : Nat) : Unit := do
+  for _i in Array.range rounds do
+    let r : Option (Except IO.Error (Option ByteArray)) :=
+      await (LeanIn.Runtime.Io.recvStallRaw c (offset 60000) (UInt64.ofNat payload))
+    match r with
+    | some (.ok (some data)) =>
+        await (LeanIn.Runtime.Io.sendAllRaw c #[data])
+    | some (.ok none) => throw (IO.userError "measure echo: eof")
+    | some (.error e) => throw e
+    | none => throw (IO.userError "measure echo: read stalled")
+  let closed : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+  if closed then return () else throw (IO.userError "measure echo: close refused")
+
+private def runServer (side announcePath : String) (conns rounds payload : Nat) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+    IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+  let serve ← Runtime.withCarrierLoop fun lp => do
+    try
+LEAN
+  if [ "$side" = base ]; then
+    cat >>"$file" <<'LEAN'
+      match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
+          (fun c => Runtime.Shared.ofEAsync (echoHandler c rounds payload)) with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+LEAN
+  else
+    cat >>"$file" <<'LEAN'
+      match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some conns) announce
+          (fun c completion => echoHandler.run c rounds payload completion) with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+LEAN
+  fi
+  cat >>"$file" <<'LEAN'
+  IO.println s!"measure|workload=echo|side={side}|serve={serve}|done=1"
+  (← IO.getStdout).flush
+  waitStop (announcePath ++ ".stop")
+  Runtime.Io.stop
+  return 0
+
+end MeasureContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | announce :: conns :: rounds :: payload :: side :: _ =>
+      MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
+        (MeasureContract.parseNat rounds 1000) (MeasureContract.parseNat payload 1024)
+  | _ => IO.eprintln "usage: measure-echo <announce> <conns> <rounds> <payload> <side>"; return 2
+LEAN
+}
+
+measure_h1_source() {
+  local file="$1" side="$2"
+  measure_write_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MeasureContract
+
+async def h1Handler (ops : LeanIn.Async.Op.Interface) (rounds : Nat) (reply : ByteArray) : Unit := do
+  for _i in Array.range rounds do
+    let r : LeanIn.Async.Op.ReadResult := await (LeanIn.Async.Op.read ops (offset 60000) 1)
+    match r with
+    | some (.ok (some data)) =>
+        if data.size == 0 then
+          throw (IO.userError "measure h1: empty read")
+        else pure ()
+        let s : Except IO.Error Unit := await (LeanIn.Async.Op.sendAll ops #[reply])
+        match s with
+        | .ok () => pure ()
+        | .error e => throw e
+    | some (.ok none) => throw (IO.userError "measure h1: eof")
+    | some (.error e) => throw e
+    | none => throw (IO.userError "measure h1: read stalled")
+  let closed : Bool := await (LeanIn.Async.Op.close ops)
+  if closed then return () else throw (IO.userError "measure h1: close refused")
+
+private def runServer (side announcePath : String) (conns rounds payload : Nat) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let reply : ByteArray := ByteArray.mk (Array.replicate payload (0x41 : UInt8))
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+    IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+  let serve ← Runtime.withCarrierLoop fun lp => do
+    let hc ← Runtime.HarnessClock.new
+    let hcClock := Runtime.HarnessClock.clock hc
+    let noFire ← LeanIn.Task.Cancel.new
+    let _ ← hcClock.scheduleCancel (offset 60000) noFire (pure ()) (pure ())
+    let clock : Runtime.Clock := { hcClock with swept := true }
+    try
+LEAN
+  if [ "$side" = base ]; then
+    cat >>"$file" <<'LEAN'
+      match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
+          (fun c => Runtime.Shared.ofEAsync
+            (h1Handler (LeanIn.Async.Op.leanIn c clock) rounds reply)) with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+LEAN
+  else
+    cat >>"$file" <<'LEAN'
+      match ← Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some conns) announce
+          (fun c completion =>
+            h1Handler.run (LeanIn.Async.Op.leanIn c clock) rounds reply completion) with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+LEAN
+  fi
+  cat >>"$file" <<'LEAN'
+  IO.println s!"measure|workload=h1|side={side}|serve={serve}|done=1"
+  (← IO.getStdout).flush
+  waitStop (announcePath ++ ".stop")
+  Runtime.Io.stop
+  return 0
+
+end MeasureContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | announce :: conns :: rounds :: payload :: side :: _ =>
+      MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
+        (MeasureContract.parseNat rounds 1000) (MeasureContract.parseNat payload 1024)
+  | _ => IO.eprintln "usage: measure-h1 <announce> <conns> <rounds> <payload> <side>"; return 2
+LEAN
+}
+
+measure_vm_source() {
+  local file="$1"
+  measure_write_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MeasureContract
+
+private partial def runKLoop (iterations : Nat) (left right : Runtime.Conn) (idx : Nat) :
+    Runtime.VM Unit := do
+  if idx < iterations then
+    Runtime.VM.send left "x".toUTF8
+    let got ← Runtime.VM.recv right
+    match got with
+    | some bytes =>
+        if bytes.size == 1 then runKLoop iterations left right (idx + 1)
+        else throw (IO.userError "measure vm: short echo")
+    | none => throw (IO.userError "measure vm: eof")
+  else pure ()
+
+private def leafMachine : Runtime.VM Nat := do
+  let v : Nat ← Runtime.VM.ioE (fun kok _ => kok 1)
+  return v
+
+private async def runKProgram (u : Unit) (left : Runtime.Conn) (right : Runtime.Conn)
+    (iterations : Nat) : Unit := do
+  let _r : Unit := await (LeanIn.Runtime.VM.runAsync (runKLoop iterations left right 0))
+  return ()
+
+private async def scopedProgram (u : Unit) (left : Runtime.Conn) (right : Runtime.Conn)
+    (iterations : Nat) : Unit := do
+  let m : Runtime.VM Unit := Runtime.VM.withScope (fun _ => pure ()) (runKLoop iterations left right 0)
+  let _r : Unit := await (LeanIn.Runtime.VM.runAsync m)
+  return ()
+
+private async def runAsyncProgram (u : Unit) (iterations : Nat) : Unit := do
+  for _i in Array.range iterations do
+    let v : Nat := await (LeanIn.Runtime.VM.runAsync leafMachine)
+  return ()
+
+private async def pureAttemptProgram (u : Unit) (iterations : Nat) : Unit := do
+  for _i in Array.range iterations do
+    let v : Except IO.Error Nat :=
+      await (LeanIn.Runtime.VM.runAsync
+        (LeanIn.Runtime.VM.attempt ((pure (1 : Nat)) : Runtime.VM Nat)))
+  return ()
+
+private def adoptPair (lp : Runtime.Io.CarrierLoop) (e : Runtime.Executor 256) :
+    IO (Runtime.Conn × Runtime.Conn) := do
+  let (leftEnd, rightEnd) ← LeanIn.Net.Pipe.pair
+  let r1 ← Runtime.runOn lp e (LeanIn.Net.Pipe.End.adopt leftEnd lp)
+  let left ← match r1 with
+    | .ok c => pure c
+    | .error err => throw err
+  let r2 ← Runtime.runOn lp e (LeanIn.Net.Pipe.End.adopt rightEnd lp)
+  let right ← match r2 with
+    | .ok c => pure c
+    | .error err => throw err
+  pure (left, right)
+
+end MeasureContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | arm :: itersStr :: _ =>
+      let iterations := MeasureContract.parseNat itersStr 1000
+      let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+      let result : Except String Unit ← Runtime.withCarrierLoop fun lp => do
+        try
+          if arm == "runK" || arm == "scoped" then
+            let (left, right) ← MeasureContract.adoptPair lp e
+            let out ← Runtime.runOn lp e
+              (if arm == "runK" then MeasureContract.runKProgram () left right iterations
+               else MeasureContract.scopedProgram () left right iterations)
+            match out with
+            | .ok () => pure (.ok ())
+            | .error err => pure (.error (toString err))
+          else if arm == "runAsync" then
+            let out ← Runtime.runOn lp e (MeasureContract.runAsyncProgram () iterations)
+            match out with
+            | .ok () => pure (.ok ())
+            | .error err => pure (.error (toString err))
+          else if arm == "pure-attempt" then
+            let out ← Runtime.runOn lp e (MeasureContract.pureAttemptProgram () iterations)
+            match out with
+            | .ok () => pure (.ok ())
+            | .error err => pure (.error (toString err))
+          else pure (.error s!"unknown arm {arm}")
+        catch err => pure (.error (toString err))
+      match result with
+      | .ok () =>
+          IO.println s!"measure|workload=vm|arm={arm}|iterations={iterations}|done=1"
+          (← IO.getStdout).flush
+          Runtime.Io.stop
+          return 0
+      | .error msg =>
+          IO.eprintln s!"measure vm: {msg}"
+          (← IO.getStdout).flush
+          return 2
+  | _ => IO.eprintln "usage: measure-vm <runK|runAsync|pure-attempt|scoped> <iterations>"; return 2
+LEAN
+}
+
+measure_finish_record() {
+  local workload="$1" side="$2" commit="$3" short="$4" command="$5" dims="$6" outdir="$7"
+  local ir="$8" locks="$9" keycounts="${10}" decision="${11}" limits="${12}"
+  measure_load_after
+  printf 'mdmeasure|workload=%s|side=%s|commit=%s|shortCommit=%s|date=%s|host=%s|kernel=%s|cpu=%s|cpus=%s|loadBefore=%s|loadAfter=%s|command=%s|%s|out=%s|ir=%s|locks=%s|keyCounts=%s|decision=%s|limits=%s\n' \
+    "$(measure_safe "$workload")" "$(measure_safe "$side")" "$(measure_safe "$commit")" \
+    "$(measure_safe "$short")" "$measure_date" "$measure_host" "$measure_kernel" "$measure_cpu" \
+    "$measure_cpus" "$measure_load_before" "$measure_load_after_value" "$(measure_safe "$command")" \
+    "$dims" "$(measure_safe "$outdir")" "$(measure_safe "$ir")" "$(measure_safe "$locks")" \
+    "$(measure_safe "$keycounts")" "$(measure_safe "$decision")" "$(measure_safe "$limits")"
+}
+
+measure_run_single() {
+  local workload="$1" side="$2" tree="$3" outdir="$4" commit="$5" short="$6"
+  local conns="$7" rounds="$8" payload="$9" iterations="${10}"
+  local src="$tmp/measure-$workload-$side.lean" exe="$tmp/measure-$workload-$side"
+  local limits dims command announce port cg annot ir locks
+  local client_status=0
+  local parse keycounts_line
+  if [ "$workload" = echo ]; then
+    measure_echo_source "$src" "$side"
+  elif [ "$workload" = h1 ]; then
+    measure_h1_source "$src" "$side"
+  else
+    measure_vm_source "$src"
+  fi
+  measure_build_lean "$tree" "$src" "$exe"
+  measure_host_fields
+  if [ "$workload" = vm ]; then
+    local arm rec
+    for arm in runK runAsync pure-attempt scoped; do
+      cg="$outdir/vm-$side-$arm.cg"
+      annot="$outdir/vm-$side-$arm.annotate.txt"
+      command="valgrind --tool=callgrind --callgrind-out-file=$cg $exe $arm $iterations"
+      bounded_build valgrind --tool=callgrind --callgrind-out-file="$cg" "$exe" "$arm" "$iterations" \
+        >"$outdir/vm-$side-$arm.log" 2>&1 ||
+        setup_error "measure vm arm $arm failed under callgrind" "$(tail -n 20 "$outdir/vm-$side-$arm.log")"
+      [ -f "$cg" ] || setup_error "measure vm arm $arm produced no callgrind file: $cg"
+      bounded_build callgrind_annotate --inclusive=no "$cg" >"$annot" 2>"$outdir/vm-$side-$arm.annotate.err" ||
+        setup_error "callgrind_annotate failed for vm arm $arm"
+      parse="$(measure_extract "$annot" \
+        'Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell vm_cell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_')"
+      IFS=$'\t' read -r ir locks keycounts_line <<<"$parse"
+      keycounts_line="arm=$arm;$keycounts_line"
+      dims="iterations=$iterations"
+      limits="loopback/pipe local only; callgrind self Ir/locks diagnostic only; scoped arm is a retained guarded-path control; no timing threshold; raw annotate file is the source of truth"
+      measure_finish_record vm "$side" "$commit" "$short" "$command" "$dims" "$annot" "$ir" "$locks" \
+        "$keycounts_line" "recorded" "$limits"
+      measure_host_fields
+    done
+    return 0
+  fi
+  announce="$outdir/$workload-$side.port"
+  cg="$outdir/$workload-$side.cg"
+  annot="$outdir/$workload-$side.annotate.txt"
+  rm -f "$announce" "$announce.stop" "$cg" "$cg.$side" "$annot"
+  valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file="$cg" \
+    "$exe" "$announce" "$conns" "$rounds" "$payload" "$side" \
+    >"$outdir/$workload-$side.server.log" 2>&1 &
+  vpid=$!
+  aux_pid=$vpid
+  local deadline=$((SECONDS + announce_bound))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$announce" ] && [ -z "$(tail -c 1 "$announce" 2>/dev/null)" ]; then
+      break
+    fi
+    kill -0 "$vpid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if ! parse_addr "$announce"; then
+    kill -TERM "$vpid" 2>/dev/null || true
+    wait "$vpid" 2>/dev/null || true
+    setup_error "measure $workload server did not announce a loopback port" \
+      "log: $(tail -n 20 "$outdir/$workload-$side.server.log" 2>/dev/null)"
+  fi
+  port="$addr_port"
+  callgrind_control -i on "$vpid" >/dev/null 2>&1 ||
+    setup_error "callgrind_control -i on failed for $workload $side"
+  timeout "$watchdog" python3 "$tmp/client.py" "$workload" "$port" "$conns" "$rounds" "$payload" \
+    "$watchdog" >"$outdir/$workload-$side.client.log" 2>&1 || client_status=$?
+  if [ "$client_status" -ne 0 ]; then
+    kill -TERM "$vpid" 2>/dev/null || true
+    wait "$vpid" 2>/dev/null || true
+    setup_error "measure $workload client failed ($client_status): $workload/$side" \
+      "$(tail -n 10 "$outdir/$workload-$side.client.log" 2>/dev/null)"
+  fi
+  callgrind_control -i off "$vpid" >/dev/null 2>&1 ||
+    setup_error "callgrind_control -i off failed for $workload $side"
+  sleep 0.1
+  callgrind_control --dump="$side" "$vpid" >/dev/null 2>&1 ||
+    setup_error "callgrind_control --dump failed for $workload $side"
+  local dump_deadline=$((SECONDS + 20)) dump_file=""
+  while [ "$SECONDS" -lt "$dump_deadline" ]; do
+    local f
+    for f in "$cg".[0-9]*; do
+      if [ -f "$f" ] && [ -s "$f" ]; then
+        dump_file="$f"
+        break
+      fi
+    done
+    if [ -n "$dump_file" ]; then
+      break
+    fi
+    if [ -s "$cg.$side" ]; then
+      dump_file="$cg.$side"
+      break
+    fi
+    sleep 0.05
+  done
+  touch "$announce.stop"
+  sleep 0.1
+  kill -TERM "$vpid" 2>/dev/null || true
+  wait "$vpid" 2>/dev/null || true
+  vpid=""
+  aux_pid=""
+  if [ -n "$dump_file" ] && [ "$dump_file" != "$cg.$side" ]; then
+    mv -f "$dump_file" "$cg.$side"
+  fi
+  [ -s "$cg.$side" ] || setup_error "callgrind dump file was not produced: $cg.$side"
+  bounded_build callgrind_annotate --inclusive=no "$cg.$side" >"$annot" 2>"$outdir/$workload-$side.annotate.err" ||
+    setup_error "callgrind_annotate failed for $workload $side"
+  parse="$(measure_extract "$annot" \
+    'Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_')"
+  IFS=$'\t' read -r ir locks keycounts_line <<<"$parse"
+  command="valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=$cg $exe $announce $conns $rounds $payload $side; python3 client.py $workload $port $conns $rounds $payload"
+  dims="conns=$conns|rounds=$rounds|payload=$payload"
+  if [ "$workload" = h1 ]; then
+    limits="local H1-shaped fixture, not the sc-http-lean codec (H1 codec cost remains #141/#142/#143); both base and head use the same deterministic HarnessClock swept=true setup with a long loop-armed timer before serving; loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  else
+    limits="local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  fi
+  measure_finish_record "$workload" "$side" "$commit" "$short" "$command" "$dims" "$annot" \
+    "$ir" "$locks" "$keycounts_line" "recorded" "$limits"
+}
+
+measure_start_plain_server() {
+  local exe="$1" outdir="$2" side="$3" workload="$4" conns="$5" rounds="$6" payload="$7"
+  local portfile="$outdir/paired-$side-$workload.port" log="$outdir/paired-$side-$workload.server.log"
+  rm -f "$portfile" "$log"
+  timeout -k 5 "$watchdog" "$exe" "$portfile" "$conns" "$rounds" "$payload" "$side" >"$log" 2>&1 &
+  measure_server_pid=$!
+  local deadline=$((SECONDS + announce_bound))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -s "$portfile" ] && [ -z "$(tail -c 1 "$portfile" 2>/dev/null)" ]; then
+      break
+    fi
+    kill -0 "$measure_server_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if ! parse_addr "$portfile"; then
+    kill -TERM "$measure_server_pid" 2>/dev/null || true
+    wait "$measure_server_pid" 2>/dev/null || true
+    setup_error "paired $side server did not announce a port" "log: $(tail -n 20 "$log" 2>/dev/null)"
+  fi
+  measure_server_port="$addr_port"
+}
+
+measure_stop_plain_server() {
+  if [ -n "${measure_server_pid:-}" ]; then
+    kill -TERM "$measure_server_pid" 2>/dev/null || true
+    wait "$measure_server_pid" 2>/dev/null || true
+    measure_server_pid=""
+  fi
+}
+
+measure_paired() {
+  local tree="$1" base_tree="$2" outdir="$3" conns="$4" rounds="$5" payload="$6" cycles="$7"
+  local base_commit_arg="${8:-}"
+  local base_src="$tmp/measure-echo-base.lean" head_src="$tmp/measure-echo-head.lean"
+  local base_exe="$tmp/measure-echo-base" head_exe="$tmp/measure-echo-head"
+  local base_commit head_commit side order exe port start_ns end_ns elapsed ratio
+  local load_before load_after dims keycounts
+  measure_echo_source "$base_src" base
+  measure_echo_source "$head_src" head
+  measure_build_lean "$base_tree" "$base_src" "$base_exe"
+  measure_build_lean "$tree" "$head_src" "$head_exe"
+  if ! base_commit="$(git -C "$base_tree" rev-parse HEAD 2>/dev/null)"; then
+    if [ -n "$base_commit_arg" ]; then
+      base_commit="$base_commit_arg"
+    else
+      base_commit="unknown"
+    fi
+  fi
+  head_commit="$(git -C "$tree" rev-parse HEAD 2>/dev/null || printf unknown)"
+  measure_host_fields
+  declare -A rps_by_side=()
+  local cycle_index
+  for cycle_index in $(seq 1 "$cycles"); do
+    if [ $((cycle_index % 2)) -eq 1 ]; then order="base,head"; else order="head,base"; fi
+    local -a sides=()
+    if [ "$order" = "base,head" ]; then sides=(base head); else sides=(head base); fi
+    for side in "${sides[@]}"; do
+      if [ "$side" = base ]; then exe="$base_exe"; else exe="$head_exe"; fi
+      load_before="$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ',')"
+      measure_start_plain_server "$exe" "$outdir" "$side" echo "$conns" "$rounds" "$payload"
+      port="$measure_server_port"
+      start_ns="$(date +%s%N)"
+      timeout "$watchdog" python3 "$tmp/client.py" echo "$port" "$conns" "$rounds" "$payload" \
+        "$watchdog" >"$outdir/paired-$side-$cycle_index.client.log" 2>&1 ||
+        setup_error "paired client failed on cycle $cycle_index side $side" \
+          "$(tail -n 10 "$outdir/paired-$side-$cycle_index.client.log" 2>/dev/null)"
+      end_ns="$(date +%s%N)"
+      measure_stop_plain_server
+      load_after="$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' ',')"
+      elapsed="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN { d = (b - a) / 1000000000.0; if (d <= 0) d = 0.000000001; printf "%.6f", d }')"
+      rps="$(awk -v r="$rounds" -v c="$conns" -v t="$elapsed" 'BEGIN { printf "%.2f", (r * c) / t }')"
+      rps_by_side[$side]="$rps"
+      keycounts="cycle=$cycle_index;order=$order;side=$side;baseRps=${rps_by_side[base]:-n/a};headRps=${rps_by_side[head]:-n/a};loadBefore=$load_before;loadAfter=$load_after"
+      ratio="n/a"
+      if [ -n "${rps_by_side[base]:-}" ] && [ -n "${rps_by_side[head]:-}" ]; then
+        ratio="$(awk -v b="${rps_by_side[base]}" -v h="${rps_by_side[head]}" 'BEGIN { if (b > 0) printf "%.4f", h / b; else printf "n/a" }')"
+        keycounts="$keycounts;ratio=$ratio"
+      fi
+      dims="conns=$conns|rounds=$rounds|payload=$payload|cycles=$cycles"
+      local record_commit="$head_commit"
+      if [ "$side" = base ]; then record_commit="$base_commit"; fi
+      measure_finish_record paired "$side" "$record_commit" "${record_commit:0:7}" \
+        "python3 client.py echo $port $conns $rounds $payload (base=$base_commit head=$head_commit order=$order cycle=$cycle_index)" \
+        "$dims" "$outdir" "n/a" "n/a" "$keycounts" "inconclusive; no throughput claim" \
+        "local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+      measure_host_fields
+    done
+  done
+}
+
+measure_main() {
+  shift
+  local workload="" side="" tree="" out="" commit="" conns="1" rounds="1000" payload="1024"
+  local iterations="1000" cycles="6" base_tree=""
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    measure_usage
+    exit 0
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workload) workload="${2:-}"; shift 2 ;;
+      --side) side="${2:-}"; shift 2 ;;
+      --tree) tree="${2:-}"; shift 2 ;;
+      --out) out="${2:-}"; shift 2 ;;
+      --commit) commit="${2:-}"; shift 2 ;;
+      --conns) conns="${2:-}"; shift 2 ;;
+      --rounds) rounds="${2:-}"; shift 2 ;;
+      --payload) payload="${2:-}"; shift 2 ;;
+      --iterations) iterations="${2:-}"; shift 2 ;;
+      --cycles) cycles="${2:-}"; shift 2 ;;
+      --base-tree) base_tree="${2:-}"; shift 2 ;;
+      *)
+        setup_error "unknown MEASURE option: $1" "$(measure_usage)"
+        ;;
+    esac
+  done
+  case "$workload" in
+    echo | h1 | vm | paired) ;;
+    *) setup_error "MEASURE requires --workload echo|h1|vm|paired" ;;
+  esac
+  if [ "$workload" = paired ]; then
+    if [ -z "$tree" ] || [ -z "$out" ]; then
+      setup_error "MEASURE paired requires --tree and --out"
+    fi
+  else
+    if [ -z "$side" ] || { [ "$side" != base ] && [ "$side" != head ]; }; then
+      setup_error "MEASURE $workload requires --side base|head"
+    fi
+    if [ -z "$tree" ] || [ -z "$out" ]; then
+      setup_error "MEASURE $workload requires --tree and --out"
+    fi
+  fi
+  case "$conns$rounds$payload$iterations$cycles" in
+    *[!0-9]*)
+      setup_error "MEASURE numeric options must be nonnegative integers"
+      ;;
+  esac
+  [ -d "$tree" ] || setup_error "MEASURE --tree is not a directory: $tree"
+  tree="$(cd "$tree" && pwd)"
+  [ -d "$out" ] || mkdir -p "$out" || setup_error "MEASURE cannot create --out: $out"
+  out="$(cd "$out" && pwd)"
+  case "$out" in
+    "$repo_root" | "$repo_root"/*)
+      setup_error "MEASURE --out must be outside the repository: $out"
+      ;;
+  esac
+  local tool
+  for tool in valgrind callgrind_control callgrind_annotate python3 lake; do
+    command -v "$tool" >/dev/null 2>&1 ||
+      setup_error "MEASURE requires $tool on PATH"
+  done
+  if [ "$workload" = paired ]; then
+    if [ -z "$base_tree" ]; then
+      if [ -f "$tree/LeanIn/Runtime/Net.lean" ] && \
+        grep -q 'serveSingleOwner' "$tree/LeanIn/Runtime/Net.lean"; then
+        base_tree=""
+      else
+        base_tree="$tree"
+        tree="$repo_root"
+      fi
+    fi
+    [ -n "$base_tree" ] ||
+      setup_error "MEASURE paired needs --base-tree <isolated base tree> when --tree is the head tree"
+    base_tree="$(cd "$base_tree" && pwd)"
+    measure_paired "$tree" "$base_tree" "$out" "$conns" "$rounds" "$payload" "$cycles" "$commit"
+    return 0
+  fi
+  if [ -z "$commit" ]; then
+    commit="$(git -C "$tree" rev-parse HEAD 2>/dev/null)" ||
+      setup_error "MEASURE cannot resolve commit in $tree; pass --commit"
+  fi
+  local short="${commit:0:7}"
+  measure_run_single "$workload" "$side" "$tree" "$out" "$commit" "$short" \
+    "$conns" "$rounds" "$payload" "$iterations"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------------------------------
+case "$selector" in
+  MD1) run_md1 ;;
+  MD2) run_md2 ;;
+  MD3) run_md3 ;;
+  MD4) run_md4 ;;
+  MD5) run_md5 ;;
+  MD6) run_md6 ;;
+  MEASURE) measure_main "$@" ;;
+esac
