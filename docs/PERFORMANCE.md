@@ -3648,3 +3648,96 @@ Throughput is reported, not asserted: host load was high, the async medians were
 with ranges crossing 1, and the `cps` medians differed between the two invocations (0.788 and
 1.178) with broad within-invocation ranges. No timing threshold is set, and no stable speedup
 percentage is claimed. Historical sections §1–§14 remain unchanged.
+
+### 15.5 Exact invocations and raw records
+
+The callgrind script invoked from the checkout for each shape was:
+
+```text
+/tmp/a243-profile2.sh async 19211 1 1000 /tmp/a243-final-base-async1.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh cps   19212 1 1000 /tmp/a243-final-base-cps1.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh async 19213 8 125  /tmp/a243-final-base-async8.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh cps   19214 8 125  /tmp/a243-final-base-cps8.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh async 19211 1 1000 /tmp/a243-final-after-async1.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh cps   19212 1 1000 /tmp/a243-final-after-cps1.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh async 19213 8 125  /tmp/a243-final-after-async8.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh cps   19214 8 125  /tmp/a243-final-after-cps8.cg /tmp/a243-head-defuncEcho 2
+```
+
+The profile script ran `valgrind --tool=callgrind --instr-atstart=no --dump-instr=yes
+--callgrind-out-file=<out> <binary> <port> <mode> --workers <workers>`, waited for the port with
+a Python connect probe, slept 0.2 s, ran `callgrind_control -i on <pid>`, ran the compiled
+echo client, then `callgrind_control -i off <pid>`, slept 0.1 s, ran
+`callgrind_control --dump=<mode> <pid>`, slept 0.1 s and terminated the server. The client
+command was:
+
+```text
+/tmp/a243-echo-client 127.0.0.1 <port> <conns> <rounds> 1024
+```
+
+The single-worker controls used the same script with `--workers 1`; their callgrind output
+paths and the raw captures were:
+
+```text
+/tmp/a243-final-w1-base-async.cg  ->  /tmp/a243-final-w1-base-async.cg.1
+/tmp/a243-final-w1-after-async.cg ->  /tmp/a243-final-w1-after-async.cg.1
+/tmp/a243-final-w1-base-cps.cg    ->  /tmp/a243-final-w1-base-cps.cg.1
+/tmp/a243-final-w1-after-cps.cg   ->  /tmp/a243-final-w1-after-cps.cg.1
+/tmp/a243-final-{base,after}-{async1,cps1,async8,cps8}.cg.1
+```
+
+Those captures were retained as external scratch evidence rather than committed under
+`bench/results`.
+
+The two paired throughput invocations were run as:
+
+```text
+MODES="async cps" CONNS=8 ROUNDS=5000  PAYLOAD=1024 CYCLES=6 /tmp/a243-paired.sh \
+  /tmp/a243-base-defuncEcho /tmp/a243-head-defuncEcho /tmp/a243-paired.txt
+MODES="async cps" CONNS=8 ROUNDS=10000 PAYLOAD=1024 CYCLES=6 /tmp/a243-paired2.sh \
+  /tmp/a243-base-defuncEcho /tmp/a243-head-defuncEcho /tmp/a243-paired2.txt
+```
+
+Both scripts ran the same compiled echo client against alternating base/head servers with
+`--workers 2`, recorded `/proc/loadavg` before and after each run, and kept the raw streams
+named in the commands above. Every raw run (rps, order and same-invocation head/base ratio)
+is:
+
+| invocation | mode | cycle | order | base rps | head rps | head/base |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| 5,000 × 6 | `async` | 1 | base head | 92099.8 | 78640.7 | 0.854 |
+| 5,000 × 6 | `async` | 2 | head base | 79274.0 | 78794.4 | 0.994 |
+| 5,000 × 6 | `async` | 3 | base head | 68753.6 | 77704.5 | 1.130 |
+| 5,000 × 6 | `async` | 4 | head base | 67149.4 | 88705.7 | 1.321 |
+| 5,000 × 6 | `async` | 5 | base head | 29642.6 | 33871.2 | 1.143 |
+| 5,000 × 6 | `async` | 6 | head base | 50886.9 | 44638.1 | 0.877 |
+| 5,000 × 6 | `cps` | 1 | base head | 28108.3 | 33099.3 | 1.178 |
+| 5,000 × 6 | `cps` | 2 | head base | 37196.5 | 21762.3 | 0.585 |
+| 5,000 × 6 | `cps` | 3 | base head | 44435.0 | 25549.4 | 0.575 |
+| 5,000 × 6 | `cps` | 4 | head base | 27911.9 | 32008.0 | 1.147 |
+| 5,000 × 6 | `cps` | 5 | base head | 45947.7 | 33005.6 | 0.718 |
+| 5,000 × 6 | `cps` | 6 | head base | 46213.8 | 39665.2 | 0.858 |
+| 10,000 × 6 | `async` | 1 | base head | 53321.6 | 55845.7 | 1.047 |
+| 10,000 × 6 | `async` | 2 | head base | 65972.2 | 62536.8 | 0.948 |
+| 10,000 × 6 | `async` | 3 | base head | 58111.8 | 66236.2 | 1.140 |
+| 10,000 × 6 | `async` | 4 | head base | 61422.6 | 66582.7 | 1.084 |
+| 10,000 × 6 | `async` | 5 | base head | 62759.3 | 69986.7 | 1.115 |
+| 10,000 × 6 | `async` | 6 | head base | 76339.5 | 81626.4 | 1.069 |
+| 10,000 × 6 | `cps` | 1 | base head | 51262.0 | 50088.7 | 0.977 |
+| 10,000 × 6 | `cps` | 2 | head base | 29085.4 | 40129.3 | 1.380 |
+| 10,000 × 6 | `cps` | 3 | base head | 45160.8 | 33208.1 | 0.735 |
+| 10,000 × 6 | `cps` | 4 | head base | 26571.8 | 46745.6 | 1.759 |
+| 10,000 × 6 | `cps` | 5 | base head | 38567.3 | 53485.9 | 1.387 |
+| 10,000 × 6 | `cps` | 6 | head base | 46452.0 | 41281.5 | 0.889 |
+
+The complete allocation/refcount/GC function call counts (base → head) for each callgrind
+workload are:
+
+| workload | alloc_small | alloc_object | mark_mt | free_object | dec_ref_cold | dec_ref_known | mi_malloc | mi_free |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async`, 1 conn, workers 2 | 210,536 → 193,806 | 59,321 → 52,762 | 40,259 → 36,146 | 167,702 → 156,302 | 461,978 → 413,292 | 46,846 → 44,581 | 59,329 → 52,770 | 269,866 → 246,575 |
+| `cps`, 1 conn, workers 2 | 275,849 → 255,122 | 86,448 → 83,999 | 48,293 → 48,157 | 180,615 → 179,703 | 606,430 → 589,402 | 52,358 → 52,169 | 90,460 → 88,011 | 366,309 → 343,133 |
+| `async`, 8 conns, workers 2 | 102,312 → 99,534 | 27,945 → 27,633 | 15,254 → 14,978 | 64,722 → 64,429 | 185,874 → 179,532 | 6,272 → 6,188 | 28,009 → 27,697 | 130,322 → 127,231 |
+| `cps`, 8 conns, workers 2 | 228,951 → 208,704 | 70,099 → 68,075 | 32,574 → 32,574 | 116,011 → 116,006 | 478,041 → 461,864 | 20,901 → 20,901 | 74,195 → 72,171 | 303,146 → 280,875 |
+| `async`, 1 conn, workers 1 | 111,421 → 111,593 | 36,126 → 36,182 | 24,096 → 24,141 | 97,335 → 97,492 | 137,638 → 137,883 | 21,083 → 21,129 | 36,129 → 36,185 | 147,550 → 147,777 |
+| `cps`, 1 conn, workers 1 | 266,593 → 246,603 | 85,173 → 83,186 | 48,118 → 48,129 | 167,395 → 167,433 | 514,036 → 498,073 | 35,086 → 35,096 | 89,185 → 87,198 | 355,778 → 333,800 |
