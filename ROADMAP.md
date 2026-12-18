@@ -14,7 +14,43 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
 ```json
 {
   "version": 2,
-  "amendments": [],
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "L256 needs a focused lock/executor contract pair and raw benchmark records",
+      "changes": [
+        {
+          "item": "L256",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Io.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Io.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "docs/PERFORMANCE.md",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "bench/results"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.26",
   "base": "b79cb0d482c651a50b30d4999c8f9fa90b429cb0",
   "merge": "merge",
@@ -93,7 +129,10 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "c/netuv.c",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
-        "docs/PERFORMANCE.md"
+        "docs/PERFORMANCE.md",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "bench/results"
       ],
       "overlap": "advisory",
       "order": 3,
