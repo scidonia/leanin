@@ -68,6 +68,43 @@ remain out of this line until a concrete need or prerequisite lands.
         "owner-lane, stop/close/abort, no-lost-wake, pinned and existing contract gates remain green"
       ],
       "commit": "perf: reduce echo-path mutex and waiter-registration cost"
+    },
+    {
+      "id": "F246",
+      "title": "Single-owner machine-direct connection fast path (#246)",
+      "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, while preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
+      "dependsOn": ["A243", "L244"],
+      "ownedPaths": [
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Async/Op.lean",
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "c/netuv.c",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/PERFORMANCE.md",
+        "bench/results"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Depends on A243 and L244 so the allocation/GC and lock/registration baseline lands first; touches the same runtime/async hot files and must start from the merged 0.25 tree. H1 codec work remains in sc-http-lean (#141/#142/#143); only the LeanIn single-owner delivery path is in scope.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused single-owner loopback/H1-compatible callgrind evidence and paired same-host throughput evidence with before/after instructions and stated limits; no timing threshold",
+        "new focused contract pins the fast-path shape, its explicit limits and fallback on cross-thread/control events; existing PR/MA/MB/LI/CMS/PA/SC and owner/stop/no-loss contracts stay green",
+        "documentation states which shapes use the fast path and that the H1 codec cost is separate"
+      ],
+      "commit": "runtime: add single-owner machine-direct connection fast path"
     }
   ]
 }
