@@ -216,8 +216,8 @@ remain out of this line until a concrete need or prerequisite lands.
     },
     {
       "id": "F246",
-      "title": "Single-owner machine-direct connection fast path (#246)",
-      "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, while preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
+      "title": "Single-owner machine-direct connection fast path (#246) and VM single-owner leaf/runAsync cost (#251)",
+      "outcome": "A supported single-owner machine-direct connection path restores raw loop-thread callbacks for the hot recv/send/sendAll/close operations without the generic Task.EAsync/Join/ticket/route/owner-stop overhead, and a single-owner/no-scope VM fast path avoids per-leaf VMOf.runK gate/retirement mutexes and the per-request mutex-guarded RawCell in VM.runAsync while keeping the guarded general path, preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort and no-loss semantics and falling back to the general path for cross-thread or control events; old-style echo/H1-compatible callgrind and paired throughput evidence are recorded with limits and no timing threshold.",
       "dependsOn": [
         "A243",
         "L244",
@@ -226,6 +226,7 @@ remain out of this line until a concrete need or prerequisite lands.
       "ownedPaths": [
         "LeanIn/Runtime/Io.lean",
         "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/VM.lean",
         "LeanIn/Runtime/Basic.lean",
         "LeanIn/Async.lean",
         "LeanIn/Async/Op.lean",
@@ -249,8 +250,8 @@ remain out of this line until a concrete need or prerequisite lands.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "focused single-owner loopback/H1-compatible callgrind evidence and paired same-host throughput evidence with before/after instructions and stated limits; no timing threshold",
-        "new focused contract pins the fast-path shape, its explicit limits and fallback on cross-thread/control events; existing PR/MA/MB/LI/CMS/PA/SC and owner/stop/no-loss contracts stay green",
+        "focused single-owner loopback/H1-compatible callgrind evidence and paired same-host throughput evidence with before/after instructions and stated limits; no timing threshold; VMOf.runK no-scope/no-foreign-cancellation and VM.runAsync fast-path measurements with the guarded general path retained",
+        "new focused contract pins the fast-path shape, its explicit limits and fallback on cross-thread/control events, and VM single-owner/no-scope semantics; existing PR/MA/MB/LI/CMS/PA/SC and owner/stop/no-loss contracts stay green",
         "documentation states which shapes use the fast path and that the H1 codec cost is separate"
       ],
       "commit": "runtime: add single-owner machine-direct connection fast path"
