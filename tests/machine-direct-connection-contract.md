@@ -3,7 +3,7 @@
 This page pins the observable behavior of `Runtime.serveSingleOwner`, the ordinary `Runtime.serveShared`
 qualified single-owner direct selection and fallback, the direct-view `Conn` raw fast path, its limits
 and general-path fallback, and the VM integration over that route, plus the non-asserting measurement
-mode for `docs/PERFORMANCE.md` §17. The executable checks live in
+mode for `docs/PERFORMANCE.md` §17 and §18. The executable checks live in
 `tests/machine-direct-connection-contract.sh`.
 
 Run one scenario from the repository root through the pinned dev shell:
@@ -19,10 +19,12 @@ nix develop -c bash tests/machine-direct-connection-contract.sh MD7
 nix develop -c bash tests/machine-direct-connection-contract.sh MD8
 nix develop -c bash tests/machine-direct-connection-contract.sh MD9
 nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
+nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --help
 ```
 
-Exit status: `0` every assertion of the selected scenario holds or `MEASURE` printed its record;
-`1` the selected scenario's own `Then` failed; `2` a setup failure before or around the assertion
+Exit status: `0` every assertion of the selected scenario holds, `MEASURE` printed its record or
+`SOURCE` wrote its source; `1` the selected scenario's own `Then` failed; `2` a setup failure before
+or around the assertion
 (build, compile or link failure, missing executable, unknown selector, missing or malformed record,
 absent expected record, missing measurement tool, or watchdog expiry). A watchdog expiry is a setup
 error and never a pass or a `Then`.
@@ -36,7 +38,8 @@ reads only those files. The only peer for MD1-MD6, MD8 and MD9 is a deterministi
 ordering is by marker files and promises; bounded polling waits only detect markers/setup and never
 decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
 asserts a timing/throughput threshold. The fixture writes only its temporary directory and stdout/stderr;
-the `MEASURE` mode writes only to the caller's `--out` directory outside the repository.
+the `MEASURE` mode writes only to the caller's `--out` directory outside the repository, and the
+`SOURCE` mode writes only to its `--out` file outside the repository.
 
 ## Public boundary and common limits
 
@@ -526,8 +529,9 @@ raw callback throws before any terminal.
 **Boundary.** Tracked files `docs/interface.md`, `docs/async-guide.md`,
 `docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`,
 `docs/design/05-cancellation.md` (the two scoped/no-scope wording corrections only),
-`docs/PERFORMANCE.md` (§17 and §18), and any optional committed `bench/results` sidecar, read as
-files. No build, executable, network service, model or live clock is involved.
+`docs/PERFORMANCE.md` (§17 and §18), `tests/machine-direct-connection-contract.md` (the `SOURCE`
+mode sentence only), and any optional committed `bench/results` sidecar, read as files. No build,
+executable, network service, model or live clock is involved.
 
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
@@ -609,10 +613,11 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   47,544.34/46,792.38/0.9842, 46,967.32/47,629.03/1.0141, 47,165.81/48,516.84/1.0286), median
   `~1.021`, range `0.9086–1.0886`, `inconclusive; no throughput claim`, paired load note (started
   and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6), and
-  limits/residuals; §18.4 exact perf command block (local scratch perf binary and CPU-profile
-  output directories), perf 7.3.8 path rationale, `perf_event_paranoid=2`, the four server
-  executables' compile/link procedure (`lake build controls`, filtered `controls.rsp`, `lake env
-  lean --stdin -c`, `lake env leanc -o` with `@rsp`), source note,
+  limits/residuals; §18.4 exact perf command block (local scratch perf binary copy from the Nix perf
+  7.3.8 wrapper store path and CPU-profile output directories), perf 7.3.8 path/GC rationale,
+  `perf_event_paranoid=2`, the literal `SOURCE` materialization and four server executables'
+  compile/link commands (`lake build controls`, filtered `controls.rsp`, `lake env lean --stdin -c`,
+  `lake env leanc -o` with `@rsp`), source note,
   perf table values/sample counts/event counts/loads (echo base 1,016 (header 1K)/1,017,017,016;
   echo head 953/953,953,953; h1 base 556/556,556,556; h1 head 518/518,518,518) and symbol-change
   note with deltas `ordinary-echo` −63,063,063 ns (−6.2%) and `ordinary-h1` −38,038,038 ns (−6.8%);
@@ -671,6 +676,11 @@ paired-ordinary when `--tree` is the head tree. Missing required options, its re
 (`valgrind`, `callgrind_control`,
 `callgrind_annotate`, `python3`, `lake`), a setup timeout, a missing commit, an output directory
 inside the repository, or a missing expected record exits `2`.
+
+`SOURCE` is a non-asserting helper: `--workload ordinary-echo|ordinary-h1 --side base|head --out
+<path-outside-repo>` writes the same embedded ordinary `MEASURE` caller source to the output path
+without building, compiling or running it and exits `0`; missing selector arguments or an output
+path inside the repository exits `2`.
 
 - `echo`: base `serveShared` general raw body (`recvStallRaw`/`sendAllRaw`/`closeRaw`) and head
   `serveSingleOwner` direct raw body, same compiled async handler and deterministic client

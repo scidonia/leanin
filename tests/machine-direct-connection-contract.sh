@@ -22,14 +22,18 @@
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE \
 #     --workload echo --side head --tree . --out /tmp/mdmeasure --conns 1 --rounds 1000 --payload 1024
 #
+# The non-asserting source mode writes the embedded ordinary MEASURE caller source without compiling or running it:
+#   nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE \
+#     --workload ordinary-echo --side head --out /tmp/d254-echo.lean
+#
 # MD1-MD6, MD8 and MD9 compile a temporary public LeanIn caller from an embedded heredoc into mktemp
 # scratch, link it against the checkout's objects through the `controls` link response (minus the
 # controls export), and drive it with a deterministic local loopback client. No tracked Lean source is
 # written. MD7 reads tracked documentation as text only. No scenario reaches an external service, model,
 # external network or live clock as evidence; a bounded watchdog only turns a hang into a setup error.
 #
-# Exit status: 0 the selected scenario's Then holds or MEASURE printed its record; 1 the selected
-# scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
+# Exit status: 0 the selected scenario's Then holds, MEASURE printed its record or SOURCE wrote its
+# source; 1 the selected scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
 # failure, missing executable, unknown selector, missing or malformed record, absent expected record,
 # missing measurement tool, or watchdog expiry).
 
@@ -48,8 +52,9 @@ readonly selector="${1:-}"
 case "$selector" in
   MD1 | MD2 | MD3 | MD4 | MD5 | MD6 | MD7 | MD8 | MD9) ;;
   MEASURE) ;;
+  SOURCE) ;;
   *)
-    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MD7|MD8|MD9|MEASURE [options]\n' "$0" >&2
+    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MD7|MD8|MD9|MEASURE|SOURCE [options]\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -4067,6 +4072,87 @@ measure_paired() {
   done
 }
 
+source_usage() {
+  cat <<'EOF'
+usage: tests/machine-direct-connection-contract.sh SOURCE
+         --workload ordinary-echo|ordinary-h1 --side base|head --out <path-outside-repo>
+
+Non-asserting source emitter: writes the embedded ordinary `MEASURE` caller source that the
+`ordinary-echo` or `ordinary-h1` workload compiles for `--side`, to `--out` outside the repository,
+without building, compiling or running it, then exits 0. Missing selector arguments, an unknown
+option or an output path inside the repository exits 2.
+EOF
+}
+
+source_main() {
+  shift
+  local workload="" side="" out=""
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    source_usage
+    exit 0
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workload)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --workload"
+        workload="$2"
+        shift 2
+        ;;
+      --side)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --side"
+        side="$2"
+        shift 2
+        ;;
+      --out)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --out"
+        out="$2"
+        shift 2
+        ;;
+      *)
+        setup_error "unknown SOURCE option: $1" "$(source_usage)"
+        ;;
+    esac
+  done
+  case "$workload" in
+    ordinary-echo | ordinary-h1) ;;
+    *) setup_error "SOURCE requires --workload ordinary-echo|ordinary-h1" ;;
+  esac
+  case "$side" in
+    base | head) ;;
+    *) setup_error "SOURCE requires --side base|head" ;;
+  esac
+  [ -n "$out" ] || setup_error "SOURCE requires --out <path outside the repository>"
+  local out_dir out_base out_abs repo_real
+  out_dir="$(dirname -- "$out")"
+  out_base="$(basename -- "$out")"
+  [ -n "$out_base" ] && [ "$out_base" != "." ] && [ "$out_base" != ".." ] ||
+    setup_error "SOURCE --out must name a file: $out"
+  out_abs="$(realpath -m -- "$out" 2>/dev/null || true)"
+  if [ -z "$out_abs" ]; then
+    [ -d "$out_dir" ] || setup_error "SOURCE cannot resolve --out parent directory: $out_dir"
+    out_abs="$(cd "$out_dir" && pwd)/$out_base"
+  fi
+  case "$out_abs" in
+    "$repo_root" | "$repo_root"/*)
+      setup_error "SOURCE --out must be outside the repository: $out_abs"
+      ;;
+  esac
+  repo_real="$(realpath -m -- "$repo_root" 2>/dev/null || printf '%s' "$repo_root")"
+  case "$out_abs" in
+    "$repo_real" | "$repo_real"/*)
+      setup_error "SOURCE --out must be outside the repository: $out_abs"
+      ;;
+  esac
+  mkdir -p -- "$(dirname -- "$out_abs")" ||
+    setup_error "SOURCE cannot create the --out directory: $(dirname -- "$out_abs")"
+  case "$workload" in
+    ordinary-echo) measure_echo_source "$out_abs" "$side" "$workload" 1 ;;
+    ordinary-h1) measure_h1_source "$out_abs" "$side" "$workload" 1 ;;
+  esac
+  [ -s "$out_abs" ] || setup_error "SOURCE wrote no source: $out_abs"
+  exit 0
+}
+
 measure_main() {
   shift
   local workload="" side="" tree="" out="" commit="" conns="1" rounds="1000" payload="1024"
@@ -4232,6 +4318,11 @@ run_md7() {
   for file in "$interface" "$guide" "$spec" "$compiled" "$cancel" "$perf"; do
     [ -f "$file" ] || then_failed "MD7 Then: required documentation file is absent" "file: $file"
   done
+
+  md7_para_flat "tests/machine-direct-connection-contract.md" '`SOURCE` is a non-asserting helper' \
+    "$md7dir/source-mode.txt"
+  md7_require_text "contract measurement SOURCE mode" "$md7dir/source-mode.txt" \
+    '`SOURCE` is a non-asserting helper: `--workload ordinary-echo|ordinary-h1 --side base|head --out <path-outside-repo>` writes the same embedded ordinary `MEASURE` caller source to the output path without building, compiling or running it and exits `0`; missing selector arguments or an output path inside the repository exits `2`'
 
   # docs/interface.md: awaitability rows, direct serve/limits passage, and directOpCounts.
   md7_section "$interface" '### Awaitability table' "$md7dir/interface.table"
@@ -4900,7 +4991,7 @@ EOF
   md7_para_flat "$perf18" 'Software-event profile of the server only' "$md7dir/p18-4-profile.txt"
   for phrase in \
     'a perf 7.3.8 binary executed from a local scratch copy outside the checkout' \
-    '(copied from an earlier 7.3.8 store wrapper binary because the store path was transiently GC'"'"'d; same command shape)' \
+    '(the Nix perf 7.3.8 wrapper store binary copied to the scratch path; if that store path is GC'"'"'d, a perf 7.x build is needed for a fresh profile)' \
     '`perf record -e cpu-clock -F 999` under `perf_event_paranoid=2`' \
     'user-space self-time symbols and no callgraph' \
     '`ordinary-echo` ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024 bytes'; do
@@ -4910,20 +5001,32 @@ EOF
   for phrase in \
     'The four server executables (the ordinary-echo base/head and ordinary-h1 base/head binaries named in the command block below)' \
     'were compiled from the same ordinary `serveShared` echo/H1 bodies embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees' \
-    'using the same temporary-caller compile and link steps as `MEASURE`: in each tree, `lake build controls`, filter `controls.rsp` to drop the controls export, compile the source with `lake env lean --stdin -c <cfile> < <source>.lean`, and link with `lake env leanc -o <exe> <cfile> @<rsp>`'; do
+    'using the same temporary-caller compile and link steps as `MEASURE`: in each tree, `lake build controls`, filter `controls.rsp` to drop the controls export, compile the generated source with `lake env lean --stdin -c`, and link with `lake env leanc -o` and `@rsp`'; do
     md7_require_text "performance 18.4 server-source note" "$md7dir/p18-4-servers.txt" "$phrase"
   done
+  md7_para_flat "$perf18" 'The literal commands below materialize' "$md7dir/p18-4-creation.txt"
+  md7_require_text "performance 18.4 creation introduction" "$md7dir/p18-4-creation.txt" \
+    'The literal commands below materialize the two ordinary sources outside the repository and build the four executables from the base archive and the head checkout'
   local compile_line
   for compile_line in \
-    'cd <tree>' \
-    'lake build controls' \
-    "grep -v 'LeanIn/Exe/Controls\\.c\\.o\\.export' .lake/build/bin/controls.rsp > <rsp>" \
-    'lake env lean --stdin -c <cfile> < <source>.lean' \
-    'lake env leanc -o <exe> <cfile> @<rsp>'; do
-    grep -Fxq -- "$compile_line" "$perf18" ||
-      then_failed "MD7 Then: performance 18.4 compile procedure line is absent or changed" \
-        "expected: $compile_line"
+    'nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-echo --side head --out /tmp/d254-echo.lean' \
+    'nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-h1 --side head --out /tmp/d254-h1.lean' \
+    'build_d254_server() {' \
+    '(cd "$tree" && lake build controls) || return 1' \
+    '(cd "$tree" && grep -v "LeanIn/Exe/Controls\.c\.o\.export" .lake/build/bin/controls.rsp) >"$rsp" || return 1' \
+    '(cd "$tree" && lake env lean --stdin -c "$cfile") <"$src" || return 1' \
+    '(cd "$tree" && lake env leanc -o "$exe" "$cfile" "@$rsp") || return 1' \
+    'build_d254_server /tmp/d254-base-v025 /tmp/d254-echo.lean /tmp/d254-echo-base' \
+    'build_d254_server /tmp/d254-base-v025 /tmp/d254-h1.lean /tmp/d254-h1-base' \
+    'build_d254_server . /tmp/d254-echo.lean /tmp/d254-echo-head' \
+    'build_d254_server . /tmp/d254-h1.lean /tmp/d254-h1-head'; do
+    md7_require_text "performance 18.4 creation command" "$perf18" "$compile_line"
   done
+  md7_para_flat "$perf18" 'The Nix perf 7.3.8 wrapper binary' "$md7dir/p18-4-perf-copy.txt"
+  md7_require_text "performance 18.4 perf copy note" "$md7dir/p18-4-perf-copy.txt" \
+    'if the store path is GC'"'"'d, a perf 7.x build is needed for a fresh profile'
+  md7_require_text "performance 18.4 perf copy step" "$perf18" \
+    'cp /nix/store/qkg6ilbi5dvhyygm6hizg9hhy8yw3qwl-perf-linux-7.3.8/bin/perf /tmp/d254-perf-real'
   md7_require_text "performance 18.4 profile directory creation" "$perf18" \
     'mkdir -p /tmp/d254-r2-cpu-profile'
   awk 'index($0, "/tmp/d254-perf-real record -e cpu-clock -F 999 ") { print }' "$md7dir/s18-4.md" \
@@ -5072,4 +5175,5 @@ case "$selector" in
   MD8) run_md8 ;;
   MD9) run_md9 ;;
   MEASURE) measure_main "$@" ;;
+  SOURCE) source_main "$@" ;;
 esac

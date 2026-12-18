@@ -4078,25 +4078,52 @@ committed under `bench/results/`.
 ### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)
 
 Software-event profile of the server only with a perf 7.3.8 binary executed from a local scratch
-copy outside the checkout (copied from an earlier 7.3.8 store wrapper binary because the store path
-was transiently GC'd; same command shape), `perf record -e cpu-clock -F 999` under
-`perf_event_paranoid=2`, user-space self-time symbols and no callgraph. `ordinary-echo` ran 1
-connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024
-bytes.
+copy outside the checkout (the Nix perf 7.3.8 wrapper store binary copied to the scratch path; if
+that store path is GC'd, a perf 7.x build is needed for a fresh profile), `perf record -e cpu-clock
+-F 999` under `perf_event_paranoid=2`, user-space self-time symbols and no callgraph. `ordinary-echo`
+ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds ×
+1,024 bytes.
 
 The four server executables (the ordinary-echo base/head and ordinary-h1 base/head binaries named
 in the command block below) were compiled from the same ordinary `serveShared` echo/H1 bodies
 embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees,
 using the same temporary-caller compile and link steps as `MEASURE`: in each tree, `lake build
-controls`, filter `controls.rsp` to drop the controls export, compile the source with `lake env
-lean --stdin -c <cfile> < <source>.lean`, and link with `lake env leanc -o <exe> <cfile> @<rsp>`.
+controls`, filter `controls.rsp` to drop the controls export, compile the generated source with
+`lake env lean --stdin -c`, and link with `lake env leanc -o` and `@rsp`.
 
-```text
-cd <tree>
-lake build controls
-grep -v 'LeanIn/Exe/Controls\.c\.o\.export' .lake/build/bin/controls.rsp > <rsp>
-lake env lean --stdin -c <cfile> < <source>.lean
-lake env leanc -o <exe> <cfile> @<rsp>
+The literal commands below materialize the two ordinary sources outside the repository and build
+the four executables from the base archive and the head checkout:
+
+```bash
+nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-echo --side head --out /tmp/d254-echo.lean
+nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-h1 --side head --out /tmp/d254-h1.lean
+
+nix develop -c bash -c '
+build_d254_server() {
+  local tree="$1" src="$2" exe="$3"
+  local dir cfile rsp
+  dir="$(mktemp -d)" || return 1
+  cfile="$dir/server.c"
+  rsp="$dir/link.rsp"
+  (cd "$tree" && lake build controls) || return 1
+  (cd "$tree" && grep -v "LeanIn/Exe/Controls\.c\.o\.export" .lake/build/bin/controls.rsp) >"$rsp" || return 1
+  (cd "$tree" && lake env lean --stdin -c "$cfile") <"$src" || return 1
+  (cd "$tree" && lake env leanc -o "$exe" "$cfile" "@$rsp") || return 1
+  rm -rf "$dir"
+}
+
+build_d254_server /tmp/d254-base-v025 /tmp/d254-echo.lean /tmp/d254-echo-base
+build_d254_server /tmp/d254-base-v025 /tmp/d254-h1.lean /tmp/d254-h1-base
+build_d254_server . /tmp/d254-echo.lean /tmp/d254-echo-head
+build_d254_server . /tmp/d254-h1.lean /tmp/d254-h1-head
+'
+```
+
+The Nix perf 7.3.8 wrapper binary is copied to the scratch path before the recorded invocations (if
+the store path is GC'd, a perf 7.x build is needed for a fresh profile):
+
+```bash
+cp /nix/store/qkg6ilbi5dvhyygm6hizg9hhy8yw3qwl-perf-linux-7.3.8/bin/perf /tmp/d254-perf-real
 ```
 
 Create the CPU-profile output directory before the recorded invocations:
