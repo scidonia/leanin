@@ -542,13 +542,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 574 table rows, including
-    C224's `LeanIn.Runtime.PinnedConn.recvAsync` `machine-op` row alongside the retained classes
-    and rows (the parsed class and row region hashes to
-    `f471734b1dc6eaaf763416d99e976142486544d33ce822dc29ebd01303873196`), including `machine-op`,
-    `machine-direct`, `cps-only` and `io`; C225 updates only the existing
-    `LeanIn.Task.Async.finallyWith` row note to state the optional ordinary-completion
-    finalizer-failure sink and spawned bracket-task settlement (574 rows, 10 headings, the same 21
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 576 table rows, including
+    the machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
+    `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
+    and the retained classes and rows (the parsed class and row region hashes to
+    `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d`), including `machine-op`,
+    `machine-direct`, `cps-only` and `io`; C225's existing `LeanIn.Task.Async.finallyWith` row note
+    remains (576 rows, 10 headings, the same 21
     machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -575,8 +575,8 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 192`, `M2 = 172`, `M3a = 641`, `M3b = 368`, the page's pinned table and sum carry the
-    same four values and sum `1373`, the live `## DC1` Then states the same four values, and the
+    `M1 = 196`, `M2 = 172`, `M3a = 643`, `M3b = 371`, the page's pinned table and sum carry the
+    same four values and sum `1382`, the live `## DC1` Then states the same four values, and the
     page retains the old-to-new provenance history for `tests/direct-machine-fast-path-contract.sh`
     (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`). The `LeanIn/Async.lean` module docstring
     states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the
