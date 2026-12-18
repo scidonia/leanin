@@ -181,6 +181,42 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "A255 eligible-raw-effect helper emission makes design/compiled-machine docs stale; authorize docs and matching doc pins",
+      "changes": [
+        {
+          "item": "A255",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "docs/PERFORMANCE.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md",
+            "docs/async-guide.md",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.26",
@@ -240,7 +276,12 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "LeanIn/Exe/DefuncEcho.lean",
         "tests/echo-allocation-contract.md",
         "tests/echo-allocation-contract.sh",
-        "docs/PERFORMANCE.md"
+        "docs/PERFORMANCE.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/12-machine-spec.md",
+        "docs/async-guide.md",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 2,
