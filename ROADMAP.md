@@ -217,6 +217,50 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "L256 integration with merged D254/A255 requires updating doc pins and Executor line-range links",
+      "changes": [
+        {
+          "item": "L256",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Io.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "docs/PERFORMANCE.md",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "bench/results"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Io.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "docs/PERFORMANCE.md",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "bench/results",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "docs/design/02-sharing.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.26",
@@ -311,7 +355,12 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "docs/PERFORMANCE.md",
         "tests/lock-executor-hotpath-contract.md",
         "tests/lock-executor-hotpath-contract.sh",
-        "bench/results"
+        "bench/results",
+        "tests/echo-allocation-contract.md",
+        "tests/echo-allocation-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh",
+        "docs/design/02-sharing.md"
       ],
       "overlap": "advisory",
       "order": 3,
