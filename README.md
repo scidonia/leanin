@@ -97,7 +97,7 @@ nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff commo
 nix develop -c bash tests/spsc-handoff-contract.sh H1       # single-producer/single-consumer handoff (H1–H11)
 nix develop -c bash tests/mpsc-handoff-contract.sh MH1      # bounded MPSC data queue (MH1–MH6, MHB1)
 nix develop -c bash tests/mpsc-control-contract.sh MH7      # MPSC control-priority layer (MH7, MC1–MC5)
-nix develop -c bash tests/pinned-recv-contract.sh PR-a      # controlled pinned receive (PR-a–PR-g)
+nix develop -c bash tests/pinned-recv-contract.sh PR-a      # pinned receives (PR-a–PR-i)
 nix develop -c bash tests/teardown-order-contract.sh TO1    # pinned-group teardown order (TO1)
 nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC6)
 nix develop -c bash tests/lane-integration-contract.sh LI1  # wake adapters and controls --lane-handoff (LI1–LI5, LI8, base)
@@ -207,7 +207,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
 | [`docs/decisions.md`](docs/decisions.md)                           | D0–D38 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
 | [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
-| [`docs/pinned-conn.md`](docs/pinned-conn.md)                       | The accepted `PinnedConn` handler contract, including the owner-lane wake adapter and the controlled machine-awaitable receive       |
+| [`docs/pinned-conn.md`](docs/pinned-conn.md)                       | The accepted `PinnedConn` handler contract, including the owner-lane wake adapter and the controlled and plain machine-awaitable receives |
 | [`docs/design/03-synchronization.md`](docs/design/03-synchronization.md) | Synchronization primitives, the native sync core, the lane-handoff families and the lane-handoff wake adapters                 |
 | [`docs/design/04-pinning.md`](docs/design/04-pinning.md)           | Pinning: the owner-only lane, pinned connections and clients, and teardown order                                                    |
 | [`docs/design/06-io-and-timers.md`](docs/design/06-io-and-timers.md) | I/O, timers, child processes, deadlines, loop release and delivery invariants                                                     |

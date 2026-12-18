@@ -213,8 +213,8 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `573` table rows and sha256
-  `92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`; its refusal table has exactly `82`
+  `DM6`) has exactly `574` table rows and sha256
+  `8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`.
 - Same-invocation detector self-controls accept the canonical text set (all claims, the exact row prefix and
   the exact table rows/hashes) and reject one mutant per category: removed guard-scope heading/phrase; removed
@@ -274,11 +274,14 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `cf60163ab43fafdde64e8ec4df33198fc481a413`. The revised fixture bytes are copied into an isolated
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
-interface awaitability (`573` rows) and refusal (`82` rows) table controls hold. The scenario's own Then then
-fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less coverage, limits,
-trusted-base qualification and `Process.lean` bracket qualification) are absent from the five owned files,
-listing each missing claim and file. This is an assertion red, not a skip, setup error, build failure, timeout
-or hang.
+interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
+current 574-row table (`8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`), while that
+pre-C224 base carries the historical 573-row table
+(`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
+The scenario's own Then fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less
+coverage, limits, trusted-base qualification and `Process.lean` bracket qualification) are absent from the
+five owned files, listing each missing claim and file. This is an assertion red, not a skip, setup error,
+build failure, timeout or hang.
 
 ## Limits
 
