@@ -4544,7 +4544,7 @@ EOF
     'and add no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
     'a compiled machine runs over the direct-view connection with the same lowering as over `serveShared`' \
     '`recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw` called from the loop owner thread complete inline through an owner-only direct slot table' \
-    'serving root'"'"'s delivery route is published internally on the direct view (sharing the accepted connection'"'"'s route cell) so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep the existing routing' \
+    'On an ordinary `Runtime.serveShared` body, the qualified branch publishes the serving root'"'"'s delivery route internally on the accepted connection before the body runs (the direct view shares the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view keep the existing routing; the `Runtime.serveSingleOwner` direct view publishes no route' \
     'The default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
     'overlapping reads on one connection are unsupported' \
     '`Conn.setDelivery` is refused on a direct view' \
@@ -4565,7 +4565,7 @@ EOF
     'when a connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread'"'"'s current loop and is not stopping, both entry points hand the body a direct-view `Conn`' \
     'the raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called from the loop owner thread complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
     '`closeRaw` stays synchronous and unchanged, and `recvStallRaw` deadlines use the loop'"'"'s wheel' \
-    'The serving root'"'"'s delivery route is published internally on the direct view (sharing the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep the existing routing' \
+    'The ordinary `Runtime.serveShared` body'"'"'s qualified branch publishes the serving root'"'"'s delivery route internally on the accepted connection before the body runs (the direct view shares the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view keep the existing routing; the `Runtime.serveSingleOwner` direct view publishes no route' \
     'Default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
     'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view with the existing text' \
     '`Op.Interface`/`Op.leanIn` lower as before over the direct-view `Conn`' \

@@ -575,9 +575,12 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
 - `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` state that ordinary
   `Runtime.serveShared` selects direct delivery automatically on the qualified single-owner shape
   with no separate entry point, alongside the retained opt-in `Runtime.serveSingleOwner` entry and
-  its caller-owned-loop `IO` body shape; both state internal publication of the serving root's
-  delivery route on the direct view (sharing the accepted connection's route cell) for awaited
-  `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations, the owner-thread direct
+  its caller-owned-loop `IO` body shape; both state that on an ordinary `Runtime.serveShared` body's
+  qualified direct view the serving root's delivery route is published internally on the accepted
+  connection before the body runs (the direct view shares the accepted connection's route cell), so
+  awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view
+  keep the existing routing, while the `Runtime.serveSingleOwner` direct view publishes no route; both
+  state the owner-thread direct
   raw leaves, the exact fallback list (default context, non-qualifying `serveShared` shapes,
   group/pinned connections, cross-thread calls, occupied same-direction slots,
   withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads), unsupported
