@@ -6,8 +6,9 @@ Base: `v0.23.0` (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`). Accepted items mer
 The 0.24.0 line opens with the one remaining benchmark-coverage limit from #213: a true VPC-internal
 separate-host echo run on two dedicated benchmark workers. Software-only perfstat and the IAP-tunnel
 separate-host run already landed in the 0.22 line; this item supplies the direct-network capacity-grade
-number and records the worker/firewall setup and limits. The scope may grow as downstream measurements
-and the independent C218 contract work produce further items.
+number and records the worker/firewall setup and limits. #232 (the pinned-send/awaited-route residual) will
+be added when sc-http-lean's W14 paired measurement unblocks its remaining S2/residual disposition; the
+scope may grow further as downstream measurements and the independent C218 contract work produce items.
 
 ```json
 {
