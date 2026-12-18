@@ -255,6 +255,40 @@ remain out of this line until a concrete need or prerequisite lands.
         "documentation states which shapes use the fast path and that the H1 codec cost is separate"
       ],
       "commit": "runtime: add single-owner machine-direct connection fast path"
+    },
+    {
+      "id": "P252",
+      "title": "Public entry to run a Pinned computation on a worker lane from an unpinned Shared/EAsync task (#252)",
+      "outcome": "A supported public entry starts a supplied Pinned computation on the current or explicitly selected worker's pinned lane from an unpinned Shared/Task.EAsync step, verifies executor token, lane identity/registration and lane liveness with typed refusals (absent identity, wrong executor, unregistered thread, stopped lane), runs the body under an owner-lane PinnedEnv with owner-stop/cancellation and route-live registration, and returns an awaitable settlement usable from the unpinned caller without moving the pinned body off its owner lane; it covers submitting to a per-worker connection lane without opening a connection, preserves #157/#179/#195/#217/#246/#249 semantics, and states caller-cancel/drop versus target-lane-stop settlement and explicit-worker behavior; API/contracts/docs and focused tests land with no benchmark claim.",
+      "dependsOn": [
+        "F246"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Async.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/pinned-placement-entry-contract.md",
+        "tests/pinned-placement-entry-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/12-machine-spec.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/04-pinning.md",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "Queued after F246 because both touch Runtime/Net, Async and docs; #252 is a public pinned-lane entry, not a connection/dial or ParkedLane.attach replacement. No benchmark/performance claim.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contract scenarios prove unpinned caller -> current/explicit worker lane start/await, lane verification typed refusals, owner-stop/cancellation/close settlement, no migration of the pinned body and no extra connection",
+        "existing pinned-connection/serve/owner-lane/await/ParkedLane contracts stay green; docs state exact caller-cancel/drop vs target-stop and explicit-worker semantics"
+      ],
+      "commit": "runtime: expose pinned lane entry and await from unpinned tasks"
     }
   ]
 }
