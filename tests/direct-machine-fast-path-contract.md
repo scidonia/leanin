@@ -545,8 +545,12 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
   - `docs/interface.md` §4 awaitability table has 10 class headings and 574 table rows, including
     C224's `LeanIn.Runtime.PinnedConn.recvAsync` `machine-op` row alongside the retained classes
     and rows (the parsed class and row region hashes to
-    `8caed868b2d20f60f085598b20892a31d3f25b303e5fe7c4bed4dddf7599fa5c`), including `machine-op`,
-    `machine-direct`, `cps-only` and `io`; the machine-direct rows are exactly the same 21 existing
+    `f471734b1dc6eaaf763416d99e976142486544d33ce822dc29ebd01303873196`), including `machine-op`,
+    `machine-direct`, `cps-only` and `io`; C225 updates only the existing
+    `LeanIn.Task.Async.finallyWith` row note to state the optional ordinary-completion
+    finalizer-failure sink and spawned bracket-task settlement (574 rows, 10 headings, the same 21
+    machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
+    exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
     `LeanIn.Async.awaitOp`,
     `LeanIn.Runtime.Io.acceptRaw/closeRaw/recvRaw/recvStallRaw/recvTimeoutRaw/sendAllRaw/sendRaw/sleepRaw`,

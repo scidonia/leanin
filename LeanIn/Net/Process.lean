@@ -67,7 +67,12 @@ any live child cleanup-owned and the caller sees cancellation; callers kill retu
 token, and on every exit path of the body — a normal return, an `EAsync` channel-value error, and task
 cancellation — the bracket kills the delivered child with signal 9 and awaits its reap before it returns. The
 teardown finalizer is a compiled `async def` machine (`reapMachine`) dispatched from the bracket's counted
-cleanup through `LeanIn.Task.Async.finallyWith`; user-visible behavior is unchanged. A failed launch is
+cleanup through `LeanIn.Task.Async.finallyWith` with the ordinary-completion failure sink
+`some (fun _ e => .error e)`: an ordinary-completion teardown failure settles the bracket's outer `EAsync`
+`Except IO.Error` result with `.error e`, winning over the body's value and over a body channel error, while a
+body channel error is preserved unchanged when the teardown succeeded; on cancellation the counted-cleanup path
+is unchanged, so the handle keeps the cancellation value and a finalizer failure is published on the
+cleanup-result channel. A failed launch is
 delivered as the typed `SpawnError` value on the success channel, and a kill refusal carrying the documented
 already-terminated ESRCH render is tolerated while the reap still completes through the retained termination
 result. `Runtime.Scope.cancelNow` and a VM abort on their own dispatch no teardown; a raw IO-lift step-`throw`
@@ -348,10 +353,12 @@ internal task with its own token, so a cancelled caller cannot lose its cancella
 completed-settlement reservation; the caller's token stays cancellable throughout the body. The body receives
 the delivered handle and runs on the caller's token.
 
-On ordinary completion the finalizer runs before the value is delivered; a teardown failure is thrown instead
-of the body's value or channel error, while a body channel error is preserved unchanged when the teardown
-succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly once through the settlement
-protocol and the cell settles with the cancellation value only after the teardown is accounted. A failed
+On ordinary completion the finalizer runs before the value is delivered; a teardown failure is delivered
+through the ordinary-completion failure sink as the outer `EAsync` `Except IO.Error` `.error e` value, winning
+over the body's value and over a body channel error, while a body channel error is preserved unchanged when the
+teardown succeeded. Cancelling the enclosing task mid-body runs the finalizer exactly once through the
+settlement protocol and the cell settles with the cancellation value only after the teardown is accounted; the
+cancellation path's cleanup-result channel keeps a finalizer failure without replacing the cancellation value. A failed
 launch is delivered as the typed `SpawnError` value on the success channel: `withSpawn` returns `EAsync IO.Error (Except SpawnError α)`. The
 covered failure shapes are `EAsync` channel-value errors and task cancellation; a raw IO-lift step-`throw` in
 the hand-written body is outside the guarantee because `LeanIn.Task.Async.finallyWith` runs `body.step` with no
@@ -378,6 +385,7 @@ public def withSpawn (file : String) (args : Array String := #[]) (cwd : String 
         reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
           { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
           (fun e => handoff (.error e)))
+      (some (fun _ e => .error e))
     wrapped.step k ctx⟩
 
 /-- **Run `body` over a child process launched pinned to the calling step's owner route.** The composition and
@@ -389,7 +397,7 @@ is drained there. `kill` takes the shared route, so the finalizer can tear the c
 dispatch; a born-pinned wait wakes through the owner lane's pinned route recorded at launch when it parks, and
 an already-retained terminal result resumes the waiter inline, so the teardown wait's wake lane is
 scheduler-dependent. The same exit-path guarantees, typed launch failure, already-terminated tolerance, and
-covered-failure boundaries as `withSpawn` apply, including the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw` boundary that the compiled awaited-item guard does not change; pinned `PinnedConnRoute.awaitOp`, direct public `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn` (no failure-valued result) and foreign-context inline-callback limits remain unchanged; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
+covered-failure boundaries as `withSpawn` apply, with an ordinary-completion teardown failure settling the outer `EAsync` `Except IO.Error` value as `.error e`, including the unguarded hand-written `Async.finallyWith` body and raw IO-lift step-`throw` boundary that the compiled awaited-item guard does not change; pinned `PinnedConnRoute.awaitOp`, direct public `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn` (no failure-valued result) and foreign-context inline-callback limits remain unchanged; `Runtime.Scope.cancelNow` and VM abort on their own dispatch
 no finalizer.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : String := "")
@@ -407,6 +415,7 @@ public def withSpawnPinned (file : String) (args : Array String := #[]) (cwd : S
         reapMachine.runWithAbort () slot pubCell cleanupCtx.resumeShared
           { done := fun () => handoff (.ok ()), fail := fun e => handoff (.error e) }
           (fun e => handoff (.error e)))
+      (some (fun _ e => .error e))
     wrapped.step k ctx⟩
 
 /-- The child's decimal pid. -/

@@ -90,6 +90,7 @@ nix develop -c bash tests/tcp-client-contract.sh TC1  # the TCP client's fixture
 nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal watcher and channel wrapper (SG1–SG7)
 
 nix develop -c bash tests/machine-bracket-contract.sh MB1   # finalizer brackets and compiled finalizers (MB1–MB17)
+nix develop -c bash tests/machine-await-contract.sh MA1     # pinned-body machine-await and spawned bracket-task settlement (MA1–MA13)
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
 nix develop -c bash tests/public-wake-contract.sh PWC1      # public wake/waiter contract and controls --public-wake (PARSER, PWC1–PWC8)

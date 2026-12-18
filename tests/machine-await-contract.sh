@@ -30,6 +30,13 @@
 # child runs on a separate one-carrier executor, then release the child after stop to observe the refused
 # late completion.
 #
+# MA12-MA13: spawned scripted bracket-task settlement awaited by a compiled machine. MA12 awaits a bracket task
+# built with the public optional ordinary-completion failure sink over a fresh two-worker executor, observing
+# success, body-channel error, ordinary finalizer failure over body value/error, and cancellation with a
+# successful or failing finalizer. MA13 awaits a bracket task spawned on worker 1 from a PinnedConn-carried
+# compiled machine, observing owner-lane resume and cleanup delivery, the failure-sink finalizer-failure arm,
+# and cancellation preservation.
+#
 # Exit: 0 when the selected scenario's record and same-run controls hold; 1 when the scenario's own Then fails;
 # 2 on a setup error (build, compile, link, run, watchdog, connection, missing/repeated/malformed record, or a
 # detector self-control that did not reject its near miss).
@@ -47,9 +54,9 @@ readonly watchdog="${LEANIN_MACHINE_AWAIT_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_MACHINE_AWAIT_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11) ;;
+  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13) ;;
   *)
-    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11\n' "$0" >&2
+    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11|MA12|MA13\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -157,7 +164,7 @@ import LeanIn.Runtime.Net
 LEAN
   case "$scenario" in
     MA1 | MA2) ;;
-    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11)
+    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13)
       cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
 import LeanIn.Async
 import LeanIn.Async.Op
@@ -1719,6 +1726,409 @@ public def main (args : List String) : IO UInt32 :=
     IO.Process.exit 2
 LEAN
       ;;
+    MA12 | MA13)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+private def maBump (r : Rec) (k : String) (delta : Nat := 1) : IO Nat :=
+  r.m.atomically do
+    let lst ← get
+    let cur := match lst.find? (fun kv => kv.1 == k) with
+      | some (_, v) => (v.toNat?).getD 0
+      | none        => 0
+    let n := cur + delta
+    set ((k, toString n) :: lst.filter (fun kv => kv.1 != k))
+    return n
+
+private def maNextSeq (r : Rec) : IO Nat := maBump r "seq" 1
+
+private def maBumpAction (r : Rec) (ownerKey : String) : IO Unit := do
+  let tid := toString (← tidNow)
+  let owner ← r.finding "ownerTid"
+  if tid == owner then
+    let _ ← maBump r ownerKey 1
+    pure ()
+  else
+    let _ ← maBump r "nonOwnerActionCount" 1
+    pure ()
+
+private def maAwaitJoin {α : Type} (j : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => do
+      match ← LeanIn.Task.Join.value? j with
+      | some v => k v ctx
+      | none   => LeanIn.Task.Join.onReady j ctx k⟩
+
+private def printActorsArm (arm : String) (e : Sched.Executor LeanIn.Task.Item 256) : IO Unit := do
+  let w0 ← actorTid e 0
+  let w1 ← actorTid e 1
+  let caller ← tidNow
+  say s!"ma|actors|arm={arm}|worker0Tid={w0}|worker1Tid={w1}|callerTid={caller}"
+
+private def ma12IsCancel (arm : String) : Bool :=
+  arm == "cancelClean" || arm == "cancelFail"
+
+private def ma12BracketBody (arm : String) (rec : Rec)
+    (parkCell : LeanIn.Task.Join Unit) (parkedGate : Gate) :
+    LeanIn.Task.Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => do
+      let tid ← tidNow
+      rec.put "bodyTid" (toString tid)
+      let seq ← maNextSeq rec
+      rec.put "bodySeq" (toString seq)
+      let _ ← maBump rec "bodyCount" 1
+      let bodyResult : Except IO.Error Unit :=
+        match arm with
+        | "bodyError" | "finOverBodyError" =>
+            .error (IO.Error.userError "ma12-body-error")
+        | _ => .ok ()
+      if ma12IsCancel arm then
+        (maAwaitJoin parkCell).step
+          (fun () ctx' => do
+            let lateTid ← tidNow
+            rec.put "lateBodyTid" (toString lateTid)
+            let _ ← maBump rec "lateBodyActionCount" 1
+            k bodyResult ctx') ctx
+        Gate.signal parkedGate "parked"
+      else
+        k bodyResult ctx⟩
+
+private def ma12Finalizer (arm : String) (rec : Rec) :
+    (Except IO.Error Unit → IO Unit) → LeanIn.Task.Ctx → LeanIn.Task.Cancel → IO Unit :=
+  fun handoff _ctx _fresh => do
+    let tid ← tidNow
+    rec.put "finalizerTid" (toString tid)
+    let seq ← maNextSeq rec
+    rec.put "finalizerSeq" (toString seq)
+    let _ ← maBump rec "finalizerCount" 1
+    if arm == "finOverValue" || arm == "finOverBodyError" || arm == "cancelFail" then
+      rec.put "finalizerHandoff" "error"
+      handoff (.error (IO.Error.userError "ma12-finalizer-error"))
+    else
+      rec.put "finalizerHandoff" "ok"
+      handoff (.ok ())
+
+private def ma12BracketTask (arm : String) (rec : Rec)
+    (parkCell : LeanIn.Task.Join Unit) (parkedGate : Gate) :
+    LeanIn.Task.Async (Except IO.Error Unit) :=
+  LeanIn.Task.Async.finallyWith
+    (ma12BracketBody arm rec parkCell parkedGate)
+    (ma12Finalizer arm rec)
+    (some (fun (_ : Except IO.Error Unit) (e : IO.Error) => Except.error e))
+
+async def ma12Parent (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (h : LeanIn.Task.Task (Except IO.Error Unit)) : String := do
+  let r : Except IO.Error Unit :=
+    await (LeanIn.Async.Machine.awaitOp push (LeanIn.Task.Async.await h))
+  let cleanup : Except IO.Error Unit :=
+    await (LeanIn.Async.Machine.awaitOp push (LeanIn.Task.Task.awaitCleanup h))
+  let out : String := "ma12-parent-value"
+  (do
+    let tid ← tidNow
+    rec.put "resumeTid" (toString tid)
+    let seq ← maNextSeq rec
+    rec.put "resumeSeq" (toString seq)
+    let _ ← maBump rec "resumeCount" 1
+    match r with
+    | .ok () =>
+        rec.put "bracketChannel" "ok"
+        rec.put "bracketErrorKind" "none"
+        rec.put "bracketValue" "ok"
+    | .error e =>
+        rec.put "bracketChannel" "exceptValue"
+        rec.put "bracketErrorKind" (errorKind e)
+        rec.put "bracketValue" (errorText e)
+    match cleanup with
+    | .ok () =>
+        rec.put "cleanupChannel" "ok"
+        rec.put "cleanupErrorKind" "none"
+        rec.put "cleanupError" ""
+    | .error e =>
+        rec.put "cleanupChannel" "exceptValue"
+        rec.put "cleanupErrorKind" (errorKind e)
+        rec.put "cleanupError" (errorText e)
+    rec.put "bodyValue" out)
+  return out
+
+private def runMA12Arm (arm : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let ch ← Runtime.startCarriers e 2
+  let rec ← Rec.new [
+    ("bodyCount", "0"), ("bodyTid", "none"), ("bodySeq", "0"),
+    ("lateBodyActionCount", "0"), ("lateBodyTid", "none"),
+    ("lateReleaseCount", "0"), ("lateDeliveryAttemptCount", "0"),
+    ("finalizerCount", "0"), ("finalizerTid", "none"), ("finalizerSeq", "0"),
+    ("finalizerHandoff", "none"),
+    ("resumeCount", "0"), ("resumeTid", "none"), ("resumeSeq", "0"),
+    ("bracketChannel", "none"), ("bracketErrorKind", "none"), ("bracketValue", "none"),
+    ("cleanupChannel", "none"), ("cleanupErrorKind", "none"), ("cleanupError", ""),
+    ("bodyValue", "none"), ("ownerTid", "none"), ("seq", "0")]
+  let spawnedGate ← Gate.new
+  let parkedGate ← Gate.new
+  let isCancel := ma12IsCancel arm
+  let parkCell ←
+    if isCancel then (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    else LeanIn.Task.Join.resolved ()
+  let handleSlot ← Std.Mutex.new (none : Option (LeanIn.Task.Task (Except IO.Error Unit)))
+  let doneEv ← Event.new
+  let bracket := ma12BracketTask arm rec parkCell parkedGate
+  let push := Runtime.sharedPush e
+  let lateDelivery ← Runtime.AtomicUInt64.new 0
+  let latePush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← Runtime.AtomicUInt64.fetchAddRelaxed lateDelivery 1
+    push it
+  let program : LeanIn.Task.Async Unit := do
+    let h ← LeanIn.Task.Async.spawn bracket
+    LeanIn.Task.Async.ofIO (handleSlot.atomically do set (some h))
+    LeanIn.Task.Async.ofIO (Gate.signal spawnedGate "spawned")
+    let _ ← ma12Parent push rec h
+    LeanIn.Task.Async.ofIO (Event.signal doneEv)
+  let coord? ←
+    if isCancel then
+      some <$> IO.asTask (do
+        let _ ← Gate.wait spawnedGate
+        let h? ← handleSlot.atomically do pure (← get)
+        let some h := h? | throw (IO.userError "ma12: spawned handle was not stored")
+        let _ ← Gate.wait parkedGate
+        LeanIn.Task.Task.cancel h push (.error (IO.userError "ma12-cancel-sentinel"))
+        let _ ← LeanIn.Task.Join.resolveFirst? parkCell latePush ()
+        let _ ← maBump rec "lateReleaseCount" 1
+        pure ()) _root_.Task.Priority.dedicated
+    else pure none
+  let _ ← Runtime.Spawn.spawn e .normal program
+  Event.wait doneEv
+  match coord? with
+  | some c => let _ ← IO.wait c; pure ()
+  | none => pure ()
+  Runtime.Carriers.stop ch
+  Runtime.Carriers.join ch
+  let lateAttempts ← Runtime.AtomicUInt64.loadAcquire lateDelivery
+  rec.put "lateDeliveryAttemptCount" (toString lateAttempts.toNat)
+  printActorsArm arm e
+  let line ← rowLine rec s!"ma12|arm={arm}" [
+    "bodyCount", "bodyTid", "bodySeq", "lateBodyActionCount", "lateBodyTid",
+    "lateReleaseCount", "lateDeliveryAttemptCount",
+    "finalizerCount", "finalizerTid", "finalizerSeq", "finalizerHandoff",
+    "resumeCount", "resumeTid", "resumeSeq", "bracketChannel",
+    "bracketErrorKind", "bracketValue", "cleanupChannel", "cleanupErrorKind",
+    "cleanupError", "bodyValue"]
+  say line
+  pure ()
+
+private def runMA12 : IO UInt32 := do
+  for arm in ["success", "bodyError", "finOverValue", "finOverBodyError", "cancelClean", "cancelFail"] do
+    runMA12Arm arm
+  return 0
+
+private def ma13IsCancel (arm : String) : Bool := arm == "cancel"
+
+private def ma13BracketBody (arm : String) (rec : Rec)
+    (parkCell : LeanIn.Task.Join Unit) (parkedGate : Gate) :
+    LeanIn.Task.Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => do
+      let tid ← tidNow
+      rec.put "bodyTid" (toString tid)
+      let seq ← maNextSeq rec
+      rec.put "bodySeq" (toString seq)
+      let _ ← maBump rec "bodyCount" 1
+      if ma13IsCancel arm then
+        (maAwaitJoin parkCell).step
+          (fun () ctx' => do
+            let lateTid ← tidNow
+            rec.put "lateBodyTid" (toString lateTid)
+            let _ ← maBump rec "lateBodyActionCount" 1
+            k (.ok ()) ctx') ctx
+        Gate.signal parkedGate "parked"
+      else
+        k (.ok ()) ctx⟩
+
+private def ma13Finalizer (arm : String) (rec : Rec) :
+    (Except IO.Error Unit → IO Unit) → LeanIn.Task.Ctx → LeanIn.Task.Cancel → IO Unit :=
+  fun handoff _ctx _fresh => do
+    let tid ← tidNow
+    rec.put "finalizerTid" (toString tid)
+    let seq ← maNextSeq rec
+    rec.put "finalizerSeq" (toString seq)
+    let _ ← maBump rec "finalizerCount" 1
+    if arm == "finFail" then
+      rec.put "finalizerHandoff" "error"
+      handoff (.error (IO.Error.userError "ma13-finalizer-error"))
+    else
+      rec.put "finalizerHandoff" "ok"
+      handoff (.ok ())
+
+/-- Place one `Pinned.placeOn` result into its two-channel record shape. -/
+private def attemptPlace {α : Type} (call : Runtime.Pinned (Except IO.Error α)) :
+    Runtime.Pinned (Except IO.Error (Except IO.Error α)) :=
+  Runtime.Pinned.handle (do
+      let r ← call
+      pure (.ok r))
+    (fun err => pure (.error err))
+
+/-- Record a `Pinned.placeOn` outcome, keeping the outer pinned error apart from the body's own `Except`. -/
+private def recordPlaceResult {α : Type} [ToString α] (rec : Rec)
+    (res : Except IO.Error (Except IO.Error α)) : IO Unit := do
+  match res with
+  | .error err =>
+      rec.put "error" (errorKind err)
+      rec.put "resultChannel" "thrown"
+      rec.put "errorMessage" (errorText err)
+  | .ok (.ok v) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "ok"
+      rec.put "resultValue" (toString v)
+  | .ok (.error err) =>
+      rec.put "error" "none"
+      rec.put "resultChannel" "exceptValue"
+      rec.put "closed" "yes"
+      rec.put "errorMessage" (errorText err)
+
+private def ma13BracketTask (arm : String) (rec : Rec)
+    (parkCell : LeanIn.Task.Join Unit) (parkedGate : Gate) :
+    LeanIn.Task.Async (Except IO.Error Unit) :=
+  LeanIn.Task.Async.finallyWith
+    (ma13BracketBody arm rec parkCell parkedGate)
+    (ma13Finalizer arm rec)
+    (some (fun (_ : Except IO.Error Unit) (e : IO.Error) => Except.error e))
+
+async def ma13Parent (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (scope : LeanIn.Runtime.Scope)
+    (handleSlot : Std.Mutex (Option (LeanIn.Task.Task (Except IO.Error Unit))))
+    (spawnedGate : Gate) (arm : String)
+    (bracket : LeanIn.Task.Async (Except IO.Error Unit)) : String := do
+  let h : LeanIn.Task.Task (Except IO.Error Unit) :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.spawn bracket))
+  (do
+    handleSlot.atomically do set (some h)
+    Gate.signal spawnedGate "spawned")
+  let r : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await h))
+  let out : String := "ma13-parent-value"
+  (do
+    let tid ← tidNow
+    rec.put "resumeTid" (toString tid)
+    let seq ← maNextSeq rec
+    rec.put "resumeSeq" (toString seq)
+    let _ ← maBump rec "resumeCount" 1
+    maBumpAction rec "ownerActionCount"
+    match r with
+    | .ok () =>
+        rec.put "bracketChannel" "ok"
+        rec.put "bracketErrorKind" "none"
+        rec.put "bracketValue" "ok"
+    | .error e =>
+        rec.put "bracketChannel" "exceptValue"
+        rec.put "bracketErrorKind" (errorKind e)
+        rec.put "bracketValue" (errorText e)
+    let regTid ← tidNow
+    rec.put "cleanupRegisterTid" (toString regTid)
+    let _ ← maBump rec "cleanupRegisterCount" 1
+    maBumpAction rec "ownerActionCount"
+    LeanIn.Runtime.Scope.onExit scope (do
+      let runTid ← tidNow
+      rec.put "cleanupRunTid" (toString runTid)
+      let cseq ← maNextSeq rec
+      rec.put "cleanupSeq" (toString cseq)
+      let _ ← maBump rec "cleanupRunCount" 1
+      maBumpAction rec "ownerActionCount")
+    LeanIn.Runtime.Scope.exit scope
+    rec.put "bodyValue" out)
+  return out
+
+private def runMA13Arm (arm : String) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("bodyCount", "0"), ("bodyTid", "none"), ("bodySeq", "0"),
+    ("lateBodyActionCount", "0"), ("lateBodyTid", "none"),
+    ("lateReleaseCount", "0"), ("lateDeliveryAttemptCount", "0"),
+    ("finalizerCount", "0"), ("finalizerTid", "none"), ("finalizerSeq", "0"),
+    ("finalizerHandoff", "none"),
+    ("resumeCount", "0"), ("resumeTid", "none"), ("resumeSeq", "0"),
+    ("cleanupRegisterCount", "0"), ("cleanupRegisterTid", "none"),
+    ("cleanupRunCount", "0"), ("cleanupRunTid", "none"), ("cleanupSeq", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("bracketChannel", "none"), ("bracketErrorKind", "none"), ("bracketValue", "none"),
+    ("resultChannel", "none"), ("resultValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none"),
+    ("bodyValue", "none"), ("ownerTid", "none"), ("seq", "0")]
+  let spawnedGate ← Gate.new
+  let parkedGate ← Gate.new
+  let isCancel := ma13IsCancel arm
+  let parkCell ←
+    if isCancel then (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    else LeanIn.Task.Join.resolved ()
+  let handleSlot ← Std.Mutex.new (none : Option (LeanIn.Task.Task (Except IO.Error Unit)))
+  let scope ← LeanIn.Runtime.Scope.new
+  let bracket := ma13BracketTask arm rec parkCell parkedGate
+  let testPush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← e.pushPinnedRaw 1 (LeanIn.Task.Item.sendable it).val
+  let sharedPush := Runtime.sharedPush e
+  let lateDelivery ← Runtime.AtomicUInt64.new 0
+  let latePush : LeanIn.Task.Item → BaseIO Unit := fun it => do
+    let _ ← Runtime.AtomicUInt64.fetchAddRelaxed lateDelivery 1
+    sharedPush it
+  let coord? ←
+    if isCancel then
+      some <$> IO.asTask (do
+        let _ ← Gate.wait spawnedGate
+        let h? ← handleSlot.atomically do pure (← get)
+        let some h := h? | throw (IO.userError "ma13: spawned handle was not stored")
+        let _ ← Gate.wait parkedGate
+        LeanIn.Task.Task.cancel h sharedPush (.error (IO.userError "ma13-cancel-sentinel"))
+        let _ ← LeanIn.Task.Join.resolveFirst? parkCell latePush ()
+        let _ ← maBump rec "lateReleaseCount" 1
+        pure ()) _root_.Task.Priority.dedicated
+    else pure none
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← attemptPlace
+      (Runtime.Pinned.placeOn 0 .strict
+        (ma13Parent pc testPush rec scope handleSlot spawnedGate arm bracket))
+    let _ ← ownerTry pc (recordPlaceResult rec res)
+    pure ()
+  let server ← startRoute e 2 arm handler []
+  let _ ← IO.wait server
+  match coord? with
+  | some c => let _ ← IO.wait c; pure ()
+  | none => pure ()
+  let lateAttempts ← Runtime.AtomicUInt64.loadAcquire lateDelivery
+  rec.put "lateDeliveryAttemptCount" (toString lateAttempts.toNat)
+  printActorsArm arm e
+  let line ← rowLine rec s!"ma13|arm={arm}" [
+    "bodyCount", "bodyTid", "bodySeq", "lateBodyActionCount", "lateBodyTid",
+    "lateReleaseCount", "lateDeliveryAttemptCount",
+    "finalizerCount", "finalizerTid", "finalizerSeq", "finalizerHandoff",
+    "resumeCount", "resumeTid", "resumeSeq",
+    "cleanupRegisterCount", "cleanupRegisterTid", "cleanupRunCount",
+    "cleanupRunTid", "cleanupSeq", "ownerActionCount", "nonOwnerActionCount",
+    "bracketChannel", "bracketErrorKind", "bracketValue",
+    "resultChannel", "resultValue", "bodyValue", "error", "errorMessage", "closed"]
+  say line
+  pure ()
+
+private def runMA13 : IO UInt32 := do
+  for arm in ["success", "finFail", "cancel"] do
+    runMA13Arm arm
+  return 0
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MA12" :: _ => runMA12
+  | "MA13" :: _ => runMA13
+  | _ =>
+      say "ma|usage=MA12|MA13"
+      return 2
+
+end MachineAwaitContract
+
+public def main (args : List String) : IO UInt32 :=
+  try
+    MachineAwaitContract.main args
+  catch err =>
+    IO.eprintln s!"machine-await-contract: setup failure: {err}"
+    IO.Process.exit 2
+LEAN
+      ;;
   esac
 }
 
@@ -3236,6 +3646,340 @@ run_ma11() {
   check_ma11 "$log"
 }
 
+# ma_expect <record> <key> <expected> <what> — assert one field equals its expected record relation.
+ma_expect() {
+  local line="$1" key="$2" want="$3" what="$4"
+  [ "$(field "$line" "$key")" = "$want" ] ||
+    assertion_failed "$what: $key was '$(field "$line" "$key")', expected '$want'" "record: $line"
+}
+
+# actors_row_arm <log> <arm> — the actors record for one MA12/MA13 arm.
+actors_row_arm() {
+  local file="$1" arm="$2" line
+  line="$(one_row "$file" "^ma\\|actors\\|arm=${arm}\\|" "the actors record for arm $arm")"
+  require_nat "$line" "the actors record for arm $arm" worker0Tid worker1Tid callerTid
+  printf '%s' "$line"
+}
+
+check_actors_distinct_arm() {
+  local actors="$1" arm="$2"
+  [ "$(field "$actors" worker0Tid)" != "$(field "$actors" worker1Tid)" ] ||
+    setup_error "$arm: the two workers recorded one thread id; the scenario was not staged" \
+      "actors: $actors"
+  [ "$(field "$actors" callerTid)" != "$(field "$actors" worker0Tid)" ] &&
+    [ "$(field "$actors" callerTid)" != "$(field "$actors" worker1Tid)" ] ||
+    setup_error "$arm: the caller thread is a carrier thread; the off-carrier caller was not staged" \
+      "actors: $actors"
+}
+
+# ma12_core <record> <arm> <actors> — MA12's own relational assertions per arm; exits 1 at a failed Then,
+# 2 at a malformed observation. Called directly for the selected run and in a subshell on near-miss mutants.
+ma12_core() {
+  local line="$1" arm="$2" actors="$3" body_value body_seq finalizer_seq resume_seq late_release
+  require_nat "$line" "MA12's $arm record" bodyCount bodySeq lateBodyActionCount lateReleaseCount \
+    lateDeliveryAttemptCount finalizerCount finalizerSeq resumeCount resumeSeq
+  ma_expect "$line" bodyCount 1 "the scripted bracket body run count"
+  ma_expect "$line" finalizerCount 1 "the scripted bracket finalizer run count"
+  ma_expect "$line" resumeCount 1 "the resumed parent machine action run count"
+  ma_expect "$line" lateBodyActionCount 0 "the late bracket-body action count after cancellation"
+  ma_expect "$line" lateDeliveryAttemptCount 0 "the late bracket-body delivery attempt count after cancellation"
+  body_seq="$(field "$line" bodySeq)"
+  finalizer_seq="$(field "$line" finalizerSeq)"
+  resume_seq="$(field "$line" resumeSeq)"
+  [ "$body_seq" -lt "$finalizer_seq" ] ||
+    assertion_failed "the scripted bracket body did not run before its finalizer" \
+      "bodySeq=$body_seq" "finalizerSeq=$finalizer_seq" "record: $line"
+  [ "$finalizer_seq" -lt "$resume_seq" ] ||
+    assertion_failed "the scripted bracket finalizer did not complete before the resumed parent machine action" \
+      "finalizerSeq=$finalizer_seq" "resumeSeq=$resume_seq" "record: $line"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the compiled parent machine recorded no value; the scenario was not staged" "record: $line"
+  case "$arm" in
+    success)
+      ma_expect "$line" bracketChannel ok "the bracket result channel"
+      ma_expect "$line" bracketErrorKind none "the bracket result error kind"
+      ma_expect "$line" bracketValue ok "the bracket result value"
+      ma_expect "$line" cleanupChannel ok "the awaitCleanup channel"
+      ma_expect "$line" cleanupErrorKind none "the awaitCleanup error kind"
+      ma_expect "$line" finalizerHandoff ok "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 0 "the late release count"
+      ;;
+    bodyError)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma12-body-error "the preserved body channel error value"
+      ma_expect "$line" cleanupChannel ok "the awaitCleanup channel"
+      ma_expect "$line" cleanupErrorKind none "the awaitCleanup error kind"
+      ma_expect "$line" finalizerHandoff ok "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 0 "the late release count"
+      ;;
+    finOverValue | finOverBodyError)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma12-finalizer-error "the finalizer failure value winning over the body outcome"
+      ma_expect "$line" cleanupChannel ok "the awaitCleanup channel"
+      ma_expect "$line" cleanupErrorKind none "the awaitCleanup error kind"
+      ma_expect "$line" finalizerHandoff error "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 0 "the late release count"
+      ;;
+    cancelClean)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma12-cancel-sentinel "the preserved cancellation sentinel value"
+      ma_expect "$line" cleanupChannel ok "the awaitCleanup channel"
+      ma_expect "$line" cleanupErrorKind none "the awaitCleanup error kind"
+      ma_expect "$line" finalizerHandoff ok "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 1 "the late release count"
+      ;;
+    cancelFail)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma12-cancel-sentinel "the preserved cancellation sentinel value"
+      ma_expect "$line" cleanupChannel exceptValue "the awaitCleanup channel"
+      ma_expect "$line" cleanupErrorKind userError "the awaitCleanup error kind"
+      ma_expect "$line" cleanupError ma12-finalizer-error "the awaitCleanup finalizer failure value"
+      ma_expect "$line" finalizerHandoff error "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 1 "the late release count"
+      ;;
+    *) setup_error "unknown MA12 arm: $arm" ;;
+  esac
+  return 0
+}
+
+expect_ma12_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma12_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA12 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma12_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|bodyCount=[^|]*/|bodyCount=2/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "bodyCount"
+  mutant="$(printf '%s' "$line" | sed 's/|finalizerCount=[^|]*/|finalizerCount=2/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "finalizerCount"
+  mutant="$(printf '%s' "$line" | sed 's/|resumeCount=[^|]*/|resumeCount=2/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "resumeCount"
+  mutant="$(printf '%s' "$line" | sed 's/|finalizerSeq=[^|]*/|finalizerSeq=999999/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "finalizerSeq"
+  mutant="$(printf '%s' "$line" | sed 's/|bracketValue=[^|]*/|bracketValue=mutated-value/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "bracketValue"
+  mutant="$(printf '%s' "$line" | sed 's/|lateDeliveryAttemptCount=[^|]*/|lateDeliveryAttemptCount=1/')"
+  expect_ma12_rejected "$mutant" "$arm" "$actors" "lateDeliveryAttemptCount"
+  case "$arm" in
+    success)
+      mutant="$(printf '%s' "$line" | sed 's/|bracketChannel=[^|]*/|bracketChannel=exceptValue/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "bracketChannel"
+      ;;
+    bodyError)
+      mutant="$(printf '%s' "$line" | sed 's/|bracketErrorKind=[^|]*/|bracketErrorKind=other/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "bracketErrorKind"
+      ;;
+    finOverValue | finOverBodyError)
+      mutant="$(printf '%s' "$line" | sed 's/|finalizerHandoff=[^|]*/|finalizerHandoff=ok/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "finalizerHandoff"
+      ;;
+    cancelClean)
+      mutant="$(printf '%s' "$line" | sed 's/|lateBodyActionCount=[^|]*/|lateBodyActionCount=1/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "lateBodyActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|lateReleaseCount=[^|]*/|lateReleaseCount=0/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "lateReleaseCount"
+      ;;
+    cancelFail)
+      mutant="$(printf '%s' "$line" | sed 's/|cleanupChannel=[^|]*/|cleanupChannel=ok/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "cleanupChannel"
+      mutant="$(printf '%s' "$line" | sed 's/|cleanupError=[^|]*/|cleanupError=mutated-value/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "cleanupError"
+      mutant="$(printf '%s' "$line" | sed 's/|lateBodyActionCount=[^|]*/|lateBodyActionCount=1/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "lateBodyActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|lateReleaseCount=[^|]*/|lateReleaseCount=0/')"
+      expect_ma12_rejected "$mutant" "$arm" "$actors" "lateReleaseCount"
+      ;;
+  esac
+}
+
+check_ma12() {
+  local log="$1" arm line actors
+  for arm in success bodyError finOverValue finOverBodyError cancelClean cancelFail; do
+    line="$(one_row "$log" "^ma12\\|arm=${arm}\\|" "MA12's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma12_self_controls "$line" "$arm" "$actors"
+    ma12_core "$line" "$arm" "$actors"
+    printf 'machine-await-contract|MA12|arm=%s|finalizerSeq=%s|resumeSeq=%s|bracketChannel=%s|bracketValue=%s|cleanupChannel=%s|cleanupErrorKind=%s\n' \
+      "$arm" "$(field "$line" finalizerSeq)" "$(field "$line" resumeSeq)" \
+      "$(field "$line" bracketChannel)" "$(field "$line" bracketValue)" \
+      "$(field "$line" cleanupChannel)" "$(field "$line" cleanupErrorKind)"
+  done
+}
+
+# ma13_core <record> <arm> <actors> — MA13's own relational assertions per arm.
+ma13_core() {
+  local line="$1" arm="$2" actors="$3" w0 w1 body_value body_seq finalizer_seq resume_seq cleanup_seq
+  w0="$(field "$actors" worker0Tid)"
+  w1="$(field "$actors" worker1Tid)"
+  require_nat "$line" "MA13's $arm record" bodyCount bodySeq lateBodyActionCount lateReleaseCount \
+    lateDeliveryAttemptCount finalizerCount finalizerSeq resumeCount resumeSeq \
+    cleanupRegisterCount cleanupRunCount cleanupSeq ownerActionCount nonOwnerActionCount
+  ma_expect "$line" bodyCount 1 "the scripted bracket body run count"
+  ma_expect "$line" finalizerCount 1 "the scripted bracket finalizer run count"
+  ma_expect "$line" resumeCount 1 "the resumed pinned parent action run count"
+  ma_expect "$line" cleanupRegisterCount 1 "the scope cleanup registration count"
+  ma_expect "$line" cleanupRunCount 1 "the scope cleanup execution count"
+  ma_expect "$line" bodyTid "$w1" "the scripted bracket body firing thread"
+  ma_expect "$line" resumeTid "$w0" "the resumed pinned parent action firing thread"
+  ma_expect "$line" cleanupRegisterTid "$w0" "the scope cleanup registration firing thread"
+  ma_expect "$line" cleanupRunTid "$w0" "the scope cleanup execution firing thread"
+  ma_expect "$line" ownerActionCount 3 "the owner-lane resumed action count"
+  ma_expect "$line" nonOwnerActionCount 0 "the off-owner resumed action count"
+  case "$(field "$line" finalizerTid)" in
+    "$w0" | "$w1") ;;
+    *) assertion_failed "the scripted bracket finalizer did not run on a carrier thread" \
+         "finalizerTid=$(field "$line" finalizerTid)" "worker0Tid=$w0" "worker1Tid=$w1" "record: $line" ;;
+  esac
+  body_seq="$(field "$line" bodySeq)"
+  finalizer_seq="$(field "$line" finalizerSeq)"
+  resume_seq="$(field "$line" resumeSeq)"
+  cleanup_seq="$(field "$line" cleanupSeq)"
+  [ "$body_seq" -lt "$finalizer_seq" ] ||
+    assertion_failed "the scripted bracket body did not run before its finalizer" \
+      "bodySeq=$body_seq" "finalizerSeq=$finalizer_seq" "record: $line"
+  [ "$finalizer_seq" -lt "$resume_seq" ] ||
+    assertion_failed "the scripted bracket finalizer did not complete before the resumed pinned caller action" \
+      "finalizerSeq=$finalizer_seq" "resumeSeq=$resume_seq" "record: $line"
+  [ "$resume_seq" -lt "$cleanup_seq" ] ||
+    assertion_failed "the scope cleanup did not run after the resumed pinned caller registration" \
+      "resumeSeq=$resume_seq" "cleanupSeq=$cleanup_seq" "record: $line"
+  ma_expect "$line" resultChannel ok "the placed pinned machine result channel"
+  ma_expect "$line" error none "the placed pinned machine outer error"
+  ma_expect "$line" closed none "the placed pinned machine closed settlement"
+  body_value="$(field "$line" bodyValue)"
+  [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+    setup_error "the compiled pinned parent machine recorded no value; the scenario was not staged" "record: $line"
+  ma_expect "$line" resultValue "$body_value" "the placed pinned machine result value relation"
+  ma_expect "$line" lateBodyActionCount 0 "the late bracket-body action count after cancellation"
+  ma_expect "$line" lateDeliveryAttemptCount 0 "the late bracket-body delivery attempt count after cancellation"
+  case "$arm" in
+    success)
+      ma_expect "$line" bracketChannel ok "the bracket result channel"
+      ma_expect "$line" bracketErrorKind none "the bracket result error kind"
+      ma_expect "$line" bracketValue ok "the bracket result value"
+      ma_expect "$line" finalizerHandoff ok "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 0 "the late release count"
+      ;;
+    finFail)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma13-finalizer-error "the finalizer failure value"
+      ma_expect "$line" finalizerHandoff error "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 0 "the late release count"
+      ;;
+    cancel)
+      ma_expect "$line" bracketChannel exceptValue "the bracket result channel"
+      ma_expect "$line" bracketErrorKind userError "the bracket result error kind"
+      ma_expect "$line" bracketValue ma13-cancel-sentinel "the preserved cancellation sentinel value"
+      ma_expect "$line" finalizerHandoff ok "the finalizer handoff"
+      ma_expect "$line" lateReleaseCount 1 "the late release count"
+      ;;
+    *) setup_error "unknown MA13 arm: $arm" ;;
+  esac
+  return 0
+}
+
+expect_ma13_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma13_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA13 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma13_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  mutant="$(printf '%s' "$line" | sed 's/|bodyCount=[^|]*/|bodyCount=2/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "bodyCount"
+  mutant="$(printf '%s' "$line" | sed 's/|finalizerCount=[^|]*/|finalizerCount=2/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "finalizerCount"
+  mutant="$(printf '%s' "$line" | sed 's/|bodyTid=[^|]*/|bodyTid=999999/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "bodyTid"
+  mutant="$(printf '%s' "$line" | sed 's/|resumeTid=[^|]*/|resumeTid=999999/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "resumeTid"
+  mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=2/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "ownerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "nonOwnerActionCount"
+  mutant="$(printf '%s' "$line" | sed 's/|finalizerSeq=[^|]*/|finalizerSeq=999999/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "finalizerSeq"
+  mutant="$(printf '%s' "$line" | sed 's/|cleanupRunTid=[^|]*/|cleanupRunTid=999999/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "cleanupRunTid"
+  mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "resultValue"
+  mutant="$(printf '%s' "$line" | sed 's/|bracketValue=[^|]*/|bracketValue=mutated-value/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "bracketValue"
+  mutant="$(printf '%s' "$line" | sed 's/|lateDeliveryAttemptCount=[^|]*/|lateDeliveryAttemptCount=1/')"
+  expect_ma13_rejected "$mutant" "$arm" "$actors" "lateDeliveryAttemptCount"
+  case "$arm" in
+    success)
+      mutant="$(printf '%s' "$line" | sed 's/|lateReleaseCount=[^|]*/|lateReleaseCount=1/')"
+      expect_ma13_rejected "$mutant" "$arm" "$actors" "lateReleaseCount"
+      ;;
+    finFail)
+      mutant="$(printf '%s' "$line" | sed 's/|finalizerHandoff=[^|]*/|finalizerHandoff=ok/')"
+      expect_ma13_rejected "$mutant" "$arm" "$actors" "finalizerHandoff"
+      ;;
+    cancel)
+      mutant="$(printf '%s' "$line" | sed 's/|lateBodyActionCount=[^|]*/|lateBodyActionCount=1/')"
+      expect_ma13_rejected "$mutant" "$arm" "$actors" "lateBodyActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|lateReleaseCount=[^|]*/|lateReleaseCount=0/')"
+      expect_ma13_rejected "$mutant" "$arm" "$actors" "lateReleaseCount"
+      ;;
+  esac
+}
+
+check_ma13() {
+  local log="$1" arm line actors
+  for arm in success finFail cancel; do
+    line="$(one_row "$log" "^ma13\\|arm=${arm}\\|" "MA13's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma13_self_controls "$line" "$arm" "$actors"
+    ma13_core "$line" "$arm" "$actors"
+    printf 'machine-await-contract|MA13|arm=%s|bodyTid=%s|finalizerSeq=%s|resumeTid=%s|resumeSeq=%s|cleanupRunTid=%s|ownerActionCount=%s|bracketValue=%s\n' \
+      "$arm" "$(field "$line" bodyTid)" "$(field "$line" finalizerSeq)" \
+      "$(field "$line" resumeTid)" "$(field "$line" resumeSeq)" \
+      "$(field "$line" cleanupRunTid)" "$(field "$line" ownerActionCount)" \
+      "$(field "$line" bracketValue)"
+  done
+}
+
+run_ma12() {
+  local log="$tmp/ma12.log"
+  out="$log"
+  start_scenario MA12 "$log"
+  finish_scenario "$log"
+  check_ma12 "$log"
+}
+
+run_ma13() {
+  local log="$tmp/ma13.log" arm port
+  out="$log"
+  start_scenario MA13 "$log"
+  for arm in success finFail cancel; do
+    port="$(ready_port "$log" "$arm")"
+    client_run "$port" hold "$tmp/ma13-${arm}-client.log"
+  done
+  finish_scenario "$log"
+  for arm in success finFail cancel; do
+    require_group_ok "$log" "$arm"
+  done
+  check_ma13 "$log"
+}
+
 write_client_script
 build_driver
 
@@ -3251,4 +3995,6 @@ case "$scenario" in
   MA9) run_ma9 ;;
   MA10) run_ma10 ;;
   MA11) run_ma11 ;;
+  MA12) run_ma12 ;;
+  MA13) run_ma13 ;;
 esac

@@ -275,8 +275,10 @@ function `(CompletionOf ε α → AbortDestination → IO Unit)`, a finalizer co
 `AbortDestination` and returns `IO Unit`; `finallyEntry` takes body, finalizer, continuation
 `(Except ε α → Task.Ctx → IO Unit)`, `AbortDestination` and `Task.Ctx` and returns `IO Unit`;
 `finallyEntryPinned` takes a leading `PinnedConn` plus the same body/finalizer/continuation/abort/ctx
-and returns `IO Unit`; `finallyWith` takes `(body : Task.Async α)` and a finalizer dispatch thunk
-`((handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit)` and returns `Task.Async α`.
+and returns `IO Unit`; `finallyWith` takes `(body : Task.Async α)`, a finalizer dispatch thunk
+`((handoff : Except IO.Error Unit → IO Unit) → Ctx → Cancel → IO Unit)`, and the optional
+ordinary-completion failure sink `(onOrdinaryFailure : Option (α → IO.Error → α) := none)`, printed
+as `optParam (Option (α → IO.Error → α)) none`, and returns `Task.Async α`.
 The `LeanIn.Task.Async.«finally»` value references `LeanIn.Task.Async.finallyWith`.
 
 The fixture's structural detector accepts a canonical dump/report and rejects a finalizer host whose
@@ -284,7 +286,8 @@ The fixture's structural detector accepts a canonical dump/report and rejects a 
 pointing at the wrong family or capture order, a pinned host using `finallyEntry` instead of
 `finallyEntryPinned`, a non-pinned host using `finallyEntryPinned`, a plain host carrying `.finally`
 or departing direct step/runWithAbort shape, a missing or private helper, a helper with swapped
-parameter relation, and an `Async.«finally»` value not referencing `finallyWith`.
+parameter relation, a `finallyWith` missing its optional failure-sink parameter, and an
+`Async.«finally»` value not referencing `finallyWith`.
 
 **Why.** Generated `run`/`runWithAbort`/`spawnWithAbort`/`spawnAwaitWithAbort`/entry wrappers must
 route through the direct and counted-cleanup helpers, while declarations without `finally` keep the
