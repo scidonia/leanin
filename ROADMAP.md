@@ -175,6 +175,69 @@ remain out of this line until a concrete need or prerequisite lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "F246 S2 adds two awaitability rows and must mechanically re-pin the DM6/CIG4 awaitability table pins",
+      "changes": [
+        {
+          "item": "F246",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "c/netuv.c",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "tests/vm-errors-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/PERFORMANCE.md",
+            "bench/results"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/VM.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Op.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "c/netuv.c",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "tests/vm-errors-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/05-cancellation.md",
+            "docs/PERFORMANCE.md",
+            "bench/results"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.25",
@@ -294,6 +357,10 @@ remain out of this line until a concrete need or prerequisite lands.
         "tests/machine-direct-connection-contract.md",
         "tests/machine-direct-connection-contract.sh",
         "tests/vm-errors-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
