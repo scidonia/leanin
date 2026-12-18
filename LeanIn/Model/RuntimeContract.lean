@@ -24318,11 +24318,13 @@ theorem read_replay_endpoint_no_residual_debt {h : ReadHistory}
                                         .creditCreated readCredit readActor] }
       else c }
 
-/-- A history whose only fault is consuming a buffer credit before any credit creation: the
-handle registration, typed submission and terminal completion are ordinary external seam events,
-so the seam accepts them and the request is terminal with physical acknowledgment, and
-`ioSeamApply? (.bufferReleased readKey)` would accept the release; the replay fails only at
-`bufferReleased` because `bufferCredit = none`, since no submit-read call created a credit. -/
+/-- A history whose only fault is the missing buffer-credit creation: the handle registration,
+typed submission and terminal completion are ordinary external seam events, so the seam accepts
+them and the request is terminal with physical acknowledgment, and
+`ioSeamApply? (.bufferReleased readKey)` would accept the release. Because no submit-read call
+created a credit (`bufferCredit = none`), the fault is detected at the submittedTyped prefix
+projection (concrete `bufferAuthority` true versus replay projection false) as well as at
+`bufferReleased`, where the replay stops. -/
 @[expose] def readFutureCreditHistory : ReadHistory :=
   { calls := [],
     events :=

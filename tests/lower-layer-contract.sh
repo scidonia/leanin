@@ -3003,6 +3003,21 @@ example : ¬ ReadHistoryAccepted readPostCloseSubmitHistory := read_post_close_s
 example : readCallStructureOK readFutureCreditHistory = true := by decide
 example : readPrefixOKB (readSortedActions readFutureCreditHistory) readInitialState
     readFutureCreditHistory = false := by decide
+example :
+    (match readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 2 with
+     | some rs =>
+         let snap := readFutureCreditHistory.concreteSnapshotAt
+           (prefixKey (readSortedActions readFutureCreditHistory) 2)
+         decide (rs.projection ≠ snap) &&
+         decide (rs.projection.liveKey = snap.liveKey) &&
+         decide (rs.projection.status = snap.status) &&
+         decide (rs.projection.bufferAuthority = false) &&
+         decide (snap.bufferAuthority = true) &&
+         decide (rs.projection.physicalAck = snap.physicalAck) &&
+         decide (rs.projection.residualDebt = snap.residualDebt) &&
+         decide (rs.projection.handlePhase = snap.handlePhase)
+     | none => false) = true := by
+  decide
 example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 3).isSome = true := by
   decide
 example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 4) = none := by

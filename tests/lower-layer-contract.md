@@ -715,10 +715,12 @@ duplicate-consumption histories (`historyCompletionFutureTransfer`,
 buffer release (`readFutureCreditHistory`) and one post-close submit
 (`readPostCloseSubmitHistory`). The future-credit read history has no call but carries external
 handle registration, typed submission and terminal completion events, so its request is terminal
-with physical acknowledgment and the seam accepts the release; it fails only because no
-submit-read call created a buffer credit, with the replay succeeding through the terminal event
-and stopping at `bufferReleased`. Compiled read examples confirm `readCallStructureOK` holds for
-the negative read fixtures (`readFutureCreditHistory`, `readPostCloseSubmitHistory`) and their
+with physical acknowledgment and the seam accepts the release. Its single missing-credit fault is
+detected at the submittedTyped prefix projection (the concrete snapshot has `bufferAuthority`
+true while the replay projection has `bufferAuthority` false because `bufferCredit = none`) as
+well as at `bufferReleased`, where the seam accepts the release while the replay stops with
+`bufferCredit = none`. Compiled read examples confirm `readCallStructureOK` holds for the
+negative read fixtures (`readFutureCreditHistory`, `readPostCloseSubmitHistory`) and their
 prefix/replay checks fail. `concreteCompletionChecks`
 checks call authority, prior-observation transfer backing and cross-form consumption uniqueness.
 The common-history state's `bufferFull` and `failureEvidence` fields are never set by a

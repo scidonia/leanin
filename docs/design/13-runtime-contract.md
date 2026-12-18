@@ -1183,10 +1183,12 @@ history and duplicates only its consumption, the refused-send-backing history se
 `validInput = false` so its send refusal is justified and only take backing/credit binding fails,
 the future-credit read history has no call but carries external handle registration, typed
 submission and terminal completion events, so its request is terminal with physical
-acknowledgment and the seam accepts the release; it fails only because no submit-read call
-created a buffer credit for `bufferReleased` (the replay succeeds through the terminal event and
-stops at the release with `bufferCredit = none`), and the post-close-submit read history has one
-submit call and fails only at the commit replay step on the closed handle.
+acknowledgment and the seam accepts the release. Its single missing-credit fault is detected both
+at the submittedTyped prefix projection (the concrete snapshot has `bufferAuthority` true while
+the replay projection has `bufferAuthority` false because `bufferCredit = none`) and at
+`bufferReleased`, where the seam accepts the release but the replay stops with
+`bufferCredit = none`; and the post-close-submit read history has one submit call and fails only
+at the commit replay step on the closed handle.
 `HistoryMatches` checks matching invocation ids, arguments, outcomes, effects and identity
 transfers through `CallSignature` bijections, linearization inside call intervals bounded by
 `ConcreteCall.observedEnd`, real-time order for nonoverlapping concrete calls, submit/completion
