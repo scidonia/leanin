@@ -923,6 +923,14 @@ from another thread. -/
 @[extern "np_vm_cell_await"] private opaque vmCellAwait (cell : @& VmCell α) (resume : α → IO Unit) :
   IO (Option α)
 
+/-- Normalize a pure machine through `tryE`/`tryAbortE` wrappers to its value. A pure body cannot raise or
+abort, so those handlers cannot run and the result is the same as running the wrapper. -/
+private partial def pureBody? {ε α : Type} : VMOf ε α → Option α
+  | .pure v => some v
+  | .tryE m _ => pureBody? m
+  | .tryAbortE m _ => pureBody? m
+  | _ => none
+
 /-- **Spawn a machine and await its result** (run it to a fresh single-shot cell, park `resume` on it). This is
 the effect an `async` uses to await a sub-computation — a handler that itself suspends: the machine is driven
 with no scope and resolves a private lock-free cell when it finishes, and the caller's continuation is parked on
@@ -930,27 +938,31 @@ that cell, which the machine's final resolution fires. A machine wrapped in `req
 success, ordinary error and abort alike, because all three are values it produced; an unscoped abort has no
 value to resolve and fails loudly where the machine resumes.
 
-A pure machine resumes inline with no cell. Any other machine uses the private lock-free cell above (one
-native allocation, no `Std.Mutex`): a synchronous completion resolves before the await and resumes inline, a
-later completion (including on another thread) claims the parked continuation and runs it on the resolving
-thread once, and a duplicate resolution is ignored. The public mutex-guarded `RawCell` API, `runToCell`,
+A pure machine, including `tryE`/`tryAbortE` over a pure body whose handlers cannot run, resumes inline with
+no cell and no interpreter step. Any other machine uses the private lock-free cell above (one native
+allocation, no `Std.Mutex`): a synchronous completion resolves before the await and resumes inline, a later
+completion (including on another thread) claims the parked continuation and runs it on the resolving thread
+once, and a duplicate resolution is ignored. The public mutex-guarded `RawCell` API, `runToCell`,
 `runAsyncScoped`, and the scoped `runK` path stay unchanged and guarded.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def runAsync [IntoRaise ε] [OutOfRaise ε] (m : VMOf ε α) (resume : α → IO Unit) : IO Unit :=
   match m with
   | .pure v => resume v      -- nothing to suspend on: no cell, no park
-  | _ => do
-    let cell ← vmCellNew
-    VMOf.runK none m
-      (fun v => do
-        match ← vmCellResolve cell v with
-        | none   => pure ()
-        | some w => w v)
-      (fun e => throw (OutOfRaise.toIOError e))
-      (fun r => throw r)
-    match ← vmCellAwait cell resume with
-    | some v => resume v
-    | none   => pure ()
+  | _ =>
+    match pureBody? m with
+    | some v => resume v     -- pure body under tryE/tryAbortE: no cell, no runK step
+    | none => do
+      let cell ← vmCellNew
+      VMOf.runK none m
+        (fun v => do
+          match ← vmCellResolve cell v with
+          | none   => pure ()
+          | some w => w v)
+        (fun e => throw (OutOfRaise.toIOError e))
+        (fun r => throw r)
+      match ← vmCellAwait cell resume with
+      | some v => resume v
+      | none   => pure ()
 
 /-- **Run a machine under a cancellation scope.** The scope's token is read at every interpreter step and its
 registered timer retirements are run by `cancelNow`; the terminal continuation — value, raise or abort — runs
