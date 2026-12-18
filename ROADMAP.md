@@ -49,6 +49,46 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "D254 ordinary serveShared direct delivery makes two design-doc fallback passages stale; authorize correction and matching MD7 pins",
+      "changes": [
+        {
+          "item": "D254",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "tests/caller-multicarrier-serve-contract.md",
+            "tests/caller-multicarrier-serve-contract.sh",
+            "docs/PERFORMANCE.md",
+            "docs/interface.md",
+            "docs/async-guide.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "tests/caller-multicarrier-serve-contract.md",
+            "tests/caller-multicarrier-serve-contract.sh",
+            "docs/PERFORMANCE.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.26",
@@ -75,7 +115,9 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "tests/caller-multicarrier-serve-contract.sh",
         "docs/PERFORMANCE.md",
         "docs/interface.md",
-        "docs/async-guide.md"
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/12-machine-spec.md"
       ],
       "overlap": "advisory",
       "order": 1,
