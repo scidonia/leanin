@@ -98,7 +98,22 @@ failure (exit `2`).
   while residual live credits exist; last release refused while a residual credit exists) is not a
   numerical refcount correspondence, the concrete FIFO/backing checks use invocation order as an
   explicit profile restriction while `HistoryMatches.nonoverlap` remains separately enforced, and
-  capability child claims and closing drain are abstract protocol facts only.
+  capability child claims and closing drain are abstract protocol facts only. The issue #253 repairs
+  add no new claim beyond these: the common profile chooses immediate release
+  (`HistoryState.noOutstandingRequestCredit`, `HistoryCompletionStep.completeReadCredit` as the
+  releasing transition, every credited settlement having a release distinguished from an
+  authorized unique reported release), the canonical `(time, rank, callId)` order with ordered
+  prefixes and state witnesses, visibility timing (`ConcreteCall.visibilityTime`) with
+  actual-return nonoverlap and timing checks, pending uncommitted outcome-record rejection while
+  pending committed and read invocation-only prefixes remain, queue-empty `.wouldBlock` take
+  refusal, listener-bind claimed/reserved exclusion with no reservation abandonment transition
+  (a reservation left by a failed or cancelled accept is an explicit limit), visibility-only read
+  submit-credit validation with a raw external terminal mandatory and same-length credit-ID
+  substitution rejected, and the `SharedObservation`/`ImplementationRefines` applicable-domain
+  gate. H9b full ordered `DomainReplay`, common-history keyed cancellation, invocation-order
+  concrete FIFO/backing, specific backing-credit identity/storage generation, numerical refcount
+  correspondence and native refinement/ABI/compiler/weak-memory/linearizability/progress remain
+  deferred and unclaimed, and all eight obligations remain undischarged.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -227,6 +242,48 @@ refusal, the invocation-order FIFO profile restriction and H9a scope with H9b op
 moved-fragment, retired-id, contradictory-wording, issue #241 backing/disposition/read, §8 superseded
 reachability and §9 FIFO-head near-miss controls remain in force.
 
+The issue #253 repair keeps those section-scoped relations, required fragments and same-run controls
+unchanged and extends the §8/§9/§10 relations with the post-review profile and scope wording. §8
+requires `CapabilityLaw.listenerBind_agrees` excluding claimed and reserved child IDs
+(`capability_bind_admitted_excludes_claimed`, `io_authorized_child_install_witness`,
+`claimConsumingBindSeam`, `capability_claimed_child_bind_mutant_rejected`,
+`capability_child_claim_bind_controls`), the reservation and no reservation-abandonment limit, the
+read profile's visibility-only `readCallCreditOK` with an invocation-only pending submit accepted
+with no authority before visibility (`readPendingSubmitInvocationHistory`,
+`read_pending_submit_invocation_accepted`, `read_pending_submit_no_authority`), the raw external
+terminal mandatory profile requirement (`readCallOnlyTerminalHistory`,
+`read_call_only_terminal_rejected`), the same-length credit-ID substitution control
+(`readSubstitutedCreditIdHistory`, `read_substituted_credit_id_rejected`) and the conflicting
+terminal results wording. §9 requires the immediate-release profile (`noOutstandingRequestCredit`,
+`completeReadCredit`, `history_credited_settlement_has_release`,
+`history_transfer_free_completion_no_outstanding_credit`, `historyMissingReadRelease`,
+`history_missing_read_release_rejected`, `historyCreditedCompleteCall`,
+`history_credited_complete_call_rejected`), the distinct statements "a reported release is
+authorized and unique" and "every credited settlement has a release", the canonical
+`(time, rank, callId)` order (`canonicalAbstractEvents`, `sortEvents`,
+`(time, rank, callId)`, `HistoryOrderedPrefixes`, `concreteOrderedEntries`,
+`concreteEntriesForPrefix`, `history_ordered_prefix_transfer_folds`), tie controls
+(`history_tie_reversed_call_id_rejected`, `history_tie_legal_accepted`,
+`history_tie_legal_endpoint_empty`), commit visibility and timing (`ConcreteCall.visibilityTime`,
+`actual return time`, `concreteCallTimingOK`, `history_commit_before_invocation_rejected`,
+`history_commit_after_return_rejected`, `history_early_commit_late_return_accepted`,
+`history_early_commit_pending_prefix_accepted`), pending-record rejection
+(`concretePendingRecordOK`, `pending uncommitted`,
+`history_pending_uncommitted_close_rejected`, `history_pending_uncommitted_submit_rejected`),
+queue-empty `.wouldBlock` refusal (`s.queueOf rcv = []`,
+`history_refused_take_behind_head_rejected`), claim/reservation exclusion and limit, read-profile
+visibility and raw-terminal choices, the binding invariant and prefix witness
+(`creditBindingInvariant`, `history_credit_binding_invariant`,
+`history_completion_fixture_prefix_states`, `history_accepted_transfer_folds_match_replay`), the
+`SharedObservation`/`SharedIdentityMatches`/`DomainIdentity` applicable-domain gate
+(`implementation_refines_applicable_domains`) and `issue #253`. §10 requires the explicit profile
+restrictions after issue #253, the same immediate-release, canonical-order, visibility, pending,
+refusal, claim/reservation, read-profile and shared-observation terms, the preserved residuals and
+`issue #253`. Same-run near-miss controls for new terms move or remove a §9 `AbstractReplay` term,
+the "every credited settlement has a release" term, `noOutstandingRequestCredit`, a §8 claim/reservation
+term and the raw-external-terminal requirement, appending each term to §10 where applicable, and
+the matcher rejects every copy while accepting the real document; the existing controls remain.
+
 **Why.** A reader must find each normative boundary in the section that owns it, and the corrected
 mutex/semaphore, route/fallback, refusal, close/drain and fast-path statements must not be omitted or
 contradicted by old wording.
@@ -282,6 +339,17 @@ separate cancellable-read replay region to the replay declarations (`ReadHistory
 `ReadSnapshot`, `ReadPrefixAgreement`, `readCancelWinHistory`, `readCompletionWinHistory`), while
 keeping the 14 operations, six abstract parameters, absence of adapter identifiers in the seam
 definitions and the libuv-as-adapter note outside the seam definitions unchanged.
+
+The issue #253 repair extends the capability binder with the strengthened listener-bind law and
+claim/reservation controls (`listenerBind_agrees`, `refClaimedChildBindState`,
+`claimConsumingBindSeam`, `capability_bind_admitted_excludes_claimed`,
+`capability_claimed_child_bind_mutant_rejected`, `io_authorized_child_install_witness`,
+`capability_child_claim_bind_controls`) and the read replay region with the new read-profile
+declarations (`readCallCreditOK`, `readPendingSubmitInvocationHistory`,
+`readCallOnlyTerminalHistory`, `readSubstitutedCreditIdHistory`,
+`read_pending_submit_invocation_accepted`, `read_pending_submit_no_authority`,
+`read_call_only_terminal_rejected`, `read_substituted_credit_id_rejected`), while preserving the
+14 operations, six abstract parameters, adapter-identifier detector and synthetic seam controls.
 
 The issue #250 repair extends the capability binder to the accepted-child claim vocabulary
 (`claimedChildren : List HandleId`, `SeamEvent.childReserved`, `SeamEvent.childClaimDisposed`,
@@ -399,6 +467,35 @@ cancellation/repark disposition and closing drain, read coverage/refusal/endpoin
 replay/commit cutoff/closed-take/profile restriction, capability child claims and the residual-credit
 root guard) while the fixed terms, anchors, D0–D39 order, fallback wording and same-run controls stay
 as stated above.
+
+The issue #253 repair extends the deterministic fixed-term checks on `docs/primitive-theory.md`,
+`docs/proof-strategy.md`, `docs/decisions.md` D38 and the three glossary rows with the post-review
+model names and scope wording: immediate-release settlement (`noOutstandingRequestCredit`,
+`completeReadCredit`, `history_credited_settlement_has_release`,
+`history_transfer_free_completion_no_outstanding_credit`, `historyMissingReadRelease`,
+`history_missing_read_release_rejected`, `historyCreditedCompleteCall`,
+`history_credited_complete_call_rejected`), canonical order and prefixes (`canonicalAbstractEvents`,
+`HistoryOrderedPrefixes`), tie/commit/pending/refusal controls
+(`history_tie_reversed_call_id_rejected`, `history_tie_legal_accepted`,
+`ConcreteCall.visibilityTime`, `concreteCallTimingOK`, `concretePendingRecordOK`,
+`history_commit_before_invocation_rejected`, `history_commit_after_return_rejected`,
+`history_early_commit_late_return_accepted`, `history_early_commit_pending_prefix_accepted`,
+`history_pending_uncommitted_close_rejected`, `history_pending_uncommitted_submit_rejected`,
+`queueOf rcv = []`, `history_refused_take_behind_head_rejected`), claim/reservation binding
+(`listenerBind_agrees`, `claimed and reserved child IDs`,
+`capability_bind_admitted_excludes_claimed`, `capability_claimed_child_bind_mutant_rejected`,
+`capability_child_claim_bind_controls`, request reservation words and the no-abandonment limit),
+read-profile visibility and raw-terminal choices (`readCallCreditOK`,
+`read_pending_submit_invocation_accepted`, `read_pending_submit_no_authority`,
+`raw external terminal`, `read_call_only_terminal_rejected`,
+`read_substituted_credit_id_rejected`), the binding invariant and prefix witness
+(`history_credit_binding_invariant`, `history_completion_fixture_prefix_states`,
+`history_accepted_transfer_folds_match_replay`), the shared-observation gate
+(`SharedObservation`, `SharedIdentityMatches`, `implementation_refines_applicable_domains`) and
+`issue #253`, while keeping D0–D39 order, historical D38 paragraphs, fallback wording, anchors,
+issue links including `#253` and all existing same-run controls. A same-run control removes a new
+required term from a temporary glossary row and D38 copy and shows the same matcher rejects both
+while accepting the real files.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
 promises, axioms, TCB rows, the D0–D39 heading order or the D37/D38 historical checks; link-target
@@ -762,27 +859,43 @@ cancellable-read replay vocabulary and theorems include `ReadOp`, `ReadTarget`, 
 `readMismatchedReturnedCreditHistory`, `readMismatchedReturnedOwnerHistory`,
 `readReturnOnlyDuplicateHistory`, `readUnsupportedEffectHistory`,
 `readUnjustifiedRefusalHistory`, `readOverBoundTerminalHistory`, `readUnfinishedPrefixHistoryA`,
-`readUnfinishedPrefixHistoryB`, `readOpenPrefixHistory`, and the sixteen rejection theorems
-(`read_duplicate_terminal_rejected`, `read_swapped_token_rejected`,
+`readUnfinishedPrefixHistoryB`, `readOpenPrefixHistory`, `readPendingSubmitInvocationHistory`,
+`readCallOnlyTerminalHistory`, `readSubstitutedCreditIdHistory`, and the eighteen rejection
+theorems (`read_duplicate_terminal_rejected`, `read_swapped_token_rejected`,
 `read_stale_generation_rejected`, `read_completion_before_submit_rejected`,
 `read_wrong_terminal_kind_rejected`, `read_release_before_ack_rejected`,
 `read_duplicate_credit_rejected`, `read_future_credit_rejected`,
 `read_post_close_submit_rejected`, `read_masked_terminal_rejected`,
 `read_mismatched_returned_credit_rejected`, `read_mismatched_returned_owner_rejected`,
 `read_return_only_duplicate_rejected`, `read_unsupported_effect_rejected`,
-`read_unjustified_refusal_rejected`, `read_over_bound_terminal_rejected`); the implemented replay
+`read_unjustified_refusal_rejected`, `read_over_bound_terminal_rejected`,
+`read_call_only_terminal_rejected`, `read_substituted_credit_id_rejected`, plus the accepted
+pending-submit theorem `read_pending_submit_invocation_accepted` and no-authority theorem
+`read_pending_submit_no_authority`); the implemented replay
 uses `ReadReplayAction.time`/`rank`/`tieNats`, the canonical `actions = readSortedActions h`
 clause of `ReadOrderOK`, per-call `ReadCall.resultEvent?` legality, refusal validation through
 `readRefusalValid`, transfer evidence plus released-endpoint credit clearing, raw terminal
 coverage/source and prefix uniqueness, canonical endpoint credit-holder/released checks, and
-step-indexed prefix projection. The read negative fixtures have distinct faults rather than a
-blanket single-fault claim: `readDuplicateTerminalHistory` conflicts call-form and event-form read
-completion kinds; `readSwappedTokenHistory` gives the completion event a different token identity
+step-indexed prefix projection. `readCallCreditOK` validates submit credit at visibility only:
+`readPendingSubmitInvocationHistory` is an invocation-only pending submit accepted with no
+authority before visibility, while `readCallOnlyTerminalHistory` is rejected because a raw
+external terminal remains mandatory (call-only evidence is outside the profile) and
+`readSubstitutedCreditIdHistory` rejects the same-length credit-ID substitution (returned
+credit-creation `CreditId.mk 2` against committed `CreditId.mk 1`, distinct from duplicate-credit
+visibility). The read negative fixtures have distinct faults rather than a
+blanket single-fault claim: `readDuplicateTerminalHistory` carries conflicting terminal results
+(both read terminal views with different byte counts); `readSwappedTokenHistory` gives the completion event a different token identity
 than the call keys; `readStaleGenerationHistory` submits on a stale handle generation;
 `readCompletionBeforeSubmitHistory` places the terminal before submission; `readWrongTerminalKindHistory`
 uses a write-completion kind for a stream-read; `readReleaseBeforeAckHistory` releases before
-physical acknowledgment; `readDuplicateCreditHistory` carries a duplicate credit-creation transfer
-shape; `readFutureCreditHistory` is the call-free missing buffer-credit creation whose fault is
+physical acknowledgment; `readDuplicateCreditHistory` carries a duplicate credit-creation
+transfer shape; `readSubstitutedCreditIdHistory` changes only the returned credit-creation transfer from
+`CreditId.mk 1` to same-length `CreditId.mk 2` while the committed list keeps `CreditId.mk 1`
+(rejected by `ReadCall.commitReturnConsistent`/`readCallFieldsOK`); `readCallOnlyTerminalHistory`
+deletes the external terminal at time 8 from the dual-terminal fixture leaving a call-only
+terminal with no raw source (`read_call_only_terminal_rejected`), consistent with the mandatory
+raw external terminal profile choice; `readPendingSubmitInvocationHistory` is accepted as an
+invocation-only pending submit with no authority before visibility; `readFutureCreditHistory` is the call-free missing buffer-credit creation whose fault is
 detected at the submittedTyped prefix projection and at `bufferReleased`; `readPostCloseSubmitHistory`
 is the single post-close submit commitment; `readMaskedTerminalHistory` pairs an unreachable
 `returned = false` completeRead phantom with an external terminal alias at time 8 alongside the
@@ -802,9 +915,21 @@ common-history vocabulary and theorems include
 `HistoryState.queues`/`queueOf`/`setQueue`/`appendQueue`, `HistoryState.creditBindings`,
 `concreteSends`/`concreteTakes`/`concreteFifoOK`/`concreteCallIdsOK`/`concreteCloseOK`/
 `concreteSubmitAfterCloseOK`/`concreteRefusalEffectFree`, `TimedEntry`, `sortTimed`,
-`ConcreteCall.visibleEntries`, `ConcreteCall.observedEnd`, `ConcreteCall.commitPoint`,
-`HistoryState.requestCredits`, `HistoryCompletionStep`, `AbstractEvent`, `AbstractReplay`,
-`interleaveAbstractEvents`, `splitCompletionsBefore`, `prefixPreservedB`,
+`ConcreteCall.visibleEntries`, `ConcreteCall.commitPoint`, `ConcreteCall.visibilityTime`,
+`concreteCallTimingOK`, `concretePendingRecordOK`, `HistoryState.requestCredits`,
+`HistoryState.unreleasedRequestCredits`, `HistoryState.noOutstandingRequestCredit`,
+`concreteRequestCreditCreated`, `concreteTransferFreeCompletionNoOutstandingCredit`,
+`concreteCompleteNoOutstandingCredit`, `HistoryCompletionStep`, `AbstractEvent`,
+`AbstractEvent.visibleEntry`, `AbstractEvent.le`, `AbstractReplay`, `insertEvent`, `sortEvents`,
+`canonicalAbstractEvents`, `concreteOrderedEntries`, `concreteEntriesForPrefix`,
+`HistoryOrderedPrefixes`, `HistoryState.creditedLiveRequestKeys`,
+`HistoryState.pendingCreditBindingCount`, `HistoryState.creditBindingInvariant`,
+`HistoryState.pendingProjection`, `HistoryState.committedProjection`, `DomainIdentity`,
+`SharedObservation`, `SharedIdentityMatches`, `Implementation`, `ImplementationRefines`,
+`ConcreteHistory.domainIdentity`, `ReadHistory.domainIdentity`,
+`ChannelOp.noticeIdentity?`, `ChannelOp.waiterGen?`, `channelSliceIdentities`,
+`refClaimedChildBindState`, `claimConsumingBindSeam`, `readPendingSubmitInvocationHistory`,
+`readCallOnlyTerminalHistory`, `readSubstitutedCreditIdHistory`,
 `historyRefusalJustified`, `HistoryEffect.freeAllowed`, `HistoryEffect.actorMatches`,
 `TransferBackedAt`, `TransferConsumptionUnique`, `completionProjection`, `acceptedCallTuples`,
 `ioLifecycle`, `history_take_requires_fifo_head`, `history_fifo_take_skipping_head_rejected`,
@@ -814,6 +939,25 @@ common-history vocabulary and theorems include
 `history_completion_transfer_accepted_witness`,
 `history_completion_transfers_prior_and_unique`,
 `history_completion_transfer_future_rejected`, `history_completion_double_consume_rejected`,
+`history_transfer_free_completion_no_outstanding_credit`,
+`history_credited_settlement_has_release`, `history_missing_read_release_rejected`,
+`history_credited_complete_call_rejected`, `canonicalAbstractEvents_perm`,
+`canonicalAbstractEvents_ordered`, `canonicalAbstractEvents_call_id_tie`,
+`canonicalAbstractEvents_calls_before_completions`, `abstractReplay_take`,
+`history_ordered_prefix_transfer_folds`, `history_tie_reversed_call_id_rejected`,
+`history_tie_legal_accepted`, `history_tie_legal_endpoint_empty`,
+`history_commit_before_invocation_rejected`, `history_commit_after_return_rejected`,
+`history_early_commit_late_return_accepted`, `history_early_commit_pending_prefix_accepted`,
+`history_pending_uncommitted_close_rejected`, `history_pending_uncommitted_submit_rejected`,
+`history_refused_take_behind_head_rejected`, `history_credit_binding_invariant`,
+`history_completion_credit_binding_invariant`, `history_replay_credit_binding_invariant`,
+`history_accepted_prefix_credit_binding`, `history_accepted_transfer_folds_match_replay`,
+`history_completion_no_stranded_request_credit`, `history_completion_fixture_prefix_states`,
+`capability_bind_admitted_excludes_claimed`, `capability_claimed_child_bind_mutant_rejected`,
+`io_authorized_child_install_witness`, `capability_child_claim_bind_controls`,
+`read_pending_submit_invocation_accepted`, `read_pending_submit_no_authority`,
+`read_call_only_terminal_rejected`, `read_substituted_credit_id_rejected`,
+`implementation_refines_applicable_domains`,
 `history_close_requires_closed_result` (the disjunction `a.result = .closed ∨ ∃ r,
 a.result = .refused r`), `history_close_completed_result_rejected`,
 `history_refused_close_no_cutoff_witness`, `history_submit_after_close_refused_witness`,
@@ -831,12 +975,32 @@ a.result = .refused r`), `history_close_completed_result_rejected`,
 `history_completion_credit_bound_to_submit`, `history_completion_paired_transfer_free`,
 `history_completion_wrong_credit_rejected`, `history_completion_creation_rejected`,
 `history_submit_effect_rejected`, `history_submit_consumed_transfer_rejected`,
-`history_close_commit_overlap_submit_rejected`, `AbstractTrace.toReplay`,
+`history_close_commit_overlap_submit_rejected`, `history_commit_before_invocation_rejected`,
+`history_commit_after_return_rejected`, `history_early_commit_late_return_accepted`,
+`history_early_commit_pending_prefix_accepted`, `history_pending_uncommitted_close_rejected`,
+`history_pending_uncommitted_submit_rejected`, `history_refused_take_behind_head_rejected`,
+`history_missing_read_release_rejected`, `history_credited_complete_call_rejected`,
+`history_tie_reversed_call_id_rejected`, `history_tie_legal_accepted`,
+`history_tie_legal_endpoint_empty`, `AbstractTrace.toReplay`,
 `AbstractReplay.toTrace` and the updated `history_accepted_projects_domains`; the checker models
 completion authority through `AbstractLegal.completions_legal`/`completions_nodup`/
 `completion_results_valid`, the ordered call/completion merge through `AbstractReplay` over
-`interleaveAbstractEvents`, and `HistoryMatches.submitCompletion` (no separate structure is
-claimed). Completion-transfer acceptance is checked by
+`canonicalAbstractEvents`, and `HistoryMatches.submitCompletion` (no separate structure is
+claimed). Issue #253 fixtures and assertions cover `historyMissingReadRelease`,
+`historyCreditedCompleteCall`, `historyTieReversedCallId`/`historyTieLegal`,
+`historyCommitBeforeInvocation`/`historyCommitAfterReturn`,
+`historyEarlyCommitLateReturn`/`historyEarlyCommitPendingPrefix`,
+`historyPendingUncommittedClose`/`historyPendingUncommittedSubmit`,
+`historyRefusedTakeBehindHead`, the capability bind controls/mutant
+(`capability_child_claim_bind_controls`, `claimConsumingBindSeam`), the read-profile fixtures
+(`readPendingSubmitInvocationHistory`, `readCallOnlyTerminalHistory`,
+`readSubstitutedCreditIdHistory`), the binding invariant/prefix-state/transfer-fold theorems and
+the `SharedObservation`/`ImplementationRefines` domain gate; the checker's `issue-253` record
+reports the derived concrete acceptance/rejection, timing, pending-record, canonical-order,
+visibility and domain-identity facts, while the `read-replay` record reports `negCount = 18` plus
+the pending-submit, call-only and substituted-credit fields. The checker examples also cover the
+new immediate-release/canonical-order/timing/binding/domain theorems and preserve all existing
+positives, negatives, controls and the built-in-only axiom audit. Completion-transfer acceptance is checked by
 `history_completion_transfer_accepted_witness` over `historyCompletionTransferAccepted` (the
 positive `cRead` read-credit / `cQueue` payload-credit base: submit K creates `cRead`, send A with
 `cQueue` queues A, completion at 4 releases `cRead` once, and take at 7 drains A with `cQueue`);
@@ -1006,6 +1170,32 @@ guard with no specific credit identity, storage-generation binding, numerical re
 correspondence or native refinement claim. H9a projection strengthening is not full ordered
 domain replay, H9b remains open, common `HistoryAccepted` remains non-cancellable and all eight
 obligations remain undischarged.
+
+The issue #253 repair keeps the register sizes (12 assumptions, 8 obligations), the 5/4/3 class
+split, the ids and all eight undischarged obligations unchanged and extends the §9/§10 scope text
+with the declared profile restrictions and residual list: the immediate-release profile
+(`noOutstandingRequestCredit`, `completeReadCredit`, `history_credited_settlement_has_release`,
+every credited settlement has a release), the canonical `(time, rank, callId)` order and
+`HistoryOrderedPrefixes`, `ConcreteCall.visibilityTime` with `concreteCallTimingOK` and
+`concretePendingRecordOK` pending-record rejection (including
+`history_commit_before_invocation_rejected`, `history_commit_after_return_rejected`,
+`history_early_commit_late_return_accepted`, `history_early_commit_pending_prefix_accepted`,
+`history_pending_uncommitted_close_rejected`, `history_pending_uncommitted_submit_rejected`),
+queue-empty `.wouldBlock` take refusal (`history_refused_take_behind_head_rejected`),
+`listenerBind_agrees` claimed/reserved exclusion and the no-reservation-abandonment limit
+(`capability_bind_admitted_excludes_claimed`, `capability_claimed_child_bind_mutant_rejected`),
+the read profile's visibility-only `readCallCreditOK`, pending invocation-only submit acceptance
+with no authority (`read_pending_submit_invocation_accepted`, `read_pending_submit_no_authority`),
+raw external terminal mandatory and call-only evidence outside the profile
+(`read_call_only_terminal_rejected`), same-length credit-ID substitution rejection
+(`read_substituted_credit_id_rejected`), the binding invariant and prefix witness
+(`history_credit_binding_invariant`, `history_completion_fixture_prefix_states`,
+`history_accepted_transfer_folds_match_replay`), the `SharedObservation`/`SharedIdentityMatches`/
+`DomainIdentity` applicable-domain gate (`implementation_refines_applicable_domains`) without
+claiming full H9b ordered `DomainReplay`, and `issue #253`/`#253` alongside the earlier issues.
+Every existing removed-row, class-mismatch, model-class-mismatch, discharged-marker,
+missing-residual-term and missing-issue control remains, and new controls reject copies missing a
+new profile-restriction term or the `#253` reference while accepting the real files.
 
 **Why.** The issue requires an explicit categorized trusted-base inventory naming platform
 guarantees, implementation duties and optional adapter choices, missing dependencies, liveness-only

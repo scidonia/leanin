@@ -346,6 +346,9 @@ ll1_match() {
   for cap in readinessRegister readinessCancel cancel closeHandle timerArm timerCancel clockNow wakeCrossThread listenerBind listenerAccept streamConnect streamRead streamWrite streamClose; do
     need sec8 "$cap"
   done
+  for lit in "listenerBind_agrees" "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" "io_authorized_child_install_witness" "claimConsumingBindSeam" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "no direct reservation disposal" "reservation left by a failed or cancelled accept" "readCallCreditOK" "invocation-only pending submit" "readPendingSubmitInvocationHistory" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "raw external terminal mandatory" "readCallOnlyTerminalHistory" "read_call_only_terminal_rejected" "same-length credit-ID substitution" "readSubstitutedCreditIdHistory" "read_substituted_credit_id_rejected" "conflicting terminal results"; do
+    need sec8 "$lit"
+  done
 
   # §9: categorized trusted-base ids, obligations, specifications, trace criterion and issue links.
   local id
@@ -356,6 +359,9 @@ ll1_match() {
     need sec9 "$id"
   done
   for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216" "issue #241" "per-recipient FIFO head" "HistoryState.queues" "refused sends" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" "cutoff only on successful close" "freeAllowed" "actorMatches" "sorted event-time prefixes" "state-justified refusal" "non-cancellable" "ReadHistoryAccepted" "H9b" "DomainReplay" "interchangeable-reference backing" "object-lifetime join" "teardown replay" "specific backing-credit identity" "storage-generation binding" "all eight obligations remain undischarged" "concreteCallIdsOK" "visibleEntries" "H9a"; do
+    need sec9 "$lit"
+  done
+  for lit in "AbstractReplay" "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" "history_credited_settlement_has_release" "history_transfer_free_completion_no_outstanding_credit" "historyMissingReadRelease" "history_missing_read_release_rejected" "historyCreditedCompleteCall" "history_credited_complete_call_rejected" "reported release is authorized and unique" "every credited settlement has a release" "canonicalAbstractEvents" "sortEvents" "(time, rank, callId)" "HistoryOrderedPrefixes" "concreteOrderedEntries" "concreteEntriesForPrefix" "history_ordered_prefix_transfer_folds" "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" "history_tie_legal_endpoint_empty" "ConcreteCall.visibilityTime" "actual return time" "concreteCallTimingOK" "history_commit_before_invocation_rejected" "history_commit_after_return_rejected" "history_early_commit_late_return_accepted" "history_early_commit_pending_prefix_accepted" "concretePendingRecordOK" "pending uncommitted" "history_pending_uncommitted_close_rejected" "history_pending_uncommitted_submit_rejected" "s.queueOf rcv = []" "history_refused_take_behind_head_rejected" "claimConsumingBindSeam" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "io_authorized_child_install_witness" "no direct reservation disposal or abandonment transition" "readCallCreditOK" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "raw external terminal mandatory" "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" "creditBindingInvariant" "history_credit_binding_invariant" "history_completion_fixture_prefix_states" "history_accepted_transfer_folds_match_replay" "SharedObservation" "SharedIdentityMatches" "DomainIdentity" "implementation_refines_applicable_domains" "issue #253" "history_completion_no_stranded_request_credit" "history_completion_credit_binding_invariant" "history_replay_credit_binding_invariant" "history_accepted_prefix_credit_binding"; do
     need sec9 "$lit"
   done
   for id in pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
@@ -412,6 +418,33 @@ ll1_match() {
     "weak-memory proof" \
     "all eight obligations remain undischarged" \
     "issue #241"; do
+    need sec10 "$lit"
+  done
+  for lit in \
+    "Explicit profile restrictions after issue #253" \
+    "noOutstandingRequestCredit" \
+    "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "every credited settlement has a release" \
+    "(time, rank, callId)" \
+    "canonicalAbstractEvents" \
+    "HistoryOrderedPrefixes" \
+    "concreteCallTimingOK" \
+    "invokedAt ≤ commit ≤ returnedAt" \
+    "concretePendingRecordOK" \
+    "history_refused_take_behind_head_rejected" \
+    "listenerBind_agrees" \
+    "claimed and reserved child IDs" \
+    "no reservation abandonment transition" \
+    "readCallCreditOK" \
+    "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" \
+    "read_substituted_credit_id_rejected" \
+    "SharedObservation" \
+    "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" \
+    "H9b full ordered" \
+    "issue #253"; do
     need sec10 "$lit"
   done
   return "$failed"
@@ -546,6 +579,81 @@ run_ll1() {
       "$(cat "$work/move-s9-241.log")"
   fi
   printf 'll1|role=detector-control|case=move-s9-fifo-head|rejected=1|done=1\n'
+
+  # Negative near-miss: move AbstractReplay out of §9 into §10.
+  local moved_absreplay="AbstractReplay"
+  if ! FRAG="$moved_absreplay" perl -0777 -pe 's/\Q$ENV{FRAG}\E/ReplayRemoved/gi' "$contract_rel" >"$work/move-s9-253-absreplay.md"; then
+    setup_error "LL1 §9 issue #253 AbstractReplay near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-absreplay.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove AbstractReplay"
+  fi
+  printf '\n%s\n' "$moved_absreplay" >>"$work/move-s9-253-absreplay.md"
+  if ll1_match "$work/move-s9-253-absreplay.md" "$work/move-s9-253-absreplay" "$work/move-s9-253-absreplay.log"; then
+    setup_error "LL1 §9 issue #253 near-miss moved AbstractReplay out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-absreplay.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-abstract-replay|rejected=1|done=1\n'
+
+  # Negative near-miss: remove the credited-settlement release term from §9.
+  local moved_release="every credited settlement has a release"
+  if ! perl -0777 -pe 's/every\s+credited\s+settlement\s+has\s+a\s+release/credited settlement release term removed/g' "$contract_rel" >"$work/move-s9-253-release.md"; then
+    setup_error "LL1 §9 issue #253 release-term near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-release.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove the release term"
+  fi
+  printf '\n%s\n' "$moved_release" >>"$work/move-s9-253-release.md"
+  if ll1_match "$work/move-s9-253-release.md" "$work/move-s9-253-release" "$work/move-s9-253-release.log"; then
+    setup_error "LL1 §9 issue #253 near-miss removed the release term from §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-release.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-credited-settlement-release|rejected=1|done=1\n'
+
+  # Negative near-miss: remove noOutstandingRequestCredit from §9.
+  local moved_nooutstanding="noOutstandingRequestCredit"
+  if ! FRAG="$moved_nooutstanding" perl -0777 -pe 's/\Q$ENV{FRAG}\E/NoOutstandingCreditRemoved/g' "$contract_rel" >"$work/move-s9-253-credit.md"; then
+    setup_error "LL1 §9 issue #253 no-outstanding-credit near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-credit.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove noOutstandingRequestCredit"
+  fi
+  printf '\n%s\n' "$moved_nooutstanding" >>"$work/move-s9-253-credit.md"
+  if ll1_match "$work/move-s9-253-credit.md" "$work/move-s9-253-credit" "$work/move-s9-253-credit.log"; then
+    setup_error "LL1 §9 issue #253 near-miss removed noOutstandingRequestCredit from §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-credit.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-no-outstanding-credit|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §8 claim/reservation term out of §8 into §10.
+  local moved_claim="claimed and reserved child IDs"
+  if ! FRAG="$moved_claim" perl -0777 -pe 's/\Q$ENV{FRAG}\E/claim exclusion wording removed/g' "$contract_rel" >"$work/move-s8-253-claim.md"; then
+    setup_error "LL1 §8 issue #253 claim near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-253-claim.md"; then
+    setup_error "LL1 §8 issue #253 control did not remove the claim/reservation term"
+  fi
+  printf '\n%s\n' "$moved_claim" >>"$work/move-s8-253-claim.md"
+  if ll1_match "$work/move-s8-253-claim.md" "$work/move-s8-253-claim" "$work/move-s8-253-claim.log"; then
+    setup_error "LL1 §8 issue #253 near-miss moved the claim term out of §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-253-claim.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-claimed-reserved-child-ids|rejected=1|done=1\n'
+
+  # Negative near-miss: remove the §8 raw-external-terminal profile requirement.
+  local moved_rawterminal="raw external terminal mandatory"
+  if ! FRAG="$moved_rawterminal" perl -0777 -pe 's/\Q$ENV{FRAG}\E/raw external terminal optional/g' "$contract_rel" >"$work/move-s8-253-rawterminal.md"; then
+    setup_error "LL1 §8 issue #253 raw-terminal near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-253-rawterminal.md"; then
+    setup_error "LL1 §8 issue #253 control did not remove the raw-terminal requirement"
+  fi
+  printf '\n%s\n' "$moved_rawterminal" >>"$work/move-s8-253-rawterminal.md"
+  if ll1_match "$work/move-s8-253-rawterminal.md" "$work/move-s8-253-rawterminal" "$work/move-s8-253-rawterminal.log"; then
+    setup_error "LL1 §8 issue #253 near-miss removed the raw-terminal requirement from §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-253-rawterminal.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-raw-external-terminal|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL1 assertions hold\n'
 }
 
@@ -720,6 +828,24 @@ run_ll2() {
     fi
   done
 
+  for lit in "listenerBind_agrees" "capability_bind_admitted_excludes_claimed" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "claimConsumingBindSeam" "raw external terminal mandatory" "readCallCreditOK" "readPendingSubmitInvocationHistory" "readCallOnlyTerminalHistory" "readSubstitutedCreditIdHistory" "same-length" "credit-ID substitution" "no direct reservation" "abandonment transition"; do
+    if ! grep -Fq -- "$lit" "$work/seam"; then
+      printf '§8 issue #253 capability/read term missing literal: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
+  for lit in "listenerBind_agrees" "refClaimedChildBindState" "claimConsumingBindSeam" "capability_bind_admitted_excludes_claimed" "capability_claimed_child_bind_mutant_rejected" "io_authorized_child_install_witness" "capability_child_claim_bind_controls"; do
+    if ! grep -Fq -- "$lit" "$work/modelcap"; then
+      printf 'model capability region missing issue #253 name: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
+  for lit in "readCallCreditOK" "readPendingSubmitInvocationHistory" "readCallOnlyTerminalHistory" "readSubstitutedCreditIdHistory" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected"; do
+    if ! grep -Fq -- "$lit" "$work/modelread"; then
+      printf 'model read-replay region missing issue #253 name: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
   if ! ll2_adapter_note_ok "$work/adapter" "$real_log"; then
     failed=1
   fi
@@ -891,6 +1017,32 @@ check_glossary_rows() {
     "non-cancellable" "ReadHistoryAccepted" \
     "one-request cancellable-read ordered replay profile" \
     "full common-history keyed cancellation remains a residual" || failed=1
+  check_fixed_terms "$work/row-lower" "$log" \
+    "immediate-release profile" "noOutstandingRequestCredit" \
+    "history_credited_settlement_has_release" "canonicalAbstractEvents" \
+    "HistoryOrderedPrefixes" "visibilityTime" "concretePendingRecordOK" \
+    "listenerBind_agrees" "claimed and reserved" "reservation" \
+    "readCallCreditOK" "raw external terminal" \
+    "read_substituted_credit_id_rejected" "creditBindingInvariant" \
+    "SharedObservation" "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" "issue #253" || failed=1
+  check_fixed_terms "$work/row-cap" "$log" \
+    "listenerBind_agrees" "claimed and reserved" \
+    "capability_bind_admitted_excludes_claimed" \
+    "capability_claimed_child_bind_mutant_rejected" \
+    "capability_child_claim_bind_controls" "claimConsumingBindSeam" \
+    "reservation" "issue #253" || failed=1
+  check_fixed_terms "$work/row-hist" "$log" \
+    "immediate-release guard" "noOutstandingRequestCredit" \
+    "history_credited_settlement_has_release" "canonicalAbstractEvents" "sortEvents" \
+    "HistoryOrderedPrefixes" "ConcreteCall.visibilityTime" "concreteCallTimingOK" \
+    "concretePendingRecordOK" "history_refused_take_behind_head_rejected" \
+    "readCallCreditOK" "raw external terminal mandatory" \
+    "readSubstitutedCreditIdHistory" "creditBindingInvariant" \
+    "history_completion_fixture_prefix_states" \
+    "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+    "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+    "issue #253" || failed=1
   return "$failed"
 }
 
@@ -1110,6 +1262,32 @@ run_ll3() {
       "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
       "linearizability proof" "progress/fairness bound" \
       "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/primitive-section" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/primitive-section" || {
@@ -1122,7 +1300,7 @@ run_ll3() {
       }
     done
     local issue
-    for issue in 125 188 214 215 216 241; do
+    for issue in 125 188 214 215 216 241 253; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/primitive-section"; then
         printf 'primitive-theory lower-layer section missing issue reference #%s\n' "$issue" >>"$real_log"
         failed=1
@@ -1191,6 +1369,32 @@ run_ll3() {
       "non-cancellable" "no native refinement" "Lean/native ABI mapping" \
       "compiler/FFI correspondence" "weak-memory proof" "linearizability proof" \
       "progress/fairness bound" "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/proof-block" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/proof-block" || {
@@ -1203,7 +1407,7 @@ run_ll3() {
       }
     done
     local issue
-    for issue in 125 188 214 215 216 241; do
+    for issue in 125 188 214 215 216 241 253; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/proof-block"; then
         printf 'proof-strategy D38 block missing issue reference #%s\n' "$issue" >>"$real_log"
         failed=1
@@ -1258,6 +1462,32 @@ run_ll3() {
       "no native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
       "weak-memory proof" "linearizability proof" "progress/fairness bound" \
       "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/d38-block" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     decisions_fallback_phrases_ok "$work/d38-block" "$real_log" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
@@ -1271,7 +1501,7 @@ run_ll3() {
       }
     done
     local issue
-    for issue in 125 188 214 215 216 241; do
+    for issue in 125 188 214 215 216 241 253; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/d38-block"; then
         printf 'D38 missing issue reference #%s\n' "$issue" >>"$real_log"
         failed=1
@@ -1497,6 +1727,20 @@ EOF
   fi
   printf 'll3|role=detector-control|case=missing-glossary-term|rejected=1|done=1\n'
 
+  # Negative control for a new issue #253 glossary term: removing creditBindingInvariant is rejected.
+  if ! perl -0777 -pe 's/\QcreditBindingInvariant\E/creditBindingRemoved/g' "$glossary_rel" >"$work/glossary-missing-253-term.md"; then
+    setup_error "cannot write missing-glossary-253-term control copy"
+  fi
+  if cmp -s "$glossary_rel" "$work/glossary-missing-253-term.md"; then
+    setup_error "LL3 missing-glossary-253-term control did not change the glossary row"
+  fi
+  mkdir -p "$work/glossary-neg-253" || setup_error "cannot create glossary issue #253 negative-control directory"
+  : >"$work/glossary-neg-253.log"
+  if check_glossary_rows "$work/glossary-missing-253-term.md" "$work/glossary-neg-253" "$work/glossary-neg-253.log"; then
+    setup_error "LL3 missing-glossary-issue-253-term control was not rejected" "$(cat "$work/glossary-neg-253.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-glossary-issue-253-term|rejected=1|done=1\n'
+
   # Same-run control for an issue #241 D38 term: a copy missing RefusalTarget is rejected.
   if ! perl -0777 -pe 's/\QRefusalTarget\E/RefusalCauseRemoved/g' "$decisions_rel" >"$work/d38-missing-term.md"; then
     setup_error "cannot write d38-missing-term control copy"
@@ -1517,6 +1761,27 @@ EOF
     setup_error "LL3 d38-missing-term control was not rejected" "$(cat "$work/d38-missing-term.log")"
   fi
   printf 'll3|role=detector-control|case=missing-d38-issue-241-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #253 D38 term: a copy missing SharedObservation is rejected.
+  if ! perl -0777 -pe 's/\QSharedObservation\E/ObservationSharedRemoved/g' "$decisions_rel" >"$work/d38-missing-253-term.md"; then
+    setup_error "cannot write d38-missing-253-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-253-term.md"; then
+    setup_error "LL3 d38-missing-253-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-253-term.md" >"$work/d38-missing-253-term.block" ||
+    setup_error "LL3 d38-missing-253-term block extraction failed"
+  : >"$work/d38-missing-253-term.log"
+  if check_fixed_terms "$work/d38-missing-253-term.block" "$work/d38-missing-253-term.log" \
+    "SharedObservation" "SharedIdentityMatches" "history_credit_binding_invariant" "issue #253"; then
+    setup_error "LL3 d38-missing-253-term control was not rejected" "$(cat "$work/d38-missing-253-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-253-term|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL3 assertions hold\n'
 }
 
@@ -1736,8 +2001,27 @@ run_ll4() {
     readOverBoundTerminalHistory readOpenPrefixHistory
     channelSliceStaleCancelRetireOps channelSliceClosingDrainOps channelSliceClosingDrainNoTakeOps
     ChannelState.recheckDisposedBool
-    HistoryCompletionStep AbstractEvent AbstractReplay interleaveAbstractEvents
-    splitCompletionsBefore ConcreteCall.commitPoint HistoryState.requestCredits
+    HistoryCompletionStep AbstractEvent AbstractReplay
+    AbstractEvent.visibleEntry AbstractEvent.le insertEvent sortEvents canonicalAbstractEvents
+    concreteOrderedEntries concreteEntriesForPrefix HistoryOrderedPrefixes
+    ConcreteCall.commitPoint ConcreteCall.visibilityTime concreteCallTimingOK
+    concretePendingRecordOK HistoryState.requestCredits
+    HistoryState.unreleasedRequestCredits HistoryState.noOutstandingRequestCredit
+    concreteRequestCreditCreated concreteTransferFreeCompletionNoOutstandingCredit
+    concreteCompleteNoOutstandingCredit
+    historyMissingReadRelease historyMissingReadReleaseAbstract historyCreditedCompleteCall
+    historyTieReversedCallId historyTieReversedCallIdAbstract historyTieLegal historyTieLegalAbstract
+    historyCommitBeforeInvocation historyCommitAfterReturn
+    historyEarlyCommitLateReturn historyEarlyCommitLateReturnAbstract
+    historyEarlyCommitPendingPrefix historyEarlyCommitPendingPrefixAbstract
+    historyPendingUncommittedClose historyPendingUncommittedSubmit historyRefusedTakeBehindHead
+    HistoryState.creditedLiveRequestKeys HistoryState.pendingCreditBindingCount
+    HistoryState.creditBindingInvariant HistoryState.pendingProjection HistoryState.committedProjection
+    DomainIdentity ConcreteHistory.domainIdentity ReadHistory.domainIdentity
+    ChannelOp.noticeIdentity? ChannelOp.waiterGen? channelSliceIdentities
+    SharedObservation SharedIdentityMatches Implementation ImplementationRefines
+    refClaimedChildBindState claimConsumingBindSeam
+    readPendingSubmitInvocationHistory readCallOnlyTerminalHistory readSubstitutedCreditIdHistory
     AbstractEvent.time AbstractEvent.rank ConcreteCompletion.visibleEntry
     AbstractCompletion.visibleEntry historyClosedTakeEmptyRefusal
     historyClosedTakeEmptyRefusalAbstract historyCompletionWrongCredit historyCompletionCreation
@@ -1974,6 +2258,28 @@ run_ll4() {
     history_projection_disagreement_rejected history_pending_commit_witness
     history_storage_order_irrelevant history_accepted_projects_domains
     history_effect_evidence_witness
+    history_transfer_free_completion_no_outstanding_credit
+    history_credited_settlement_has_release history_missing_read_release_rejected
+    history_credited_complete_call_rejected
+    canonicalAbstractEvents_perm canonicalAbstractEvents_ordered
+    canonicalAbstractEvents_call_id_tie canonicalAbstractEvents_calls_before_completions
+    abstractReplay_take history_ordered_prefix_transfer_folds
+    history_tie_reversed_call_id_rejected history_tie_legal_accepted
+    history_tie_legal_endpoint_empty
+    history_commit_before_invocation_rejected history_commit_after_return_rejected
+    history_early_commit_late_return_accepted history_early_commit_pending_prefix_accepted
+    history_pending_uncommitted_close_rejected history_pending_uncommitted_submit_rejected
+    history_refused_take_behind_head_rejected
+    capability_bind_admitted_excludes_claimed
+    capability_claimed_child_bind_mutant_rejected
+    io_authorized_child_install_witness capability_child_claim_bind_controls
+    read_pending_submit_invocation_accepted read_pending_submit_no_authority
+    read_call_only_terminal_rejected read_substituted_credit_id_rejected
+    history_credit_binding_invariant history_completion_credit_binding_invariant
+    history_replay_credit_binding_invariant history_accepted_prefix_credit_binding
+    history_accepted_transfer_folds_match_replay
+    history_completion_no_stranded_request_credit history_completion_fixture_prefix_states
+    implementation_refines_applicable_domains
     argument_credit_disposition_consistent
     history_relation_accepts_good history_rejects_wrong_recipient
     history_rejects_reordered_nonoverlap history_mutants_equal_totals
@@ -2671,6 +2977,10 @@ example := @io_two_distinct_accept_children_witness
 example := @io_duplicate_accept_child_rejected_witness
 example := @io_reserved_child_direct_register_refused_witness
 example := @io_claim_disposal_witness
+example := @capability_bind_admitted_excludes_claimed
+example := @capability_claimed_child_bind_mutant_rejected
+example := @io_authorized_child_install_witness
+example := @capability_child_claim_bind_controls
 example := @reference_listener_accept_child_path
 example := @reference_stream_connect_completed_path
 example := @reference_write_suffix_path
@@ -3056,6 +3366,56 @@ example :
       (fun c => (callProjection .leanPolicyBoundary c.signature).policy)) =
         historyEffectEvidencePolicyExpected := by decide
 
+-- Issue #253 common-history settlement, canonical order, timing, pending, refusal, binding and gate.
+example := @history_transfer_free_completion_no_outstanding_credit
+example := @history_credited_settlement_has_release
+example : ∀ abs, ¬ HistoryAccepted historyMissingReadRelease abs :=
+  history_missing_read_release_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCreditedCompleteCall abs :=
+  history_credited_complete_call_rejected
+example : concreteHistoryOK historyMissingReadRelease = false := by decide
+example : concreteHistoryOK historyCreditedCompleteCall = false := by decide
+example := @canonicalAbstractEvents_perm
+example := @canonicalAbstractEvents_ordered
+example := @canonicalAbstractEvents_call_id_tie
+example := @canonicalAbstractEvents_calls_before_completions
+example := @abstractReplay_take
+example := @history_ordered_prefix_transfer_folds
+example : ∀ abs, ¬ HistoryAccepted historyTieReversedCallId abs :=
+  history_tie_reversed_call_id_rejected
+example : ∃ abs, HistoryAccepted historyTieLegal abs := history_tie_legal_accepted
+example := @history_tie_legal_endpoint_empty
+example : ∀ abs, ¬ HistoryAccepted historyCommitBeforeInvocation abs :=
+  history_commit_before_invocation_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCommitAfterReturn abs :=
+  history_commit_after_return_rejected
+example : ∃ abs, HistoryAccepted historyEarlyCommitLateReturn abs :=
+  history_early_commit_late_return_accepted
+example : ∃ abs, HistoryAccepted historyEarlyCommitPendingPrefix abs :=
+  history_early_commit_pending_prefix_accepted
+example : concreteHistoryOK historyCommitBeforeInvocation = false := by decide
+example : concreteHistoryOK historyCommitAfterReturn = false := by decide
+example : concreteHistoryOK historyEarlyCommitLateReturn = true := by decide
+example : concreteHistoryOK historyEarlyCommitPendingPrefix = true := by decide
+example : ∀ abs, ¬ HistoryAccepted historyPendingUncommittedClose abs :=
+  history_pending_uncommitted_close_rejected
+example : ∀ abs, ¬ HistoryAccepted historyPendingUncommittedSubmit abs :=
+  history_pending_uncommitted_submit_rejected
+example : concreteHistoryOK historyPendingUncommittedClose = false := by decide
+example : concreteHistoryOK historyPendingUncommittedSubmit = false := by decide
+example : ∀ abs, ¬ HistoryAccepted historyRefusedTakeBehindHead abs :=
+  history_refused_take_behind_head_rejected
+example := @history_credit_binding_invariant
+example := @history_completion_credit_binding_invariant
+example := @history_replay_credit_binding_invariant
+example := @history_accepted_prefix_credit_binding
+example := @history_accepted_transfer_folds_match_replay
+example := @history_completion_no_stranded_request_credit
+example := @history_completion_fixture_prefix_states
+example := @implementation_refines_applicable_domains
+example := @implementation_relation_falsifiable
+example := @obligationSpecs_share_history_relation
+
 -- Ownership, pin, credit, batch and teardown composition checks.
 example := @slot_credit_bound_live
 example := @slot_claim_requires_bound_credit
@@ -3247,6 +3607,18 @@ example := @read_unfinished_prefix_returnedAt_irrelevant
 example : ReadHistoryAccepted readOpenPrefixHistory ∧
     ¬ ReadHistoryFullyRetired readOpenPrefixHistory :=
   read_unfinished_prefix_need_not_fully_retired
+example : ReadHistoryAccepted readPendingSubmitInvocationHistory :=
+  read_pending_submit_invocation_accepted
+example := @read_pending_submit_no_authority
+example : ¬ ReadHistoryAccepted readCallOnlyTerminalHistory :=
+  read_call_only_terminal_rejected
+example : ¬ ReadHistoryAccepted readSubstitutedCreditIdHistory :=
+  read_substituted_credit_id_rejected
+example : readCallStructureOK readPendingSubmitInvocationHistory = true := by decide
+example : readHistoryAcceptedB readPendingSubmitInvocationHistory = true := by decide
+example : readHistoryAcceptedB readCallOnlyTerminalHistory = false := by decide
+example : readHistoryAcceptedB readSubstitutedCreditIdHistory = false := by decide
+example : readCallFieldsOK readSubstitutedCreditIdHistory = false := by decide
 
 def rcReadReplayRecord : String :=
   let cWin := readCancelWinHistory
@@ -3315,10 +3687,47 @@ def rcReadReplayRecord : String :=
       readHistoryAcceptedB readReturnOnlyDuplicateHistory,
       readHistoryAcceptedB readUnsupportedEffectHistory,
       readHistoryAcceptedB readUnjustifiedRefusalHistory,
-      readHistoryAcceptedB readOverBoundTerminalHistory ]
-  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|unfinishedAccepted={readHistoryAcceptedB readUnfinishedPrefixHistoryA && readHistoryAcceptedB readUnfinishedPrefixHistoryB}|openPrefixAccepted={readHistoryAcceptedB readOpenPrefixHistory}|openPrefixRetired={retiredOf openRun}|cancelHolder={holderOf cancelRun}|cancelReleased={releasedOf cancelRun}|cancelCoverage={readTerminalActionCoverageB cWin (readSortedActions cWin)}|cancelPrefixUnique={readTerminalPrefixUniqueB (readSortedActions cWin)}|cancelRetired={retiredOf cancelRun}|completionHolder={holderOf compRun}|completionReleased={releasedOf compRun}|completionCoverage={readTerminalActionCoverageB comp (readSortedActions comp)}|completionPrefixUnique={readTerminalPrefixUniqueB (readSortedActions comp)}|completionRetired={retiredOf compRun}|dualHolder={holderOf dualRun}|dualReleased={releasedOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}"
+      readHistoryAcceptedB readOverBoundTerminalHistory,
+      readHistoryAcceptedB readCallOnlyTerminalHistory,
+      readHistoryAcceptedB readSubstitutedCreditIdHistory ]
+  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|unfinishedAccepted={readHistoryAcceptedB readUnfinishedPrefixHistoryA && readHistoryAcceptedB readUnfinishedPrefixHistoryB}|openPrefixAccepted={readHistoryAcceptedB readOpenPrefixHistory}|openPrefixRetired={retiredOf openRun}|cancelHolder={holderOf cancelRun}|cancelReleased={releasedOf cancelRun}|cancelCoverage={readTerminalActionCoverageB cWin (readSortedActions cWin)}|cancelPrefixUnique={readTerminalPrefixUniqueB (readSortedActions cWin)}|cancelRetired={retiredOf cancelRun}|completionHolder={holderOf compRun}|completionReleased={releasedOf compRun}|completionCoverage={readTerminalActionCoverageB comp (readSortedActions comp)}|completionPrefixUnique={readTerminalPrefixUniqueB (readSortedActions comp)}|completionRetired={retiredOf compRun}|dualHolder={holderOf dualRun}|dualReleased={releasedOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}|pendingSubmitAccepted={readHistoryAcceptedB readPendingSubmitInvocationHistory}|callOnlyAccepted={readHistoryAcceptedB readCallOnlyTerminalHistory}|substitutedAccepted={readHistoryAcceptedB readSubstitutedCreditIdHistory}|substitutedFieldsOK={readCallFieldsOK readSubstitutedCreditIdHistory}"
 
 #eval IO.println rcReadReplayRecord
+
+def rcIssue253Record : String :=
+  let missingReadReleaseRejected := concreteHistoryOK historyMissingReadRelease == false
+  let creditedCompleteCallRejected := concreteHistoryOK historyCreditedCompleteCall == false
+  let commitBeforeRejected := concreteHistoryOK historyCommitBeforeInvocation == false
+  let commitAfterRejected := concreteHistoryOK historyCommitAfterReturn == false
+  let earlyCommitLateReturnAccepted := concreteHistoryOK historyEarlyCommitLateReturn == true
+  let earlyCommitPendingAccepted := concreteHistoryOK historyEarlyCommitPendingPrefix == true
+  let pendingCloseRejected := concreteHistoryOK historyPendingUncommittedClose == false
+  let pendingSubmitRejected := concreteHistoryOK historyPendingUncommittedSubmit == false
+  let earlyCommitTimingOK := historyEarlyCommitLateReturn.calls.all concreteCallTimingOK
+  let earlyCommitPendingTimingOK := historyEarlyCommitPendingPrefix.calls.all concreteCallTimingOK
+  let commitBeforeTimingOK := historyCommitBeforeInvocation.calls.all concreteCallTimingOK
+  let commitAfterTimingOK := historyCommitAfterReturn.calls.all concreteCallTimingOK
+  let pendingCloseRecordOK := historyPendingUncommittedClose.calls.all concretePendingRecordOK
+  let pendingSubmitRecordOK := historyPendingUncommittedSubmit.calls.all concretePendingRecordOK
+  let tieLegalCanonicalIds :=
+    (canonicalAbstractEvents historyTieLegalAbstract.calls historyTieLegalAbstract.completions).map
+      (fun e => e.visibleEntry.callId)
+  let tieReversedCanonicalIds :=
+    (canonicalAbstractEvents historyTieReversedCallIdAbstract.calls
+      historyTieReversedCallIdAbstract.completions).map (fun e => e.visibleEntry.callId)
+  let earlyCommitVisibility := historyEarlyCommitLateReturn.calls.map ConcreteCall.visibilityTime
+  let earlyPendingVisibility :=
+    historyEarlyCommitPendingPrefix.calls.map ConcreteCall.visibilityTime
+  let commonRequestCount := historyGood.domainIdentity.requestIds.length
+  let commonCreditOwnerCount := historyGood.domainIdentity.creditOwners.length
+  let readRequestCount := readPendingSubmitInvocationHistory.domainIdentity.requestIds.length
+  let readCreditOwnerCount := readPendingSubmitInvocationHistory.domainIdentity.creditOwners.length
+  let sharedNoticesNonzero := decide ((channelSliceIdentities channelSliceGoodOps).notices.length > 0)
+  let sharedWaitersNonzero :=
+    decide ((channelSliceIdentities channelSliceGoodOps).waiterGenerations.length > 0)
+  s!"rc|role=model-behavior|case=issue-253|missingReadReleaseRejected={missingReadReleaseRejected}|creditedCompleteCallRejected={creditedCompleteCallRejected}|commitBeforeRejected={commitBeforeRejected}|commitAfterRejected={commitAfterRejected}|earlyCommitLateReturnAccepted={earlyCommitLateReturnAccepted}|earlyCommitPendingAccepted={earlyCommitPendingAccepted}|pendingCloseRejected={pendingCloseRejected}|pendingSubmitRejected={pendingSubmitRejected}|earlyCommitTimingOK={earlyCommitTimingOK}|earlyCommitPendingTimingOK={earlyCommitPendingTimingOK}|commitBeforeTimingOK={commitBeforeTimingOK}|commitAfterTimingOK={commitAfterTimingOK}|pendingCloseRecordOK={pendingCloseRecordOK}|pendingSubmitRecordOK={pendingSubmitRecordOK}|tieLegalCanonicalIds={tieLegalCanonicalIds}|tieReversedCanonicalIds={tieReversedCanonicalIds}|earlyCommitVisibility={earlyCommitVisibility}|earlyPendingVisibility={earlyPendingVisibility}|commonRequestCount={commonRequestCount}|commonCreditOwnerCount={commonCreditOwnerCount}|readRequestCount={readRequestCount}|readCreditOwnerCount={readCreditOwnerCount}|sharedNoticesNonzero={sharedNoticesNonzero}|sharedWaitersNonzero={sharedWaitersNonzero}"
+
+#eval IO.println rcIssue253Record
 
 LEAN
     for name in "${theorems[@]}"; do
@@ -3345,7 +3754,7 @@ LEAN
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
   local credit_rec effect_rec channel_rec io_seam_rec
   local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
-  local read_replay_rec
+  local read_replay_rec issue253_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
@@ -3360,6 +3769,7 @@ LEAN
   channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
   io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
   read_replay_rec="$(grep -F 'rc|role=model-behavior|case=read-replay|' "$work/checker.log" || true)"
+  issue253_rec="$(grep -F 'rc|role=model-behavior|case=issue-253|' "$work/checker.log" || true)"
   mailbox_public_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-public|' "$work/checker.log" || true)"
   queue_rec="$(grep -F 'rc|role=model-behavior|case=queue-identity|' "$work/checker.log" || true)"
   mutex_rec="$(grep -F 'rc|role=model-behavior|case=mutex-matched|' "$work/checker.log" || true)"
@@ -3371,6 +3781,7 @@ LEAN
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
     "channel:$channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
+    "issue-253:$issue253_rec" \
     "mailbox-public:$mailbox_public_rec" \
     "queue-identity:$queue_rec" "mutex-matched:$mutex_rec" "refusal-sticky:$refusal_rec" \
     "trusted-base:$trusted_base_rec" "post-r228-evidence:$new_evidence_rec"; do
@@ -3601,7 +4012,7 @@ LEAN
   assert_field "$read_replay_rec" dualAccepted true
   assert_field "$read_replay_rec" permAccepted true
   assert_field "$read_replay_rec" negRejected true
-  assert_field "$read_replay_rec" negCount 16
+  assert_field "$read_replay_rec" negCount 18
   assert_field "$read_replay_rec" cancelStatus terminal:cancelled
   assert_field "$read_replay_rec" cancelDebt 0
   assert_field "$read_replay_rec" cancelCredit none
@@ -3637,6 +4048,34 @@ LEAN
   assert_field "$read_replay_rec" releaseBeforeRetire true
   assert_field "$read_replay_rec" cancelBeforeTerminal true
   assert_field "$read_replay_rec" terminalBeforeRelease true
+  assert_field "$read_replay_rec" pendingSubmitAccepted true
+  assert_field "$read_replay_rec" callOnlyAccepted false
+  assert_field "$read_replay_rec" substitutedAccepted false
+  assert_field "$read_replay_rec" substitutedFieldsOK false
+  assert_field "$issue253_rec" missingReadReleaseRejected true
+  assert_field "$issue253_rec" creditedCompleteCallRejected true
+  assert_field "$issue253_rec" commitBeforeRejected true
+  assert_field "$issue253_rec" commitAfterRejected true
+  assert_field "$issue253_rec" earlyCommitLateReturnAccepted true
+  assert_field "$issue253_rec" earlyCommitPendingAccepted true
+  assert_field "$issue253_rec" pendingCloseRejected true
+  assert_field "$issue253_rec" pendingSubmitRejected true
+  assert_field "$issue253_rec" earlyCommitTimingOK true
+  assert_field "$issue253_rec" earlyCommitPendingTimingOK true
+  assert_field "$issue253_rec" commitBeforeTimingOK false
+  assert_field "$issue253_rec" commitAfterTimingOK false
+  assert_field "$issue253_rec" pendingCloseRecordOK false
+  assert_field "$issue253_rec" pendingSubmitRecordOK false
+  assert_field "$issue253_rec" tieLegalCanonicalIds '[0, 1]'
+  assert_field "$issue253_rec" tieReversedCanonicalIds '[0, 1]'
+  assert_field "$issue253_rec" earlyCommitVisibility '[1, 3, 7]'
+  assert_field "$issue253_rec" earlyPendingVisibility '[1, 3, 7]'
+  assert_field "$issue253_rec" commonRequestCount 0
+  assert_field "$issue253_rec" commonCreditOwnerCount 1
+  assert_field "$issue253_rec" readRequestCount 1
+  assert_field "$issue253_rec" readCreditOwnerCount 0
+  assert_field "$issue253_rec" sharedNoticesNonzero true
+  assert_field "$issue253_rec" sharedWaitersNonzero true
   assert_field "$new_evidence_rec" goodCalls 2
   assert_field "$new_evidence_rec" badCalls 2
   assert_field "$new_evidence_rec" reorderedCalls 2
@@ -3662,7 +4101,8 @@ LEAN
   assert_field "$new_evidence_rec" closeCommitOverlapRejected true
   assert_field "$new_evidence_rec" closedTakeEmptyAccepted true
   assert_field "$new_evidence_rec" pairedTransferRejected true
-  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=16|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|unfinishedAccepted=true|openPrefixAccepted=true|openPrefixRetired=false|cancelHolder=none|cancelReleased=true|cancelCoverage=true|cancelPrefixUnique=true|cancelRetired=true|completionHolder=none|completionReleased=true|completionCoverage=true|completionPrefixUnique=true|completionRetired=true|dualHolder=none|dualReleased=true|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|done=1\n'
+  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=18|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|unfinishedAccepted=true|openPrefixAccepted=true|openPrefixRetired=false|cancelHolder=none|cancelReleased=true|cancelCoverage=true|cancelPrefixUnique=true|cancelRetired=true|completionHolder=none|completionReleased=true|completionCoverage=true|completionPrefixUnique=true|completionRetired=true|dualHolder=none|dualReleased=true|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|pendingSubmitAccepted=true|callOnlyAccepted=false|substitutedAccepted=false|substitutedFieldsOK=false|done=1\n'
+  printf 'll4|role=model-behavior|case=issue-253|missingReadReleaseRejected=true|creditedCompleteCallRejected=true|commitBeforeRejected=true|commitAfterRejected=true|earlyCommitLateReturnAccepted=true|earlyCommitPendingAccepted=true|pendingCloseRejected=true|pendingSubmitRejected=true|earlyCommitTimingOK=true|earlyCommitPendingTimingOK=true|commitBeforeTimingOK=false|commitAfterTimingOK=false|pendingCloseRecordOK=false|pendingSubmitRecordOK=false|tieLegalCanonicalIds=[0, 1]|tieReversedCanonicalIds=[0, 1]|earlyCommitVisibility=[1, 3, 7]|earlyPendingVisibility=[1, 3, 7]|commonRequestCount=0|commonCreditOwnerCount=1|readRequestCount=1|readCreditOwnerCount=0|sharedNoticesNonzero=true|sharedWaitersNonzero=true|done=1\n'
   printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|completionTransferAccepted=true|completionFutureRejected=true|completionDoubleConsumeRejected=true|completionWrongCreditRejected=true|completionCreationRejected=true|submitEffectRejected=true|submitConsumedTransferRejected=true|closeCommitOverlapRejected=true|closedTakeEmptyAccepted=true|pairedTransferRejected=true|done=1\n'
   printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|claimedChildren=0|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
@@ -4063,6 +4503,34 @@ check_ll5() {
     "native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
     "linearizability proof" "progress/fairness bound" \
     "../interface.md" "../primitive-theory.md" "../proof-strategy.md" "../decisions.md" || failed=1
+  check_fixed_terms "$work/sec9" "$log" \
+    "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "history_transfer_free_completion_no_outstanding_credit" \
+    "historyMissingReadRelease" "history_missing_read_release_rejected" \
+    "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+    "canonicalAbstractEvents" "sortEvents" "(time, rank, callId)" "HistoryOrderedPrefixes" \
+    "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+    "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+    "history_commit_before_invocation_rejected" \
+    "history_commit_after_return_rejected" \
+    "history_early_commit_late_return_accepted" \
+    "history_early_commit_pending_prefix_accepted" \
+    "history_pending_uncommitted_close_rejected" \
+    "history_pending_uncommitted_submit_rejected" "s.queueOf rcv = []" \
+    "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+    "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+    "capability_claimed_child_bind_mutant_rejected" \
+    "capability_child_claim_bind_controls" \
+    "no direct reservation disposal or abandonment transition" \
+    "readCallCreditOK" "read_pending_submit_invocation_accepted" \
+    "read_pending_submit_no_authority" "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+    "creditBindingInvariant" "history_credit_binding_invariant" \
+    "history_completion_fixture_prefix_states" \
+    "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+    "SharedIdentityMatches" "DomainIdentity" \
+    "implementation_refines_applicable_domains" "issue #253" "#253" || failed=1
   check_fixed_terms "$model" "$log" \
     "a proof of the existing C implementation" \
     "not a refinement claim" \
@@ -4095,6 +4563,19 @@ check_ll5() {
     "linearizability" "progress/fairness bound" "native refinement" \
     "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
     "all eight obligations remain undischarged" "issue #241" || failed=1
+  check_fixed_terms "$work/sec10" "$log" \
+    "Explicit profile restrictions after issue #253" \
+    "noOutstandingRequestCredit" "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "every credited settlement has a release" "(time, rank, callId)" \
+    "canonicalAbstractEvents" "HistoryOrderedPrefixes" "concreteCallTimingOK" \
+    "invokedAt ≤ commit ≤ returnedAt" "concretePendingRecordOK" \
+    "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+    "claimed and reserved child IDs" "no reservation abandonment transition" \
+    "readCallCreditOK" "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+    "SharedObservation" "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" "issue #253" "#253" || failed=1
   return "$failed"
 }
 
@@ -4183,6 +4664,32 @@ run_ll5() {
     setup_error "LL5 issue-241 control was not rejected"
   fi
   printf 'll5|role=detector-control|case=missing-issue-241|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #253 profile-restriction term from §10 is rejected.
+  if ! perl -0777 -pe 's/\QExplicit profile restrictions after issue #253\E/profile restrictions removed/g' "$contract_rel" >"$work/neg-253-profile.md"; then
+    setup_error "LL5 issue-253 profile-control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-253-profile.md"; then
+    setup_error "LL5 issue-253 profile control did not change the contract"
+  fi
+  : >"$work/neg-253-profile.log"
+  if check_ll5 "$work/neg-253-profile.md" "$model_rel" "$work/neg-253-profile" "$work/neg-253-profile.log"; then
+    setup_error "LL5 issue-253 profile-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-253-profile-term|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #253 reference from the contract is rejected.
+  if ! perl -0777 -pe 's/\Q#253\E/#252/g' "$contract_rel" >"$work/neg-issue253.md"; then
+    setup_error "LL5 issue-253 control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-issue253.md"; then
+    setup_error "LL5 issue-253 control did not change the contract"
+  fi
+  : >"$work/neg-issue253.log"
+  if check_ll5 "$work/neg-issue253.md" "$model_rel" "$work/neg-issue253" "$work/neg-issue253.log"; then
+    setup_error "LL5 issue-253 control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-253|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL5 assertions hold\n'
 }
 
