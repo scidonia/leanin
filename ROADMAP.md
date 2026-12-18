@@ -560,6 +560,52 @@ and no automated benchmark cadence is introduced.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 14,
+      "source": "#proposal",
+      "reason": "C224 adds PinnedConn.recvAsync and PR-h/PR-i; authorize awaitability table hash/row pin updates in CIG4/DM6 contracts and receive-operation/range doc enumerations",
+      "changes": [
+        {
+          "item": "C224",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-recv-contract.md",
+            "tests/pinned-recv-contract.sh",
+            "tests/machine-await-contract.md",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-recv-contract.md",
+            "tests/pinned-recv-contract.sh",
+            "tests/machine-await-contract.md",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/pinned-conn.md",
+            "docs/design/04-pinning.md",
+            "docs/design/06-io-and-timers.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.22",
@@ -895,9 +941,18 @@ and no automated benchmark cadence is introduced.
         "tests/pinned-recv-contract.md",
         "tests/pinned-recv-contract.sh",
         "tests/machine-await-contract.md",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
         "docs/interface.md",
         "docs/async-guide.md",
-        "docs/design/12-machine-spec.md"
+        "docs/design/12-machine-spec.md",
+        "docs/pinned-conn.md",
+        "docs/design/04-pinning.md",
+        "docs/design/06-io-and-timers.md",
+        "README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 9,
