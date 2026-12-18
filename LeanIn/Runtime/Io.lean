@@ -2746,8 +2746,8 @@ structure DirectViewPlan where
   run : IO (Option Conn)
 
 /-- Build the qualification-and-view thunk for the connection `c`. Internal plumbing for
-`Runtime.serveSingleOwner`; not a consumer effect verb, and callers cannot supply qualification or obtain a
-direct `Conn` unchecked. -/
+`Runtime.serveSingleOwner` and for `Runtime.serveShared` qualification; not a consumer effect verb, and
+callers cannot supply qualification or obtain a direct `Conn` unchecked. -/
 def directViewPlan (c : Conn) (onThrow : IO.Error → IO Unit) : DirectViewPlan :=
   ⟨do
     let ci := c.toImpl

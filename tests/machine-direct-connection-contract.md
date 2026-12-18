@@ -436,8 +436,8 @@ MD8 Then failed: directOpCounts delta is hits=0 fallbacks=0, expected hits=2 fal
 with the same run's record showing the general-route control outcomes green
 (`serve=ok|rebind=ok|closeOk=1|requestHex=6d64382d726571756573740a|responseHex=6d64382d726571756573740a6d64382d7265706c790a`,
 all three tids equal to `loopOwnerTid`), which establishes that the harness reaches the assertion
-through the loopback/close/rebind detector. No reconstructed cut is staged; the boundary exists at
-base and the behavior is new only in path selection/counters.
+through the loopback/close/rebind detector. The boundary exists at base and the behavior is new
+only in path selection/counters.
 
 **Explicit limits.** One connection, one request/response; no deadline expiry (the harness instant is
 not advanced); no timing or H1 codec claim; counts assume no other raw leaves on that fresh loop.
@@ -502,7 +502,7 @@ MD9 Then failed: MD9a directOpCounts delta hits=0 fallbacks=0, expected hits=1 f
 
 with the same run's record showing the data/thread/close detector green
 (`serve=ok|closeOk=1|readHex=52|writeHex=6d6439612d666f726569676e`, read/write/body tids equal to
-`loopOwnerTid`, foreign tid distinct). The plan's base observation records the same general-path result
+`loopOwnerTid`, foreign tid distinct). The base run records the same general-path result
 for arms (a)-(c) (data/order/stop hold; their counter assertions fail) and arm (d)'s listener
 close/rebind and error return already hold at base as the detector control. A failure in build,
 marker wait, watchdog or a failed affirmative control is a setup error (`2`), not a scenario `Then`
@@ -591,9 +591,12 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   note, keep decision, and all residuals/limits; §17.5 the 11 exact `MEASURE` command lines (primary
   echo/H1/VM/paired and repeat echo/H1). It adds
   `## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)`
-  with §18.1-§18.5: §18.1 provenance (`b79cb0d` base archive `/tmp/d254-base-v025`, head `8b87d04`
-  measured on that clean commit, head rows labeled
-  `--commit 8b87d0446c545754fee124801a657053519d0288`, no cloud worker), workloads/method and exact
+  with §18.1-§18.5: §18.1 provenance (`b79cb0d` isolated base archive outside the repository with
+  its archive-creation command, head `8b87d04` measured on that clean commit, head rows labeled
+  `--commit 8b87d0446c545754fee124801a657053519d0288`, head commands run from a clean checkout at
+  `8b87d04`, `--commit` as an unvalidated metadata label against `--tree`, the post-`8b87d04`
+  doc-comment-only change to `Io.directViewPlan` leaving `8b87d04` the measured runtime commit,
+  no cloud worker), workloads/method and exact
   load snapshots (echo base `10.58,12.88,12.14` / `11.02,12.93,12.16` and head
   `11.02,12.93,12.16` / `10.62,12.82,12.13`; h1 base `10.25,12.71,12.10` / `10.55,12.73,12.11`
   and head `10.55,12.73,12.11` / `9.94,12.57,12.06`); §18.2 exact callgrind tables
@@ -606,8 +609,10 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   47,544.34/46,792.38/0.9842, 46,967.32/47,629.03/1.0141, 47,165.81/48,516.84/1.0286), median
   `~1.021`, range `0.9086–1.0886`, `inconclusive; no throughput claim`, paired load note (started
   and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6), and
-  limits/residuals; §18.4 exact perf command block (`/tmp/d254-perf-real`,
-  `/tmp/d254-r2-cpu-profile`), perf 7.3.8 path rationale, `perf_event_paranoid=2`, source note,
+  limits/residuals; §18.4 exact perf command block (local scratch perf binary and CPU-profile
+  output directories), perf 7.3.8 path rationale, `perf_event_paranoid=2`, the four server
+  executables' compile/link procedure (`lake build controls`, filtered `controls.rsp`, `lake env
+  lean --stdin -c`, `lake env leanc -o` with `@rsp`), source note,
   perf table values/sample counts/event counts/loads (echo base 1,016 (header 1K)/1,017,017,016;
   echo head 953/953,953,953; h1 base 556/556,556,556; h1 head 518/518,518,518) and symbol-change
   note with deltas `ordinary-echo` −63,063,063 ns (−6.2%) and `ordinary-h1` −38,038,038 ns (−6.8%);
@@ -616,9 +621,9 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   self-Ir table (38,400/13,400/18,400/14,800/14,600, sum 99,600 = 996/round = 498/await ~0.46%),
   non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
   `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
-  directories (`/tmp/d254-r2-measure`, `/tmp/d254-r2-paired`, `/tmp/d254-r2-s2`) and head
+  directories outside the repository and head
   `--commit 8b87d0446c545754fee124801a657053519d0288`. Existing required doc snippets are left to
-  the separate gate re-runs
+  the separate existing checks
   (MA17/MI6/LB8/DM2/PR-g/PR-i/EN1/EN2).
 
 **Reachability / Base observation — `red` (base `c4373a601aeeeda8db413209c01520cfdc202e79`).**
@@ -626,7 +631,7 @@ At base `c4373a6` the existing §17 pins hold (the unchanged MD7 run exited `0` 
 holds - ... PERFORMANCE §17 metadata/tables/invocations/decision/limits pinned by text identity`),
 while the updated `docs/interface.md` serveShared direct-delivery wording, the updated
 `docs/async-guide.md` automatic-selection/route-publication wording, and `docs/PERFORMANCE.md` §18
-are absent. With the updated test files copied over the isolated base tree at `/tmp/d254-base-c437`,
+are absent. With the updated test files copied over the isolated base scratch tree,
 the same focused command exited `1` at MD7's own assertion:
 
 ```
@@ -635,13 +640,12 @@ MD7 Then failed: MD7 Then: interface serveShared direct-delivery passage require
 ```
 
 The same base tree still matches the §17 heading and exact tables (they are untouched), but has no
-`## 18.` heading or §18 subsections. No reconstructed cut was staged; the boundary exists and the
-documentation statements are new.
+`## 18.` heading or §18 subsections. The boundary exists and the documentation statements are new.
 
 **Explicit limits.** MD7 is a pure documentation/record identity pin: it builds/runs nothing, asserts
 no timing magnitude, percentile, ratio or speedup, and calls no internal Lean entry point. Exact
 measured numbers are checked only for identity against the recorded §17 and §18 rows, never as a
-threshold; existing doc-snippet gates remain separate.
+threshold; existing doc-snippet checks remain separate.
 
 **Why.** The supported direct/VM shape, the ordinary `serveShared` automatic direct selection, its
 fallback and scope limits, and the measured §17/§18 evidence must be documented and pinned so a

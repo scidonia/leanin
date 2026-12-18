@@ -3971,12 +3971,27 @@ Raw records and profiles (external scratch, not committed):
 
 These rows were measured on 2026-12-18 on local host `guanyin`, kernel `6.18.67`, AMD Ryzen 9
 7950X3D 16-Core Processor, 32 online logical CPUs. The base is v0.25.0 commit
-`b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`), unpacked as an isolated archive at
-`/tmp/d254-base-v025` outside the repository; the head is runtime commit
+`b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`), unpacked as an isolated archive outside
+the repository; the head is runtime commit
 `8b87d0446c545754fee124801a657053519d0288` (`8b87d04`), measured on that clean commit; head rows
 are labeled with `--commit 8b87d0446c545754fee124801a657053519d0288`. Measurements are local
 loopback only, one server process and one deterministic client. No cloud worker was created,
 reused or deleted.
+
+The isolated base archive is created from the repository root (the v0.25.0 commit `b79cb0d` is
+code-identical to `c4373a6`, differing only in `ROADMAP.md`):
+
+```bash
+mkdir -p /tmp/d254-base-v025 && git archive b79cb0d482c651a50b30d4999c8f9fa90b429cb0 | tar -x -C /tmp/d254-base-v025
+```
+
+The head commands using `--tree . --commit 8b87d0446c545754fee124801a657053519d0288` were run from
+a clean checkout at `8b87d04`. For single-side commands, `--commit` is a label for the recorded row
+and is not validated against `--tree`; reproducing the recorded executable bytes therefore
+requires running at `8b87d04` or an archive of it (for paired-ordinary, `--commit` supplies the
+base archive's commit label and the head commit is read from `--tree`). After `8b87d04`, the only
+later change on this path is a doc comment on `Io.directViewPlan`; `8b87d04` remains the measured
+runtime commit and executable behavior is unchanged.
 
 The two connection workloads both serve through ordinary `Runtime.serveShared` with a
 `Shared.ofEAsync` body on base and head, 1 connection × 1,000 rounds × 1,024-byte payload.
@@ -4062,17 +4077,35 @@ committed under `bench/results/`.
 
 ### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)
 
-Software-event profile of the server only with a perf 7.3.8 binary executed from
-`/tmp/d254-perf-real` (copied from an earlier 7.3.8 store wrapper binary because the store path was
-transiently GC'd; same command shape), `perf record -e cpu-clock -F 999` under
+Software-event profile of the server only with a perf 7.3.8 binary executed from a local scratch
+copy outside the checkout (copied from an earlier 7.3.8 store wrapper binary because the store path
+was transiently GC'd; same command shape), `perf record -e cpu-clock -F 999` under
 `perf_event_paranoid=2`, user-space self-time symbols and no callgraph. `ordinary-echo` ran 1
 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024
 bytes.
 
-The server executables `/tmp/d254-echo-base`, `/tmp/d254-echo-head`, `/tmp/d254-h1-base` and
-`/tmp/d254-h1-head` were compiled from the same ordinary `serveShared` echo/H1 bodies embedded in
-the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees. The actual
-profiled invocations were:
+The four server executables (the ordinary-echo base/head and ordinary-h1 base/head binaries named
+in the command block below) were compiled from the same ordinary `serveShared` echo/H1 bodies
+embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees,
+using the same temporary-caller compile and link steps as `MEASURE`: in each tree, `lake build
+controls`, filter `controls.rsp` to drop the controls export, compile the source with `lake env
+lean --stdin -c <cfile> < <source>.lean`, and link with `lake env leanc -o <exe> <cfile> @<rsp>`.
+
+```text
+cd <tree>
+lake build controls
+grep -v 'LeanIn/Exe/Controls\.c\.o\.export' .lake/build/bin/controls.rsp > <rsp>
+lake env lean --stdin -c <cfile> < <source>.lean
+lake env leanc -o <exe> <cfile> @<rsp>
+```
+
+Create the CPU-profile output directory before the recorded invocations:
+
+```bash
+mkdir -p /tmp/d254-r2-cpu-profile
+```
+
+The actual profiled invocations were:
 
 ```text
 /tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-r2-cpu-profile/echo-base.port 1 100000 1024 base
@@ -4148,7 +4181,7 @@ nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --worklo
 nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
 ```
 
-Paired ordinary throughput (scratch output `/tmp/d254-r2-paired`):
+Paired ordinary throughput (scratch output directory outside the checkout):
 
 ```text
 nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
