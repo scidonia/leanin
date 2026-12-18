@@ -471,6 +471,11 @@ touches the process handle and refuses an exited or closing child rather than si
 /-- Resolutions `ctx` currently holds. -/
 @[extern "np_uv_ctx_resolve_live"] opaque npUvCtxResolveLive (ctx : UInt64) : IO UInt32
 
+/-- Combined per-poll status of `ctx`, read under one context admission: the low 32 bits are the live
+resolution count `np_uv_ctx_resolve_live` reports, bit 32 says a ticketed raw registration is outstanding, and
+bit 33 says a legacy raw registration is outstanding. -/
+@[extern "np_uv_ctx_poll_status"] private opaque npUvCtxPollStatus (ctx : UInt64) : IO UInt64
+
 /-- Resolutions `ctx` has started since it was created. -/
 @[extern "np_uv_ctx_resolve_started"] opaque npUvCtxResolveStarted (ctx : UInt64) : IO UInt32
 
@@ -857,8 +862,9 @@ private structure Table where
 /-- **A loop table and the lock-free activity mirror over it.** The authoritative table stays under its mutex;
 the mirror word is rewritten from the authoritative state at the end of every locked transaction. Bit 0 says
 the table holds a parked operation, a live process or a pending spawn; bit 1 says a live process still needs a
-cleanup kill. A driver tests the word with an acquire load to skip the table lock on an empty table; any
-nonempty word takes the lock and reads the authoritative state. -/
+cleanup kill; bit 2 says a read entry is parked; bit 3 says a write or shutdown entry is parked. A driver or a
+completion handler tests the word with an acquire load to skip the table lock when the state it needs is absent;
+any present bit takes the lock and reads the authoritative state, and a stale present bit only costs a scan. -/
 private structure TableRef where
   lock : Std.Mutex Table
   activity : LeanIn.Runtime.AtomicUInt64
@@ -876,7 +882,10 @@ private def TableRef.atomically {β : Type} (t : TableRef) (k : Std.AtomicT Tabl
       let st ← ref.get
       let busy := !st.parked.isEmpty || !st.liveProcs.isEmpty || !st.pendingSpawns.isEmpty
       let cleanup := st.liveProcs.any (fun p => p.needsCleanupKill)
-      let word : UInt64 := (if busy then (1 : UInt64) else 0) + (if cleanup then (2 : UInt64) else 0)
+      let reads := st.parked.any (fun p => p.op == .read)
+      let writes := st.parked.any (fun p => p.op == .write || p.op == .shutdown)
+      let word : UInt64 := (if busy then (1 : UInt64) else 0) + (if cleanup then (2 : UInt64) else 0) +
+        (if reads then (4 : UInt64) else 0) + (if writes then (8 : UInt64) else 0)
       LeanIn.Runtime.AtomicUInt64.storeRelease t.activity word
     pure r
 
@@ -885,6 +894,12 @@ private def TableRef.isBusy (t : TableRef) : BaseIO Bool := do
 
 private def TableRef.hasCleanupWork (t : TableRef) : BaseIO Bool := do
   pure (((← LeanIn.Runtime.AtomicUInt64.loadAcquire t.activity) &&& (2 : UInt64)) != 0)
+
+private def TableRef.hasReadParked (t : TableRef) : BaseIO Bool := do
+  pure (((← LeanIn.Runtime.AtomicUInt64.loadAcquire t.activity) &&& (4 : UInt64)) != 0)
+
+private def TableRef.hasWriteOrShutdownParked (t : TableRef) : BaseIO Bool := do
+  pure (((← LeanIn.Runtime.AtomicUInt64.loadAcquire t.activity) &&& (8 : UInt64)) != 0)
 
 /-- The oldest entry matching `p`, and the table without it. -/
 private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked × Table :=
@@ -3499,9 +3514,6 @@ it. -/
 @[extern "np_ctx_raw_register_t"] private opaque npRawCtxRegisterT (ctx : UInt64) (conn : UInt32)
   (op : UInt32) (ticket : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
 
-/-- Whether a context has any ticketed raw registration outstanding. -/
-@[extern "np_ctx_raw_live_t"] private opaque npRawCtxLiveT (ctx : UInt64) : IO Bool
-
 /-- Whether a context has any raw registration outstanding. -/
 @[extern "np_ctx_raw_live"] opaque npRawCtxLive (ctx : UInt64) : IO Bool
 
@@ -3510,20 +3522,35 @@ it. -/
 
 /-- The private per-registration ticket source. Tickets are unique, nonzero and monotone, are never exposed by
 an API, and are never reused: a completion or withdrawal therefore matches only the registration it was issued
-for. A `Std.Mutex` serializes every carrier's read-modify-write, so two carriers can never observe the same
-ticket; the counter is `Nat`, so reaching the 64-bit limit refuses further tickets instead of wrapping. -/
-private initialize ticketNext : Std.Mutex Nat ← Std.Mutex.new 1
+for. The counter is a 64-bit cell advanced by the checked atomic increment in `c/netuv.c`: each success returns
+the prior value and stores prior + 1, so two carriers can never obtain the same ticket. `UInt64 max` is the
+exhaustion sentinel and is never issued; the last ticket handed out is `UInt64 max - 1`, and once the word
+reaches the sentinel every later call refuses instead of wrapping. The increment is relaxed: tickets are
+prior-value counters only and publish no data. -/
+private def ticketExhausted : UInt64 := 0xFFFFFFFFFFFFFFFF
+
+/-- The Lean-owned ticket cell, created once during module initialization. The `Option` wrapper supplies the
+`Inhabited` instance `initialize` needs for an opaque cell type; the initializer fills it before any ticket can
+be issued and the reference never changes afterwards. -/
+private initialize ticketCell : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
+  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+/-- The checked increment, private to this module: `c/netuv.c` owns the compare-exchange loop. -/
+@[extern "np_atomic_u64_increment_checked"]
+private opaque ticketIncrementChecked (cell : @& LeanIn.Runtime.AtomicUInt64) : BaseIO UInt64
 
 /-- A fresh registration ticket, or `none` once the 64-bit space is exhausted. Nothing is published or
-submitted when this returns `none`. -/
-private def freshTicket : IO (Option UInt64) :=
-  ticketNext.atomically do
-    let n ← get
-    if n > 0xFFFFFFFFFFFFFFFF then
-      return none
-    else
-      set (n + 1)
-      return (some n.toUInt64)
+submitted when this returns `none`. The word holds the last ticket issued, so the prior value for the next
+ticket is refused when adding one would reach the `UInt64 max` sentinel. -/
+private def freshTicket : IO (Option UInt64) := do
+  let some cell ← ticketCell.get
+    | throw (IO.userError "Io: the registration-ticket allocator was initialized without a cell")
+  let prior ← ticketIncrementChecked cell
+  if prior >= ticketExhausted - 1 then
+    pure none
+  else
+    pure (some (prior + 1))
 
 /-- A fresh ticket for a caller that must fail loudly before publishing anything. -/
 private def requireTicket (what : String) : IO UInt64 := do
@@ -3927,11 +3954,15 @@ submission, as the base read-ahead behavior did. End of stream carries no bytes 
 instead, so leaving it is the same state a parked read would have found. -/
 private def readDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (n : Int) : IO Unit := do
-  let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere
-      (fun p => p.op == .read && p.conn == id && p.ticket == ticket)
-    set t'
-    return found
+  let taken? ←
+    if !(← TableRef.hasReadParked loop) then
+      pure none
+    else
+      loop.atomically do
+        let (found, t') := (← get).takeWhere
+          (fun p => p.op == .read && p.conn == id && p.ticket == ticket)
+        set t'
+        return found
   if n < 0 then
     let e ← libuvError "a socket read failed" n
     match taken? with
@@ -4463,11 +4494,15 @@ does; a failed shutdown does not, because a shutdown's completion leaves the han
 owns its release. -/
 private def opDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (status : Int) (op : Op) : IO Unit := do
-  let taken? ← loop.atomically do
-    let (found, t') := (← get).takeWhere
-      (fun p => p.op == op && p.conn == id && p.ticket == ticket)
-    set t'
-    return found
+  let taken? ←
+    if (op == .write || op == .shutdown) && !(← TableRef.hasWriteOrShutdownParked loop) then
+      pure none
+    else
+      loop.atomically do
+        let (found, t') := (← get).takeWhere
+          (fun p => p.op == op && p.conn == id && p.ticket == ticket)
+        set t'
+        return found
   if status == 0 then
     match taken? with
     | some p => p.settle (.ok .done)
@@ -4780,13 +4815,6 @@ private def stallNext? : IO (Option Nat) :=
 private def stallLive : IO Bool :=
   stallRef.atomically do pure ((← get).size != 0)
 
-/-- Whether any *raw* operation is outstanding. The driver must keep driving the loop while one is, even when its
-own executor has nothing to run: a raw completion is the loop's to deliver, and parking on the executor's
-condition variable there strands it (the submission's wake reaches the loop, not the executor). -/
-private def rawLive : IO Bool := do
-  if ← npRawCtxLiveT 0 then return true
-  npRawCtxLive 0
-
 /-- Close the expired slots: take them out under the lock, then withdraw their reads and resume them outside it,
 so a late completion is dropped rather than resuming a machine that has moved on. -/
 private def sweepDue : IO Bool := do
@@ -4892,8 +4920,10 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
   -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
   -- claimed there was nothing to drive would strand it until the executor happened to wake again.
-  let resolveLive ← npUvResolveLive
-  let nothing := nothingOne && !(← rawLive) && resolveLive == 0
+  let status ← npUvCtxPollStatus 0
+  let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+  let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
+  let nothing := nothingOne && !rawLive && resolveLive == 0
   if nothing && nextDue.isNone then
     return .idle
   -- A single-carrier driver must return to its executor: its program can finish on another carrier,
@@ -5042,9 +5072,9 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
               pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
     else
       pure (table?.isNone && !signalArmed && !watchersArmed)
-  let ticketedRaw ← npRawCtxLiveT l.handle
-  let rawLive ← if ticketedRaw then pure true else npRawCtxLive l.handle
-  let resolveLive ← npUvCtxResolveLive l.handle
+  let status ← npUvCtxPollStatus l.handle
+  let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+  let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
   let nothing := nothingOne && !rawLive && resolveLive == 0
   if nothing && nextDue.isNone then
     return false
@@ -5320,8 +5350,10 @@ private def defaultPendingWork : IO Bool := do
   if wheeled then return true
   let stalled ← stallRef.atomically do pure !(← get).isEmpty
   if stalled then return true
-  if ← rawLive then return true
-  if (← npUvResolveLive) != 0 then return true
+  let status ← npUvCtxPollStatus 0
+  if ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0 ||
+      (status &&& 0xFFFFFFFF) != 0 then
+    return true
   if ← signalWatcherArmed 0 then return true
   let processLive ← match ← loopRef.get with
     | some table => table.atomically do pure (← get).processLive
