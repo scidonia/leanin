@@ -793,10 +793,8 @@ after a suspension: the interpreter carries the catch's stack in every effect's 
 reads a backend and then fails is caught exactly as one that fails at once. An abort is not a raise and is not
 caught here.
 **Awaitability:** vmof — VMOf monad effect; not a direct await form — run via VM.run/runAsync. -/
-def attempt [IntoRaise ε] (m : VMOf ε α) : VMOf ε (Except ε α) := do
-  try
-    return .ok (← m)
-  catch e => return .error e
+def attempt [IntoRaise ε] (m : VMOf ε α) : VMOf ε (Except ε α) :=
+  .tryE (VMOf.bind m (fun a => .pure (.ok a))) (fun e => .pure (.error e))
 
 /-- **Abort**: the transport's own cancellation, which no `throwE`, `tryE` or `attempt` catches. Only `tryAbort`
 handles it. The reason is always `IO.Error` at every raise type `ε`.
