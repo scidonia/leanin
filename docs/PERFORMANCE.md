@@ -3748,3 +3748,46 @@ entry-execution counts, matching the printed caller tree used by `callgrind_anno
 | `cps`, 8 conns, workers 2 | 228,951 → 208,704 | 70,099 → 68,075 | 32,574 → 32,574 | 116,011 → 116,006 | 478,041 → 461,864 | 20,901 → 20,901 | 74,195 → 72,171 | 303,146 → 280,875 |
 | `async`, 1 conn, workers 1 | 111,421 → 111,593 | 36,126 → 36,182 | 24,096 → 24,141 | 97,335 → 97,492 | 137,638 → 137,883 | 21,083 → 21,129 | 36,129 → 36,185 | 147,550 → 147,777 |
 | `cps`, 1 conn, workers 1 | 266,593 → 246,603 | 85,173 → 83,186 | 48,118 → 48,129 | 167,395 → 167,433 | 514,036 → 498,073 | 35,086 → 35,096 | 89,185 → 87,198 | 355,778 → 333,800 |
+
+## 16. Echo-path mutex and waiter-registration reductions (measured on `07e170e`)
+
+This section records the L244 echo-path lock/waiter reduction on the 0.25.0 branch
+(`07e170eaa446632d9f3150dc39f1c060a310afe7`, base `3be602b21f7d10d2a78233ca5ae209bdd40fc63e`),
+measured on 2026-12-18 on the shared workstation AMD Ryzen 9 7950X3D. Workloads were two-worker
+`defuncEcho` with the client instrumented only during the client phase (1,000 rounds x 1,024 B
+per connection). Raw callgrind captures were retained as external scratch evidence
+(`/tmp/l244-base-*.cg`, `/tmp/l244-s3g-*.cg`), not committed under `bench/results/`.
+
+### 16.1 Callgrind instruction and lock-call counts
+
+| workload | base Ir | final Ir | base pthread locks | final pthread locks | base uv locks | final uv locks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async`, 1 conn, workers 2 | 80,259,517 | 56,835,261 (-29.2%) | 150,122 | 68,142 (-54.6%) | 74,846 | 41,377 (-44.7%) |
+| `cps`, 1 conn, workers 2 | 102,488,128 | 88,792,606 (-13.4%) | 135,193 | 71,173 (-47.4%) | 66,174 | 35,079 (-47.0%) |
+| `vm`, 1 conn, workers 2 | 82,032,194 | 70,047,587 (-14.6%) | 147,434 | 78,845 (-46.5%) | 75,167 | 44,349 (-41.0%) |
+| `async`, 8 conns, workers 2 | 37,594,454 | 30,658,752 (-18.4%) | 66,023 | 42,481 (-35.7%) | 42,353 | 28,842 (-31.9%) |
+
+`ctx_acquire` call counts also fell (`async` 1c `20,754 → 17,793`, `cps` 1c `17,043 → 13,026`,
+`vm` 1c `20,306 → 18,118`, `async` 8c `13,909 → 13,620`). Names reported by ICF-folded
+symbols (`ProcessWaits.register`, `OwnerToken.mint`) were checked with `objdump`; the
+deterministic instruction/lock counts are the primary evidence.
+
+### 16.2 Paired same-host throughput and limits
+
+Interleaved base/final arms on the same loaded workstation (fresh server per arm, compiled echo
+client, no timing threshold):
+
+| workload | cycles | median final/base ratio | observed range | decision |
+| --- | ---: | ---: | ---: | --- |
+| `async`, 1 conn, 5,000 x 1,024 | 7 | 0.891 | 0.279-3.642 | noisy; no throughput claim |
+| `async`, 8 conns, 2,000 x 1,024 | 7 | 1.175 | 0.861-1.476 | noisy; no throughput claim |
+| `vm`, 1 conn, 1,000 x 1,024 | 7 | 1.275 | 0.185-6.144 | noisy; no throughput claim |
+| `cps`, 1 conn, 1,000 x 1,024 | 5 | degenerate (host outliers) | 0.0010-248.0 | no throughput claim |
+
+The host was loaded and the cps paired arm contained isolated 24-28 s host-outlier cycles; the
+paired ratios do not support a timing claim. The direct echo binary sanity run was clean
+(1 conn x 5,000 x 1,024: `26,771.8 rps`; 8 conns x 2,000 x 1,024: `96,604.7 rps`), and the
+pre-existing base failures (`#247` stop-drain SD18T/SD18TN/SD24/SD11 and `#248`
+native-registration NR8-timeout/NR9/NR13/NR24-NR26) were reproduced on base and left tracked,
+not attributed to this change. S2 owner-origin await fast path was evaluated and left deferred:
+the focused evidence did not show it as the dominant remaining cost.
