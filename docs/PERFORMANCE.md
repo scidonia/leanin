@@ -3574,9 +3574,10 @@ The single-worker control uses the same command with `--workers 1` for the 1-con
 The eight `callgrind` load samples (1/5/15-minute) ranged from `13.03–17.67 / 14.07–14.89 /
 11.49–11.75`; the single-worker samples ranged from `9.02–10.36 / 12.90–13.40 / 11.30–11.42`.
 Load was high and shared, so run-to-run scheduler and event-loop work is a limit on
-instruction totals. The raw callgrind files and paired throughput streams were kept in the
-run's external scratch evidence and are not committed under `bench/results` (outside this
-change's owned paths). The "memory/refcount/GC sum" below is the self-instruction sum of the
+instruction totals. The raw callgrind files and paired throughput streams were kept as
+external scratch evidence and are not committed under `bench/results` (outside the task layer
+this change touched, `LeanIn/Task/Basic.lean`). The "memory/refcount/GC sum" below is the
+self-instruction sum of the
 eight symbols `lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`,
 `lean_alloc_small_object_core`, `lean_free_object`, `lean_dec_ref_known`, `mi_malloc` and
 `lean_alloc_object`.
@@ -3634,15 +3635,15 @@ runs completed normally; the attempt is excluded from the throughput record.
 **Keep** the task-layer allocation/refcount reductions: the `cps` await profile shows a
 7.06–7.58% reduction in the memory/refcount/GC instruction sum (7.1% in the single-worker
 control), lower total instructions, and 7.5–8.8% fewer `lean_alloc_small_object_core` calls.
-The compiled `async` shape changed only at `Item.fireWith` in this scope: its owned
-`Item.cancelled` allocations are gone, but the overall compiled-`async` memory share remains
-dominated by event-loop/scheduler allocations and by the `Runtime/Io.lean` raw-delivery path
-(`Conn.deliverOn` constructing a `Task.Item.ofAction` wrapper closure plus the `Item` record),
-which is outside this change's owned paths. Generated `amEcho` state and continuation
-allocations are also unchanged because the generated `.St`/`.step` shapes are pinned by the
-machine contracts. The shared-surface finding is recorded for follow-up after the L244 runtime
-work; no edit was made to `Runtime/Io.lean`, `Sched/Executor.lean`, `Async.lean` code generation
-or `DefuncEcho.lean`.
+The compiled `async` shape changed only at `Item.fireWith` in this scope: the
+`Item.cancelled` allocations it removes are gone, but the overall compiled-`async` memory share
+remains dominated by event-loop/scheduler allocations and by the `Runtime/Io.lean`
+raw-delivery path (`Conn.deliverOn` constructing a `Task.Item.ofAction` wrapper closure plus
+the `Item` record), outside the task layer this change touched. Generated `amEcho` state and
+continuation allocations are also unchanged because the generated `.St`/`.step` shapes are
+pinned by the machine contracts. The raw-delivery finding is deferred to the L244 work in
+`Runtime/Io.lean`; no edit was made to `Runtime/Io.lean`, `Sched/Executor.lean`, `Async.lean`
+code generation or `DefuncEcho.lean`.
 
 Throughput is reported, not asserted: host load was high, the async medians were near 1.06–1.08
 with ranges crossing 1, and the `cps` medians differed between the two invocations (0.788 and
@@ -3651,7 +3652,10 @@ percentage is claimed. Historical sections §1–§14 remain unchanged.
 
 ### 15.5 Exact invocations and raw records
 
-The callgrind script invoked from the checkout for each shape was:
+Both server binaries were built from the corresponding source trees with
+`nix develop -c lake build defuncEcho` (base `3be602b` and measured head `bfe8522`) and copied
+to the scratch paths shown in the invocations below. The callgrind script invoked from the
+checkout for each shape was:
 
 ```text
 /tmp/a243-profile2.sh async 19211 1 1000 /tmp/a243-final-base-async1.cg /tmp/a243-base-defuncEcho 2
@@ -3731,7 +3735,10 @@ is:
 | 10,000 × 6 | `cps` | 6 | head base | 46452.0 | 41281.5 | 0.889 |
 
 The complete allocation/refcount/GC function call counts (base → head) for each callgrind
-workload are:
+workload are below. Counts are Callgrind call-arc counts where the profile records a call
+arc; where Callgrind folds or omits an arc (for example through symbol folding or inlined
+allocation entry points), the count is the sum of the receiver's caller-arc entries and
+entry-execution counts, matching the printed caller tree used by `callgrind_annotate`.
 
 | workload | alloc_small | alloc_object | mark_mt | free_object | dec_ref_cold | dec_ref_known | mi_malloc | mi_free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
