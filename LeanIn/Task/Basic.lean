@@ -1447,11 +1447,13 @@ structure Waiter (α : Type) where
   /-- The continuation, run under the context of the worker that fires it. -/
   run : α → Ctx → IO Unit
 
-/-- One registered wait on a join cell: the waiter and the cancellation watch that removes it when the waiting
-computation is cancelled. -/
-private structure Entry (α : Type) where
-  waiter : Waiter α
-  watchId : Option Nat := none
+/-- **The registered waiters of a join cell**, newest first, as a private linked list: one node per
+registration carrying the waiting computation's context, its continuation and the cancellation watch that
+removes it when the computation is cancelled. The watch registration is encoded in `watchId` rather than an
+`Option`: `0` is no watch and `id + 1` is watch `id`, so registration allocates the node and no watch wrapper. -/
+private inductive Waiters (α : Type) where
+  | nil
+  | cons (ctx : Ctx) (run : α → Ctx → IO Unit) (watchId : Nat) (next : Waiters α)
 
 end Join
 
@@ -1488,7 +1490,7 @@ one-shot value cell. The mutex orders registration against the drain that delive
 value is not in it. Private — a handle exposes neither. -/
 private structure JoinImpl (α : Type) where
   /-- The waiters registered before the value arrived. -/
-  waiters : Std.Mutex (List (Join.Entry α))
+  waiters : Std.Mutex (Join.Waiters α)
   /-- The one published value, empty until the resolution that fills it. -/
   value : JoinValueCell α
 
@@ -1526,7 +1528,7 @@ private def Join.ofImpl {α : Type} (j : JoinImpl α) : Join α := (joinSpec α)
 private def Join.toImpl {α : Type} (j : Join α) : JoinImpl α := (joinSpec α).toImpl j
 
 /-- The waiter list and its lock, for this file's own operations only. -/
-private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (List (Join.Entry α)) :=
+private def Join.waiters {α : Type} (j : Join α) : Std.Mutex (Join.Waiters α) :=
   (Join.toImpl j).waiters
 
 /-- The one-shot value cell, for this file's own operations only. -/
@@ -1535,7 +1537,7 @@ private def Join.valueCell {α : Type} (j : Join α) : JoinValueCell α := (Join
 /-- **An empty cell**: a mutex with no waiters, and a value cell with nothing published.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.new : IO (Join α) := do
-  let waiters ← Std.Mutex.new ([] : List (Join.Entry α))
+  let waiters ← Std.Mutex.new (Join.Waiters.nil : Join.Waiters α)
   let value : JoinValueCell α ← joinValueCellNew
   return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
@@ -1547,7 +1549,7 @@ def Join.resolved (v : α) : IO (Join α) := do
   let value : JoinValueCell α ← joinValueCellNew
   unless ← joinValuePublish value v do
     throw (IO.userError "Join.resolved: a fresh value cell already held a value")
-  let waiters ← Std.Mutex.new ([] : List (Join.Entry α))
+  let waiters ← Std.Mutex.new (Join.Waiters.nil : Join.Waiters α)
   return Join.ofImpl (⟨waiters, value⟩ : JoinImpl α)
 
 /-- **Deliver one waiter as an item on `push`.**
@@ -1555,31 +1557,56 @@ def Join.resolved (v : α) : IO (Join α) := do
 `push` is the *resolving* step's own route — its own queue when the resolver is a carrier, the shared list when
 it is a thread that owns no queue — so the push is owner-made. What is enqueued is the waiter's continuation,
 with its context re-bound at the firing index: the route comes from the firer and the token from the waiter. -/
-private def Join.deliver (push : Item → BaseIO Unit) (w : Join.Waiter α) (v : α) : BaseIO Unit :=
-  push (Item.ofDeferred w.ctx (fun ctx => w.run v ctx))
+private def Join.deliver {α : Type} (push : Item → BaseIO Unit) (ctx : Ctx)
+    (run : α → Ctx → IO Unit) (v : α) : BaseIO Unit :=
+  push { cancel := some ctx.cancel, act := fun i => run v (ctx.rebind i) }
 
 /-- Take the registered waiters, leaving the cell's list empty. The drain runs once, after the value is
 published, and no later registration can add to it: a waiter that arrives afterwards finds the value. -/
-private def Join.takeWaiters {α : Type} (j : Join α) : IO (List (Join.Entry α)) :=
+private def Join.takeWaiters {α : Type} (j : Join α) : IO (Join.Waiters α) :=
   j.waiters.atomically do
     let ws ← get
-    set ([] : List (Join.Entry α))
+    set (Join.Waiters.nil : Join.Waiters α)
     return ws
 
+/-- Keep the waiters whose token is not `tokenId`, preserving their order. -/
+private def Join.removeToken {α : Type} (tokenId : Nat) : Join.Waiters α → Join.Waiters α
+  | .nil => .nil
+  | .cons ctx run watchId next =>
+      if Cancel.id ctx.cancel == tokenId then
+        Join.removeToken tokenId next
+      else
+        .cons ctx run watchId (Join.removeToken tokenId next)
+
+/-- Count the registered waiters, one per node. -/
+private def Join.countWaiters {α : Type} : Join.Waiters α → Nat → Nat
+  | .nil, acc => acc
+  | .cons _ _ _ next, acc => Join.countWaiters next (acc + 1)
+
 /-- Unwatch every taken waiter's cancellation registration before delivering it, so a delivered waiter no
-longer holds a cancellation wait. -/
-private def Join.retireEntries {α : Type} (ws : List (Join.Entry α)) : IO Unit :=
-  for e in ws do
-    match e.watchId with
-    | some id => Cancel.unwatch e.waiter.ctx.cancel id
-    | none    => pure ()
+longer holds a cancellation wait. Newest registration first, the order the taken list holds. -/
+private def Join.retireEntries {α : Type} : Join.Waiters α → IO Unit
+  | .nil => pure ()
+  | .cons ctx _ watchId next => do
+      if watchId != 0 then
+        Cancel.unwatch ctx.cancel (watchId - 1)
+      Join.retireEntries next
+
+/-- Deliver the taken waiters in the order the list holds: newest registration first. -/
+private def Join.deliverWaiters {α : Type} (push : Item → BaseIO Unit) (v : α) :
+    Join.Waiters α → BaseIO Unit
+  | .nil => pure ()
+  | .cons ctx run _ next => do
+      Join.deliver push ctx run v
+      Join.deliverWaiters push v next
 
 /-- **Resolve**, publishing the value and delivering whoever was waiting as an item on `push`.
 
 The value is published first, through the cell's release compare-exchange: from that point a reader of `value?`
 sees it without taking this cell's lock, and a waiter that arrives afterwards is run by `onReady` instead of
-registering. Only then does the waiter list come out, under the one lock registration shares, and the waiters
-are delivered outside it. A delivery inside would mean enqueuing — which takes the executor's lock, or borrows
+registering. Only then does the waiter list come out, under the one lock registration shares; every taken
+waiter's cancellation watch is retired first, and the waiters are delivered outside the lock in the order the
+list holds. A delivery inside would mean enqueuing — which takes the executor's lock, or borrows
 a worker's own queue — while holding this one, and two locks in one path is how a runtime acquires a lock order
 nobody chose.
 
@@ -1592,7 +1619,7 @@ def Join.resolve (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO Unit 
     throw (IO.userError "Join.resolve: a task was resolved twice")
   let ws ← j.takeWaiters
   Join.retireEntries ws
-  for e in ws do Join.deliver push e.waiter v
+  Join.deliverWaiters push v ws
 
 /-- **Resolve unless it is already resolved**, reporting whether this call won: the first writer wins and a later
 one is *ignored* rather than a defect.
@@ -1612,7 +1639,7 @@ def Join.resolveFirst? (j : Join α) (push : Item → BaseIO Unit) (v : α) : IO
   if ← joinValuePublish cell v then
     let ws ← j.takeWaiters
     Join.retireEntries ws
-    for e in ws do Join.deliver push e.waiter v
+    Join.deliverWaiters push v ws
     return true
   else
     return false
@@ -1632,25 +1659,25 @@ finds the value itself.
 
 **Registration prepends, and that is deliberate.** Every waiter of a cell is delivered the same value, and the
 order their continuations are pushed in is read by no clause — a `JoinSet` promises no order, which is the same
-property that lets `Registry.add` cons. Prepending allocates one cons and copies no spine, where appending
-allocated that cons *and* a fresh one-element list and walked the list already there.
+property that lets `Registry.add` cons. Prepending allocates one waiter node and copies no spine, where appending
+allocated that node *and* a fresh one-element list and walked the list already there.
 **Awaitability:** task-op — task-layer IO/BaseIO operation; not machine-awaitable. -/
 def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Unit := do
   let cell := j.valueCell
-  -- Fast path: a value already published needs no watch and no waiter entry.
+  -- Fast path: a value already published needs no watch and no waiter node.
   match ← joinValueAcquire cell with
   | some v => k v ctx
   | none   =>
-      -- Register the cancellation wait before inserting the entry, so a cancellation that lands after insertion
-      -- drains this entry; a cancellation observed during registration runs the removal itself and no waiter is
-      -- inserted. Cancellation is per token, so the action removes every entry on this Join whose waiter carries
+      -- Register the cancellation wait before inserting the waiter, so a cancellation that lands after insertion
+      -- drains this waiter; a cancellation observed during registration runs the removal itself and no waiter is
+      -- inserted. Cancellation is per token, so the action removes every waiter on this Join whose context carries
       -- the token identity — the watch id is not available to the action when it runs during registration.
       let token := ctx.cancel
       let tokenId := Cancel.id token
       let remove : IO Unit := do
         j.waiters.atomically do
           let ws ← get
-          set (ws.filter fun e => Cancel.id e.waiter.ctx.cancel != tokenId)
+          set (Join.removeToken tokenId ws)
       match ← Cancel.watch token remove with
       | none => pure ()
       | some id =>
@@ -1662,7 +1689,7 @@ def Join.onReady (j : Join α) (ctx : Ctx) (k : α → Ctx → IO Unit) : IO Uni
                   return (some none)
                 else
                   let ws ← get
-                  set ({ waiter := { ctx := ctx, run := k }, watchId := some id } :: ws)
+                  set (Join.Waiters.cons ctx k (id + 1) ws)
                   return none
           match outcome with
           | some (some v) =>
@@ -1858,7 +1885,7 @@ def Join.value? (j : Join α) : IO (Option α) := do
 length under its existing mutex and changes no resolution, delivery or cancellation behavior.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def Join.waiterCount {α : Type} (j : Join α) : IO Nat :=
-  j.waiters.atomically do return (← get).length
+  j.waiters.atomically do return (Join.countWaiters (← get) 0)
 
 /-- **Await.** If the value is already there, `k` is called now and the step does not yield: awaiting a
 finished handle is an acquire load of the published value, with no lock and no scheduling round, which is what
