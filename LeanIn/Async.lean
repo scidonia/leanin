@@ -291,6 +291,10 @@ owner-lane context and commits the caller's continuation onto the connection own
 machines run under an ownerless context with empty `Local`, `ownerWake := none`, `executorToken := none`, and
 routes that wrap every item pushed through `resume`, `routeAt` and `resumeShared` with the awaited-item guard;
 direct callers of this function use `Ctx.unbound` with the source push and keep raw-throw propagation.
+A non-pinned compiled machine's awaited computation runs under that ownerless operation context, so the
+task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`, `Task.Async.worker?`) answer `none`
+there; a `PinnedConn`-carried pinned body lowers through `(PinnedConn.route c).awaitOp` with the bound
+connection owner-lane context and observes that lane.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     (op : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
@@ -316,7 +320,14 @@ unchanged, and a throw from `resume` itself is rethrown to the caller rather tha
 Explicit limits remain outside this guard: a raw throw raised inline inside a callback invoked by an item whose
 route or token belongs to another context and which was not pushed through these awaited context routes; direct
 public `LeanIn.Async.awaitOp`; the pinned `PinnedConnRoute.awaitOp`; and hand-written `Task.Async.spawn`,
-`Async.finallyWith` and `Process.withSpawn` bodies. -/
+`Async.finallyWith` and `Process.withSpawn` bodies.
+
+**Operation-context observation.** A non-pinned compiled machine's awaited computation runs under an
+ownerless operation context (`Ctx.unbound` derived: empty `Local`, no owner wake, no executor token and no
+recorded worker), so the task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`,
+`Task.Async.worker?`) answer `none` when awaited through this instance. A `PinnedConn`-carried pinned body
+does not use this instance: its op-route awaits lower through `(PinnedConn.route c).awaitOp` with the bound
+connection owner-lane context and observe that lane. -/
 instance {α : Type} :
     Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
   await := fun push op resume fail => do

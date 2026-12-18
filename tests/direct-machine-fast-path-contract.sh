@@ -6254,13 +6254,13 @@ EOF
   if_sha="$(sha256sum "$d6/interface.table" | awk '{print $1}')"
   if_headings="$(grep -c '^#### ' "$d6/interface.table" || true)"
   if_rows="$(grep -c '^| ' "$d6/interface.table" || true)"
-  [ "$if_sha" = '0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf' ] ||
+  [ "$if_sha" = '51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4' ] ||
     then_failed "DM6 interface awaitability table Then: class/row region changed" \
-      "sha256=$if_sha" "expected_sha256=0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf"
+      "sha256=$if_sha" "expected_sha256=51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4"
   [ "$if_headings" -eq 10 ] ||
     then_failed "DM6 interface awaitability table Then: expected 10 class headings, got $if_headings"
-  [ "$if_rows" -eq 578 ] ||
-    then_failed "DM6 interface awaitability table Then: expected 578 table lines, got $if_rows"
+  [ "$if_rows" -eq 580 ] ||
+    then_failed "DM6 interface awaitability table Then: expected 580 table lines, got $if_rows"
   for needle in '#### machine-op' '#### machine-direct' '#### cps-only' '#### io'; do
     grep -Fxq -- "$needle" "$d6/interface.table" ||
       then_failed "DM6 interface awaitability table Then: required class heading is absent" "heading=[$needle]"

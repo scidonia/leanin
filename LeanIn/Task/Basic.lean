@@ -1788,6 +1788,25 @@ lookup, and no signature between the reader and its caller gains a parameter.
 **Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def Async.«local» : Async Local := ⟨fun k ctx => k ctx.«local» ctx⟩
 
+/-- **Read the current owner lane.** A step-local read of `Ctx.currentOwnerLane?` on the `Ctx` passed to the
+running step, never at computation construction time: it returns the opaque executor token and the normalized
+worker index exactly when the step's context carries an owner state naming the executor that minted the token,
+and otherwise `none`. This is an observation, not a capability or a proof: the returned token is read-only
+identity data for owner-lane decisions, not authority, and reading it grants no right to act on the lane.
+It answers `none` for `Ctx.unbound`, for a synthetic context with no recorded identity, and for an identity
+naming another executor.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def Async.currentOwnerLane? : Async (Option (Sched.Executor.OwnerToken × Nat)) :=
+  ⟨fun k ctx => k (Ctx.currentOwnerLane? ctx) ctx⟩
+
+/-- **Read the firing worker's scheduling metadata.** A step-local read of `Ctx.worker?` on the `Ctx` passed to
+the running step, never at computation construction time: it returns the worker index when the context records
+one, and `none` for `Ctx.unbound` or a synthetic context with no recorded worker metadata. This is an
+observation, not a capability or a proof: `worker?` is writable scheduling metadata and must never be used for
+ownership, authorization or owner-lane decisions; `currentOwnerLane?` is the read-only identity reading.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def Async.worker? : Async (Option Nat) := ⟨fun k ctx => k (Ctx.worker? ctx) ctx⟩
+
 /-- **The local route of the step being run**, for a step that has to deliver: a resolution (`Join.resolve`,
 `Task.cancel`) and a sync release or probe that hands a wake to a parked waiter all take the *delivering* step's
 own route, and this is where a step running inside a computation gets it. The route is read here, at the step

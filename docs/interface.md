@@ -549,6 +549,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.Spawn.spawnCallerLaneOn` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Runtime.spawnShared` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Async.await` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Async.currentOwnerLane?` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.finally` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.finallyWith` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. Optional ordinary-completion finalizer-failure sink delivers `f bodyValue error` into an `Except IO.Error` result value (spawned bracket-task settlement); `none` rethrows; cancellation keeps the cleanup-result channel. |
 | `LeanIn.Task.Async.local` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
@@ -558,6 +559,7 @@ classifier and has no declaration.
 | `LeanIn.Task.Async.spawn` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.spawnRoot` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Async.withLocal` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
+| `LeanIn.Task.Async.worker?` | task-op | await via Machine.awaitOp push; monadic via Task.Async.await. |
 | `LeanIn.Task.Cancel.cancel` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.freshCleanup` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
 | `LeanIn.Task.Cancel.isSet` | task-op | task-layer IO/BaseIO operation; not machine-awaitable. |
@@ -992,6 +994,8 @@ remain possible. This is design documentation for the existing lower layer and a
 native implementation, not a new public API route or a change to the awaitability and refusal
 tables above; scheduler policy, cancellation claims, typed outcomes, route selection and
 lifecycle stay in Lean (D38).
+
+**Worker and owner-lane observations.** Both declarations are task-op observations: `LeanIn.Task.Async.currentOwnerLane? : Task.Async (Option (Sched.Executor.OwnerToken × Nat))` and `LeanIn.Task.Async.worker? : Task.Async (Option Nat)`. Each is a step-local read at the step that runs, never at construction time; it is an observation, not a capability. `currentOwnerLane?` answers `none` on `Ctx.unbound`, a synthetic context with no recorded identity, and an identity naming another executor; `worker?` answers `none` on `Ctx.unbound` and a synthetic context with no recorded worker metadata (`workerKnown = false`), and returns `some c.worker` whenever `workerKnown = true`, so a metadata-only synthetic context reports metadata while owner-lane identity is `none`. `worker?` is writable scheduling metadata and must never be used for ownership or authorization; `currentOwnerLane?` is read-only identity. A non-pinned compiled machine runs under the ownerless operation context and answers `none`, while a `PinnedConn`-carried pinned body observes the bound owner-lane context and connection owner lane. Existing owner-lane and pinned-connection authorization rules are unchanged.
 
 ______________________________________________________________________
 

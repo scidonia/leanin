@@ -89,7 +89,10 @@ class Awaitable (ρ : Type) (op : Type) (α : outParam Type) where
   values, transport aborts and cancellation resume unchanged. A raw throw raised inline inside a callback invoked
   by an item whose route or token belongs to another context and was not pushed through those awaited context
   routes remains outside the guard, as does a raw throw from the direct public `LeanIn.Async.awaitOp` or a
-  hand-written `Task.Async.spawn`/`Async.finallyWith` body. -/
+  hand-written `Task.Async.spawn`/`Async.finallyWith` body. The LeanIn instance executes a non-pinned
+  compiled machine's awaited computation under an ownerless operation context, so the task-op worker and
+  owner-lane observations answer `none` there; a `PinnedConn`-carried pinned body lowers through the bound
+  connection route and observes that owner lane. -/
   await : ρ → op → (α → IO Unit) → (IO.Error → IO Unit) → IO Unit
 
 /-- **The backend-neutral awaiting form.** A compiled body writes
@@ -101,6 +104,10 @@ receives the computation's own result type unchanged — an `EAsync`'s `Except` 
 pushed through the awaited context routes; the LeanIn instance sets the await context token and delivers `fail`
 once for such a throw, leaving raw throws from items outside those routes, the direct public await form, the
 pinned route helper and hand-written `Task.Async.spawn`/`Async.finallyWith` bodies outside its guard.
+Under the LeanIn instance a non-pinned compiled machine's awaited computation runs under an ownerless
+operation context, so the task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`,
+`Task.Async.worker?`) answer `none` there; a `PinnedConn`-carried pinned body lowers through
+`(PinnedConn.route c).awaitOp` with the bound connection owner-lane context and observes that lane.
 **Awaitability:** machine-direct — recognized by the async classifier; await directly in async def; monadic code bridges to the plain verb. -/
 def awaitOp {ρ op α : Type} [Awaitable ρ op α] (push : ρ) (op : op) (resume : α → IO Unit)
     (fail : IO.Error → IO Unit) : IO Unit :=
