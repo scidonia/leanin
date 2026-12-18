@@ -83,6 +83,41 @@ remain out of this line until a concrete need or prerequisite lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "L244 netuv.c ctx_release lock-free unsealed path falsifies tests/lifetime-model-contract.md:51; authorize the contract-page source-anchor correction",
+      "changes": [
+        {
+          "item": "L244",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/stop-drain-contract.sh",
+            "tests/pinned-conn-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Task/Sync.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "c/netuv.c",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/stop-drain-contract.sh",
+            "tests/pinned-conn-contract.sh",
+            "tests/lifetime-model-contract.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.25",
@@ -131,7 +166,8 @@ remain out of this line until a concrete need or prerequisite lands.
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
         "tests/stop-drain-contract.sh",
-        "tests/pinned-conn-contract.sh"
+        "tests/pinned-conn-contract.sh",
+        "tests/lifetime-model-contract.md"
       ],
       "overlap": "advisory",
       "order": 2,
