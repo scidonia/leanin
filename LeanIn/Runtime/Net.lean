@@ -3939,6 +3939,340 @@ private def pinnedForeignPush (e : Executor cap) (worker : Nat) : Task.Item → 
     | .accepted => pure ()
     | .refused  => pure ()
 
+/-- **The internal outcome a started pinned body task publishes.** It separates the body's own value/error
+result from a cancellation request, so the one settlement watcher can map both onto the public settlement
+vocabulary exactly once. Private: only this file's start flow constructs or observes one. -/
+private inductive PinnedEntryBodyOutcome (α : Type) where
+  /-- The body task settled normally: its `Except` value is the body result. -/
+  | body (result : Except IO.Error α)
+  /-- The body task was cancelled with the caller's reason. -/
+  | cancelled (reason : IO.Error)
+
+/-- **Why a public pinned-lane entry refused to start.** A pure typed refusal, so a caller branches on the
+constructor rather than matching error strings: `.noIdentity` when the calling step has no current owner-lane
+identity, `.wrongExecutor` when the current identity names another executor than the supplied one,
+`.unregisteredThread` when the calling thread is not registered as a lane of the supplied executor, and
+`.stoppedLane` when the supplied executor is stopping or refuses admission. -/
+inductive PinnedEntryRefusal where
+  /-- The calling step has no current owner-lane identity (for example an ownerless compiled context). -/
+  | noIdentity
+  /-- The calling step's current identity names a different executor than the supplied one. -/
+  | wrongExecutor
+  /-- The calling thread is not registered as a lane of the supplied executor. -/
+  | unregisteredThread
+  /-- The target executor is stopping, closed admission, or the target lane refused the start. -/
+  | stoppedLane
+deriving Inhabited, BEq, Repr
+
+/-- **The one-shot settlement of a started pinned entry.** `.completed` carries the body's returned value,
+`.failed` carries a body-returned failure or a raw body step throw, `.cancelled` carries an admitted
+cancellation reason only after the cancellation cleanup reached terminal, and `.laneStopped` means the target
+executor's stop took the entry's stop registration. -/
+inductive PinnedEntrySettlement (α : Type) where
+  /-- The body returned `.ok value`. -/
+  | completed (value : α)
+  /-- The body returned `.error cause` or a body step threw `cause`. -/
+  | failed (cause : IO.Error)
+  /-- An admitted cancellation settled the body with `reason` after its cleanup finished. -/
+  | cancelled (reason : IO.Error)
+  /-- The target executor stopped and took the entry's stop registration. -/
+  | laneStopped
+
+/-- **The answer to a pinned entry cancellation request.** `.requested` means the request was admitted to the
+target owner lane, not that it settled; `.alreadyDone` means the body token or a settlement cell already had a
+value; and `.stopped` means the target route was not live or the target lane refused the request. -/
+inductive PinnedEntryCancel where
+  /-- The cancellation request was admitted to the target owner lane. -/
+  | requested
+  /-- The entry was already cancelled or settled, so no request was enqueued. -/
+  | alreadyDone
+  /-- The target route was unavailable or refused the request. -/
+  | stopped
+deriving Inhabited, BEq, Repr
+
+/-- The representation of a started pinned entry: its one-shot settlement cell, the body task handle, the
+captured typed foreign admission push for its target lane, the route-live check, and the shared delivery route.
+Private: no public operation projects any field. -/
+private structure PinnedEntryImpl (α : Type) where
+  /-- The entry's one-shot settlement cell, observed by every awaiter. -/
+  entryCell : Task.Join (PinnedEntrySettlement α)
+  /-- The body task handle: its cell receives the internal body outcome and its token is the body's own
+  cancellation token. -/
+  bodyHandle : Task.Task (PinnedEntryBodyOutcome α)
+  /-- The captured typed admission push for the target owner lane, reporting whether a cancellation request was
+  enqueued rather than discarded. -/
+  admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission
+  /-- Whether the captured target route is still live, read before a cancellation request is enqueued. -/
+  routeLive : IO Bool
+  /-- The executor's shared delivery route, used to resolve the settlement cell and deliver its waiters. -/
+  sharedPush : Task.Item → BaseIO Unit
+
+namespace PinnedEntry
+
+/-- The operations behind a pinned entry handle, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the settlement cell, body handle, admission push or route behind one. -/
+private structure Spec (α : Type) where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap an implementation a constructor produced. -/
+  ofImpl : PinnedEntryImpl α → ty
+  /-- Unwrap a value for an operation inside this file. -/
+  toImpl : ty → PinnedEntryImpl α
+
+private def specImpl (α : Type) : Spec α where
+  ty := PinnedEntryImpl α
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (α : Type) : Spec α := specImpl α
+
+end PinnedEntry
+
+/-- **A handle on a pinned computation started on a worker's pinned lane.** Its representation — the
+settlement cell, body handle, captured target admission push, route-live check and shared delivery route — is
+the private spec's, so a caller can hold one and await or cancel it, and no public operation unwraps it. It is
+produced only by `Pinned.start`/`Pinned.startOn` once their lane verification and admission accept a start. -/
+def PinnedEntry (α : Type) : Type := (PinnedEntry.spec α).ty
+
+namespace PinnedEntry
+
+/-- Build a handle from its private implementation. Private: only the start flow constructs one. -/
+private def ofImpl {α : Type} (impl : PinnedEntryImpl α) : PinnedEntry α :=
+  (PinnedEntry.spec α).ofImpl impl
+
+/-- The handle's private representation, for this file's operations. -/
+private def toImpl {α : Type} (h : PinnedEntry α) : PinnedEntryImpl α :=
+  (PinnedEntry.spec α).toImpl h
+
+/-- **Await this entry's one-shot settlement from any unpinned worker.** Multiple awaits observe the same
+settlement; a caller-cancelled await removes only its own join waiter and does not cancel or move the body. The
+unpinned caller may resume on any carrier through the shared delivery route.
+**Awaitability:** task-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def await {α : Type} (h : PinnedEntry α) : Task.Async (PinnedEntrySettlement α) :=
+  ⟨fun k ctx => Task.Join.onReady (PinnedEntry.toImpl h).entryCell ctx k⟩
+
+/-- **Await this entry's settlement inside a Shared computation.** A thin `Shared.ofAsync` wrapper over
+`PinnedEntry.await`; it adds no behavior of its own and may resume on any carrier.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
+def awaitShared {α : Type} (h : PinnedEntry α) : Shared (PinnedEntrySettlement α) :=
+  Shared.ofAsync (PinnedEntry.await h)
+
+/-- **Request cancellation of this entry on its target owner lane.** A live route with an already-cancelled
+body token or an already-settled body/entry cell answers `.alreadyDone` without enqueueing; otherwise the
+request is pushed through the handle's captured typed admission push and answers `.requested` when admitted or
+`.stopped` when the route is not live or admission refused. Admission is a request, not a settlement: the
+target-lane item re-checks the body token and both settlement cells before calling `Task.Task.cancel`, whose
+cancellation publication reaches the entry only through the single stop-registration commit. A caller that
+cancels an await or drops the handle does not cancel the body; this operation is the explicit cancellation
+request.
+**Awaitability:** io — synchronous IO action; not machine-awaitable. -/
+def cancel {α : Type} (h : PinnedEntry α) (reason : IO.Error) : IO PinnedEntryCancel := do
+  let impl := PinnedEntry.toImpl h
+  if ← impl.routeLive then
+    if ← impl.bodyHandle.token.isSet then
+      pure .alreadyDone
+    else
+      match ← impl.bodyHandle.cell.value? with
+      | some _ => pure .alreadyDone
+      | none =>
+          match ← impl.entryCell.value? with
+          | some _ => pure .alreadyDone
+          | none =>
+              let cancelAction : Task.Item :=
+                Task.Item.ofAction (do
+                  -- The request runs on the target owner lane; re-check before cancelling so a body or
+                  -- settlement that won in the meantime is not perturbed and the cancellation token is set
+                  -- at most once.
+                  if ← impl.bodyHandle.token.isSet then
+                    pure ()
+                  else
+                    match ← impl.bodyHandle.cell.value? with
+                    | some _ => pure ()
+                    | none =>
+                        match ← impl.entryCell.value? with
+                        | some _ => pure ()
+                        | none =>
+                            Task.Task.cancel impl.bodyHandle impl.sharedPush (.cancelled reason))
+              match ← impl.admissionPush cancelAction with
+              | .accepted => pure .requested
+              | .refused => pure .stopped
+  else
+    pure .stopped
+
+/-- **Request cancellation of this entry inside a Shared computation.** A thin `Shared.ofAsync` wrapper over
+`PinnedEntry.cancel`; it adds no behavior of its own.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
+def cancelShared {α : Type} (h : PinnedEntry α) (reason : IO.Error) : Shared PinnedEntryCancel :=
+  Shared.ofAsync (Task.Async.ofIO (PinnedEntry.cancel h reason))
+
+end PinnedEntry
+
+namespace Pinned
+
+/-- Run one `IO` action inside the entry's typed-refusal EAsync channel. The action's own failures remain raw
+step failures rather than being mapped onto a refusal constructor the vocabulary does not have. -/
+private def pinnedEntryIO {α : Type} (act : IO α) :
+    Task.EAsync PinnedEntryRefusal α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Run one `BaseIO` action inside the entry's typed-refusal EAsync channel. -/
+private def pinnedEntryBase {α : Type} (act : BaseIO α) :
+    Task.EAsync PinnedEntryRefusal α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO (liftM act : IO α))
+
+/-- The shared start flow behind `Pinned.start` and `Pinned.startOn`. Verifies the calling step's owner-lane
+identity against the supplied executor, the calling thread's lane registration, and the executor's liveness;
+resolves the target worker (the caller's own lane or the normalized explicit worker); installs a stop
+registration and a single settlement watcher on the body task cell; builds the body context at fire time from
+the executor's real routes and identity with only the caller's ambient `Local`; and pushes the body item onto
+the target pinned lane. A refused push retires the stop registration with no handle returned. -/
+private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Option Nat)
+    (body : Pinned α) : Task.EAsync PinnedEntryRefusal (PinnedEntry α) := do
+  let callerLocal ← Task.EAsync.ofAsync Task.Async.«local»
+  let lane? ← Task.EAsync.ofAsync stepOwnerLane?
+  let token := Sched.Executor.ownerToken e
+  let callerWorker ←
+    match lane? with
+    | none => throw .noIdentity
+    | some (laneToken, laneWorker) =>
+        if Sched.Executor.OwnerToken.same laneToken token then pure laneWorker
+        else throw .wrongExecutor
+  let capCaller := e.ownerStop (e.workerId callerWorker)
+  match ← pinnedEntryBase (Sched.Executor.OwnerStop.firesOnRegisteredLane? capCaller) with
+  | some true => pure ()
+  | _ => throw .unregisteredThread
+  let target :=
+    match requestedWorker? with
+    | some worker => (e.workerId worker).index
+    | none => callerWorker
+  let capTarget := e.ownerStop (e.workerId target)
+  if ← pinnedEntryIO e.isStopping then
+    throw .stoppedLane
+  else
+    pure ()
+  let entryCell ← pinnedEntryIO (Task.Join.new : IO (Task.Join (PinnedEntrySettlement α)))
+  let bodyCell ← pinnedEntryIO
+    (Task.Join.new : IO (Task.Join (PinnedEntryBodyOutcome α)))
+  let bodyRef ← pinnedEntryIO
+    (IO.mkRef (none : Option (Task.Task (PinnedEntryBodyOutcome α))))
+  let onRawThrow : IO.Error → IO Unit := fun err => do
+    match ← bodyRef.get with
+    | some h => Task.settleCompleted h (sharedPush e) (.body (.error err))
+    | none => pure ()
+  let bodyToken ← pinnedEntryIO (Task.Cancel.freshCleanup onRawThrow)
+  let bodyHandle : Task.Task (PinnedEntryBodyOutcome α) := ⟨bodyCell, bodyToken⟩
+  pinnedEntryIO (bodyRef.set (some bodyHandle))
+  let watcherToken ← pinnedEntryIO Task.Cancel.new
+  let routeLive : IO Bool := do return !(← e.isStopping)
+  let env : PinnedEnv :=
+    { owner := target
+      executorToken := token
+      cleanupPush := pinnedForeignPush e target
+      ownerPush := pinnedOwnerPush e target
+      admissionPush := pinnedForeignAdmissionPush e target
+      pinnedPush := pinnedForeignAdmissionPush e
+      routeLive := routeLive
+      onStopItem := Sched.Executor.OwnerStop.register capTarget
+      commitStop := Sched.Executor.OwnerStop.commit capTarget
+      commitStopOwner := Sched.Executor.OwnerStop.commitOwner capTarget
+      cancelStop := fun id => Sched.Executor.OwnerStop.cancel capTarget id }
+  let closedItem : Task.Item :=
+    Task.Item.ofAction (do
+      let _ ← Task.Join.resolveFirst? entryCell (sharedPush e)
+        (.laneStopped : PinnedEntrySettlement α)
+      pure ())
+  let stopId ←
+    match ← pinnedEntryBase (Sched.Executor.OwnerStop.register capTarget closedItem) with
+    | some id => pure id
+    | none => throw .stoppedLane
+  let bodyItem : Task.Item :=
+    Task.Item.ofIndexed (some bodyToken) (fun i => do
+      let bodyCtx : Task.Ctx :=
+        Task.Ctx.at bodyToken
+          (fun n it => (e.route n).enqueue it)
+          (sharedPush e)
+          (fun n it => Sched.Executor.tryPushPinnedRaw e n (Task.Item.sendable it).val)
+          (Sched.Executor.ownerToken e)
+          callerLocal
+          i
+          (some fun it => Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val)
+          (some capTarget)
+          (ownerIdentities e)
+      (Pinned.run body env).step
+        (fun r _ => Task.settleCompleted bodyHandle (sharedPush e) (.body r))
+        bodyCtx)
+  -- Exactly one settlement watcher observes the body task cell. Whichever body outcome wins, the watcher maps
+  -- it onto the public settlement and commits it through the one stop registration; a refused commit means
+  -- the target executor's stop section already owns the settlement and queued the closed item.
+  let watcherCtx : Task.Ctx := Task.Ctx.unbound watcherToken (sharedPush e)
+  pinnedEntryIO
+    (Task.Join.onReady bodyCell watcherCtx fun outcome _ => do
+      let settlement : PinnedEntrySettlement α :=
+        match outcome with
+        | .body (.ok v) => .completed v
+        | .body (.error err) => .failed err
+        | .cancelled reason => .cancelled reason
+      let resultItem : Task.Item :=
+        Task.Item.ofAction (do
+          let _ ← Task.Join.resolveFirst? entryCell (sharedPush e) settlement
+          pure ())
+      match ← env.commitStop stopId resultItem with
+      | .accepted => pure ()
+      | .refused => pure ())
+  match ← pinnedEntryBase (e.tryPushPinnedRaw target (Task.Item.sendable bodyItem).val) with
+  | .refused =>
+      pinnedEntryIO (capTarget.cancel stopId)
+      throw .stoppedLane
+  | .accepted =>
+      pure (PinnedEntry.ofImpl
+        { entryCell := entryCell
+          bodyHandle := bodyHandle
+          admissionPush := pinnedForeignAdmissionPush e target
+          routeLive := routeLive
+          sharedPush := sharedPush e })
+
+/-- **Start a pinned computation on the current firing worker's pinned lane of `e`.** The calling step must
+carry a current owner-lane identity naming `e`'s executor (absent identity and another executor's lane refuse
+as `.noIdentity` and `.wrongExecutor`), the calling thread must be registered as that executor's lane
+(`.unregisteredThread` otherwise), and `e` must not be stopping (`.stoppedLane`). The body runs under an
+owner-lane `PinnedEnv` whose context is built at fire time from `e`'s real routes and identity, carrying only
+the caller's ambient `Local`; the body keeps its owner lane and its `Pinned` operations work normally. A refused
+start enqueues no body and returns no handle. No connection or dial is performed. The returned handle can be
+awaited from any unpinned worker and cancelled only through its explicit cancellation request.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def start {α : Type} (e : Executor cap) (body : Pinned α) :
+    Task.EAsync PinnedEntryRefusal (PinnedEntry α) :=
+  startOnCore e none body
+
+/-- **Start a pinned computation on an explicitly selected worker's pinned lane of `e`.** Worker verification
+and liveness checks are those of `Pinned.start`; the explicit worker index is normalized by the executor's
+carrier count (`Executor.workerId`), so an out-of-range index aliases the lane it resolves to. The body runs
+under that target worker's owner-lane `PinnedEnv` and its context is built at fire time from `e`'s real routes
+and identity, carrying only the caller's ambient `Local`. A refused start enqueues no body and returns no
+handle; no connection or dial is performed.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def startOn {α : Type} (e : Executor cap) (worker : Nat) (body : Pinned α) :
+    Task.EAsync PinnedEntryRefusal (PinnedEntry α) :=
+  startOnCore e (some worker) body
+
+/-- **Start a pinned computation on the current worker's pinned lane inside a Shared computation.** A thin
+`Shared.ofAsync` wrapper over `Pinned.start`; its result keeps the four typed refusals as the returned
+`Except` error arm and adds no behavior of its own. No connection is opened.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
+def startShared {α : Type} (e : Executor cap) (body : Pinned α) :
+    Shared (Except PinnedEntryRefusal (PinnedEntry α)) :=
+  Shared.ofAsync (Pinned.start e body)
+
+/-- **Start a pinned computation on the explicitly selected worker's pinned lane inside a Shared
+computation.** A thin `Shared.ofAsync` wrapper over `Pinned.startOn`; its result keeps the four typed refusals
+as the returned `Except` error arm and adds no behavior of its own. No connection is opened.
+**Awaitability:** shared — Shared monad; not machine-awaitable (no Awaitable instance). -/
+def startOnShared {α : Type} (e : Executor cap) (worker : Nat) (body : Pinned α) :
+    Shared (Except PinnedEntryRefusal (PinnedEntry α)) :=
+  Shared.ofAsync (Pinned.startOn e worker body)
+
+end Pinned
+
 /-- **Run `a` with the local route replaced for its own first step**, restoring the caller's route for the
 continuation. A spawn reads `ctx.resume` to enqueue the child, so the override wraps the *spawn computation*,
 not the child: wrapping the child would be too late. -/
