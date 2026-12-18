@@ -7,6 +7,10 @@ caller-supplied `Task.Async` operation it awaits through `LeanIn.Async.awaitOp` 
 `Task.select` or `Runtime.Leaf.race` returns, leaving no unsettled child handle. Normal completion, typed
 failure, transport abort and cancellation keep their existing behavior.
 
+A separate pure-text scenario, `CIG4`, checks the documentation of the guard's scope and limits across the
+owned reader-facing files and pins the interface awaitability and refusal tables; it performs no Lean build or
+execution.
+
 ## Actor, boundary and observables
 
 - **Actor.** A root `Task.Async` program on one bounded in-process `Runtime.runFresh` driver over a fresh
@@ -31,7 +35,7 @@ gates, and mutex-guarded recorder slots.
 
 ## Records
 
-Each invocation prints exactly one record line with prefix `cig1|`, `cig2|` or `cig3|`; fields are
+Each CIG1–CIG3 invocation prints exactly one record line with prefix `cig1|`, `cig2|` or `cig3|`; fields are
 `key=value` separated by `|`, in the order written below. Numeric fields are decimal; enum fields are closed to
 the values listed. Message text is asserted only as an equality relation to that record's same-run payload
 field (or the stated fixed control payload), never as an unrelated free-form claim.
@@ -68,6 +72,9 @@ its self-control accepts a canonical record and rejects near misses (`escaped=ye
 `waiterCount`/`leakedChildren`, `finalizerSeq` not before `returnSeq`, wrong/missing control fields, and wrong
 abort counts). A detector self-control failure is a setup error (exit 2); a shape-valid record that fails its
 own Then is exit 1.
+
+`CIG4` is a pure-text detector and prints no record line; on success its invocation prints
+`compiled-item-guard-contract|CIG4|ok`.
 
 ## CIG1 — synchronous raw throw from the awaited step, with `Task.select`
 
@@ -158,6 +165,70 @@ same-run `${arm}Payload` field, `settledAtReturn=yes`, `handleChannel=error`, `h
 `handleMessage` equal to `${arm}Payload`, `waiterCount=0`, `leakedChildren=0`, `finalizerCount=1`,
 `finalizerSeq < returnSeq`. The arm payloads are `resume-payload`, `routeAt-payload` and `shared-payload`.
 
+## CIG4 — documentation scope, limits and interface tables
+
+**Actor.** A reader of `docs/interface.md`, `docs/async-guide.md`, `docs/design/12-machine-spec.md`,
+`docs/design/07-compiled-machines.md` and `LeanIn/Net/Process.lean` checking the documented awaited-item
+guard scope, awaitability/no-new-row claim, limits and trusted-base boundary; the pure-text fixture reviewer
+is the observer.
+
+**Boundary.** The five tracked documentation files (normalized prose, the raw channel-matrix row and the
+interface awaitability/refusal tables), plus the fixture's same-invocation detector. No Lean build, executor,
+network, clock or external system is involved.
+
+**Given.** The five documentation files on the tree under test, the retained channel-matrix row prefix, the
+pinned interface table row counts and hashes, and a canonical/mutant documentation fixture in a temporary
+directory removed on exit.
+
+**When.** `nix develop -c bash tests/compiled-item-guard-contract.sh CIG4` runs the detector self-controls
+first (the canonical documentation set is accepted; near-miss mutants are rejected) and then checks the
+actual files, matching required literals case-sensitively against whitespace-normalized text except the
+channel-matrix row prefix, which is matched raw on a line prefix exactly once.
+
+**Then.** The detector holds when:
+
+- `docs/interface.md` states the compiled awaited-item guard scope (synchronous `op.step`, awaited-token
+  `Task.Item.ofDeferred`, route-pushed `resume`/`routeAt`/`resumeShared` items including cancel-less
+  `Task.Item.ofAction` and other-token items), awaited-token skip, single failure delivery through
+  `IntoRaise.ofIOError`, preservation of the outer cancellation skip, unchanged normal/typed/abort/cancellation
+  behavior, rethrow after a result or failure, finalizer-before-delivery and child-handle settlement before
+  `Task.select`/`Runtime.Leaf.race`, no new public effect verb/`Awaitable` instance/awaitability row or
+  classifier-surface change, the contract citation (`CIG1–CIG3`), the runtime/task-layer trusted-base
+  qualification, and all five guard limits (pinned-body `PinnedConnRoute.awaitOp`, direct public
+  `LeanIn.Async.awaitOp`, generic hand-written `Task.Async.spawn`, hand-written
+  `Async.finallyWith`/`Process.withSpawn` bodies, foreign-context inline callback).
+- `docs/async-guide.md` states the `Guarded awaited item.` scope and single-delivery failure path, finalizer
+  and handle settlement, no new public verb/`Awaitable`/table row, all five limits, the trusted-base
+  no-theorem qualification, and the finalizer/limits summaries.
+- `docs/design/12-machine-spec.md` states `Guarded awaited-item throws.` with the same scope, failure-once
+  path, finalizer/handle settlement, no-new-row claim, the five limits, the trusted-base qualification, and
+  the op-route cross-reference; its raw channel-matrix row prefix
+  `| Raw IO step throws | **documented exclusion retained (not covered)**` occurs exactly once and that row's
+  status cell states ``caller-supplied `Task.Async` item awaited by a non-pinned compiled machine is guarded``
+  and `CIG1–CIG3`.
+- `docs/design/07-compiled-machines.md` states `Guarded awaited-item raw throws.` with the route/cancel-less
+  coverage, `IntoRaise.ofIOError` routing, finalizer/handle settlement, no-new-row claim, the five limits, the
+  trusted-base qualification, and the contract citation (`CIG1–CIG3`).
+- `LeanIn/Net/Process.lean` states that the compiled awaited-item guard does not change the hand-written
+  bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
+  `Async.finallyWith` / raw IO-lift step-`throw` boundary.
+- The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
+  `DM6`) has exactly `573` table rows and sha256
+  `92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`; its refusal table has exactly `82`
+  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`.
+- Same-invocation detector self-controls accept the canonical text set (all claims, the exact row prefix and
+  the exact table rows/hashes) and reject one mutant per category: removed guard-scope heading/phrase; removed
+  route/cancel-less coverage; removed awaited-token `Task.Item.ofDeferred` coverage; removed
+  failure-once/`IntoRaise.ofIOError` phrase; removed finalizer-before-delivery/handle-settlement phrase; removed
+  no-new-row and classifier-surface phrases; removed each of the five limit clauses; removed
+  trusted-base/no-theorem phrase; altered or removed PR-g row prefix; added or removed one awaitability row;
+  changed refusal row count and hash; removed `Process.lean` bracket qualification and `withSpawnPinned`
+  boundary phrase.
+
+A shape-valid tree missing a claim, a changed row prefix, or a mismatched table row count/hash fails the
+scenario's own Then with exit 1; a detector self-control acceptance/rejection mismatch is a setup failure with
+exit 2.
+
 ## Commands
 
 Run one scenario per invocation from the repository root:
@@ -166,20 +237,22 @@ Run one scenario per invocation from the repository root:
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG2
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG3
+nix develop -c bash tests/compiled-item-guard-contract.sh CIG4
 ```
 
-The fixture performs its bounded setup (`lake build controls`), copies the `controls` link response after
-removing its root object, compiles the embedded temporary Lean caller with `lake env lean --stdin -c`, links
-it with `lake env leanc` and the socket shim, and runs the driver under the fixture watchdog. It leaves no
-tracked or temporary shared state.
+For CIG1–CIG3 the fixture performs its bounded setup (`lake build controls`), copies the `controls` link
+response after removing its root object, compiles the embedded temporary Lean caller with
+`lake env lean --stdin -c`, links it with `lake env leanc` and the socket shim, and runs the driver under the
+fixture watchdog. CIG4 runs a pure-text detector before that build path and invokes no Lean build, compile or
+link. It leaves no tracked or temporary shared state.
 
 ## Exit codes
 
 | status | meaning |
 | --- | --- |
-| 0 | the selected scenario's record and same-run controls hold, and the detector self-control passed |
-| 1 | the selected scenario's own Then failed on a shape-valid record |
-| 2 | setup failure: build, compile, link, run, watchdog, missing/repeated/malformed record, or a detector self-control that did not accept the canonical record or reject a near miss |
+| 0 | the selected scenario's record and same-run controls hold, and the detector self-control passed (CIG4: every required documentation claim and table/row control holds) |
+| 1 | the selected scenario's own Then failed on a shape-valid record (CIG4: a required claim, row/status phrase, table row count or hash is missing or altered) |
+| 2 | setup failure: build, compile, link, run, watchdog, missing/repeated/malformed record, or a detector self-control that did not accept the canonical record/documentation set or reject a near miss |
 
 Exit 2 is never a check result: the run did not reach the assertion.
 
@@ -196,6 +269,16 @@ fixture's outer `try/catch`, and leaves the subject child's `Join` cell unresolv
 `settledAtReturn=no`, `handleChannel=none`, `leakedChildren>=1` and `finalizerCount=0`; the scenario's own Then
 assertion fails with exit 1. This is an assertion red, not a skip, missing fixture, compile/link failure,
 setup error, timeout or hang. The external watchdog bounds only unintended hangs and is not a red.
+
+**CIG4 reachability and base observation.** **Reachability: `red`** at the nominated pre-S2 base
+`cf60163ab43fafdde64e8ec4df33198fc481a413`. The revised fixture bytes are copied into an isolated
+`git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
+accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
+interface awaitability (`573` rows) and refusal (`82` rows) table controls hold. The scenario's own Then then
+fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less coverage, limits,
+trusted-base qualification and `Process.lean` bracket qualification) are absent from the five owned files,
+listing each missing claim and file. This is an assertion red, not a skip, setup error, build failure, timeout
+or hang.
 
 ## Limits
 
@@ -214,10 +297,15 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
   the cancellation control use a public `Join` gate so the sender/canceller runs only after the subject
   receiver/child has parked.
 - **No external system or live clock.** The executor, channels, gates and recorder are entirely in-process.
+- **CIG4 is a pure-text documentation detector.** It reads only the five owned tracked files, matches exact
+  case-sensitive literals against whitespace-normalized text (except the raw retained channel-matrix row
+  prefix), reuses the `DM6` interface table extraction for the pinned row counts/hashes, and performs no Lean
+  build or execution. It does not assert or add `LeanIn/Async.lean` line-number anchors.
 
 ## Existing regression scope
 
 The existing compiled/task contracts remain unchanged and are re-run alongside this one:
 `tests/machine-await-contract.sh` `MA1`–`MA11`, `tests/machine-bracket-contract.sh` `MB1`–`MB17`,
-`tests/process-contract.sh` `SS1`–`SS4` and `tests/awaitable-contract.sh` `AC1`. This contract does not edit
-those files or any production source.
+`tests/process-contract.sh` `SS1`–`SS4` and `tests/awaitable-contract.sh` `AC1`. The revised contract bytes
+also re-run `CIG1`–`CIG3` green alongside `CIG4`; `CIG4` adds no Lean build or production dependency. This
+contract does not edit those files or any production source.
