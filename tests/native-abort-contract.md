@@ -59,7 +59,8 @@ tracked Lean file is added; no socket, clock, network, model or external system 
 - `nbTypedThrow` — `async def (u : Unit) : Unit := do try throw (IO.userError "typed") catch e => let _observed := e; return ()` as the typed-route control;
 - `nbChild (c : LeanIn.Async.Op.Interface) : Unit := do let r : Except IO.Error Unit := await (LeanIn.Async.Op.send c "child".toUTF8); match r with | .ok () => throw (IO.userError "child-raise") | .error e => throw e`;
 - `nbParent (c : LeanIn.Async.Op.Interface) (push : LeanIn.Task.Item → BaseIO Unit) : String := do try let x : Unit := await (nbChild.spawnAwait push c); return "recovered" catch _ => return "recovered"`;
-- `nbSpawnParent (c : LeanIn.Async.Op.Interface) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do let cell := await (nbChild.spawn push c); let _r := await (LeanIn.Runtime.RawCell.await cell); return ()`.
+- `nbSpawnParent (c : LeanIn.Async.Op.Interface) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do let cell := await (nbChild.spawn push c); let _r := await (LeanIn.Runtime.RawCell.await cell); return ()` — the adjacent single-use spawn+join collapsed by the immediate-collapse rule;
+- `nbSpawnDelayedParent (c : LeanIn.Async.Op.Interface) (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do let cell := await (nbChild.spawn push c); let _marker := 0; let _r := await (LeanIn.Runtime.RawCell.await cell); return ()` — the non-adjacent single-use spawn+join with an intervening pure statement between spawn and join, which stays on the cell path.
 
 The dump module `#print`s declarations existing at the nominated base (`St`, `step`, `run`,
 `runWithAbort`, `spawn`, `spawnAwait`, `CompletionOf`), plus the with-abort spawn runners when the
@@ -80,8 +81,14 @@ well as the current structure.
    (the child continuation's `.ok ()` arm) delivers `__asyncDone.fail`, not `__asyncAbort`,
    confirming the two channels remain distinct.
 3. `nbParent.step`'s state-0 body invokes `nbChild.spawnAwaitWithAbort` (not public
-   `nbChild.spawnAwait`) and passes the parent state's `__asyncAbort` as the final argument;
-   `nbSpawnParent.step` similarly invokes `nbChild.spawnWithAbort` with the caller's `__asyncAbort`.
+   `nbChild.spawnAwait`) and passes the parent state's `__asyncAbort` as the final argument.
+   The adjacent single-use `nbSpawnParent.step` invokes `nbChild.spawnAwaitWithAbort` with four call
+   arguments (the completion record and the caller's `__asyncAbort` last), with no
+   `nbChild.spawnWithAbort`, no bare `nbChild.spawn` and no `AbortDestination.unscoped` in that
+   step. The non-adjacent `nbSpawnDelayedParent.step` invokes `nbChild.spawnWithAbort` with three
+   call arguments whose last is the caller's `__asyncAbort`, with no `nbChild.spawnAwaitWithAbort`,
+   no bare `nbChild.spawn`, no `AbortDestination.unscoped`, and awaits the cell handle later in its
+   step.
 4. Generated `nbChild.spawnWithAbort` and `nbChild.spawnAwaitWithAbort` each take a final
    `(__asyncAbort : LeanIn.Async.AbortDestination)` parameter and start the child through
    `nbChild.runWithAbort` with that parameter; `nbChild.runWithAbort` carries the destination into
@@ -90,10 +97,11 @@ well as the current structure.
    `LeanIn.Async.AbortDestination.unscoped`; public `nbChild.run` still seeds
    `AbortDestination.unscoped`.
 The dump detector rejects near misses by its own self-controls (missing/renamed `__asyncAbort`
-application, error arm calling `__asyncDone.fail` or jumping to catch, `spawnAwait` instead of
-`spawnAwaitWithAbort`, missing caller abort argument, unscoped passed instead of state
-`__asyncAbort`, public spawn/spawnAwait signature changed, with-abort variant not through
-`runWithAbort`); detector-control failure is setup exit `2`.
+application, error arm calling `__asyncDone.fail` or jumping to catch, public or adjacent
+`spawnAwait` instead of `spawnAwaitWithAbort`, the old adjacent `spawnWithAbort` lowering, missing
+adjacent or non-adjacent caller abort arguments, unscoped destinations, a non-adjacent wrong runner
+or missing later cell await, public spawn/spawnAwait signature changed, with-abort variant not
+through `runWithAbort`); detector-control failure is setup exit `2`.
 
 **Why.** A transport failure from the compiled `Op` interface must reach the internal abort
 destination without being caught as an ordinary typed failure, and compiled `spawn`/`spawnAwait`

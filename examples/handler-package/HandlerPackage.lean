@@ -39,7 +39,9 @@ async def outerHandler (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
   let inner : ByteArray := await (echoHandler.run () push clock delay op payload)
   return inner ++ "!".toUTF8
 
-/-- The generated spawn handle: `echoHandler.spawn` allocates the completion cell, and `RawCell.await` joins it. -/
+/-- The adjacent single-use spawn and join: the source spells `echoHandler.spawn` then `RawCell.await`; the
+compiler lowers the pair to the `spawnAwaitWithAbort` direct continuation with no completion cell; the
+explicit cell and result ascriptions still compile and are checked at elaboration. -/
 async def spawnOuter (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
     (clock : LeanIn.Runtime.Clock) (delay : Std.Time.Millisecond.Offset)
     (op : LeanIn.Task.Async (Except IO.Error ByteArray)) (payload : ByteArray) : ByteArray := do

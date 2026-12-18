@@ -7,6 +7,10 @@ boundaries by this page and its adjacent shell fixture,
 ```sh
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM1
 nix develop -c bash tests/direct-machine-fast-path-contract.sh DM2
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5
+nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6
 ```
 
 The fixture drives only external boundaries: DM1 invokes the built `perfDispatch` executable and
@@ -139,3 +143,457 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
   `bench/results/machine-fastpath-d4669d0.txt`,
   `bench/results/campaign-d4669d0.md`, `docs/design/14-direct-machine-fast-path.md`,
   `docs/PERFORMANCE.md`.
+
+## DM3 — ready channel/mutex/semaphore direct lowering with wrapped fallback
+
+- **Actor:** module author elaborating an `async def` probe through `lake env lean`, and an
+  operator running the fixture's temporary compiled caller on fresh executors, public gates and
+  events, and a `HarnessClock` where a virtual deadline is needed.
+- **Boundary:** elaborate-time output of the generated machine declarations (`step` expression
+  name/dependency extraction and declaration-name set), a pinned source read of `LeanIn/Async.lean`
+  (classifier pattern groups and public declaration set), and public runtime records/exit status of
+  the temporary caller. No internal Lean entry point, private queue/waiter/state field, live clock,
+  external network or model is read. The same-host loopback peer obtains a public `PinnedConn`
+  handler for the pinned-body probes.
+- **Given:** probe `async def` machines awaiting `awaitOp push (Channel.send ch v)`,
+  `awaitOp push (Channel.recv ch)`, `awaitOp push (Mutex.lock m)` and
+  `awaitOp push (Semaphore.acquire s)` in non-pinned and pinned-body (`c : LeanIn.Runtime.PinnedConn`)
+  forms, with mutex/semaphore bindings ascribed `: Unit`; Tier-1 `timeoutRaw` body probes over a
+  channel op and over a mutex/semaphore op with `Option Unit`/typed-result ascriptions and a
+  `HarnessClock`; operand-marked probes; finalizer-bearing machines; fresh channels, mutexes,
+  semaphores, public gates/events, fresh single/metered executors, an executor-stop cancellation
+  control, and a loopback-served handler for the pinned-body probes.
+- **When:** elaborate the probe module and extract each generated `step`'s constants, fallback
+  wrapper relation and ready-arm leak count, plus the generated declaration-name sets; run the
+  temporary caller across ready send/recv/mutex/semaphore, closed-channel, full/empty/false parked
+  fallback, operand-once, timeout ready/deadline, finalizer and CPS parity probes; run the pinned
+  ready, parked fallback, and executor-stop probes through the loopback handler.
+- **Then:**
+  - Each probe's generated `step` contains the direct public ready call
+    (`LeanIn.Task.Sync.Channel.trySend`/`tryRecv`, `Mutex.tryLock`, `Semaphore.tryAcquire`) and, in
+    the same declaration, the corresponding not-ready wrapper (`Channel.send`/`recv`, `Mutex.lock`,
+    `Semaphore.acquire`) passed to `LeanIn.Async.Machine.awaitOp` for non-pinned bodies or through
+    `LeanIn.Runtime.PinnedConn.route ... .awaitOp` for pinned bodies; the timeout probe's start
+    closure carries the same direct call and wrapper with `deadlineCell` present.
+  - The ready arm outside the fallback wrapper carries no `Task.Cancel.new`, op context, stop
+    registration, route or await-wrapper constant; pinned ready continuations are emitted inline
+    in the current step.
+  - The classifier top-level pattern set equals the pinned Runtime 15 unique names / Async 6 names
+    with the existing 17 Runtime pattern lines, the pinned `LeanIn/Async.lean` public declaration
+    set is unchanged, and each probe's generated declaration-name set is the existing family
+    (`entry`, `run`, `runWithAbort`, `step`, `spawn`, `spawnAwait`, `spawnWithAbort`,
+    `spawnAwaitWithAbort`, and `finally.run`/`finally.step` where declared); same-run affirmative
+    hits and synthetic near-miss rejection keep the detectors live.
+  - Ready send records `.sent` with the value delivered in-step; ready recv records
+    `.value x`; ready mutex and semaphore record `()` and are observably acquired through public
+    `tryLock`/`tryAcquire`; closed send and closed empty recv record `.closed`; the timeout ready
+    probes record `some` of the typed outcome (`some:sent` / `some:unit`) with the timer retired
+    (`pending=0`), and the deadline-win parked probes record `none` with `pending=0`.
+  - Parked full/empty/false fallbacks resume once (continuation count 1, wake delivered through the
+    public release/send/recv/unlock operation, no polling) with the expected typed outcome and
+    observable acquisition; the same channel/value is used on fallback.
+  - Each marked operand (push, channel, mutex, semaphore, value) is evaluated exactly once on the
+    ready path and exactly once on the parked fallback path.
+  - Pinned ready send/recv/mutex/semaphore continuations run on the owner-lane handler thread, and
+    the pinned parked fallback resumes on that owner-lane thread (not the releasing carrier thread)
+    with the expected value and outcome.
+  - A `finally do` machine runs its finalizer once on ready completion and once on typed failure;
+    the parked pinned fallback stopped through `Sched.Executor.stop` runs the finalizer once, calls
+    the abort destination once, and enters no typed done/fail handler and no post-await body code.
+  - The compiled async channel round-trip and the hand-written CPS/public `Task.Async` reference
+    record identical typed outcome sequences and final values.
+- **Why:** pins the in-step ready channel/mutex/semaphore lowering, its wrapped fallback and its
+  no-new-surface boundary so the compiled lowering, preserved fallback semantics and existing
+  declaration/effect groups cannot drift apart.
+- **Limits:** no timing magnitude, elapsed duration, live clock, external network/model or private
+  state is asserted; the timeout probes pin only the existing Tier-1 channel/sync body path under
+  the ready lowering and do not change deadline/executor policy; the loopback peer is a same-host
+  public transport used only to obtain a `PinnedConn`; the structural checks read elaboration
+  output, not runtime timing.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM3`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
+
+## DM4 — ready-first select lowering with wrapped fallback and pinned/owner-lane preservation
+
+- **Actor:** module author elaborating `Runtime.select` probe machines through `lake env lean`, and
+  an operator running the fixture's temporary compiled caller on fresh executors, public
+  `Task.Join` cells, public `SelectArm` values, public gates and events, a `HarnessClock`, and the
+  same-host loopback handler for the pinned bodies.
+- **Boundary:** elaborate-time output of the generated machine declarations (each select probe's
+  `step` scan/fallback/leak relation, the timeout start closure and the generated declaration-name
+  sets), a pinned source read of `LeanIn/Async.lean` (classifier top-level pattern group and public
+  declaration-name census only), and public runtime records/exit status of the temporary caller. No
+  internal Lean entry point, private queue/waiter/state field, live clock, external network or model
+  is read. `Task.Join.value?` and `Task.Join.waiterCount` are the public read-only observables;
+  `Task.Join.new`/`resolved`/`resolve`, `Runtime.SelectArm`, `Runtime.select`, `Runtime.selectRaw`,
+  `Runtime.HarnessClock`, `Sched.Executor`, `Task.Async.spawn`/`Task.Task.cancel` and the loopback
+  `PinnedConn` handler are public APIs.
+- **Given:** non-pinned and pinned-body (`c : LeanIn.Runtime.PinnedConn`) `async def` probe machines
+  awaiting `LeanIn.Runtime.select arm arms` through both `awaitOp` spellings, with literal cell and
+  timer arm lists and parameterized `arm`/`arms` operands, a reversed list, a pending-first cell list,
+  a timer-before-ready-cell list, a no-ready pending-cell plus timer probe, a marked-operand probe, a
+  `Runtime.selectRaw` preservation probe, a Tier-1 `timeoutRaw` probe over `Runtime.select` with an
+  explicit `Option Nat` ascription on the awaited binding, and a pinned-body probe; fresh public
+  `Task.Join` cells, public `SelectArm` values, fresh executors with a metered executor and loopback
+  handler for the pinned probes, a `HarnessClock` with a far virtual deadline, and public gates/events.
+- **When:** elaborate the probe module and extract each select probe's structural record and
+  declaration-name set plus the shared classifier and `LeanIn/Async.lean` public declaration sets;
+  run the temporary caller across ready list-order and reversed-order resolved cells, timer-before-
+  ready-cell, pending-cell-before-ready-cell, parameterized ready arms, no-ready cell fallback with
+  unresolved loser and producer retention, no-ready fallback timer cell win and timer fire, public
+  `Task.Async.spawn`/`Task.Task.cancel` fallback cancellation, marked operands on ready and fallback
+  paths, compiled-vs-reference select parity, timeout-over-select ready and deadline-win probes, and
+  pinned ready and fallback probes through the loopback handler.
+- **Then:**
+  - Each select probe's generated `step` carries exactly one direct `LeanIn.Task.Join.value?`
+    readiness scan constant and exactly one `LeanIn.Runtime.select` wrapper constant; the wrapper is
+    the op operand of exactly one `LeanIn.Async.Machine.awaitOp` for non-pinned bodies or exactly one
+    `LeanIn.Runtime.PinnedConnRoute.awaitOp` whose receiver carries `LeanIn.Runtime.PinnedConn.route`
+    for the pinned body, with the fallback count exactly one and never both; the ready branch outside
+    the fallback awaitOp subtree carries no `Cancel.new`, `Join.onReady`, `Join.resolve`/
+    `resolveFirst?`, `RawCell.new`, `Task.Ctx`, route/stop/op-context helper, await wrapper,
+    `timerRaw` or clock schedule/now constant; literal-arm probes match their declared
+    `SelectArm.cell`/`SelectArm.timer` constructor counts, and the `selectRaw` probe keeps its
+    `Runtime.selectRaw` lowering with no scan and no `Runtime.select` wrapper. The timeout-over-select
+    start closure carries one `Join.value?` scan and one fallback `Runtime.select` wrapper through the
+    applicable await form, with `deadlineCell` present.
+  - The classifier top-level pattern group equals the pinned Runtime fifteen unique names (17 pattern
+    lines) and Async six names, the pinned `LeanIn/Async.lean` public declaration set is unchanged, and
+    each DM4 probe's generated declaration-name set remains
+    `entry,run,runWithAbort,spawn,spawnAwait,spawnAwaitWithAbort,spawnWithAbort,step`; same-run
+    affirmative hits and synthetic near-miss rejection keep the classifier, declaration and
+    declaration-set detectors live.
+  - Resolved cells with distinct mappings choose the first arm in list order; reversing the arm list
+    chooses the other cell's mapped value. A timer arm before a resolved cell is skipped: the cell's
+    mapped value is delivered in-step with `HarnessClock.pending=0`. A pending first cell followed by
+    a resolved cell selects the resolved cell. On each of these ready paths every cell's
+    `Join.waiterCount` is zero, the pending cell stays pending and later resolvable, every resolved
+    cell's value remains readable through `Join.value?`, the continuation runs once on the invoking
+    step's thread, and the parameterized ready arms behave the same with a timer arm present.
+  - With no ready cell, the generated fallback `Runtime.select` wrapper registers the pending cell
+    waiters and settles when one cell resolves: the continuation resumes once with that cell's mapped
+    value, all cell waiters return to zero, the losing cells stay pending and later resolve to a
+    readable value, and the winning cell retains its value for a later awaiter through public
+    `Async.await`. With a timer arm present in the cell-win fallback, the timer is retired
+    (`HarnessClock.pending=0`) and a later advance does not rerun the continuation.
+  - With no ready cell and a timer arm, advancing the `HarnessClock` fires the timer arm: the
+    continuation resumes once with `onFire`'s value, cell waiters are withdrawn (`Join.waiterCount`
+    zero), the pending cell remains pending and later resolvable through `Join.value?`/`Async.await`,
+    and `HarnessClock.pending=0` after the fire.
+  - A public selecting task spawned through `Task.Async.spawn` and parked on its no-ready fallback
+    over pending cells and a timer is cancelled through `Task.Task.cancel`: no continuation runs, no
+    value is registered, every cell waiter and the timer are withdrawn (`Join.waiterCount` zero,
+    `HarnessClock.pending=0`), the cells remain pending and later resolve to their values, and a
+    later advance runs no continuation.
+  - The pinned-body ready continuation runs on the owner-lane handler thread with the mapped value
+    inline, zero cell waiters and no pending timer; the pinned-body fallback parks on the route
+    `awaitOp`, and a cell resolution from the releasing carrier resumes it once on the owner-lane
+    thread (resume thread id equals handler thread id and differs from the releasing carrier thread
+    id), with all waiters and timer withdrawn and the resolved cell's value retained.
+  - Timeout-over-select ready path completes `some` of the mapped value in-step with
+    `HarnessClock.pending=0`, `Join.waiterCount=0` and the cell value readable. Timeout-over-select
+    deadline win over pending cells and a far deadline completes `none` with the machine continuation
+    run once (`after=1`), retires the deadline timer (`HarnessClock.pending=0`, `postHc=0`), and keeps
+    both body-select cell waiters registered at deadline settlement (`preW1=1`, `preW2=1`, `preP=1`,
+    `postW1=1`, `postW2=1`); resolving a pending cell later publishes its value
+    (`laterValue1=some:11`) and the machine runs no further continuation (`lateAfter=1`).
+  - A compiled async machine awaiting `Runtime.select` over a resolved producer cell, an unresolved
+    loser cell and a timer arm and an equivalent hand-written public `Runtime.select` reference
+    program on fresh executors record identical mapped values, pending state and loser/producer
+    `Join.value?`/`Join.waiterCount` observations.
+  - Every marked select operand (push, single arm expression and arm-list expression) produces its
+    marker exactly once on the ready path and once on the parked fallback path, with no unexpected
+    non-marker stderr output; the fallback resumes through the same bound arm that the scan read.
+- **Why:** pins the in-step ready-first select scan, its wrapped fallback and pinned owner-lane
+  behavior together with the public select semantics it preserves, and keeps the no-new-surface and
+  no-selectRaw-change boundary durable alongside the DM3 channel/sync lowering.
+- **Limits:** no timing magnitude, elapsed duration, live clock, external network/model or private
+  state is asserted; the timeout-over-select probe pins only the existing Tier-1 select body path
+  under the ready lowering and its deadlineCell loser semantics, not deadline policy; `selectRaw`
+  lowering is checked only as a preserved control, and standalone timer lowering is unchanged and
+  not exercised here (no standalone-timer control claim); the loopback peer is the same-host public
+  transport used only to obtain a `PinnedConn`.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM4`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
+
+## DM5 — spawn+join collapse with escaping/multi-use/non-adjacent fallback and pinned/owner-lane/abort preservation
+
+- **Actor:** module author elaborating `async def` spawn/join probes through `lake env lean`, and
+  an operator running the fixture's temporary compiled caller on fresh executors, public child
+  machines, public gates/events, a scripted public `LeanIn.Async.Op.Interface`, public
+  `Runtime.Scope`, public `RawCell`/`Task.Item` sinks, and the same-host loopback handler for the
+  pinned-body probes.
+- **Boundary:** elaborate-time output of the generated machine declarations (each probe's generated
+  `step` structural relations, declaration-name set, the classifier and `LeanIn/Async.lean` public
+  declaration set, and the separate wrong-ascription elaboration diagnostic), plus public runtime
+  records and exit status of the temporary caller, and the generated `#print` structural relations of
+  `tests/native-abort-contract.sh` in NA1. No internal Lean entry point, private queue/waiter/state
+  field, live clock, external network or model is read.
+- **Given:** non-pinned adjacent probe machines over `async def` child machines (`ε = IO.Error`) with
+  a single adjacent `let cell := await Child.spawn push …; let r := await RawCell.await cell` (plain,
+  cell+join ascribed, discard join, a callback path inlined into its host, a `finally do` main body,
+  and runtime try/catch, rethrow, abort and finalizer shapes); pinned-body adjacent machines carrying
+  `(c : LeanIn.Runtime.PinnedConn)` with an owner-lane value arm, child typed-failure arm and a
+  stopped-owner arm with a gated child on a second one-worker metered executor; non-collapsed
+  control probes (escaping handle, two joins, non-adjacent intervening action, unbound/anonymous
+  spawn, join-ascription mentioning the cell name, non-spawn passed-`RawCell.await`, and explicit
+  `Child.spawnAwait`); fresh public executors, public gates/events, public scripted `Op.Interface`,
+  public `Runtime.Scope`, public `Task.Item` push sinks, and one same-host raw loopback peer only to
+  obtain a `PinnedConn` handler for the pinned-body probes.
+- **When:** elaborate the probe module and extract each probe's generated `step` relations (generated
+  `spawnAwaitWithAbort`/`spawnWithAbort` calls, `RawCell.new`/`await`/`resolve` and RawCell state
+  fields, `PinnedConn.route`/`commitStart2` receiver-and-start relation, caller `__asyncAbort`
+  argument, `Except.ok`/`Except.error` completion mapping, and generated declaration-name sets);
+  elaborate a separate wrong-cell-ascription scratch module; run the temporary caller across
+  collapsed value/ascribed/discard/callback cases, child typed failure as an `.error` value with
+  try/catch and rethrow, child `Op.send` typed failure, child transport abort on ready and parked
+  arms, finalizer once on success/child-error/parent-fail/abort, non-adjacent/multi-use/escaping/
+  passed-cell/join-ascription-mention paths, compiled-vs-reference value/error parity, and the
+  pinned ready value/failure arms and stopped-owner arm through the loopback handler.
+- **Then:**
+  - Each collapsed non-pinned probe's generated `step` calls `spawnAwaitWithAbort` exactly once with
+    the caller's `__asyncAbort` and child done/fail mapped to `.ok`/`.error`, and carries zero
+    `spawnWithAbort`, `RawCell.new`, `RawCell.await`, `RawCell.resolve`, `RawCell` state field,
+    unscoped abort destination or pinned route/commit.
+  - Each pinned collapsed probe's generated `step` carries `PinnedConn.route`, exactly one
+    `commitStart2` whose receiver is the route and whose start lambda calls `spawnAwaitWithAbort`
+    with the caller's `__asyncAbort`, done/fail mapped to `.ok`/`.error`, and zero
+    `spawnWithAbort`/`RawCell.*`/state field/unscoped destination.
+  - The escaping-after-join, two-joins, non-adjacent, join-ascription-mention and unbound/anonymous
+    controls emit `spawnWithAbort` with zero `spawnAwaitWithAbort`, and the passed-cell control
+    emits no spawn; each control's `RawCell.await` count is two for two joins, one for escaping,
+    non-adjacent, join-ascription-mention and passed-cell, and zero for unbound. The fixture's
+    `rawNew` field is composite: it is the parent step's own `RawCell.new` count plus the
+    `RawCell.new` count in the called generated `spawnWithAbort` declaration's definition, so the
+    non-collapsed cell-path controls record `rawNew=1` from the callee and the collapsed steps
+    record `rawNew=0`; the explicit `spawnAwait` control keeps `spawnAwaitWithAbort` with
+    `rawNew=0`, `rawAwait=0`, `rawResolve=0`, no `commitStart2`, and the bare `R`/typed-fail
+    completion shape.
+  - The classifier group equals the pinned Runtime fifteen unique names (17 pattern lines) and
+    Async six names, the `LeanIn/Async.lean` public declaration set is unchanged, and every DM5
+    probe's generated declaration-name set stays the existing family
+    (`entry`, `run`, `runWithAbort`, `spawn`, `spawnAwait`, `spawnAwaitWithAbort`, `spawnWithAbort`,
+    `step`, plus `finally.run`/`finally.step` where declared), with same-run affirmative hits and
+    synthetic near-miss rejection. `step._unsafe_rec` is stripped from both the observed and
+    expected name sets for base compatibility, so the family check pins neither its presence nor
+    its absence.
+  - The correct cell+join ascription adjacent probe compiles and collapses; the mismatched
+    spawn-cell ascription fails elaboration with a type/rfl mismatch diagnostic, not a missing
+    declaration or setup failure.
+  - Collapsed value, ascribed and discard pairs run the child once, deliver the child value as
+    `Except.ok v` to the join continuation once on the invoking step's thread, run the after-join
+    continuation once, and keep no late continuation; the callback host and finalizer-bearing value
+    path behave the same. A child typed `IO.Error` arrives as an `Except.error e` value with the
+    exact error text: a parent `try`/`catch` records zero handler entries, a separate parent that
+    matches `.error` and re-throws catches once with the same error and completes its recovery path,
+    and a child `Op.send` `.ok ()` failure also arrives as an `.error` value.
+  - A child transport abort through the scripted public `Op.Interface` reaches the collapsed
+    parent's inherited abort destination once with the original payload (`abortCount=1`) on both
+    the ready and parked driver-released arms, with parent done/fail counts zero, no join
+    continuation, and the finalizer run once before abort settlement; no late continuation runs
+    after settlement.
+  - A `finally do` machine with the collapsed pair records finalizer count `1` at settlement on
+    child success, child typed-failure value, parent typed failure thrown after the join, and child
+    transport abort; no path runs it twice or after settlement.
+  - The non-adjacent probe runs its intervening observable stderr action once, parks/resumes on the
+    cell and returns `Except.ok v`; the two-joins probe resolves both joins to `.ok v` with two
+    continuations; the escaping probe returns its cell handle and a later public `RawCell.await`
+    receives `ok`; the join-ascription-mention probe runs the cell path and returns `.ok v`.
+  - On the metered executor's owner lane through the loopback handler, the pinned ready value arm
+    runs the join continuation on the owner-lane handler thread (distinct from the completing child
+    carrier's thread) with `.ok v`, once, with finalizer count one at settlement; the pinned ready
+    child typed-failure arm delivers `.error e` as a value on the owner-lane handler thread once,
+    with no parent typed fail/abort and finalizer once at settlement. In the stopped-owner arm the
+    parent abort destination runs once on the owner lane, cleanup runs once on the owner lane before
+    abort settlement, the handler/route settles once closed, and the late child completion on the
+    second executor runs no caller continuation or done/fail code while the late child completion
+    marker is observed once.
+  - A compiled adjacent collapsed value pair and typed-failing pair and equivalent hand-written
+    public `Task.Async` spawn/await programs on fresh executors record identical `Except` outcomes
+    (`.ok v` and `.error e`) and typed-catch observations, with no timing assertion.
+- **Why:** pins the single-use immediate spawn+join collapse, its `Except` value shape, inherited
+  abort destination, pinned `commitStart2` owner-lane settlement and ascription elaboration check,
+  together with the non-collapsed fallback shapes and the unchanged public surface.
+- **Limits:** no timing magnitude, elapsed duration, live clock, external network/model or private
+  state is asserted; the collapse predicate is pinned only through the public source forms stated
+  here, explicit `spawnAwait` lowering and the non-adjacent/escaping/multi-use cell paths remain
+  unchanged, and no new public declaration, classifier pattern, generated declaration family or
+  awaitability row is claimed; the loopback peer is the same-host public transport used only to
+  obtain a `PinnedConn`.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM5`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked source `LeanIn/Async.lean`.
+
+## DM6 — documentation, measurement-record and census pin
+
+- **Actor:** documentation reader or benchmark operator invoking
+  `tests/direct-machine-fast-path-contract.sh DM6` from the repository root.
+- **Boundary:** tracked repository files read as external files only:
+  `docs/design/14-direct-machine-fast-path.md`, `docs/design/12-machine-spec.md`,
+  `docs/design/07-compiled-machines.md`, `docs/async-guide.md`, `docs/interface.md`,
+  `docs/decisions.md`, `LeanIn/Async.lean` (module docstring text only),
+  `tests/machine-await-contract.md`, `tests/machine-inlining-contract.md`,
+  `tests/dogfood-census-contract.sh` and `tests/dogfood-census-contract.md`, plus the fixture's own
+  temporary copies for detector controls. Nothing is built, linked or executed from the Lean runtime;
+  no `lake`, `lean`, `leanc`, live clock, network service or language model is invoked.
+- **Given:** the repository tree with the implemented lowering documentation, the M227
+  `perfDispatch --scenario machine-fastpath` measurement recorded on commit
+  `44d778b720a867b1a10cb6bed5bcd92420621fe7` (`44d778b`), the DM1-DM5 contract pages and the census
+  fixture/page totals and provenance.
+- **When:** the operator runs `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6`.
+  The fixture first runs synthetic detector self-controls, then parses the named files against the
+  required documentation, measurement, implementation-limit, interface, decision-register,
+  docstring, contract-note and census-pin assertions.
+- **Then:**
+  - The synthetic detector controls hold in the same run: a present phrase is detected while an
+    absent or mutated phrase is rejected; the median table parser accepts a valid row and rejects a
+    mutated value and a wrong `measured on` commit; the five-cycle command-block checker accepts a
+    concrete scratch `out=` and rejects `out=...` and an `out=` path under `bench/results/`; the
+    machine-direct row parser accepts an existing row and rejects an added `LeanIn.Runtime.select`
+    row; the table fingerprint distinguishes an added row; the prose detector flags a workflow term
+    while leaving domain terms clean.
+  - `docs/design/14-direct-machine-fast-path.md` has `## Implemented lowering (M227)` and
+    `## M227 measurement on 44d778b`, states that the lowering adds no new authoring syntax, public
+    API/declaration, awaitability table row, effect verb, classifier-recognized top-level name or
+    generated declaration name, and records that CPS/reference semantics, the VM interpreter,
+    `LeanIn/Runtime/VM.lean`, `LeanIn/Task/Sync.lean` and the native sync core are unchanged while
+    the parked native waiter descriptor and standalone timer lowering remain unimplemented and
+    deferred. The original candidate evaluation and the historical `d4669d0` record stay present:
+    all 12 `d4669d0` table rows bind `d4669d0`, and both
+    `bench/results/machine-fastpath-d4669d0.txt` and
+    `bench/results/campaign-d4669d0.md` links remain. `## What is contract and what is not`
+    states the implemented scope, the deferred parked/timer parts and the measurement limits.
+  - The M227 measurement section records the full commit
+    `44d778b720a867b1a10cb6bed5bcd92420621fe7` and short `44d778b`, code date `2026-12-17`, local
+    host `guanyin`, kernel `6.18.67`, CPU `Ryzen 9 7950X3D`, 32 logical CPUs, `--pin-cpus none`,
+    ambient load range `5.04-5.24 / 7.28-7.39 / 6.57-6.59`, `--scenario machine-fastpath`,
+    `--iterations 1000`, `--repeats 1`, `--binary .lake/build/bin/perfDispatch` and `--commit`
+    bound to the measured commit. It states the 60 raw records come from 5 interleaved cycles with
+    alternating mode order (`async cps direct` on odd cycles, `direct cps async` on even cycles).
+    The displayed fenced 5-cycle loop command contains
+    `M=44d778b720a867b1a10cb6bed5bcd92420621fe7`, a concrete `out=` assignment with no ellipsis
+    placeholder and not under `bench/results/`, `for op in spawn select channel timer`, `for cycle
+    in 1 2 3 4 5`, both alternating `modes=(async cps direct)` and `modes=(direct cps async)`
+    branches, `for mode in "${modes[@]}"`, the dispatch command
+    `bash bench/dispatch.sh --scenario machine-fastpath --mode "$mode" --operator "$op" --iterations
+    1000 --repeats 1 --pin-cpus none --binary .lake/build/bin/perfDispatch --commit "$M" >> "$out"`,
+    and three matching loop terminators. The section states the raw 60-line stream was produced by
+    that loop and is not committed under `bench/results/`, and no `bench/results/*44d778b*` file is
+    present.
+  - The M227 median-of-5 table carries exactly one row for each of the 12 operator x mode pairs, each
+    bound to `44d778b` with exact recorded `nsPerOp / p50 / p99 / p999` values: spawn async
+    `2317/1102/1933/8516`, spawn cps `4880/3517/5460/21031`, spawn direct `2265/1142/1934/14808`;
+    select async `473/90/160/310`, select cps `2079/942/3457/10580`, select direct `498/50/121/160`;
+    channel async `558/101/330/511`, channel cps `1278/221/2495/4539`, channel direct
+    `473/70/140/521`; timer async `2437/1833/3176/7304`, timer cps `2775/1944/3357/13867`, timer
+    direct `2271/1654/3326/7704`. The assertion is exact row equality, never a range, threshold,
+    ratio or magnitude bound.
+  - The observations and limits record the same-run async-versus-direct p50 observations (spawn
+    `1102` vs `1142`, channel `101` vs `70`, select `90` vs `50`, timer `1833` vs `1654`), with no
+    threshold, percentage, ratio, speedup target or fixed-worker claim asserted. They state the
+    limits: one local host, one carrier and one commit; ambient load higher than the `d4669d0` run
+    (`2.92-3.00 / 3.93-3.98 / 4.62-4.64`) so cross-run comparison is illustrative rather than paired
+    over time; parked, cancellation and closed paths and select/cell registration overhead are
+    unmeasured; the timer arm uses `HarnessClock`/`runVirtual`; no `perfstat` or callgrind counters
+    were collected; the raw stream is not committed; timing figures are records, not thresholds. The
+    compiled `async` arm description matches the implemented lowering: spawn collapses to the
+    existing `spawnAwait` direct continuation, channel uses the ready `trySend`/`tryRecv` path,
+    select uses the ready-first `Task.Join.value?` cell scan, and timer is unchanged.
+  - The implemented-lowering section states the ready channel/mutex/semaphore path (recognition via
+    existing generic op-operand resolution, operands bound once, public
+    `trySend`/`tryRecv`/`tryLock`/`tryAcquire` in-step with `SendResult`/`RecvResult α`/`Unit`
+    outcomes, `.full`/`.empty`/`false` fallback to the existing wrapper through `Machine.awaitOp` or
+    pinned `PinnedConn.route.awaitOp`, Tier-1 `timeoutRaw` body rule with mutex/semaphore `Unit`),
+    the ready-first select scope and limits (push/arm/arms bound once, `.cell` arms scanned in list
+    order with `Task.Join.value?`, `.timer` arms skipped, existing `Runtime.select` fallback, ready
+    scan registers/withdraws/claims nothing, `selectRaw` unchanged, standalone timer lowering not
+    implemented, timer arms not synchronously ready-scanned), the immediate single-use spawn+join
+    collapse (predicate and retained-cell fallback shapes including escaping/stored, two joins,
+    multi-use, unbound/anonymous, non-adjacent/control-flow-separated and join-ascription-mentioning
+    cell; child done/fail `.ok`/`.error` into an `Except ε R` join continuation so child typed
+    failure is a value; inherited `__asyncAbort`; dropped spawn-cell ascription still checked via
+    `rfl` against `RawCell (Except ε R)`; pinned both-branch `commitStart2`; explicit `spawnAwait`
+    unchanged), pinned ready-inline/fallback-route behavior, and no new public surface or generated
+    declaration.
+  - `docs/design/12-machine-spec.md` states `LeanIn.Runtime.select` is not a top-level
+    compiler-recognized form (top-level groups stay 15 `Runtime` / 6 `Async`), its awaited operand
+    is recognized in the existing generic op-operand resolution, and describes the ordered `.cell`
+    scan with `Task.Join.value?`, timer skip (timer ready only via executor-delivered fire; an
+    earlier timer does not beat a ready later cell), no-ready fallback through `Machine.awaitOp` or
+    pinned `PinnedConn.route.awaitOp`, ready scan registering/withdrawing/claiming nothing,
+    `selectRaw` unchanged and standalone timer lowering not implemented; it states the immediate
+    single-use spawn+join collapse predicate, value shape/ascription (`rfl` against
+    `RawCell (Except ε R)`, child typed failure `.error` value, inherited `__asyncAbort`), pinned
+    `commitStart2`, and retained cell/`spawnWithAbort` shapes (including non-adjacent MA5/MA10); it
+    states `selectRaw`, `timerRaw` and `deadlineCell` remain unchanged and the pinned ready/fallback
+    rules.
+  - `docs/design/07-compiled-machines.md` and `docs/async-guide.md` each state the ready
+    channel/mutex/semaphore path with `.full`/`.empty`/`false` wrapper fallback (non-pinned
+    `Machine.awaitOp`, pinned `PinnedConn.route.awaitOp`), `Runtime.select` ready-first `.cell`
+    scan, timer skip, wrapped fallback, `selectRaw` and standalone timer limits, immediate
+    single-use spawn+join collapse with `.ok`/`.error` `Except` value shape, inherited
+    `__asyncAbort`, dropped-ascription elaboration check, pinned `commitStart2`, retained cell
+    shapes, nothing registered on ready paths, and that these ready paths add no new form,
+    awaitability row, effect verb, public helper or classifier-recognized top-level name (existing
+    15/6 groups and form/effect table unchanged). The async guide's compiled-form table has exactly
+    its existing 17 rows with no `Runtime.select`, channel/sync or collapse row.
+    `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
+    existing cell+`RawCell.await` path under the immediate-only collapse rule, and
+    `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
+  - `docs/interface.md` §4 awaitability table keeps the same classes and row set (the parsed class
+    and row region hashes to
+    `92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f` and the same 10 class
+    headings and 573 table lines), including `machine-op`, `machine-direct`, `cps-only` and `io`;
+    the machine-direct rows are exactly the 21 existing rows
+    (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
+    `LeanIn.Async.awaitOp`,
+    `LeanIn.Runtime.Io.acceptRaw/closeRaw/recvRaw/recvStallRaw/recvTimeoutRaw/sendAllRaw/sendRaw/sleepRaw`,
+    `LeanIn.Runtime.RawCell.await/new/resolve`, `LeanIn.Runtime.VM.runAsync`,
+    `LeanIn.Runtime.selectRaw`, `LeanIn.Runtime.timeoutRaw`, `LeanIn.Runtime.timerRaw`) with no
+    class change and no added row. §9 still lists the existing 82 `MT01`-`MT48` refusal rows whose
+    parsed table hashes to
+    `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719` with no added or modified
+    row. The compiled-machine paragraphs state the ready channel/sync path and fallback, ready-first
+    `Runtime.select` cell scan and limits (`selectRaw`, standalone timer), immediate spawn+join
+    collapse with value/ascription/pinned rules and retained shapes, no new public
+    declaration/classifier name/awaitability row/effect verb, and that the effect-set table and
+    classifier groups remain unchanged.
+  - `docs/decisions.md` contains `### D39` recording the narrowed direct fast-path decision:
+    ready channel/mutex/semaphore in-step/fallback, ready-first select scan/limits, immediate
+    single-use spawn+join collapse value/ascription/pinned/fallback shapes, unchanged surfaces and
+    limits (deferred native waiter descriptor, `selectRaw`/standalone timer unchanged), DM1-DM5
+    contract evidence, and the M227 measurement provenance/limits including commit
+    `44d778b720a867b1a10cb6bed5bcd92420621fe7`, host `guanyin`, 32 logical CPUs, `--pin-cpus none`,
+    load range, 60 records over 5 interleaved cycles, `--iterations 1000 --repeats 1`, no
+    thresholds/ratios/fixed-worker claim and raw stream not committed under `bench/results/`. The
+    D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
+    unrenumbered, and the register's last-entry sentence names D39.
+  - The census fixture and page agree on the current fixture totals: the script's pinned totals are
+    `M1 = 180`, `M2 = 172`, `M3a = 632`, `M3b = 358`, the page's pinned table and sum carry the
+    same four values and sum `1342`, the live `## DC1` Then states the same four values, and the
+    page retains the old-to-new provenance history for `tests/direct-machine-fast-path-contract.sh`
+    (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`). The `LeanIn/Async.lean` module docstring
+    states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the
+    spawn+join collapse value/ascription/pinned rules. The implemented/measurement prose in design
+    chapter 14, the design chapter 12 additions, the design chapter 07, async-guide and interface
+    additions, D39 and the module docstring contain none of the excluded vocabulary, while unchanged
+    pre-existing domain uses of words outside those regions are untouched.
+- **Why:** pins the implemented direct-fast-path documentation, the M227 measurement record and its
+  limits, the unchanged public interface/refusal tables, the D39 decision register entry and the
+  census totals together so the documented lowering, measurement values and public promises cannot
+  drift apart.
+- **Limits:** pure text and file reads plus temporary synthetic detector controls; no build, Lean
+  execution, live clock, network, language model or private state is used. The 12 timing rows are
+  compared only for exact equality to the recorded table, never bounded or compared across runs;
+  no speedup, ratio or fixed-worker claim is asserted, and the raw M227 stream is not expected under
+  `bench/results/`.
+- **Focused command:** `nix develop -c bash tests/direct-machine-fast-path-contract.sh DM6`.
+- **Fixture paths:** `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`; checked pages and fixtures
+  `docs/design/14-direct-machine-fast-path.md`, `docs/design/12-machine-spec.md`,
+  `docs/design/07-compiled-machines.md`, `docs/async-guide.md`, `docs/interface.md`,
+  `docs/decisions.md`, `LeanIn/Async.lean` (module docstring), `tests/machine-await-contract.md`,
+  `tests/machine-inlining-contract.md`, `tests/dogfood-census-contract.sh`,
+  `tests/dogfood-census-contract.md`.
