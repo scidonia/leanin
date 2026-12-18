@@ -84,6 +84,13 @@ failure (exit `2`).
   projections) and the axiom dependency sets of the required theorems/witnesses. It does not prove
   the existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
   property; those remain the recorded refinement obligations.
+- The issue #241 residuals remain explicit and are not proved: specific backing-credit identity and
+  storage-generation binding (weaker interchangeable-reference backing with residual-credit object
+  agreement and payload object-lifetime join only), full common-history keyed cancellation (common
+  `HistoryAccepted` remains non-cancellable; `ReadHistoryAccepted` is the one-request cancellable-read
+  profile), H9b full ordered `DomainReplay` (H9a is minimal projection strengthening), and any
+  native refinement, Lean/native ABI mapping, compiler/FFI correspondence, weak-memory proof,
+  linearizability proof, progress/fairness bound or exhaustive mutation/schedule coverage.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -179,6 +186,26 @@ and liveness-only progress statements, A1–A7 cross-references and issue links 
 as semantic evidence. The moved-fragment, §9 near-miss, retired-id and contradictory-wording copies
 must be rejected by the same matcher; the real document must be accepted.
 
+Issue #241 extends the section-scoped matches: §2 requires the interchangeable-reference backing
+and residual-credit object agreement/payload object-lifetime join wording, the legal teardown
+replay premise (`TeardownQuiescent` plus writer relinquishment and extraction release) and the
+distinction between the total `teardownFinish` helper and legal `ComposedStep.teardownFinish`, plus
+the specific backing-credit identity/storage-generation residual; §4 requires per-entry disposition
+(`noticeEntriesDisposed`), cleanup-aware `resolveNotice` keeping partial notices detached,
+`cancelRetireEntry`, `cancelWaiter` preserving captures and fresh receive (`registerFreshConsumer`,
+`takeFreshPayload`, `FreshAccess`); §8 requires timer duration in the due equation,
+`RefusalTarget`/`RefusalCauseValid`/`OutcomeAgrees`, reachable success, authoritative handle/token
+arguments, fresh or reserved child (`ChildFreshOrReserved`, `reservedChildren`), one ordered
+replay, cancel-win, completion-win, prefix projection, storage permutation, `ReadHistoryAccepted`
+and the non-cancellable common `HistoryAccepted` relation; §9 requires per-recipient FIFO head,
+refused-send exclusion, completion authority, completion transfer timing/multiplicity, close
+`.closed` result/cutoff, restricted free evidence with actor match, sorted event-time prefixes,
+state-justified refusal, non-cancellable common-history scope, H9b ordered-`DomainReplay` residual
+and issue #241; §9–§10 require the issue #241 residual, specific-credit,
+native/ABI/weak-memory/linearizability/progress limit wording and issue #241 reference alongside
+#125/#188/#214/#215/#216. Same-run near-miss and contradictory copies moving or removing required
+fragments/terms must be rejected while the real document is accepted.
+
 **Why.** A reader must find each normative boundary in the section that owns it, and the corrected
 mutex/semaphore, route/fallback, refusal, close/drain and fast-path statements must not be omitted or
 contradicted by old wording.
@@ -217,6 +244,24 @@ definitions, states `libuv is one adapter`, references `c/netuv.c`/`LeanIn/Runti
 a libuv-as-adapter sentence outside the seam definitions is accepted. A missing capability or
 malformed section/record is a setup failure (exit `2`), not a pass.
 
+Issue #241 extends the model capability-region binder to include `RefusalTarget`,
+`RefusalCauseValid`, the `IoSeamState.reservedChildren` field declaration,
+`IoSeamState.ChildFreshOrReserved`, `IoSeamStep.reserveChild`/`.childReserved`, the io-seam
+handle-fresh helpers (`IoSeamState.hasDuplicateHandleId`, `IoSeamState.handlePhaseAtGen`,
+`IoSeamState.handleClosedOrClosingAnyGen`), the capability-law mutants and reachable-success facts
+(`capability_timer_arm_due`, `capability_refusal_state_justified`,
+`capability_success_existentials_reachable`, `capability_zero_duration_timer_seam_rejected`,
+`capability_always_closed_cancel_seam_rejected`, `capability_unreachable_success_seam_rejected`,
+`capability_ignored_read_handle_argument_rejected`,
+`capability_ignored_cancel_token_argument_rejected`,
+`io_accept_completed_requires_fresh_or_reserved`,
+`io_accept_completed_listener_self_refused`, `io_accept_reserved_child_witness`), and binds the
+separate cancellable-read replay region to the replay declarations (`ReadHistory`,
+`ReadHistoryAccepted`, `ReadReplayState`, `ReadReplayStep`, `ReadReplayTrace`, `ReadOrderOK`,
+`ReadSnapshot`, `ReadPrefixAgreement`, `readCancelWinHistory`, `readCompletionWinHistory`), while
+keeping the 14 operations, six abstract parameters, absence of adapter identifiers in the seam
+definitions and the libuv-as-adapter note outside the seam definitions unchanged.
+
 **Why.** The issue requires an explicit backend-neutral seam that mentions no libuv types while
 recording libuv only as the first adapter, and the detector must distinguish a seam that names libuv
 types from one that merely names the adapter.
@@ -254,22 +299,45 @@ documents, and runs same-run controls on temporary copies.
   `AssumptionId`/`assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/
   `TraceRefinementCriterion` declarations, states obligations are undischarged and progress premises
   are liveness-only, and keeps the existing A1–A7 rows, native sync core section and lane-handoff
-  section present.
+  section present. Issue #241 additionally binds the lower-layer section to the new model/residual
+  wording (`noticeEntriesDisposed`, `cancelRetireEntry`, `takeFreshPayload`, `ReadHistoryAccepted`,
+  `cancel-win`, `completion-win`, `prefix projection`, `storage permutation`, `RefusalCauseValid`,
+  `RefusalTarget`, `ChildFreshOrReserved`, per-recipient FIFO head and completion authority,
+  `TeardownQuiescent` legal `ComposedStep.teardownFinish` replay, interchangeable-reference backing
+  and object-lifetime join, specific-credit/storage-generation residual, H9b ordered `DomainReplay`
+  residual and issue #241 alongside #125/#188/#214/#215/#216).
 - `docs/proof-strategy.md` has the D38 trusted-base/refinement-obligation paragraph linking the
   contract and model, names the categorized 12 assumptions and 8 obligations with specifications and
   the shared trace criterion, states they are not discharged by the model for the later cleanroom
   layer, and keeps its TCB heading/rows, P8 refinement row and `§4` refinement anchor present.
+  Issue #241 additionally binds the D38 paragraph(s) to the post-review repairs, the reachable
+  success-existential correction, cancel-win/completion-win/prefix-projection/storage-permutation,
+  the common-history FIFO/refusal/completion/close/free-evidence/sorted-prefix/H9a fixes, the
+  interchangeable backing/object-lifetime join and legal teardown replay premise, the explicit
+  specificity/H9b/common-cancellation residuals, issue #241, and the undischarged native
+  refinement/ABI/compiler/weak-memory limits.
 - `docs/decisions.md` has headings D0–D39 present once each in order with D38 after D37 and D39 after
   D38 (D37 and D38 remain historical entries); D38 links the contract
   and model paths, records the categorized 12 assumptions/8 obligation ids/specifications and trace
   criterion, non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean,
   no libuv replacement, libuv one adapter, no libuv types in the seam), missing dependencies,
   liveness-only progress premise and enumeration-not-evidence limits, references issues `#125`,
-  `#188`, `#214`, `#215`, `#216`, contains the corrected per-route/strict-owner fallback wording;
-  D39 is the last `Dxx` heading before `## Open`, and the `## Open` note names D39 as the register's
-  last entry. The fallback-phrase helper requires
+  `#188`, `#214`, `#215`, `#216` and `#241`, contains the corrected per-route/strict-owner fallback
+  wording and preserves the historical #235/#236 paragraphs while adding the issue #241 post-review
+  paragraph (with the channel, capability, ordered-read-replay, common-history H9a/H9b, ownership
+  and residual scope); D39 is the last `Dxx` heading before `## Open`, and the `## Open` note names
+  D39 as the register's last entry. The fallback-phrase helper requires
   the corrected phrase `targeted wake with per-route fallback/refusal (strict owner routes never
   shared fallback)` and rejects the retired phrase `targeted wake with shared fallback/refusal`.
+- The glossary table rows `Lower-layer runtime contract`, `Capability seam` and `History relation`
+  bind the revised model and residual wording (interchangeable-reference backing/object-lifetime
+  join, legal teardown replay, channel per-entry disposition and fresh receive, timer due equation,
+  `RefusalTarget`/`RefusalCauseValid`, reachable successes, authoritative handle/token arguments,
+  fresh/reserved child, `ReadHistoryAccepted` ordered replay and its cancel-win/completion-win/prefix
+  projection/storage permutation profile, common-history FIFO/refused-send/completion authority/
+  transfer/close/free-evidence/sorted-prefix/state-refusal/H9a fixes, common `HistoryAccepted`
+  non-cancellable scope and H9b/specific-credit/full-cancellation residuals); a same-run negative
+  control removing one new required term from a temporary copy is rejected by the same matcher.
 - Same-run controls through the same helpers: a valid copy is accepted; a copy with a broken
   relative link is rejected; a copy with a missing awaitability heading is rejected; a synthetic
   interface paragraph making a positive replacement claim (`replaces libuv`) is rejected by the
@@ -277,7 +345,8 @@ documents, and runs same-run controls on temporary copies.
   lacking the negative statement is rejected; a copy of `docs/decisions.md` carrying the retired
   fallback phrase is rejected by the fallback-phrase helper, a copy carrying the corrected phrase
   with the retired phrase absent is accepted, and a copy with the corrected phrase removed is
-  rejected. A categorized-register control accepts the real decisions copy through the fixed-term
+  rejected; a copy of a glossary row removing an issue #241 required term is rejected by the same
+  row matcher while the real rows are accepted. A categorized-register control accepts the real decisions copy through the fixed-term
   checker and rejects a copy with the `platformGuarantee` class term removed. A decisions copy with
   the D38 heading removed is rejected by the heading-order helper, a copy with the D39 heading
   removed is rejected by the heading-order and last-entry helpers, a copy with a later `Dxx` heading
@@ -554,6 +623,94 @@ only: native refinement, the Lean/native ABI mapping, compiler/FFI correspondenc
 obligations remain explicitly undischarged, and the capacity-one channel proof-slice acceptance is
 abstract only.
 
+Issue #241 extends the same compiled checker and axiom audit without weakening controls. Required
+channel vocabulary and theorems include `ChannelState.noticeEntriesDisposed`,
+`ChannelState.noticeAllDisposed`, `ChannelState.resolveNoticeEntries`,
+`ChannelState.resolveNoticeCleanupOk`, `ChannelState.freshAccessBool`, `ChannelState.FreshAccess`,
+`channelSliceMixedBulkOps`, `channelSliceMixedCancelRetireOps`, `channelSliceFreshReceiveOps`,
+`cancelRetireEntry`, `registerFreshConsumer`, `takeFreshPayload`,
+`channel_notice_non_detached_disposition`, `channel_resolve_notice_partial_stays_detached`,
+`channel_resolve_notice_requires_cleanup`, `channel_cancel_retire_exact_entry`,
+`channel_cancel_waiter_preserves_notice_captures`,
+`channel_fresh_access_requires_live_preparing`, `channel_fresh_receive_requires_access`,
+`channel_stopped_cleanup_fresh_receive_refused`, `channel_slice_accepted_entries_disposed`,
+`channel_slice_mixed_bulk_rejected`, `channel_slice_mixed_cancel_retire_accepted`,
+`channel_fresh_receive_slice_accepted` and
+`channel_fresh_receive_after_unparked_send_witness`; evaluated channel records confirm the
+mixed-bulk trace is rejected, the mixed cancel-retire counterpart and fresh-receive trace are
+accepted, and the good, live-owner and stop-before-commit schedules remain accepted. Required
+capability-law vocabulary and theorems include `SeamOutcome.externalFailure`, `RefusalTarget`,
+`RefusalCauseValid`, `IoSeamState.hasDuplicateHandleId`, `IoSeamState.handlePhaseAtGen`,
+`IoSeamState.handleClosedOrClosingAnyGen`, `IoSeamState.reservedChildren`,
+`IoSeamState.ChildFreshOrReserved`, `IoSeamStep.reserveChild`, `zeroDurationTimerSeam`,
+`alwaysClosedCancelSeam`, `unreachableSuccessSeam`, `ignoredReadHandleSeam`,
+`ignoredCancelTokenSeam`, `ioSeam_handles_id_unique`, `ioSeam_no_duplicate_handle_id`,
+`capability_timer_arm_due`, `capability_zero_duration_timer_seam_rejected`,
+`capability_refusal_state_justified`, `capability_always_closed_cancel_seam_rejected`,
+`capability_unreachable_success_seam_rejected`,
+`capability_ignored_read_handle_argument_rejected`,
+`capability_ignored_cancel_token_argument_rejected`,
+`io_accept_completed_requires_fresh_or_reserved`,
+`io_accept_completed_listener_self_refused`, `io_accept_reserved_child_witness` and the updated
+`capability_success_existentials_reachable` covering all 13 non-clock capabilities. Required
+cancellable-read replay vocabulary and theorems include `ReadOp`, `ReadTarget`, `ReadCallResult`,
+`ReadCall`, `ReadExternalEvent`, `ReadHistory`, `ReadSnapshot`, `ReadReplayAction`,
+`ReadReplayState`, `ReadReplayStep`, `ReadReplayTrace`, `ReadOrderOK`, `readSortedActions`,
+`ReadCallsMatched`, `ReadEventsMatched`, `ReadTerminalFormsMatched`, `ReadPrefixAgreement`,
+`ReadHistoryAccepted`, `readHistoryAccepted_iff_ordered_replay`, `ReadCall.resultEvent?`,
+`ReadReplayState.projection`, `ReadHistory.concreteSnapshotAt`, `readCancelWinHistory`,
+`readCompletionWinHistory`, `readDualTerminalHistory`, `readStoragePermuted`,
+`read_order_storage_perm`, `read_cancel_win_history_accepted`,
+`read_completion_win_history_accepted`, `read_dual_terminal_history_accepted`,
+`read_cancel_win_storage_perm_accepted`, `read_cancel_win_requires_ack_before_release`,
+`read_completion_after_cancel_supplies_ack`, `read_replay_prefix_agreement`,
+`read_replay_endpoint_no_residual_debt`, `read_storage_permutation_accepted`,
+`read_replay_emits_legal_io_steps`, `read_replay_credit_transition_exact`, and the nine
+single-fault rejection theorems; the implemented replay uses `ReadReplayAction.time`/`rank`/
+`tieNats`, the canonical `actions = readSortedActions h` clause of `ReadOrderOK`, per-call
+`ReadCall.resultEvent?` legality, transfer evidence plus released-endpoint credit clearing, and
+step-indexed prefix projection. Required common-history vocabulary and theorems include
+`HistoryState.queues`/`queueOf`/`setQueue`/`appendQueue`, `HistoryState.creditBindings`,
+`concreteSends`/`concreteTakes`/`concreteFifoOK`/`concreteCallIdsOK`/`concreteCloseOK`/
+`concreteSubmitAfterCloseOK`/`concreteRefusalEffectFree`, `TimedEntry`, `sortTimed`,
+`ConcreteCall.visibleEntries`, `ConcreteCall.observedEnd`, `prefixPreservedB`,
+`historyRefusalJustified`, `HistoryEffect.freeAllowed`, `HistoryEffect.actorMatches`,
+`TransferBackedAt`, `TransferConsumptionUnique`, `completionProjection`, `acceptedCallTuples`,
+`ioLifecycle`, `history_take_requires_fifo_head`, `history_fifo_take_skipping_head_rejected`,
+`history_take_requires_committed_bound_credit`, `history_refused_send_not_backing_rejected`,
+`history_terminal_forms_agree`, `history_duplicate_terminal_across_forms_rejected`,
+`history_completion_transfers_prior_and_unique`,
+`history_completion_transfer_future_rejected`, `history_completion_double_consume_rejected`,
+`history_close_requires_closed_result` (the disjunction `a.result = .closed ∨ ∃ r,
+a.result = .refused r`), `history_close_completed_result_rejected`,
+`history_refused_close_no_cutoff_witness`, `history_submit_after_close_refused_witness`,
+`history_free_effect_restricted`, `history_free_delivery_refused`,
+`history_wrong_allocator_rejected`, `history_prefix_sorted_event_time`,
+`history_committed_effect_swap_rejected`, `history_returned_commit_visible_at_commit`,
+`history_accepted_storage_permutation`, `history_transfer_storage_order_irrelevant`,
+`history_refusal_state_justified`, `history_refused_send_open_rejected`,
+`history_refused_take_without_send_witness`, `history_projection_replay_excludes_refused_sends`,
+`history_projection_retains_completions_and_io_lifecycle` and the updated
+`history_accepted_projects_domains`; the checker models completion authority through
+`AbstractLegal.completions_legal`/`completions_nodup`/`completion_results_valid` and
+`HistoryMatches.submitCompletion` (no separate structure is claimed). Ownership and teardown
+vocabulary/theorems include `ComposedInv.residual_credit_objects_agree`,
+`ComposedInv.payload_object_live_for_residual_credit`, `ComposedStep.teardownFinish`,
+`TeardownQuiescent`, `composed_backing_continuous`,
+`composed_live_credit_keeps_payload_obj_live`, `composed_interchangeable_backing_witness`,
+`composed_specific_credit_identity_not_bound`, `composed_teardown_finish_step_inv`,
+`composed_teardown_finish_requires_quiescent` and
+`composed_raw_teardown_claim_not_legal_step`; evaluated records confirm continuous interchangeable
+backing, payload object-lifetime join, and guarded legal teardown distinct from the total helper.
+Behavior records are model-derived (channel slice cases, capability-law refusal/due/reachable/child
+fields, io-seam handle uniqueness and reserved children, read-replay cancel-win/completion-win/
+prefix-projection/negative cases, history FIFO/close/refusal/prefix/projection cases, and
+ownership/teardown cases) rather than self-fulfilling literal markers; the axiom audit remains
+`{propext, Classical.choice, Quot.sound}` with no `sorryAx`, and the existing custom-axiom, sorry,
+nonexistent-theorem and source-forbidden-token controls remain. H9b full ordered `DomainReplay`, full
+common-history keyed cancellation, specific backing-credit identity/storage generation and native
+refinement/ABI/weak-memory/linearizability/progress are not claimed or checked as proved.
+
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
 with a negative control establishes the boundary.
@@ -609,6 +766,17 @@ native refinement/ABI/weak-memory obligation remains undischarged. A temporary c
 a copy with a mismatched contract row class is rejected against the model mapping, a copy with a
 mismatched model `assumptionClass` entry is rejected against the contract, and a copy with
 `obligationDischarged` changed to `true` is rejected; the real files are accepted.
+
+Issue #241 keeps the register sizes, classes, ids and undischarged facts unchanged and adds the
+post-review scope/residual wording to §9/§10: no specific backing-credit identity or
+storage-generation binding (interchangeable-reference backing with object-lifetime join only);
+common `HistoryAccepted` explicitly non-cancellable with `ReadHistoryAccepted` as the cancellable-read
+profile and full common-history keyed cancellation open; H9b full ordered `DomainReplay` open (H9a
+minimal projection strengthening only); no native refinement, Lean/native ABI mapping, compiler/FFI
+correspondence, weak-memory proof, linearizability proof or progress/fairness bound; all eight
+obligations remain undischarged. §9 references issue #241 alongside `#125`, `#188`, `#214`, `#215`
+and `#216`, keeps the missing-dependency/liveness-only/never-safety/A1–A7/D39-last wording, and the
+existing removed-row, class-mismatch, model-class-mismatch and discharged-marker controls remain.
 
 **Why.** The issue requires an explicit categorized trusted-base inventory naming platform
 guarantees, implementation duties and optional adapter choices, missing dependencies, liveness-only

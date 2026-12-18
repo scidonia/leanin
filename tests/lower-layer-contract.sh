@@ -43,6 +43,7 @@ readonly interface_rel="docs/interface.md"
 readonly primitive_rel="docs/primitive-theory.md"
 readonly proof_rel="docs/proof-strategy.md"
 readonly decisions_rel="docs/decisions.md"
+readonly glossary_rel="docs/design/00-glossary.md"
 
 scenario="${1:-}"
 shift || true
@@ -143,6 +144,17 @@ extract_paragraph() {
   ' "$file" >"$out"
 }
 
+extract_block_until_heading() {
+  # extract_block_until_heading <file> <leading literal> <out>
+  local file="$1" lead="$2" out="$3"
+  awk -v s="$lead" '
+    index($0, s) == 1 { captured = 1; print; next }
+    captured && /^## / { exit }
+    captured { print }
+    END { if (!captured) exit 2 }
+  ' "$file" >"$out"
+}
+
 strip_lean_comments() {
   # strip_lean_comments <in> <out>
   perl -0777 -e '
@@ -198,6 +210,11 @@ readonly frag_s5="A mutex/semaphore stores an available permit count only: no he
 readonly frag_s6a="The open → closing → closed close phase is the contract lifecycle convention; a primitive whose public surface exposes only closed admission is represented as closing while accepted buffered items remain drainable and closed only once drained, without adding a public phase accessor."
 readonly frag_s6b="Drain/settlement results are settled, notSealed and blocked; accepted work still pending under closing maps to blocked, not a separate public pending result."
 readonly frag_s7="The SPSC fast path must not take a mutex, allocate a Lean object, create a per-item ticket, Join, waiter or result cell, drop a reference, or invoke Lean-level code/callbacks (lean_apply_*); the required one-time lean_mark_mt/lean_inc on an accepted borrowed payload is ownership work, not an allocation."
+readonly frag_s2_241="Backing uses interchangeable-reference semantics: a slot payload or unretired detached batch is continuously backed while at least one live non-caller-owned credit for the same payload exists"
+readonly frag_s2_teardown='the legal replay transition `ComposedStep.teardownFinish` requires explicit `TeardownQuiescent` together with writer relinquishment (`claimant = none`) and extraction release'
+readonly frag_s4_241="The per-entry disposition invariant \`ChannelState.noticeEntriesDisposed\` requires every non-detached notice"
+readonly frag_s8_241a="The cancellable-read profile is \`ReadHistoryAccepted\` over \`ReadHistory\`"
+readonly frag_s8_241b="distinct from the common non-cancellable \`HistoryAccepted\` relation."
 
 ll1_match() {
   # ll1_match <doc> <workdir> <log> — 0 all relations hold; 1 some relation failed.
@@ -273,10 +290,12 @@ ll1_match() {
   done
 
   # §2: ownership/refcounting, corrected refusal wording and the repaired lifetime/credit rules.
-  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once" "Zero-reference lifetime" "pin" "Per-argument credit ledger" "ComposedOwnership" "residual release"; do
+  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once" "Zero-reference lifetime" "pin" "Per-argument credit ledger" "ComposedOwnership" "residual release" "interchangeable-reference semantics" "object-lifetime join" "residual_credit_objects_agree" "payload_object_live_for_residual_credit" "composed_specific_credit_identity_not_bound" "specific backing-credit identity" "storage-generation binding" "is a total helper equal to" "ComposedStep.teardownFinish" "TeardownQuiescent" "writer relinquishment" "extraction release" "composed_teardown_finish_step_inv" "composed_raw_teardown_claim_not_legal_step"; do
     need sec2 "$lit"
   done
   need_exact sec2 "$frag_s2"
+  need_exact sec2 "$frag_s2_241"
+  need_exact sec2 "$frag_s2_teardown"
   forbid sec2 "dropped on refusal"
 
   # §3: slot lifecycle, ordering, reuse, tombstone and the repaired extraction/abort rules.
@@ -285,11 +304,12 @@ ll1_match() {
   done
 
   # §4: waiter phases, wake hint, no-lost-wake, arm bit, both route fragments and the commit/notice repairs.
-  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit" "State-and-lock protocol" "uniquely identified notice" "strictRefused" "never rolls back a committed send" "registration generation" "Detached notices are conserved by identity" "single-waiter" "separate SPSC subscription" "explicit abstraction map" "named cleanup owner" "Capacity-one channel slice"; do
+  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit" "State-and-lock protocol" "uniquely identified notice" "strictRefused" "never rolls back a committed send" "registration generation" "Detached notices are conserved by identity" "single-waiter" "separate SPSC subscription" "explicit abstraction map" "named cleanup owner" "Capacity-one channel slice" "per-entry disposition" "noticeEntriesDisposed" "resolveNotice" "resolveNoticeCleanupOk" "cleanup-aware" "channel_resolve_notice_partial_stays_detached" "cancelRetireEntry" "cancelWaiter" "channel_cancel_waiter_preserves_notice_captures" "fresh authority" "registerFreshConsumer" "takeFreshPayload" "FreshAccess" "channelSliceMixedBulkOps" "channelSliceMixedCancelRetireOps" "channelSliceFreshReceiveOps" "channel_stopped_cleanup_fresh_receive_refused"; do
     need sec4 "$lit"
   done
   need_exact sec4 "$frag_s4a"
   need_exact sec4 "$frag_s4b"
+  need_exact sec4 "$frag_s4_241"
 
   # §5: capacity/accounting, corrected mutex/semaphore discipline and the repaired identity/ring/mutex rules.
   for lit in "positive capacity" "accepted = drained + buffered" "mutex" "semaphore" "Ghost item identity" "offeredItems" "concurrent producer arrival order" "Commitment and notification" "wakeFailed" "matched-acquisition model" "linear release rights" "net-count bound" "Permit width"; do
@@ -316,9 +336,12 @@ ll1_match() {
   need_exact sec7 "$frag_s7"
 
   # §8: backend-neutral capability seam names, adapter statement and identity-keyed history rules.
-  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering"; do
+  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering" "RefusalTarget" "RefusalCauseValid" "OutcomeAgrees" "externalFailure" "state/target/input/external-failure-justified" "reachable : IoSeamState → Prop" "reachable success existentials" "accepted input in a reachable state" "capability_success_existentials_reachable" "capability_unreachable_success_seam_rejected" "authoritative handle/token arguments" "tokenOf" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "fresh or explicitly reserved child handle" "reservedChildren" "ChildFreshOrReserved" "reserveChild" "childReserved" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "requested duration in the due equation" "capability_timer_arm_due" "capability_zero_duration_timer_seam_rejected" "capability_refusal_state_justified" "capability_always_closed_cancel_seam_rejected" "one ordered replay" "ReadHistoryAccepted" "cancel-win" "completion-win" "prefix projection" "storage permutation" "ReadPrefixAgreement" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_storage_permutation_accepted" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "nine single-fault mutations"; do
     need sec8 "$lit"
   done
+  need_exact sec8 "$frag_s8_241a"
+  need_exact sec8 "$frag_s8_241b"
+  forbid sec8 "success existentials are abstract"
   local cap
   for cap in readinessRegister readinessCancel cancel closeHandle timerArm timerCancel clockNow wakeCrossThread listenerBind listenerAccept streamConnect streamRead streamWrite streamClose; do
     need sec8 "$cap"
@@ -332,7 +355,7 @@ ll1_match() {
   for id in objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary callbackBoundary ioCapabilitySeam leanPolicyBoundary; do
     need sec9 "$id"
   done
-  for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216"; do
+  for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216" "issue #241" "per-recipient FIFO head" "HistoryState.queues" "refused sends" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" "cutoff only on successful close" "freeAllowed" "actorMatches" "sorted event-time prefixes" "state-justified refusal" "non-cancellable" "ReadHistoryAccepted" "H9b" "DomainReplay" "interchangeable-reference backing" "object-lifetime join" "teardown replay" "specific backing-credit identity" "storage-generation binding" "all eight obligations remain undischarged" "concreteCallIdsOK" "visibleEntries" "H9a"; do
     need sec9 "$lit"
   done
   for id in pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
@@ -367,7 +390,28 @@ ll1_match() {
     "No public API route" \
     "README/CLI help" \
     "performance claim" \
-    "weak-memory or refinement proof"; do
+    "weak-memory or refinement proof" \
+    "Explicit residuals after issue #241" \
+    "Specific backing-credit identity and storage-generation binding" \
+    "interchangeable-reference backed with object-lifetime join" \
+    "remains non-cancellable" \
+    "ReadHistoryAccepted" \
+    "one-request cancellable-read profile" \
+    "H9b full ordered" \
+    "DomainReplay" \
+    "ordered call/completion replay" \
+    "shared waiter generations" \
+    "notice IDs" \
+    "HistoryState" \
+    "H9a projection strengthening is not full ordered domain replay" \
+    "linearizability" \
+    "progress/fairness bound" \
+    "native refinement" \
+    "Lean/native ABI mapping" \
+    "compiler/FFI correspondence" \
+    "weak-memory proof" \
+    "all eight obligations remain undischarged" \
+    "issue #241"; do
     need sec10 "$lit"
   done
   return "$failed"
@@ -430,6 +474,78 @@ run_ll1() {
     setup_error "LL1 retired-assumption-id control was not rejected" "$(cat "$work/retired-id.log")"
   fi
   printf 'll1|role=detector-control|case=retired-assumption-id|rejected=1|done=1\n'
+
+  # Negative near-miss: move the issue #241 §2 backing term out of §2 into §10.
+  local moved_s2="interchangeable-reference semantics"
+  if ! FRAG="$moved_s2" perl -0777 -pe 's/\Q$ENV{FRAG}\E/backing semantics./g' "$contract_rel" >"$work/move-s2-241.md"; then
+    setup_error "LL1 §2 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s2-241.md"; then
+    setup_error "LL1 §2 issue #241 control did not remove the backing term"
+  fi
+  printf '\n%s\n' "$moved_s2" >>"$work/move-s2-241.md"
+  if ll1_match "$work/move-s2-241.md" "$work/move-s2-241" "$work/move-s2-241.log"; then
+    setup_error "LL1 §2 issue #241 near-miss moved the backing term out of §2 and the matcher accepted it" \
+      "$(cat "$work/move-s2-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s2-interchangeable-backing|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §4 per-entry disposition term out of §4 into §10.
+  local moved_s4="per-entry disposition"
+  if ! FRAG="$moved_s4" perl -0777 -pe 's/\Q$ENV{FRAG}\E/entry disposition./g' "$contract_rel" >"$work/move-s4-241.md"; then
+    setup_error "LL1 §4 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s4-241.md"; then
+    setup_error "LL1 §4 issue #241 control did not remove the per-entry disposition term"
+  fi
+  printf '\n%s\n' "$moved_s4" >>"$work/move-s4-241.md"
+  if ll1_match "$work/move-s4-241.md" "$work/move-s4-241" "$work/move-s4-241.log"; then
+    setup_error "LL1 §4 issue #241 near-miss moved the per-entry disposition term out of §4 and the matcher accepted it" \
+      "$(cat "$work/move-s4-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s4-per-entry-disposition|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §8 cancellable-read term out of §8 into §10.
+  local moved_s8="ReadHistoryAccepted"
+  if ! FRAG="$moved_s8" perl -0777 -pe 's/\Q$ENV{FRAG}\E/ReadHistoryActivated/g' "$contract_rel" >"$work/move-s8-241.md"; then
+    setup_error "LL1 §8 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-241.md"; then
+    setup_error "LL1 §8 issue #241 control did not remove ReadHistoryAccepted"
+  fi
+  printf '\n%s\n' "$moved_s8" >>"$work/move-s8-241.md"
+  if ll1_match "$work/move-s8-241.md" "$work/move-s8-241" "$work/move-s8-241.log"; then
+    setup_error "LL1 §8 issue #241 near-miss moved ReadHistoryAccepted out of §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-read-history-accepted|rejected=1|done=1\n'
+
+  # Negative control: inject the superseded S236 reachability wording into §8.
+  awk '
+    { print }
+    $0 == "## 8. Backend-neutral event-loop/I/O capability seam" {
+      print "The law success existentials are abstract and require only an accepted input."
+    }
+  ' "$contract_rel" >"$work/superseded-s8.md"
+  if ll1_match "$work/superseded-s8.md" "$work/superseded-s8" "$work/superseded-s8.log"; then
+    setup_error "LL1 §8 superseded success-existentials control was not rejected" "$(cat "$work/superseded-s8.log")"
+  fi
+  printf 'll1|role=detector-control|case=superseded-s8-success-existentials|rejected=1|done=1\n'
+
+  # Negative near-miss: move the new §9 FIFO-head term out of §9 into §10.
+  local moved_s9="per-recipient FIFO head"
+  if ! FRAG="$moved_s9" perl -0777 -pe 's/\Q$ENV{FRAG}\E/FIFO head removed/g' "$contract_rel" >"$work/move-s9-241.md"; then
+    setup_error "LL1 §9 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-241.md"; then
+    setup_error "LL1 §9 issue #241 control did not remove the FIFO-head term"
+  fi
+  printf '\n%s\n' "$moved_s9" >>"$work/move-s9-241.md"
+  if ll1_match "$work/move-s9-241.md" "$work/move-s9-241" "$work/move-s9-241.log"; then
+    setup_error "LL1 §9 issue #241 near-miss moved the FIFO-head term out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-fifo-head|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL1 assertions hold\n'
 }
 
@@ -446,6 +562,16 @@ model_capability_region() {
   local model="$1" out="$2"
   awk '
     /^\/-! ## Backend-neutral event-loop and I\/O capability seam -\/$/ { captured = 1; print; next }
+    captured && /^\/-! ## / { exit }
+    captured { print }
+    END { if (!captured) exit 2 }
+  ' "$model" >"$out"
+}
+
+model_read_region() {
+  local model="$1" out="$2"
+  awk '
+    /^\/-! ## One cancellable read through an ordered replay using `IoSeamStep` -\/$/ { captured = 1; print; next }
     captured && /^\/-! ## / { exit }
     captured { print }
     END { if (!captured) exit 2 }
@@ -491,20 +617,27 @@ run_ll2() {
     setup_error "contract §8 has no single adapter-note boundary"
   model_capability_region "$model_rel" "$work/modelcap" ||
     setup_error "the model capability seam region could not be extracted"
+  model_read_region "$model_rel" "$work/modelread" ||
+    setup_error "the model cancellable-read replay region could not be extracted"
 
   local real_log="$work/real.log"
   : >"$real_log"
   local failed=0
 
-  local seam_uv model_uv
+  local seam_uv model_uv read_uv
   seam_uv="$(uv_identifier_count "$work/seam")"
   model_uv="$(uv_identifier_count "$work/modelcap")"
+  read_uv="$(uv_identifier_count "$work/modelread")"
   [ "$seam_uv" -eq 0 ] || {
     printf '§8 seam definitions contain %s adapter-library identifier(s)\n' "$seam_uv" >>"$real_log"
     failed=1
   }
   [ "$model_uv" -eq 0 ] || {
     printf 'model capability seam contains %s adapter-library identifier(s)\n' "$model_uv" >>"$real_log"
+    failed=1
+  }
+  [ "$read_uv" -eq 0 ] || {
+    printf 'model read-replay region contains %s adapter-library identifier(s)\n' "$read_uv" >>"$real_log"
     failed=1
   }
 
@@ -574,9 +707,15 @@ run_ll2() {
       failed=1
     fi
   done
-  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused"; do
+  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused" "RefusalTarget" "RefusalCauseValid" "IoSeamState.hasDuplicateHandleId" "IoSeamState.handlePhaseAtGen" "IoSeamState.handleClosedOrClosingAnyGen" "reservedChildren : List HandleId" "IoSeamState.ChildFreshOrReserved" "reserveChild" "childReserved" "zeroDurationTimerSeam" "alwaysClosedCancelSeam" "unreachableSuccessSeam" "ignoredReadHandleSeam" "ignoredCancelTokenSeam" "capability_timer_arm_due" "capability_refusal_state_justified" "capability_success_existentials_reachable" "capability_zero_duration_timer_seam_rejected" "capability_always_closed_cancel_seam_rejected" "capability_unreachable_success_seam_rejected" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "ioSeam_handles_id_unique" "ioSeam_no_duplicate_handle_id" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness"; do
     if ! grep -Fq -- "$lit" "$work/modelcap"; then
       printf 'model capability region missing I/O state-history vocabulary: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
+  for lit in "ReadOp" "ReadTarget" "ReadCallResult" "ReadCall" "ReadExternalEvent" "ReadHistory" "ReadSnapshot" "ReadReplayAction" "ReadReplayState" "ReadReplayStep" "ReadReplayTrace" "ReadOrderOK" "ReadPrefixAgreement" "ReadHistoryAccepted" "readSortedActions" "readActions" "readActionKey" "ReadCallsMatched" "ReadEventsMatched" "ReadTerminalFormsMatched" "readHistoryAccepted_iff_ordered_replay" "ReadCall.resultEvent?" "ReadReplayState.projection" "ReadHistory.concreteSnapshotAt" "readCancelWinHistory" "readCompletionWinHistory" "readDualTerminalHistory" "readStoragePermuted" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_dual_terminal_history_accepted" "read_cancel_win_requires_ack_before_release" "read_completion_after_cancel_supplies_ack" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "read_storage_permutation_accepted" "read_replay_emits_legal_io_steps" "read_replay_credit_transition_exact"; do
+    if ! grep -Fq -- "$lit" "$work/modelread"; then
+      printf 'model read-replay region missing declaration: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
@@ -697,6 +836,61 @@ check_fixed_terms() {
     fi
   done
   rm -f "$normfile"
+  return "$failed"
+}
+
+extract_glossary_row() {
+  # extract_glossary_row <glossary> <label> <out> — one row starting `| <label> ...`.
+  local file="$1" label="$2" out="$3"
+  local count
+  count="$(awk -v p="| $label" 'index($0, p) == 1 { n++ } END { print n + 0 }' "$file")"
+  [ "$count" -eq 1 ] || return 2
+  awk -v p="| $label" 'index($0, p) == 1 { print }' "$file" >"$out"
+}
+
+check_glossary_rows() {
+  # check_glossary_rows <glossary> <workdir> <log> — 0 all rows bind terms; 1 rejected.
+  local file="$1" work="$2" log="$3" failed=0
+  mkdir -p "$work" || return 2
+  extract_glossary_row "$file" "Lower-layer runtime contract" "$work/row-lower" || {
+    printf 'glossary row missing or repeated: Lower-layer runtime contract\n' >>"$log"
+    return 1
+  }
+  extract_glossary_row "$file" "Capability seam" "$work/row-cap" || {
+    printf 'glossary row missing or repeated: Capability seam\n' >>"$log"
+    return 1
+  }
+  extract_glossary_row "$file" "History relation" "$work/row-hist" || {
+    printf 'glossary row missing or repeated: History relation\n' >>"$log"
+    return 1
+  }
+  check_fixed_terms "$work/row-lower" "$log" \
+    "issue #241" "interchangeable-reference backing" "object-lifetime join" \
+    "legal teardown replay" "ComposedStep.teardownFinish" "TeardownQuiescent" \
+    "noticeEntriesDisposed" "resolveNotice" "cancelRetireEntry" "cancelWaiter" \
+    "takeFreshPayload" "FreshAccess" "RefusalTarget" "RefusalCauseValid" \
+    "fresh/reserved child" "ReadHistoryAccepted" "cancellable read ordered replay" \
+    "H9b" "DomainReplay" "specific backing-credit identity" \
+    "full common-history keyed cancellation" "linearizability" \
+    "not a proof or refinement of the existing C state machines" || failed=1
+  check_fixed_terms "$work/row-cap" "$log" \
+    "reachable accepted input" "capability_success_existentials_reachable" \
+    "capability_unreachable_success_seam_rejected" "capability_timer_arm_due" \
+    "RefusalCauseValid" "RefusalTarget" "OutcomeAgrees" "tokenOf" \
+    "reservedChildren" "ChildFreshOrReserved" "reserveChild" \
+    "io_accept_reserved_child_witness" || failed=1
+  check_fixed_terms "$work/row-hist" "$log" \
+    "per-recipient FIFO head queue" "refused-send exclusion" \
+    "completion authority across call and event forms" \
+    "completion-transfer timing/multiplicity" "result/cutoff" \
+    "restricted free evidence with actor match" "sorted event-time prefixes" \
+    "state-justified refusal" "H9a projection strengthening" \
+    "history_projection_replay_excludes_refused_sends" \
+    "history_projection_retains_completions_and_io_lifecycle" "ioLifecycle" \
+    "H9b full ordered" "DomainReplay" "remains open and is not claimed" \
+    "non-cancellable" "ReadHistoryAccepted" \
+    "one-request cancellable-read ordered replay profile" \
+    "full common-history keyed cancellation remains a residual" || failed=1
   return "$failed"
 }
 
@@ -861,6 +1055,7 @@ run_ll3() {
   require_file "$primitive_rel" "$primitive_rel"
   require_file "$proof_rel" "$proof_rel"
   require_file "$decisions_rel" "$decisions_rel"
+  require_file "$glossary_rel" "$glossary_rel"
   require_file "$contract_rel" "$contract_rel"
   require_file "$model_rel" "$model_rel"
   local work="$tmp/ll3"
@@ -902,7 +1097,19 @@ run_ll3() {
       "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
       "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
       "assumptionPremises" "A1–A7" "liveness claims only" "not semantic evidence" \
-      "Missing dependencies" "platformGuarantee" "implementationDuty" "optionalAdapter" || failed=1
+      "Missing dependencies" "platformGuarantee" "implementationDuty" "optionalAdapter" \
+      "issue #241" "noticeEntriesDisposed" "resolveNotice" "cancelRetireEntry" "registerFreshConsumer" \
+      "takeFreshPayload" "FreshAccess" "ReadHistoryAccepted" "cancel-win" "completion-win" \
+      "prefix projection" "storage permutation" "RefusalCauseValid" "RefusalTarget" \
+      "ChildFreshOrReserved" "per-recipient FIFO head" "completion authority" \
+      "TransferBackedAt" "TransferConsumptionUnique" "freeAllowed" "actorMatches" \
+      "sorts event-time prefixes" "state-justified refusal" "TeardownQuiescent" \
+      "ComposedStep.teardownFinish" "interchangeable-reference backing" "object-lifetime join" \
+      "legal teardown replay" "specific backing-credit identity" "storage generation" \
+      "H9a" "H9b" "DomainReplay" "non-cancellable" "no native refinement" \
+      "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
+      "linearizability proof" "progress/fairness bound" \
+      "all eight obligations remain undischarged" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/primitive-section" || {
@@ -913,6 +1120,13 @@ run_ll3() {
       grep -Fq -- "$id" "$work/primitive-section" || {
         printf 'primitive-theory section missing obligation id %s\n' "$id" >>"$real_log"; failed=1
       }
+    done
+    local issue
+    for issue in 125 188 214 215 216 241; do
+      if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/primitive-section"; then
+        printf 'primitive-theory lower-layer section missing issue reference #%s\n' "$issue" >>"$real_log"
+        failed=1
+      fi
     done
   fi
   local model_flat
@@ -946,7 +1160,7 @@ run_ll3() {
     "| A1 " "| A2 " "| A3 " "| A4 " "| A5 " "| A6 " "| A7 " || failed=1
 
   # --- docs/proof-strategy.md --------------------------------------------------------
-  extract_paragraph "$proof_rel" "**The lower-layer runtime contract adds" "$work/proof-block" ||
+  extract_block_until_heading "$proof_rel" "**The lower-layer runtime contract adds" "$work/proof-block" ||
     { printf 'proof-strategy D38 paragraph is absent\n' >>"$real_log"; failed=1; }
   if [ -s "$work/proof-block" ]; then
     check_block_links "$work/proof-block" "$repo_root/docs" "$real_log" \
@@ -965,7 +1179,18 @@ run_ll3() {
       "internal stuttering" "real-time order for nonoverlapping calls" "intermediate ownership" \
       "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
       "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
-      "not semantic evidence" || failed=1
+      "not semantic evidence" "issue #241" "is superseded" "reachable accepted input" \
+      "capability_success_existentials_reachable" "RefusalCauseValid" "RefusalTarget" \
+      "ChildFreshOrReserved" "cancel-win" "completion-win" "prefix projection" "storage permutation" \
+      "ReadHistoryAccepted" "noticeEntriesDisposed" "cancelRetireEntry" "takeFreshPayload" \
+      "per-recipient FIFO head" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" \
+      "result/cutoff" "HistoryEffect.freeAllowed" "sorted event-time prefixes" \
+      "state-justified refusal" "H9a projection strengthening" "H9b" "DomainReplay" \
+      "interchangeable-reference backing" "object-lifetime join" "teardown replay" \
+      "TeardownQuiescent" "specific backing-credit identity" "storage generation" \
+      "non-cancellable" "no native refinement" "Lean/native ABI mapping" \
+      "compiler/FFI correspondence" "weak-memory proof" "linearizability proof" \
+      "progress/fairness bound" "all eight obligations remain undischarged" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/proof-block" || {
@@ -976,6 +1201,13 @@ run_ll3() {
       grep -Fq -- "$id" "$work/proof-block" || {
         printf 'proof-strategy D38 paragraph missing obligation id %s\n' "$id" >>"$real_log"; failed=1
       }
+    done
+    local issue
+    for issue in 125 188 214 215 216 241; do
+      if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/proof-block"; then
+        printf 'proof-strategy D38 block missing issue reference #%s\n' "$issue" >>"$real_log"
+        failed=1
+      fi
     done
   fi
   check_fixed_terms "$proof_rel" "$real_log" \
@@ -1013,7 +1245,19 @@ run_ll3() {
       "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" \
       "badTraceRefinementCriterion_rejected" "compilerFfiLayout" "eventLoopTransportProfile" \
       "progressFairnessPremise" "liveness premise" "never safety" "assumptionPremises" "A1–A7" \
-      "enumerates constructors only" "not semantic evidence" || failed=1
+      "enumerates constructors only" "not semantic evidence" \
+      "issue #241" "noticeEntriesDisposed" "resolveNoticeCleanupOk" "cancelRetireEntry" \
+      "registerFreshConsumer" "takeFreshPayload" "FreshAccess" "RefusalTarget" "RefusalCauseValid" \
+      "ChildFreshOrReserved" "ReadHistoryAccepted" "one ordered replay" "cancel-win" \
+      "completion-win" "prefix projection" "storage permutation" "per-recipient FIFO head" \
+      "refused sends" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" \
+      "freeAllowed" "actorMatches" "sorts event-time prefixes" "state-justified refusal" \
+      "H9a" "H9b" "DomainReplay" "interchangeable-reference backing" "object-lifetime join" \
+      "legal teardown replay" "TeardownQuiescent" "ComposedStep.teardownFinish" \
+      "specific backing-credit identity" "storage-generation binding" "non-cancellable" \
+      "no native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
+      "weak-memory proof" "linearizability proof" "progress/fairness bound" \
+      "all eight obligations remain undischarged" || failed=1
     decisions_fallback_phrases_ok "$work/d38-block" "$real_log" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
@@ -1027,13 +1271,14 @@ run_ll3() {
       }
     done
     local issue
-    for issue in 125 188 214 215 216; do
+    for issue in 125 188 214 215 216 241; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/d38-block"; then
         printf 'D38 missing issue reference #%s\n' "$issue" >>"$real_log"
         failed=1
       fi
     done
   fi
+  check_glossary_rows "$glossary_rel" "$work/glossary-check" "$real_log" || failed=1
   decisions_fallback_phrases_ok "$decisions_rel" "$real_log" || failed=1
   check_decisions_open_last_entry "$decisions_rel" "$real_log" || failed=1
   local last_dxx=""
@@ -1229,6 +1474,49 @@ EOF
     setup_error "LL3 valid-decisions-copy control was not accepted by Open last entry" "$(cat "$work/valid-decisions-copy-open.log")"
   fi
   printf 'll3|role=detector-control|case=valid-decisions-copy|accepted=1|done=1\n'
+
+  # Same-run controls for the glossary row relation: a valid copy is accepted and a copy
+  # removing one issue #241 required term is rejected by the same row matcher.
+  mkdir -p "$work/glossary-real" || setup_error "cannot create glossary control directory"
+  : >"$work/glossary-real.log"
+  if ! check_glossary_rows "$glossary_rel" "$work/glossary-real" "$work/glossary-real.log"; then
+    setup_error "LL3 valid glossary-row control was not accepted" "$(cat "$work/glossary-real.log")"
+  fi
+  printf 'll3|role=detector-control|case=valid-glossary-rows|accepted=1|done=1\n'
+
+  if ! perl -0777 -pe 's/\QnoticeEntriesDisposed\E/noticeEntriesRemoved/g' "$glossary_rel" >"$work/glossary-missing-term.md"; then
+    setup_error "cannot write missing-glossary-term control copy"
+  fi
+  if cmp -s "$glossary_rel" "$work/glossary-missing-term.md"; then
+    setup_error "LL3 missing-glossary-term control did not change the glossary row"
+  fi
+  mkdir -p "$work/glossary-neg" || setup_error "cannot create glossary negative-control directory"
+  : >"$work/glossary-neg.log"
+  if check_glossary_rows "$work/glossary-missing-term.md" "$work/glossary-neg" "$work/glossary-neg.log"; then
+    setup_error "LL3 missing-glossary-term control was not rejected" "$(cat "$work/glossary-neg.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-glossary-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #241 D38 term: a copy missing RefusalTarget is rejected.
+  if ! perl -0777 -pe 's/\QRefusalTarget\E/RefusalCauseRemoved/g' "$decisions_rel" >"$work/d38-missing-term.md"; then
+    setup_error "cannot write d38-missing-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-term.md"; then
+    setup_error "LL3 d38-missing-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-term.md" >"$work/d38-missing-term.block" ||
+    setup_error "LL3 d38-missing-term block extraction failed"
+  : >"$work/d38-missing-term.log"
+  if check_fixed_terms "$work/d38-missing-term.block" "$work/d38-missing-term.log" \
+    "RefusalTarget" "RefusalCauseValid" "ReadHistoryAccepted" "H9b"; then
+    setup_error "LL3 d38-missing-term control was not rejected" "$(cat "$work/d38-missing-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-241-term|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL3 assertions hold\n'
 }
 
@@ -3475,7 +3763,21 @@ check_ll5() {
     "Missing dependency recorded explicitly" "liveness claims only" "never a safety" \
     "assumptionPremises" "A1–A7" "transparent status marker" "enumeration-only" \
     "not semantic evidence" \
-    "#125" "#188" "#214" "#215" "#216" \
+    "#125" "#188" "#214" "#215" "#216" "#241" "issue #241" \
+    "per-recipient FIFO head" "refused sends" "completion authority" \
+    "TransferBackedAt" "TransferConsumptionUnique" "cutoff only on successful close" \
+    "freeAllowed" "actorMatches" "sorted event-time prefixes" "state-justified refusal" \
+    "non-cancellable" "ReadHistoryAccepted" "H9b" "DomainReplay" \
+    "interchangeable-reference backing" "object-lifetime join" "teardown replay" \
+    "TeardownQuiescent" "ComposedStep.teardownFinish" "specific backing-credit identity" \
+    "storage-generation binding" "history_close_requires_closed_result" \
+    "history_take_requires_fifo_head" "noticeEntriesDisposed" "cancelRetireEntry" \
+    "takeFreshPayload" "RefusalTarget" "RefusalCauseValid" "ChildFreshOrReserved" \
+    "timer duration in the due equation" "reachable success" \
+    "authoritative handle/token arguments" "one ordered replay" "cancel-win" "completion-win" \
+    "prefix projection" "storage permutation" "all eight obligations remain undischarged" \
+    "native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
+    "linearizability proof" "progress/fairness bound" \
     "../interface.md" "../primitive-theory.md" "../proof-strategy.md" "../decisions.md" || failed=1
   check_fixed_terms "$model" "$log" \
     "a proof of the existing C implementation" \
@@ -3498,7 +3800,17 @@ check_ll5() {
     "sorry" "@[extern]" "FFI/IO" \
     "No obligation discharge or semantic evidence from enumeration" \
     "no_obligation_discharged" "never safety" \
-    "No public API route" "README/CLI help" "performance claim" || failed=1
+    "No public API route" "README/CLI help" "performance claim" \
+    "Explicit residuals after issue #241" \
+    "Specific backing-credit identity and storage-generation binding" \
+    "interchangeable-reference backed with object-lifetime join" \
+    "remains non-cancellable" "ReadHistoryAccepted" "one-request cancellable-read profile" \
+    "H9b full ordered" "DomainReplay" "ordered call/completion replay" \
+    "shared waiter generations" "notice IDs" \
+    "H9a projection strengthening is not full ordered domain replay" \
+    "linearizability" "progress/fairness bound" "native refinement" \
+    "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
+    "all eight obligations remain undischarged" "issue #241" || failed=1
   return "$failed"
 }
 
@@ -3561,6 +3873,32 @@ run_ll5() {
     setup_error "LL5 discharged-marker control was not rejected"
   fi
   printf 'll5|role=detector-control|case=discharged-marker|rejected=1|done=1\n'
+
+  # Negative control: removing the new issue #241 residual term from §10 is rejected.
+  if ! perl -0777 -pe 's/\Qinterchangeable-reference backed\E/backing_term_removed/g' "$contract_rel" >"$work/neg-residual.md"; then
+    setup_error "LL5 residual-term control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-residual.md"; then
+    setup_error "LL5 residual-term control did not change the contract"
+  fi
+  : >"$work/neg-residual.log"
+  if check_ll5 "$work/neg-residual.md" "$model_rel" "$work/neg-residual" "$work/neg-residual.log"; then
+    setup_error "LL5 residual-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-residual-term|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #241 reference from the contract is rejected.
+  if ! perl -0777 -pe 's/\Q#241\E/#240/g' "$contract_rel" >"$work/neg-issue241.md"; then
+    setup_error "LL5 issue-241 control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-issue241.md"; then
+    setup_error "LL5 issue-241 control did not change the contract"
+  fi
+  : >"$work/neg-issue241.log"
+  if check_ll5 "$work/neg-issue241.md" "$model_rel" "$work/neg-issue241" "$work/neg-issue241.log"; then
+    setup_error "LL5 issue-241 control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-241|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL5 assertions hold\n'
 }
 
