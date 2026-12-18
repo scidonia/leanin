@@ -1395,6 +1395,23 @@ run_ll4() {
     historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
     historyEffectEvidencePolicyExpected
     composedInitial TeardownQuiescent SlotCreditBound BackingCredit teardownBegin teardownFinish
+    ReadTarget ReadOp ReadCallResult ReadCall ReadExternalEvent ReadHistory ReadSnapshot
+    ReadReplayAction ReadReplayState readInitialState ReadReplayStep ReadReplayTrace
+    ReadPrefixAgreement ReadHistoryAccepted ReadOrderOK readActions readSortedActions
+    sortActions insertAction natListLe readActionKey readApply? ioSeamApply?
+    readCancelWinHistory readCompletionWinHistory readDualTerminalHistory
+    readStoragePermuted readDuplicateTerminalHistory readSwappedTokenHistory
+    readStaleGenerationHistory readCompletionBeforeSubmitHistory
+    readWrongTerminalKindHistory readReleaseBeforeAckHistory
+    readDuplicateCreditHistory readFutureCreditHistory readPostCloseSubmitHistory
+    readPrecedesB readEventOrderIndex readActionEmits? handleOpenB handlePresentB
+    handleClosingB handleFreshB canonicalFreshB noClosedHandleForB terminalFreshB
+    requestPendingB requestPendingOrCancelRequestedB terminalShapeOKB
+    childFreshOrReservedB terminalChildOKB noActiveReadinessB
+    requestTerminalAckPendingB requestReleasableB requestRetirableB
+    readResidualDebt readHasUnreleased readNodupB readCallCreditOK
+    ReadCallsMatched ReadEventsMatched ReadTerminalFormsMatched readHistoryAcceptedB
+    readCallStructureOK readTerminalFormsOK readCreditTransfersOK readPrefixOKB
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -1608,6 +1625,21 @@ run_ll4() {
     obligationRegister_nodup obligationRegister_complete no_obligation_discharged register_sizes
     traceRefinementCriterion_holds badTraceRefinementCriterion_rejected
     obligationSpecs_complete obligationSpecs_nonempty obligationSpecs_share_criterion
+    ioSeamApply?_sound readApply?_sound readReplayTrace_sound
+    readHistoryAccepted_iff_ordered_replay readActionKey_inj sortActions_eq_of_perm
+    sortActions_perm sortActions_pairwise read_order_storage_perm
+    read_replay_prefix_agreement read_replay_endpoint_no_residual_debt
+    read_cancel_win_history_accepted read_completion_win_history_accepted
+    read_dual_terminal_history_accepted
+    read_cancel_win_requires_ack_before_release
+    read_completion_after_cancel_supplies_ack
+    read_storage_permutation_accepted read_cancel_win_storage_perm_accepted
+    read_duplicate_terminal_rejected read_swapped_token_rejected
+    read_stale_generation_rejected read_completion_before_submit_rejected
+    read_wrong_terminal_kind_rejected read_release_before_ack_rejected
+    read_duplicate_credit_rejected read_future_credit_rejected
+    read_post_close_submit_rejected read_replay_emits_legal_io_steps
+    read_replay_credit_transition_exact
   )
 
   {
@@ -2543,6 +2575,90 @@ def rcNewEvidenceRecord : String :=
 #eval IO.println rcTrustedBaseRecord
 #eval IO.println rcNewEvidenceRecord
 
+-- Read-replay slice: concrete histories, negatives, storage permutation and legal seam steps.
+example : ReadHistoryAccepted readCancelWinHistory := read_cancel_win_history_accepted
+example : ReadHistoryAccepted readCompletionWinHistory := read_completion_win_history_accepted
+example : ReadHistoryAccepted readDualTerminalHistory := read_dual_terminal_history_accepted
+example : ReadHistoryAccepted (readStoragePermuted readCancelWinHistory) :=
+  read_cancel_win_storage_perm_accepted
+example : ¬ ReadHistoryAccepted readDuplicateTerminalHistory := read_duplicate_terminal_rejected
+example : ¬ ReadHistoryAccepted readSwappedTokenHistory := read_swapped_token_rejected
+example : ¬ ReadHistoryAccepted readStaleGenerationHistory := read_stale_generation_rejected
+example : ¬ ReadHistoryAccepted readCompletionBeforeSubmitHistory :=
+  read_completion_before_submit_rejected
+example : ¬ ReadHistoryAccepted readWrongTerminalKindHistory := read_wrong_terminal_kind_rejected
+example : ¬ ReadHistoryAccepted readReleaseBeforeAckHistory := read_release_before_ack_rejected
+example : ¬ ReadHistoryAccepted readDuplicateCreditHistory := read_duplicate_credit_rejected
+example : ¬ ReadHistoryAccepted readFutureCreditHistory := read_future_credit_rejected
+example : ¬ ReadHistoryAccepted readPostCloseSubmitHistory := read_post_close_submit_rejected
+example := @ioSeamApply?_sound
+example := @readApply?_sound
+example := @readReplayTrace_sound
+example := @readHistoryAccepted_iff_ordered_replay
+example := @readActionKey_inj
+example := @sortActions_eq_of_perm
+example := @sortActions_perm
+example := @sortActions_pairwise
+example := @read_order_storage_perm
+example := @read_replay_prefix_agreement
+example := @read_replay_endpoint_no_residual_debt
+example := @read_storage_permutation_accepted
+example := @read_cancel_win_requires_ack_before_release
+example := @read_completion_after_cancel_supplies_ack
+example := @read_replay_emits_legal_io_steps
+example := @read_replay_credit_transition_exact
+
+def rcReadReplayRecord : String :=
+  let cWin := readCancelWinHistory
+  let comp := readCompletionWinHistory
+  let dual := readDualTerminalHistory
+  let perm := readStoragePermuted cWin
+  let runOf (h : ReadHistory) : Option ReadReplayState :=
+    ReadReplayState.run readInitialState (readSortedActions h)
+  let statusTag : Option IoRequestStatus → String
+    | some .pending => "pending"
+    | some .cancelRequested => "cancelRequested"
+    | some (.terminal .cancelled) => "terminal:cancelled"
+    | some (.terminal (.readCompleted _ _)) => "terminal:readCompleted"
+    | some (.terminal _) => "terminal:other"
+    | none => "none"
+  let phaseTag : Option IoPhase → String
+    | some .open => "open"
+    | some .closing => "closing"
+    | some .closed => "closed"
+    | none => "none"
+  let creditTag : Option CreditId → String
+    | some c => s!"some:{c.val}"
+    | none => "none"
+  let statusOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => statusTag rs.projection.status | none => "run-none"
+  let phaseOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => phaseTag rs.projection.handlePhase | none => "run-none"
+  let debtOf (o : Option ReadReplayState) : Nat :=
+    match o with | some rs => rs.residualDebt | none => 99
+  let creditOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => creditTag rs.bufferCredit | none => "run-none"
+  let ackOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.projection.physicalAck | none => false
+  let authOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.projection.bufferAuthority | none => true
+  let cancelRun := runOf cWin
+  let compRun := runOf comp
+  let dualRun := runOf dual
+  let negBools : List Bool :=
+    [ readHistoryAcceptedB readDuplicateTerminalHistory,
+      readHistoryAcceptedB readSwappedTokenHistory,
+      readHistoryAcceptedB readStaleGenerationHistory,
+      readHistoryAcceptedB readCompletionBeforeSubmitHistory,
+      readHistoryAcceptedB readWrongTerminalKindHistory,
+      readHistoryAcceptedB readReleaseBeforeAckHistory,
+      readHistoryAcceptedB readDuplicateCreditHistory,
+      readHistoryAcceptedB readFutureCreditHistory,
+      readHistoryAcceptedB readPostCloseSubmitHistory ]
+  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}"
+
+#eval IO.println rcReadReplayRecord
+
 LEAN
     for name in "${theorems[@]}"; do
       printf '#print axioms %s\n' "$name"
@@ -2563,6 +2679,7 @@ LEAN
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
   local credit_rec effect_rec channel_rec io_seam_rec
   local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
+  local read_replay_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
@@ -2576,6 +2693,7 @@ LEAN
   effect_rec="$(grep -F 'rc|role=model-behavior|case=effects-fastpath|' "$work/checker.log" || true)"
   channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
   io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
+  read_replay_rec="$(grep -F 'rc|role=model-behavior|case=read-replay|' "$work/checker.log" || true)"
   mailbox_public_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-public|' "$work/checker.log" || true)"
   queue_rec="$(grep -F 'rc|role=model-behavior|case=queue-identity|' "$work/checker.log" || true)"
   mutex_rec="$(grep -F 'rc|role=model-behavior|case=mutex-matched|' "$work/checker.log" || true)"
@@ -2586,7 +2704,8 @@ LEAN
   for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
-    "channel:$channel_rec" "io-seam:$io_seam_rec" "mailbox-public:$mailbox_public_rec" \
+    "channel:$channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
+    "mailbox-public:$mailbox_public_rec" \
     "queue-identity:$queue_rec" "mutex-matched:$mutex_rec" "refusal-sticky:$refusal_rec" \
     "trusted-base:$trusted_base_rec" "post-r228-evidence:$new_evidence_rec"; do
     local label="${n%%:*}" rec="${n#*:}"
@@ -2804,6 +2923,32 @@ LEAN
   assert_field "$io_seam_rec" terminalKeysUnique true
   assert_field "$io_seam_rec" duplicateHandleId false
   assert_field "$io_seam_rec" reservedChildren 0
+  assert_field "$read_replay_rec" cancelAccepted true
+  assert_field "$read_replay_rec" completionAccepted true
+  assert_field "$read_replay_rec" dualAccepted true
+  assert_field "$read_replay_rec" permAccepted true
+  assert_field "$read_replay_rec" negRejected true
+  assert_field "$read_replay_rec" negCount 9
+  assert_field "$read_replay_rec" cancelStatus terminal:cancelled
+  assert_field "$read_replay_rec" cancelDebt 0
+  assert_field "$read_replay_rec" cancelCredit none
+  assert_field "$read_replay_rec" cancelPhase closed
+  assert_field "$read_replay_rec" cancelAck true
+  assert_field "$read_replay_rec" cancelBufferAuthority false
+  assert_field "$read_replay_rec" completionStatus terminal:readCompleted
+  assert_field "$read_replay_rec" completionDebt 0
+  assert_field "$read_replay_rec" completionCredit none
+  assert_field "$read_replay_rec" completionPhase closed
+  assert_field "$read_replay_rec" completionAck true
+  assert_field "$read_replay_rec" completionBufferAuthority false
+  assert_field "$read_replay_rec" dualStatus terminal:readCompleted
+  assert_field "$read_replay_rec" dualDebt 0
+  assert_field "$read_replay_rec" dualCredit none
+  assert_field "$read_replay_rec" dualPhase closed
+  assert_field "$read_replay_rec" ackBeforeRelease true
+  assert_field "$read_replay_rec" releaseBeforeRetire true
+  assert_field "$read_replay_rec" cancelBeforeTerminal true
+  assert_field "$read_replay_rec" terminalBeforeRelease true
   assert_field "$new_evidence_rec" goodCalls 2
   assert_field "$new_evidence_rec" badCalls 2
   assert_field "$new_evidence_rec" reorderedCalls 2
@@ -2812,6 +2957,7 @@ LEAN
   assert_field "$new_evidence_rec" channelSliceOps 15
   assert_field "$new_evidence_rec" terminalShapes true
   assert_field "$new_evidence_rec" obligationsOpen true
+  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=9|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|done=1\n'
   printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
   printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
