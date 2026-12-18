@@ -888,6 +888,9 @@ struct loop_ctx {
   uint64_t cnt[8];
   uint64_t last_report_ms;
   int ops_report;
+  /* The NETUV_RAW_CHECK debug switch, read once when this context's locks are initialised so raw
+     registrations do not scan the environment per operation. */
+  int raw_check;
   int stopping;
   int listening;
   /* How this context's listening handle was obtained: 0 none, 1 SO_REUSEPORT, 2 plain listener (the
@@ -1212,6 +1215,7 @@ static uint32_t next_generation(void) {
    need the callback at all. A failed initialisation leaves its flag clear, so every later caller refuses
    instead of touching a half-initialised lock. */
 static void init_ctx_locks(loop_ctx *ctx) {
+  ctx->raw_check = getenv("NETUV_RAW_CHECK") != NULL ? 1 : 0;
   if (uv_mutex_init(&ctx->sub_lock) == 0) ctx->mutex_up = 1;
   if (uv_mutex_init(&ctx->raw_lock) == 0) ctx->raw_up = 1;
   if (uv_mutex_init(&ctx->res_lock) == 0) ctx->res_lock_up = 1;
@@ -1292,12 +1296,12 @@ LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, u
   /* A listener's accept-side keepalive registration has no connection identity; every completion-bearing
      operation must name a nonzero one. Ticket 0 never names a registration. */
   if ((conn == 0 && op != 0) || ticket == 0 || !raw_index(idx, op, &i) || !ctx->raw_up) {
-    if (getenv("NETUV_RAW_CHECK")) fprintf(stderr, "raw_register refused: conn=%u op=%u ticket=%llu up=%d max=%d\n",
-                                            conn, op, (unsigned long long)ticket, ctx->raw_up, MAX_RAW);
+    if (ctx->raw_check) fprintf(stderr, "raw_register refused: conn=%u op=%u ticket=%llu up=%d max=%d\n",
+                                conn, op, (unsigned long long)ticket, ctx->raw_up, MAX_RAW);
     lean_dec(k);
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
-  if (getenv("NETUV_RAW_CHECK")) {
+  if (ctx->raw_check) {
     if (lean_is_scalar(k)) { lean_dec(k); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   }
   /* A ticketed registration belongs to one loop incarnation. Admission holds the lifecycle lock across the

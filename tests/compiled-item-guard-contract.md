@@ -213,12 +213,21 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `576` table rows and sha256
-  `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d`; its refusal table has exactly `82`
+  `DM6`) has exactly `578` table rows and sha256
+  `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`; its refusal table has exactly `82`
   rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The machine-awaitable
-  pinned send addition adds the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows
+  pinned send addition added the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows
   beside the retained `recvAsync`/`recvWith?` rows and the C225 `LeanIn.Task.Async.finallyWith` row note,
-  while the 10 class headings, 21 machine-direct rows and 82-row refusal table/hash are unchanged.
+  while the 10 class headings, 21 machine-direct rows and 82-row refusal table/hash are unchanged. The
+  controlled UDP receive addition adds the two `LeanIn.Net.Udp.Client.recvFromWith?` and
+  `LeanIn.Net.Udp.PinnedClient.recvFromWith?` `machine-op` rows and updates the UDP prose paragraph in
+  `docs/interface.md`; CIG4 asserts only the awaitability table count/hash (578 rows,
+  `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`) and the unchanged refusal table
+  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-18 with
+  the unchanged extraction command
+  `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
+  after the prior 576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin; the
+  10 headings, 21 machine-direct rows and 82-row refusal table/hash are unchanged.
 - Same-invocation detector self-controls accept the canonical text set (all claims, the exact row prefix and
   the exact table rows/hashes) and reject one mutant per category: removed guard-scope heading/phrase; removed
   route/cancel-less coverage; removed awaited-token `Task.Item.ofDeferred` coverage; removed
@@ -278,9 +287,11 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-current 576-row table (`aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d`), while that
+current 578-row table (`0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`), while that
 pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
+The prior 576-row pin `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` remains recorded as
+the pre-UDP-control table value; the 2026-12-18 re-pin added only the two controlled UDP receive rows.
 The scenario's own Then fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less
 coverage, limits, trusted-base qualification and `Process.lean` bracket qualification) are absent from the
 five owned files, listing each missing claim and file. This is an assertion red, not a skip, setup error,
