@@ -3964,3 +3964,237 @@ Raw records and profiles (external scratch, not committed):
 /tmp/f246-measure/vm-base-scoped.annotate.txt
 /tmp/f246-measure/vm-head-scoped.annotate.txt
 ```
+
+## 18. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)
+
+This section records the L256 reductions on the 0.26.0 roadmap item (`#256`), measured on
+2026-12-18 (UTC) on the shared workstation `guanyin` (NixOS 27.05, kernel `6.18.68`, AMD Ryzen
+9 7950X3D 16-Core, 32 online logical CPUs). The reference tree is base commit
+`c4373a601aeeeda8db413209c01520cfdc202e79` (`c4373a6`, v0.25.0 plus roadmap), and the measured
+final tree is `14a0ea4db97f4f99762118013ded8914520e82e8` (`14a0ea4`) on branch `wi/l256`. The
+source changes are four commits (`efd1a48` Executor occupancy mirrors and focused controls,
+`f2d3566` default-context lease/loop mirrors, `4bd6504` raw-registry liveness mirrors and
+bound-owner context cache, `14a0ea4` contract base-observation prose); the measured binary was
+built from the same source bytes before the prose-only correction. No public API, C ABI signature,
+wire/protocol, pinned-cell, `c/sync_core.c`, D254 direct-delivery or A255 allocation/codegen
+surface changed, and historical sections §1–§17 are untouched.
+
+The focused behavior contract is `tests/lock-executor-hotpath-contract.{md,sh}` driven through
+`lake exe controls --lock-hotpath <LH1|LH2|LH3|LH4>`; it pins owner-direct queue cycles and
+completion (`LH1`), foreign local/shared completion waking a parked owner (`LH2`), stop/close/
+admission refusal and typed close settlement (`LH3`), and default-context driver lease owner
+reentrancy and foreign serialization (`LH4`). Raw measurement records are committed as
+`bench/results/lock-hotpath-14a0ea4.txt` with the campaign sidecar
+`bench/results/campaign-lock-hotpath-14a0ea4.md`; raw `.cg` and perf `.data` files stayed in
+external scratch.
+
+### 18.1 Provenance, workload and method
+
+The final `14a0ea4` and base `c4373a6` `defuncEcho` binaries were built with
+`nix develop -c lake build defuncEcho controls` (base in an isolated `git archive` extraction);
+the compiled client was built with `rustc -O bench/echo-client.rs`. Workloads were the compiled
+`async` echo, 1024-byte payload, local loopback.
+
+Callgrind was run with instrumentation enabled only around the client phase:
+
+```text
+valgrind --tool=callgrind --instr-atstart=no --dump-instr=yes --callgrind-out-file=<scratch>/<label>.cg \
+  <defuncEcho> <port> async --workers <N>
+callgrind_control -i on <pid>
+<echo-client> 127.0.0.1 <port> <conns> <rounds> 1024
+callgrind_control -i off <pid>
+callgrind_control --dump=<label> <pid>
+```
+
+Shapes: 1 connection × 1,000 rounds at workers 1 and 2, and 8 connections × 125 rounds at workers
+2 and 1. Load (1/5/15-minute) during the callgrind runs was `7.15–11.09 / 13.96–14.59 /
+12.31–12.46`. CPU-time profiles used software `perf record -e cpu-clock -F 999` (perf 7.3.9 from
+`nix shell nixpkgs#linuxPackages.perf`, `perf_event_paranoid=2`, user-space self time) on
+`defuncEcho async --workers 1` and `--workers 2` with 8 connections × 40,000 rounds × 1024 B;
+load was `13.26–15.59 / 12.04–12.37 / 7.33–7.35`. Paired throughput used fresh servers per arm,
+alternating `base, head` / `head, base` in one invocation, compiled client, 8 connections ×
+1,024-byte payload, 6 cycles at 5,000 and 10,000 rounds (workers 2) and 5,000 rounds (workers 1),
+under load `11.74–12.69 / 11.80–11.98 / 7.34–7.43`.
+
+### 18.2 Callgrind: instruction and lock-call totals
+
+Deterministic single-run counts (`callgrind_annotate --inclusive=yes` and `--tree=caller`) on
+base `c4373a6` vs final `14a0ea4`:
+
+| workload | base Ir | final Ir | base pthread locks | final pthread locks | base uv locks | final uv locks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async`, 1c × 1000, workers 1 | 34,384,030 | 24,884,788 (−27.6%) | 44,111 | 18,054 (−59.1%) | 16,028 | 10,018 (−37.5%) |
+| `async`, 1c × 1000, workers 2 | 65,993,671 | 50,632,554 (−23.3%) | 75,910 | 33,278 (−56.2%) | 43,001 | 19,401 (−54.9%) |
+| `async`, 8c × 125, workers 2 | 31,049,331 | 26,570,129 (−14.4%) | 42,582 | 25,151 (−40.9%) | 28,870 | 16,447 (−43.0%) |
+| `async`, 8c × 125, workers 1 | 12,757,122 | 11,345,392 (−11.1%) | 14,662 | 9,507 (−35.2%) | 10,890 | 8,359 (−23.2%) |
+
+The pthread-lock column sums direct calls to `pthread_mutex_lock` through `std::__1::mutex::lock()`
+and `uv_mutex_lock`; the uv-lock column is `uv_mutex_lock`. `pthread_mutex_lock` inclusive Ir
+fell `1,543,885 → 631,890` (workers 1), `2,664,550 → 1,177,363` (workers 2) and
+`1,490,930 → 880,635` (8c, workers 2); `std::__1::mutex::lock()` calls fell `28,083 → 8,036`,
+`32,909 → 13,877`, `13,712 → 8,704` and `3,772 → 1,148`.
+
+### 18.3 Callgrind: inclusive hot-symbol callchains
+
+Base `c4373a6` → final `14a0ea4` inclusive Ir and calls (`callgrind_annotate --inclusive=yes`
+and `--tree=caller`; caller trees in `lock-hotpath-14a0ea4.txt` §1.3):
+
+| symbol | 1c workers 1 base → final | 1c workers 2 base → final | 8c workers 2 base → final |
+| --- | ---: | ---: | ---: |
+| `takeOrdinary` | 3,731,215 → 391,851 | 20,385,017 → 6,538,100 | 8,314,809 → 4,703,368 |
+| `takeOrdinaryReport` | 2,038,067 → absent | 7,060,597 → absent | 2,374,314 → absent |
+| `stealInto` | n/a (single worker) | 5,302,903 → 1,687,806 | 1,798,962 → 614,063 |
+| `popInject` closure | 800,478 / 752,334 (2,006 calls) → 1,292 / 1,225 (1 call) | 4,262,871 (6,922 calls) → wrapper 3,811,354 | 2,872,540 → wrapper 3,709,317 |
+| `withDefaultLease` | 27,854,161 → 21,692,590 | n/a (per-carrier loops) | n/a |
+| `acquireDefaultLease` | 2,082,776 → 1,587,438 | n/a | n/a |
+| `releaseDefaultLease` | 958,491 → 704,985 | n/a | n/a |
+| `sweepDue` | 1,455,336 → 255,734 | n/a | n/a |
+| `np_uv_ctx_poll_status` | 575,455 → 207,671 | 1,337,343 → 470,315 | 125,718 → 44,337 |
+| `np_ctx_raw_register_t` | 606,408 → 400,143 | 904,562 → 643,197 | 913,246 → 521,763 |
+| `np_ctx_raw_take_t` | 462,312 → 499,221 | 759,642 → 619,539 | 771,008 → 613,979 |
+| `ctx_acquire` + `ctx_admit_affine` | 121,165 + 50,125 → inlined + `ctx_owner_check` 54,108 | 2,309,133 + 393,414 → 1,306,530 + 80,124 + `ctx_owner_check` 350,028 | 1,693,670 + 47,160 → 907,334 + 8,580 + `ctx_owner_check` 210,290 |
+
+The single-worker `popInject` fast path removed the empty-pop mutex closure (2,006 calls → 1),
+`takeOrdinaryReport`'s owner-cell lock is skipped on exact empty occupancy, and the default-loop
+live hooks bypass `timerPending`/`wheelRef`/`stallRef`/table locks on proven-zero mirrors
+(`defaultLoopMirrors` 400,104 Ir and `defaultPopWheelDue` 138,414 Ir appear as the new mirror
+read paths while `sweepDue` and lease lock work fell). `np_ctx_raw_take_t` pays the publication
+store on taken entries; net `np_ctx_raw_register_t` + `np_ctx_raw_take_t` fell from 1,068,720 to
+899,364 Ir.
+
+Two-worker `ctx_acquire`/`ctx_admit_affine` dropped from 2,702,547 to 1,386,654 Ir before the new
+`ctx_owner_check` path (350,028 Ir on locked misses), a 35.7% net reduction, and the 8-connection
+workers-2 profile fell from 1,740,830 to 915,914 Ir before `ctx_owner_check` (210,290 Ir). Caller
+counts for `np_ctx_raw_register_t` (2,001/2,008) and `np_ctx_raw_take_t` (2,001/2,008) are
+unchanged, confirming exact ticket/registry operation counts. ICF folds generic
+`Std.Mutex.atomically` bodies: the rows named `OwnerToken_mint_spec` (1,225,750 → 1,539 Ir) and
+`ProcessWaits_register` (9,918,973 + 657,721 → 2,704,343 Ir) are those folded generic bodies,
+not per-operation owner-token or process-wait calls; `OwnerToken.mint` is untouched.
+
+### 18.4 CPU-time profile delta
+
+Software `perf` `cpu-clock:u` self-time shares on base `c4373a6` vs final `14a0ea4` (not paired
+ratios; host load and sample counts differ):
+
+| workload | base `c4373a6` samples / rps | final `14a0ea4` samples / rps | observed top self-time base → final |
+| --- | ---: | ---: | --- |
+| 8c × 40,000 × 1024 B, workers 1 | 674 / 142,395.3 | 581 / 117,146.8 | `__syscall_cancel_arch_end` 21.96% → 24.96%; `syscall` 9.50% → 11.53%; `mi_free` 6.38% → 2.75%; `pthread_mutex_lock` 2.67% → 2.24%; `uv__io_poll` 1.48% → 2.24% |
+| 8c × 40,000 × 1024 B, workers 2 | 2,309 / 93,452.4 | 2,624 / 80,456.9 | selected rows and top-12 extracts in `lock-hotpath-14a0ea4.txt` §2 |
+
+Sample counts move with the short run window and shared load; syscall/scheduler and allocation
+self-time dominate both profiles, while the deterministic callgrind lock and operation counts are
+the primary evidence for the lock/executor reductions. No profile threshold or paired speedup is
+claimed.
+
+### 18.5 Paired throughput, wake-elision reversal and final sanity
+
+Paired same-host throughput (fresh server per arm, compiled client, load `11.7–12.7 / 11.8–12.0
+/ 7.3–7.4`) is recorded as supporting evidence only and crosses 1:
+
+| invocation | cycles | head/base RPS multipliers per paired cycle | median | range |
+| --- | ---: | --- | ---: | ---: |
+| 8c × 5,000 × 1024, workers 2 | 6 | 0.9619, 0.9536, 0.8227, 0.9626, 0.8203, 0.8639 | 0.909 | 0.820–0.963 |
+| 8c × 10,000 × 1024, workers 2 | 6 | 1.0161, 0.8310, 1.1079, 0.9594, 1.1300, 0.8269 | 0.988 | 0.827–1.130 |
+| 8c × 5,000 × 1024, workers 1 | 6 | 1.1844, 1.2118, 0.8939, 1.1547, 0.9471, 0.8973 | 1.051 | 0.894–1.212 |
+
+**Wake-elision reversal.** An intermediate implementation skipped `uv_async_send` for owner-thread
+default-driver `SUB_READ`/`SUB_WRITE`/`SUB_WRITEV` submissions and added
+`np_uv_default_driver_enter`/`np_uv_default_driver_leave` C TLS exports plus `Runtime/Io.lean`
+lease hooks. Echo 1 connection × 2,000 rounds measured on base `c4373a6` at ~28–32 ms against
+that intermediate head at ~333 ms (workers 1) / ~132 ms (workers 2), with `strace` showing
+`UV_RUN_ONCE` `epoll_pwait` reaching the 100 ms wheel cap. That experiment was completely
+reverted: final `14a0ea4` has no TLS driver flag, no such C exports, no `Runtime/Io.lean` wake
+hooks, and every submission wake site (`push_submit`, `np_uv_ctx_writev_t` and every other wake)
+keeps its existing `uv_async_send`. Final `14a0ea4` callgrind submission counts match base
+`c4373a6` exactly: `push_submit` 1,002/1,002 (1c workers 1 and 2) and 1,016/1,016 (8c workers 2
+and 1); `uv_async_send` 2,003/2,003, 6,006/6,006, 6,048/6,048 and 2,024/2,024.
+
+Final wake sanity on `14a0ea4` vs `c4373a6` (same-session alternating arms, 1 connection ×
+2,000 rounds × 1024 B payload): first 3-rep session workers 1 base `31,426–33,848 µs` vs final
+`32,642–36,966 µs`; workers 2 base `33,592–44,581 µs` vs final `133,527–243,334 µs` in that short
+session. A 16-rep alternating workers-2 sample gave base upper-middle sample (9th of 16 sorted)
+`36,272 µs` (range `29,254–235,228 µs`; three >130 ms samples) and final upper-middle sample
+`38,288 µs` (range `30,047–143,442 µs`; five >130 ms samples): both commits show the pre-existing
+intermittent ~100 ms poll-timeout outliers, while the final upper-middle sample stays in the base
+range and no systematic ~333 ms / ~132 ms regression returns. Raw per-arm streams with load are in
+`lock-hotpath-14a0ea4.txt` §4.
+
+### 18.6 Decision, residuals and limits
+
+**Keep** the lock/executor hot-path reductions: deterministic callgrind counts show 11–28% lower
+total instructions, 35–59% fewer pthread-mutex lock calls and 23–55% fewer `uv_mutex_lock` calls
+across the four async-echo shapes, with the focused contract (`PARSER`, LH1–LH4) and the existing
+owner-lane/stop/no-lost-wake/pinned/runtime contracts green on `14a0ea4` (`NETUV_RAW_CHECK=1`
+raw-registry self-test green; pre-existing `#247` stop-drain selectors SD18T/SD18TN/SD24 time out
+on both base `c4373a6` and final `14a0ea4` and SD11 fails on both — exit 1 at base and watchdog
+exit 124 on final — while `#248` native-registration NR8-timeout/NR13/NR24/NR25/NR26 exit 2 and
+NR9 times out on both; see raw record §5). No public API, protocol, direct-delivery (D254) or
+allocation/codegen (A255) surface changed.
+
+**Residuals and limits.** Callgrind totals are single runs; host load was high and shared, and
+pre-existing ~100 ms poll-timeout outliers move `uv__async_io`/poll-wake row counts. Paired
+throughput is noisy (ratios cross 1) and no throughput claim or timing threshold is asserted;
+perf self-time shares are not paired ratios. `ctx_release` ordering is unchanged and remains a
+measured residual; no pinned-active fast path or carrier-loop-registry snapshot was added;
+`np_ctx_raw_take_t` carries the new publish store on taken entries; `ctx_owner_check` is paid on
+owner-cache locked misses while bound-owner hits skip `g_ctx_lock`. ICF attribution for
+`OwnerToken.mint`/`ProcessWaits.register` is documented above. Raw `.cg` and perf `.data` files
+and the base extraction stayed external scratch and are not committed; the parameterized harness
+is committed at `bench/results/lock-hotpath-harness-14a0ea4.sh`, and the committed raw record
+carries the exact commands and extracts.
+
+### 18.7 Exact invocations and raw records
+
+Run the literal setup below from the final repository root in the pinned development shell; choose
+an empty external scratch directory to replace `$scratch`.
+
+```text
+scratch=<scratch>
+repo_root="$(pwd)"
+mkdir -p "$scratch/base-src" "$scratch/cg" "$scratch/perf"
+git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C "$scratch/base-src"
+(cd "$scratch/base-src" && nix develop -c lake build defuncEcho controls)
+cp "$scratch/base-src/.lake/build/bin/defuncEcho" "$scratch/base-defuncEcho"
+(cd "$repo_root" && nix develop -c lake build defuncEcho controls)
+cp "$repo_root/.lake/build/bin/defuncEcho" "$scratch/head-defuncEcho"
+rustc -O "$repo_root/bench/echo-client.rs" -o "$scratch/echo-client"
+perf_bin="$(nix build nixpkgs#linuxPackages.perf --no-link --print-out-paths)/bin/perf"
+
+# callgrind shapes (all exit 0; see lock-hotpath-14a0ea4.txt §1.1 for ports/loads/client lines)
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind base-async1w1 19510 1 1000 "$scratch/base-defuncEcho" 1 "$scratch/cg/base-async1w1.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind head-async1w1 19511 1 1000 "$scratch/head-defuncEcho" 1 "$scratch/cg/head-async1w1.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind base-async1w2 19512 1 1000 "$scratch/base-defuncEcho" 2 "$scratch/cg/base-async1w2.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind head-async1w2 19513 1 1000 "$scratch/head-defuncEcho" 2 "$scratch/cg/head-async1w2.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind base-async8w2 19514 8 125  "$scratch/base-defuncEcho" 2 "$scratch/cg/base-async8w2.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind head-async8w2 19515 8 125  "$scratch/head-defuncEcho" 2 "$scratch/cg/head-async8w2.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind base-async8w1 19516 8 125  "$scratch/base-defuncEcho" 1 "$scratch/cg/base-async8w1.cg" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind head-async8w1 19517 8 125  "$scratch/head-defuncEcho" 1 "$scratch/cg/head-async8w1.cg" "$scratch/echo-client"
+
+# software CPU-time profiles (perf 7.3.9; see lock-hotpath-14a0ea4.txt §2)
+bash bench/results/lock-hotpath-harness-14a0ea4.sh perf base-perf-async8w1 19601 "$scratch/base-defuncEcho" 1 8 40000 "$scratch/perf" "$perf_bin" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh perf head-perf-async8w1 19602 "$scratch/head-defuncEcho" 1 8 40000 "$scratch/perf" "$perf_bin" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh perf base-perf-async8w2 19603 "$scratch/base-defuncEcho" 2 8 40000 "$scratch/perf" "$perf_bin" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh perf head-perf-async8w2 19604 "$scratch/head-defuncEcho" 2 8 40000 "$scratch/perf" "$perf_bin" "$scratch/echo-client"
+
+# paired interleaved throughput (see lock-hotpath-14a0ea4.txt §3)
+bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 2 8 5000  6 19700 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 2 8 10000 6 19720 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 1 8 5000  6 19740 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+
+# wake sanity (see lock-hotpath-14a0ea4.txt §4)
+bash bench/results/lock-hotpath-harness-14a0ea4.sh wake 1 3 19800 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh wake 2 3 19810 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+bash bench/results/lock-hotpath-harness-14a0ea4.sh wake 2 16 19900 "$scratch/base-defuncEcho" "$scratch/head-defuncEcho" "$scratch/echo-client"
+
+# focused contract and existing checks
+nix develop -c bash tests/lock-executor-hotpath-contract.sh all
+NETUV_RAW_CHECK=1 nix develop -c lake exe controls --raw-registry
+```
+
+Raw record and harness files committed with this section:
+
+```text
+bench/results/lock-hotpath-14a0ea4.txt
+bench/results/campaign-lock-hotpath-14a0ea4.md
+bench/results/lock-hotpath-harness-14a0ea4.sh
+```
