@@ -3,7 +3,7 @@
 This page pins the observable behavior of `Runtime.serveSingleOwner`, the ordinary `Runtime.serveShared`
 qualified single-owner direct selection and fallback, the direct-view `Conn` raw fast path, its limits
 and general-path fallback, and the VM integration over that route, plus the non-asserting measurement
-mode for `docs/PERFORMANCE.md` §17 and §18. The executable checks live in
+mode for `docs/PERFORMANCE.md` §17, §18 and §19. The executable checks live in
 `tests/machine-direct-connection-contract.sh`.
 
 Run one scenario from the repository root through the pinned dev shell:
@@ -32,7 +32,7 @@ error and never a pass or a `Then`.
 MD1-MD6, MD8 and MD9 each compile a temporary public LeanIn caller from an embedded heredoc into
 `mktemp` scratch and link it against the checkout's objects through the `controls` link response
 (minus its controls export); no tracked Lean source is created. MD7 is a pure file-text pin over the
-tracked documentation and `docs/PERFORMANCE.md` §17 and §18: it builds and executes nothing and
+tracked documentation and `docs/PERFORMANCE.md` §17, §18 and §19: it builds and executes nothing and
 reads only those files. The only peer for MD1-MD6, MD8 and MD9 is a deterministic Python loopback client on
 `127.0.0.1` port 0;
 ordering is by marker files and promises; bounded polling waits only detect markers/setup and never
@@ -529,7 +529,7 @@ raw callback throws before any terminal.
 **Boundary.** Tracked files `docs/interface.md`, `docs/async-guide.md`,
 `docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`,
 `docs/design/05-cancellation.md` (the two scoped/no-scope wording corrections only),
-`docs/PERFORMANCE.md` (§17 and §18), `tests/machine-direct-connection-contract.md` (the `SOURCE`
+`docs/PERFORMANCE.md` (§17, §18 and §19), `tests/machine-direct-connection-contract.md` (the `SOURCE`
 mode sentence only), and any optional committed `bench/results` sidecar, read as files. No build,
 executable, network service, model or live clock is involved.
 
@@ -595,7 +595,7 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   guard/scope-wait path and that the no-scope/single-owner path bypasses per-leaf guards while
   retaining the guarded general path, with these two anchored paragraphs and no other line on that
   page carrying `single-owner`/`no-scope` wording.
-- `docs/PERFORMANCE.md` keeps §1-§18 headings in order (§15, §16, §17 then §18) and retains
+- `docs/PERFORMANCE.md` keeps §1-§19 headings in order (§15, §16, §17, §18 then §19) and retains
   `## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on
   `ec36dfc`)` with §17.1-§17.5 all pinned byte-for-byte: §17.1 measured date/times, host `guanyin`,
   kernel `6.18.67`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online CPUs, head `ec36dfc` and
@@ -642,7 +642,11 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
   `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
   directories outside the repository and head
-  `--commit 8b87d0446c545754fee124801a657053519d0288`. Existing required doc snippets are left to
+  `--commit 8b87d0446c545754fee124801a657053519d0288`. It also keeps the exact L256
+  `## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)`
+  heading after §18 with its seven ordered subsections `### 19.1`–`### 19.7` and their measured
+  base `c4373a601aeeeda8db413209c01520cfdc202e79`/final
+  `14a0ea4db97f4f99762118013ded8914520e82e8` provenance lines. Existing required doc snippets are left to
   the separate existing checks
   (MA17/MI6/LB8/DM2/PR-g/PR-i/EN1/EN2).
 
@@ -660,7 +664,7 @@ MD7 Then failed: MD7 Then: interface serveShared direct-delivery passage require
 ```
 
 The same base tree still matches the §17 heading and exact tables (they are untouched), but has no
-`## 18.` heading or §18 subsections. The boundary exists and the documentation statements are new.
+`## 18.` heading or §18 subsections and no `## 19.` heading or §19 subsections. The boundary exists and the documentation statements are new.
 
 **Explicit limits.** MD7 is a pure documentation/record identity pin: it builds/runs nothing, asserts
 no timing magnitude, percentile, ratio or speedup, and calls no internal Lean entry point. Exact
@@ -668,7 +672,7 @@ measured numbers are checked only for identity against the recorded §17 and §1
 threshold; existing doc-snippet checks remain separate.
 
 **Why.** The supported direct/VM shape, the ordinary `serveShared` automatic direct selection, its
-fallback and scope limits, and the measured §17/§18 evidence must be documented and pinned so a
+fallback and scope limits, and the measured §17/§18 and documented §19 evidence must be documented and pinned so a
 reader can verify the claims and the recorded numbers by identity without turning measurements into
 timing assertions.
 
@@ -741,5 +745,5 @@ path inside the repository exits `2`.
 `ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
 function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.
 The raw annotate file is the source of truth; timing/count fields are diagnostic evidence only.
-MD7 pins the documentation and the recorded §17 and §18 measurement identity separately in the pure
-file-text scenario above; it asserts no measured magnitude or timing bound.
+MD7 pins the documentation and the recorded §17 and §18 measurement identity plus the §19 structure and
+heading/order separately in the pure file-text scenario above; it asserts no measured magnitude or timing bound.

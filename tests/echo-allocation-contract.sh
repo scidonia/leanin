@@ -35,7 +35,7 @@
 # non-asserting MEASURE text only.
 #
 # EA1 is a pure file-text record-identity scenario over tracked `docs/PERFORMANCE.md`: it checks the
-# A255 record heading/placement, §1-§18 structure (17 base numbered sections plus D254 §18 before
+# A255 record heading/placement, §1-§19 structure (17 base numbered sections plus D254 §18 and L256 §19 before
 # A255), metadata block and source SHA-256 relations,
 # required subsections, async/awaitOp/paired tables and values, decision/residual/limits/no-threshold
 # passages, and exact MEASURE invocations/raw file names; it builds and executes nothing.
@@ -2170,6 +2170,16 @@ SEC18_SUBS = [
     "### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)",
     "### 18.5 Pinned-body-await S2 profile, disposition and commands",
 ]
+SEC19 = "## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)"
+SEC19_SUBS = [
+    "### 19.1 Provenance, workload and method",
+    "### 19.2 Callgrind: instruction and lock-call totals",
+    "### 19.3 Callgrind: inclusive hot-symbol callchains",
+    "### 19.4 CPU-time profile delta",
+    "### 19.5 Paired throughput, wake-elision reversal and final sanity",
+    "### 19.6 Decision, residuals and limits",
+    "### 19.7 Exact invocations and raw records",
+]
 A255_SUBS = [
     "### A255.1 Provenance and method",
     "### A255.2 Callgrind: compiled defuncEcho async allocation and callgraph",
@@ -2700,6 +2710,7 @@ def structure_report(lines):
     sec16 = [i for i, line in enumerate(lines) if line == SEC16]
     sec17 = [i for i, line in enumerate(lines) if line == SEC17]
     sec18 = [i for i, line in enumerate(lines) if line == SEC18]
+    sec19 = [i for i, line in enumerate(lines) if line == SEC19]
     sec17_actual = [line for line in lines if re.match(r"^### 17\.[0-9]+ ", line)]
     sec17_expected_idx = []
     for heading in SEC17_SUBS:
@@ -2734,11 +2745,34 @@ def structure_report(lines):
         and len(sec18_expected_idx) == len(SEC18_SUBS)
         and all(idx > sec18[0] for idx in sec18_expected_idx)
     )
+    sec19_actual = [line for line in lines if re.match(r"^### 19\.[0-9]+ ", line)]
+    sec19_expected_idx = []
+    for heading in SEC19_SUBS:
+        for idx, line in enumerate(lines):
+            if line == heading:
+                sec19_expected_idx.append(idx)
+                break
+    sec19_subsections_ok = (
+        sec19_actual == SEC19_SUBS
+        and len(sec19_expected_idx) == len(SEC19_SUBS)
+        and sec19_expected_idx == sorted(sec19_expected_idx)
+    )
+    sec19_after_heading_ok = (
+        len(sec19) == 1
+        and len(sec19_expected_idx) == len(SEC19_SUBS)
+        and all(idx > sec19[0] for idx in sec19_expected_idx)
+    )
     sec17_before_sec18_ok = (
         len(sec17) >= 1
         and len(sec18) == 1
         and len(sec17_expected_idx) == len(SEC17_SUBS)
         and all(idx < sec18[0] for idx in sec17_expected_idx)
+    )
+    sec18_before_sec19_ok = (
+        len(sec18) == 1
+        and len(sec19) == 1
+        and len(sec18_expected_idx) == len(SEC18_SUBS)
+        and all(idx < sec19[0] for idx in sec18_expected_idx)
     )
     section_order_ok = (
         len(sec15) >= 1
@@ -2749,6 +2783,9 @@ def structure_report(lines):
     section_order_18_ok = (
         section_order_ok and len(sec18) == 1 and sec17[0] < sec18[0]
     )
+    section_order_19_ok = (
+        section_order_18_ok and len(sec19) == 1 and sec18[0] < sec19[0]
+    )
     numbered_order_ok = bool(numbered) and numbers == list(range(1, len(numbers) + 1))
     return {
         "numbered_count": len(numbered),
@@ -2758,24 +2795,34 @@ def structure_report(lines):
         "sec16_idx": sec16[0] if sec16 else None,
         "sec17_idx": sec17[0] if sec17 else None,
         "sec18_idx": sec18[0] if sec18 else None,
+        "sec19_idx": sec19[0] if sec19 else None,
         "sec15_present": bool(sec15),
         "sec16_present": bool(sec16),
         "sec17_present": bool(sec17),
         "sec18_present": bool(sec18),
         "sec18_count": len(sec18),
+        "sec19_present": bool(sec19),
+        "sec19_count": len(sec19),
         "section_order_ok": section_order_ok,
         "section_order_18_ok": section_order_18_ok,
+        "section_order_19_ok": section_order_19_ok,
         "sec17_actual": sec17_actual,
         "sec17_expected_idx": sec17_expected_idx,
         "sec17_subsection_count": len(sec17_actual),
         "sec17_subsections_ok": sec17_subsections_ok,
         "sec17_after_heading_ok": sec17_after_heading_ok,
         "sec17_before_sec18_ok": sec17_before_sec18_ok,
+        "sec18_before_sec19_ok": sec18_before_sec19_ok,
         "sec18_actual": sec18_actual,
         "sec18_expected_idx": sec18_expected_idx,
         "sec18_subsection_count": len(sec18_actual),
         "sec18_subsections_ok": sec18_subsections_ok,
         "sec18_after_heading_ok": sec18_after_heading_ok,
+        "sec19_actual": sec19_actual,
+        "sec19_expected_idx": sec19_expected_idx,
+        "sec19_subsection_count": len(sec19_actual),
+        "sec19_subsections_ok": sec19_subsections_ok,
+        "sec19_after_heading_ok": sec19_after_heading_ok,
     }
 
 
@@ -2839,6 +2886,7 @@ def observe(lines, doc_path):
         and report["sec17_subsections_ok"]
         and report["sec17_after_heading_ok"]
         and report["sec18_count"] == 0
+        and report["sec19_count"] == 0
     )
     print(f"ea1|observe|doc={doc_path}")
     print(
@@ -2864,6 +2912,8 @@ def observe(lines, doc_path):
         f"|section17SubsectionsOk={int(report['sec17_subsections_ok'])}"
         f"|section18HeadingCount={report['sec18_count']}"
         f"|section18SubsectionCount={report['sec18_subsection_count']}"
+        f"|section19HeadingCount={report['sec19_count']}"
+        f"|section19SubsectionCount={report['sec19_subsection_count']}"
     )
     if not validity_ok:
         return setup_error(
@@ -2872,6 +2922,7 @@ def observe(lines, doc_path):
             f"sec15={report['sec15_present']}/sec16={report['sec16_present']}/"
             f"sec17={report['sec17_present']}/order={report['section_order_ok']}/"
             f"sec17Subs={report['sec17_subsection_count']}/{report['sec17_subsections_ok']}"
+            f"/sec18H={report['sec18_count']}/sec19H={report['sec19_count']}"
         )
     return 0
 
@@ -2898,9 +2949,9 @@ def record_detector(doc_path, repo_root):
         failures.append((message, detail))
 
     report = structure_report(lines)
-    if report["numbered_count"] != 18 or not report["numbered_order_ok"]:
+    if report["numbered_count"] != 19 or not report["numbered_order_ok"]:
         fail(
-            "A255.0 top-level numbered headings must be exactly 18 in numeric order 1..18 on the merged tree (including D254 §18 before A255)",
+            "A255.0 top-level numbered headings must be exactly 19 in numeric order 1..19 on the merged tree (including D254 §18 and L256 §19 before A255)",
             f"count={report['numbered_count']} order_ok={report['numbered_order_ok']}",
         )
     if not (
@@ -2933,10 +2984,10 @@ def record_detector(doc_path, repo_root):
             "A255.0 exact D254 §18 top-level heading must appear exactly once",
             f"count={report['sec18_count']} expected=[{SEC18}]",
         )
-    if not report["section_order_18_ok"]:
+    if not report["section_order_19_ok"]:
         fail(
-            "A255.0 exact §15/§16/§17/§18 headings must be present in that order",
-            f"line15={report['sec15_idx']} line16={report['sec16_idx']} line17={report['sec17_idx']} line18={report['sec18_idx']} sec18_count={report['sec18_count']}",
+            "A255.0 exact §15/§16/§17/§18/§19 headings must be present in that order",
+            f"line15={report['sec15_idx']} line16={report['sec16_idx']} line17={report['sec17_idx']} line18={report['sec18_idx']} line19={report['sec19_idx']} sec18_count={report['sec18_count']} sec19_count={report['sec19_count']}",
         )
     if not report["sec18_subsections_ok"]:
         fail(
@@ -2948,20 +2999,40 @@ def record_detector(doc_path, repo_root):
             "A255.0 exact §18.1-§18.5 subsections must appear after the exact §18 heading",
             f"sec18_line={report['sec18_idx'] + 1 if report['sec18_idx'] is not None else 'none'} subsection_lines={[i + 1 for i in report['sec18_expected_idx']]}",
         )
-    if report["sec18_idx"] is not None:
+    if report["sec19_count"] != 1:
+        fail(
+            "A255.0 exact L256 §19 top-level heading must appear exactly once",
+            f"count={report['sec19_count']} expected=[{SEC19}]",
+        )
+    if not report["sec18_before_sec19_ok"]:
+        fail(
+            "A255.0 exact §18.1-§18.5 subsections must appear before the exact §19 heading",
+            f"subsection_lines={[i + 1 for i in report['sec18_expected_idx']]} sec19_line={report['sec19_idx'] + 1 if report['sec19_idx'] is not None else 'none'}",
+        )
+    if not report["sec19_subsections_ok"]:
+        fail(
+            "A255.0 exact §19.1-§19.7 subsection headings are absent or out of order",
+            f"actual={report['sec19_actual']}",
+        )
+    if not report["sec19_after_heading_ok"]:
+        fail(
+            "A255.0 exact §19.1-§19.7 subsections must appear after the exact §19 heading",
+            f"sec19_line={report['sec19_idx'] + 1 if report['sec19_idx'] is not None else 'none'} subsection_lines={[i + 1 for i in report['sec19_expected_idx']]}",
+        )
+    if report["sec19_idx"] is not None:
         for idx, num, line in report["numbered_positions"]:
-            if idx > report["sec18_idx"]:
+            if idx > report["sec19_idx"]:
                 fail(
-                    "A255.0 no numbered top-level heading may appear after §18",
+                    "A255.0 no numbered top-level heading may appear after §19",
                     f"line={idx + 1} heading={line}",
                 )
         if (
             not report["numbered_positions"]
-            or report["numbered_positions"][-1][1] != 18
-            or report["numbered_positions"][-1][2] != SEC18
+            or report["numbered_positions"][-1][1] != 19
+            or report["numbered_positions"][-1][2] != SEC19
         ):
             fail(
-                "A255.0 §18 must be the last numbered top-level heading 18",
+                "A255.0 §19 must be the last numbered top-level heading 19",
                 f"last_numbered={report['numbered_positions'][-1] if report['numbered_positions'] else None}",
             )
 
@@ -2984,12 +3055,14 @@ def record_detector(doc_path, repo_root):
     if (
         report["sec17_idx"] is None
         or report["sec18_idx"] is None
+        or report["sec19_idx"] is None
         or a255_idx <= report["sec17_idx"]
         or a255_idx <= report["sec18_idx"]
+        or a255_idx <= report["sec19_idx"]
     ):
         fail(
-            "A255.0 the A255 heading must appear after the complete §17 and §18 sections",
-            f"a255_line={a255_idx + 1} sec17_line={report['sec17_idx'] + 1 if report['sec17_idx'] is not None else 'none'} sec18_line={report['sec18_idx'] + 1 if report['sec18_idx'] is not None else 'none'}",
+            "A255.0 the A255 heading must appear after the complete §17, §18 and §19 sections",
+            f"a255_line={a255_idx + 1} sec17_line={report['sec17_idx'] + 1 if report['sec17_idx'] is not None else 'none'} sec18_line={report['sec18_idx'] + 1 if report['sec18_idx'] is not None else 'none'} sec19_line={report['sec19_idx'] + 1 if report['sec19_idx'] is not None else 'none'}",
         )
     if report["sec17_expected_idx"] and any(idx >= a255_idx for idx in report["sec17_expected_idx"]):
         fail(
@@ -3000,6 +3073,11 @@ def record_detector(doc_path, repo_root):
         fail(
             "A255.0 exact §18.1-§18.5 subsections must appear before the A255 heading",
             f"subsection_lines={[i + 1 for i in report['sec18_expected_idx']]} a255_line={a255_idx + 1}",
+        )
+    if report["sec19_expected_idx"] and any(idx >= a255_idx for idx in report["sec19_expected_idx"]):
+        fail(
+            "A255.0 exact §19.1-§19.7 subsections must appear before the A255 heading",
+            f"subsection_lines={[i + 1 for i in report['sec19_expected_idx']]} a255_line={a255_idx + 1}",
         )
 
     sub_indices = {}
@@ -4020,7 +4098,7 @@ def record_detector(doc_path, repo_root):
         return report_failures(failures)
 
     print(
-        "echo-allocation-contract: EA1 ok: numberedSections=18/18 heading=A255 metadata=12/12 "
+        "echo-allocation-contract: EA1 ok: numberedSections=19/19 heading=A255 metadata=12/12 "
         "subsections=6/6 asyncRows=12/12 asyncSymbolTables=3/3 "
         "awaitMetrics=6/6 awaitSymbols=10/10 perAwait=12/12 "
         "pairedCycles=6/6 pairedLoads=6/6 residualRows=12/12 "
