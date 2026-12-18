@@ -60,9 +60,15 @@ paths still pay the wrappers recorded here.
   passes the caller's done continuation directly, so the child's terminal step resumes the parent
   inline on the completing thread and no cell or handle exists.
 - **Neutral awaiting capability** ([`LeanIn/Async/Machine.lean:66-90`](../../LeanIn/Async/Machine.lean#L66-L90)):
-  the `Awaitable` class and `Machine.awaitOp` choose the backend for a route and operation. The LeanIn
-  instance routes to `LeanIn.Async.awaitOp`; the continuation receives the computation's own result
-  type unchanged.
+  the `Awaitable` class and `Machine.awaitOp` choose the backend for a route and operation. Under the
+  LeanIn `Machine.Awaitable` instance, a guarded runner in `LeanIn.Async` starts the `Task.Async` under the
+  ownerless context and routes a raw `IO.Error` from the computation's synchronous `op.step`, from an
+  awaited-token item, or from an item pushed through `resume`/`routeAt`/`resumeShared` once into the
+  machine failure channel (compiled finalizers and spawned child-handle settlement follow that fail path;
+  `tests/compiled-item-guard-contract.md` CIG1–CIG4). Direct public `LeanIn.Async.awaitOp` keeps its
+  signature, has no failure channel and keeps raw-throw propagation; the other limits are the pinned
+  `PinnedConnRoute.awaitOp`, generic `Task.Async.spawn` children with no failure value, hand-written
+  `Async.finallyWith`/`Process.withSpawn` bodies, and a foreign-context inline callback.
 
 ### Runtime primitives behind the compiled leaves
 
