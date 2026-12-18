@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # MD7 pins literal markdown phrases containing backticks; single quotes keep them literal
 #
 # Single-owner machine-direct connection contract. See tests/machine-direct-connection-contract.md.
 #
@@ -9,17 +10,21 @@
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD4
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD5
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD6
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD7
+#
+# MD7 is the pure file-text documentation and measurement-record pin over the committed docs and
+# docs/PERFORMANCE.md §17; it builds and executes nothing.
 #
 # The non-asserting measurement mode prints callgrind/paired records for docs/PERFORMANCE.md §17:
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE \
 #     --workload echo --side head --tree . --out /tmp/mdmeasure --conns 1 --rounds 1000 --payload 1024
 #
-# Each scenario compiles a temporary public LeanIn caller from an embedded heredoc into mktemp scratch,
-# links it against the checkout's objects through the `controls` link response (minus the controls
-# export), and drives it with a deterministic local loopback client. No tracked Lean source is written.
-# No scenario reaches an external service, model, external network or live clock as evidence; a bounded
-# watchdog only turns a hang into a setup error.
+# MD1-MD6 compile a temporary public LeanIn caller from an embedded heredoc into mktemp scratch, link
+# it against the checkout's objects through the `controls` link response (minus the controls export),
+# and drive it with a deterministic local loopback client. No tracked Lean source is written. MD7 reads
+# tracked documentation as text only. No scenario reaches an external service, model, external network
+# or live clock as evidence; a bounded watchdog only turns a hang into a setup error.
 #
 # Exit status: 0 the selected scenario's Then holds or MEASURE printed its record; 1 the selected
 # scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
@@ -39,10 +44,10 @@ cd "$repo_root" || {
 
 readonly selector="${1:-}"
 case "$selector" in
-  MD1 | MD2 | MD3 | MD4 | MD5 | MD6) ;;
+  MD1 | MD2 | MD3 | MD4 | MD5 | MD6 | MD7) ;;
   MEASURE) ;;
   *)
-    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MEASURE [options]\n' "$0" >&2
+    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MD7|MEASURE [options]\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -3160,6 +3165,476 @@ measure_main() {
 }
 
 # ---------------------------------------------------------------------------------------------------
+# MD7 - documentation and measurement-record pin (pure file-text; no build or execution)
+# ---------------------------------------------------------------------------------------------------
+md7_para() { # file anchor out
+  local file="$1" anchor="$2" out="$3"
+  awk -v a="$anchor" 'index($0, a) { f = 1 } f { print } f && /^$/ { exit }' "$file" >"$out"
+  [ -s "$out" ] || then_failed "MD7 Then: anchored paragraph is absent" "file: $file" "anchor: $anchor"
+}
+
+md7_para_flat() { # file anchor out
+  local file="$1" anchor="$2" out="$3"
+  awk -v a="$anchor" 'index($0, a) { f = 1 } f { print } f && /^$/ { exit }' "$file" |
+    tr '\n' ' ' | tr -s ' ' >"$out"
+  [ -s "$out" ] || then_failed "MD7 Then: anchored paragraph is absent" "file: $file" "anchor: $anchor"
+}
+
+md7_section() { # file heading_exact out
+  local file="$1" heading="$2" out="$3"
+  awk -v h="$heading" '$0 == h { f = 1; next } f && /^#{2,3} / { exit } f { print }' \
+    "$file" >"$out"
+  [ -s "$out" ] || then_failed "MD7 Then: anchored section body is absent" "file: $file" "heading: $heading"
+}
+
+md7_require_text() { # label file text
+  local label="$1" file="$2" text="$3"
+  grep -Fq -- "$text" "$file" ||
+    then_failed "MD7 Then: $label required statement is absent" "file: $file" "statement: $text"
+}
+
+md7_table_rows() { # file out
+  local file="$1" out="$2"
+  awk -F'|' '/^\| / {
+    line = ""
+    for (i = 2; i < NF; i++) {
+      cell = $i
+      gsub(/^[ \t]+|[ \t]+$/, "", cell)
+      line = line (i > 2 ? "|" : "") cell
+    }
+    print line
+  }' "$file" >"$out"
+}
+
+md7_compare_rows() { # label actual expected
+  local label="$1" actual="$2" expected="$3" diff_out="$tmp/md7.diff"
+  if ! diff -u "$expected" "$actual" >"$diff_out"; then
+    then_failed "MD7 Then: $label rows differ from the recorded §17 identity values" \
+      "$(head -n 20 "$diff_out")"
+  fi
+}
+
+run_md7() {
+  local interface="docs/interface.md" guide="docs/async-guide.md"
+  local spec="docs/design/12-machine-spec.md" compiled="docs/design/07-compiled-machines.md"
+  local cancel="docs/design/05-cancellation.md" perf="docs/PERFORMANCE.md"
+  local md7dir="$tmp/md7"
+
+  mkdir -p "$md7dir"
+  local file
+  for file in "$interface" "$guide" "$spec" "$compiled" "$cancel" "$perf"; do
+    [ -f "$file" ] || then_failed "MD7 Then: required documentation file is absent" "file: $file"
+  done
+
+  # docs/interface.md: awaitability rows, direct serve/limits passage, and directOpCounts.
+  md7_section "$interface" '### Awaitability table' "$md7dir/interface.table"
+  awk -F'|' '
+    {
+      name = $2; cls = $3
+      gsub(/^[ \t]+|[ \t]+$/, "", name)
+      gsub(/^[ \t]+|[ \t]+$/, "", cls)
+      if (name == "`LeanIn.Runtime.serveSingleOwner`" && cls == "io") found = 1
+    }
+    END { exit !found }' "$md7dir/interface.table" ||
+    then_failed "MD7 Then: interface awaitability table lacks the serveSingleOwner io row"
+  awk -F'|' '
+    {
+      name = $2; cls = $3
+      gsub(/^[ \t]+|[ \t]+$/, "", name)
+      gsub(/^[ \t]+|[ \t]+$/, "", cls)
+      if (name == "`LeanIn.Runtime.Io.CarrierLoop.directOpCounts`" && cls == "io") found = 1
+    }
+    END { exit !found }' "$md7dir/interface.table" ||
+    then_failed "MD7 Then: interface awaitability table lacks the directOpCounts io row"
+
+  md7_para "$interface" '**The single-owner direct serve route is opt-in and restricted.**' \
+    "$md7dir/interface-serve.txt"
+  local phrase
+  for phrase in \
+    'Runtime.serveSingleOwner (lp : Io.CarrierLoop) (e : Executor cap) (hooks : Hooks) (addr : Std.Net.SocketAddress) (count? : Option Nat) (announce : Std.Net.SocketAddress → ListenerRoute → IO Unit) (body : Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit) : IO (Except IO.Error Unit)' \
+    'same caller-owned loop shape' \
+    'owner-only native direct slot table' \
+    'resume inline on that thread' \
+    '`recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw`' \
+    '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel clock' \
+    '`closeRaw` stays the unchanged synchronous close' \
+    '`Conn` remains opaque and `Op.Interface`/`Op.leanIn` work unchanged over the direct view' \
+    'default context (`ctx = 0`)' \
+    '`serveShared`/group/pinned connections' \
+    'cross-thread calls' \
+    'an already-occupied same-direction direct slot' \
+    'withdrawable/timeout/control raw forms' \
+    'awaited `Conn.recv`/`send`/`sendAll`/`shutdown`/`closeWait`' \
+    '`sleepRaw`/`acceptRaw`' \
+    'whose deadline cannot be measured on the loop'"'"'s own wheel' \
+    'Overlapping same-direction writes are supported through the general fallback; overlapping reads on one connection are unsupported (the C shim has one native read slot)' \
+    'Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop thread and it has no installable delivery route' \
+    'leaving the direct view usable for general fallback operations' \
+    'Per-connection accept, `ServeBodySlot`, `OwnerStop` registration/commit and the accept loop remain on the general accounting path' \
+    'no timing or throughput bound is promised' \
+    'local H1-shaped fixture cost is not the `sc-http-lean` H1 codec cost (which remains separate, #141/#142/#143; see `docs/PERFORMANCE.md` §17)'; do
+    md7_require_text "interface direct-serve passage" "$md7dir/interface-serve.txt" "$phrase"
+  done
+
+  md7_para "$interface" '**`Io.CarrierLoop.directOpCounts` is a read-only per-loop observation.**' \
+    "$md7dir/interface-counts.txt"
+  for phrase in \
+    '`LeanIn.Runtime.Io.CarrierLoop.directOpCounts (l : Io.CarrierLoop) : IO (Nat × Nat)`' \
+    'returns `(directHits, fallbacks)` from per-loop relaxed atomic counters that never change a path decision' \
+    '`directHits` counts accepted raw-leaf direct registrations (`recvRaw`, `recvStallRaw`, `sendRaw`, `sendAllRaw` on a direct-view `Conn` from its owning loop thread with a free direction slot)' \
+    '`fallbacks` counts raw-leaf invocations on a direct-view `Conn` that instead took the general ticketed path (cross-thread call, occupied direction slot, withdrawable/timeout/control form, or a loop context that can no longer be resolved)' \
+    '`closeRaw` is synchronous and is not counted' \
+    'awaited `Conn.*` general-path calls do not increment the raw-leaf fallback counter' \
+    'Counters are isolated per loop and are read-only'; do
+    md7_require_text "interface directOpCounts passage" "$md7dir/interface-counts.txt" "$phrase"
+  done
+
+  # docs/async-guide.md: direct serve section, Op.Interface/no-new-form, VM runner fast paths.
+  md7_section "$guide" '### Serving one caller-owned loop directly' "$md7dir/guide-serve.txt"
+  for phrase in \
+    '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
+    'Runtime.withCarrierLoop' \
+    'Runtime.runOn lp e' \
+    'Runtime.serveSingleOwner lp e hooks addr count? announce fun c completion => do' \
+    'echo.run c completion' \
+    'Op.Interface' \
+    'Op.leanIn' \
+    'no new interface builder or classifier form' \
+    'codec.run (LeanIn.Async.Op.leanIn c clock) completion' \
+    '`ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop is the calling thread'"'"'s current loop and not stopping' \
+    '`Io.recvRaw`, `Io.recvStallRaw`, `Io.sendRaw` and `Io.sendAllRaw`' \
+    'owner-only direct slot table' \
+    'no per-operation ticket, raw-registry entry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel and `closeRaw` is unchanged' \
+    '`Op.leanIn c clock` keeps the same `Op.Interface`' \
+    'unswept deadlined read falls back to the general `recvTimeoutRaw` path' \
+    'default context' \
+    '`serveShared`/group/pinned connections' \
+    'calls from another thread' \
+    'an occupied same-direction direct slot' \
+    'withdrawable/timeout/control raw forms' \
+    'awaited `Conn.*`, `sleepRaw`/`acceptRaw`' \
+    'whose deadline cannot be measured on the loop'"'"'s own wheel' \
+    'Overlapping same-direction writes queue through the general fallback; overlapping reads on one connection are unsupported because the C shim has one native read slot' \
+    '`Conn.setDelivery` is refused on a direct view with a typed `IO.Error.userError`' \
+    '`Io.CarrierLoop.directOpCounts lp` reports `(directHits, fallbacks)` for raw leaves only' \
+    '`closeRaw` is not counted; awaited `Conn.*` general-path operations do not increment the raw-leaf fallback counter' \
+    'Per-connection accept, body-slot and owner-stop registration/commit remain on the general accounting path' \
+    'the shape makes no timing or throughput promise' \
+    'local H1-shaped fixture records in `docs/PERFORMANCE.md` §17 are not `sc-http-lean` H1 codec cost (that remains separate, #141/#142/#143)'; do
+    md7_require_text "async-guide direct-serve section" "$md7dir/guide-serve.txt" "$phrase"
+  done
+
+  md7_para "$guide" '**VM runner fast paths keep the guarded scoped path.**' "$md7dir/guide-vm.txt"
+  for phrase in \
+    'In `VMOf.runK`, `scope = none` (unscoped runs including `VM.runAsync`)' \
+    '`recvE`, `sendE`, `sendAllE` and `recvTimeoutE` directly to the raw leaves' \
+    'no per-leaf `Std.Mutex` delivery-vs-cancellation gate or withdrawable registration' \
+    'takes the no-mutex `sleepE` path and runs public `ioLeaf` unguarded' \
+    '`scope = some` (`VM.withScope`, `VM.runAsyncScoped`, `Scope` cancellation) keeps the existing guarded path, with withdrawable registrations, first-wins guards and scope-wait retirement unchanged' \
+    '`VM.runAsync` first resumes a private pure-body normalization (`.pure`, and `.tryE`/`.tryAbortE` over a pure body, including `VM.runAsync (VM.attempt (pure v))`) inline with no cell and no interpreter step' \
+    'every other machine uses a private lock-free single-shot native cell (one native allocation, no `Std.Mutex`)' \
+    'synchronous completion resumes inline and a later or cross-carrier completion claims the parked continuation and runs it once on the resolving thread' \
+    'Public `RawCell` (mutex-guarded), `runToCell`, `runAsyncScoped` and the scoped `runK` path stay unchanged, as do raise, abort, close, first-wins and delivery semantics' \
+    'Measurements are in `docs/PERFORMANCE.md` §17; no timing threshold is implied'; do
+    md7_require_text "async-guide VM fast-path passage" "$md7dir/guide-vm.txt" "$phrase"
+  done
+
+  # docs/design/12-machine-spec.md and docs/design/07-compiled-machines.md.
+  md7_para "$spec" '**Direct single-owner connections and VM no-scope runners add no compiler form.**' \
+    "$md7dir/spec.txt"
+  for phrase in \
+    'adding no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
+    'a compiled machine runs over the direct-view connection with the same lowering as over `serveShared`' \
+    '`recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw` called from the loop owner thread complete inline through an owner-only direct slot table' \
+    'default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'overlapping reads on one connection are unsupported' \
+    '`Conn.setDelivery` is refused on a direct view' \
+    '`VMOf.runK none` takes the no-scope fast path (raw leaves, no per-leaf delivery-vs-cancellation mutex guard or withdrawable wrapper) while `scope = some` retains the guarded path' \
+    '`VM.runAsync` resumes a private pure-body normalization (including `VM.attempt (pure v)`) inline with no cell and uses a private lock-free single-shot cell for other machines' \
+    'keeping public `RawCell`, `runToCell`, `runAsyncScoped` and the scoped path guarded' \
+    'These are runtime cost and eligibility shapes, not compiler classifier forms' \
+    'local H1-shaped fixture measurements are recorded in `docs/PERFORMANCE.md` §17 and H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
+    md7_require_text "design 12 direct/VM passage" "$md7dir/spec.txt" "$phrase"
+  done
+
+  md7_para "$compiled" '**Direct single-owner serving.**' "$md7dir/compiled-serve.txt"
+  for phrase in \
+    '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
+    'direct-view `Conn` whose raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw`' \
+    'complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`closeRaw` stays synchronous and unchanged' \
+    'Default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view' \
+    '`Op.Interface`/`Op.leanIn` lower as before over the direct-view `Conn`' \
+    'The compiler'"'"'s classifier recognizes no new form or name for this route' \
+    'per-connection accept/body-slot/owner-stop accounting remains on the general path' \
+    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143) with the local fixture measurements in `docs/PERFORMANCE.md` §17'; do
+    md7_require_text "design 07 direct-serving passage" "$md7dir/compiled-serve.txt" "$phrase"
+  done
+
+  md7_para "$compiled" '`VM.runAsync` resumes a pure machine' "$md7dir/compiled-vm.txt"
+  for phrase in \
+    '`VM.runAsync` resumes a pure machine — including `tryE`/`tryAbortE` over a pure body, such as `VM.attempt (pure v)` — inline with no completion cell and no `runK` step' \
+    'every other machine runs with no scope using a private lock-free single-shot native cell (no `Std.Mutex`)' \
+    'the public `RawCell`, `runToCell`, `runAsyncScoped` and the scoped `runK` guarded path stay unchanged' \
+    'Compiler lowering is unchanged either way: no classifier-recognized name, awaitability row or generated declaration is added'; do
+    md7_require_text "design 07 VM runAsync passage" "$md7dir/compiled-vm.txt" "$phrase"
+  done
+
+  # docs/design/05-cancellation.md: only the two scoped/no-scope wording paragraphs.
+  md7_para "$cancel" '**Scope and VM-machine waits.**' "$md7dir/cancel-scope.txt"
+  for phrase in \
+    'On the scoped path (`scope = some`), `VMOf.runK` wraps every parking effect' \
+    'in one delivery-vs-cancellation first-wins guard and one scope wait' \
+    'withdrawing the parked registration through `Io.recvWithdrawable`' \
+    '`Io.sendWithdrawable`' \
+    '`Io.recvTimeoutWithdrawable`' \
+    '`Io.sendAllWithdrawable`' \
+    'late timer, native and leaf completions are ignored' \
+    '`requestScope` yields exactly one `.aborted reason` outcome and the scope exits once' \
+    'The no-scope (`scope = none`) path taken by single-owner/unscoped runs bypasses those per-leaf guards and withdrawable wrappers, while the guarded general path is retained for scoped runs'; do
+    md7_require_text "cancellation scope passage" "$md7dir/cancel-scope.txt" "$phrase"
+  done
+  md7_para "$cancel" '`Task.cancel` is a token set plus first-wins settlement' "$md7dir/cancel-summary.txt"
+  for phrase in \
+    '`Scope.cancelNow` retires registered scope waits and aborts one placed suspension through `VMOf.runK`'"'"'s scoped-path (`scope = some`) guard' \
+    '(the no-scope single-owner path bypasses per-leaf guards and retains the guarded general path)'; do
+    md7_require_text "cancellation summary passage" "$md7dir/cancel-summary.txt" "$phrase"
+  done
+  local cancel_hits
+  cancel_hits="$(grep -cE 'single-owner|no-scope' "$cancel" || true)"
+  [ "$cancel_hits" -eq 2 ] ||
+    then_failed "MD7 Then: cancellation page carries no-scope/single-owner wording outside the two scoped paragraphs" \
+      "matching_lines=$cancel_hits"
+
+  # docs/PERFORMANCE.md: §1-§17 structure, §17 metadata, exact tables and invocations, decision/limits.
+  local perf_heading='## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)'
+  grep -Fxq -- "$perf_heading" "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE lacks the §17 heading" "expected: $perf_heading"
+  local heading_numbers
+  heading_numbers="$(grep -cE '^## [0-9]+\. ' "$perf" || true)"
+  [ "$heading_numbers" -eq 17 ] ||
+    then_failed "MD7 Then: PERFORMANCE must have §1-§17 headings" "heading_count=$heading_numbers"
+  awk '/^## [0-9]+\. / { n = $2; sub(/\./, "", n); want++; if (n + 0 != want) exit 1 }
+    END { if (want != 17) exit 1 }' "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE §1-§17 headings are not in numeric order"
+  local line15 line16 line17
+  line15="$(grep -nE '^## 15\. Echo and await allocation, refcount and GC reductions \(measured on `bfe8522`\)' "$perf" | cut -d: -f1 || true)"
+  line16="$(grep -nE '^## 16\. Echo-path mutex and waiter-registration reductions \(measured on `07e170e`\)' "$perf" | cut -d: -f1 || true)"
+  line17="$(grep -nF -- "$perf_heading" "$perf" | cut -d: -f1 || true)"
+  [ -n "$line15" ] && [ -n "$line16" ] && [ -n "$line17" ] &&
+    [ "$line15" -lt "$line16" ] && [ "$line16" -lt "$line17" ] ||
+    then_failed "MD7 Then: PERFORMANCE §15/§16/§17 order changed" \
+      "line15=${line15:-none}" "line16=${line16:-none}" "line17=${line17:-none}"
+
+  awk '/^## 17\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 17\. / { exit } f { print }' \
+    "$perf" >"$md7dir/perf17.md"
+  local perf17="$md7dir/perf17.md"
+  for phrase in \
+    '### 17.1 Provenance, workloads and method' \
+    '### 17.2 Callgrind: echo and H1-shaped fixture' \
+    '### 17.3 Callgrind: VM `runK`, `runAsync`, `pure-attempt` and scoped control (whole-process)' \
+    '### 17.4 Paired same-host throughput, decision, residual and limits' \
+    '### 17.5 Exact invocations and raw records'; do
+    md7_require_text "performance §17 subsection" "$perf17" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'These rows were measured on' "$md7dir/p17-provenance.txt"
+  for phrase in \
+    'These rows were measured on 2026-12-18' \
+    'primary records 17:55:52Z–17:57:19Z' \
+    'repeat echo/H1 records 17:57:49Z–17:58:09Z' \
+    'local host `guanyin`' \
+    'kernel `6.18.67`' \
+    'AMD Ryzen 9 7950X3D 16-Core Processor' \
+    '32 online logical CPUs' \
+    '`ec36dfca916b078aa665c71fa188296276a4e02e` (`ec36dfc`' \
+    '`86ff04b280e12ec58fec810054a1bd214aacf4ec` (`86ff04b`)' \
+    'unpacked as an isolated archive outside the repository' \
+    'No cloud worker was created, reused or deleted'; do
+    md7_require_text "performance 17.1 provenance" "$md7dir/p17-provenance.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'The two connection workloads' "$md7dir/p17-workloads.txt"
+  for phrase in \
+    'local loopback only' \
+    '1 connection × 1,000 rounds × 1,024-byte payload' \
+    '`echo` is the old-style raw loopback echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`)' \
+    'base serves it through `Runtime.serveShared` with a general raw-resume body' \
+    'head through `Runtime.serveSingleOwner` with the direct body' \
+    '60,000 ms `recvStallRaw` deadline (no `HarnessClock`; the 60 s timeout never fires on either side)' \
+    '`h1` is an H1-shaped compiled `Op.Interface` body (a 1-byte read per round and a fixed 1,024-byte response)' \
+    'Both H1 sides create a `HarnessClock` and arm a 60,000 ms harness timer on the loop before serving, using `{ hcClock with swept := true }` (virtual wheel 0, same deterministic setup on both sides)' \
+    'The fixture is not the `sc-http-lean` H1 codec; H1 codec/parser cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
+    md7_require_text "performance 17.1 connection workloads" "$md7dir/p17-workloads.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'The VM rows use whole-process callgrind' "$md7dir/p17-vm.txt"
+  for phrase in \
+    'whole-process callgrind (instrumentation on from process start, 1,000 iterations)' \
+    '`runK` is a no-scope `recvE`/`sendE` loop over a pipe pair' \
+    '`runAsync` runs a leaf machine' \
+    '`pure-attempt` runs `VM.runAsync (VM.attempt (pure (1 : Nat)))`' \
+    '`scoped` is a `VM.withScope`/`runAsyncScoped` control' \
+    'Whole-process Ir includes startup, executor and loop scaffolding common to both sides' \
+    'the deltas, lock counts and symbol counts are the evidence, not an absolute per-iteration cost'; do
+    md7_require_text "performance 17.1 VM workloads" "$md7dir/p17-vm.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'For the server workloads, callgrind is enabled' "$md7dir/p17-method.txt"
+  for phrase in \
+    'callgrind is enabled only for the client exchange' \
+    '`callgrind_control -i on` before the client' \
+    '`callgrind_control -i off` after it' \
+    '`callgrind_control --dump`' \
+    'the server only is measured' \
+    'The `locks` column is the sum of the `pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`'; do
+    md7_require_text "performance 17.1 method" "$md7dir/p17-method.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'Primary load snapshots' "$md7dir/p17-loads.txt"
+  for phrase in \
+    'Primary load snapshots (1/5/15-minute, before/after):' \
+    'echo base `3.53,5.04,7.89` / `3.41,4.99,7.86` and head `3.41,4.99,7.86` / `3.45,4.97,7.83`' \
+    'h1 base `4.94,5.26,7.91` / `5.35,5.33,7.92` and head `5.35,5.33,7.92` / `5.56,5.38,7.92`' \
+    'VM base `5.44–5.68 / 5.36–5.41 / 7.87–7.92` and head `5.28–5.51 / 5.34–5.38 / 7.76–7.84`' \
+    'Repeat echo/H1 snapshots ranged across `4.86–6.16 / 5.22–5.50 / 7.62–7.66`'; do
+    md7_require_text "performance 17.1 load snapshots" "$md7dir/p17-loads.txt" "$phrase"
+  done
+
+  # Exact recorded table identities (no bounds or thresholds).
+  md7_section "$perf17" '### 17.2 Callgrind: echo and H1-shaped fixture' "$md7dir/s17-2.md"
+  md7_table_rows "$md7dir/s17-2.md" "$md7dir/s17-2.rows"
+  grep -Fxq 'workload|side|commit|Ir (primary)|locks (primary)|Ir (repeat)|locks (repeat)' \
+    "$md7dir/s17-2.rows" ||
+    then_failed "MD7 Then: performance 17.2 table header changed"
+  tail -n +3 "$md7dir/s17-2.rows" >"$md7dir/s17-2.data"
+  cat >"$md7dir/s17-2.expected" <<'EOF'
+`echo`|base|`86ff04b`|53,502,425|4,159,332|53,519,958|4,159,332
+`echo`|head|`ec36dfc`|40,878,202|2,048,790|40,907,575|2,051,704
+`h1`|base|`86ff04b`|62,095,412|4,595,998|62,062,890|4,593,553
+`h1`|head|`ec36dfc`|49,794,961|2,545,472|49,786,744|2,545,472
+EOF
+  md7_compare_rows "performance 17.2 echo/H1 table" "$md7dir/s17-2.data" "$md7dir/s17-2.expected"
+
+  md7_section "$perf17" '### 17.3 Callgrind: VM `runK`, `runAsync`, `pure-attempt` and scoped control (whole-process)' \
+    "$md7dir/s17-3.md"
+  md7_table_rows "$md7dir/s17-3.md" "$md7dir/s17-3.rows"
+  grep -Fxq 'arm|side|commit|Ir|locks|RawCell Ir|VmCell/`vm_cell` Ir' "$md7dir/s17-3.rows" ||
+    then_failed "MD7 Then: performance 17.3 table header changed"
+  tail -n +3 "$md7dir/s17-3.rows" >"$md7dir/s17-3.data"
+  cat >"$md7dir/s17-3.expected" <<'EOF'
+`runK` (no scope, recv/send loop)|base|`86ff04b`|216,444,456|2,808,048|268,131|n/a
+`runK`|head|`ec36dfc`|207,757,441|2,560,048|n/a|n/a
+`runAsync` (leaf machine)|base|`86ff04b`|184,911,068|320,918|658,931|n/a
+`runAsync`|head|`ec36dfc`|178,956,663|0|n/a|123,000
+`pure-attempt` (`attempt (pure 1)`)|base|`86ff04b`|182,545,742|128,384|486,921|n/a
+`pure-attempt`|head|`ec36dfc`|175,168,725|0|n/a|n/a
+`scoped` (`withScope` `runK`)|base|`86ff04b`|222,731,669|3,304,110|512,131|n/a
+`scoped`|head|`ec36dfc`|223,303,007|3,304,110|512,000|n/a
+EOF
+  md7_compare_rows "performance 17.3 VM table" "$md7dir/s17-3.data" "$md7dir/s17-3.expected"
+
+  md7_section "$perf17" '### 17.4 Paired same-host throughput, decision, residual and limits' "$md7dir/s17-4.md"
+  md7_table_rows "$md7dir/s17-4.md" "$md7dir/s17-4.rows"
+  grep -Fxq 'cycle|order|base rps|head rps|head/base' "$md7dir/s17-4.rows" ||
+    then_failed "MD7 Then: performance 17.4 table header changed"
+  tail -n +3 "$md7dir/s17-4.rows" >"$md7dir/s17-4.data"
+  cat >"$md7dir/s17-4.expected" <<'EOF'
+1|base head|19,996.80|24,322.02|1.2163
+2|head base|25,409.09|26,828.35|1.0559
+3|base head|25,744.00|25,374.91|0.9857
+4|head base|26,204.76|26,607.77|1.0154
+5|base head|26,567.48|26,082.42|0.9817
+6|head base|25,324.79|25,658.13|1.0132
+EOF
+  md7_compare_rows "performance 17.4 paired table" "$md7dir/s17-4.data" "$md7dir/s17-4.expected"
+
+  md7_para_flat "$perf17" 'Paired interleaved throughput is supporting evidence only:' "$md7dir/p17-paired.txt"
+  for phrase in \
+    'Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 1,000 rounds × 1,024 bytes' \
+    'base `86ff04b` against head `ec36dfc`' \
+    'order alternating `base,head` / `head,base`' \
+    'load snapshot `5.42,5.37,7.76` constant'; do
+    md7_require_text "performance 17.4 paired passage" "$md7dir/p17-paired.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" 'Head/base ratios are' "$md7dir/p17-ratios.txt"
+  for phrase in \
+    'Head/base ratios are 1.2163, 1.0559, 0.9857, 1.0154, 0.9817, 1.0132 (median ~1.0143; range 0.9817–1.2163)' \
+    'the paired decision is `inconclusive; no throughput claim`' \
+    'callgrind instruction/lock counts are the primary evidence and no timing threshold or guaranteed speedup ratio is asserted' \
+    'stale prior-cycle `baseRps`/`ratio` on head-first per-side records' \
+    '`measure_paired` repair resets per-cycle rate state for future runs'; do
+    md7_require_text "performance 17.4 ratio/decision passage" "$md7dir/p17-ratios.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" '**Decision:** keep the opt-in' "$md7dir/p17-decision.txt"
+  for phrase in \
+    '**Decision:** keep the opt-in single-owner direct serving path and the VM no-scope/pure-body/' \
+    'lock-free `runAsync` paths' \
+    'callgrind shows the intended raw-registry/direct-wrapper lock and symbol work reduced or removed' \
+    'while default `serveShared`/group/pinned/`Conn`/`Op.Interface`/' \
+    'public `RawCell` and scoped paths remain unchanged'; do
+    md7_require_text "performance 17.4 decision" "$md7dir/p17-decision.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf17" '**Limits and residuals.**' "$md7dir/p17-limits.txt"
+  for phrase in \
+    'The connection rows are local loopback only' \
+    'the H1-shaped fixture is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`, #141/#142/#143)' \
+    'The direct route is opt-in only and falls back to the general ticketed path for default context, `serveShared`/group/pinned connections, cross-thread calls, an occupied same-direction slot, withdrawable/timeout/control forms, unswept deadlined reads, awaited `Conn.*` and `sleepRaw`/`acceptRaw`' \
+    'overlapping reads on one connection are unsupported' \
+    'overlapping same-direction writes queue through the fallback' \
+    '`Conn.setDelivery` is refused on a direct view' \
+    '`directOpCounts` counts raw leaves only (`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted)' \
+    'Per-connection accept, `ServeBodySlot` and `OwnerStop` registration/commit remain on the `serveSingleOwner` path and are not eliminated by the raw fast path' \
+    'direct `recvStallRaw` deadline expiry is not exercised by the contract' \
+    'VM numbers are whole-process counts, not per-operation costs' \
+    'the lock-free cell still allocates one native cell per non-pure machine that reaches `runAsync`, and `pureBody?` covers `.pure`, `.tryE` and `.tryAbortE` over a pure body only' \
+    'Raw callgrind files, annotate output and `records.txt` were kept as external scratch evidence and are not committed under `bench/results/`'; do
+    md7_require_text "performance 17.4 limits" "$md7dir/p17-limits.txt" "$phrase"
+  done
+
+  # 17.5 exact recorded invocation lines.
+  awk '/^nix develop -c bash tests\/machine-direct-connection-contract\.sh MEASURE / { print }' \
+    "$perf17" >"$md7dir/commands.txt"
+  local cmd_count
+  cmd_count="$(wc -l <"$md7dir/commands.txt" | tr -d ' ')"
+  [ "$cmd_count" -eq 11 ] ||
+    then_failed "MD7 Then: performance 17.5 must record 11 exact MEASURE invocations" \
+      "command_count=$cmd_count"
+  local base_sha='86ff04b280e12ec58fec810054a1bd214aacf4ec'
+  local wl side outdir expected
+  for outdir in /tmp/f246-measure /tmp/f246-measure-rep; do
+    for wl in echo h1; do
+      for side in base head; do
+        if [ "$side" = base ]; then
+          expected="nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload $wl --side base --tree /tmp/f246-base --out $outdir --commit $base_sha --conns 1 --rounds 1000 --payload 1024"
+        else
+          expected="nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload $wl --side head --tree . --out $outdir --conns 1 --rounds 1000 --payload 1024"
+        fi
+        grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
+          then_failed "MD7 Then: performance 17.5 invocation is absent or changed" \
+            "expected: $expected"
+      done
+    done
+  done
+  expected="nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit $base_sha --iterations 1000"
+  grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
+    then_failed "MD7 Then: performance 17.5 VM base invocation is absent or changed" "expected: $expected"
+  expected="nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side head --tree . --out /tmp/f246-measure --iterations 1000"
+  grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
+    then_failed "MD7 Then: performance 17.5 VM head invocation is absent or changed" "expected: $expected"
+  expected="nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired --tree . --base-tree /tmp/f246-base --out /tmp/f246-measure --commit $base_sha --conns 1 --rounds 1000 --payload 1024 --cycles 6"
+  grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
+    then_failed "MD7 Then: performance 17.5 paired invocation is absent or changed" "expected: $expected"
+
+  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §17 metadata/tables/invocations/decision/limits pinned by text identity\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------------------------------
 case "$selector" in
@@ -3169,5 +3644,6 @@ case "$selector" in
   MD4) run_md4 ;;
   MD5) run_md5 ;;
   MD6) run_md6 ;;
+  MD7) run_md7 ;;
   MEASURE) measure_main "$@" ;;
 esac

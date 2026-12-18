@@ -14,6 +14,7 @@ nix develop -c bash tests/machine-direct-connection-contract.sh MD3
 nix develop -c bash tests/machine-direct-connection-contract.sh MD4
 nix develop -c bash tests/machine-direct-connection-contract.sh MD5
 nix develop -c bash tests/machine-direct-connection-contract.sh MD6
+nix develop -c bash tests/machine-direct-connection-contract.sh MD7
 nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
 ```
 
@@ -23,11 +24,13 @@ Exit status: `0` every assertion of the selected scenario holds or `MEASURE` pri
 absent expected record, missing measurement tool, or watchdog expiry). A watchdog expiry is a setup
 error and never a pass or a `Then`.
 
-Every scenario compiles a temporary public LeanIn caller from an embedded heredoc into `mktemp`
-scratch and links it against the checkout's objects through the `controls` link response (minus its
-controls export); no tracked Lean source is created. The only peer is a deterministic Python loopback
-client on `127.0.0.1` port 0; ordering is by marker files and promises; bounded polling waits only
-detect markers/setup and never decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
+MD1-MD6 each compile a temporary public LeanIn caller from an embedded heredoc into `mktemp`
+scratch and link it against the checkout's objects through the `controls` link response (minus its
+controls export); no tracked Lean source is created. MD7 is a pure file-text pin over the tracked
+documentation and `docs/PERFORMANCE.md` §17: it builds and executes nothing and reads only those
+files. The only peer for MD1-MD6 is a deterministic Python loopback client on `127.0.0.1` port 0;
+ordering is by marker files and promises; bounded polling waits only detect markers/setup and never
+decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
 asserts a timing/throughput threshold. The fixture writes only its temporary directory and stdout/stderr;
 the `MEASURE` mode writes only to the caller's `--out` directory outside the repository.
 
@@ -386,6 +389,91 @@ timing threshold.
 outcomes and request-scope cleanup, keep cross-thread first-wins and resolver-thread resumption, and
 retain the guarded scoped path and the pure-attempt inline result.
 
+## MD7 — documentation and measurement-record pin
+
+**Actor.** A documentation reader or verifier invoking the fixture from the repository root.
+
+**Boundary.** Tracked files `docs/interface.md`, `docs/async-guide.md`,
+`docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`,
+`docs/design/05-cancellation.md` (the two scoped/no-scope wording corrections only),
+`docs/PERFORMANCE.md` (new §17), and any optional committed `bench/results` sidecar, read as files.
+No build, executable, network service, model or live clock is involved.
+
+**Given / When / Then.** MD7 parses document structure and asserts required statements inside their
+anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
+
+- `docs/interface.md` has the two F246 `io` rows `LeanIn.Runtime.serveSingleOwner` and
+  `LeanIn.Runtime.Io.CarrierLoop.directOpCounts` in its awaitability table; the direct-serve passage
+  names the `serveSingleOwner` signature and body shape, the direct raw leaves
+  `recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw`/`closeRaw`, inline owner-thread direct slots,
+  `recvStallRaw` wheel deadlines, unchanged opaque `Conn` and `Op.Interface`/`Op.leanIn`, every
+  fallback shape (default context, `serveShared`/group/pinned, cross-thread, occupied same-direction
+  slot, withdrawable/timeout/control, awaited `Conn.*`, `sleepRaw`/`acceptRaw`, unresolvable wheel
+  deadline), overlapping-write fallback and unsupported overlapping reads, the exact
+  `Conn.setDelivery` direct-view refusal text, general-path per-connection accounting, no
+  timing/throughput promise, and separate local H1-shaped fixture cost (`sc-http-lean`
+  `#141/#142/#143`, `docs/PERFORMANCE.md` §17). The `directOpCounts` passage pins `(directHits,
+  fallbacks)` semantics, raw-leaf-only counting, uncounted `closeRaw`, and uncounted awaited
+  `Conn.*` general-path calls.
+- `docs/async-guide.md` has the `### Serving one caller-owned loop directly` section with the
+  `serveSingleOwner`/`CompletionOf` body shape, `Op.Interface`/`Op.leanIn` code form and no new
+  classifier builder, the direct/fallback/refusal limits and counter rules, no timing/throughput
+  promise, and separate H1 codec cost; its VM runner fast-path passage states the no-scope `runK`
+  fast path (raw leaves, no per-leaf mutex gate/withdrawable wrapper, unguarded `ioLeaf`), the retained
+  guarded scoped path, pure-body `runAsync` inline normalization including `VM.attempt (pure v)`, the
+  private lock-free single-shot cell with `Std.Mutex` absent, inline/cross-carrier once-only resume,
+  and unchanged public `RawCell`/`runToCell`/`runAsyncScoped`/scoped semantics.
+- `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` each state that direct
+  single-owner connections and VM no-scope/pure-body/lock-free `runAsync` paths add no compiler
+  form, awaitability row, generated declaration or rewrite; they preserve `Conn`/`Op.Interface`/
+  `Op.leanIn` lowering, the direct/fallback/refusal limits, guarded scoped path and separate H1 codec
+  cost. `docs/design/05-cancellation.md` states the scoped (`scope = some`) delivery-vs-cancellation
+  guard/scope-wait path and that the no-scope/single-owner path bypasses per-leaf guards while
+  retaining the guarded general path, with these two anchored paragraphs and no other line on that
+  page carrying `single-owner`/`no-scope` wording.
+- `docs/PERFORMANCE.md` keeps §1-§17 headings in order (§15/§16 headings before §17) and adds
+  `## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on
+  `ec36dfc`)` with §17.1-§17.5. §17.1 pins measured date/times, host `guanyin`, kernel `6.18.67`,
+  CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online CPUs, head `ec36dfc` and base `86ff04b`
+  commits, isolated base archive, local-loopback echo workloads using the loop's normal wheel reading
+  with a 60,000 ms `recvStallRaw` deadline and no `HarnessClock`, H1 workloads with matching
+  deterministic `HarnessClock` (`swept = true`) and a loop-armed timer, 1,000-iteration whole-process
+  VM workloads, callgrind exchange protocol, exact primary and
+  repeat load snapshots, and no cloud worker. §17.2, §17.3 and §17.4 table cells are compared by
+  exact identity with the recorded echo/H1, VM (`runK`, `runAsync`, `pure-attempt`, `scoped`) and
+  six-cycle paired rows; no numeric cell is bounded or compared against a timing threshold or ratio.
+  §17.4 pins the paired order/load note, the `inconclusive; no throughput claim` decision, the
+  prior-cycle bug note and `measure_paired` reset note, the keep decision, and all residuals/limits
+  (H1 codec separate, raw leaves-only counts, overlapping-read exclusion, unexercised direct deadline
+  expiry, whole-process VM counts, one native cell per non-pure machine, external scratch records).
+  §17.5 pins the 11 exact `MEASURE` command lines (primary echo/H1/VM/paired and repeat echo/H1).
+  Existing required doc snippets are left to the separate gate re-runs (MA17/MI6/LB8/DM2/PR-g/PR-i/
+  EN1/EN2).
+
+**Reachability / Base observation — `new surface`.** In an isolated base archive of
+`86ff04b280e12ec58fec810054a1bd214aacf4ec`, the absence search over the six owned docs:
+
+```bash
+LC_ALL=C grep -R -nE '^## 17\.|serveSingleOwner|directOpCounts|Direct single-owner connections and VM no-scope|The single-owner direct serve route|VM runner fast paths keep the guarded scoped path|pure-body normalization|lock-free single-shot' \
+  docs/interface.md docs/async-guide.md docs/design/12-machine-spec.md \
+  docs/design/07-compiled-machines.md docs/design/05-cancellation.md docs/PERFORMANCE.md
+```
+
+exited `1` with zero lines (`absence_exit=1 absence_lines=0`), and `grep -nE '^## 17\.'
+docs/PERFORMANCE.md` exited `1` (no §17). The same text detector on the same base files is
+sensitive: it finds the existing `## 15.` and `## 16.` headings at lines 3546 and 3752 and existing
+pinned phrases `serveShared` (9 lines), `VM.runAsync` (11), `RawCell` (67) and `connects` (2). These
+documentation/measurement statements are `new surface` at `86ff04b`; no reconstructed cut was made.
+
+**Explicit limits.** MD7 is a pure documentation/record identity pin: it builds/runs nothing, asserts
+no timing magnitude, percentile, ratio or speedup, and calls no internal Lean entry point. Exact
+measured numbers are checked only for identity against the recorded §17 rows, never as a threshold;
+existing doc-snippet gates remain separate.
+
+**Why.** The supported direct/VM shape, its fallback and scope limits, and the measured evidence
+must be documented and pinned so a reader can verify the claims and the §17 numbers by identity
+without turning measurements into timing assertions.
+
 ## Measurement mode (`MEASURE`) — non-asserting
 
 `MEASURE` is not a scenario and asserts no timing, throughput or ratio bound. It builds temporary
@@ -431,5 +519,5 @@ inside the repository, or a missing expected record exits `2`.
 `ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
 function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.
 The raw annotate file is the source of truth; timing/count fields are diagnostic evidence only.
-MD7 (the documentation and measurement-record pin over `docs/PERFORMANCE.md` §17 and the owned
-docs) is drafted once the measurements and documentation exist.
+MD7 pins the documentation and the recorded §17 measurement identity separately in the pure
+file-text scenario above; it asserts no measured magnitude or timing bound.
