@@ -15,7 +15,7 @@
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD9
 #
 # MD7 is the pure file-text documentation and measurement-record pin over the committed docs and
-# docs/PERFORMANCE.md §17; it builds and executes nothing.
+# docs/PERFORMANCE.md §17 and §18; it builds and executes nothing.
 #
 # The non-asserting measurement mode prints callgrind/paired records for docs/PERFORMANCE.md §17:
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
@@ -4511,7 +4511,7 @@ EOF
 
   # docs/PERFORMANCE.md: §1-§18 structure, §17 metadata, exact tables and invocations, decision/limits.
   local perf_heading='## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)'
-  local perf18_heading='## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 6c7d829)'
+  local perf18_heading='## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)'
   grep -Fxq -- "$perf_heading" "$perf" ||
     then_failed "MD7 Then: PERFORMANCE lacks the §17 heading" "expected: $perf_heading"
   grep -Fxq -- "$perf18_heading" "$perf" ||
@@ -4761,10 +4761,9 @@ EOF
     '32 online logical CPUs' \
     'The base is v0.25.0 commit `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`)' \
     'unpacked as an isolated archive at `/tmp/d254-base-v025` outside the repository' \
-    'the head is runtime commit `6c7d829e14219c749daf77334a5a0bb6657abd63` (`6c7d829`)' \
-    'The measurement tree is test commit `f038581b1b3747c8018163b71229c20c368a8ed9` (`f038581`)' \
-    'whose runtime code is identical to `6c7d829`' \
-    'head rows are labeled with `--commit 6c7d829e14219c749daf77334a5a0bb6657abd63`' \
+    'the head is runtime commit `8b87d0446c545754fee124801a657053519d0288` (`8b87d04`)' \
+    'measured on that clean commit' \
+    'head rows are labeled with `--commit 8b87d0446c545754fee124801a657053519d0288`' \
     'Measurements are local loopback only, one server process and one deterministic client' \
     'No cloud worker was created, reused or deleted'; do
     md7_require_text "performance 18.1 provenance" "$md7dir/p18-provenance.txt" "$phrase"
@@ -4793,8 +4792,8 @@ EOF
 
   md7_para_flat "$perf18" 'Primary load snapshots' "$md7dir/p18-loads.txt"
   for phrase in \
-    'Primary load snapshots (1/5/15-minute, before/after): echo base `13.81,12.01,10.91` / `13.81,12.01,10.91` and head `13.18,11.91,10.88` / `13.41,11.98,10.91`' \
-    'h1 base `13.77,12.08,10.95` / `13.77,12.08,10.95` and head `14.03,12.16,10.98` / `13.79,12.14,10.98`'; do
+    'Primary load snapshots (1/5/15-minute, before/after): echo base `10.58,12.88,12.14` / `11.02,12.93,12.16` and head `11.02,12.93,12.16` / `10.62,12.82,12.13`' \
+    'h1 base `10.25,12.71,12.10` / `10.55,12.73,12.11` and head `10.55,12.73,12.11` / `9.94,12.57,12.06`'; do
     md7_require_text "performance 18.1 load snapshots" "$md7dir/p18-loads.txt" "$phrase"
   done
 
@@ -4804,10 +4803,10 @@ EOF
     then_failed "MD7 Then: performance 18.2 callgrind table header changed"
   tail -n +3 "$md7dir/s18-2.rows" >"$md7dir/s18-2.data"
   cat >"$md7dir/s18-2.expected" <<'EOF'
-`ordinary-echo`|base|`b79cb0d`|54,117,817|4,158,154
-`ordinary-echo`|head|`6c7d829`|40,951,863|2,053,537
-`ordinary-h1`|base|`b79cb0d`|62,781,097|4,593,394
-`ordinary-h1`|head|`6c7d829`|49,837,504|2,548,324
+`ordinary-echo`|base|`b79cb0d`|54,131,056|4,158,154
+`ordinary-echo`|head|`8b87d04`|40,920,003|2,051,235
+`ordinary-h1`|base|`b79cb0d`|62,781,067|4,592,526
+`ordinary-h1`|head|`8b87d04`|50,472,238|2,549,998
 EOF
   md7_compare_rows18 "performance 18.2 ordinary callgrind table" "$md7dir/s18-2.data" "$md7dir/s18-2.expected"
 
@@ -4817,7 +4816,7 @@ EOF
   tail -n +3 "$md7dir/s18-2-keys.rows" >"$md7dir/s18-2-keys.data"
   cat >"$md7dir/s18-2-keys.expected" <<'EOF'
 `ordinary-echo`|base|222,111|190,000|n/a
-`ordinary-echo`|head|n/a|n/a|702,579
+`ordinary-echo`|head|n/a|n/a|702,004
 `ordinary-h1`|base|222,111|190,000|n/a
 `ordinary-h1`|head|n/a|n/a|702,004
 EOF
@@ -4825,8 +4824,8 @@ EOF
 
   md7_para_flat "$perf18" 'Head against base: `ordinary-echo` Ir' "$md7dir/p18-2-delta.txt"
   for phrase in \
-    'Head against base: `ordinary-echo` Ir −13,165,954 (−24.3%) and locks −2,104,617 (−50.6%)' \
-    '`ordinary-h1` Ir −12,943,593 (−20.6%) and locks −2,045,070 (−44.5%)'; do
+    'Head against base: `ordinary-echo` Ir −13,211,053 (−24.4%) and locks −2,106,919 (−50.7%)' \
+    '`ordinary-h1` Ir −12,308,829 (−19.6%) and locks −2,042,528 (−44.5%)'; do
     md7_require_text "performance 18.2 head-against-base" "$md7dir/p18-2-delta.txt" "$phrase"
   done
   md7_para_flat "$perf18" 'The raw-registry entries report' "$md7dir/p18-2-keys-note.txt"
@@ -4845,27 +4844,27 @@ EOF
     then_failed "MD7 Then: performance 18.3 paired table header changed"
   tail -n +3 "$md7dir/s18-3.rows" >"$md7dir/s18-3.data"
   cat >"$md7dir/s18-3.expected" <<'EOF'
-1|base head|42,018.57|45,168.75|1.0750
-2|head base|42,698.55|44,403.79|1.0399
-3|base head|42,442.66|44,851.90|1.0568
-4|head base|43,732.67|47,784.24|1.0926
-5|base head|44,833.00|47,208.56|1.0530
-6|head base|43,250.35|40,918.87|0.9461
+1|base head|44,865.18|48,839.57|1.0886
+2|head base|46,645.27|48,803.82|1.0463
+3|base head|46,467.11|42,217.96|0.9086
+4|head base|47,544.34|46,792.38|0.9842
+5|base head|46,967.32|47,629.03|1.0141
+6|head base|47,165.81|48,516.84|1.0286
 EOF
   md7_compare_rows18 "performance 18.3 paired table" "$md7dir/s18-3.data" "$md7dir/s18-3.expected"
   md7_para_flat "$perf18" 'Paired interleaved throughput is supporting evidence only:' "$md7dir/p18-3-paired.txt"
   for phrase in \
     'Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 5,000 rounds × 1,024 bytes' \
     'ordinary `serveShared` echo' \
-    'base `b79cb0d` against head `6c7d829`' \
+    'base `b79cb0d` against head `8b87d04`' \
     'order alternating `base,head` / `head,base`' \
-    'Load snapshot started at `13.41,12.09,10.97` and moved to `13.61,12.15,11.00`'; do
+    'Load snapshot started at `10.19,12.57,12.06` and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6'; do
     md7_require_text "performance 18.3 paired passage" "$md7dir/p18-3-paired.txt" "$phrase"
   done
   md7_para_flat "$perf18" 'Head/base ratios are' "$md7dir/p18-3-ratios.txt"
   for phrase in \
-    'Head/base ratios are 1.0750, 1.0399, 1.0568, 1.0926, 1.0530, 0.9461 (sorted 0.9461, 1.0399, 1.0530, 1.0568, 1.0750, 1.0926; median ~1.055; range 0.9461–1.0926)' \
-    'The paired head records name the measurement tree commit `f038581`, whose runtime code is identical to `6c7d829`' \
+    'Head/base ratios are 1.0886, 1.0463, 0.9086, 0.9842, 1.0141, 1.0286 (sorted 0.9086, 0.9842, 1.0141, 1.0286, 1.0463, 1.0886; median ~1.021; range 0.9086–1.0886)' \
+    'The paired measurements ran on the clean commit `8b87d04`' \
     'the paired decision is `inconclusive; no throughput claim`; no timing threshold or ratio bound is asserted' \
     'Callgrind instruction and lock counts are the primary evidence'; do
     md7_require_text "performance 18.3 ratio/decision passage" "$md7dir/p18-3-ratios.txt" "$phrase"
@@ -4885,7 +4884,8 @@ EOF
   md7_section "$perf18" '### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)' "$md7dir/s18-4.md"
   md7_para_flat "$perf18" 'Software-event profile of the server only' "$md7dir/p18-4-profile.txt"
   for phrase in \
-    '`/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf` (perf 7.3.9)' \
+    'a perf 7.3.8 binary executed from `/tmp/d254-perf-real`' \
+    '(copied from an earlier 7.3.8 store wrapper binary because the store path was transiently GC'"'"'d; same command shape)' \
     '`perf record -e cpu-clock -F 999` under `perf_event_paranoid=2`' \
     'user-space self-time symbols and no callgraph' \
     '`ordinary-echo` ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024 bytes'; do
@@ -4897,7 +4897,7 @@ EOF
     'compiled from the same ordinary `serveShared` echo/H1 bodies embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees'; do
     md7_require_text "performance 18.4 server-source note" "$md7dir/p18-4-servers.txt" "$phrase"
   done
-  awk 'index($0, "/bin/perf record -e cpu-clock -F 999 ") { print }' "$md7dir/s18-4.md" \
+  awk 'index($0, "/tmp/d254-perf-real record -e cpu-clock -F 999 ") { print }' "$md7dir/s18-4.md" \
     >"$md7dir/s18-4.commands"
   local perf_cmd_count
   perf_cmd_count="$(wc -l <"$md7dir/s18-4.commands" | tr -d ' ')"
@@ -4905,10 +4905,10 @@ EOF
     then_failed "MD7 Then: performance 18.4 must record 4 exact perf invocations" \
       "command_count=$perf_cmd_count"
   cat >"$md7dir/s18-4.commands.expected" <<'EOF'
-/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-cpu-profile-final/echo-base.port 1 100000 1024 base
-/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/echo-head.perf.data -- /tmp/d254-echo-head /tmp/d254-cpu-profile-final/echo-head.port 1 100000 1024 head
-/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-base.perf.data -- /tmp/d254-h1-base /tmp/d254-cpu-profile-final/h1-base.port 1 50000 1024 base
-/nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9ny0w5-perf-linux-7.3.9/bin/perf record -e cpu-clock -F 999 -o /tmp/d254-cpu-profile-final/h1-head.perf.data -- /tmp/d254-h1-head /tmp/d254-cpu-profile-final/h1-head.port 1 50000 1024 head
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-r2-cpu-profile/echo-base.port 1 100000 1024 base
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/echo-head.perf.data -- /tmp/d254-echo-head /tmp/d254-r2-cpu-profile/echo-head.port 1 100000 1024 head
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/h1-base.perf.data -- /tmp/d254-h1-base /tmp/d254-r2-cpu-profile/h1-base.port 1 50000 1024 base
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/h1-head.perf.data -- /tmp/d254-h1-head /tmp/d254-r2-cpu-profile/h1-head.port 1 50000 1024 head
 EOF
   diff -u "$md7dir/s18-4.commands.expected" "$md7dir/s18-4.commands" >"$tmp/md7.diff" ||
     then_failed "MD7 Then: performance 18.4 perf invocations changed" "$(head -n 20 "$tmp/md7.diff")"
@@ -4917,10 +4917,10 @@ EOF
     then_failed "MD7 Then: performance 18.4 perf table header changed"
   tail -n +3 "$md7dir/s18-4.rows" >"$md7dir/s18-4.data"
   cat >"$md7dir/s18-4.expected" <<'EOF'
-`ordinary-echo`|base|1,003 (header 1K)|1,004,004,003|`12.17,11.92,10.58` / `12.17,11.92,10.58`
-`ordinary-echo`|head|893|893,893,893|`12.39,11.98,10.62` / `12.39,11.98,10.62`
-`ordinary-h1`|base|603|603,603,603|`12.04,11.91,10.60` / `12.04,11.91,10.60`
-`ordinary-h1`|head|490|490,490,490|`12.92,12.09,10.67` / `12.92,12.09,10.67`
+`ordinary-echo`|base|1,016 (header 1K)|1,017,017,016|`21.51,15.37,13.14` / `21.31,15.43,13.17`
+`ordinary-echo`|head|953|953,953,953|`21.31,15.43,13.17` / `21.31,15.43,13.17`
+`ordinary-h1`|base|556|556,556,556|`20.32,15.32,13.15` / `20.32,15.32,13.15`
+`ordinary-h1`|head|518|518,518,518|`20.32,15.32,13.15` / `20.38,15.42,13.19`
 EOF
   md7_compare_rows18 "performance 18.4 perf table" "$md7dir/s18-4.data" "$md7dir/s18-4.expected"
   md7_para_flat "$perf18" 'A `python3` echo-protocol client' "$md7dir/p18-4-client.txt"
@@ -4929,27 +4929,27 @@ EOF
     '`perf report -i <data> --stdio --no-children --percent-limit 0.5 --sort symbol`'; do
     md7_require_text "performance 18.4 client report note" "$md7dir/p18-4-client.txt" "$phrase"
   done
-  md7_para_flat "$perf18" '110,110,110' "$md7dir/p18-4-delta.txt"
+  md7_para_flat "$perf18" '63,063,063' "$md7dir/p18-4-delta.txt"
   md7_require_text "performance 18.4 head-against-base" "$md7dir/p18-4-delta.txt" \
-    '`ordinary-echo` −110,110,110 ns (−11.0%); `ordinary-h1` −113,113,113 ns (−18.7%)'
+    '`ordinary-echo` −63,063,063 ns (−6.2%); `ordinary-h1` −38,038,038 ns (−6.8%)'
   md7_para_flat "$perf18" 'Top user-space self-time symbol changes' "$md7dir/p18-4-symbols.txt"
   for phrase in \
-    '`pthread_mutex_lock` 2.59% → head 1.23%' \
-    '4.79% → 5.04%' \
-    '2.39% → 1.57%' \
-    '4.19% → 3.58%' \
-    '1.33% and `__GI___pthread_mutex_unlock_usercnt` 1.49% → head `pthread_mutex_lock` 1.84%' \
-    '6.97% → 5.92%' \
-    '3.15% → 3.67%' \
-    '4.15% → 4.08%' \
-    'Perf samples are coarse, the host was loaded, and these single readings are not paired ratios; callgrind counts above are the primary evidence and no timing threshold is asserted'; do
+    '`pthread_mutex_lock` 1.57% → head 1.26%' \
+    '`lean_dec_ref_cold` 4.33% → 5.25%' \
+    '`lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce` 2.17% → 1.99%' \
+    '`lean_alloc_small_object_core` 4.72% → 2.94%' \
+    '`ordinary-h1` base `pthread_mutex_lock` 2.34% → head 1.35%' \
+    '`lean_dec_ref_cold` 7.73% → 5.02%' \
+    '`driveOnce` 1.98% → 2.12%' \
+    '`lean_alloc_small_object_core` 5.04% → 4.44%' \
+    'The host was heavily loaded (load ~20–21), the samples are coarse single readings, and these are not paired ratios; callgrind counts above are the primary evidence and no timing threshold is asserted'; do
     md7_require_text "performance 18.4 symbol passage" "$md7dir/p18-4-symbols.txt" "$phrase"
   done
 
   md7_section "$perf18" '### 18.5 Pinned-body-await S2 profile, disposition and commands' "$md7dir/s18-5.md"
   md7_para_flat "$perf18" 'The pinned-body-await workload is on the head tree' "$md7dir/p18-5-profile.txt"
   for phrase in \
-    'The pinned-body-await workload is on the head tree (`6c7d829`) only' \
+    'The pinned-body-await workload is on the head tree (`8b87d04`) only' \
     '1 connection, 16-byte payload' \
     'callgrind enabled for the client phase (server only)' \
     '`PinnedConn.recvAsync`/`sendAsync` through `Async.awaitOp`' \
@@ -4961,15 +4961,15 @@ EOF
     then_failed "MD7 Then: performance 18.5 rounds table header changed"
   tail -n +3 "$md7dir/s18-5.rows" >"$md7dir/s18-5.data"
   cat >"$md7dir/s18-5.expected" <<'EOF'
-100|21,729,750|783,060
-200|43,271,669|1,559,300
+100|21,724,455|782,440
+200|43,431,344|1,574,800
 EOF
   md7_compare_rows18 "performance 18.5 rounds table" "$md7dir/s18-5.data" "$md7dir/s18-5.expected"
   md7_para_flat "$perf18" 'Delta per 100 rounds:' "$md7dir/p18-5-delta.txt"
   for phrase in \
-    'Delta per 100 rounds: 21,541,919 Ir / 776,240 lock-sum = 215,419.19 Ir/round' \
-    '2 awaits per round = 107,709.60 Ir/await' \
-    '7,762.4 lock-sum calls/round'; do
+    'Delta per 100 rounds: 21,706,889 Ir / 792,360 lock-sum = 217,068.89 Ir/round' \
+    '2 awaits per round = 108,534.44 Ir/await' \
+    '7,923.6 lock-sum calls/round'; do
     md7_require_text "performance 18.5 delta passage" "$md7dir/p18-5-delta.txt" "$phrase"
   done
   md7_table_block "$md7dir/s18-5.md" '| symbol | self Ir / 100 rounds | per round | per await |' "$md7dir/s18-5-symbols.rows"
@@ -5011,13 +5011,13 @@ EOF
     then_failed "MD7 Then: performance 18.5 must record 7 exact MEASURE invocations" \
       "command_count=$cmd18_count"
   cat >"$md7dir/commands18.expected" <<'EOF'
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-final-measure --conns 1 --rounds 1000 --payload 1024
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-final-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 100 --payload 16
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 6c7d829e14219c749daf77334a5a0bb6657abd63 --out /tmp/d254-s2-fixture-final --conns 1 --rounds 200 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-s2 --conns 1 --rounds 100 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-s2 --conns 1 --rounds 200 --payload 16
 EOF
   diff -u "$md7dir/commands18.expected" "$md7dir/commands18.txt" >"$tmp/md7.diff" ||
     then_failed "MD7 Then: performance 18.5 MEASURE invocations are absent or changed" \

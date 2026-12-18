@@ -30,8 +30,8 @@ error and never a pass or a `Then`.
 MD1-MD6, MD8 and MD9 each compile a temporary public LeanIn caller from an embedded heredoc into
 `mktemp` scratch and link it against the checkout's objects through the `controls` link response
 (minus its controls export); no tracked Lean source is created. MD7 is a pure file-text pin over the
-tracked documentation and `docs/PERFORMANCE.md` §17: it builds and executes nothing and reads only
-those files. The only peer for MD1-MD6, MD8 and MD9 is a deterministic Python loopback client on
+tracked documentation and `docs/PERFORMANCE.md` §17 and §18: it builds and executes nothing and
+reads only those files. The only peer for MD1-MD6, MD8 and MD9 is a deterministic Python loopback client on
 `127.0.0.1` port 0;
 ordering is by marker files and promises; bounded polling waits only detect markers/setup and never
 decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
@@ -590,24 +590,35 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   note, `inconclusive; no throughput claim` decision, prior-cycle bug and `measure_paired` reset
   note, keep decision, and all residuals/limits; §17.5 the 11 exact `MEASURE` command lines (primary
   echo/H1/VM/paired and repeat echo/H1). It adds
-  `## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 6c7d829)`
-  with §18.1-§18.5: §18.1 provenance (`b79cb0d` base archive `/tmp/d254-base-v025`, head `6c7d829`,
-  measurement tree `f038581` whose runtime equals `6c7d829`, head rows labeled `--commit 6c7d829…`,
-  no cloud worker), workloads/method and exact load snapshots; §18.2 exact callgrind tables
-  (`ordinary-echo` base 54,117,817/4,158,154 and head 40,951,863/2,053,537; `ordinary-h1` base
-  62,781,097/4,593,394 and head 49,837,504/2,548,324) and key-count tables (222,111/190,000/n-a and
-  n/a/n/a/702,579 for echo; 222,111/190,000/n-a and n/a/n/a/702,004 for h1), deltas, key-count note
-  and decision; §18.3 the six paired rows exact (42,018.57/45,168.75/1.0750, 42,698.55/44,403.79/
-  1.0399, 42,442.66/44,851.90/1.0568, 43,732.67/47,784.24/1.0926, 44,833.00/47,208.56/1.0530,
-  43,250.35/40,918.87/0.9461), median `~1.055`, range `0.9461–1.0926`, `inconclusive; no throughput
-  claim`, and limits/residuals; §18.4 exact perf command block, perf path, `perf_event_paranoid=2`,
-  source note, perf table values/sample counts/event counts/loads and symbol-change note; §18.5
-  pinned-await rounds 100/200 rows (21,729,750/783,060 and 43,271,669/1,559,300), deltas
-  (21,541,919/776,240 = 215,419.19 Ir/round, 107,709.60 Ir/await, 7,762.4 lock-sum/round), symbol
+  `## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)`
+  with §18.1-§18.5: §18.1 provenance (`b79cb0d` base archive `/tmp/d254-base-v025`, head `8b87d04`
+  measured on that clean commit, head rows labeled
+  `--commit 8b87d0446c545754fee124801a657053519d0288`, no cloud worker), workloads/method and exact
+  load snapshots (echo base `10.58,12.88,12.14` / `11.02,12.93,12.16` and head
+  `11.02,12.93,12.16` / `10.62,12.82,12.13`; h1 base `10.25,12.71,12.10` / `10.55,12.73,12.11`
+  and head `10.55,12.73,12.11` / `9.94,12.57,12.06`); §18.2 exact callgrind tables
+  (`ordinary-echo` base 54,131,056/4,158,154 and head 40,920,003/2,051,235; `ordinary-h1` base
+  62,781,067/4,592,526 and head 50,472,238/2,549,998) and key-count tables (222,111/190,000/n-a and
+  n/a/n/a/702,004 for echo; 222,111/190,000/n-a and n/a/n/a/702,004 for h1), deltas (echo Ir
+  −13,211,053/−24.4% and locks −2,106,919/−50.7%; h1 Ir −12,308,829/−19.6% and locks
+  −2,042,528/−44.5%), key-count note and decision; §18.3 the six paired rows exact
+  (44,865.18/48,839.57/1.0886, 46,645.27/48,803.82/1.0463, 46,467.11/42,217.96/0.9086,
+  47,544.34/46,792.38/0.9842, 46,967.32/47,629.03/1.0141, 47,165.81/48,516.84/1.0286), median
+  `~1.021`, range `0.9086–1.0886`, `inconclusive; no throughput claim`, paired load note (started
+  and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6), and
+  limits/residuals; §18.4 exact perf command block (`/tmp/d254-perf-real`,
+  `/tmp/d254-r2-cpu-profile`), perf 7.3.8 path rationale, `perf_event_paranoid=2`, source note,
+  perf table values/sample counts/event counts/loads (echo base 1,016 (header 1K)/1,017,017,016;
+  echo head 953/953,953,953; h1 base 556/556,556,556; h1 head 518/518,518,518) and symbol-change
+  note with deltas `ordinary-echo` −63,063,063 ns (−6.2%) and `ordinary-h1` −38,038,038 ns (−6.8%);
+  §18.5 pinned-await rounds 100/200 rows (21,724,455/782,440 and 43,431,344/1,574,800), deltas
+  (21,706,889/792,360 = 217,068.89 Ir/round, 108,534.44 Ir/await, 7,923.6 lock-sum/round), symbol
   self-Ir table (38,400/13,400/18,400/14,800/14,600, sum 99,600 = 996/round = 498/await ~0.46%),
   non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
   `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
-  directories. Existing required doc snippets are left to the separate gate re-runs
+  directories (`/tmp/d254-r2-measure`, `/tmp/d254-r2-paired`, `/tmp/d254-r2-s2`) and head
+  `--commit 8b87d0446c545754fee124801a657053519d0288`. Existing required doc snippets are left to
+  the separate gate re-runs
   (MA17/MI6/LB8/DM2/PR-g/PR-i/EN1/EN2).
 
 **Reachability / Base observation — `red` (base `c4373a601aeeeda8db413209c01520cfdc202e79`).**
@@ -701,5 +712,5 @@ inside the repository, or a missing expected record exits `2`.
 `ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
 function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.
 The raw annotate file is the source of truth; timing/count fields are diagnostic evidence only.
-MD7 pins the documentation and the recorded §17 measurement identity separately in the pure
+MD7 pins the documentation and the recorded §17 and §18 measurement identity separately in the pure
 file-text scenario above; it asserts no measured magnitude or timing bound.
