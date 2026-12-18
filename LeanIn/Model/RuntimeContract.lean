@@ -33944,9 +33944,10 @@ equals the read snapshot's buffer credit and holder symbols. -/
   (List.range (readCommonMaxTime h r + 1)).all fun t =>
     readSnapshotCutMatches h r t
 
-/-- Read/common agreement: order-insensitive submit occurrence matching on call id, full request
-key, credit, holder, actor and times; full key binding; expected common completions at the read
-release events; and pending credit/holder agreement at every cut through the maximum action and
+/-- Read/common agreement: order-insensitive submit occurrence matching on call id, `RequestId`,
+credit, holder, actor and visible/commit/return times; full `RequestKey` event binding is the
+separate read-side `readFullKeyBindingOK` check; expected common completions at the read release
+events; and pending credit/holder agreement at every cut through the maximum action and
 visibility time plus two. -/
 @[expose] def readCommonAgreementB (h : ConcreteHistory) (r : ReadHistory) : Bool :=
   let commonKeys := (commonSubmitOccurrences h).map CommonSubmitOccurrence.matchKey
@@ -33998,7 +33999,8 @@ leading presence tag and zero body when absent. -/
 @[expose] def encodeChannelWaiterOption (o : Option ChannelWaiterIdentity) : List Nat :=
   encodeChannelOption ChannelWaiterIdentity.encodeArgs [0, 0, 0, 0] o
 
-/-- Projected channel send occurrence. -/
+/-- Projected channel send occurrence. `consumer` is filled only by an actual take transition,
+not by fresh-consumer registration. -/
 structure ChannelSendOccurrence where
   payload : PayloadId
   credit : CreditId
@@ -34077,27 +34079,17 @@ otherwise the raw target waiter at generation 0 with no owner. -/
           some { waiter := waiter, generation := Generation.mk 0, owner := none }
       | none => none
 
-/-- Encoding of a projected send as a fixed thirteen-slot schema: producer, tagged notice,
-tagged consumer identity and tagged target identity (binding target waiter, generation and
-owner). -/
+/-- Encoding of a projected send as a fixed eight-slot schema: producer, tagged notice and
+tagged target identity (binding target waiter, generation and owner). The send consumer is not
+encoded here; it is derived only from a matching take transition and appears in the take match. -/
 @[expose] def ChannelSendOccurrence.args (s : ChannelSendOccurrence) : List Nat :=
   [s.producer.val] ++
     encodeChannelNotice s.notice ++
-    encodeChannelWaiterOption s.consumer ++
     encodeChannelWaiterOption s.targetWaiterIdentity
-
-@[expose] def ChannelSendOccurrence.consumerOwner (s : ChannelSendOccurrence) :
-    Option OwnerId :=
-  match s.consumer with
-  | some c => c.owner
-  | none =>
-      match s.targetIdentity with
-      | some t => t.owner
-      | none => none
 
 @[expose] def ChannelSendOccurrence.matchKey (s : ChannelSendOccurrence) :
     ChannelSendMatch :=
-  { payload := s.payload, credit := s.credit, receiver := s.consumerOwner,
+  { payload := s.payload, credit := s.credit, receiver := none,
     args := s.args }
 
 @[expose] def ChannelTakeOccurrence.matchKey (t : ChannelTakeOccurrence) :
@@ -34133,7 +34125,6 @@ deriving DecidableEq, Repr
 /-- Working state of the channel occurrence projection walk. -/
 structure ChannelProjectionState where
   waiters : List ChannelProjectionWaiter := []
-  freshConsumers : List ChannelWaiterIdentity := []
   pendingSends : List ChannelSendOccurrence := []
   sends : List ChannelSendOccurrence := []
   closes : List ChannelCloseOccurrence := []
@@ -34167,17 +34158,6 @@ deriving DecidableEq, Repr
         { s with consumer := some w } :: rest
       else s :: channelProjectionAttachConsumer rest pid credit w
 
-@[expose] def channelProjectionAttachFirstFresh
-    (sends : List ChannelSendOccurrence) (fresh : List ChannelWaiterIdentity) :
-    List ChannelSendOccurrence :=
-  match fresh with
-  | [] => sends
-  | w :: _ =>
-      sends.map fun s =>
-        match s.consumer with
-        | none => { s with consumer := some w }
-        | some _ => s
-
 @[expose] def channelProjectionAttachConsumerEvents (evs : List ChannelEvent)
     (pid : PayloadId) (credit : CreditId) (w : ChannelWaiterIdentity) :
     List ChannelEvent :=
@@ -34188,19 +34168,6 @@ deriving DecidableEq, Repr
           .send { s with consumer := some w }
         else ev
     | _ => ev
-
-@[expose] def channelProjectionAttachFirstFreshEvents (evs : List ChannelEvent)
-    (fresh : List ChannelWaiterIdentity) : List ChannelEvent :=
-  match fresh with
-  | [] => evs
-  | w :: _ =>
-      evs.map fun ev =>
-        match ev with
-        | .send s =>
-            .send (match s.consumer with
-              | none => { s with consumer := some w }
-              | some _ => s)
-        | _ => ev
 
 @[expose] def channelProjectionSetWaiterPhase (ws : List ChannelProjectionWaiter)
     (wid : WaiterId) (phase : WaiterPhase) : List ChannelProjectionWaiter :=
@@ -34242,8 +34209,7 @@ deriving DecidableEq, Repr
       let w : ChannelWaiterIdentity :=
         { waiter := wid, generation := gen, owner := owner }
       some { st with waiters := st.waiters ++
-                        [{ identity := w, phase := .preparing }],
-                      freshConsumers := st.freshConsumers ++ [w] }
+                        [{ identity := w, phase := .preparing }] }
   | .commitSend producer pid credit noticeId target =>
       let targetIdentity :=
         (channelProjectionFindWaiter st.waiters target).map fun w => w.identity
@@ -34303,17 +34269,16 @@ deriving DecidableEq, Repr
       | none => none
 
 /-- Project channel send/take/close occurrences from the actual operation trace. Invalid traces
-yield none, as do takes without a registered waiter binding or matching pending send. -/
+yield none, as do takes without a registered waiter binding or matching pending send. Send
+consumers are attached only by take transitions, never by fresh-consumer registration. -/
 @[expose] def channelProjection (ops : List ChannelOp) : Option ChannelProjection :=
   if (channelRun? channelInitial ops).isNone then none
   else
     match channelProjectionWalk {} ops with
     | none => none
     | some st =>
-        let events := channelProjectionAttachFirstFreshEvents st.events st.freshConsumers
-        some { sends := channelProjectionAttachFirstFresh st.sends st.freshConsumers,
-               closes := st.closes, takes := st.takes,
-               occurrences := events.map ChannelEvent.key }
+        some { sends := st.sends, closes := st.closes, takes := st.takes,
+               occurrences := st.events.map ChannelEvent.key }
 
 /-- Canonical storage-independent visible-order key of a common call: its visible time when it
 has one, otherwise its invocation time, paired with its call id. -/
@@ -34342,8 +34307,8 @@ not affect ordered projection agreement. -/
 @[expose] def commonSendMatches (h : ConcreteHistory) : List ChannelSendMatch :=
   (canonicalCommonCalls h).filterMap fun c =>
     match c.op, c.result with
-    | .send p cr r, .accepted =>
-        some { payload := p, credit := cr, receiver := some r, args := c.args }
+    | .send p cr _, .accepted =>
+        some { payload := p, credit := cr, receiver := none, args := c.args }
     | _, _ => none
 
 @[expose] def commonTakeMatches (h : ConcreteHistory) : List ChannelTakeMatch :=
@@ -34373,8 +34338,8 @@ not affect ordered projection agreement. -/
 @[expose] def commonChannelOccurrences (h : ConcreteHistory) : List ChannelOccurrence :=
   (canonicalCommonCalls h).filterMap fun c =>
     match c.op, c.result with
-    | .send p cr r, .accepted =>
-        some (.send { payload := p, credit := cr, receiver := some r, args := c.args })
+    | .send p cr _, .accepted =>
+        some (.send { payload := p, credit := cr, receiver := none, args := c.args })
     | .take p cr r, .accepted =>
         some (.take { payload := p, credit := cr, receiver := some r,
                       actor := some c.actor, args := c.args })
@@ -34420,9 +34385,10 @@ def ChannelObservationAccepted (ops : List ChannelOp) : Prop :=
     ChannelSliceAccepted ops
 
 /-- Channel/common agreement: the projection is valid, the projected operations are an accepted
-channel observation, and send/take/close occurrences match by payload, credit, consumer route
-and exact attribution args, with send target identity, close captured identity and unified
-cross-kind occurrence order. A closed terminal trace requires full multiset correspondence; an
+channel observation, and send/take/close occurrences match by payload, credit and exact
+attribution args (sends by producer, notice and target identity; takes by consumer owner route
+and waiter/generation; closes by notice and captured identity), with unified cross-kind
+occurrence order. A closed terminal trace requires full multiset correspondence; an
 ongoing non-closed prefix requires an ordered injection of its projected unified occurrence
 sequence into the common accepted occurrences in canonical visible order. -/
 def ChannelCommonAgreement (h : ConcreteHistory) (ops : List ChannelOp) : Prop :=
@@ -38950,7 +38916,7 @@ theorem read_renamed_impl_refines :
 @[expose] def channelJoinedCommonOpenHistory : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
-          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 0, 0, 0, 0, 0],
           invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
           effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
@@ -38962,7 +38928,7 @@ theorem read_renamed_impl_refines :
 @[expose] def channelJoinedCommonEndpointHistory : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
-          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 0, 0, 0, 0, 0],
           invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
           effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
@@ -38980,7 +38946,7 @@ theorem read_renamed_impl_refines :
 @[expose] def channelJoinedOpenAbstract : AbstractExecution :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
-          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 0, 0, 0, 0, 0],
           result := .accepted, effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
                         .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 1 },
@@ -38991,7 +38957,7 @@ theorem read_renamed_impl_refines :
 @[expose] def channelJoinedCommonEndpointAbstract : AbstractExecution :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 7),
-          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 0, 0, 0, 0, 0],
           result := .accepted, effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 7),
                         .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 7)], linAt := 1 },
@@ -39425,6 +39391,22 @@ theorem channel_closing_drain_prefix_observation_accepted :
   have hphase : s.phase = .closing := by decide
   exact Or.inl ⟨s, htr, by rw [hphase]; decide⟩
 
+theorem channel_closing_drain_prefix_send_consumers_none :
+    (channelProjection channelSliceClosingDrainPrefixOps).map
+      (fun p => p.sends.map (fun s => s.consumer)) = some [none] := by decide
+
+theorem channel_closing_drain_terminal_send_consumer :
+    (channelProjection channelSliceClosingDrainOps).map
+      (fun p => p.sends.map (fun s => s.consumer)) =
+        some [some { waiter := WaiterId.mk 0, generation := Generation.mk 0,
+                     owner := some (OwnerId.mk 7) }] := by decide
+
+theorem channel_closing_drain_terminal_take_consumer :
+    (channelProjection channelSliceClosingDrainOps).map
+      (fun p => p.takes.map (fun t => t.consumer)) =
+        some [{ waiter := WaiterId.mk 0, generation := Generation.mk 0,
+                owner := some (OwnerId.mk 7) }] := by decide
+
 theorem channel_closing_drain_terminal_observation_accepted :
     ChannelObservationAccepted channelSliceClosingDrainOps :=
   Or.inr channel_closing_drain_slice_accepted
@@ -39565,7 +39547,7 @@ theorem channel_joined_missing_channel_not_refines :
 @[expose] def channelJoinedCommonEndpointWrongCreditHistory : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 7),
-          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 1, 0, 0, 1, 7, 0, 0, 0, 0, 0],
+          actor := OwnerId.mk 7, recipient := OwnerId.mk 7, args := [5, 0, 0, 0, 0, 0, 0, 0],
           invokedAt := 0, returnedAt := 1, returned := true, result := .accepted,
           effects := [.retained (PayloadId.mk 1)],
           transfers := [.creditCreated (CreditId.mk 2) (OwnerId.mk 7),
@@ -40273,17 +40255,17 @@ theorem channel_send_target_observation_accepted :
 theorem channel_send_target_projection_send_args :
     (channelProjection channelSendTargetPrefixOps).map
       (fun p => p.sends.map ChannelSendOccurrence.args) =
-        some [[5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]] := by decide
+        some [[5, 1, 10, 1, 0, 0, 1, 7]] := by decide
 
 @[expose] def channelSendTargetCommonHistory : ConcreteHistory :=
-  channelSendOnlyHistory [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]
+  channelSendOnlyHistory [5, 1, 10, 1, 0, 0, 1, 7]
 
 @[expose] def channelSendTargetCommonAbstract : AbstractExecution :=
-  channelSendOnlyAbstract [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]
+  channelSendOnlyAbstract [5, 1, 10, 1, 0, 0, 1, 7]
 
 theorem channel_send_target_common_history_accepted :
     ∃ abs : AbstractExecution, HistoryAccepted channelSendTargetCommonHistory abs :=
-  ⟨channelSendTargetCommonAbstract, channel_send_only_common_accepted [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7]⟩
+  ⟨channelSendTargetCommonAbstract, channel_send_only_common_accepted [5, 1, 10, 1, 0, 0, 1, 7]⟩
 
 theorem channel_send_target_core_true :
     channelCommonAgreementCoreB channelSendTargetCommonHistory
@@ -40323,11 +40305,11 @@ theorem channel_send_target_impl_refines :
   refines_singleton_of_components
     (obs := sharedChannelSendTargetGood)
     (abs := channelSendTargetCommonAbstract)
-    (channel_send_only_common_accepted [5, 1, 10, 0, 0, 0, 0, 0, 1, 0, 0, 1, 7])
+    (channel_send_only_common_accepted [5, 1, 10, 1, 0, 0, 1, 7])
     channel_send_target_shared_domains
 
 @[expose] def channelSendTargetCommonSubstitutedHistory : ConcreteHistory :=
-  channelSendOnlyHistory [5, 1, 10, 0, 0, 0, 0, 0, 1, 1, 0, 1, 7]
+  channelSendOnlyHistory [5, 1, 10, 1, 1, 0, 1, 7]
 
 @[expose] def sharedChannelSendTargetCommonSubstituted : SharedObservation :=
   { common := channelSendTargetCommonSubstitutedHistory,
@@ -40432,12 +40414,18 @@ theorem channel_zero_target_absent_observation_accepted :
 theorem channel_zero_target_present_projection_send_args :
     (channelProjection channelZeroTargetPresentOps).map
       (fun p => p.sends.map ChannelSendOccurrence.args) =
-        some [[5, 1, 0, 1, 1, 0, 1, 7, 1, 0, 0, 0, 0]] := by decide
+        some [[5, 1, 0, 1, 0, 0, 0, 0]] := by decide
 
 theorem channel_zero_target_absent_projection_send_args :
     (channelProjection channelZeroTargetAbsentOps).map
       (fun p => p.sends.map ChannelSendOccurrence.args) =
-        some [[5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]] := by decide
+        some [[5, 0, 0, 0, 0, 0, 0, 0]] := by decide
+
+theorem channel_zero_target_fresh_consumer_not_attached :
+    (channelProjection channelZeroTargetPresentOps).map
+        (fun p => p.sends.map (fun s => s.consumer)) = some [none] ∧
+      (channelProjection channelZeroTargetAbsentOps).map
+        (fun p => p.sends.map (fun s => s.consumer)) = some [none] := by decide
 
 theorem channel_zero_target_projection_occurrences_differ :
     (channelProjection channelZeroTargetPresentOps).map (fun p => p.occurrences) ≠
@@ -40448,15 +40436,24 @@ theorem channel_zero_target_send_matches_differ :
       (channelProjection channelZeroTargetAbsentOps).map channelSendMatches := by decide
 
 @[expose] def channelZeroTargetAbsentCommonHistory : ConcreteHistory :=
-  channelSendOnlyHistory [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]
+  channelSendOnlyHistory [5, 0, 0, 0, 0, 0, 0, 0]
 
 @[expose] def channelZeroTargetAbsentCommonAbstract : AbstractExecution :=
-  channelSendOnlyAbstract [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]
+  channelSendOnlyAbstract [5, 0, 0, 0, 0, 0, 0, 0]
 
 theorem channel_zero_target_absent_common_history_accepted :
     ∃ abs : AbstractExecution, HistoryAccepted channelZeroTargetAbsentCommonHistory abs :=
   ⟨channelZeroTargetAbsentCommonAbstract,
-    channel_send_only_common_accepted [5, 0, 0, 1, 1, 0, 1, 7, 0, 0, 0, 0, 0]⟩
+    channel_send_only_common_accepted [5, 0, 0, 0, 0, 0, 0, 0]⟩
+
+@[expose] def channelZeroTargetFreshConsumerRouteCommonHistory : ConcreteHistory :=
+  channelSendOnlyHistory [5, 0, 0, 1, 1, 0, 1, 7]
+
+theorem channel_zero_target_fresh_consumer_route_not_matched :
+    channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+        channelZeroTargetAbsentOps = false ∧
+      channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+        channelZeroTargetPresentOps = false := by decide
 
 theorem channel_zero_target_absent_core_true :
     channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
