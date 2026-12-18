@@ -854,6 +854,38 @@ private structure Table where
   reason it refuses a live child: the submission may already have started a child on the loop thread. -/
   pendingSpawns : List PendingSpawn := []
 
+/-- **A loop table and the lock-free activity mirror over it.** The authoritative table stays under its mutex;
+the mirror word is rewritten from the authoritative state at the end of every locked transaction. Bit 0 says
+the table holds a parked operation, a live process or a pending spawn; bit 1 says a live process still needs a
+cleanup kill. A driver tests the word with an acquire load to skip the table lock on an empty table; any
+nonempty word takes the lock and reads the authoritative state. -/
+private structure TableRef where
+  lock : Std.Mutex Table
+  activity : LeanIn.Runtime.AtomicUInt64
+
+private def TableRef.new : IO TableRef := do
+  let lock ← Std.Mutex.new ({} : Table)
+  let activity ← LeanIn.Runtime.AtomicUInt64.new 0
+  return ⟨lock, activity⟩
+
+private def TableRef.atomically {β : Type} (t : TableRef) (k : Std.AtomicT Table IO β) : IO β :=
+  t.lock.atomically fun ref => do
+    let r ← try
+      k ref
+    finally
+      let st ← ref.get
+      let busy := !st.parked.isEmpty || !st.liveProcs.isEmpty || !st.pendingSpawns.isEmpty
+      let cleanup := st.liveProcs.any (fun p => p.needsCleanupKill)
+      let word : UInt64 := (if busy then (1 : UInt64) else 0) + (if cleanup then (2 : UInt64) else 0)
+      LeanIn.Runtime.AtomicUInt64.storeRelease t.activity word
+    pure r
+
+private def TableRef.isBusy (t : TableRef) : BaseIO Bool := do
+  pure (((← LeanIn.Runtime.AtomicUInt64.loadAcquire t.activity) &&& (1 : UInt64)) != 0)
+
+private def TableRef.hasCleanupWork (t : TableRef) : BaseIO Bool := do
+  pure (((← LeanIn.Runtime.AtomicUInt64.loadAcquire t.activity) &&& (2 : UInt64)) != 0)
+
 /-- The oldest entry matching `p`, and the table without it. -/
 private def Table.takeWhere (t : Table) (p : Parked → Bool) : Option Parked × Table :=
   let rec go : List Parked → List Parked → Option Parked × List Parked
@@ -919,7 +951,7 @@ stopped when no child exists — both under the table's one lock, so a spawn sub
 lock cannot land between the check and the stop. A refusal leaves the table unstopped and every other loop,
 timer and native state untouched, so a caller-owned child can be killed and awaited on the same loop and the
 stop or abort retried; a cleanup-only child has no public handle and is retried after its reap. -/
-private def guardAndStopTable (table : Std.Mutex Table) : IO Unit := do
+private def guardAndStopTable (table : TableRef) : IO Unit := do
   let refusal? ← table.atomically do
     let t ← get
     match t.liveChildRefusal with
@@ -957,7 +989,7 @@ private structure ListenerImpl where
   /-- The address bound. -/
   addr : Std.Net.SocketAddress
   /-- The loop this listener's connections belong to. -/
-  loop : Std.Mutex Table
+  loop : TableRef
   /-- The native shim context the listener and its connections belong to: `0` is the default context, and any
   other value is the loop context a carrier owns. Every submit on this listener's connections names it, so a
   connection stays on the context that accepted it even when a handler runs on another worker. -/
@@ -1045,7 +1077,7 @@ private structure ConnImpl where
   id : UInt32
   /-- The loop that owns it. An operation on a connection whose loop has been stopped is refused rather than
   parked: a retired listener's connection is a caller's error, and a hang would report it as a wait. -/
-  loop : Std.Mutex Table
+  loop : TableRef
   /-- The native shim context that owns the connection's slot. Every socket submission names it, so an
   operation submitted from a handler on another worker still reaches the loop that currently owns the
   connection: the context that accepted or connected it until a move, the target context after `Io.rehome`. -/
@@ -1209,7 +1241,7 @@ private structure ProcessHandleImpl where
   /-- The native shim context owning the handle (`0` is the default context). -/
   ctx : UInt64
   /-- The loop table the child is registered in, which is also where a release looks for it. -/
-  table : Std.Mutex Table
+  table : TableRef
   /-- The termination state the loop's exit event settles; a wait registers its own route and a later wait
   sees the retained terminal result. -/
   waits : ProcessWaits
@@ -1265,7 +1297,7 @@ def processStderr (h : ProcessHandle) : Option Conn := (ProcessHandle.toImpl h).
 `ctx` is the native shim context that owns the slot (`0` for the default context), `acceptedLoop` the loop that
 accepted it, and `pinned` whether its completions follow a recorded owner route (a group listener's accepted
 connection, or a pinned outbound connect). -/
-private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
+private def connOf (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) (pinned : Bool := false)
     (owner : Option (Sched.Executor.OwnerToken × Nat) := none) : IO Conn := do
   let route ← routeCellNew
@@ -1273,7 +1305,7 @@ private def connOf (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
 
 /-- Build a stdio slot's connection from its spawn result word. `0` is the shim's no-connection sentinel for a
 caller-owned inherited descriptor, so no `Conn` is built for that slot. -/
-private def connOfSlot (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0)
+private def connOfSlot (id : UInt32) (loop : TableRef) (ctx : UInt64 := 0)
     (acceptedLoop : Option Nat := none) : IO (Option Conn) := do
   if id == 0 then pure none else pure (some (← connOf id loop ctx acceptedLoop))
 
@@ -1281,7 +1313,7 @@ private def connOfSlot (id : UInt32) (loop : Std.Mutex Table) (ctx : UInt64 := 0
 route and pinned marker (the original acceptor's owner route), while its slot, loop and accepted-loop owner id
 become the target's. Sharing the route cell is the point: `Conn.deliverOnOwner` on the moved connection must
 still reach the owner that registered the route, not the retargeted loop. -/
-private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : Std.Mutex Table)
+private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
     (ctx : UInt64) (acceptedLoop : Option Nat) : Conn :=
   Conn.ofImpl ⟨id &&& 0xFFF, id, loop, ctx, source.route, acceptedLoop, source.pinned, source.owner⟩
 
@@ -1888,7 +1920,7 @@ namespace Io
 
 /-- The running loop's connection table, if a listener is bound: `startListener` replaces it, and `Io.stop`
 retires it. The table is what operations park on and what `dispatch` resolves; it is *not* the loop's driver. -/
-private initialize loopRef : IO.Ref (Option (Std.Mutex Table)) ← IO.mkRef none
+private initialize loopRef : IO.Ref (Option (TableRef)) ← IO.mkRef none
 
 /-- Completed ctx-0 dispatch passes: one increment per dispatch that drained a ctx-0 event batch. The
 default-context foreign-stopper retirement window waits for one completed pass before retiring its
@@ -2101,10 +2133,13 @@ private def resolveSignalWaiterOf
     (waiter : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
     (disposition : SignalWaitDisposition)
-    (value : Except IO.Error Int) : IO Unit := do
+    (value : Except IO.Error Int) (armed? : Option LeanIn.Runtime.AtomicUInt64 := none) : IO Unit := do
   let taken ← waiter.atomically do
     let cur ← get
     set (none : Option SignalWaiter)
+    match armed? with
+    | some armed => LeanIn.Runtime.AtomicUInt64.storeRelease armed 0
+    | none => pure ()
     pure cur
   match taken with
   | none => pure ()
@@ -2181,7 +2216,7 @@ structure CarrierLoop where
   private owner : Std.Mutex (Option Nat)
   /-- The connection table this loop's events land in. A fresh loop starts with an empty one, so a signal
   completion has a dispatch route before any listener or client operation asks for a table. -/
-  private tableRef : IO.Ref (Option (Std.Mutex Table))
+  private tableRef : IO.Ref (Option (TableRef))
   /-- Stalled read slots, this loop's own, keyed by registration ticket. -/
   private stallRef : Std.Mutex StallRegistry
   /-- Timers carriers handed the loop, newest first, not yet taken into the wheel. The driver moves it into
@@ -2243,12 +2278,23 @@ structure CarrierLoop where
   /-- The condition notified when a delivery reservation is released, so a stop path waiting on the gate can
   observe the last release. -/
   private rehomeDeliveryCv : Std.Condvar
+  /-- Lock-free mirrors of per-loop state, each updated under the mutex of the state it mirrors and read
+  with acquire loads: the bound owner tid (`0` while unbound), whether a foreign accept is queued, the
+  number of live stall slots, whether a harness clock has been installed, whether `timerPending` is nonempty,
+  whether `wheel` is nonempty, and whether a signal waiter is armed. -/
+  private boundOwner        : LeanIn.Runtime.AtomicUInt64
+  private acceptPending     : LeanIn.Runtime.AtomicUInt64
+  private stallArmed        : LeanIn.Runtime.AtomicUInt64
+  private harnessArmed      : LeanIn.Runtime.AtomicUInt64
+  private timerPendingArmed : LeanIn.Runtime.AtomicUInt64
+  private wheelArmed        : LeanIn.Runtime.AtomicUInt64
+  private signalWaiterArmed : LeanIn.Runtime.AtomicUInt64
 
 /-- Build a loop record around a native context handle, owned by `owner`. -/
 private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO CarrierLoop := do
   let ownerRef ← Std.Mutex.new owner
-  let table ← Std.Mutex.new ({} : Table)
-  let tableRef ← IO.mkRef (some table : Option (Std.Mutex Table))
+  let table ← TableRef.new
+  let tableRef ← IO.mkRef (some table : Option (TableRef))
   let stallRef ← Std.Mutex.new (Std.TreeMap.empty : StallRegistry)
   let timerPending ← Std.Mutex.new ([] : List WheelTimer)
   let wheel ← Std.Mutex.new (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
@@ -2266,9 +2312,23 @@ private def CarrierLoop.create (handle : UInt64) (owner : Option Nat) : IO Carri
   let nativeFreeCv ← Std.Condvar.new
   let rehomeDeliveryGate ← Std.Mutex.new ({} : RehomeDeliveryGateState)
   let rehomeDeliveryCv ← Std.Condvar.new
-  return ⟨handle, ownerRef, tableRef, stallRef, timerPending, wheel, timerNextId, signalWaiter,
-    signalWaiterOutcome, connectNext, polls, wheelDomain, readGate, ownerWake, ownerStopping,
-    acceptQueue, nativeFreeGate, nativeFreeCv, rehomeDeliveryGate, rehomeDeliveryCv⟩
+  let boundOwner ← LeanIn.Runtime.AtomicUInt64.new ((owner.getD 0).toUInt64)
+  let acceptPending ← LeanIn.Runtime.AtomicUInt64.new 0
+  let stallArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  let harnessArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  let timerPendingArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  let wheelArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  let signalWaiterArmed ← LeanIn.Runtime.AtomicUInt64.new 0
+  return { handle := handle, owner := ownerRef, tableRef := tableRef, stallRef := stallRef
+           timerPending := timerPending, wheel := wheel, timerNextId := timerNextId
+           signalWaiter := signalWaiter, signalWaiterOutcome := signalWaiterOutcome
+           connectNext := connectNext, polls := polls, wheelDomain := wheelDomain, readGate := readGate
+           ownerWake := ownerWake, ownerStopping := ownerStopping, acceptQueue := acceptQueue
+           nativeFreeGate := nativeFreeGate, nativeFreeCv := nativeFreeCv
+           rehomeDeliveryGate := rehomeDeliveryGate, rehomeDeliveryCv := rehomeDeliveryCv
+           boundOwner := boundOwner, acceptPending := acceptPending, stallArmed := stallArmed
+           harnessArmed := harnessArmed, timerPendingArmed := timerPendingArmed
+           wheelArmed := wheelArmed, signalWaiterArmed := signalWaiterArmed }
 
 /-- **A loop with no owner yet**, for the carrier startup path: startup creates one per carrier before the
 carrier thread runs; that thread runs its start hook, records its own id, and only then records itself with
@@ -2300,6 +2360,7 @@ def CarrierLoop.bindOwner (l : CarrierLoop) : IO Unit := do
           throw (.userError
             s!"Io.CarrierLoop.bindOwner: the shim refused to bind the loop to carrier thread {tid}")
         set (some tid)
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.boundOwner tid.toUInt64
 
 /-- **A loop of the calling thread's own**: a fresh shim context, owned by this carrier, with empty Lean state.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
@@ -2318,10 +2379,13 @@ def CarrierLoop.ownerTid? (l : CarrierLoop) : IO (Option Nat) := l.owner.atomica
 /-- The reading this loop's wheel compares deadlines against: the harness clock's virtual instant when one
 has been installed here, and the live monotone reading otherwise. -/
 private def CarrierLoop.wheelNow (l : CarrierLoop) : IO Nat := do
-  let d ← l.wheelDomain.atomically do pure (← get)
-  match d.harness with
-  | some (_, now) => now
-  | none          => IO.monoNanosNow
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.harnessArmed) == 0 then
+    IO.monoNanosNow
+  else
+    let d ← l.wheelDomain.atomically do pure (← get)
+    match d.harness with
+    | some (_, now) => now
+    | none          => IO.monoNanosNow
 
 /-- How many completed bounded poll-and-dispatch passes this loop's owner has run on its context
 (`np_uv_ctx_run_nowait` or `np_uv_ctx_run_once_timeout`, each counted after its dispatch pass). The
@@ -2589,13 +2653,19 @@ def carrierLoopOwnerRefusedMessage (owner here : Nat) : String :=
 /-- Refuse a drive from a thread other than the loop's owner. A shim context is driven on one thread
 (`c/netuv.c:26-34`), so a second driver would race the owner rather than widen it. -/
 private def CarrierLoop.requireOwner (l : CarrierLoop) : IO Unit := do
-  let owner ← l.owner.atomically do pure (← get)
-  match owner with
-  | none => pure ()
-  | some tid =>
-      let here := (← IO.getTID).toNat
-      unless here == tid do
-        throw (.userError (carrierLoopOwnerRefusedMessage tid here))
+  let cached := (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.boundOwner).toNat
+  if cached != 0 then
+    let here := (← IO.getTID).toNat
+    unless here == cached do
+      throw (.userError (carrierLoopOwnerRefusedMessage cached here))
+  else
+    let owner ← l.owner.atomically do pure (← get)
+    match owner with
+    | none => pure ()
+    | some tid =>
+        let here := (← IO.getTID).toNat
+        unless here == tid do
+          throw (.userError (carrierLoopOwnerRefusedMessage tid here))
 
 /-- Allocate the next connect token on this loop. A token names the waiter of one connect submitted on the
 loop, so two loops cannot consume each other's token space.
@@ -2631,10 +2701,14 @@ private def CarrierLoop.signalWatch (l : CarrierLoop) (ctx : Task.Ctx) (signum :
                 let _ ← Sched.Executor.OwnerStop.commit cap id it
                 pure ()
               cancel := Sched.Executor.OwnerStop.cancel cap id }
-          l.signalWaiter.atomically do set (some entry)
+          l.signalWaiter.atomically do
+            set (some entry)
+            LeanIn.Runtime.AtomicUInt64.storeRelease l.signalWaiterArmed 1
           let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
           unless ok == 1 do
-            l.signalWaiter.atomically do set (none : Option SignalWaiter)
+            l.signalWaiter.atomically do
+              set (none : Option SignalWaiter)
+              LeanIn.Runtime.AtomicUInt64.storeRelease l.signalWaiterArmed 0
             Sched.Executor.OwnerStop.cancel cap id
             throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
       | none =>
@@ -2644,10 +2718,14 @@ private def CarrierLoop.signalWatch (l : CarrierLoop) (ctx : Task.Ctx) (signum :
       let entry : SignalWaiter :=
         { signum := signum, cell := cell, deferred := false, route := ctx.routeAt
           deliver := push, cancel := pure () }
-      l.signalWaiter.atomically do set (some entry)
+      l.signalWaiter.atomically do
+        set (some entry)
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.signalWaiterArmed 1
       let ok ← npUvCtxSignalWatch l.handle signum.toUInt32 (if repeating then 1 else 0)
       unless ok == 1 do
-        l.signalWaiter.atomically do set (none : Option SignalWaiter)
+        l.signalWaiter.atomically do
+          set (none : Option SignalWaiter)
+          LeanIn.Runtime.AtomicUInt64.storeRelease l.signalWaiterArmed 0
         throw (.userError "Io.CarrierLoop.signalWatch: the shim refused the signal watch")
 
 /-- Retire one timer of this loop by identity. Used by the scheduler that armed it.
@@ -2663,6 +2741,8 @@ def CarrierLoop.liveCancelTimer (l : CarrierLoop) (id : Nat) : IO Unit := do
     let ts ← get
     let (pending, rest) := ts.partition (·.id == id)
     set rest
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed
+      (if rest.isEmpty then (0 : UInt64) else 1)
     let scan : IO (Array WheelTimer) := l.wheel.atomically do
       let w ← get
       let mut hit : Array WheelTimer := #[]
@@ -2672,6 +2752,8 @@ def CarrierLoop.liveCancelTimer (l : CarrierLoop) (id : Nat) : IO Unit := do
         hit := hit ++ mine
         unless rest.isEmpty do w' := w'.insert d rest
       set w'
+      LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
+        (if w'.size == 0 then (0 : UInt64) else 1)
       return hit
     let wheeled ← liftM scan
     return (pending, wheeled)
@@ -2693,7 +2775,9 @@ def CarrierLoop.liveScheduleCancel (l : CarrierLoop) (deadline : Nat) (cancel : 
         throw (.userError
           "Io.CarrierLoop.liveScheduleCancel: this loop's wheel is driven by a harness clock; a live deadline cannot be armed on it")
     | none =>
-        l.timerPending.atomically do modify ({ id, deadline, cancel, fire, onCancel } :: ·)
+        l.timerPending.atomically do
+          modify ({ id, deadline, cancel, fire, onCancel } :: ·)
+          LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 1
   npUvCtxWheelWake l.handle
   return (l.liveCancelTimer id : IO Unit)
 
@@ -2764,13 +2848,28 @@ the start submission is queued, the loop thread's dispatch takes the matching to
 settlement runs while the lock is held. -/
 private structure SignalWatcherRegistryState where
   registries : List (UInt64 × List (UInt64 × SignalWatcherEntry)) := []
+  /-- Total armed entries across every context; kept under the registry mutex and mirrored by release store. -/
+  count : Nat := 0
   deriving Inhabited, Nonempty
 
 private initialize signalWatcherRegistry : Std.Mutex SignalWatcherRegistryState ←
   Std.Mutex.new {}
 
+/-- Total armed per-delivery watcher entries across every context, updated under `signalWatcherRegistry`
+so the driver skips that mutex when no watcher exists anywhere. Stored in an option cell so the
+module-level reference has an inhabited type. -/
+private initialize signalWatcherCountRef : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
+  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+private def signalWatcherCountCell : IO LeanIn.Runtime.AtomicUInt64 := do
+  match ← signalWatcherCountRef.get with
+  | some c => pure c
+  | none => throw (.userError "Io.signalWatcherCountCell: the watcher count cell was not initialised")
+
 /-- Insert one armed watcher entry under `(ctx, token)`. -/
-private def signalWatcherInsert (ctx token : UInt64) (entry : SignalWatcherEntry) : IO Unit :=
+private def signalWatcherInsert (ctx token : UInt64) (entry : SignalWatcherEntry) : IO Unit := do
+  let count ← signalWatcherCountCell
   signalWatcherRegistry.atomically do
     let st ← get
     let rec go (rs : List (UInt64 × List (UInt64 × SignalWatcherEntry))) :
@@ -2780,10 +2879,13 @@ private def signalWatcherInsert (ctx token : UInt64) (entry : SignalWatcherEntry
       | (c, es) :: rest =>
           if c == ctx then (c, (token, entry) :: es) :: rest
           else (c, es) :: go rest
-    set { st with registries := go st.registries }
+    let total := st.count + 1
+    set { st with registries := go st.registries, count := total }
+    LeanIn.Runtime.AtomicUInt64.storeRelease count total.toUInt64
 
 /-- Take the entry registered under `(ctx, token)`, removing it and its empty table. -/
-private def signalWatcherTake (ctx token : UInt64) : IO (Option SignalWatcherEntry) :=
+private def signalWatcherTake (ctx token : UInt64) : IO (Option SignalWatcherEntry) := do
+  let count ← signalWatcherCountCell
   signalWatcherRegistry.atomically do
     let st ← get
     let rec takeEntry (xs : List (UInt64 × SignalWatcherEntry)) :
@@ -2807,13 +2909,23 @@ private def signalWatcherTake (ctx token : UInt64) : IO (Option SignalWatcherEnt
             let (es', hit) := takeEntry es
             (if es'.isEmpty then rest else (c, es') :: rest, hit)
     let (rs', hit) := go st.registries
-    set { st with registries := rs' }
-    pure hit
+    match hit with
+    | some _ =>
+        let total := if 0 < st.count then st.count - 1 else 0
+        set { st with registries := rs', count := total }
+        LeanIn.Runtime.AtomicUInt64.storeRelease count total.toUInt64
+        pure hit
+    | none =>
+        set { st with registries := rs' }
+        pure hit
 
 /-- Whether `ctx`'s per-delivery watcher registry holds any armed watcher entry. The idle step reads it
 so an armed watcher keeps the carrier loop's bounded poll running until its delivery arrives, as
 `signalArmed` does for the legacy waiter. -/
-private def signalWatcherArmed (ctx : UInt64) : IO Bool :=
+private def signalWatcherArmed (ctx : UInt64) : IO Bool := do
+  let count ← signalWatcherCountCell
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire count) == 0 then
+    return false
   signalWatcherRegistry.atomically do
     let st ← get
     match st.registries.find? (fun p => p.1 == ctx) with
@@ -2822,12 +2934,18 @@ private def signalWatcherArmed (ctx : UInt64) : IO Bool :=
 
 /-- Take every registered watcher entry for `ctx`, removing the context's table. Retirement owns the
 taken entries: a later delivery event for a taken token finds no entry and is dropped benignly. -/
-private def signalWatcherTakeAll (ctx : UInt64) : IO (List (UInt64 × SignalWatcherEntry)) :=
+private def signalWatcherTakeAll (ctx : UInt64) : IO (List (UInt64 × SignalWatcherEntry)) := do
+  let count ← signalWatcherCountCell
   signalWatcherRegistry.atomically do
     let st ← get
     let (mine, rest) := st.registries.partition (fun p => p.1 == ctx)
-    set { st with registries := rest }
-    pure (mine.flatMap (fun p => p.2))
+    let taken := mine.flatMap (fun p => p.2)
+    let total := if taken.length ≤ st.count then st.count - taken.length else 0
+    set { st with registries := rest, count := total }
+    if taken.isEmpty then pure taken
+    else
+      LeanIn.Runtime.AtomicUInt64.storeRelease count total.toUInt64
+      pure taken
 
 /-- Decode one kind-22 watcher record into the awaited typed outcome: `arg = 0` delivered with the
 signum in `conn`, `arg = 1` a failed `uv_signal_init`, `arg = 2` a failed `uv_signal_start`, each failure
@@ -3149,6 +3267,7 @@ private def CarrierLoop.failQueuedAccepts (l : CarrierLoop) (e : IO.Error) : IO 
   let regs ← l.acceptQueue.atomically do
     let r ← get
     set (none : Option (List AcceptReg))
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.acceptPending 0
     pure (r.getD [])
   -- Every queued waiter is attempted even if an earlier settlement fails; the first failure is raised once
   -- all of them have been tried, exactly as `abortAll` treats its parked operations.
@@ -3161,16 +3280,19 @@ and published stopped. Every continuation and resolution is attempted even when 
 first such failure is raised once the cleanup is done. The loop stays usable for cleanup, which is what a
 teardown needs before its final drain. -/
 private def CarrierLoop.abortAllAfterGuard (l : CarrierLoop)
-    (table? : Option (Std.Mutex Table)) : IO Unit := do
+    (table? : Option (TableRef)) : IO Unit := do
   let failures ← IO.mkRef ([] : List IO.Error)
   -- Close the foreign-accept queue before the parked table is cleared: a queued registration was never
   -- claimed, so the parked abort below cannot settle it, and its public accept waiter would otherwise remain.
   recordTeardownFailure failures
     (l.failQueuedAccepts (.userError "Io: the loop was stopped before the accept registered"))
   let pending ← l.timerPending.atomically do
-    let ts ← get; set ([] : List WheelTimer); return ts.reverse
+    let ts ← get; set ([] : List WheelTimer)
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 0
+    return ts.reverse
   let wheeled ← l.wheel.atomically do
     let w ← get; set (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed 0
     return w.toList.flatMap (fun (_, ts) => ts.toList)
   for t in pending ++ wheeled do
     recordTeardownFailure failures t.onCancel
@@ -3211,7 +3333,8 @@ private def CarrierLoop.abortAllAfterGuard (l : CarrierLoop)
   -- stranded. The shared resolver takes it out under its lock and settles it outside every loop lock with the
   -- typed teardown result `.ok 0`, recording the refusal on this loop when its attempt wins the cell.
   recordTeardownFailure failures
-    (resolveSignalWaiterOf l.signalWaiter (some l.signalWaiterOutcome) .refused (.ok 0))
+    (resolveSignalWaiterOf l.signalWaiter (some l.signalWaiterOutcome) .refused (.ok 0)
+      (some l.signalWaiterArmed))
   -- The per-delivery watchers armed on this loop are retired too: pending deliveries are settled first
   -- when the owner drains (a foreign stopper gives the owner one bounded dispatch window), then each
   -- remaining watcher is cancelled with `.ok 0` and its native slot is stopped and freed.
@@ -3254,7 +3377,7 @@ private def CarrierLoop.admitRead (l : CarrierLoop) (admit : IO (Except IO.Error
 
 /-- **Park an operation for the loop to complete**, or refuse it with `refusal` when the loop has been stopped.
 The refusal is what keeps a retired listener's operation from parking until the process ends. -/
-private def parkUnlessStopped (refusal : IO.Error) (loop : Std.Mutex Table) (conn : UInt32) (op : Op)
+private def parkUnlessStopped (refusal : IO.Error) (loop : TableRef) (conn : UInt32) (op : Op)
     (ticket : UInt64) (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
     (deferred : Bool := false)
     (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) : IO (Except IO.Error Unit) :=
@@ -3268,7 +3391,7 @@ private def parkUnlessStopped (refusal : IO.Error) (loop : Std.Mutex Table) (con
     return .ok ()
 
 /-- **Park an operation for the loop to complete**, or refuse it because the loop has been stopped. -/
-private def register (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket : UInt64)
+private def register (loop : TableRef) (conn : UInt32) (op : Op) (ticket : UInt64)
     (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
     (deferred : Bool := false) (route : Nat → Task.Item → BaseIO Unit := fun _ it => push it) :
     IO (Except IO.Error Unit) :=
@@ -3296,7 +3419,7 @@ private def registerOwned (refusal : IO.Error) (ci : ConnImpl) (op : Op) (ticket
 
 /-- Drop the entry a refused submission left behind, so a later event cannot resolve a cell nothing owns.
 Only the exact ticket may be withdrawn. -/
-private def withdraw (loop : Std.Mutex Table) (conn : UInt32) (op : Op) (ticket : UInt64) : IO Unit :=
+private def withdraw (loop : TableRef) (conn : UInt32) (op : Op) (ticket : UInt64) : IO Unit :=
   loop.atomically do
     let (_, t') := (← get).takeWhere
       (fun p => p.op == op && p.conn == conn && p.ticket == ticket)
@@ -3502,7 +3625,7 @@ def rawRegistrySelfTest : IO Unit := do
   npUvStop
 
 /-- Hand an accepted connection to the oldest parked accept, or hold it until one registers. -/
-private def arrive (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) : IO Unit := do
+private def arrive (ctx : UInt64) (loop : TableRef) (id : UInt32) : IO Unit := do
   let (stopped, taken?) ← loop.atomically do
     let t : Table ← get
     if t.acceptStopped then pure (true, (none : Option Parked))
@@ -3523,7 +3646,7 @@ private def arrive (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) : IO Un
 /-- Fail the oldest parked accept: there is no free connection slot for the connection that arrived. With no
 accept parked the failure is retained, so the next accept observes it rather than waiting on a group that
 already lost a connection. A stopped accept side drops it: that is a shutdown, not an operational failure. -/
-private def noSlot (loop : Std.Mutex Table) : IO Unit := do
+private def noSlot (loop : TableRef) : IO Unit := do
   let slotError : IO.Error :=
     .userError "Io: no free connection slot (the shim's slot table is full)"
   let taken? ← loop.atomically do
@@ -3544,7 +3667,7 @@ private def noSlot (loop : Std.Mutex Table) : IO Unit := do
 /-- Fail the oldest parked accept: an accepted socket could not be handed to this loop's context. With no
 accept parked the failure is retained for the next accept, so an operational failure is not mistaken for the
 group finishing; a stopped accept side drops it. -/
-private def acceptFailed (loop : Std.Mutex Table) (status : Int) : IO Unit := do
+private def acceptFailed (loop : TableRef) (status : Int) : IO Unit := do
   let e ← libuvError "an accept dispatch failed" status
   let taken? ← loop.atomically do
     let t : Table ← get
@@ -3616,7 +3739,7 @@ once it is held, the target's stop keeps the owner driving until the caller's te
 arrives after the adoption cannot see an unreserved delivery and finish a native free this handoff would then
 wait on. A target that has already begun stopping refuses the reservation, and the handoff answers with the
 typed teardown refusal without publishing `.ok`. -/
-private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ticket : UInt64) : IO Unit := do
+private def rehomed (ctx : UInt64) (loop : TableRef) (newId : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => isRehome p && p.ticket == ticket)
     set t'
@@ -3716,7 +3839,7 @@ private def rehomed (ctx : UInt64) (loop : Std.Mutex Table) (newId : UInt32) (ti
 /-- **A rehome was refused.** The event lands on whichever loop owns the refusing side, so the same handler
 serves a source refusal (before the target was asked) and a target admission refusal. The reason code is the
 shim's, mapped to one fixed failure per reason. -/
-private def rehomeFailed (loop : Std.Mutex Table) (reason : Int) (ticket : UInt64) : IO Unit := do
+private def rehomeFailed (loop : TableRef) (reason : Int) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => isRehome p && p.ticket == ticket)
     set t'
@@ -3727,14 +3850,14 @@ private def rehomeFailed (loop : Std.Mutex Table) (reason : Int) (ticket : UInt6
 
 /-- Withdraw a parked rehome entry by its private ticket. A successful settle has already taken its own entry;
 this is what removes the side that will never settle, so a moved connection leaves no parked work behind. -/
-private def withdrawRehome (loop : Std.Mutex Table) (ticket : UInt64) : IO Unit :=
+private def withdrawRehome (loop : TableRef) (ticket : UInt64) : IO Unit :=
   loop.atomically do
     let (_, t') := (← get).takeWhere (fun p => isRehome p && p.ticket == ticket)
     set t'
 
 /-- **The source loop applied a move's commit.** It closes the old descriptor before this event is dispatched,
 so the waiting step resumes only after the source handle is really consumed. -/
-private def rehomeFinished (loop : Std.Mutex Table) (ticket : UInt64) : IO Unit := do
+private def rehomeFinished (loop : TableRef) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => isRehome p && p.ticket == ticket)
     set t'
@@ -3778,11 +3901,13 @@ owner polls the listener) or settles an immediate outcome (an arrived connection
 into the accept's own cell. A registration and the owner's drive obligation are therefore one ordered step on
 the owner's thread, not a table write followed by a wake that can race the owner's park. -/
 private def CarrierLoop.drainAcceptRegs (l : CarrierLoop) : IO Unit := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.acceptPending) == 0 then return
   let regs ← l.acceptQueue.atomically do
     let r ← get
     match r with
     | some _ => set (some [] : Option (List AcceptReg))
     | none => pure ()
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.acceptPending 0
     pure (r.getD [])
   for reg in regs.reverse do
     match ← claim reg.listener reg.cell reg.push with
@@ -3800,7 +3925,7 @@ the registration: a ticketed delivery is exact-taken and discarded, so it cannot
 read, while a ticket-0 legacy delivery leaves its bytes and delivered record in the shim for a later legacy
 submission, as the base read-ahead behavior did. End of stream carries no bytes and is marked on the connection
 instead, so leaving it is the same state a parked read would have found. -/
-private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64)
+private def readDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (n : Int) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
@@ -3851,7 +3976,7 @@ private def readDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
 /-- **A name resolution completed.** The records are exactly `count * 17` bytes; a shorter or longer payload is a
 contract defect, reported to the parked caller instead of parsed partially. The slot is released by the shim's
 `np_uv_resolved`, which the dispatch thread calls here. -/
-private def resolveDone (ctx : UInt64) (loop : Std.Mutex Table) (token count : UInt32)
+private def resolveDone (ctx : UInt64) (loop : TableRef) (token count : UInt32)
     (ticket : UInt64) : IO Unit := do
   let bytes ← npUvCtxResolved ctx token
   let taken? ← loop.atomically do
@@ -3886,7 +4011,7 @@ private def resolveDone (ctx : UInt64) (loop : Std.Mutex Table) (token count : U
       p.settle (.ok (.resolved addrs))
 
 /-- **A name resolution failed**, with the libuv status that caused it. -/
-private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) (ticket : UInt64) : IO Unit := do
+private def resolveFailed (loop : TableRef) (status token : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .resolve && p.conn == token && p.ticket == ticket)
@@ -3899,7 +4024,7 @@ private def resolveFailed (loop : Std.Mutex Table) (status token : UInt32) (tick
 
 /-- **An outbound connect succeeded.** The slot is published under the token the carrier registered, so two
 connects completing out of order cannot swap their results. -/
-private def connectDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+private def connectDone (loop : TableRef) (id token : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .connect && p.conn == token && p.ticket == ticket)
@@ -3911,7 +4036,7 @@ private def connectDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : U
 
 /-- **An outbound connect failed.** The shim has already closed the slot; the waiter is resolved with the
 libuv failure that caused it. -/
-private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) (ticket : UInt64) : IO Unit := do
+private def connectFailed (loop : TableRef) (status token : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .connect && p.conn == token && p.ticket == ticket)
@@ -3922,7 +4047,7 @@ private def connectFailed (loop : Std.Mutex Table) (status token : UInt32) (tick
 
 /-- **A pipe-pair end was adopted.** The loop that received the submission allocated the slot and opened the
 descriptor, and the adoption's public identity arrives under the token the adopting step registered. -/
-private def pipeAdoptDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+private def pipeAdoptDone (loop : TableRef) (id token : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .adopt && p.conn == token && p.ticket == ticket)
@@ -3934,7 +4059,7 @@ private def pipeAdoptDone (loop : Std.Mutex Table) (id token : UInt32) (ticket :
 
 /-- **A pipe-pair end could not be adopted.** The shim already closed the descriptor or the initialized handle;
 the waiting step settles with libuv's status, carried under the adoption token. -/
-private def pipeAdoptFailed (loop : Std.Mutex Table) (status token : UInt32) (ticket : UInt64) : IO Unit := do
+private def pipeAdoptFailed (loop : TableRef) (status token : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .adopt && p.conn == token && p.ticket == ticket)
@@ -3978,7 +4103,7 @@ private def classifyCleanupStatus (status : Int) : IO (Option CleanupKillFailure
 /-- Claim and submit one cleanup `SIGKILL` for the cleanup-only entry `id`, outside every table lock. At most
 one kill is in flight per process, every submission attempt counts toward `cleanupKillMaxAttempts`, and a queue
 refusal is retained in the entry and returned so the cancellation phase can surface it. -/
-private def tryCleanupKill (ctx : UInt64) (table : Std.Mutex Table) (id : UInt32) :
+private def tryCleanupKill (ctx : UInt64) (table : TableRef) (id : UInt32) :
     IO (Option IO.Error) := do
   let claimed? ← table.atomically do
     let t ← get
@@ -4020,7 +4145,8 @@ private def tryCleanupKill (ctx : UInt64) (table : Std.Mutex Table) (id : UInt32
 
 /-- Retry any cleanup kill this loop's table still needs, once per driver pass. The retried submissions and
 completions are delivered by the loop's ordinary iteration and kill/exit events. -/
-private def retryCleanupKills (ctx : UInt64) (table : Std.Mutex Table) : IO Unit := do
+private def retryCleanupKills (ctx : UInt64) (table : TableRef) : IO Unit := do
+  if !(← table.hasCleanupWork) then return
   let ids ← table.atomically do
     let t ← get
     pure ((t.liveProcs.filter (fun p => p.needsCleanupKill)).map (fun p => p.id))
@@ -4032,7 +4158,7 @@ private def retryCleanupKills (ctx : UInt64) (table : Std.Mutex Table) : IO Unit
 /-- Check whether the continuation may construct a `Process` handle for `id`, and mark a cancelled or
 cleanup-only entry before doing so. The entry remains `awaitingDelivery` while construction runs so a concurrent
 cancellation still turns it cleanup-only. -/
-private def preClaimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+private def preClaimSpawnDelivery (table : TableRef) (id : UInt32)
     (owner : Task.Cancel) : IO Bool :=
   table.atomically do
     let t ← get
@@ -4059,7 +4185,7 @@ private def preClaimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
 
 /-- Turn a live child cleanup-only after its continuation failed before delivery, or after the delivery claim's
 completed-settlement reservation lost to a finalized cancellation. -/
-private def markSpawnCleanup (table : Std.Mutex Table) (id : UInt32) : IO Unit :=
+private def markSpawnCleanup (table : TableRef) (id : UInt32) : IO Unit :=
   table.atomically do
     let t ← get
     let (found, rest) := takeLiveProcess t.liveProcs id
@@ -4088,7 +4214,7 @@ the flip and the reservation) revokes the entry back to `.cleanupOnly` and retur
 this function returns `true` with the reservation held, a later cancellation loses and the caller receives the
 handle; a cancellation that finalizes before the claim returns `true` leaves any live child cleanup-owned and
 the caller sees cancellation. -/
-private def claimSpawnDelivery (table : Std.Mutex Table) (id : UInt32)
+private def claimSpawnDelivery (table : TableRef) (id : UInt32)
     (owner : Task.Cancel) : IO Bool := do
   let (deliver, needsReservation) ← table.atomically do
     let t ← get
@@ -4137,7 +4263,7 @@ continuation claims caller ownership under this same lock only when it delivers 
 successful child with no valid parked owner, and a post-fork failure that carries a pid/id, become cleanup-only:
 the post-fork result's direct kill status is retained with that entry while the typed spawn failure is still
 returned, and a cleanup-only child is killed within the bounded attempt budget and reaped by libuv. -/
-private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
+private def spawnDone (ctx : UInt64) (loop : TableRef) (token : UInt32)
     (ticket : UInt64) : IO Unit := do
   let words ← npUvCtxProcessResult ctx token
   let valid := words.size == 7
@@ -4262,7 +4388,7 @@ private def spawnDone (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32)
 with the typed outcome, so a `wait` that registered before or after this event sees the same result, each
 registered waiter through its own route. The live-process entry is removed first: from this point the loop no
 longer blocks a release, and the child's handle is already closing. -/
-private def processExit (loop : Std.Mutex Table) (id : UInt32) (term : UInt32)
+private def processExit (loop : TableRef) (id : UInt32) (term : UInt32)
     (statusWord : UInt64) : IO Unit := do
   let outcome :=
     if term == 0 then ProcessTermination.exited statusWord.toUInt32
@@ -4280,7 +4406,7 @@ private def processExit (loop : Std.Mutex Table) (id : UInt32) (term : UInt32)
 live-process entry's in-flight flag, retained status and retry permission; a nonzero ticket is a public kill,
 where zero status means libuv signalled the live child and a refusal names the process by its
 generation-bearing identity and reports `ESRCH` when the child had already exited. -/
-private def killDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64)
+private def killDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (status : Int) : IO Unit := do
   if ticket == 0 then
     let (failure?, retryable) ← classifyCleanupStatus status
@@ -4322,7 +4448,7 @@ private def killDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (tick
 
 /-- **A close completed.** The close callback is the only acknowledgement that the native slot has been
 released, so a caller that reports a close has to await this event. -/
-private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
+private def closeDone (loop : TableRef) (id : UInt32) (ticket : UInt64) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
       (fun p => p.op == .close && p.conn == id && p.ticket == ticket)
@@ -4335,7 +4461,7 @@ private def closeDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) :
 /-- **A write or a shutdown completed.** A failed write closes the connection for the same reason a failed read
 does; a failed shutdown does not, because a shutdown's completion leaves the handle open and a separate close
 owns its release. -/
-private def opDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64)
+private def opDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (ticket : UInt64)
     (status : Int) (op : Op) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere
@@ -4364,9 +4490,10 @@ waiter then stays armed for teardown to refuse. -/
 private def signalEventOf
     (waiter : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
-    (conn arg : UInt32) (ticket : UInt64) : IO Unit := do
+    (conn arg : UInt32) (ticket : UInt64)
+    (armed? : Option LeanIn.Runtime.AtomicUInt64 := none) : IO Unit := do
   let value ← decodeSignalEvent conn arg ticket
-  resolveSignalWaiterOf waiter outcome? .resolved value
+  resolveSignalWaiterOf waiter outcome? .resolved value armed?
 
 /-- **Watch a signal on the default context** from a thread that owns no carrier loop. The same one-watcher
 serialization applies as on a carrier loop, and a submission the shim refuses withdraws the recorded waiter. -/
@@ -4504,7 +4631,7 @@ def npUvUdpClose (id : UInt32) (ticket : UInt64) : IO UInt32 := do
   else npUvUdpCloseT ctx id ticket
 
 /-- Take the parked datagram operation matching `(op, conn, ticket)` out of its loop's table. -/
-private def udpTakeParked (loop : Std.Mutex Table) (op : Op) (conn : UInt32) (ticket : UInt64) :
+private def udpTakeParked (loop : TableRef) (op : Op) (conn : UInt32) (ticket : UInt64) :
     IO (Option Parked) :=
   loop.atomically do
     let (found, t') := (← get).takeWhere
@@ -4532,18 +4659,18 @@ private def decodeUdpRecv (raw : ByteArray) :
       | some source =>
           .ok (raw.extract (10 + srcLen) raw.size, source, size.toNat, truncated)
 
-private def udpBindDone (loop : Std.Mutex Table) (id token : UInt32) (ticket : UInt64) : IO Unit := do
+private def udpBindDone (loop : TableRef) (id token : UInt32) (ticket : UInt64) : IO Unit := do
   match ← udpTakeParked loop .udpBind token ticket with
   | some p => p.settle (.ok (.accepted id))
   | none => pure ()
 
-private def udpBindFailed (loop : Std.Mutex Table) (token : UInt32) (status : Int)
+private def udpBindFailed (loop : TableRef) (token : UInt32) (status : Int)
     (ticket : UInt64) : IO Unit := do
   match ← udpTakeParked loop .udpBind token ticket with
   | some p => p.settle (.ok (.udpFailure status))
   | none => pure ()
 
-private def udpSendDone (loop : Std.Mutex Table) (id : UInt32) (status : Int)
+private def udpSendDone (loop : TableRef) (id : UInt32) (status : Int)
     (ticket : UInt64) : IO Unit := do
   match ← udpTakeParked loop .udpSend id ticket with
   | some p =>
@@ -4551,7 +4678,7 @@ private def udpSendDone (loop : Std.Mutex Table) (id : UInt32) (status : Int)
       else p.settle (.error (← libuvError "Io.udpSend: a datagram send failed" status))
   | none => pure ()
 
-private def udpRecvDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (status : Int)
+private def udpRecvDone (ctx : UInt64) (loop : TableRef) (id : UInt32) (status : Int)
     (ticket : UInt64) : IO Unit := do
   let taken? ← udpTakeParked loop .udpRecv id ticket
   if status < 0 then
@@ -4569,12 +4696,12 @@ private def udpRecvDone (ctx : UInt64) (loop : Std.Mutex Table) (id : UInt32) (s
         | .error msg => p.settle (.error (.userError s!"Io.udpRecv: {msg}"))
     | none => pure ()
 
-private def udpRecvClosed (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
+private def udpRecvClosed (loop : TableRef) (id : UInt32) (ticket : UInt64) : IO Unit := do
   match ← udpTakeParked loop .udpRecv id ticket with
   | some p => p.settle (.ok .recvClosed)
   | none => pure ()
 
-private def udpCloseDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64) : IO Unit := do
+private def udpCloseDone (loop : TableRef) (id : UInt32) (ticket : UInt64) : IO Unit := do
   match ← udpTakeParked loop .udpClose id ticket with
   | some p => p.settle (.ok .done)
   | none => pure ()
@@ -4584,10 +4711,11 @@ private def udpCloseDone (loop : Std.Mutex Table) (id : UInt32) (ticket : UInt64
 the child's exit status on a process-exit record. An unrecognised kind, or an overflowed queue, is a defect in
 this file's contract with `c/netuv.c` rather than a connection's behaviour, so it throws and the loop thread
 dies loudly instead of continuing with a queue it cannot read. `ctx` names the context the events came from, and `signal` the waiter its watcher registered. -/
-private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
+private def dispatch (ctx : UInt64) (loop : TableRef)
     (signal : Std.Mutex (Option SignalWaiter))
     (outcome? : Option (Std.Mutex (Option SignalWaiterObservation)))
-    (evs : Array UInt32) : IO Unit := do
+    (evs : Array UInt32)
+    (armed? : Option LeanIn.Runtime.AtomicUInt64 := none) : IO Unit := do
   let mut i := 0
   while i + 4 < evs.size do
     let kind := evs[i]!
@@ -4602,7 +4730,7 @@ private def dispatch (ctx : UInt64) (loop : Std.Mutex Table)
     | 4 => opDone ctx loop conn ticket (signed arg) .shutdown           -- shutdown completed
     | 5 => throw (IO.userError "Io: the shim's event queue overflowed; the loop was not being drained")
     | 6 => noSlot loop                                                  -- no free connection slot
-    | 7 => signalEventOf signal outcome? conn arg ticket                 -- a signal watch's result (discriminator in arg)
+    | 7 => signalEventOf signal outcome? conn arg ticket armed?          -- a signal watch's result (discriminator in arg)
     | 8 => connectDone loop conn arg ticket                             -- outbound connect succeeded
     | 9 => connectFailed loop conn arg ticket                           -- outbound connect failed
     | 10 => closeDone loop conn ticket                                  -- native close acknowledged
@@ -4795,17 +4923,62 @@ private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
   | .drove => pure true
   | .idle | .stopped => pure false
 
-/-- Close the expired stalled-read slots of `l`, resuming each on this loop's own raw registry. `now` is the
-reading the driver already took — the loop's own when a harness clock drives it — so the whole owner step
+/-- Close the expired stalled-read slots of `l`, resuming each on this loop's own raw registry, and answer
+whether any slot was due together with the earliest deadline remaining (computed in the same lock). `now` is
+the reading the driver already took — the loop's own when a harness clock drives it — so the whole owner step
 reads one clock, and a harness run never falls back to the live one here. -/
-private def CarrierLoop.sweepDue (l : CarrierLoop) (now : Nat) : IO Bool := do
-  let due ← l.stallRef.atomically do
+private def CarrierLoop.sweepDue (l : CarrierLoop) (now : Nat) : IO (Bool × Option Nat) := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.stallArmed) == 0 then
+    return (false, none)
+  let (due, next) ← l.stallRef.atomically do
     let (reg, due) := stallTakeDue (← get) now
     set reg
-    pure due
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg.size.toUInt64
+    pure (due, stallNextDeadline? reg)
   for slot in due do
     rawResume l.handle slot.id .read slot.ticket (.ok .timedOut)
-  pure (!due.isEmpty)
+  return (!due.isEmpty, next)
+
+/-- Move `fresh` timers into the wheel and pop every due timer in the one wheel lock, also returning the
+earliest remaining deadline when nothing was due. -/
+private def CarrierLoop.moveAndPopDue (l : CarrierLoop) (now : Nat) (fresh : List WheelTimer) :
+    IO (Array WheelTimer × Option Nat) :=
+  l.wheel.atomically do
+    let w ← get
+    let w1 := fresh.foldl (fun acc t =>
+      match acc.get? t.deadline with
+      | some ts => acc.insert t.deadline (ts.push t)
+      | none    => acc.insert t.deadline #[t]) w
+    let (w2, due) := popDue w1 now #[]
+    set w2
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
+      (if w2.size == 0 then (0 : UInt64) else 1)
+    return (due, if due.isEmpty then w2.minKey? else none)
+
+/-- Hand `timerPending` into the wheel and pop due timers, skipping both locks when the mirrors report both
+halves empty; when only the wheel holds work, its due pop and earliest-deadline peek share one lock. -/
+private def CarrierLoop.popWheelDue (l : CarrierLoop) (now : Nat) :
+    IO (Array WheelTimer × Option Nat) := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.timerPendingArmed) != 0 then
+    l.timerPending.atomically do
+      let ps ← get
+      if ps.isEmpty then
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 0
+        if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.wheelArmed) == 0 then
+          return ((#[] : Array WheelTimer), (none : Option Nat))
+        else
+          let move : IO (Array WheelTimer × Option Nat) := l.moveAndPopDue now []
+          liftM move
+      else
+        set ([] : List WheelTimer)
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 0
+        let fresh := ps.reverse
+        let move : IO (Array WheelTimer × Option Nat) := l.moveAndPopDue now fresh
+        liftM move
+  else if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.wheelArmed) == 0 then
+    return ((#[] : Array WheelTimer), (none : Option Nat))
+  else
+    l.moveAndPopDue now []
 
 /-- **One pump of this carrier's loop.** Drain the timers its carriers handed it, fire every one that has come
 due, sweep the stall slots, run one iteration of its native context parked at most on the earliest remaining
@@ -4830,41 +5003,29 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   match ← l.tableRef.get with
   | some table => retryCleanupKills l.handle table
   | none => pure ()
-  if ← l.sweepDue now then return true
+  -- The next stall deadline comes from the sweep's own lock. A concurrent stall insert submits a native read,
+  -- whose async wake ends any poll using this reading, so the fresh deadline is seen on the next drive; an
+  -- erase can only make the cached deadline earlier, which just shortens the poll.
+  let (stallDueNow, stallDue) ← l.sweepDue now
+  if stallDueNow then return true
   -- The hand-off from `timerPending` into the wheel is one critical section, in the same lock order a
   -- retirement takes (`timerPending` then `wheel`), so every timer sits in one of the two halves while a
   -- cancellation scans them.
-  l.timerPending.atomically do
-    let ps ← get
-    set ([] : List WheelTimer)
-    let fresh := ps.reverse
-    let move : IO Unit := l.wheel.atomically do
-      modify (fun w => fresh.foldl (fun acc t =>
-        match acc.get? t.deadline with
-        | some ts => acc.insert t.deadline (ts.push t)
-        | none    => acc.insert t.deadline #[t]) w)
-    liftM move
-  let due ← l.wheel.atomically do
-    let w ← get
-    let (w', due) := popDue w now #[]
-    set w'
-    return due
+  let (due, wheelDue) ← l.popWheelDue now
   for t in due do
     if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
   if !due.isEmpty then
     let active ← npUvCtxRunNowait l.handle
     match ← l.tableRef.get with
-    | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
+    | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
     | none => pure ()
     l.notePoll
     return active != 2
-  let wheelDue ← l.wheel.atomically do return (← get).minKey?
-  let stallDue ← l.stallRef.atomically do pure (stallNextDeadline? (← get))
   let nextDue := match wheelDue, stallDue with
     | none, x => x
     | x, none => x
     | some a, some b => some (if a ≤ b then a else b)
-  let signalArmed ← l.signalWaiter.atomically do pure (← get).isSome
+  let signalArmed := (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.signalWaiterArmed) != 0
   let watchersArmed ← signalWatcherArmed l.handle
   let table? ← l.tableRef.get
   -- A live child keeps the owner driving even when nothing is parked: its exit event is what resolves the
@@ -4872,9 +5033,13 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   let nothingOne ← if ownedWorkOnly then
       match table? with
       | none => pure true
-      | some table => table.atomically do
-          let t ← get
-          pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
+      | some table =>
+          if !(← table.isBusy) then
+            pure (!signalArmed && !watchersArmed)
+          else
+            table.atomically do
+              let t ← get
+              pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
     else
       pure (table?.isNone && !signalArmed && !watchersArmed)
   let ticketedRaw ← npRawCtxLiveT l.handle
@@ -4893,7 +5058,7 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   -- change between that read and this dispatch. The table's contents are read under their own lock inside
   -- `dispatch`.
   match table? with
-  | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
+  | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
   | none => pure ()
   l.notePoll
   return active != 2
@@ -4925,7 +5090,7 @@ and its commit take, so taking it before the abort closes move admission and set
 query in one order. A standalone stop keeps the abort first, because it must settle everything the loop already
 admitted. -/
 private def CarrierLoop.stopAfterGuard (l : CarrierLoop) (nativeStopFirst : Bool)
-    (table? : Option (Std.Mutex Table)) : IO Unit := do
+    (table? : Option (TableRef)) : IO Unit := do
   l.requireOwner
   let failures ← IO.mkRef ([] : List IO.Error)
   recordTeardownFailure failures l.beginStopAndDrainRehomeDeliveries
@@ -4943,7 +5108,9 @@ private def CarrierLoop.stopAfterGuard (l : CarrierLoop) (nativeStopFirst : Bool
   recordTeardownFailure failures (drainRawOn l.handle)
   npUvCtxWheelWake l.handle
   recordTeardownFailure failures
-    (l.stallRef.atomically do set (Std.TreeMap.empty : StallRegistry))
+    (l.stallRef.atomically do
+      set (Std.TreeMap.empty : StallRegistry)
+      LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed 0)
   throwTeardownFailures "Io.CarrierLoop.stop: teardown" failures
 
 /-- **Ask this loop to stop**: guard its table against pending spawns or live children under the spawn
@@ -4978,7 +5145,7 @@ def CarrierLoop.bootstrap (l : CarrierLoop) : IO Unit := do
   l.requireOwner
   let _ ← npUvCtxRunNowait l.handle
   match ← l.tableRef.get with
-  | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle)
+  | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
   | none => pure ()
   l.notePoll
 
@@ -5518,6 +5685,8 @@ private def CarrierLoop.cullCancelledTimers (l : CarrierLoop) : IO (RetiredBatch
     let (pendingRetired, pendingLive) ← retireCancelledTimers pending
     let (wheelRetired, wheelLive) ← retireCancelledTimers (wheeled.toList.flatMap fun (_, ts) => ts.toList)
     set pendingLive
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed
+      (if pendingLive.isEmpty then (0 : UInt64) else 1)
     l.wheel.atomically do
       let fresh : Std.TreeMap Nat (Array WheelTimer) :=
         wheelLive.foldl (fun acc t =>
@@ -5525,6 +5694,8 @@ private def CarrierLoop.cullCancelledTimers (l : CarrierLoop) : IO (RetiredBatch
           | some ts => acc.insert t.deadline (ts.push t)
           | none    => acc.insert t.deadline #[t]) Std.TreeMap.empty
       set fresh
+      LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
+        (if fresh.size == 0 then (0 : UInt64) else 1)
     return (({ pending := pendingRetired, wheel := wheelRetired } : RetiredBatch),
       pendingLive.length + wheelLive.length)
 
@@ -5614,6 +5785,7 @@ private def CarrierLoop.checkHarnessDomain (l : CarrierLoop) (clockId : WheelClo
           let stalled ← l.stallRef.atomically do pure (← get).size
           if liveTimers == 0 && stalled == 0 then
             set { d with harness := some (clockId, now) }
+            LeanIn.Runtime.AtomicUInt64.storeRelease l.harnessArmed 1
             return (RetiredBatch.empty, none)
           else
             return (RetiredBatch.empty,
@@ -5636,13 +5808,18 @@ private def CarrierLoop.insertStall (l : CarrierLoop) (idx id : UInt32) (offsetN
       | some (_, now) => now
       | none          => IO.monoNanosNow
     l.stallRef.atomically do
-      modify (fun reg => stallInsertSlot reg
-        { deadline := now + offsetNanos, idx := idx, id := id, ticket := ticket })
+      let reg' := stallInsertSlot (← get)
+        { deadline := now + offsetNanos, idx := idx, id := id, ticket := ticket }
+      set reg'
+      LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg'.size.toUInt64
 
 /-- Erase exactly the stall slot `ticket` names. Idempotent: a completion, a refused submission and a teardown
 may all run this for the same registration, and a different bounded read on the same connection is untouched. -/
 private def CarrierLoop.eraseStallSlot (l : CarrierLoop) (ticket : UInt64) : IO Unit :=
-  l.stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+  l.stallRef.atomically do
+    let reg' := stallEraseSlot (← get) ticket
+    set reg'
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg'.size.toUInt64
 
 /-- **Install this loop's harness clock and arm one deadline on it.** The domain is accepted first, which is
 where a live deadline or another harness clock is refused, so a rejected arm neither records a marker nor
@@ -5656,6 +5833,7 @@ private def CarrierLoop.armHarness (l : CarrierLoop) (clockId : WheelClockId) (n
   let marker ← recordMarker
   l.timerPending.atomically do
     modify ({ id := id, deadline := instant, cancel := cancel, fire := fire, onCancel := onCancel } :: ·)
+    LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 1
   npUvCtxWheelWake l.handle
   return (marker, l.liveCancelTimer id)
 
@@ -5682,7 +5860,7 @@ def armOnOwnCarrierLoop? (clockId : WheelClockId) (now : IO Nat) (instant : Nat)
 after the default loop's table has been guarded and published stopped. The loop stays usable for the cleanup
 that follows, which is what a deadline needs: a body's close is an ordinary submission and must not be
 refused. -/
-private def abortAllAfterGuard (table? : Option (Std.Mutex Table)) : IO Unit := do
+private def abortAllAfterGuard (table? : Option (TableRef)) : IO Unit := do
   -- A timer retired here will never fire. Run its cancellation continuation so a sleeper parked
   -- on it is aborted rather than left for a deadline that cannot arrive. This holds even when no
   -- listener bound a loop table: timers are queued independently of one.
@@ -5902,7 +6080,7 @@ def startListener (addr : Std.Net.SocketAddress) (_backlog : UInt32) (dualStack 
       if packed.size == 0 then
         throw (IO.userError "Io.startListener: the shim could not bind the requested address")
       let boundAddr ← actual packed
-      let table ← Std.Mutex.new ({} : Table)
+      let table ← TableRef.new
       loopRef.set (some table)
       listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
       unless ← driverActive? do ensurePump
@@ -5966,7 +6144,7 @@ def startPipeListener (path : ByteArray) : IO Listener := do
       stop
       if (← npUvCtxStartPipe 0 path) == 0 then
         throw (.userError "Io.startPipeListener: the shim could not bind the requested path")
-      let table ← Std.Mutex.new ({} : Table)
+      let table ← TableRef.new
       loopRef.set (some table)
       listenerLoopRef.atomically do set (none : Option (UInt64 × Nat))
       unless ← driverActive? do ensurePump
@@ -5975,12 +6153,12 @@ def startPipeListener (path : ByteArray) : IO Listener := do
 /-- **A loop with no listener**, for a client-only program outside a carrier loop. The shim creates its loop
 on demand; this installs the coordination table `connect` parks in and starts the pump unless a single-carrier
 driver owns the loop. A caller that owns a carrier loop uses `clientLoopForCaller` instead. -/
-private def clientLoop : IO (Std.Mutex Table) := do
+private def clientLoop : IO (TableRef) := do
   match ← loopRef.get with
   | some table => return table
   | none =>
     let _ ← withDefaultLease (npUvRunOnceTimeout 0)
-    let table ← Std.Mutex.new ({} : Table)
+    let table ← TableRef.new
     loopRef.set (some table)
     unless ← driverActive? do ensurePump
     return table
@@ -5989,7 +6167,7 @@ private def clientLoop : IO (Std.Mutex Table) := do
 table and native context handle travel together, because the completion is dispatched on the context that
 received the submission and parks in that context's table. A thread with no carrier loop keeps the default
 context and the client loop the single-threaded entry installs. -/
-private def clientLoopForCaller : IO (Std.Mutex Table × UInt64) := do
+private def clientLoopForCaller : IO (TableRef × UInt64) := do
   match ← currentCarrierLoop? with
   | some l =>
       match ← l.tableRef.get with
@@ -6599,7 +6777,7 @@ owns `loop`: `0` for the default context, or the calling carrier's own handle, a
 the completion is dispatched there. The native submission is only queued here; the loop applies it on its own
 thread. A refused submission takes its own registration back under the same lock, so no completion can later be
 delivered to a cell nothing owns. -/
-private def submitResolve (ctx : UInt64) (loop : Std.Mutex Table) (token : UInt32) (ticket : UInt64)
+private def submitResolve (ctx : UInt64) (loop : TableRef) (token : UInt32) (ticket : UInt64)
     (host : String) (cell : Task.Join (Except IO.Error Result)) (push : Task.Item → BaseIO Unit)
     (owner : Task.Cancel) : IO ResolveSubmit :=
   loop.atomically do
@@ -6675,7 +6853,7 @@ def resolveCheckedOnRegistered (host : String) (port : UInt16) (onRegistered : I
   resolveCore host port onRegistered
 
 /-- The resolution registrations in one loop's table. -/
-private def parkedResolvesIn (table : Std.Mutex Table) : IO Nat :=
+private def parkedResolvesIn (table : TableRef) : IO Nat :=
   table.atomically do
     let t ← get
     return t.parked.foldl (fun n p => if p.op == .resolve then n + 1 else n) 0
@@ -6739,7 +6917,7 @@ registry cleanup before surfacing it.
 A lookup that has already been applied to libuv cannot be guaranteed never to have started. That case is
 reported by the shim's monotone started count and its late-completion count, not asserted away: only the queued
 (not-yet-applied) cancellation is deterministic. -/
-private def withdrawCancelledOn (loopCtx : UInt64) (table : Std.Mutex Table) (c : Task.Cancel) :
+private def withdrawCancelledOn (loopCtx : UInt64) (table : TableRef) (c : Task.Cancel) :
     IO (Option IO.Error) := do
   let (takenResolves, cleanupIds) ← table.atomically do
     let t ← get
@@ -6792,7 +6970,7 @@ private def withdrawCancelledOn (loopCtx : UInt64) (table : Std.Mutex Table) (c 
 
 /-- **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
 def cancelResolves (c : Task.Cancel) : IO (Option IO.Error) := do
-  let mut routes : List (UInt64 × Std.Mutex Table) := []
+  let mut routes : List (UInt64 × TableRef) := []
   if let some table ← loopRef.get then routes := (0, table) :: routes
   let loops ← carrierLoops.atomically do
     return (← get).byHandle.map (fun p => p.2)
@@ -7199,7 +7377,10 @@ def accept (l : Listener) : Task.EAsync IO.Error Conn :=
             let reg : AcceptReg := ⟨l, cell, ctx.resumeShared⟩
             let queued ← owner.acceptQueue.atomically do
               match ← get with
-              | some qs => set (some (reg :: qs)); pure true
+              | some qs =>
+                  set (some (reg :: qs))
+                  LeanIn.Runtime.AtomicUInt64.storeRelease owner.acceptPending 1
+                  pure true
               | none => pure false
             if queued then
               wakeCarrierLoop owner
@@ -7267,7 +7448,10 @@ def acceptRaw (l : Listener) (push : Task.Item → BaseIO Unit)
           let reg : AcceptReg := ⟨l, cell, push'⟩
           let queued ← owner.acceptQueue.atomically do
             match ← get with
-            | some qs => set (some (reg :: qs)); pure true
+            | some qs =>
+                set (some (reg :: qs))
+                LeanIn.Runtime.AtomicUInt64.storeRelease owner.acceptPending 1
+                pure true
             | none => pure false
           if queued then
             wakeCarrierLoop owner
@@ -7362,7 +7546,7 @@ private def SubmitGate.signal (g : SubmitGate) : IO Unit := do
 /-- Settle one parked rehome registration with `e`, removing it from the table. A registration the refusing
 event already took is not found; an entry whose waiter has been cancelled is still removed here so the move
 leaves no parked work behind. -/
-private def settleRehome (loop : Std.Mutex Table) (ticket : UInt64) (e : IO.Error) : IO Unit := do
+private def settleRehome (loop : TableRef) (ticket : UInt64) (e : IO.Error) : IO Unit := do
   let taken? ← loop.atomically do
     let (found, t') := (← get).takeWhere (fun p => isRehome p && p.ticket == ticket)
     set t'
@@ -9194,7 +9378,7 @@ private structure UdpSocketImpl where
   /-- The native shim context that owns the datagram handle. -/
   ctx : UInt64
   /-- The loop table the handle's operations park in. -/
-  table : Std.Mutex Table
+  table : TableRef
   /-- The endpoint the handle is bound to, recorded when the bind completed. -/
   localAddr : Std.Net.SocketAddress
 
@@ -9234,7 +9418,7 @@ private def udpAddrWire (a : Std.Net.SocketAddress) : UInt32 × ByteArray × UIn
 
 /-- Park a datagram operation in the table of the loop that owns it, refusing with the loop-gone error when a
 carrier loop that owns the handle has been released. -/
-private def udpRegister (table : Std.Mutex Table) (ctx : UInt64) (conn : UInt32) (op : Op)
+private def udpRegister (table : TableRef) (ctx : UInt64) (conn : UInt32) (op : Op)
     (ticket : UInt64) (cell : Task.Join (Except IO.Error Result))
     (push : Task.Item → BaseIO Unit) : IO (Except IO.Error Unit) := do
   if ctx == 0 then

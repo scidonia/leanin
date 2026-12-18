@@ -484,6 +484,12 @@ structure Executor (α : Type) (cap : Nat) where
   thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
   private inject            : Std.Mutex (InjectState α)
   private cv                : Std.Condvar
+  /-- **Lock-free read mirrors of the polling predicates**, updated under the inject mutex and published with
+  release stores: `stopping`, `finished`, and the pending owner-poll item count. Readers acquire the mirror so
+  a lock-free observation never misses a transition while the authoritative decisions stay under the lock. -/
+  private stoppingMirror    : LeanIn.Runtime.AtomicUInt64
+  private finishedMirror    : LeanIn.Runtime.AtomicUInt64
+  private pollPendingMirror : LeanIn.Runtime.AtomicUInt64
   /-- Whether a carrier accumulates `counters`. Off for `Executor.new`, on for a metered executor: the
   default item path pays one test of this field and neither a lock nor a clock read. -/
   private metered           : Bool
@@ -558,6 +564,9 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   have hp : 0 < ps.size := by rw [hps]; exact hn
   have hl : 0 < ls.size := by rw [hls]; exact hn
   have hb : 0 < bs.size := by rw [hbs]; exact hn
+  let stoppingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
+  let finishedMirror ← LeanIn.Runtime.AtomicUInt64.new 0
+  let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   return { workers           := ws
            pinned            := ps
            localReady        := ls
@@ -568,6 +577,9 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            inject            := ← Std.Mutex.new
              { items := {}, parked := 0, total := n, stopping := false, served := 0 }
            cv                := ← Std.Condvar.new
+           stoppingMirror    := stoppingMirror
+           finishedMirror    := finishedMirror
+           pollPendingMirror := pollPendingMirror
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
@@ -727,13 +739,13 @@ refused exactly as before. -/
 def Executor.tryPushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
   e.inject.atomically do
     let st ← get
-    if st.stopping && !(← e.callerIsAdmitted) then
-      return .refused
-    else
-      -- `items.push x` appends this one item to the shared list, inside the section that published `stopping`.
-      set { st with items := st.items.push x }
-      if 0 < st.parked then e.cv.notifyOne
-      return .accepted
+    if st.stopping then
+      unless ← e.callerIsAdmitted do
+        return .refused
+    -- `items.push x` appends this one item to the shared list, inside the section that published `stopping`.
+    set { st with items := st.items.push x }
+    if 0 < st.parked then e.cv.notifyOne
+    return .accepted
 
 /-- The message the closed shared refusal carries; one constant so the error and its recognizer cannot drift. -/
 private def closedSharedMessage : String := "Executor.pushInjectRaw: the shared list has closed admission"
@@ -795,6 +807,7 @@ def Executor.offerOwnerItem (e : Executor α cap) (key : Nat) (x : α) : BaseIO 
     let st ← get
     if st.pollSessions.contains key then
       set { st with pollItems := st.pollItems.push (key, x) }
+      LeanIn.Runtime.AtomicUInt64.storeRelease e.pollPendingMirror (st.pollItems.size + 1).toUInt64
       e.cv.notifyAll
       return true
     else
@@ -832,6 +845,7 @@ def Executor.endOwnerPoll (e : Executor α cap) (key : Nat) : BaseIO (List α) :
       set { st with pollSessions := remaining,
                      pollItems := others.foldl (fun d p => d.push p) {},
                      pollClosed := remaining.isEmpty }
+      LeanIn.Runtime.AtomicUInt64.storeRelease e.pollPendingMirror others.length.toUInt64
       e.cv.notifyAll
       return mine.map (fun p => p.2)
     else
@@ -858,17 +872,22 @@ retired sessions are dropped (their prompt is a no-op), so one session's item is
 session's name. Another worker never takes from the sink, so a prompt cannot be fired on a carrier that is not
 the owner lane the drain names. Runtime-internal: `Executor.takeFor` calls it as its last source, and it is
 exported only so a runtime driver that takes items itself reads the same one sink rather than growing a second. -/
-def Executor.takeOwnerPoll (e : Executor α cap) (i : Nat) : IO (Option α) :=
+def Executor.takeOwnerPoll (e : Executor α cap) (i : Nat) : IO (Option α) := do
   if i = 0 then
-    e.inject.atomically do
-      let st ← get
-      match takeLiveItem (fun key => st.pollSessions.contains key) st.pollItems.toList with
-      | some (x, rest) =>
-          set { st with pollItems := rest.foldl (fun d p => d.push p) {} }
-          return (some x)
-      | none =>
-          set { st with pollItems := {} }
-          return none
+    if (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) == 0 then
+      return none
+    else
+      e.inject.atomically do
+        let st ← get
+        match takeLiveItem (fun key => st.pollSessions.contains key) st.pollItems.toList with
+        | some (x, rest) =>
+            set { st with pollItems := rest.foldl (fun d p => d.push p) {} }
+            LeanIn.Runtime.AtomicUInt64.storeRelease e.pollPendingMirror rest.length.toUInt64
+            return (some x)
+        | none =>
+            set { st with pollItems := {} }
+            LeanIn.Runtime.AtomicUInt64.storeRelease e.pollPendingMirror 0
+            return none
   else return none
 
 /-! ### The owner's pinned lane
@@ -1060,6 +1079,7 @@ def Executor.noteFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
     set { st with finished := true, wakes := st.wakes + 1 }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.finishedMirror 1
     e.cv.notifyAll
 
 /-- Clear the polling completion condition before a run starts, so a sequential run does not inherit the
@@ -1071,10 +1091,11 @@ def Executor.clearFinished (e : Executor α cap) : IO Unit :=
   e.inject.atomically do
     let st ← get
     set { st with finished := false }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.finishedMirror 0
 
 /-- Is the executor stopping? A reading of the one flag every park and every loop exit reads. -/
-def Executor.isStopping (e : Executor α cap) : IO Bool :=
-  e.inject.atomically do return (← get).stopping
+def Executor.isStopping (e : Executor α cap) : IO Bool := do
+  return (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.stoppingMirror) != 0
 
 /-- **Register a settlement item for one owner's pinned lane**, answering the number that removes it, or `none`
 when `stopping` is already published.
@@ -1100,17 +1121,16 @@ that called `stop`. The registrant must remain idempotent with its waiter's own 
 settlement of the same cell. -/
 private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) (x : α) : BaseIO (Option Nat) := do
   if e.identifies who who.index then
-    -- The lane provenance is read before the shared cell: an admitted caller may register after the close, and
-    -- a caller on no lane of this executor may not.
-    let admitted ← e.callerIsAdmitted
     e.inject.atomically do
       let st ← get
-      if st.stopping && !admitted then
-        return none
-      else
-        let id := st.stopHookNext
-        set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
-        return some id
+      -- The lane provenance is consulted only after the close is observed, inside the shared section: an
+      -- admitted caller may register after the close, and a caller on no lane of this executor may not.
+      if st.stopping then
+        unless ← e.callerIsAdmitted do
+          return none
+      let id := st.stopHookNext
+      set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
+      return some id
   else
     return none
 
@@ -1184,11 +1204,18 @@ An **owner** commit issues no such wake: its carrier is the running thread that 
 registration and will place the closed settlement itself. The commit is one-shot — a registration is live
 exactly once — so a repeated or retired id is refused without a queue mutation. -/
 private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
-    (ownerOrigin admitted : Bool) : BaseIO Executor.PinnedAdmission := do
+    (ownerOrigin : Bool) (admitted? : Option Bool) : BaseIO Executor.PinnedAdmission := do
   let ownerOk := e.identifies who who.index
   let accepted ← e.inject.atomically do
     let st ← get
-    if !ownerOk || (st.stopping && !admitted) then
+    let refused ←
+      if !ownerOk then pure true
+      else if st.stopping then
+        match admitted? with
+        | some admitted => pure (!admitted)
+        | none => pure (!(← e.callerIsAdmitted))
+      else pure false
+    if refused then
       return false
     else
       -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
@@ -1235,16 +1262,15 @@ private def Executor.commitStopItemOwner (e : Executor α cap) (who : Executor.W
     | some (inst, index) =>
         pure (inst == e.instanceId && index == who.index % e.workerCount, inst == e.instanceId)
     | none => pure (false, false)
-  e.commitStopItemCore who id x ownerOrigin admitted
+  e.commitStopItemCore who id x ownerOrigin (some admitted)
 
 /-- **Commit a settlement that may arrive from any thread**, retiring the registration in the same transition:
 the foreign-origin spelling of `Executor.commitStopItemCore`. The lane becomes ready and, with a waiter parked,
-one broadcast is counted and every parked carrier is woken. The caller's lane admission is read before the shared
-cell, as the non-owner callers always have. -/
+one broadcast is counted and every parked carrier is woken. The caller's lane admission is read only after the
+close is observed, inside the shared section, so an open executor takes no lane-provenance lock. -/
 private def Executor.commitStopItem (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α) :
-    BaseIO Executor.PinnedAdmission := do
-  let admitted ← if e.identifies who who.index then e.callerIsAdmitted else pure false
-  e.commitStopItemCore who id x false admitted
+    BaseIO Executor.PinnedAdmission :=
+  e.commitStopItemCore who id x false none
 
 /-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
 offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
@@ -1289,6 +1315,7 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
         throw (IO.userError "Executor.stop: a registered settlement names another executor's worker")
       LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
     set { st with stopping := true, stopHooks := [] }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.stoppingMirror 1
     e.cv.notifyAll
   -- **A carrier parked in its own native loop poll is woken here**, outside the shared cell. The condition
   -- variable above releases a carrier parked on the executor, but not one parked in the I/O loop it owns, so
@@ -1544,7 +1571,7 @@ def Executor.waitFinished (e : Executor α cap) : IO Unit := do
   -- driver) for which its one-wake accounting is written.
   let mut done := false
   while !done do
-    done ← e.inject.atomically do return (← get).finished
+    done := (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.finishedMirror) != 0
     unless done do IO.sleep 1
 
 /-! ### The carrier loop -/
