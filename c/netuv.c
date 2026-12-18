@@ -521,6 +521,24 @@ typedef struct {
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; } raw_entry_t;
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; uint32_t idx; uint32_t op; } raw_extra_t;
 
+/* **The owner-only direct slot table.** A direct single-owner connection has at most one raw read and one raw
+   write outstanding at a time, so the table has one slot per `(connection index, direction)` and takes no lock:
+   only the loop's owner thread registers, takes, clears and sweeps it. It is separate from the raw registry so a
+   direct registration never touches `raw_lock` and the general registry keeps its own exact-ticket protocol.
+   Entries carry the full generation-bearing connection identity, the high-bit direct stamp, and for a read the
+   absolute deadline on the loop's wheel clock (`DIRECT_NO_DEADLINE` when the read is unbounded). The table and
+   its compact armed-deadline list are allocated lazily on first use; `direct_drain` frees both. */
+#define DIRECT_OPS 2
+#define MAX_DIRECT (DIRECT_OPS * MAX_CONN)
+#define DIRECT_STAMP_BIT 0x8000000000000000ULL
+#define DIRECT_NO_DEADLINE UINT64_MAX
+typedef struct {
+  lean_object *k;
+  uint32_t id;
+  uint64_t stamp;
+  uint64_t deadline;
+} direct_entry_t;
+
 /* **A connection's delivery route, published once.** The runtime installs a connection's route before the
    body's first step and only reads it afterwards, from whichever thread delivers a completion. This cell is
    that one-shot slot: `np_route_cell_publish` fills it and `np_route_cell_acquire` reads it, with an empty
@@ -1008,6 +1026,16 @@ struct loop_ctx {
   size_t raw_live_count;
   uv_mutex_t raw_lock;
   int raw_up;
+  /* The lazy owner-only direct slot table and its compact list of armed read slots. `direct_live_count` is
+     maintained by every owner-thread insert/remove, and the two counters are relaxed atomics read only by the
+     read-only per-loop observation. */
+  direct_entry_t *direct;
+  uint32_t *direct_deadlines;
+  size_t direct_deadline_n;
+  size_t direct_live_count;
+  uint64_t direct_stamp_seq;
+  uint64_t direct_hits;
+  uint64_t direct_fallbacks;
   /* Each event records its kind, connection, argument, the private registration ticket it belongs to, and the
      loop epoch current when it was queued. The public drain still yields the established (kind, conn, arg)
      prefix; the private ticketed drain appends the ticket words, and both drop records from an earlier epoch. */
@@ -1766,6 +1794,730 @@ LEAN_EXPORT lean_object *np_ctx_raw_live(uint64_t handle) {
     uv_mutex_unlock(&ctx->raw_lock);
   }
   CTX_RETURN(lean_io_result_mk_ok(lean_box(live)));
+}
+
+/* **The direct slot table's owner-only protocol.**
+   `direct_index` maps `(full id, direction)` to the one slot table entry for it (direction 0 is read, 1 is
+   write); the slot's stored full id still has to match the event exactly. `direct_ensure` lazily allocates the
+   table and its armed-deadline list; allocation failure refuses the registration. `direct_deadline_remove`
+   compacts the armed-deadline list when a read slot is taken or cleared, and `direct_validate` checks the
+   bookkeeping under `NETUV_RAW_CHECK`. All of these run on the loop owner thread, except where noted for the two
+   relaxed counters. */
+static int direct_index(uint32_t full_id, uint32_t op, size_t *out) {
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (idx >= MAX_CONN || op >= DIRECT_OPS) return 0;
+  *out = (size_t)idx * DIRECT_OPS + (size_t)op;
+  return 1;
+}
+
+static int direct_ensure(loop_ctx *ctx) {
+  if (ctx->direct != NULL) return 1;
+  direct_entry_t *table = malloc((size_t)MAX_DIRECT * sizeof(*table));
+  if (table == NULL) return 0;
+  uint32_t *deadlines = malloc((size_t)MAX_CONN * sizeof(*deadlines));
+  if (deadlines == NULL) {
+    free(table);
+    return 0;
+  }
+  memset(table, 0, (size_t)MAX_DIRECT * sizeof(*table));
+  ctx->direct = table;
+  ctx->direct_deadlines = deadlines;
+  ctx->direct_deadline_n = 0;
+  ctx->direct_live_count = 0;
+  return 1;
+}
+
+static void direct_deadline_remove(loop_ctx *ctx, size_t slot) {
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    if (ctx->direct_deadlines[i] == (uint32_t)slot) {
+      ctx->direct_deadline_n--;
+      ctx->direct_deadlines[i] = ctx->direct_deadlines[ctx->direct_deadline_n];
+      return;
+    }
+  }
+}
+
+static void direct_validate(loop_ctx *ctx) {
+  if (!ctx->raw_check) return;
+  if (ctx->direct == NULL) {
+    if (ctx->direct_live_count != 0 || ctx->direct_deadline_n != 0) {
+      fprintf(stderr, "direct table invariant: absent table with live=%zu deadlines=%zu\n",
+              ctx->direct_live_count, ctx->direct_deadline_n);
+      abort();
+    }
+    return;
+  }
+  size_t live = 0, armed = 0;
+  for (size_t i = 0; i < MAX_DIRECT; i++) {
+    if (ctx->direct[i].k != NULL) {
+      live++;
+      if (ctx->direct[i].deadline != DIRECT_NO_DEADLINE) armed++;
+    }
+  }
+  if (live != ctx->direct_live_count || armed != ctx->direct_deadline_n) {
+    fprintf(stderr, "direct table invariant: live=%zu/%zu armed=%zu/%zu\n",
+            live, ctx->direct_live_count, armed, ctx->direct_deadline_n);
+    abort();
+  }
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    if (slot >= MAX_DIRECT || ctx->direct[slot].k == NULL ||
+        ctx->direct[slot].deadline == DIRECT_NO_DEADLINE) {
+      fprintf(stderr, "direct table invariant: deadline list entry %u is not an armed slot\n", slot);
+      abort();
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (ctx->direct_deadlines[j] == slot) {
+        fprintf(stderr, "direct table invariant: deadline list repeats slot %u\n", slot);
+        abort();
+      }
+    }
+  }
+}
+
+static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticket,
+                       char *p, size_t n, size_t want);
+
+/* Check whether `(full id, direction)` can take a direct slot: the identity/direction must be in range, the
+   context must not be stopping and its table must exist, and the direction slot must be free. Returns 1 when a
+   registration may proceed, 0 when the slot is occupied (caller falls back), and 2 on refusal. */
+static uint32_t direct_slot_check(loop_ctx *ctx, uint32_t full_id, uint32_t op, size_t *slot) {
+  if (full_id == 0 || !direct_index(full_id, op, slot)) return 2;
+  if (__atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE)) return 2;
+  if (!direct_ensure(ctx)) return 2;
+  return ctx->direct[*slot].k != NULL ? 0 : 1;
+}
+
+/* Mint one high-bit direct stamp from the loop's owner-only monotone counter. */
+static uint64_t direct_mint_stamp(loop_ctx *ctx) {
+  uint64_t seq = (ctx->direct_stamp_seq + 1) & (DIRECT_STAMP_BIT - 1);
+  if (seq == 0) seq = 1;
+  ctx->direct_stamp_seq = seq;
+  return DIRECT_STAMP_BIT | seq;
+}
+
+/* Store `k` in a checked-free direct slot under `stamp`. Returns 1 on acceptance (table owns `k`) or 2 on
+   refusal (the deadline list is full or a scalar callback was offered under `NETUV_RAW_CHECK`; `k` is left
+   owned by the caller). The callback is marked shared before it is stored. */
+static uint32_t direct_insert_checked_locked(loop_ctx *ctx, uint32_t full_id, uint32_t op,
+                                             size_t slot, uint64_t deadline, uint64_t stamp,
+                                             lean_object *k) {
+  if (op == 0 && deadline != DIRECT_NO_DEADLINE && ctx->direct_deadline_n >= MAX_CONN) return 2;
+  if (ctx->raw_check && lean_is_scalar(k)) return 2;
+  if (!lean_is_scalar(k)) lean_mark_mt(k);
+  direct_entry_t *e = &ctx->direct[slot];
+  e->k = k;
+  e->id = full_id;
+  e->stamp = stamp;
+  e->deadline = (op == 0 && deadline != DIRECT_NO_DEADLINE) ? deadline : DIRECT_NO_DEADLINE;
+  if (e->deadline != DIRECT_NO_DEADLINE) {
+    ctx->direct_deadlines[ctx->direct_deadline_n++] = (uint32_t)slot;
+  }
+  ctx->direct_live_count++;
+  __atomic_fetch_add(&ctx->direct_hits, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
+/* Clear a direct slot on a refused submission, releasing its callback and armed-deadline entry. */
+static void direct_remove_slot_dec(loop_ctx *ctx, size_t slot) {
+  direct_entry_t *e = &ctx->direct[slot];
+  lean_object *k = e->k;
+  if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+  e->k = NULL;
+  e->id = 0;
+  e->stamp = 0;
+  e->deadline = DIRECT_NO_DEADLINE;
+  if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+  if (k != NULL) lean_dec(k);
+}
+
+/* Drop every residual direct callback and free the lazily allocated table. Teardown only: the Lean owner
+   drains live callbacks through `np_ctx_direct_take_all` first, so this normally finds an empty table. */
+static void direct_drain(loop_ctx *ctx) {
+  if (ctx->direct != NULL) {
+    for (size_t i = 0; i < MAX_DIRECT; i++) {
+      if (ctx->direct[i].k != NULL) {
+        lean_dec(ctx->direct[i].k);
+        ctx->direct[i].k = NULL;
+        ctx->direct[i].id = 0;
+        ctx->direct[i].stamp = 0;
+        ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+      }
+    }
+    free(ctx->direct);
+    ctx->direct = NULL;
+  }
+  if (ctx->direct_deadlines != NULL) {
+    free(ctx->direct_deadlines);
+    ctx->direct_deadlines = NULL;
+  }
+  ctx->direct_deadline_n = 0;
+  ctx->direct_live_count = 0;
+}
+
+/* Mint one high-bit direct stamp from the loop's owner-only monotone counter, or 0 when the context cannot be
+   admitted by its owner. Direct stamps are disjoint from general tickets (which stay in the low half), so a
+   high-bit event can never match a general raw registration and a general event can never match a direct slot. */
+LEAN_EXPORT lean_object *np_ctx_direct_stamp(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box_uint64(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
+  uint64_t stamp = direct_mint_stamp(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint64(stamp));
+}
+
+/* Register a direct callback for `(full id, direction)` under `stamp`. Returns 1 on acceptance (the table owns
+   `k`), 0 when the direction slot is already occupied (`k` released; the caller falls back to the general raw
+   path), or 2 on refusal — stopped or unavailable context, out-of-range identity/direction, zero or non-direct
+   stamp, table allocation failure, or a scalar callback under `NETUV_RAW_CHECK` (`k` released in every refusal).
+   The owner check is the same context admission every export takes; the table itself needs no lock because all
+   of its mutators run on that owner thread. */
+LEAN_EXPORT lean_object *np_ctx_direct_register(uint64_t handle, uint32_t full_id, uint32_t op,
+                                                uint64_t stamp, uint64_t deadline, lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  if (!ctx_owner_check(ctx_ref)) {
+    lean_dec(k);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  if (stamp != 0 && (stamp & DIRECT_STAMP_BIT) != 0) {
+    uint32_t check = direct_slot_check(ctx, full_id, op, &slot);
+    if (check == 0) {
+      status = 0;
+    } else if (check == 1) {
+      if (direct_insert_checked_locked(ctx, full_id, op, slot, deadline, stamp, k) == 1) {
+        status = 1;
+      }
+    }
+  }
+  if (status != 1) lean_dec(k);
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* Take one direct slot only when the exact full identity and stamp match. The slot is cleared and its
+   callback returned owned; a stale or mismatched event gets `none` and never touches a successor registration. */
+LEAN_EXPORT lean_object *np_ctx_direct_take(uint64_t handle, uint32_t full_id, uint32_t op, uint64_t stamp) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  }
+  lean_object *k = NULL;
+  size_t slot = 0;
+  if (ctx->direct != NULL && stamp != 0 && direct_index(full_id, op, &slot)) {
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k != NULL && e->id == full_id && e->stamp == stamp) {
+      k = e->k;
+      if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+    }
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *r;
+  if (k != NULL) {
+    r = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(r, 0, k);
+  } else {
+    r = lean_alloc_ctor(0, 0, 0);
+  }
+  return lean_io_result_mk_ok(r);
+}
+
+/* Drop one direct slot without resuming it, only when the exact full identity and stamp match. The stored
+   callback is released, the armed-deadline list is compacted, and the answer reports whether an entry was
+   cleared. Used for rollback of a registration whose native submission was refused. */
+LEAN_EXPORT lean_object *np_ctx_direct_clear(uint64_t handle, uint32_t full_id, uint32_t op, uint64_t stamp) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  int cleared = 0;
+  size_t slot = 0;
+  if (ctx->direct != NULL && stamp != 0 && direct_index(full_id, op, &slot)) {
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k != NULL && e->id == full_id && e->stamp == stamp) {
+      lean_object *k = e->k;
+      if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+      lean_dec(k);
+      cleared = 1;
+    }
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box(cleared));
+}
+
+/* Take every direct callback the context still holds, clearing the table, its deadline list and its live
+   count. The array owns the callbacks; the caller invokes each with the teardown error. */
+LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref))
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  if (ctx->direct == NULL || ctx->direct_live_count == 0) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  lean_object **taken = malloc((size_t)MAX_DIRECT * sizeof(*taken));
+  if (taken == NULL) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io: the direct slot table could not be drained at teardown")));
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < MAX_DIRECT; i++) {
+    if (ctx->direct[i].k != NULL) {
+      taken[n++] = ctx->direct[i].k;
+      ctx->direct[i].k = NULL;
+      ctx->direct[i].id = 0;
+      ctx->direct[i].stamp = 0;
+      ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+    }
+  }
+  ctx->direct_live_count = 0;
+  ctx->direct_deadline_n = 0;
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
+  for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
+  free(taken);
+  return lean_io_result_mk_ok(arr);
+}
+
+/* Whether the context's direct table has any live slot. Owner-only; a driver's idle test uses it to keep the
+   owner pumping while a direct operation is outstanding. */
+LEAN_EXPORT lean_object *np_ctx_direct_live(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  int live = ctx->direct != NULL && ctx->direct_live_count != 0;
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box(live));
+}
+
+/* The earliest armed direct read deadline on the loop's wheel clock, or 0 when none is armed. Owner-only. */
+LEAN_EXPORT lean_object *np_ctx_direct_next_deadline(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box_uint64(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
+  uint64_t min = 0;
+  if (ctx->direct != NULL) {
+    for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+      uint32_t slot = ctx->direct_deadlines[i];
+      if (slot >= MAX_DIRECT) continue;
+      direct_entry_t *e = &ctx->direct[slot];
+      if (e->k == NULL || e->deadline == DIRECT_NO_DEADLINE) continue;
+      if (min == 0 || e->deadline < min) min = e->deadline;
+    }
+  }
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint64(min));
+}
+
+/* Take every direct read whose deadline is due at `now`, clearing those slots and returning their callbacks.
+   The loop owner invokes each returned callback with the timeout result on the owner thread. The armed list is
+   compacted in place; the caller supplies the loop's own wheel-clock reading. */
+LEAN_EXPORT lean_object *np_ctx_direct_sweep(uint64_t handle, uint64_t now) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref))
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  if (ctx->direct == NULL || ctx->direct_deadline_n == 0) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  size_t cap = ctx->direct_deadline_n;
+  lean_object **taken = malloc(cap * sizeof(*taken));
+  if (taken == NULL) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io: the direct read deadline sweep could not allocate its result")));
+  }
+  size_t n = 0;
+  size_t keep = 0;
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+    if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) {
+      taken[n++] = e->k;
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+    } else if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE) {
+      ctx->direct_deadlines[keep++] = slot;
+    }
+  }
+  ctx->direct_deadline_n = keep;
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
+  for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
+  free(taken);
+  return lean_io_result_mk_ok(arr);
+}
+
+static lean_object *direct_counts_result(uint64_t hits, uint64_t fallbacks) {
+  lean_object *payload = lean_alloc_sarray(1, 16, 16);
+  unsigned char *p = lean_sarray_cptr(payload);
+  for (int i = 0; i < 8; i++) {
+    p[i] = (unsigned char)(hits >> (8 * i));
+    p[8 + i] = (unsigned char)(fallbacks >> (8 * i));
+  }
+  return payload;
+}
+
+/* Read-only per-loop direct counters, `(directHits, fallbacks)` as sixteen little-endian bytes. Relaxed loads:
+   the observation never changes a decision and may be taken from any thread. */
+LEAN_EXPORT lean_object *np_ctx_direct_counts(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(direct_counts_result(0, 0));
+  uint64_t hits = __atomic_load_n(&ctx->direct_hits, __ATOMIC_RELAXED);
+  uint64_t fallbacks = __atomic_load_n(&ctx->direct_fallbacks, __ATOMIC_RELAXED);
+  CTX_RETURN(lean_io_result_mk_ok(direct_counts_result(hits, fallbacks)));
+}
+
+/* Note one raw-leaf fallback on this loop. May be called from any thread (a cross-thread raw leaf on a direct
+   view falls back to the general path); only the relaxed counter is touched. */
+LEAN_EXPORT lean_object *np_ctx_direct_note_fallback(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  __atomic_fetch_add(&ctx->direct_fallbacks, 1, __ATOMIC_RELAXED);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+}
+
+/* Admit a direct combined export on a nonzero carrier context owned by the caller. Handle 0 is the default
+   context and is never direct. */
+static int direct_admit_ctx(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
+  *out = NULL;
+  *ref = NULL;
+  if (handle == 0) return 0;
+  if (!ctx_acquire(handle, out, ref)) return 0;
+  if (!ctx_owner_check(*ref)) {
+    ctx_release(*ref);
+    *ref = NULL;
+    return 0;
+  }
+  return 1;
+}
+
+/* **Combined direct read registration + submission.** One context admission mints the high-bit stamp, takes
+   the free read slot, registers the callback and submits the native read. Statuses: 1 admitted (table owns
+   `k`), 0 occupied (fallback; `k` released), 2 registration refused (`k` released; no slot), 3 submission
+   refused (slot cleared and `k` released). */
+LEAN_EXPORT lean_object *np_ctx_direct_read(uint64_t handle, uint32_t full_id, uint64_t size,
+                                            uint64_t deadline, lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 0, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    uint64_t stamp = direct_mint_stamp(ctx);
+    if (direct_insert_checked_locked(ctx, full_id, 0, slot, deadline, stamp, k) != 1) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      size_t want = (size_t)size;
+      if (want == 0 || want > MAX_READ) want = MAX_READ;
+      if (push_submit(ctx, SUB_READ, full_id, stamp, NULL, 0, want) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* Copy one write buffer into request-owned memory, reporting failure without touching `k`. */
+static int direct_copy_bytes(lean_object *bytes, char **out_p, size_t *out_n) {
+  size_t n = lean_sarray_size(bytes);
+  char *p = NULL;
+  if (n > 0) {
+    p = malloc(n);
+    if (p == NULL) return 0;
+    memcpy(p, lean_sarray_cptr(bytes), n);
+  }
+  *out_p = p;
+  *out_n = n;
+  return 1;
+}
+
+/* Copy every chunk into one request-owned block, refusing overwrapping sums. */
+static int direct_copy_chunks(lean_object *chunks, char **out_p, size_t *out_total) {
+  size_t total = 0;
+  size_t cnt = lean_array_size(chunks);
+  for (size_t i = 0; i < cnt; i++) {
+    size_t n = lean_sarray_size(lean_array_get_core(chunks, i));
+    if (n > SIZE_MAX - total) return 0;
+    total += n;
+  }
+  char *p = NULL;
+  if (total > 0) {
+    p = malloc(total);
+    if (p == NULL) return 0;
+    size_t off = 0;
+    for (size_t i = 0; i < cnt; i++) {
+      lean_object *b = lean_array_get_core(chunks, i);
+      size_t n = lean_sarray_size(b);
+      if (n > 0) {
+        memcpy(p + off, lean_sarray_cptr(b), n);
+        off += n;
+      }
+    }
+  }
+  *out_p = p;
+  *out_total = total;
+  return 1;
+}
+
+/* Queue one vectored write under the same queue checks `np_uv_ctx_writev_t` uses; `p` is owned here on every
+   path (freed on refusal, transferred to the submission on success). */
+static int direct_push_writev(loop_ctx *ctx, uint32_t full_id, uint64_t ticket, char *p, size_t total) {
+  if (!ctx->mutex_up) {
+    free(p);
+    return 0;
+  }
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || !submit_room(ctx) || ctx->stopping) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(p);
+    return 0;
+  }
+  submit_t *sv = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
+  memset(sv, 0, sizeof(*sv));
+  sv->kind = SUB_WRITEV;
+  sv->conn = full_id & CONN_IDX_MASK;
+  sv->id = full_id;
+  sv->ticket = ticket;
+  sv->epoch = ctx->epoch;
+  sv->buf = p;
+  sv->n = total;
+  sv->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  return 1;
+}
+
+/* **Combined direct write registration + submission** for one buffer. Statuses are those of
+   `np_ctx_direct_read`: 1 admitted, 0 occupied, 2 registration refused, 3 submission refused. */
+LEAN_EXPORT lean_object *np_ctx_direct_write(uint64_t handle, uint32_t full_id, lean_object *bytes,
+                                             lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 1, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    char *p = NULL;
+    size_t n = 0;
+    if (!direct_copy_bytes(bytes, &p, &n)) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      uint64_t stamp = direct_mint_stamp(ctx);
+      if (direct_insert_checked_locked(ctx, full_id, 1, slot, DIRECT_NO_DEADLINE, stamp, k) != 1) {
+        free(p);
+        status = 2;
+        lean_dec(k);
+      } else if (push_submit(ctx, SUB_WRITE, full_id, stamp, p, n, 0) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* **Combined direct vectored-write registration + submission.** Statuses are those of
+   `np_ctx_direct_read`. */
+LEAN_EXPORT lean_object *np_ctx_direct_writev(uint64_t handle, uint32_t full_id, lean_object *chunks,
+                                              lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 1, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    char *p = NULL;
+    size_t total = 0;
+    if (!direct_copy_chunks(chunks, &p, &total)) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      uint64_t stamp = direct_mint_stamp(ctx);
+      if (direct_insert_checked_locked(ctx, full_id, 1, slot, DIRECT_NO_DEADLINE, stamp, k) != 1) {
+        free(p);
+        status = 2;
+        lean_dec(k);
+      } else if (direct_push_writev(ctx, full_id, stamp, p, total) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* DirectPoll is `{ due : Option (Array callback), nextDeadline : UInt64, live : Bool }`. Lean places the
+   single object field first and the scalar fields after it in declaration order: one object field, an unboxed
+   UInt64 at byte offset `sizeof(void*)`, and a Bool byte after it (scalar size 9). */
+static lean_object *direct_poll_result(lean_object *due_option, uint64_t next, int live) {
+  lean_object *o = lean_alloc_ctor(0, 1, 9);
+  lean_ctor_set(o, 0, due_option);
+  lean_ctor_set_uint64(o, sizeof(void*) * 1, next);
+  lean_ctor_set_uint8(o, sizeof(void*) * 1 + 8, live ? 1 : 0);
+  return o;
+}
+
+/* **Combined direct poll.** Under one context admission: when no direct slot is live, return `none` as
+   `lean_box(0)` with no allocation. Otherwise sweep due direct read deadlines, compact the armed list, and
+   report due callbacks, earliest remaining deadline and live state in DirectPoll's scalar layout. `due` is
+   `none` (`lean_box(0)`) when no callbacks are due, so a quiet poll allocates no array. */
+LEAN_EXPORT lean_object *np_ctx_direct_poll(uint64_t handle, uint64_t now) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  if (ctx->direct == NULL || ctx->direct_live_count == 0) {
+    direct_validate(ctx);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  lean_object *due_option = lean_box(0);
+  if (ctx->direct_deadline_n > 0) {
+    size_t due_n = 0;
+    for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+      uint32_t slot = ctx->direct_deadlines[i];
+      direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+      if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) due_n++;
+    }
+    if (due_n > 0) {
+      lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(due_n));
+      size_t keep = 0;
+      for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+        uint32_t slot = ctx->direct_deadlines[i];
+        direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+        if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) {
+          arr = lean_array_push(arr, e->k);
+          e->k = NULL;
+          e->id = 0;
+          e->stamp = 0;
+          e->deadline = DIRECT_NO_DEADLINE;
+          if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+        } else if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE) {
+          ctx->direct_deadlines[keep++] = slot;
+        }
+      }
+      ctx->direct_deadline_n = keep;
+      lean_object *some = lean_alloc_ctor(1, 1, 0);
+      lean_ctor_set(some, 0, arr);
+      due_option = some;
+    }
+  }
+  uint64_t next = 0;
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    if (slot >= MAX_DIRECT) continue;
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k == NULL || e->deadline == DIRECT_NO_DEADLINE) continue;
+    if (next == 0 || e->deadline < next) next = e->deadline;
+  }
+  int live = ctx->direct_live_count != 0;
+  direct_validate(ctx);
+  lean_object *poll = direct_poll_result(due_option, next, live);
+  ctx_release(ctx_ref);
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, poll);
+  return lean_io_result_mk_ok(some);
 }
 
 /* Per-kind operation counters, and the loop's own progress. Held unconditionally -- an increment is three
@@ -4718,6 +5470,7 @@ static void close_all(loop_ctx *ctx) {
    erasing them would lose the only pointer to a loop that is still live. */
 static int destroy_loop(loop_ctx *ctx) {
   raw_drain(ctx);
+  direct_drain(ctx);
   drain_submissions(ctx);
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
@@ -6471,6 +7224,7 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
     }
   } else {
     raw_drain(ctx);
+    direct_drain(ctx);
     drain_submissions(ctx);
   }
 

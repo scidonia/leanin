@@ -370,6 +370,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.HarnessClock.schedule` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.HarnessClock.scheduleId` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.HarnessClock.scheduleWheel` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.Io.CarrierLoop.directOpCounts` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Io.CarrierLoop.liveCancelTimer` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Io.CarrierLoop.liveScheduleCancel` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.Io.CarrierLoop.ownerTid?` | io | synchronous IO action; not machine-awaitable. |
@@ -425,6 +426,7 @@ classifier and has no declaration.
 | `LeanIn.Runtime.serveGroupCarriersSharedWithReport` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.serveGroupCarriersWithReport` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.serveShared` | io | synchronous IO action; not machine-awaitable. |
+| `LeanIn.Runtime.serveSingleOwner` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.attach` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.close` | io | synchronous IO action; not machine-awaitable. |
 | `LeanIn.Runtime.SharedWake.new` | io | synchronous IO action; not machine-awaitable. |
