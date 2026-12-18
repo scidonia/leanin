@@ -219,12 +219,15 @@ cannot be resurrected without authority); pin acquisition requires a live strong
 fresh authority identity; unpin returns the named authority; release requires an owned reference;
 destroy is idempotent and finalize requires shell-reference and pin-authority quiescence. -/
 inductive ObjStep : ObjOp → ObjState → ObjState → Prop where
-  | mark {s : ObjState} (live : s.destroyed = false) :
+  | mark {s : ObjState} (live : s.destroyed = false)
+      (authority : 0 < s.refs ∨ 0 < s.pins) :
       ObjStep .mark s { s with marked := true }
-  | initPayload {s : ObjState} (live : s.destroyed = false) :
+  | initPayload {s : ObjState} (live : s.destroyed = false)
+      (authority : 0 < s.refs ∨ 0 < s.pins) :
       ObjStep .initPayload s { s with initialized := true }
   | publish {s : ObjState} (live : s.destroyed = false) (fresh : s.published = false)
-      (marked : s.marked = true) (initialized : s.initialized = true) :
+      (marked : s.marked = true) (initialized : s.initialized = true)
+      (authority : 0 < s.refs ∨ 0 < s.pins) :
       ObjStep .publish s { s with published := true }
   | pin {s : ObjState} {id : PinId} {owner : OwnerId}
       (live : s.destroyed = false) (notFinal : s.finalized = false)
@@ -234,7 +237,7 @@ inductive ObjStep : ObjOp → ObjState → ObjState → Prop where
         { s with pins := s.pins + 1
                  pinAuthorities := s.pinAuthorities ++ [{ id := id, owner := owner }] }
   | unpin {s : ObjState} {id : PinId}
-      (live : s.destroyed = false) (notFinal : s.finalized = false)
+      (notFinal : s.finalized = false)
       (found : ∃ a ∈ s.pinAuthorities, a.id = id) :
       ObjStep (.unpin id) s
         { s with pins := s.pins - 1
@@ -319,21 +322,21 @@ private theorem obj_finalize_inv {s : ObjState} (h : ObjInv s) (quiescent : s.re
 theorem obj_step_inv {op : ObjOp} {s t : ObjState} (st : ObjStep op s t)
     (h : ObjInv s) : ObjInv t := by
   cases st with
-  | mark live =>
+  | mark live _ =>
       refine ⟨?_, h.drops_le_one, h.destroyed_drops_one, h.destroyed_no_residual,
         h.live_has_residual, h.undestroyed_drops_zero, h.finalized_refs_zero,
         h.finalized_destroyed, h.pins_count, ?_⟩
       · intro hp
         exact ⟨rfl, (h.published_marked hp).2⟩
       · intro hf; exact h.finalized_pins_zero hf
-  | initPayload live =>
+  | initPayload live _ =>
       refine ⟨?_, h.drops_le_one, h.destroyed_drops_one, h.destroyed_no_residual,
         h.live_has_residual, h.undestroyed_drops_zero, h.finalized_refs_zero,
         h.finalized_destroyed, h.pins_count, ?_⟩
       · intro hp
         exact ⟨(h.published_marked hp).1, rfl⟩
       · intro hf; exact h.finalized_pins_zero hf
-  | publish live fresh marked initialized =>
+  | publish live fresh marked initialized _ =>
       refine ⟨?_, h.drops_le_one, h.destroyed_drops_one, h.destroyed_no_residual,
         h.live_has_residual, h.undestroyed_drops_zero, h.finalized_refs_zero,
         h.finalized_destroyed, h.pins_count, ?_⟩
@@ -346,7 +349,7 @@ theorem obj_step_inv {op : ObjOp} {s t : ObjState} (st : ObjStep op s t)
         h.finalized_refs_zero, h.finalized_destroyed, ?_, ?_⟩
       · simp [h.pins_count]
       · intro hf; rw [notFinal] at hf; cases hf
-  | @unpin s id live notFinal found =>
+  | @unpin s id notFinal found =>
       have hrem := removePinAuthority_length_eq found
       refine ⟨h.published_marked, h.drops_le_one, h.destroyed_drops_one,
         h.destroyed_no_residual, h.live_has_residual, h.undestroyed_drops_zero,
@@ -798,7 +801,8 @@ deriving DecidableEq, Repr
 
 inductive CreditStep : CreditOp → CreditLedger → CreditLedger → Prop where
   | create {l : CreditLedger} {id : CreditId} {obj : PayloadId} {target : CreditTarget}
-      {owner : OwnerId} (fresh : id ∉ l.credits.map Credit.id) :
+      {owner : OwnerId} (fresh : id ∉ l.credits.map Credit.id)
+      (notConsumed : target ≠ .consumed) :
       CreditStep (.create id obj target owner) l
         { l with credits := l.credits ++
             [{ id := id, objectId := obj, target := target, owner := some owner,
@@ -895,7 +899,7 @@ private theorem consumeCredit_consumed_no_owner {c : Credit} {id : CreditId}
 theorem credit_step_inv {op : CreditOp} {l m : CreditLedger} (st : CreditStep op l m)
     (h : CreditLedgerInv l) : CreditLedgerInv m := by
   cases st with
-  | create fresh =>
+  | create fresh _ =>
       refine ⟨?_, ?_, ?_⟩
       · simp only [List.map_append, List.map_cons, List.map_nil]
         exact nodup_append_single h.ids_unique (by simpa using fresh)
@@ -1133,9 +1137,9 @@ theorem credit_duplicate_object_teardown_witness :
         [{ id := c2, objectId := obj, target := .slotPublication, owner := some o2,
            consumed := false }] }
   have h1 : CreditStep (.create c1 obj .storedForPublication o1) l0 l1 :=
-    CreditStep.create (by decide)
+    CreditStep.create (by decide) (by decide)
   have h2 : CreditStep (.create c2 obj .slotPublication o2) l1 l2 :=
-    CreditStep.create (by decide)
+    CreditStep.create (by decide) (by decide)
   have hr : CreditLedgerReachable l2 :=
     CreditLedgerReachable.step (CreditLedgerReachable.step CreditLedgerReachable.init h1) h2
   have hdisp := credit_teardown_disposes_all l2
@@ -1311,9 +1315,9 @@ theorem obj_residual_release_once_witness :
   refine ⟨s6, ?_, by decide, by decide, by decide, by decide, by decide, by decide⟩
   exact ObjReachable.step (ObjReachable.step (ObjReachable.step (ObjReachable.step
     (ObjReachable.step (ObjReachable.step ObjReachable.init
-      (ObjStep.mark (by decide)))
-      (ObjStep.initPayload (by decide)))
-      (ObjStep.publish (by decide) (by decide) (by decide) (by decide)))
+      (ObjStep.mark (by decide) (by decide)))
+      (ObjStep.initPayload (by decide) (by decide)))
+      (ObjStep.publish (by decide) (by decide) (by decide) (by decide) (by decide)))
       (ObjStep.destroy _))
       (ObjStep.release (by decide) (by decide)))
       (ObjStep.finalize h5 (by decide))
@@ -1335,9 +1339,9 @@ theorem obj_finalize_only_release_once_witness :
   refine ⟨s5, ?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
   exact ObjReachable.step (ObjReachable.step (ObjReachable.step (ObjReachable.step
     (ObjReachable.step ObjReachable.init
-      (ObjStep.mark (by decide)))
-      (ObjStep.initPayload (by decide)))
-      (ObjStep.publish (by decide) (by decide) (by decide) (by decide)))
+      (ObjStep.mark (by decide) (by decide)))
+      (ObjStep.initPayload (by decide) (by decide)))
+      (ObjStep.publish (by decide) (by decide) (by decide) (by decide) (by decide)))
       (ObjStep.release (by decide) (by decide)))
       (ObjStep.finalize h4 (by decide))
 
@@ -1406,7 +1410,7 @@ theorem pin_authority_return_path_witness :
   have h3 : ObjStep .retain s2 s3 := ObjStep.retain (by decide) (by decide) (by decide)
   have h4 : ObjStep .release s3 s4 := ObjStep.release (by decide) (by decide)
   have h5 : ObjStep (.unpin pid) s4 s5 :=
-    ObjStep.unpin (id := pid) (by decide) (by decide) (by decide)
+    ObjStep.unpin (id := pid) (by decide) (by decide)
   have h6 : ObjStep .finalize s5 s6 := ObjStep.finalize (by decide) (by decide)
   have hr : ObjReachable s6 :=
     ObjReachable.step (ObjReachable.step (ObjReachable.step (ObjReachable.step
@@ -2301,6 +2305,167 @@ def composedInitial : ComposedOwnership := {}
 @[expose] def liveCreditFor (l : CreditLedger) (p : PayloadId) : Bool :=
   l.credits.any (fun x => decide (x.objectId = p ∧ x.consumed = false))
 
+/-- A live credit for a payload exists that has not been moved to a caller. -/
+def BackingCredit (l : CreditLedger) (p : PayloadId) : Prop :=
+  ∃ c ∈ l.credits, c.objectId = p ∧ c.consumed = false ∧ c.target ≠ .callerOwned
+
+/-- Boolean form of `BackingCredit` used by executable guards. -/
+@[expose] def liveBackingCreditFor (l : CreditLedger) (p : PayloadId) : Bool :=
+  l.credits.any (fun x => decide
+    (x.objectId = p ∧ x.consumed = false ∧ x.target ≠ .callerOwned))
+
+private theorem liveBackingCreditFor_eq_true_iff (l : CreditLedger) (p : PayloadId) :
+    liveBackingCreditFor l p = true ↔ BackingCredit l p := by
+  unfold liveBackingCreditFor BackingCredit
+  rw [List.any_eq_true]
+  constructor
+  · rintro ⟨x, hx, hd⟩
+    rcases of_decide_eq_true hd with ⟨ho, hc, ht⟩
+    exact ⟨x, hx, ho, hc, ht⟩
+  · rintro ⟨x, hx, ho, hc, ht⟩
+    exact ⟨x, hx, by simp [ho, hc, ht]⟩
+
+private theorem backingCredit_create {l l' : CreditLedger} {id : CreditId}
+    {obj : PayloadId} {target : CreditTarget} {owner : OwnerId} {p : PayloadId}
+    (h : BackingCredit l p)
+    (step : CreditStep (.create id obj target owner) l l') :
+    BackingCredit l' p := by
+  rcases h with ⟨c, hc, ho, hcons, hne⟩
+  cases step with
+  | create fresh notConsumed =>
+      refine ⟨c, ?_, ho, hcons, hne⟩
+      simp only [List.mem_append, List.mem_singleton]
+      exact Or.inl hc
+
+private theorem backingCredit_of_consume {l l' : CreditLedger} {cid : CreditId}
+    {p : PayloadId} (step : CreditStep (.consume cid) l l')
+    (h : BackingCredit l' p) :
+    ∃ x ∈ l.credits, x.objectId = p ∧ x.consumed = false ∧
+      x.target ≠ .callerOwned ∧ x.id ≠ cid := by
+  rcases h with ⟨c', hc'mem, ho, hcons, hne⟩
+  cases step with
+  | consume live =>
+      simp only [List.mem_map] at hc'mem
+      rcases hc'mem with ⟨c0, hc0, rfl⟩
+      unfold consumeCredit at ho hcons hne
+      by_cases hcond : c0.id = cid ∧ c0.consumed = false
+      · exfalso
+        simp [hcond] at hcons
+      · simp only [hcond, ite_false] at ho hcons hne
+        refine ⟨c0, hc0, ho, hcons, hne, ?_⟩
+        intro hid
+        exact hcond ⟨hid, hcons⟩
+
+/-- A slot is backed only by a live non-caller-owned credit for the same payload. -/
+def SlotCreditBound (l : CreditLedger) (t : SlotTable) : Prop :=
+  ∃ cid, ∃ c ∈ l.credits, c.id = cid ∧ c.consumed = false ∧
+    (c.target = .slotPublication ∨ c.target = .publishedPayload ∨
+      c.target = .readerExtraction) ∧
+    (t.payloadId = none ∨ t.payloadId = some c.objectId)
+
+private theorem slot_credit_bound_of_mem {l : CreditLedger} {t : SlotTable} {c : Credit}
+    (hmem : c ∈ l.credits) (hcons : c.consumed = false)
+    (htarget : c.target = .slotPublication ∨ c.target = .publishedPayload ∨
+      c.target = .readerExtraction)
+    (hmatch : t.payloadId = none ∨ t.payloadId = some c.objectId) :
+    SlotCreditBound l t :=
+  ⟨c.id, c, hmem, rfl, hcons, htarget, hmatch⟩
+
+private theorem slot_credit_bound_backing {l : CreditLedger} {t : SlotTable}
+    {p : PayloadId} (h : SlotCreditBound l t) (hp : t.payloadId = some p) :
+    BackingCredit l p := by
+  rcases h with ⟨cid, c, hmem, hid, hcons, htarget, hmatch⟩
+  refine ⟨c, hmem, ?_, hcons, ?_⟩
+  · rcases hmatch with hn | hs
+    · rw [hp] at hn; cases hn
+    · rw [hp] at hs
+      injection hs with hpeq
+      exact hpeq.symm
+  · rcases htarget with ht | ht | ht <;> rw [ht] <;> decide
+
+theorem slot_credit_bound_live {l : CreditLedger} {t : SlotTable}
+    (h : SlotCreditBound l t) :
+    ∃ cid, ∃ c ∈ l.credits, c.id = cid ∧ c.consumed = false ∧ c.target ≠ .callerOwned := by
+  rcases h with ⟨cid, c, hmem, hid, hcons, htarget, _⟩
+  refine ⟨cid, c, hmem, hid, hcons, ?_⟩
+  rcases htarget with ht | ht | ht <;> rw [ht] <;> decide
+
+private theorem slot_credit_bound_payload_eq {l : CreditLedger} {t t' : SlotTable}
+    (h : SlotCreditBound l t) (hp : t'.payloadId = t.payloadId) :
+    SlotCreditBound l t' := by
+  rcases h with ⟨cid, c, hmem, hid, hcons, htarget, hmatch⟩
+  refine ⟨cid, c, hmem, hid, hcons, htarget, ?_⟩
+  rcases hmatch with hn | hs
+  · exact Or.inl (by rw [hp, hn])
+  · exact Or.inr (by rw [hp, hs])
+
+private theorem slot_payload_state_after_step {op : SlotOp} {t t' : SlotTable}
+    (st : SlotStep op t t')
+    (hstate : t.payloadId.isSome = true →
+      t.state = .claimed ∨ t.state = .ready ∨ t.state = .extracting) :
+    t'.payloadId.isSome = true →
+      t'.state = .claimed ∨ t'.state = .ready ∨ t'.state = .extracting := by
+  cases st with
+  | claim live admit empty free => intro _; exact Or.inl rfl
+  | initPayload live claimed sameClaimant sameGen => intro hl; exact hstate hl
+  | mark live claimed sameClaimant sameGen => intro hl; exact hstate hl
+  | publish live admit claimed sameClaimant sameGen marked initialized payload =>
+      intro _; exact Or.inr (Or.inl rfl)
+  | abortClaim live claimed sameClaimant sameGen payload =>
+      intro hl
+      dsimp only at hl
+      simp at hl
+  | take live ready payload => intro _; exact Or.inr (Or.inr rfl)
+  | relinquishClaim pending claimed sameClaimant sameGen payload =>
+      intro hl
+      dsimp only at hl
+      simp at hl
+  | releaseStorage extracting sameReader sameGen =>
+      intro hl
+      dsimp only at hl
+      simp at hl
+  | close _ =>
+      intro hl
+      unfold SlotTable.close at hl ⊢
+      by_cases hc : t.closed = true
+      · rw [ite_eq_left hc] at hl ⊢
+        exact hstate hl
+      · rw [ite_eq_right hc] at hl ⊢
+        exact hstate hl
+  | destroy _ =>
+      intro hl
+      unfold SlotTable.destroy at hl ⊢
+      by_cases hd : t.destroyed = true
+      · rw [ite_eq_left hd] at hl ⊢
+        exact hstate hl
+      · rw [ite_eq_right hd] at hl ⊢
+        cases hst : t.state with
+        | empty =>
+            have hpid : t.payloadId = none := by
+              cases hp : t.payloadId with
+              | none => rfl
+              | some p =>
+                  exfalso
+                  have hsp := hstate (by simp [hp])
+                  rw [hst] at hsp
+                  rcases hsp with h | h | h <;> cases h
+            rw [hpid] at hl
+            simp [SlotTable.destroy, hd, hst] at hl
+        | closed =>
+            have hpid : t.payloadId = none := by
+              cases hp : t.payloadId with
+              | none => rfl
+              | some p =>
+                  exfalso
+                  have hsp := hstate (by simp [hp])
+                  rw [hst] at hsp
+                  rcases hsp with h | h | h <;> cases h
+            rw [hpid] at hl
+            simp [SlotTable.destroy, hd, hst] at hl
+        | claimed => exact Or.inl rfl
+        | ready => simp [SlotTable.destroy, hd, hst] at hl
+        | extracting => exact Or.inr (Or.inr rfl)
+
 /-- Move a live credit to a named caller, preserving its identity and every other credit. -/
 def giveCreditToCaller (l : CreditLedger) (id : CreditId) (owner : OwnerId) : CreditLedger :=
   { l with credits := l.credits.map (fun c =>
@@ -2340,16 +2505,29 @@ private theorem giveCreditToCaller_inv {l : CreditLedger} (h : CreditLedgerInv l
     · simp only [hcond, ite_false] at hcons ⊢
       exact h.consumed_target c0 hc0 hcons
 
-/-- Composed ownership invariant: each component invariant, unique batch notices, a live credit for
-any slot-held payload, and a live shell while a slot is claimed. -/
+/-- Composed ownership invariant: each component invariant, unique batch notices, a live
+non-caller-owned credit backing any slot payload or unretired detached batch payload, the slot
+payload only in a live slot state, and a live shell while the slot holds a payload. -/
 structure ComposedInv (c : ComposedOwnership) : Prop where
   shell_inv : ObjInv c.shell
   payload_inv : ObjInv c.payloadObj
   ledger_inv : CreditLedgerInv c.ledger
   slot_inv : SlotInv c.slot
   batches_unique : (c.batches.map (fun b => b.noticeId)).Nodup
-  slot_payload_live_credit : ∀ p, c.slot.payloadId = some p → liveCreditFor c.ledger p = true
+  slot_payload_live_credit : ∀ p, c.slot.payloadId = some p →
+    SlotCreditBound c.ledger c.slot
+  batch_payload_live_credit : ∀ b ∈ c.batches, b.retired = false → ∀ p,
+    b.payload = some p → BackingCredit c.ledger p
+  slot_payload_state : c.slot.payloadId.isSome = true →
+    c.slot.state = .claimed ∨ c.slot.state = .ready ∨
+      c.slot.state = .extracting
+  slot_live_shell : c.slot.payloadId.isSome = true → c.shell.destroyed = false
   claimed_live_shell : c.slot.state = .claimed → c.shell.destroyed = false
+
+/-- Explicit quiescence condition for completing composed teardown: no claimed or extracting
+writer/reader remains in the slot. -/
+def TeardownQuiescent (c : ComposedOwnership) : Prop :=
+  c.slot.state ≠ .claimed ∧ c.slot.state ≠ .extracting ∧ c.slot.claimant = none
 
 inductive ComposedOp where
   | shell (op : ObjOp)
@@ -2378,34 +2556,53 @@ private theorem map_retireBatch_ids (bs : List DetachedBatch) (nid : NoticeId) :
   | nil => rfl
   | cons b bs ih => simp [retireBatch_id, ih]
 
+private theorem retireBatch_payload (b : DetachedBatch) (nid : NoticeId) :
+    (retireBatch b nid).payload = b.payload := by
+  unfold retireBatch
+  by_cases h : b.noticeId = nid ∧ b.retired = false <;> simp [h]
+
+private theorem retireBatch_retired_false {b : DetachedBatch} {nid : NoticeId}
+    (h : (retireBatch b nid).retired = false) : b.retired = false := by
+  unfold retireBatch at h
+  by_cases hc : b.noticeId = nid ∧ b.retired = false
+  · simp [hc] at h
+  · simp only [hc, ite_false] at h
+    exact h
+
 inductive ComposedStep : ComposedOp → ComposedOwnership → ComposedOwnership → Prop where
   | shell {c : ComposedOwnership} {op : ObjOp} {s' : ObjState}
       (h : ObjStep op c.shell s')
-      (claimedOk : c.slot.state = .claimed → s'.destroyed = false) :
+      (slotLiveOk : c.slot.payloadId.isSome = true ∨ c.slot.state = .claimed →
+        s'.destroyed = false) :
       ComposedStep (.shell op) c { c with shell := s' }
   | payload {c : ComposedOwnership} {op : ObjOp} {s' : ObjState}
       (h : ObjStep op c.payloadObj s') :
       ComposedStep (.payload op) c { c with payloadObj := s' }
   | credit {c : ComposedOwnership} {op : CreditOp} {l' : CreditLedger}
       (h : CreditStep op c.ledger l')
-      (slotCreditOk : ∀ p, c.slot.payloadId = some p → liveCreditFor l' p = true) :
+      (slotCreditOk : ∀ p, c.slot.payloadId = some p → SlotCreditBound l' c.slot)
+      (batchCreditOk : ∀ b ∈ c.batches, b.retired = false → ∀ p,
+        b.payload = some p → BackingCredit l' p) :
       ComposedStep (.credit op) c { c with ledger := l' }
   | slot {c : ComposedOwnership} {op : SlotOp} {t' : SlotTable}
       (h : SlotStep op c.slot t')
-      (payloadCreditOk : ∀ p, t'.payloadId = some p → liveCreditFor c.ledger p = true)
-      (claimedShellOk : t'.state = .claimed → c.shell.destroyed = false) :
+      (payloadCreditOk : ∀ p, t'.payloadId = some p → SlotCreditBound c.ledger t')
+      (shellLiveOk : t'.payloadId.isSome = true ∨ t'.state = .claimed →
+        c.shell.destroyed = false) :
       ComposedStep (.slot op) c { c with slot := t' }
   | giveToCaller {c : ComposedOwnership} {creditId : CreditId} {owner : OwnerId}
       (live : ∃ x ∈ c.ledger.credits, x.id = creditId ∧ x.consumed = false)
       (slotStateOk : c.slot.state = .empty ∨ c.slot.state = .closed ∨
         c.slot.state = .extracting)
       (slotCreditOk : ∀ p, c.slot.payloadId = some p →
-        liveCreditFor (giveCreditToCaller c.ledger creditId owner) p = true) :
+        SlotCreditBound (giveCreditToCaller c.ledger creditId owner) c.slot)
+      (batchCreditOk : ∀ b ∈ c.batches, b.retired = false → ∀ p,
+        b.payload = some p → BackingCredit (giveCreditToCaller c.ledger creditId owner) p) :
       ComposedStep (.giveToCaller creditId owner) c
         { c with ledger := giveCreditToCaller c.ledger creditId owner }
   | detach {c : ComposedOwnership} {nid : NoticeId} {payload : Option PayloadId}
       (fresh : nid ∉ c.batches.map (fun b => b.noticeId))
-      (creditOk : ∀ p, payload = some p → liveCreditFor c.ledger p = true) :
+      (creditOk : ∀ p, payload = some p → BackingCredit c.ledger p) :
       ComposedStep (.detach nid payload) c
         { c with batches := c.batches ++
             [{ noticeId := nid, payload := payload, retired := false }] }
@@ -2426,37 +2623,63 @@ private theorem nodup_append_single_notice {l : List NoticeId} {x : NoticeId}
 
 theorem composedInitial_inv : ComposedInv composedInitial := by
   refine ⟨objInitial_inv, objInitial_inv, creditLedgerInitial_inv, slotInitial_inv, by decide,
-    ?_, ?_⟩
+    ?_, ?_, ?_, ?_, ?_⟩
   · intro p hp; cases hp
+  · intro b hb; cases hb
+  · intro h; cases h
+  · intro h; cases h
   · intro h; cases h
 
 theorem composed_step_inv {op : ComposedOp} {c d : ComposedOwnership}
     (st : ComposedStep op c d) (h : ComposedInv c) : ComposedInv d := by
   cases st with
-  | shell hs claimedOk =>
-      exact ⟨obj_step_inv hs h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv,
-        h.batches_unique, h.slot_payload_live_credit, claimedOk⟩
+  | shell hs slotLiveOk =>
+      refine ⟨obj_step_inv hs h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv,
+        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
+        h.slot_payload_state, ?_, ?_⟩
+      · intro hl; exact slotLiveOk (Or.inl hl)
+      · intro hc; exact slotLiveOk (Or.inr hc)
   | payload hs =>
       exact ⟨h.shell_inv, obj_step_inv hs h.payload_inv, h.ledger_inv, h.slot_inv,
-        h.batches_unique, h.slot_payload_live_credit, h.claimed_live_shell⟩
-  | credit hc slotCreditOk =>
+        h.batches_unique, h.slot_payload_live_credit, h.batch_payload_live_credit,
+        h.slot_payload_state, h.slot_live_shell, h.claimed_live_shell⟩
+  | credit hc slotCreditOk batchCreditOk =>
       exact ⟨h.shell_inv, h.payload_inv, credit_step_inv hc h.ledger_inv, h.slot_inv,
-        h.batches_unique, slotCreditOk, h.claimed_live_shell⟩
-  | slot hs payloadCreditOk claimedShellOk =>
+        h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
+        h.slot_live_shell, h.claimed_live_shell⟩
+  | slot hs payloadCreditOk shellLiveOk =>
       exact ⟨h.shell_inv, h.payload_inv, h.ledger_inv, slot_step_inv hs h.slot_inv,
-        h.batches_unique, payloadCreditOk, claimedShellOk⟩
-  | @giveToCaller c creditId owner live slotStateOk slotCreditOk =>
+        h.batches_unique, payloadCreditOk, h.batch_payload_live_credit,
+        slot_payload_state_after_step hs h.slot_payload_state,
+        fun hl => shellLiveOk (Or.inl hl), fun hc => shellLiveOk (Or.inr hc)⟩
+  | @giveToCaller c creditId owner live slotStateOk slotCreditOk batchCreditOk =>
       exact ⟨h.shell_inv, h.payload_inv, giveCreditToCaller_inv h.ledger_inv creditId owner,
-        h.slot_inv, h.batches_unique, slotCreditOk, h.claimed_live_shell⟩
+        h.slot_inv, h.batches_unique, slotCreditOk, batchCreditOk, h.slot_payload_state,
+        h.slot_live_shell, h.claimed_live_shell⟩
   | detach fresh creditOk =>
       refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
-        h.slot_payload_live_credit, h.claimed_live_shell⟩
-      simp only [List.map_append, List.map_cons, List.map_nil]
-      exact nodup_append_single_notice h.batches_unique (by simpa using fresh)
+        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
+        h.claimed_live_shell⟩
+      · simp only [List.map_append, List.map_cons, List.map_nil]
+        exact nodup_append_single_notice h.batches_unique (by simpa using fresh)
+      · intro b hb hret p hp
+        simp only [List.mem_append, List.mem_singleton] at hb
+        rcases hb with hbold | rfl
+        · exact h.batch_payload_live_credit b hbold hret p hp
+        · simpa using creditOk p hp
   | retire live =>
       refine ⟨h.shell_inv, h.payload_inv, h.ledger_inv, h.slot_inv, ?_,
-        h.slot_payload_live_credit, h.claimed_live_shell⟩
-      rw [map_retireBatch_ids]; exact h.batches_unique
+        h.slot_payload_live_credit, ?_, h.slot_payload_state, h.slot_live_shell,
+        h.claimed_live_shell⟩
+      · rw [map_retireBatch_ids]; exact h.batches_unique
+      · intro b hb hret p hp
+        simp only [List.mem_map] at hb
+        rcases hb with ⟨b0, hb0, rfl⟩
+        have hb0ret : b0.retired = false := retireBatch_retired_false hret
+        have hp0 : b0.payload = some p := by
+          rw [← retireBatch_payload b0 _]
+          exact hp
+        exact h.batch_payload_live_credit b0 hb0 hb0ret p hp0
 
 inductive ComposedReachable : ComposedOwnership → Prop where
   | init : ComposedReachable composedInitial
@@ -2481,6 +2704,17 @@ def ComposedOwnership.teardown (c : ComposedOwnership) : ComposedOwnership :=
     ledger := c.ledger.teardownResidual
     slot := c.slot.destroy
     batches := c.batches.map (fun b => { b with retired := true }) }
+
+/-- First teardown phase: tombstone the slot while leaving shell, payload object, credit ledger and
+detached batches untouched. A claimed slot becomes destroy-pending with storage not safe-free and
+the payload still private; an extracting slot remains extracting until the reader releases it. -/
+def teardownBegin (c : ComposedOwnership) : ComposedOwnership :=
+  { c with slot := c.slot.destroy }
+
+/-- Guarded teardown phase: the residual-consuming body of `ComposedOwnership.teardown`, used
+only after `TeardownQuiescent` has been established. -/
+def teardownFinish (c : ComposedOwnership) : ComposedOwnership :=
+  c.teardown
 
 private theorem obj_destroy_refs (s : ObjState) : s.destroy.refs = s.refs := by
   unfold ObjState.destroy
@@ -2606,6 +2840,136 @@ private theorem credit_teardownResidual_idempotent (l : CreditLedger) :
   congr 1
   exact teardownResidual_map_idem l.credits
 
+private theorem credit_teardownResidual_id (c : Credit) :
+    (teardownResidualCredit c).id = c.id := by
+  unfold teardownResidualCredit
+  by_cases h : c.consumed = false ∧ c.target.isResidual = true <;> simp [h]
+
+private theorem creditLedgerInv_teardownResidual {l : CreditLedger}
+    (h : CreditLedgerInv l) : CreditLedgerInv l.teardownResidual := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold CreditLedger.teardownResidual
+    have hid : (l.credits.map teardownResidualCredit).map Credit.id =
+        l.credits.map Credit.id := by
+      rw [List.map_map]
+      congr 1
+      funext c
+      exact credit_teardownResidual_id c
+    rw [hid]
+    exact h.ids_unique
+  · intro x hx hcons
+    unfold CreditLedger.teardownResidual at hx
+    simp only [List.mem_map] at hx
+    rcases hx with ⟨c0, hc0, rfl⟩
+    unfold teardownResidualCredit at hcons ⊢
+    by_cases hcond : c0.consumed = false ∧ c0.target.isResidual = true
+    · simp [hcond]
+    · simp only [hcond, ite_false] at hcons ⊢
+      exact h.consumed_no_owner c0 hc0 hcons
+  · intro x hx hcons
+    unfold CreditLedger.teardownResidual at hx
+    simp only [List.mem_map] at hx
+    rcases hx with ⟨c0, hc0, rfl⟩
+    unfold teardownResidualCredit at hcons ⊢
+    by_cases hcond : c0.consumed = false ∧ c0.target.isResidual = true
+    · simp [hcond]
+    · simp only [hcond, ite_false] at hcons ⊢
+      exact h.consumed_target c0 hc0 hcons
+
+private theorem teardown_obj_inv {s : ObjState} (h : ObjInv s) :
+    ObjInv (if s.refs = 0 ∧ s.pins = 0 then s.destroy.finalize else s.destroy) := by
+  by_cases hq : s.refs = 0 ∧ s.pins = 0
+  · rw [ite_eq_left hq]
+    exact obj_finalize_inv (obj_destroy_inv h) (obj_destroy_refs s ▸ hq.1)
+      (obj_destroy_pins s ▸ hq.2)
+  · rw [ite_eq_right hq]
+    exact obj_destroy_inv h
+
+private theorem teardown_batches_notice_ids (bs : List DetachedBatch) :
+    ((bs.map (fun b => { b with retired := true })).map (fun b => b.noticeId)) =
+      bs.map (fun b => b.noticeId) := by
+  induction bs with
+  | nil => rfl
+  | cons b bs ih => simp [ih]
+
+private theorem teardown_payload_none_of_quiescent {c : ComposedOwnership}
+    (hinv : ComposedInv c) (q : TeardownQuiescent c) :
+    c.slot.payloadId = none ∨ c.slot.state = .ready := by
+  cases hp : c.slot.payloadId with
+  | none => exact Or.inl rfl
+  | some p =>
+      have hsome : c.slot.payloadId.isSome = true := by simp [hp]
+      rcases hinv.slot_payload_state hsome with hs | hs | hs
+      · exact absurd hs q.1
+      · exact Or.inr hs
+      · exact absurd hs q.2.1
+
+private theorem slot_destroy_payload_none_of_quiescent {c : ComposedOwnership}
+    (hinv : ComposedInv c) (q : TeardownQuiescent c) :
+    (c.slot.destroy).payloadId = none := by
+  have hp := teardown_payload_none_of_quiescent hinv q
+  unfold SlotTable.destroy
+  by_cases hd : c.slot.destroyed = true
+  · rw [ite_eq_left hd]
+    rcases hp with hnone | hready
+    · exact hnone
+    · exact absurd hready (hinv.slot_inv.destroyed_no_ready hd)
+  · rw [ite_eq_right hd]
+    cases hst : c.slot.state with
+    | empty =>
+        rcases hp with hnone | hready
+        · exact hnone
+        · rw [hst] at hready; cases hready
+    | closed =>
+        rcases hp with hnone | hready
+        · exact hnone
+        · rw [hst] at hready; cases hready
+    | claimed => exact absurd hst q.1
+    | ready => rfl
+    | extracting => exact absurd hst q.2.1
+
+private theorem slot_destroy_state_not_claimed_of_quiescent {c : ComposedOwnership}
+    (q : TeardownQuiescent c) : (c.slot.destroy).state ≠ .claimed := by
+  unfold SlotTable.destroy
+  by_cases hd : c.slot.destroyed = true
+  · rw [ite_eq_left hd]; exact fun h => q.1 h
+  · rw [ite_eq_right hd]
+    cases hst : c.slot.state with
+    | empty => simp
+    | closed => simp
+    | claimed => exact absurd hst q.1
+    | ready => simp
+    | extracting => simp
+
+/-- Guarded teardown preserves the full composed ownership invariant once the slot is quiescent
+(claimed writers have relinquished and extracting readers have released storage). -/
+theorem composed_teardown_finish_inv {c : ComposedOwnership}
+    (h : ComposedReachable c) (q : TeardownQuiescent c) :
+    ComposedInv (teardownFinish c) := by
+  have hinv := composed_reachable_inv h
+  have hledger := creditLedgerInv_teardownResidual hinv.ledger_inv
+  have hshell := teardown_obj_inv hinv.shell_inv
+  have hpayload := teardown_obj_inv hinv.payload_inv
+  have hslot := slot_step_inv (SlotStep.destroy (t := c.slot)) hinv.slot_inv
+  have hpayloadNone := slot_destroy_payload_none_of_quiescent hinv q
+  have hslotNotClaimed := slot_destroy_state_not_claimed_of_quiescent q
+  refine ⟨hshell, hpayload, hledger, hslot, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp only [teardownFinish, ComposedOwnership.teardown]
+    rw [teardown_batches_notice_ids c.batches]
+    exact hinv.batches_unique
+  · intro p hp
+    simp [teardownFinish, ComposedOwnership.teardown, hpayloadNone] at hp
+  · intro b hb hret p hp
+    simp [teardownFinish, ComposedOwnership.teardown] at hb
+    rcases hb with ⟨b0, _, rfl⟩
+    simp at hret
+  · intro hl
+    simp [teardownFinish, ComposedOwnership.teardown, hpayloadNone] at hl
+  · intro hl
+    simp [teardownFinish, ComposedOwnership.teardown, hpayloadNone] at hl
+  · intro hc
+    exact absurd hc (by simpa [teardownFinish, ComposedOwnership.teardown] using hslotNotClaimed)
+
 /-- Theorem: completed teardown disposes every live residual credit exactly once (id-preserving),
 leaves caller-owned credits untouched, destroys/finalizes each shell/payload object with one
 residual drop, destroys the slot and retires every detached batch; teardown is idempotent. -/
@@ -2717,27 +3081,53 @@ theorem composed_duplicate_object_teardown_witness :
   let c6s : ComposedOwnership := { c5s with slot := s3 }
   let c7s : ComposedOwnership := { c6s with slot := s4 }
   let c8s : ComposedOwnership := { c7s with slot := s5 }
+  have hmem_c2 : Credit.mk c2 a .slotPublication (some o2) false ∈ c3s.ledger.credits := by
+    simp [c3s, c2s, c1s, c0, composedInitial, c1, c2, a]
+  have hbound_s1 : SlotCreditBound c3s.ledger s1 :=
+    slot_credit_bound_of_mem hmem_c2 rfl (Or.inl rfl) (Or.inr rfl)
+  have hbound_s2 : SlotCreditBound c4s.ledger s2 :=
+    slot_credit_bound_payload_eq (l := c3s.ledger) hbound_s1 rfl
+  have hbound_s3 : SlotCreditBound c5s.ledger s3 :=
+    slot_credit_bound_payload_eq (l := c4s.ledger) hbound_s2 rfl
+  have hbound_s4 : SlotCreditBound c6s.ledger s4 :=
+    slot_credit_bound_payload_eq (l := c5s.ledger) hbound_s3 rfl
+  have hbound_s5 : SlotCreditBound c7s.ledger s5 :=
+    slot_credit_bound_payload_eq (l := c6s.ledger) hbound_s4 rfl
+  have hshell_live : (c3s.shell.destroyed = false) := rfl
   have h1 : ComposedStep (.credit (.create c1 a .storedForPublication o1)) c0 c1s :=
-    ComposedStep.credit (CreditStep.create (by decide)) (by decide)
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have h2 : ComposedStep (.credit (.create c2 a .slotPublication o2)) c1s c2s :=
-    ComposedStep.credit (CreditStep.create (by decide)) (by decide)
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have h3 : ComposedStep (.detach nid (some a)) c2s c3s :=
-    ComposedStep.detach (by decide) (by decide)
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk c2 a .slotPublication (some o2) false,
+        by simp [c2s, c1s, c0, composedInitial, c1, c2, a], rfl, rfl, by decide⟩)
   have h4 : ComposedStep (.slot (.claim writer a)) c3s c4s :=
     ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
-      (by decide) (by decide)
+      (by intro _ _; exact hbound_s1)
+      (by intro _; exact hshell_live)
   have h5 : ComposedStep (.slot (.initPayload writer (Generation.mk 1))) c4s c5s :=
     ComposedStep.slot (SlotStep.initPayload (by decide) (by decide) (by decide) (by decide))
-      (by decide) (by decide)
+      (by intro _ _; exact hbound_s2)
+      (by intro _; exact hshell_live)
   have h6 : ComposedStep (.slot (.mark writer (Generation.mk 1))) c5s c6s :=
     ComposedStep.slot (SlotStep.mark (by decide) (by decide) (by decide) (by decide))
-      (by decide) (by decide)
+      (by intro _ _; exact hbound_s3)
+      (by intro _; exact hshell_live)
   have h7 : ComposedStep (.slot (.publish writer (Generation.mk 1))) c6s c7s :=
     ComposedStep.slot (SlotStep.publish (by decide) (by decide) (by decide) (by decide)
-      (by decide) (by decide) (by decide) (by decide)) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound_s4)
+      (by intro _; exact hshell_live)
   have h8 : ComposedStep (.slot (.take reader)) c7s c8s :=
     ComposedStep.slot (SlotStep.take (by decide) (by decide) (by decide))
-      (by decide) (by decide)
+      (by intro _ _; exact hbound_s5)
+      (by intro _; exact hshell_live)
   have hr : ComposedReachable c8s :=
     ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
       (ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
@@ -2786,11 +3176,14 @@ theorem composed_caller_credit_survives_teardown :
   let c3s : ComposedOwnership :=
     { c2s with ledger := giveCreditToCaller c2s.ledger caller owner }
   have h1 : ComposedStep (.credit (.create residual obj .storedForPublication owner2)) c0 c1s :=
-    ComposedStep.credit (CreditStep.create (by decide)) (by decide)
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have h2 : ComposedStep (.credit (.create caller obj .slotPublication owner2)) c1s c2s :=
-    ComposedStep.credit (CreditStep.create (by decide)) (by decide)
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have h3 : ComposedStep (.giveToCaller caller owner) c2s c3s :=
-    ComposedStep.giveToCaller (by decide) (by decide) (by decide)
+    ComposedStep.giveToCaller (by decide) (by decide)
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have hr : ComposedReachable c3s :=
     ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
       ComposedReachable.init h1) h2) h3
@@ -2839,9 +3232,11 @@ theorem composed_shell_destroy_then_claim_refused :
   let c2s : ComposedOwnership :=
     { c1s with shell := c1s.shell.destroy }
   have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
-    ComposedStep.credit (CreditStep.create (by decide)) (by decide)
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
   have h2 : ComposedStep (.shell .destroy) c1s c2s :=
-    ComposedStep.shell (ObjStep.destroy c1s.shell) (by intro h; cases h)
+    ComposedStep.shell (ObjStep.destroy c1s.shell)
+      (by intro h; cases h with | inl hl => cases hl | inr hc => cases hc)
   have hr : ComposedReachable c2s :=
     ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
   refine ⟨c2s, writer, a, cid, hr, rfl, rfl, ?_, ?_⟩
@@ -2851,14 +3246,856 @@ theorem composed_shell_destroy_then_claim_refused :
   · intro h
     rcases h with ⟨t, step⟩
     cases step with
-    | slot hs payloadCreditOk claimedShellOk =>
+    | slot hs payloadCreditOk shellLiveOk =>
         cases hs with
         | claim live admit empty free =>
-            have hok : c2s.shell.destroyed = false := claimedShellOk rfl
+            have hok : c2s.shell.destroyed = false := shellLiveOk (Or.inl rfl)
             have htrue : c2s.shell.destroyed = true := by
               simp [c2s, c1s, c0, composedInitial, objInitial, ObjState.destroy]
             rw [htrue] at hok
             cases hok
+
+/-- A caller-owned credit for a payload cannot satisfy a slot claim or publication guard. -/
+theorem caller_credit_cannot_back_slot :
+    ∃ (c : ComposedOwnership) (a : PayloadId) (writer : WaiterId),
+      ComposedReachable c ∧
+        (∀ x ∈ c.ledger.credits, x.objectId = a ∧ x.target = .callerOwned ∧
+          x.consumed = false) ∧
+        ¬ (∃ t, ComposedStep (.slot (.claim writer a)) c t) ∧
+        ¬ (∃ t, ComposedStep (.slot (.publish writer (Generation.mk 1))) c t) := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let owner2 : OwnerId := OwnerId.mk 2
+  let writer : WaiterId := WaiterId.mk 0
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner2) false] } }
+  let c2s : ComposedOwnership :=
+    { c1s with ledger := giveCreditToCaller c1s.ledger cid owner }
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner2)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.giveToCaller cid owner) c1s c2s :=
+    ComposedStep.giveToCaller (by decide) (by decide)
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have hr : ComposedReachable c2s :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hcaller : ∀ x ∈ c2s.ledger.credits, x.objectId = a ∧
+      x.target = .callerOwned ∧ x.consumed = false := by
+    intro x hx
+    simp [c2s, c1s, c0, composedInitial, giveCreditToCaller, cid, owner2, owner, a] at hx
+    rcases hx with rfl
+    exact ⟨rfl, rfl, rfl⟩
+  refine ⟨c2s, a, writer, hr, hcaller, ?_, ?_⟩
+  · intro h
+    rcases h with ⟨t, step⟩
+    cases step with
+    | slot hs payloadCreditOk shellLiveOk =>
+        cases hs with
+        | claim live admit empty free =>
+            have hbound := payloadCreditOk a rfl
+            rcases slot_credit_bound_live hbound with
+              ⟨_, c', hmem, _, _, hne⟩
+            exact hne (hcaller c' hmem).2.1
+  · intro h
+    rcases h with ⟨t, step⟩
+    cases step with
+    | slot hs payloadCreditOk shellLiveOk =>
+        cases hs with
+        | publish live admit claimed sameClaimant sameGen marked initialized payload =>
+            have hempty : c2s.slot.state = .empty := rfl
+            rw [hempty] at claimed
+            cases claimed
+
+/-- Any slot-claim composed step carries a bound live non-caller-owned credit for the claimed
+payload in the resulting slot. -/
+theorem slot_claim_requires_bound_credit
+    {c d : ComposedOwnership} {writer : WaiterId} {a : PayloadId}
+    (h : ComposedStep (.slot (.claim writer a)) c d) :
+    SlotCreditBound c.ledger d.slot ∧ d.slot.payloadId = some a := by
+  cases h with
+  | slot hs payloadCreditOk shellLiveOk =>
+      cases hs with
+      | claim live admit empty free =>
+          exact ⟨payloadCreditOk a rfl, rfl⟩
+
+/-- Positive witness: a live `.slotPublication` credit backs claim, initialization, marking and
+publication through composed slot steps, reaching a ready slot with a bound credit. -/
+theorem slot_claim_with_backing_credit_witness :
+    ∃ (cInitial cClaimed cPublished : ComposedOwnership) (a : PayloadId)
+      (cid : CreditId) (writer : WaiterId) (gen : Generation),
+      ComposedReachable cInitial ∧ ComposedReachable cPublished ∧
+        ComposedStep (.slot (.claim writer a)) cInitial cClaimed ∧
+        (∃ cMarked, ComposedReachable cMarked ∧
+          ComposedStep (.slot (.publish writer gen)) cMarked cPublished) ∧
+        cPublished.slot.state = .ready ∧ cPublished.slot.payloadId = some a ∧
+        (∃ cred ∈ cInitial.ledger.credits, cred.id = cid ∧ cred.objectId = a ∧
+          cred.target = .slotPublication ∧ cred.consumed = false) ∧
+        SlotCreditBound cPublished.ledger cPublished.slot := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let writer : WaiterId := WaiterId.mk 0
+  let gen : Generation := Generation.mk 1
+  let c0 := composedInitial
+  let cInitial : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  let s1 : SlotTable :=
+    { slotInitial with
+      state := .claimed
+      payloadId := some a
+      claimant := some writer
+      generation := gen
+      safeFree := false }
+  let s2 : SlotTable := { s1 with initialized := true }
+  let s3 : SlotTable := { s2 with marked := true }
+  let s4 : SlotTable :=
+    { s3 with state := .ready, claimant := none, published := 1, publishedPayloads := [a] }
+  let cClaimed : ComposedOwnership := { cInitial with slot := s1 }
+  let cInit : ComposedOwnership := { cClaimed with slot := s2 }
+  let cMarked : ComposedOwnership := { cInit with slot := s3 }
+  let cPublished : ComposedOwnership := { cMarked with slot := s4 }
+  have hmem : Credit.mk cid a .slotPublication (some owner) false ∈
+      cInitial.ledger.credits := by
+    simp [cInitial, c0, composedInitial, cid, a]
+  have hbound1 : SlotCreditBound cInitial.ledger s1 :=
+    slot_credit_bound_of_mem hmem rfl (Or.inl rfl) (Or.inr rfl)
+  have hbound2 : SlotCreditBound cClaimed.ledger s2 :=
+    slot_credit_bound_payload_eq (l := cInitial.ledger) hbound1 rfl
+  have hbound3 : SlotCreditBound cInit.ledger s3 :=
+    slot_credit_bound_payload_eq (l := cClaimed.ledger) hbound2 rfl
+  have hbound4 : SlotCreditBound cMarked.ledger s4 :=
+    slot_credit_bound_payload_eq (l := cInit.ledger) hbound3 rfl
+  have hshell : cInitial.shell.destroyed = false := rfl
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 cInitial :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
+    ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound1) (by intro _; exact hshell)
+  have h3 : ComposedStep (.slot (.initPayload writer gen)) cClaimed cInit :=
+    ComposedStep.slot (SlotStep.initPayload (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound2) (by intro _; exact hshell)
+  have h4 : ComposedStep (.slot (.mark writer gen)) cInit cMarked :=
+    ComposedStep.slot (SlotStep.mark (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound3) (by intro _; exact hshell)
+  have h5 : ComposedStep (.slot (.publish writer gen)) cMarked cPublished :=
+    ComposedStep.slot (SlotStep.publish (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound4) (by intro _; exact hshell)
+  have hrInit : ComposedReachable cInitial :=
+    ComposedReachable.step ComposedReachable.init h1
+  have hrClaimed : ComposedReachable cClaimed :=
+    ComposedReachable.step hrInit h2
+  have hrInitS : ComposedReachable cInit := ComposedReachable.step hrClaimed h3
+  have hrMarked : ComposedReachable cMarked := ComposedReachable.step hrInitS h4
+  have hrPublished : ComposedReachable cPublished := ComposedReachable.step hrMarked h5
+  refine ⟨cInitial, cClaimed, cPublished, a, cid, writer, gen, hrInit, hrPublished,
+    h2, ⟨cMarked, hrMarked, h5⟩, rfl, rfl, ?_, ?_⟩
+  · exact ⟨Credit.mk cid a .slotPublication (some owner) false, hmem, rfl, rfl, rfl, rfl⟩
+  · exact slot_credit_bound_payload_eq (l := cMarked.ledger) hbound4 rfl
+
+/-- Consuming the only backing credit of an unretired detached batch is refused; retiring the
+batch releases the obligation and the consume transition is admitted. -/
+theorem credit_cannot_be_consumed_while_batch_outstanding :
+    ∃ (c cRet : ComposedOwnership) (cid : CreditId) (a : PayloadId) (nid : NoticeId),
+      ComposedReachable c ∧ ComposedReachable cRet ∧
+        c.batches.length = 1 ∧ c.batches.map (fun b => b.noticeId) = [nid] ∧
+        (∀ b ∈ c.batches, b.payload = some a) ∧
+        (∀ x ∈ c.ledger.credits, x.id = cid ∧ x.objectId = a ∧ x.consumed = false) ∧
+        ¬ (∃ t, ComposedStep (.credit (.consume cid)) c t) ∧
+        (∀ b ∈ cRet.batches, b.retired = true) ∧
+        (∃ t, ComposedStep (.credit (.consume cid)) cRet t) := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let nid : NoticeId := NoticeId.mk 2
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .detachedBatch (some owner) false] } }
+  let c2s : ComposedOwnership :=
+    { c1s with batches := c1s.batches ++
+        [{ noticeId := nid, payload := some a, retired := false }] }
+  let cRet : ComposedOwnership :=
+    { c2s with batches := c2s.batches.map (fun b => retireBatch b nid) }
+  have h1 : ComposedStep (.credit (.create cid a .detachedBatch owner)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.detach nid (some a)) c1s c2s :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk cid a .detachedBatch (some owner) false,
+        by simp [c1s, c0, composedInitial, cid, a], rfl, rfl, by decide⟩)
+  have h3 : ComposedStep (.retire nid) c2s cRet :=
+    ComposedStep.retire (by
+      refine ⟨{ noticeId := nid, payload := some a, retired := false }, ?_, rfl, rfl⟩
+      simp [c2s, c1s, c0, composedInitial, nid, a])
+  have hr : ComposedReachable c2s :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hrRet : ComposedReachable cRet := ComposedReachable.step hr h3
+  have hcred : ∀ x ∈ c2s.ledger.credits, x.id = cid ∧ x.objectId = a ∧
+      x.consumed = false := by
+    intro x hx
+    simp [c2s, c1s, c0, composedInitial, cid, a] at hx
+    rcases hx with rfl
+    exact ⟨rfl, rfl, rfl⟩
+  have hno : ¬ (∃ t, ComposedStep (.credit (.consume cid)) c2s t) := by
+    rintro ⟨t, step⟩
+    cases step with
+    | credit hc slotOk batchOk =>
+        have hb : BackingCredit _ a :=
+          batchOk { noticeId := nid, payload := some a, retired := false }
+            (by simp [c2s, c1s, c0, composedInitial, nid, a]) rfl a rfl
+        rcases backingCredit_of_consume hc hb with ⟨x, hxmem, _, _, _, hne⟩
+        exact hne (hcred x hxmem).1
+  have hconsume : ∃ t, ComposedStep (.credit (.consume cid)) cRet t := by
+    let lFinal : CreditLedger :=
+      { cRet.ledger with credits := cRet.ledger.credits.map (fun c => consumeCredit c cid) }
+    let d : ComposedOwnership := { cRet with ledger := lFinal }
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_⟩
+    · exact CreditStep.consume (by
+        refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
+        simp [cRet, c2s, c1s, c0, composedInitial, cid, nid, a])
+    · intro p hp
+      have hp' : (none : Option PayloadId) = some p := hp
+      cases hp'
+    · intro b hb hret p hp
+      simp [cRet, c2s, c1s, c0, composedInitial, retireBatch, nid, a] at hb
+      rcases hb with rfl
+      simp at hret
+  refine ⟨c2s, cRet, cid, a, nid, hr, hrRet, by decide, by decide, ?_, hcred, hno, ?_, hconsume⟩
+  · intro b hb; simp [c2s, c1s, c0, composedInitial] at hb; rcases hb with rfl; rfl
+  · intro b hb
+    simp [cRet, c2s, c1s, c0, composedInitial, retireBatch, nid] at hb ⊢
+    rcases hb with rfl
+    rfl
+
+/-- Two detached notices sharing one payload and one backing credit still refuse consumption while
+any notice remains unretired; retiring both allows the consume. -/
+theorem batch_shared_credit_consumption_refused :
+    ∃ (cBoth cOneRetired cBothRetired : ComposedOwnership) (cid : CreditId)
+      (a : PayloadId) (n1 n2 : NoticeId),
+      ComposedReachable cBoth ∧ ComposedReachable cOneRetired ∧
+        ComposedReachable cBothRetired ∧
+        cBoth.batches.length = 2 ∧ cBoth.ledger.credits.length = 1 ∧
+        (∀ b ∈ cBoth.batches, b.payload = some a ∧ b.retired = false) ∧
+        ¬ (∃ t, ComposedStep (.credit (.consume cid)) cBoth t) ∧
+        (∃ b ∈ cOneRetired.batches, b.retired = false ∧ b.payload = some a) ∧
+        ¬ (∃ t, ComposedStep (.credit (.consume cid)) cOneRetired t) ∧
+        (∀ b ∈ cBothRetired.batches, b.retired = true) ∧
+        (∃ t, ComposedStep (.credit (.consume cid)) cBothRetired t) := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let n1 : NoticeId := NoticeId.mk 2
+  let n2 : NoticeId := NoticeId.mk 3
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .detachedBatch (some owner) false] } }
+  let c2s : ComposedOwnership :=
+    { c1s with batches := c1s.batches ++
+        [{ noticeId := n1, payload := some a, retired := false }] }
+  let c3s : ComposedOwnership :=
+    { c2s with batches := c2s.batches ++
+        [{ noticeId := n2, payload := some a, retired := false }] }
+  let cOne : ComposedOwnership :=
+    { c3s with batches := c3s.batches.map (fun b => retireBatch b n1) }
+  let cBothR : ComposedOwnership :=
+    { cOne with batches := cOne.batches.map (fun b => retireBatch b n2) }
+  have h1 : ComposedStep (.credit (.create cid a .detachedBatch owner)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.detach n1 (some a)) c1s c2s :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk cid a .detachedBatch (some owner) false,
+        by simp [c1s, c0, composedInitial, cid, a], rfl, rfl, by decide⟩)
+  have h3 : ComposedStep (.detach n2 (some a)) c2s c3s :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk cid a .detachedBatch (some owner) false,
+        by simp [c2s, c1s, c0, composedInitial, cid, a], rfl, rfl, by decide⟩)
+  have hret1 : ComposedStep (.retire n1) c3s cOne :=
+    ComposedStep.retire (by
+      refine ⟨{ noticeId := n1, payload := some a, retired := false }, ?_, rfl, rfl⟩
+      simp [c3s, c2s, c1s, c0, composedInitial, n1, a])
+  have hret2 : ComposedStep (.retire n2) cOne cBothR :=
+    ComposedStep.retire (by
+      refine ⟨{ noticeId := n2, payload := some a, retired := false }, ?_, rfl, rfl⟩
+      simp [cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2, a])
+  have hr2 : ComposedReachable c2s :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hr3 : ComposedReachable c3s := ComposedReachable.step hr2 h3
+  have hrOne : ComposedReachable cOne := ComposedReachable.step hr3 hret1
+  have hrBothR : ComposedReachable cBothR := ComposedReachable.step hrOne hret2
+  have hnoConsume : ∀ (s : ComposedOwnership),
+      (∃ b ∈ s.batches, b.retired = false ∧ b.payload = some a) →
+      (∀ x ∈ s.ledger.credits, x.id = cid ∧ x.objectId = a ∧ x.consumed = false) →
+      ¬ (∃ t, ComposedStep (.credit (.consume cid)) s t) := by
+    intro s hbatch hcred hstep
+    rcases hstep with ⟨t, step⟩
+    cases step with
+    | credit hc slotOk batchOk =>
+        rcases hbatch with ⟨b, hbmem, hbret, hbpay⟩
+        have hb : BackingCredit _ a := batchOk b hbmem hbret a hbpay
+        rcases backingCredit_of_consume hc hb with ⟨x, hxmem, _, _, _, hne⟩
+        exact hne (hcred x hxmem).1
+  have hcred3 : ∀ x ∈ c3s.ledger.credits, x.id = cid ∧ x.objectId = a ∧
+      x.consumed = false := by
+    intro x hx
+    simp [c3s, c2s, c1s, c0, composedInitial, cid, a] at hx
+    rcases hx with rfl
+    exact ⟨rfl, rfl, rfl⟩
+  have hcredOne : ∀ x ∈ cOne.ledger.credits, x.id = cid ∧ x.objectId = a ∧
+      x.consumed = false := by
+    intro x hx
+    simp [cOne, c3s, c2s, c1s, c0, composedInitial, cid, a] at hx
+    rcases hx with rfl
+    exact ⟨rfl, rfl, rfl⟩
+  have hno3 : ¬ (∃ t, ComposedStep (.credit (.consume cid)) c3s t) :=
+    hnoConsume c3s
+      ⟨{ noticeId := n1, payload := some a, retired := false },
+        by simp [c3s, c2s, c1s, c0, composedInitial, n1, a], rfl, rfl⟩
+      hcred3
+  have hnoOne : ¬ (∃ t, ComposedStep (.credit (.consume cid)) cOne t) :=
+    hnoConsume cOne
+      ⟨{ noticeId := n2, payload := some a, retired := false }, by
+        simp [cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2, a], rfl, rfl⟩
+      hcredOne
+  have hconsume : ∃ t, ComposedStep (.credit (.consume cid)) cBothR t := by
+    let lFinal : CreditLedger :=
+      { cBothR.ledger with credits := cBothR.ledger.credits.map (fun c => consumeCredit c cid) }
+    let d : ComposedOwnership := { cBothR with ledger := lFinal }
+    refine ⟨d, ComposedStep.credit ?_ ?_ ?_⟩
+    · exact CreditStep.consume (by
+        refine ⟨Credit.mk cid a .detachedBatch (some owner) false, ?_, rfl, rfl⟩
+        simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, cid, n1, n2, a])
+    · intro p hp
+      have hp' : (none : Option PayloadId) = some p := hp
+      cases hp'
+    · intro b hb hret p hp
+      simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2, a] at hb
+      rcases hb with hb | hb <;> rw [hb] at hret <;> simp at hret
+  refine ⟨c3s, cOne, cBothR, cid, a, n1, n2, hr3, hrOne, hrBothR, by decide, by decide,
+    ?_, hno3, ?_, hnoOne, ?_, hconsume⟩
+  · intro b hb
+    simp [c3s, c2s, c1s, c0, composedInitial, n1, n2, a] at hb
+    rcases hb with rfl | rfl <;> exact ⟨rfl, rfl⟩
+  · refine ⟨{ noticeId := n2, payload := some a, retired := false }, ?_, rfl, rfl⟩
+    simp [cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2, a]
+  · intro b hb
+    simp [cBothR, cOne, c3s, c2s, c1s, c0, composedInitial, retireBatch, n1, n2] at hb ⊢
+    rcases hb with hb | hb <;> rw [hb] <;> rfl
+
+/-- Alias emphasizing that a credit shared by outstanding batches cannot be consumed. -/
+theorem batch_shared_credit_refused :
+    ∃ (c : ComposedOwnership) (cid : CreditId) (a : PayloadId),
+      ComposedReachable c ∧ c.batches.length = 2 ∧ c.ledger.credits.length = 1 ∧
+        ¬ (∃ t, ComposedStep (.credit (.consume cid)) c t) := by
+  rcases batch_shared_credit_consumption_refused with
+    ⟨cBoth, _, _, cid, a, _, _, hreach, _, _, hlen, hcredLen, _, hno, _⟩
+  exact ⟨cBoth, cid, a, hreach, hlen, hcredLen, hno⟩
+
+/-- Positive witness: two detachments with distinct payloads are backed by distinct live credits. -/
+theorem two_batches_distinct_credits_witness :
+    ∃ (c : ComposedOwnership) (a1 a2 : PayloadId) (c1 c2 : CreditId) (n1 n2 : NoticeId),
+      c1 ≠ c2 ∧ a1 ≠ a2 ∧ n1 ≠ n2 ∧ ComposedReachable c ∧
+        c.ledger.credits.map Credit.id = [c1, c2] ∧
+        c.batches.map (fun b => b.noticeId) = [n1, n2] ∧
+        (∃ x ∈ c.ledger.credits, x.id = c1 ∧ x.objectId = a1 ∧ x.consumed = false) ∧
+        (∃ y ∈ c.ledger.credits, y.id = c2 ∧ y.objectId = a2 ∧ y.consumed = false) := by
+  let a1 : PayloadId := PayloadId.mk 1
+  let a2 : PayloadId := PayloadId.mk 2
+  let c1 : CreditId := CreditId.mk 11
+  let c2 : CreditId := CreditId.mk 22
+  let n1 : NoticeId := NoticeId.mk 3
+  let n2 : NoticeId := NoticeId.mk 4
+  let owner : OwnerId := OwnerId.mk 1
+  let c0 := composedInitial
+  let s1 : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk c1 a1 .detachedBatch (some owner) false] } }
+  let s2 : ComposedOwnership :=
+    { s1 with batches := s1.batches ++
+        [{ noticeId := n1, payload := some a1, retired := false }] }
+  let s3 : ComposedOwnership :=
+    { s2 with ledger := { s2.ledger with credits := s2.ledger.credits ++
+        [Credit.mk c2 a2 .detachedBatch (some owner) false] } }
+  let s4 : ComposedOwnership :=
+    { s3 with batches := s3.batches ++
+        [{ noticeId := n2, payload := some a2, retired := false }] }
+  have h1 : ComposedStep (.credit (.create c1 a1 .detachedBatch owner)) c0 s1 :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.detach n1 (some a1)) s1 s2 :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk c1 a1 .detachedBatch (some owner) false,
+        by simp [s1, c0, composedInitial, c1, a1], rfl, rfl, by decide⟩)
+  have h3 : ComposedStep (.credit (.create c2 a2 .detachedBatch owner)) s2 s3 :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp)
+      (by
+        intro b hb hret p hp
+        simp [s2, s1, c0, composedInitial, n1, a1] at hb
+        rcases hb with rfl
+        injection hp with hp'
+        subst hp'
+        exact ⟨Credit.mk c1 a1 .detachedBatch (some owner) false,
+          by simp [s2, s1, c0, composedInitial, c1, a1], rfl, rfl, by decide⟩)
+  have h4 : ComposedStep (.detach n2 (some a2)) s3 s4 :=
+    ComposedStep.detach (by decide) (by
+      intro p hp
+      injection hp with hp'
+      subst hp'
+      exact ⟨Credit.mk c2 a2 .detachedBatch (some owner) false,
+        by simp [s3, s2, s1, c0, composedInitial, c1, c2, a1, a2], rfl, rfl, by decide⟩)
+  have hr : ComposedReachable s4 :=
+    ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
+      (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4
+  refine ⟨s4, a1, a2, c1, c2, n1, n2, by decide, by decide, by decide, hr, by decide,
+    by decide, ?_, ?_⟩
+  · refine ⟨Credit.mk c1 a1 .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
+    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a1, a2]
+  · refine ⟨Credit.mk c2 a2 .detachedBatch (some owner) false, ?_, rfl, rfl, rfl⟩
+    simp [s4, s3, s2, s1, c0, composedInitial, c1, c2, a1, a2]
+
+/-- A shell destroy composed step is blocked while the slot holds a payload. -/
+theorem shell_destroy_blocked_while_slot_holds_payload
+    {c : ComposedOwnership} (hpayload : c.slot.payloadId.isSome = true) :
+    ¬ (∃ d : ComposedOwnership, ComposedStep (.shell .destroy) c d) := by
+  rintro ⟨d, step⟩
+  cases step with
+  | shell hs slotLiveOk =>
+      have hlive := slotLiveOk (Or.inl hpayload)
+      cases hs with
+      | destroy s =>
+          have htrue : (ObjState.destroy c.shell).destroyed = true := obj_destroy_destroyed c.shell
+          rw [htrue] at hlive
+          cases hlive
+
+private theorem destroy_finalize_destroyed (s : ObjState) :
+    (s.destroy.finalize).destroyed = true := by
+  by_cases hf : s.destroy.finalized = true <;>
+    simp [ObjState.finalize, hf, obj_destroy_destroyed]
+
+/-- Positive witness: a claimed slot first runs `teardownBegin`, which keeps the payload,
+destroy-pending status and unsafe storage while leaving the shell live; writer relinquishment then
+reaches `TeardownQuiescent`, and `teardownFinish` preserves `ComposedInv` and safe-free storage. -/
+theorem composed_teardown_writer_handoff_witness :
+    ∃ (c cB cQ : ComposedOwnership) (a : PayloadId) (cid : CreditId)
+      (writer : WaiterId) (gen : Generation) (owner : OwnerId),
+      ComposedReachable c ∧ c.slot.state = .claimed ∧ c.slot.payloadId = some a ∧
+        (teardownBegin c).slot.destroyPending = true ∧
+        (teardownBegin c).slot.payloadId = some a ∧
+        (teardownBegin c).slot.safeFree = false ∧
+        (teardownBegin c).slot.state = .claimed ∧
+        (teardownBegin c).shell.destroyed = false ∧
+        (teardownBegin c).ledger = c.ledger ∧
+        (teardownBegin c).shell = c.shell ∧
+        (teardownBegin c).batches = c.batches ∧
+        ComposedReachable cB ∧ cB = teardownBegin c ∧
+        ComposedReachable cQ ∧ TeardownQuiescent cQ ∧
+        ComposedInv (teardownFinish cQ) ∧
+        (teardownFinish cQ).slot.safeFree = true := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 10
+  let writer : WaiterId := WaiterId.mk 0
+  let gen : Generation := Generation.mk 1
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  let s1 : SlotTable :=
+    { slotInitial with
+      state := .claimed
+      payloadId := some a
+      claimant := some writer
+      generation := gen
+      drainComplete := false
+      safeFree := false }
+  let c : ComposedOwnership := { c1s with slot := s1 }
+  let cB := teardownBegin c
+  let sQ : SlotTable :=
+    { cB.slot with
+      state := .closed
+      marked := false
+      initialized := false
+      closed := true
+      payloadId := none
+      claimant := none
+      abortedPayload := some (a, owner)
+      relinquishOwner := some owner
+      destroyPending := false
+      discharged := cB.slot.discharged ++ [cB.slot.generation]
+      drainComplete := true
+      safeFree := true
+      unpublishedDrops := cB.slot.unpublishedDrops + 1
+      droppedPayloads := cB.slot.droppedPayloads ++ [a] }
+  let cQ : ComposedOwnership := { cB with slot := sQ }
+  have hmem : Credit.mk cid a .slotPublication (some owner) false ∈
+      c.ledger.credits := by
+    simp [c, c1s, c0, composedInitial, cid, a]
+  have hbound : SlotCreditBound c.ledger s1 :=
+    slot_credit_bound_of_mem hmem rfl (Or.inl rfl) (Or.inr rfl)
+  have hshell : c.shell.destroyed = false := rfl
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
+    ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound) (by intro _; exact hshell)
+  have hr : ComposedReachable c :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hboundB : SlotCreditBound c.ledger cB.slot := by
+    exact slot_credit_bound_payload_eq (l := c.ledger) hbound (by rfl)
+  have hDestroy : SlotStep .destroy c.slot cB.slot := SlotStep.destroy c.slot
+  have h3 : ComposedStep (.slot .destroy) c cB :=
+    ComposedStep.slot hDestroy
+      (by intro p hp; exact slot_credit_bound_payload_eq (l := c.ledger) hbound (by
+        cases hp; rfl))
+      (by intro _; exact hshell)
+  have hrB : ComposedReachable cB := ComposedReachable.step hr h3
+  have hRel : SlotStep (.relinquishClaim writer gen owner) cB.slot sQ := by
+    refine SlotStep.relinquishClaim (by decide) (by decide) (by decide) (by decide) (by decide)
+  have h4 : ComposedStep (.slot (.relinquishClaim writer gen owner)) cB cQ :=
+    ComposedStep.slot hRel
+      (by intro p hp; cases hp)
+      (by intro h; rcases h with h | h <;> cases h)
+  have hrQ : ComposedReachable cQ := ComposedReachable.step hrB h4
+  have hQ : TeardownQuiescent cQ := by
+    refine ⟨?_, ?_, rfl⟩
+    · intro h; cases h
+    · intro h; cases h
+  have hFin := composed_teardown_finish_inv hrQ hQ
+  have hSafe : (teardownFinish cQ).slot.safeFree = true := by
+    simp [teardownFinish, ComposedOwnership.teardown, cQ, sQ, cB, teardownBegin, c, c1s,
+      c0, composedInitial, s1, slotInitial, SlotTable.destroy]
+  refine ⟨c, cB, cQ, a, cid, writer, gen, owner, hr, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    hrB, rfl, hrQ, hQ, hFin, hSafe⟩
+  · simp [teardownBegin, cB, c, c1s, c0, composedInitial, s1, slotInitial, SlotTable.destroy]
+  · simp [teardownBegin, cB, c, c1s, c0, composedInitial, s1, slotInitial, SlotTable.destroy]
+  · simp [teardownBegin, cB, c, c1s, c0, composedInitial, s1, slotInitial, SlotTable.destroy]
+  · simp [teardownBegin, cB, c, c1s, c0, composedInitial, s1, slotInitial, SlotTable.destroy]
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+
+/-- Positive witness: an extracting slot first runs `teardownBegin`, which leaves it extracting
+with unsafe storage; the reader's `releaseStorage` reaches quiescence, after which
+`teardownFinish` preserves `ComposedInv`. -/
+theorem composed_teardown_extraction_finish_witness :
+    ∃ (c cB cQ : ComposedOwnership) (a : PayloadId) (cid : CreditId)
+      (writer reader : WaiterId) (gen : Generation) (owner : OwnerId),
+      ComposedReachable c ∧ c.slot.state = .extracting ∧ c.slot.payloadId = some a ∧
+        (teardownBegin c).slot.state = .extracting ∧
+        (teardownBegin c).slot.payloadId = some a ∧
+        (teardownBegin c).slot.safeFree = false ∧
+        (teardownBegin c).shell.destroyed = false ∧
+        (teardownBegin c).ledger = c.ledger ∧
+        ComposedReachable cB ∧ cB = teardownBegin c ∧
+        ComposedReachable cQ ∧ TeardownQuiescent cQ ∧
+        ComposedInv (teardownFinish cQ) ∧
+        (teardownFinish cQ).slot.safeFree = true := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 10
+  let writer : WaiterId := WaiterId.mk 0
+  let reader : WaiterId := WaiterId.mk 1
+  let gen : Generation := Generation.mk 1
+  let c0 := composedInitial
+  let cInitial : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  let s1 : SlotTable :=
+    { slotInitial with
+      state := .claimed
+      payloadId := some a
+      claimant := some writer
+      generation := gen
+      drainComplete := false
+      safeFree := false }
+  let s2 : SlotTable := { s1 with initialized := true }
+  let s3 : SlotTable := { s2 with marked := true }
+  let s4 : SlotTable :=
+    { s3 with
+      state := .ready
+      claimant := none
+      published := 1
+      publishedPayloads := [a] }
+  let s5 : SlotTable :=
+    { s4 with
+      state := .extracting
+      claimant := some reader
+      taken := 1
+      takenPayloads := [a]
+      discharged := [gen]
+      drainComplete := true
+      safeFree := false }
+  let cClaimed : ComposedOwnership := { cInitial with slot := s1 }
+  let cInit : ComposedOwnership := { cClaimed with slot := s2 }
+  let cMarked : ComposedOwnership := { cInit with slot := s3 }
+  let cReady : ComposedOwnership := { cMarked with slot := s4 }
+  let c : ComposedOwnership := { cReady with slot := s5 }
+  let cB := teardownBegin c
+  let sQ : SlotTable :=
+    { cB.slot with
+      state := .closed
+      marked := false
+      initialized := false
+      closed := true
+      payloadId := none
+      claimant := none
+      drainComplete := true
+      safeFree := true }
+  let cQ : ComposedOwnership := { cB with slot := sQ }
+  have hmem : Credit.mk cid a .slotPublication (some owner) false ∈
+      cInitial.ledger.credits := by
+    simp [cInitial, c0, composedInitial, cid, a]
+  have hbound1 : SlotCreditBound cInitial.ledger s1 :=
+    slot_credit_bound_of_mem hmem rfl (Or.inl rfl) (Or.inr rfl)
+  have hbound2 : SlotCreditBound cClaimed.ledger s2 :=
+    slot_credit_bound_payload_eq (l := cInitial.ledger) hbound1 rfl
+  have hbound3 : SlotCreditBound cInit.ledger s3 :=
+    slot_credit_bound_payload_eq (l := cClaimed.ledger) hbound2 rfl
+  have hbound4 : SlotCreditBound cMarked.ledger s4 :=
+    slot_credit_bound_payload_eq (l := cInit.ledger) hbound3 rfl
+  have hbound5 : SlotCreditBound cReady.ledger s5 :=
+    slot_credit_bound_payload_eq (l := cMarked.ledger) hbound4 rfl
+  have hshell : cInitial.shell.destroyed = false := rfl
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 cInitial :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.slot (.claim writer a)) cInitial cClaimed :=
+    ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound1) (by intro _; exact hshell)
+  have h3 : ComposedStep (.slot (.initPayload writer gen)) cClaimed cInit :=
+    ComposedStep.slot (SlotStep.initPayload (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound2) (by intro _; exact hshell)
+  have h4 : ComposedStep (.slot (.mark writer gen)) cInit cMarked :=
+    ComposedStep.slot (SlotStep.mark (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound3) (by intro _; exact hshell)
+  have h5 : ComposedStep (.slot (.publish writer gen)) cMarked cReady :=
+    ComposedStep.slot (SlotStep.publish (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound4) (by intro _; exact hshell)
+  have h6 : ComposedStep (.slot (.take reader)) cReady c :=
+    ComposedStep.slot (SlotStep.take (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound5) (by intro _; exact hshell)
+  have hr : ComposedReachable c :=
+    ComposedReachable.step (ComposedReachable.step (ComposedReachable.step
+      (ComposedReachable.step (ComposedReachable.step
+        (ComposedReachable.step ComposedReachable.init h1) h2) h3) h4) h5) h6
+  have hDestroy : SlotStep .destroy c.slot cB.slot := SlotStep.destroy c.slot
+  have h7 : ComposedStep (.slot .destroy) c cB :=
+    ComposedStep.slot hDestroy
+      (by intro p hp; exact slot_credit_bound_payload_eq (l := c.ledger) hbound5 (by
+        cases hp; rfl))
+      (by intro _; exact hshell)
+  have hrB : ComposedReachable cB := ComposedReachable.step hr h7
+  have hRel : SlotStep (.releaseStorage reader gen) cB.slot sQ := by
+    refine SlotStep.releaseStorage (by decide) (by decide) (by decide)
+  have h8 : ComposedStep (.slot (.releaseStorage reader gen)) cB cQ :=
+    ComposedStep.slot hRel
+      (by intro p hp; cases hp)
+      (by intro h; rcases h with h | h <;> cases h)
+  have hrQ : ComposedReachable cQ := ComposedReachable.step hrB h8
+  have hQ : TeardownQuiescent cQ := by
+    refine ⟨?_, ?_, rfl⟩
+    · intro h; cases h
+    · intro h; cases h
+  have hFin := composed_teardown_finish_inv hrQ hQ
+  have hSafe : (teardownFinish cQ).slot.safeFree = true := by
+    simp [teardownFinish, ComposedOwnership.teardown, cQ, sQ, cB, teardownBegin, c,
+      cReady, cMarked, cInit, cClaimed, cInitial, c0, composedInitial, s1, s2, s3, s4,
+      s5, slotInitial, SlotTable.destroy]
+  refine ⟨c, cB, cQ, a, cid, writer, reader, gen, owner, hr, rfl, rfl,
+    ?_, ?_, ?_, ?_, ?_, hrB, rfl, hrQ, hQ, hFin, hSafe⟩
+  · simp [teardownBegin, cB, c, cReady, cMarked, cInit, cClaimed, cInitial, c0,
+      composedInitial, s1, s2, s3, s4, s5, slotInitial, SlotTable.destroy]
+  · simp [teardownBegin, cB, c, cReady, cMarked, cInit, cClaimed, cInitial, c0,
+      composedInitial, s1, s2, s3, s4, s5, slotInitial, SlotTable.destroy]
+  · simp [teardownBegin, cB, c, cReady, cMarked, cInit, cClaimed, cInitial, c0,
+      composedInitial, s1, s2, s3, s4, s5, slotInitial, SlotTable.destroy]
+  · rfl
+  · rfl
+
+/-- Direct raw teardown of a reachable claimed slot fails both quiescence and the composed
+invariant: writer relinquishment first is required. -/
+theorem composed_raw_teardown_claimed_breaks_inv :
+    ∃ (c : ComposedOwnership) (a : PayloadId) (cid : CreditId) (writer : WaiterId),
+      ComposedReachable c ∧ c.slot.state = .claimed ∧ c.slot.payloadId = some a ∧
+        ¬ TeardownQuiescent c ∧ ¬ ComposedInv c.teardown := by
+  let a : PayloadId := PayloadId.mk 1
+  let cid : CreditId := CreditId.mk 1
+  let owner : OwnerId := OwnerId.mk 10
+  let writer : WaiterId := WaiterId.mk 0
+  let gen : Generation := Generation.mk 1
+  let c0 := composedInitial
+  let c1s : ComposedOwnership :=
+    { c0 with ledger := { c0.ledger with credits := c0.ledger.credits ++
+        [Credit.mk cid a .slotPublication (some owner) false] } }
+  let s1 : SlotTable :=
+    { slotInitial with
+      state := .claimed
+      payloadId := some a
+      claimant := some writer
+      generation := gen
+      drainComplete := false
+      safeFree := false }
+  let c : ComposedOwnership := { c1s with slot := s1 }
+  have hmem : Credit.mk cid a .slotPublication (some owner) false ∈
+      c.ledger.credits := by
+    simp [c, c1s, c0, composedInitial, cid, a]
+  have hbound : SlotCreditBound c.ledger s1 :=
+    slot_credit_bound_of_mem hmem rfl (Or.inl rfl) (Or.inr rfl)
+  have hshell : c.shell.destroyed = false := rfl
+  have h1 : ComposedStep (.credit (.create cid a .slotPublication owner)) c0 c1s :=
+    ComposedStep.credit (CreditStep.create (by decide) (by decide))
+      (by intro p hp; cases hp) (by intro b hb; cases hb)
+  have h2 : ComposedStep (.slot (.claim writer a)) c1s c :=
+    ComposedStep.slot (SlotStep.claim (by decide) (by decide) (by decide) (by decide))
+      (by intro _ _; exact hbound) (by intro _; exact hshell)
+  have hr : ComposedReachable c :=
+    ComposedReachable.step (ComposedReachable.step ComposedReachable.init h1) h2
+  have hnotQ : ¬ TeardownQuiescent c := by
+    intro q
+    exact q.1 rfl
+  have hnotInv : ¬ ComposedInv c.teardown := by
+    intro hinv
+    have hstate : c.teardown.slot.state = .claimed := by
+      simp [ComposedOwnership.teardown, c, c1s, c0, composedInitial, s1, slotInitial,
+        SlotTable.destroy]
+    have hslive := hinv.claimed_live_shell hstate
+    have hdead : c.teardown.shell.destroyed = true := by
+      unfold ComposedOwnership.teardown
+      by_cases hq : c.shell.refs = 0 ∧ c.shell.pins = 0
+      · simp [hq, destroy_finalize_destroyed]
+      · simp [hq, obj_destroy_destroyed]
+    rw [hdead] at hslive
+    cases hslive
+  exact ⟨c, a, cid, writer, hr, rfl, rfl, hnotQ, hnotInv⟩
+
+theorem unpin_allowed_after_destroy {s : ObjState} {id : PinId}
+    (notFinal : s.finalized = false)
+    (found : ∃ a ∈ s.pinAuthorities, a.id = id) :
+    ∃ t, ObjStep (.unpin id) s t :=
+  ⟨_, ObjStep.unpin notFinal found⟩
+
+/-- A named pin authority acquired before destroy remains returnable by `unpin` after the
+destroy tombstone is set, as long as the shell is not finalized. -/
+theorem pin_return_after_destroy_witness :
+    ∃ (d s : ObjState) (id : PinId) (owner : OwnerId),
+      ObjReachable d ∧ ObjInv d ∧ d.destroyed = true ∧ d.finalized = false ∧ d.pins = 1 ∧
+        ObjStep (.unpin id) d s ∧ s.pins = 0 ∧ s.pinAuthorities = [] ∧
+        s.destroyed = true ∧ s.finalized = false := by
+  let id : PinId := PinId.mk 1
+  let owner : OwnerId := OwnerId.mk 1
+  let s0 := objInitial
+  let s1 : ObjState :=
+    { s0 with pins := s0.pins + 1
+              pinAuthorities := s0.pinAuthorities ++ [{ id := id, owner := owner }] }
+  let d : ObjState := s1.destroy
+  let s : ObjState :=
+    { d with pins := d.pins - 1
+             pinAuthorities := removePinAuthority d.pinAuthorities id }
+  have h1 : ObjReachable s1 :=
+    ObjReachable.step ObjReachable.init
+      (ObjStep.pin (id := id) (owner := owner) (by decide) (by decide) (by decide) (by decide))
+  have h2 : ObjReachable d := ObjReachable.step h1 (ObjStep.destroy s1)
+  have hstep : ObjStep (.unpin id) d s := ObjStep.unpin (id := id) (by decide) (by decide)
+  refine ⟨d, s, id, owner, h2, obj_reachable_inv h2, by decide, by decide, by decide,
+    hstep, by decide, by decide, by decide, by decide⟩
+
+theorem zero_ref_access_refused {s : ObjState} {op : ObjOp}
+    (zero : s.refs = 0) (noPin : s.pins = 0)
+    (access : op = .mark ∨ op = .initPayload ∨ op = .publish) :
+    ∀ t, ¬ ObjStep op s t := by
+  intro t h
+  cases h with
+  | mark _ auth =>
+      rcases access with ha | ha | ha <;> cases ha <;>
+        (rcases auth with hr | hp <;> omega)
+  | initPayload _ auth =>
+      rcases access with ha | ha | ha <;> cases ha <;>
+        (rcases auth with hr | hp <;> omega)
+  | publish _ _ _ _ auth =>
+      rcases access with ha | ha | ha <;> cases ha <;>
+        (rcases auth with hr | hp <;> omega)
+  | pin _ _ _ _ =>
+      rcases access with ha | ha | ha <;> cases ha
+  | unpin _ _ =>
+      rcases access with ha | ha | ha <;> cases ha
+  | retain _ _ _ =>
+      rcases access with ha | ha | ha <;> cases ha
+  | release _ _ =>
+      rcases access with ha | ha | ha <;> cases ha
+  | destroy _ =>
+      rcases access with ha | ha | ha <;> cases ha
+  | finalize _ _ =>
+      rcases access with ha | ha | ha <;> cases ha
+
+/-- Regression witness: a reachable zero-reference, unpinned object refuses mark, payload
+initialization and publication; the object cannot be resurrected without authority. -/
+theorem zero_ref_unpinned_access_refused :
+    ∃ s : ObjState,
+      ObjReachable s ∧ s.refs = 0 ∧ s.pins = 0 ∧
+        ¬ (∃ t, ObjStep .mark s t) ∧
+        ¬ (∃ t, ObjStep .initPayload s t) ∧
+        ¬ (∃ t, ObjStep .publish s t) := by
+  let s0 := objInitial
+  let s1 : ObjState := { s0 with refs := s0.refs - 1 }
+  have h1 : ObjReachable s1 :=
+    ObjReachable.step ObjReachable.init (ObjStep.release (by decide) (by decide))
+  refine ⟨s1, h1, by decide, by decide, ?_, ?_, ?_⟩
+  · rintro ⟨t, h⟩
+    exact zero_ref_access_refused (s := s1) (op := .mark)
+      (by decide) (by decide) (Or.inl rfl) t h
+  · rintro ⟨t, h⟩
+    exact zero_ref_access_refused (s := s1) (op := .initPayload)
+      (by decide) (by decide) (Or.inr (Or.inl rfl)) t h
+  · rintro ⟨t, h⟩
+    exact zero_ref_access_refused (s := s1) (op := .publish)
+      (by decide) (by decide) (Or.inr (Or.inr rfl)) t h
+
+theorem consumed_target_creation_refused
+    (l : CreditLedger) (id : CreditId) (p : PayloadId) (o : OwnerId) :
+    ∀ l', ¬ CreditStep (.create id p .consumed o) l l' := by
+  intro l' h
+  cases h with
+  | create _ notConsumed => exact notConsumed rfl
+
+theorem nonconsumed_target_creation_witness :
+    ∃ l l' : CreditLedger, CreditLedgerReachable l ∧
+      CreditStep (.create (CreditId.mk 1) (PayloadId.mk 1) .storedForPublication
+        (OwnerId.mk 1)) l l' ∧
+      (∃ c ∈ l'.credits, c.id = CreditId.mk 1 ∧ c.consumed = false) := by
+  let l : CreditLedger := creditLedgerInitial
+  let l' : CreditLedger := { l with credits := l.credits ++
+    [{ id := CreditId.mk 1, objectId := PayloadId.mk 1,
+       target := .storedForPublication, owner := some (OwnerId.mk 1), consumed := false }] }
+  have h : CreditStep (.create (CreditId.mk 1) (PayloadId.mk 1) .storedForPublication
+      (OwnerId.mk 1)) l l' :=
+    CreditStep.create (by decide) (by decide)
+  refine ⟨l, l', CreditLedgerReachable.init, h, ?_⟩
+  refine ⟨{ id := CreditId.mk 1, objectId := PayloadId.mk 1,
+            target := .storedForPublication, owner := some (OwnerId.mk 1), consumed := false }, ?_, rfl, rfl⟩
+  simp [l', l, creditLedgerInitial]
 
 /-! ## Waiters, park/unpark, targeted wake and no-lost-wake -/
 
@@ -3351,6 +4588,12 @@ deriving DecidableEq, Repr
 /-- A waiter entry captured in a detached notice batch, with its own disposition and its named
 cleanup owner on strict refusal. Each captured attempt carries its own responsibility; a batch is
 not collapsed to one status. -/
+inductive RetireCause where
+  | closed
+  | cancelled
+  | superseded
+deriving DecidableEq, Repr
+
 structure DetachedWaiter where
   waiterId : WaiterId
   owner : Option OwnerId
@@ -3359,6 +4602,7 @@ structure DetachedWaiter where
   resolution : Option ResolutionOutcome := none
   retired : Bool := false
   cleanupOwner : Option OwnerId := none
+  retireCause : Option RetireCause := none
 deriving DecidableEq, Repr
 
 @[expose] def DetachedWaiter.isOutstanding (dw : DetachedWaiter) : Bool :=
@@ -3484,9 +4728,10 @@ def resolveDetachedEntries (dws : List DetachedWaiter) (outcome : ResolutionOutc
     if dw.resolution.isNone ∧ dw.retired = false then { dw with resolution := some outcome } else dw
 
 /-- Retire every still-outstanding captured entry; delivered entries keep their disposition. -/
-def retireDetachedEntries (dws : List DetachedWaiter) : List DetachedWaiter :=
+def retireDetachedEntries (dws : List DetachedWaiter) (cause : RetireCause := .closed) :
+    List DetachedWaiter :=
   dws.map fun dw =>
-    if dw.resolution.isNone then { dw with retired := true } else dw
+    if dw.resolution.isNone then { dw with retired := true, retireCause := some cause } else dw
 
 /-- Resolve one captured entry by exact `(waiterId, generation)` pair and record its named cleanup
 owner on strict refusal. -/
@@ -3513,10 +4758,11 @@ def WakeProtoState.resolveNoticeEntry (s : WakeProtoState) (nid : NoticeId) (wid
       { n with waiters := resolveDetachedEntry n.waiters wid gen outcome cleanup }
     else n
 
-def WakeProtoState.retireNotice (s : WakeProtoState) (nid : NoticeId) : List WakeNotice :=
+def WakeProtoState.retireNotice (s : WakeProtoState) (nid : NoticeId)
+    (cause : RetireCause := .closed) : List WakeNotice :=
   s.notices.map fun n =>
     if n.noticeId = nid then
-      { n with status := .retired, waiters := retireDetachedEntries n.waiters }
+      { n with status := .retired, waiters := retireDetachedEntries n.waiters cause }
     else n
 
 private theorem resolveNotice_noticeIds (s : WakeProtoState) (nid : NoticeId)
@@ -3528,8 +4774,9 @@ private theorem resolveNotice_noticeIds (s : WakeProtoState) (nid : NoticeId)
   funext n
   by_cases h : n.noticeId = nid <;> simp [h]
 
-private theorem retireNotice_noticeIds (s : WakeProtoState) (nid : NoticeId) :
-    (s.retireNotice nid).map WakeNotice.noticeId = s.notices.map WakeNotice.noticeId := by
+private theorem retireNotice_noticeIds (s : WakeProtoState) (nid : NoticeId)
+    (cause : RetireCause := .closed) :
+    (s.retireNotice nid cause).map WakeNotice.noticeId = s.notices.map WakeNotice.noticeId := by
   unfold WakeProtoState.retireNotice
   rw [List.map_map]
   congr 1
@@ -3683,7 +4930,7 @@ inductive WakeProtoOp where
   | resolve (nid : NoticeId) (outcome : ResolutionOutcome)
   | resolveEntry (nid : NoticeId) (wid : WaiterId) (gen : Generation)
       (outcome : ResolutionOutcome) (cleanup : Option OwnerId)
-  | retire (nid : NoticeId)
+  | retire (nid : NoticeId) (cause : RetireCause)
   | settleWaiter (nid : NoticeId) (wid : WaiterId) (gen : Generation)
   | take (wid : WaiterId) (pid : PayloadId)
   | close
@@ -3705,6 +4952,7 @@ inductive WakeProtoStep : WakeProtoOp → WakeProtoState → WakeProtoState → 
         { s with stoppedOwners := s.stoppedOwners ++ [(owner, cleanup)] }
   | register {s : WakeProtoState} {wid : WaiterId} {owner : Option OwnerId}
       {policy : RoutePolicy}
+      (openPhase : s.closePhase = .open)
       (fresh : wid ∉ s.waiterIds)
       (ownerOk : s.ownerAllowedOptBool owner = true) :
       WakeProtoStep (.register wid owner policy) s
@@ -3713,6 +4961,7 @@ inductive WakeProtoStep : WakeProtoOp → WakeProtoState → WakeProtoState → 
                generation := Generation.mk s.generationCounter }]
                  generationCounter := s.generationCounter + 1 }
   | park {s : WakeProtoState} {wid : WaiterId}
+      (openPhase : s.closePhase = .open)
       (found : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .preparing ∧
         s.ownerAllowedOptBool w.owner = true)
       (notReady : s.ready = false) :
@@ -3724,6 +4973,7 @@ inductive WakeProtoStep : WakeProtoOp → WakeProtoState → WakeProtoState → 
       WakeProtoStep (.cancel wid) s
         { s with waiters := updateWaiterPhase s.waiters wid .cancelled }
   | repark {s : WakeProtoState} {wid : WaiterId}
+      (openPhase : s.closePhase = .open)
       (found : ∃ w ∈ s.waiters, w.id = wid ∧ (w.phase = .taken ∨ w.phase = .done) ∧
         s.ownerAllowedOptBool w.owner = true)
       (notReady : s.ready = false) :
@@ -3772,10 +5022,10 @@ inductive WakeProtoStep : WakeProtoOp → WakeProtoState → WakeProtoState → 
         | _, none => True) :
       WakeProtoStep (.resolveEntry nid wid gen outcome cleanup) s
         { s with notices := s.resolveNoticeEntry nid wid gen outcome cleanup }
-  | retire {s : WakeProtoState} {nid : NoticeId}
+  | retire {s : WakeProtoState} {nid : NoticeId} {cause : RetireCause}
       (found : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.status = .detached) :
-      WakeProtoStep (.retire nid) s
-        { s with notices := s.retireNotice nid }
+      WakeProtoStep (.retire nid cause) s
+        { s with notices := s.retireNotice nid cause }
   | settleWaiter {s : WakeProtoState} {nid : NoticeId} {wid : WaiterId}
       {gen : Generation}
       (captured : ∃ n ∈ s.notices, n.noticeId = nid ∧
@@ -3811,6 +5061,7 @@ inductive WakeProtoStep : WakeProtoOp → WakeProtoState → WakeProtoState → 
       WakeProtoStep .close s { s with closePhase := .closing }
   | settleClose {s : WakeProtoState}
       (closing : s.closePhase = .closing)
+      (notReady : s.ready = false)
       (noDetached : ∀ n ∈ s.notices, n.status ≠ .detached) :
       WakeProtoStep .settleClose s { s with closePhase := .closed }
   | wakeSharedOwnerless {s : WakeProtoState} {wid : WaiterId}
@@ -3846,8 +5097,9 @@ private theorem resolveDetachedEntries_entry_inv (dws : List DetachedWaiter)
     exact hinv dw0 hdw0 hres
 
 private theorem retireDetachedEntries_entry_inv (dws : List DetachedWaiter)
+    (cause : RetireCause := .closed)
     (hinv : ∀ dw ∈ dws, dw.resolution.isSome = true → dw.retired = false) :
-    ∀ dw ∈ retireDetachedEntries dws,
+    ∀ dw ∈ retireDetachedEntries dws cause,
       dw.resolution.isSome = true → dw.retired = false := by
   intro dw hdw hres
   unfold retireDetachedEntries at hdw
@@ -3857,7 +5109,8 @@ private theorem retireDetachedEntries_entry_inv (dws : List DetachedWaiter)
   by_cases h : dw0.resolution.isNone
   · exfalso
     have hr : (if dw0.resolution.isNone then
-        ({ dw0 with retired := true } : DetachedWaiter) else dw0).resolution.isSome = false := by
+        ({ dw0 with retired := true, retireCause := some cause } : DetachedWaiter)
+        else dw0).resolution.isSome = false := by
       simp [h]
     rw [hr] at hres
     cases hres
@@ -3910,10 +5163,10 @@ private theorem wakeProto_step_inv {op : WakeProtoOp} {s t : WakeProtoState}
   cases st with
   | admitOwner _ => exact keep _ rfl rfl
   | stopOwner _ _ _ => exact keep _ rfl rfl
-  | register _ _ => exact keep _ rfl rfl
-  | park _ _ => exact keep _ rfl rfl
+  | register _ _ _ => exact keep _ rfl rfl
+  | park _ _ _ => exact keep _ rfl rfl
   | cancel _ => exact keep _ rfl rfl
-  | repark _ _ => exact keep _ rfl rfl
+  | repark _ _ _ => exact keep _ rfl rfl
   | commitNoParked _ _ _ => exact keep _ rfl rfl
   | commitDetach _ _ _ =>
       refine ⟨?_, ?_, ?_⟩
@@ -3987,9 +5240,9 @@ private theorem wakeProto_step_inv {op : WakeProtoOp} {s t : WakeProtoState}
             (h.entry_resolution_not_retired m hm) dw hdw hres
         · simp only [hid, ite_false] at hdw
           exact h.entry_resolution_not_retired m hm dw hdw hres
-  | @retire s nid found =>
+  | @retire s nid cause found =>
       refine ⟨?_, ?_, ?_⟩
-      · rw [retireNotice_noticeIds]; exact h.notices_nodup
+      · rw [retireNotice_noticeIds s nid cause]; exact h.notices_nodup
       · intro n hn
         unfold WakeProtoState.retireNotice at hn
         simp only [List.mem_map] at hn
@@ -4004,7 +5257,7 @@ private theorem wakeProto_step_inv {op : WakeProtoOp} {s t : WakeProtoState}
         rcases hn with ⟨m, hm, rfl⟩
         by_cases hid : m.noticeId = nid
         · simp only [hid, ite_true] at hdw
-          exact retireDetachedEntries_entry_inv m.waiters
+          exact retireDetachedEntries_entry_inv m.waiters cause
             (h.entry_resolution_not_retired m hm) dw hdw hres
         · simp only [hid, ite_false] at hdw
           exact h.entry_resolution_not_retired m hm dw hdw hres
@@ -4041,7 +5294,7 @@ private theorem wakeProto_step_inv {op : WakeProtoOp} {s t : WakeProtoState}
         | inr hmem =>
             exact h.entry_resolution_not_retired n hmem dw hdw hres
   | closeNoParked _ _ => exact keep _ rfl rfl
-  | settleClose _ _ => exact keep _ rfl rfl
+  | settleClose _ _ _ => exact keep _ rfl rfl
   | wakeSharedOwnerless _ => exact keep _ rfl rfl
   | wakeSharedOwnerRefused _ _ => exact keep _ rfl rfl
 
@@ -4143,7 +5396,7 @@ theorem wake_stopped_owner_park_refused {s : WakeProtoState} {wid : WaiterId}
   intro h
   rcases h with ⟨t, step⟩
   cases step with
-  | park found' notReady =>
+  | park _ found' notReady =>
       rcases found' with ⟨w', hw'mem, hwid', hprep', hallowed⟩
       have hweq : w' = w := unique w' hw'mem hwid'
       have howner : w.owner = some owner := found.2.2.2
@@ -4219,9 +5472,9 @@ theorem wake_proto_strict_ownerless_commit_witness :
                             waiters := detachedParked s2.waiters, status := .detached }],
               nextNoticeId := s2.nextNoticeId + 1 }
   have h1 : WakeProtoStep (.register wid none .strict) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
   have h2 : WakeProtoStep (.park wid) s1 s2 :=
-    WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.park (by decide) (by decide) (by decide)
   have h3 : WakeProtoStep (.commit pid) s2 s3 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have hr : WakeProtoReachable s3 :=
@@ -4279,9 +5532,9 @@ theorem wake_commit_then_strict_refusal_witness :
   have h2 : WakeProtoStep (.admitOwner o9) s1 s2 :=
     WakeProtoStep.admitOwner (by decide)
   have h3 : WakeProtoStep (.register wid (some o7) .strict) s2 s3 :=
-    WakeProtoStep.register (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
   have h4 : WakeProtoStep (.park wid) s3 s4 :=
-    WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.park (by decide) (by decide) (by decide)
   have h5 : WakeProtoStep (.stopOwner o7 o9) s4 s5 :=
     WakeProtoStep.stopOwner (by decide) (by decide) (by decide)
   have h6 : WakeProtoStep (.commit pid) s5 s6 :=
@@ -4351,11 +5604,11 @@ theorem wake_two_waiters_competing_take_witness :
     { s5 with ready := false, waiters := updateWaiterPhase s5.waiters w0 .done,
               taken := s5.taken ++ [(w0, pid)] }
   have h1 : WakeProtoStep (.register w0 none .fallback) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
   have h2 : WakeProtoStep (.register w1 none .fallback) s1 s2 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h3 : WakeProtoStep (.park w0) s2 s3 := WakeProtoStep.park (by decide) (by decide)
-  have h4 : WakeProtoStep (.park w1) s3 s4 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h3 : WakeProtoStep (.park w0) s2 s3 := WakeProtoStep.park (by decide) (by decide) (by decide)
+  have h4 : WakeProtoStep (.park w1) s3 s4 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h5 : WakeProtoStep (.commit pid) s4 s5 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have h6 : WakeProtoStep (.take w0 pid) s5 s6 :=
@@ -4396,7 +5649,7 @@ theorem wake_cancel_after_detach_witness :
     ∃ sCommitted sCancelled sRetired : WakeProtoState,
       WakeProtoReachable sCommitted ∧
         WakeProtoStep (.cancel (WaiterId.mk 0)) sCommitted sCancelled ∧
-        WakeProtoStep (.retire (NoticeId.mk 0)) sCancelled sRetired ∧
+        WakeProtoStep (.retire (NoticeId.mk 0) .closed) sCancelled sRetired ∧
         sCommitted.committed = true ∧ sRetired.committed = true ∧
         sRetired.committedPayload = some (PayloadId.mk 1) ∧
         (∃ n ∈ sRetired.notices, n.noticeId = NoticeId.mk 0 ∧ n.status = .retired) := by
@@ -4419,13 +5672,13 @@ theorem wake_cancel_after_detach_witness :
   let s4 : WakeProtoState := { s3 with waiters := updateWaiterPhase s3.waiters wid .cancelled }
   let s5 : WakeProtoState := { s4 with notices := s4.retireNotice (NoticeId.mk 0) }
   have h1 : WakeProtoStep (.register wid none .fallback) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h3 : WakeProtoStep (.commit pid) s2 s3 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have h4 : WakeProtoStep (.cancel wid) s3 s4 :=
     WakeProtoStep.cancel (by decide)
-  have h5 : WakeProtoStep (.retire (NoticeId.mk 0)) s4 s5 :=
+  have h5 : WakeProtoStep (.retire (NoticeId.mk 0) .closed) s4 s5 :=
     WakeProtoStep.retire (by decide)
   have hr : WakeProtoReachable s3 :=
     WakeProtoReachable.step (WakeProtoReachable.step (WakeProtoReachable.step
@@ -4446,7 +5699,7 @@ theorem wake_close_wakes_all_witness :
           ∃ dw0 ∈ n.waiters, dw0.waiterId = WaiterId.mk 0 ∧
           ∃ dw1 ∈ n.waiters, dw1.waiterId = WaiterId.mk 1) ∧
         (∀ w ∈ sClosing.waiters, w.phase = .taken) ∧
-        WakeProtoStep (.retire (NoticeId.mk 0)) sClosing
+        WakeProtoStep (.retire (NoticeId.mk 0) .closed) sClosing
           { sClosing with notices := sClosing.retireNotice (NoticeId.mk 0) } ∧
         WakeProtoStep .settleClose
           { sClosing with notices := sClosing.retireNotice (NoticeId.mk 0) }
@@ -4472,17 +5725,17 @@ theorem wake_close_wakes_all_witness :
   let s6 : WakeProtoState := { s5 with notices := s5.retireNotice (NoticeId.mk 0) }
   let s7 : WakeProtoState := { s6 with closePhase := .closed }
   have h1 : WakeProtoStep (.register w0 none .fallback) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
   have h2 : WakeProtoStep (.register w1 none .fallback) s1 s2 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h3 : WakeProtoStep (.park w0) s2 s3 := WakeProtoStep.park (by decide) (by decide)
-  have h4 : WakeProtoStep (.park w1) s3 s4 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h3 : WakeProtoStep (.park w0) s2 s3 := WakeProtoStep.park (by decide) (by decide) (by decide)
+  have h4 : WakeProtoStep (.park w1) s3 s4 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h5 : WakeProtoStep .close s4 s5 :=
     WakeProtoStep.closeWithParked (by decide) (by decide)
-  have h6 : WakeProtoStep (.retire (NoticeId.mk 0)) s5 s6 :=
+  have h6 : WakeProtoStep (.retire (NoticeId.mk 0) .closed) s5 s6 :=
     WakeProtoStep.retire (by decide)
   have h7 : WakeProtoStep .settleClose s6 s7 :=
-    WakeProtoStep.settleClose (by decide) (by decide)
+    WakeProtoStep.settleClose (by decide) (by decide) (by decide)
   have hr : WakeProtoReachable s4 :=
     WakeProtoReachable.step (WakeProtoReachable.step (WakeProtoReachable.step
       (WakeProtoReachable.step WakeProtoReachable.init h1) h2) h3) h4
@@ -4552,8 +5805,8 @@ theorem wake_repark_stale_notice_refused_witness :
     { s5 with waiters := updateWaiterRepark s5.waiters wid (Generation.mk s5.generationCounter),
               generationCounter := s5.generationCounter + 1 }
   have h1 : WakeProtoStep (.register wid none .fallback) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h3 : WakeProtoStep (.commit pid) s2 s3 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have hFound4 : ∃ n ∈ s3.notices, n.noticeId = NoticeId.mk 0 ∧ n.status = .detached := by
@@ -4571,7 +5824,7 @@ theorem wake_repark_stale_notice_refused_witness :
   have h5 : WakeProtoStep (.take wid pid) s4 s5 :=
     WakeProtoStep.take (by decide) (by decide) (by decide) (by decide)
   have h6 : WakeProtoStep (.repark wid) s5 s6 :=
-    WakeProtoStep.repark (by decide) (by decide)
+    WakeProtoStep.repark (by decide) (by decide) (by decide)
   have hr : WakeProtoReachable s6 :=
     WakeProtoReachable.step (WakeProtoReachable.step (WakeProtoReachable.step
       (WakeProtoReachable.step (WakeProtoReachable.step
@@ -4657,8 +5910,8 @@ theorem wake_stale_notice_generation_substitution_refused :
               nextNoticeId := s6.nextNoticeId + 1 }
   let s8 : WakeProtoState := { s7 with waiters := updateWaiterPhase s7.waiters wid .done }
   have h1 : WakeProtoStep (.register wid none .fallback) s0 s1 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h2 : WakeProtoStep (.park wid) s1 s2 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h3 : WakeProtoStep (.commit a) s2 s3 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have hFound4 : ∃ n ∈ s3.notices, n.noticeId = NoticeId.mk 0 ∧ n.status = .detached := by
@@ -4676,7 +5929,7 @@ theorem wake_stale_notice_generation_substitution_refused :
   have h5 : WakeProtoStep (.take wid a) s4 s5 :=
     WakeProtoStep.take (by decide) (by decide) (by decide) (by decide)
   have h6 : WakeProtoStep (.repark wid) s5 s6 :=
-    WakeProtoStep.repark (by decide) (by decide)
+    WakeProtoStep.repark (by decide) (by decide) (by decide)
   have h7 : WakeProtoStep (.commit b) s6 s7 :=
     WakeProtoStep.commitDetach (by decide) (by decide) (by decide)
   have hr : WakeProtoReachable s7 :=
@@ -4824,11 +6077,11 @@ theorem wake_mixed_notice_per_entry_resolution_witness :
   have h2 : WakeProtoStep (.admitOwner o8) s1 s2 := WakeProtoStep.admitOwner (by decide)
   have h3 : WakeProtoStep (.admitOwner o9) s2 s3 := WakeProtoStep.admitOwner (by decide)
   have h4 : WakeProtoStep (.register w0 (some o7) .strict) s3 s4 :=
-    WakeProtoStep.register (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
   have h5 : WakeProtoStep (.register w1 (some o8) .strict) s4 s5 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h6 : WakeProtoStep (.park w0) s5 s6 := WakeProtoStep.park (by decide) (by decide)
-  have h7 : WakeProtoStep (.park w1) s6 s7 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h6 : WakeProtoStep (.park w0) s5 s6 := WakeProtoStep.park (by decide) (by decide) (by decide)
+  have h7 : WakeProtoStep (.park w1) s6 s7 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h8 : WakeProtoStep (.stopOwner o7 o9) s7 s8 :=
     WakeProtoStep.stopOwner (by decide) (by decide) (by decide)
   have h9 : WakeProtoStep .close s8 s9 :=
@@ -4968,8 +6221,8 @@ theorem wake_shared_owner_route_refused_witness :
   let s4 : WakeProtoState := { s3 with sharedWakeRefusals := s3.sharedWakeRefusals + 1 }
   have h1 : WakeProtoStep (.admitOwner o7) s0 s1 := WakeProtoStep.admitOwner (by decide)
   have h2 : WakeProtoStep (.register wid (some o7) .fallback) s1 s2 :=
-    WakeProtoStep.register (by decide) (by decide)
-  have h3 : WakeProtoStep (.park wid) s2 s3 := WakeProtoStep.park (by decide) (by decide)
+    WakeProtoStep.register (by decide) (by decide) (by decide)
+  have h3 : WakeProtoStep (.park wid) s2 s3 := WakeProtoStep.park (by decide) (by decide) (by decide)
   have h4 : WakeProtoStep (.wakeShared wid) s3 s4 :=
     WakeProtoStep.wakeSharedOwnerRefused (owner := o7) (by decide) (by decide)
   have hr : WakeProtoReachable s4 :=
@@ -7070,6 +8323,8 @@ structure RingState where
   owner : Option OwnerId := none
   armed : Bool := false
   faulted : Bool := false
+  /-- One identified kick debt owed for the retained payload of an armed notification failure. -/
+  kickDebt : Option PayloadId := none
   faultedPayload : Option PayloadId := none
   retained : List PayloadId := []
   drainable : List PayloadId := []
@@ -7093,6 +8348,8 @@ def RingState.observe (s : RingState) (commit : Option CommitOutcome)
 inductive RingOp where
   /-- Consumer arms its subscription while the ring is empty. -/
   | arm
+  /-- Install the recorded owner route on a fresh open empty ring. -/
+  | setOwner (owner : OwnerId)
   /-- Clear an armed subscription. -/
   | clearArm
   /-- Offer payload `pid` (optionally for a recorded owner) with the notify result that follows a
@@ -7120,19 +8377,22 @@ inductive RingStep : RingOp → RingState → RingState → RingObservation → 
       RingStep .clearArm s { s with armed := false }
         (RingState.observe { s with armed := false } none none)
   | offerFaulted {s : RingState} {pid : PayloadId} {owner : Option OwnerId}
-      {notify : NotifyOutcome} (faulted : s.faulted = true) :
+      {notify : NotifyOutcome} (faulted : s.faulted = true)
+      (ownerOk : s.owner = none ∨ s.owner = owner) :
       RingStep (.offer pid owner notify) s
         { s with refusedPayloads := s.refusedPayloads ++ [pid] }
         (RingState.observe { s with refusedPayloads := s.refusedPayloads ++ [pid] }
           (some (.refusedBeforeCommit .faulted)) none)
   | offerClosed {s : RingState} {pid : PayloadId} {owner : Option OwnerId}
-      {notify : NotifyOutcome} (notFaulted : s.faulted = false) (notOpen : s.phase ≠ .open) :
+      {notify : NotifyOutcome} (notFaulted : s.faulted = false) (notOpen : s.phase ≠ .open)
+      (ownerOk : s.owner = none ∨ s.owner = owner) :
       RingStep (.offer pid owner notify) s
         { s with refusedPayloads := s.refusedPayloads ++ [pid] }
         (RingState.observe { s with refusedPayloads := s.refusedPayloads ++ [pid] }
           (some (.refusedBeforeCommit .closed)) none)
   | offerFull {s : RingState} {pid : PayloadId} {owner : Option OwnerId}
       {notify : NotifyOutcome} (openPhase : s.phase = .open) (notFaulted : s.faulted = false)
+      (ownerOk : s.owner = none ∨ s.owner = owner)
       (full : s.capacity ≤ s.retained.length) :
       RingStep (.offer pid owner notify) s
         { s with refusedPayloads := s.refusedPayloads ++ [pid] }
@@ -7140,7 +8400,6 @@ inductive RingStep : RingOp → RingState → RingState → RingObservation → 
           (some (.refusedBeforeCommit .full)) none)
   | offerWrongOwner {s : RingState} {pid : PayloadId} {owner : Option OwnerId}
       {notify : NotifyOutcome} {expected : OwnerId}
-      (openPhase : s.phase = .open) (notFaulted : s.faulted = false)
       (recorded : s.owner = some expected) (mismatch : owner ≠ some expected) :
       RingStep (.offer pid owner notify) s
         { s with refusedPayloads := s.refusedPayloads ++ [pid] }
@@ -7176,6 +8435,7 @@ inductive RingStep : RingOp → RingState → RingState → RingObservation → 
                  drainable := s.drainable ++ [pid]
                  accepted := s.accepted ++ [pid]
                  armed := false
+                 kickDebt := some pid
                  phase := .closing
                  faulted := true
                  faultedPayload := some pid
@@ -7215,7 +8475,7 @@ inductive RingStep : RingOp → RingState → RingState → RingObservation → 
                    closeCount := s.closeCount + 1 } none (some notify))
   | closeNotifyFailed {s : RingState} {notify : NotifyOutcome}
       (openPhase : s.phase = .open) (notFaulted : s.faulted = false)
-      (kickFail : notify.isFailure = true) :
+      (armed : s.armed = true) (kickFail : notify.isFailure = true) :
       RingStep (.close notify) s
         { s with phase := .closing
                  faulted := true
@@ -7228,24 +8488,35 @@ inductive RingStep : RingOp → RingState → RingState → RingObservation → 
                    armed := false
                    closeCount := s.closeCount + 1
                    closeWakeFailures := s.closeWakeFailures ++ [notify] } none (some notify))
-  | closeRepeat {s : RingState} {notify : NotifyOutcome} (notOpen : s.phase ≠ .open) :
+  | closeRepeat {s : RingState} {notify : NotifyOutcome} (notOpen : s.phase ≠ .open)
+      (noFail : notify.isFailure = false) :
       RingStep (.close notify) s s
         (RingState.observe s none none)
   | wakeBatchOk {s : RingState} {notify : NotifyOutcome}
-      (retained : ∃ pid ∈ s.retained, True) (kickOk : notify.isFailure = false) :
-      RingStep (.wakeBatch notify) s s
-        (RingState.observe s none (some notify))
-  | wakeBatchFailed {s : RingState} {notify : NotifyOutcome}
-      (retained : ∃ pid ∈ s.retained, True) (kickFail : notify.isFailure = true) :
+      (debt : ∃ pid, s.kickDebt = some pid ∧ pid ∈ s.retained)
+      (kickOk : notify.isFailure = false) :
       RingStep (.wakeBatch notify) s
-        { s with phase := .closing
+        { s with kickDebt := none }
+        (RingState.observe { s with kickDebt := none } none (some notify))
+  | wakeBatchFailed {s : RingState} {notify : NotifyOutcome}
+      (debt : ∃ pid, s.kickDebt = some pid ∧ pid ∈ s.retained)
+      (kickFail : notify.isFailure = true) :
+      RingStep (.wakeBatch notify) s
+        { s with kickDebt := none
+                 phase := .closing
                  faulted := true
                  wakeBatchFailures := s.wakeBatchFailures ++ [notify] }
         (RingState.observe
-          { s with phase := .closing
+          { s with kickDebt := none
+                   phase := .closing
                    faulted := true
                    wakeBatchFailures := s.wakeBatchFailures ++ [notify] }
           none (some notify))
+  | setOwner {s : RingState} {owner : OwnerId}
+      (ownerNone : s.owner = none) (openPhase : s.phase = .open)
+      (empty : s.retained = []) (unarmed : s.armed = false) :
+      RingStep (.setOwner owner) s { s with owner := some owner }
+        (RingState.observe { s with owner := some owner } none none)
   | settle {s : RingState} (closing : s.phase = .closing)
       (empty : s.retained = []) (drainableEmpty : s.drainable = []) :
       RingStep .settle s { s with phase := .closed }
@@ -7277,18 +8548,19 @@ theorem ring_precommit_refusal_retains_nothing {op : RingOp} {s t : RingState}
     (refused : obs.commit = some (.refusedBeforeCommit reason)) :
     t.retained = s.retained ∧ t.drainable = s.drainable ∧ t.accepted = s.accepted := by
   cases h with
-  | offerFaulted _ => simp_all [RingState.observe]
-  | offerClosed _ _ => simp_all [RingState.observe]
-  | offerFull _ _ _ => simp_all [RingState.observe]
-  | offerWrongOwner _ _ _ _ => simp_all [RingState.observe]
+  | offerFaulted _ _ => simp_all [RingState.observe]
+  | offerClosed _ _ _ => simp_all [RingState.observe]
+  | offerFull _ _ _ _ => simp_all [RingState.observe]
+  | offerWrongOwner _ _ => simp_all [RingState.observe]
   | offerCommitted _ _ _ _ _ _ => simp_all [RingState.observe]
   | offerCommittedNotifyFailed _ _ _ _ _ _ _ => simp_all [RingState.observe]
   | arm _ _ _ => simp_all [RingState.observe]
+  | setOwner _ _ _ _ => simp_all [RingState.observe]
   | clearArm _ => simp_all [RingState.observe]
   | drain _ _ _ => simp_all [RingState.observe]
   | closeClean _ _ _ => simp_all [RingState.observe]
-  | closeNotifyFailed _ _ _ => simp_all [RingState.observe]
-  | closeRepeat _ => simp_all [RingState.observe]
+  | closeNotifyFailed _ _ _ _ => simp_all [RingState.observe]
+  | closeRepeat _ _ => simp_all [RingState.observe]
   | wakeBatchOk _ _ => simp_all [RingState.observe]
   | wakeBatchFailed _ _ => simp_all [RingState.observe]
   | settle _ _ _ => simp_all [RingState.observe]
@@ -7305,10 +8577,10 @@ theorem ring_commit_notify_failure_retains_once {s t : RingState} {pid : Payload
       t.accepted = s.accepted ++ [pid] ∧ pid ∉ s.accepted ∧ pid ∉ s.retained ∧
       t.notificationFailures = s.notificationFailures ++ [(pid, notify)] := by
   cases h with
-  | offerFaulted _ => simp_all [RingState.observe]
-  | offerClosed _ _ => simp_all [RingState.observe]
-  | offerFull _ _ _ => simp_all [RingState.observe]
-  | offerWrongOwner _ _ _ _ => simp_all [RingState.observe]
+  | offerFaulted _ _ => simp_all [RingState.observe]
+  | offerClosed _ _ _ => simp_all [RingState.observe]
+  | offerFull _ _ _ _ => simp_all [RingState.observe]
+  | offerWrongOwner _ _ => simp_all [RingState.observe]
   | offerCommitted _ _ _ _ fresh kickOk =>
       rw [failed] at kickOk
       cases kickOk
@@ -7318,16 +8590,21 @@ theorem ring_commit_notify_failure_retains_once {s t : RingState} {pid : Payload
 neither retained nor drainable state. -/
 theorem ring_offer_on_faulted_refused {s t : RingState} {pid : PayloadId}
     {owner : Option OwnerId} {notify : NotifyOutcome} {obs : RingObservation}
-    (faulted : s.faulted = true) (h : RingStep (.offer pid owner notify) s t obs) :
+    (faulted : s.faulted = true)
+    (ownerOk : s.owner = none ∨ s.owner = owner)
+    (h : RingStep (.offer pid owner notify) s t obs) :
     obs.commit = some (.refusedBeforeCommit .faulted) ∧
       t.retained = s.retained ∧ t.drainable = s.drainable ∧ t.accepted = s.accepted := by
   cases h with
-  | offerFaulted _ => simp_all [RingState.observe]
-  | offerClosed notFaulted _ => simp_all
-  | offerFull _ notFaulted _ => simp_all
-  | offerWrongOwner _ notFaulted _ _ => simp_all
-  | offerCommitted _ notFaulted _ _ _ _ => simp_all
-  | offerCommittedNotifyFailed _ notFaulted _ _ _ _ _ => simp_all
+  | offerFaulted faulted ownerOk => simp_all [RingState.observe]
+  | offerClosed notFaulted notOpen ownerOk => simp_all [RingState.observe]
+  | offerFull openPhase notFaulted ownerOk full => simp_all [RingState.observe]
+  | offerWrongOwner recorded mismatch =>
+      rcases ownerOk with hnone | hsome
+      · rw [hnone] at recorded; cases recorded
+      · rw [hsome] at recorded; exact absurd recorded mismatch
+  | offerCommitted _ notFaulted _ _ _ _ => simp_all [RingState.observe]
+  | offerCommittedNotifyFailed _ notFaulted _ _ _ _ _ => simp_all [RingState.observe]
 
 /-- Quantified drain law: draining a payload removes it from the drainable set, records it once in
 the drained list and refuses a stale duplicate drain because the head no longer matches. -/
@@ -7355,13 +8632,11 @@ theorem ring_close_notify_failure_preserves_commit {s t : RingState} {notify : N
     t.phase = .closing ∧ t.faulted = true ∧ t.retained = s.retained ∧
       t.drainable = s.drainable ∧ t.accepted = s.accepted := by
   cases h with
-  | closeClean _ _ kickOk =>
-      rw [fail] at kickOk; cases kickOk
-  | closeNotifyFailed _ _ _ => simp_all [RingState.observe]
-  | closeRepeat notOpen =>
-      rw [openPhase] at notOpen
-      exfalso
-      exact notOpen rfl
+  | closeClean _ _ kickOk => rw [fail] at kickOk; cases kickOk
+  | closeNotifyFailed _ _ _ _ => simp_all [RingState.observe]
+  | closeRepeat notOpen noFail =>
+      rw [fail] at noFail
+      cases noFail
 
 /-- Quantified wake-batch failure law: a wake-batch failure after a commit retains the committed
 payload unchanged while marking the ring closing/faulted. -/
@@ -7373,7 +8648,7 @@ theorem ring_wake_batch_failure_preserves_commit {s t : RingState} {notify : Not
   cases h with
   | wakeBatchOk _ kickOk =>
       rw [fail] at kickOk; cases kickOk
-  | wakeBatchFailed _ _ => simp_all [RingState.observe]
+  | wakeBatchFailed debt _ => simp_all [RingState.observe]
 
 /-- Acceptance witness by payload identity: an armed consumer, offer A commits and its first kick
 fails, offer B on the faulted ring is refused pre-publication; A is retained and drainable once,
@@ -7402,6 +8677,7 @@ theorem ring_ab_acceptance_witness :
               drainable := s1.drainable ++ [a]
               accepted := s1.accepted ++ [a]
               armed := false
+              kickDebt := some a
               phase := .closing
               faulted := true
               faultedPayload := some a
@@ -7424,7 +8700,7 @@ theorem ring_ab_acceptance_witness :
   have reachableA : RingReachable s2 :=
     RingReachable.step (RingReachable.step RingReachable.init stepArm) stepOfferA
   have stepOfferB : RingStep (.offer b none .delivered) s2 s3 obsB :=
-    RingStep.offerFaulted (by decide)
+    RingStep.offerFaulted (by decide) (by decide)
   have stepDrain : RingStep (.drain a) s3 s4 obsDrain :=
     RingStep.drain (by decide) (by decide) (by decide)
   have stepSettle : RingStep .settle s4 s5 obsSettle :=
@@ -7511,6 +8787,7 @@ theorem two_wake_failed_histories_distinct :
       drainable := [a]
       accepted := [a]
       armed := false
+      kickDebt := some a
       phase := .closing
       faulted := true
       faultedPayload := some a
@@ -7529,7 +8806,7 @@ theorem two_wake_failed_histories_distinct :
       (by decide) (by decide) (by decide)
   have stepB : RingStep (.offer b none .delivered)
       { sA with phase := .closing, faulted := true, faultedPayload := some a } sB obsB :=
-    RingStep.offerFaulted (by decide)
+    RingStep.offerFaulted (by decide) (by decide)
   refine ⟨a, b, sArmed, sA, sB, obsArmed, obsA, obsB, by decide, stepArm, stepA, ?_,
     ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simpa [sA] using stepB
@@ -7549,17 +8826,17 @@ theorem ring_unarmed_kick_failure_refused :
   intro h
   rcases h with ⟨s, obs, step⟩
   cases step with
-  | offerFaulted faulted =>
+  | offerFaulted faulted ownerOk =>
       have hf : ringInitial.faulted = false := rfl
       rw [hf] at faulted
       cases faulted
-  | offerClosed _ notOpen => exact notOpen rfl
-  | offerFull _ _ full =>
+  | offerClosed _ notOpen ownerOk => exact notOpen rfl
+  | offerFull _ _ ownerOk full =>
       have hc : ringInitial.capacity = 1 := rfl
       have hr : ringInitial.retained = [] := rfl
       rw [hc, hr] at full
       simp at full
-  | offerWrongOwner _ _ recorded _ =>
+  | offerWrongOwner recorded _ =>
       have ho : ringInitial.owner = none := rfl
       rw [ho] at recorded
       cases recorded
@@ -8103,6 +9380,31 @@ deriving DecidableEq, Repr
 
 def channelInitial : ChannelState := {}
 
+/-- Boolean form of whether a captured accepted attempt authorizes a live-owner take: the
+waiter is still in the taken state and a notice holds an accepted captured entry for that exact
+generation whose owner has not been stopped. -/
+@[expose] def ChannelState.runnableAttemptBool (s : ChannelState) (wid : WaiterId) : Bool :=
+  s.waiters.any fun w =>
+    decide (w.id = wid) && decide (w.phase = .taken) &&
+    s.notices.any fun n =>
+      n.captured.any fun dw =>
+        decide (dw.waiterId = wid) && decide (dw.generation = w.generation) &&
+        decide (dw.resolution = some .accepted) &&
+        (match dw.owner with
+         | none => true
+         | some o => !(s.stoppedOwners.map Prod.fst).contains o)
+
+/-- Single authority predicate for a retry/take: a detached entry alone, a strict refusal and a
+stopped cleanup attempt are not authority to run. -/
+def ChannelState.RunnableAttempt (s : ChannelState) (wid : WaiterId) : Prop :=
+  s.runnableAttemptBool wid = true
+
+/-- Owner-route liveness for registration: the optional owner has not been stopped. -/
+@[expose] def ChannelState.ownerLiveBool (s : ChannelState) (owner : Option OwnerId) : Bool :=
+  match owner with
+  | none => true
+  | some o => !(s.stoppedOwners.map Prod.fst).contains o
+
 /-- Captured entries of all currently parked channel receivers. -/
 def capturedOfParkedChannel (ws : List ChannelWaiter) : List DetachedWaiter :=
   ws.filterMap fun w =>
@@ -8125,9 +9427,74 @@ channel's stopped-owner/cleanup records. -/
       decide (dw.policy = .strict) &&
         s.stoppedOwners.any (fun pair => decide (dw.owner = some pair.1))
 
-@[expose] def ChannelState.noticeAllowsBool (s : ChannelState) (n : ChannelNotice)
+
+/-- Whether a captured entry is still outstanding and eligible for a whole-notice outcome. -/
+@[expose] def ChannelState.entryOutstandingAllows (s : ChannelState) (dw : DetachedWaiter)
     (outcome : ResolutionOutcome) : Bool :=
-  n.captured.all (fun dw => s.entryAllowsBool dw outcome)
+  (dw.resolution.isNone && !dw.retired) && s.entryAllowsBool dw outcome
+
+@[expose] def ChannelState.resolveEntryFoundBool (s : ChannelState) (nid : NoticeId)
+    (wid : WaiterId) (gen : Generation) : Bool :=
+  s.notices.any fun n =>
+    decide (n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached) &&
+    n.captured.any fun dw =>
+      decide (dw.waiterId = wid ∧ dw.generation = gen ∧
+        dw.resolution.isNone ∧ dw.retired = false)
+
+@[expose] def ChannelState.resolveEntryAllowedBool (s : ChannelState) (nid : NoticeId)
+    (wid : WaiterId) (gen : Generation) (outcome : ResolutionOutcome) : Bool :=
+  s.notices.any fun n =>
+    decide (n.noticeId = nid ∧ n.kind = .wake) &&
+    n.captured.any fun dw =>
+      decide (dw.waiterId = wid ∧ dw.generation = gen) &&
+      s.entryAllowsBool dw outcome
+
+@[expose] def ChannelState.resolveEntryCleanupBool (s : ChannelState) (nid : NoticeId)
+    (wid : WaiterId) (gen : Generation) (outcome : ResolutionOutcome)
+    (cleanup : Option OwnerId) : Bool :=
+  match outcome, cleanup with
+  | .strictRefused, some c =>
+      s.notices.any fun n =>
+        decide (n.noticeId = nid ∧ n.kind = .wake) &&
+        n.captured.any fun dw =>
+          decide (dw.waiterId = wid ∧ dw.generation = gen) &&
+          (match dw.owner with
+           | none => false
+           | some owner => decide ((owner, c) ∈ s.stoppedOwners))
+  | .strictRefused, none => false
+  | _, some _ => false
+  | _, none => true
+
+@[expose] def ChannelState.wakeParkedBool (s : ChannelState) (wid : WaiterId) : Bool :=
+  s.waiters.any fun w => decide (w.id = wid ∧ (w.phase = .parked ∨ w.phase = .taken))
+
+@[expose] def ChannelState.wakeOwnerAllowedBool (s : ChannelState) (wid : WaiterId) : Bool :=
+  s.waiters.any fun w =>
+    decide (w.id = wid) &&
+    (match w.owner with
+     | none => true
+     | some o => decide (o ∉ s.stoppedOwners.map Prod.fst))
+
+@[expose] def ChannelState.recheckFoundBool (s : ChannelState) (wid : WaiterId)
+    (gen : Generation) : Bool :=
+  s.waiters.any fun w =>
+    decide (w.id = wid ∧ (w.phase = .taken ∨ w.phase = .done) ∧
+      w.generation.val < gen.val ∧ gen.val = s.generationCounter + 1) &&
+    (match w.owner with
+     | none => true
+     | some o => decide (o ∉ s.stoppedOwners.map Prod.fst))
+
+/-- Whether every capture of a wake notice with the given identity is resolved or retired. -/
+def resolveOutstandingChannel (s : ChannelState) (dws : List DetachedWaiter)
+    (outcome : ResolutionOutcome) : List DetachedWaiter :=
+  dws.map fun dw =>
+    if s.entryOutstandingAllows dw outcome then { dw with resolution := some outcome } else dw
+
+@[expose] def ChannelState.retireReadyBool (s : ChannelState) (nid : NoticeId) : Bool :=
+  s.notices.all fun n =>
+    if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+      n.captured.all fun dw => decide (dw.resolution.isSome) || dw.retired
+    else true
 
 private theorem capturedOfParkedChannel_mem {ws : List ChannelWaiter} {w : ChannelWaiter}
     (hmem : w ∈ ws) (hpark : w.phase = .parked) :
@@ -8206,6 +9573,8 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
   | registerReceiver {s : ChannelState} {wid : WaiterId} {owner : Option OwnerId}
       {gen : Generation}
       (openPhase : s.phase = .open)
+      (bufferEmpty : s.buffer = [])
+      (ownerLive : s.ownerLiveBool owner = true)
       (fresh : ∀ w ∈ s.waiters, w.id ≠ wid) :
       ChannelStep (.registerReceiver wid owner gen) s
         { s with waiters := s.waiters ++
@@ -8267,19 +9636,23 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
       (present : ∃ n ∈ s.notices,
         n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached)
       (allowed : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
-        n.status = .detached ∧ s.noticeAllowsBool n outcome = true) :
+        n.status = .detached ∧
+        ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true) :
       ChannelStep (.resolveNotice nid outcome) s
         { s with
           notices := s.notices.map
             (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
-              then { n with status := .delivered outcome, captured := resolveDetachedEntries n.captured outcome }
+              then { n with status := .delivered outcome, captured := resolveOutstandingChannel s n.captured outcome }
               else n)
           refusedOwnerWakes :=
             s.refusedOwnerWakes + (match outcome with | .strictRefused => 1 | _ => 0)
           resolutionRoute := s.resolutionRoute ++
-            (match s.notices.find? (fun n => n.noticeId = nid) with
-             | some n => n.captured.map (fun dw => (dw.owner, outcome))
-             | none => [])
+            s.notices.flatMap (fun n =>
+              if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+                n.captured.filterMap (fun dw =>
+                  if s.entryOutstandingAllows dw outcome then
+                    some (dw.owner, outcome) else none)
+              else [])
           thread :=
             { s.thread with leanCalls := s.thread.leanCalls + 1,
                             wakeResolutions := s.thread.wakeResolutions + 1,
@@ -8323,9 +9696,7 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
       (free : s.thread.holdingNativeLock = false)
       (present : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
         n.status = .detached)
-      (resolved : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
-        n.status = .detached ∧
-        ∀ dw ∈ n.captured, dw.resolution.isSome = true ∨ dw.retired = true) :
+      (resolved : s.retireReadyBool nid = true) :
       ChannelStep (.retireNotice nid) s
         { s with
           notices := s.notices.map
@@ -8397,7 +9768,9 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
             match s.notices.find? (fun n => n.noticeId = nid) with
             | some n =>
                 if w.id ∈ n.captured.map DetachedWaiter.waiterId then
-                  { w with phase := .closed }
+                  if w.phase = .taken ∨ w.phase = .parked then
+                    { w with phase := .closed }
+                  else w
                 else w
             | none => w)
           notices := s.notices.map
@@ -8412,8 +9785,11 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
       (free : s.thread.holdingNativeLock = false)
       (openOrClosing : s.phase = .open ∨ s.phase = .closing)
       (inBuffer : pid ∈ s.buffer)
+      (bufferSingleton : s.buffer.length = 1)
       (takenWaiter : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .taken)
-      (creditPending : s.pendingCredits ≠ []) :
+      (creditPending : s.pendingCredits ≠ [])
+      (creditSingleton : s.pendingCredits.length = 1)
+      (authority : s.RunnableAttempt wid) :
       ChannelStep (.takePayload pid wid) s
         { s with
           buffer := s.buffer.filter (fun p => decide (p ≠ pid))
@@ -8430,10 +9806,884 @@ inductive ChannelStep : ChannelOp → ChannelState → ChannelState → Prop whe
         w.phase ≠ .parked ∧ w.phase ≠ .preparing ∧ w.phase ≠ .taken) :
       ChannelStep .settleClose s { s with phase := .closed, closed := true }
 
+/-- Computable guarded channel transition used for concrete traces and fixtures. Each branch
+mirrors the corresponding `ChannelStep` constructor. -/
+def channelApply? (op : ChannelOp) (s : ChannelState) : Option ChannelState :=
+  match op with
+  | .registerReceiver wid owner gen =>
+      if _ : s.phase = .open ∧ s.buffer = [] ∧ s.ownerLiveBool owner = true ∧
+          (∀ w ∈ s.waiters, w.id ≠ wid) then
+        some { s with waiters := s.waiters ++
+          [{ id := wid, owner := owner, generation := gen, phase := .parked,
+             policy := .strict }] }
+      else none
+  | .stopOwner owner cleanup =>
+      if _ : (owner, cleanup) ∉ s.stoppedOwners then
+        some { s with stoppedOwners := s.stoppedOwners ++ [(owner, cleanup)] }
+      else none
+  | .enterLock =>
+      if _ : s.thread.holdingNativeLock = false then
+        some { s with thread :=
+          { s.thread with holdingNativeLock := true,
+                          effectTrace := s.thread.effectTrace ++ [.nativeLock] } }
+      else none
+  | .exitLock =>
+      if _ : s.thread.holdingNativeLock = true then
+        some { s with thread :=
+          { s.thread with holdingNativeLock := false,
+                          effectTrace := s.thread.effectTrace ++ [.nativeLock] } }
+      else none
+  | .commitSend producer pid credit noticeId target =>
+      if _ : s.phase = .open ∧ s.capacity = 1 ∧ s.buffer.length < s.capacity ∧
+          s.thread.holdingNativeLock = true ∧
+          (∀ n ∈ s.notices, n.noticeId ≠ noticeId) ∧
+          pid ∉ s.committedPayloads ∧
+          (credit ∉ s.pendingCredits ∧ credit ∉ s.consumedCredits) ∧
+          (∃ w ∈ s.waiters, w.phase = .parked) ∧
+          (∃ w ∈ s.waiters, w.id = target ∧ w.phase = .parked) then
+        some { s with
+          buffer := s.buffer ++ [pid]
+          committedPayloads := s.committedPayloads ++ [pid]
+          retainedCount := s.retainedCount + 1
+          pendingCredits := s.pendingCredits ++ [credit]
+          waiters := s.waiters.map
+            (fun w => if w.phase = .parked then { w with phase := .taken } else w)
+          notices := s.notices ++
+            [{ noticeId := noticeId, kind := .wake, payload := some pid,
+               waiterIds := s.parkedWaiterIds,
+               captured := capturedOfParkedChannel s.waiters,
+               status := .detached }] }
+      else none
+  | .commitSendNoParked producer pid credit =>
+      if _ : s.phase = .open ∧ s.capacity = 1 ∧ s.buffer.length < s.capacity ∧
+          s.thread.holdingNativeLock = true ∧
+          pid ∉ s.committedPayloads ∧
+          (credit ∉ s.pendingCredits ∧ credit ∉ s.consumedCredits) ∧
+          (∀ w ∈ s.waiters, w.phase ≠ .parked) then
+        some { s with
+          buffer := s.buffer ++ [pid]
+          committedPayloads := s.committedPayloads ++ [pid]
+          retainedCount := s.retainedCount + 1
+          pendingCredits := s.pendingCredits ++ [credit] }
+      else none
+  | .resolveNotice nid outcome =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached) ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
+            ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true) then
+        some { s with
+          notices := s.notices.map
+            (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
+              then { n with status := .delivered outcome, captured := resolveOutstandingChannel s n.captured outcome }
+              else n)
+          refusedOwnerWakes :=
+            s.refusedOwnerWakes + (match outcome with | .strictRefused => 1 | _ => 0)
+          resolutionRoute := s.resolutionRoute ++
+            s.notices.flatMap (fun n =>
+              if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached then
+                n.captured.filterMap (fun dw =>
+                  if s.entryOutstandingAllows dw outcome then
+                    some (dw.owner, outcome) else none)
+              else [])
+          thread :=
+            { s.thread with leanCalls := s.thread.leanCalls + 1,
+                            wakeResolutions := s.thread.wakeResolutions + 1,
+                            effectTrace := s.thread.effectTrace ++ [.wakeResolve] } }
+      else none
+  | .resolveEntry nid wid gen outcome cleanup =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          s.resolveEntryFoundBool nid wid gen = true ∧
+          s.resolveEntryAllowedBool nid wid gen outcome = true ∧
+          s.resolveEntryCleanupBool nid wid gen outcome cleanup = true then
+        some { s with
+          notices := s.notices.map
+            (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
+              then { n with captured := resolveDetachedEntry n.captured wid gen outcome cleanup }
+              else n)
+          refusedOwnerWakes :=
+            s.refusedOwnerWakes + (match outcome with | .strictRefused => 1 | _ => 0)
+          resolutionRoute := s.resolutionRoute ++
+            (match s.notices.find? (fun n => n.noticeId = nid) with
+             | some n => (n.captured.filterMap fun dw =>
+                 if dw.waiterId = wid ∧ dw.generation = gen then
+                   some (dw.owner, outcome) else none)
+             | none => [])
+          thread :=
+            { s.thread with leanCalls := s.thread.leanCalls + 1,
+                            wakeResolutions := s.thread.wakeResolutions + 1,
+                            effectTrace := s.thread.effectTrace ++ [.wakeResolve] } }
+      else none
+  | .retireNotice nid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached) ∧
+          s.retireReadyBool nid = true then
+        some { s with
+          notices := s.notices.map
+            (fun n => if n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached
+              then { n with status := .retired } else n) }
+      else none
+  | .wakeWaiter wid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          s.wakeParkedBool wid = true ∧ s.wakeOwnerAllowedBool wid = true then
+        some { (s.setWaiterPhase wid .taken) with
+          resolutionRoute := s.resolutionRoute ++
+            (match s.waiters.find? (fun w => w.id = wid) with
+             | some w => [(w.owner, .accepted)]
+             | none => []),
+          thread :=
+            { s.thread with leanCalls := s.thread.leanCalls + 1,
+                            wakeResolutions := s.thread.wakeResolutions + 1,
+                            effectTrace := s.thread.effectTrace ++ [.wakeResolve] } }
+      else none
+  | .cancelWaiter wid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ w ∈ s.waiters,
+            w.id = wid ∧ (w.phase = .parked ∨ w.phase = .preparing ∨ w.phase = .taken)) then
+        some (s.setWaiterPhase wid .cancelled)
+      else none
+  | .recheckAndRepark wid gen =>
+      if _ : s.thread.holdingNativeLock = false ∧ s.phase = .open ∧ s.buffer = [] ∧
+          s.recheckFoundBool wid gen = true then
+        some { s with
+          waiters := s.waiters.map (fun w =>
+            if w.id = wid then { w with phase := .parked, generation := gen } else w)
+          generationCounter := gen.val }
+      else none
+  | .settleWaiter nid wid gen =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧
+            ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+              dw.resolution.isSome = true) ∧
+          (∃ w ∈ s.waiters, w.id = wid ∧ w.generation = gen ∧ w.phase = .taken) then
+        some (s.setWaiterPhase wid .done)
+      else none
+  | .closeChannel nid =>
+      if _ : s.phase = .open ∧ s.thread.holdingNativeLock = false ∧
+          (∀ n ∈ s.notices, n.noticeId ≠ nid) then
+        some { s with
+          phase := .closing
+          waiters := s.waiters.map
+            (fun w => if w.phase = .parked then { w with phase := .taken } else w)
+          notices := s.notices ++
+            [{ noticeId := nid, kind := .close, payload := none,
+               waiterIds := s.parkedWaiterIds,
+               captured := capturedOfParkedChannel s.waiters,
+               status := .detached }] }
+      else none
+  | .deliverCloseNotice nid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .close ∧ n.status = .detached) then
+        some { s with
+          waiters := s.waiters.map (fun w =>
+            match s.notices.find? (fun n => n.noticeId = nid) with
+            | some n =>
+                if w.id ∈ n.captured.map DetachedWaiter.waiterId then
+                  if w.phase = .taken ∨ w.phase = .parked then
+                    { w with phase := .closed }
+                  else w
+                else w
+            | none => w)
+          notices := s.notices.map
+            (fun n => if n.noticeId = nid ∧ n.kind = .close ∧ n.status = .detached
+              then { n with status := .retired, captured := retireDetachedEntries n.captured }
+              else n)
+          thread :=
+            { s.thread with leanCalls := s.thread.leanCalls + 1,
+                            wakeResolutions := s.thread.wakeResolutions + 1,
+                            effectTrace := s.thread.effectTrace ++ [.wakeResolve] } }
+      else none
+  | .takePayload pid wid =>
+      if _ : s.thread.holdingNativeLock = false ∧
+          (s.phase = .open ∨ s.phase = .closing) ∧
+          pid ∈ s.buffer ∧ s.buffer.length = 1 ∧
+          (∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .taken) ∧
+          s.pendingCredits ≠ [] ∧ s.pendingCredits.length = 1 ∧
+          s.runnableAttemptBool wid = true then
+        some { s with
+          buffer := s.buffer.filter (fun p => decide (p ≠ pid))
+          deliveredPayloads := s.deliveredPayloads ++ [(pid, wid)]
+          pendingCredits := []
+          consumedCredits := s.consumedCredits ++ s.pendingCredits
+          waiters := s.waiters.map
+            (fun w => if w.id = wid then { w with phase := .done } else w) }
+      else none
+  | .settleClose =>
+      if _ : s.phase = .closing ∧ s.buffer = [] ∧ s.pendingCredits = [] ∧
+          (∀ n ∈ s.notices, n.status ≠ .detached) ∧
+          (∀ w ∈ s.waiters,
+            w.phase ≠ .parked ∧ w.phase ≠ .preparing ∧ w.phase ≠ .taken) then
+        some { s with phase := .closed, closed := true }
+      else none
+
+theorem channelApply?_sound {op : ChannelOp} {s t : ChannelState}
+    (h : channelApply? op s = some t) : ChannelStep op s t := by
+  cases op with
+  | registerReceiver wid owner gen =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.registerReceiver hg.1 hg.2.1 hg.2.2.1 hg.2.2.2
+      · cases h
+  | stopOwner owner cleanup =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.stopOwner hg
+      · cases h
+  | enterLock =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.enterLock hg
+      · cases h
+  | exitLock =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.exitLock hg
+      · cases h
+  | commitSend producer pid credit noticeId target =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.commitSend hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1 hg.2.2.2.2.1
+          hg.2.2.2.2.2.1 hg.2.2.2.2.2.2.1 hg.2.2.2.2.2.2.2.1 hg.2.2.2.2.2.2.2.2
+      · cases h
+  | commitSendNoParked producer pid credit =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.commitSendNoParked hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
+          hg.2.2.2.2.1 hg.2.2.2.2.2.1 hg.2.2.2.2.2.2
+      · cases h
+  | resolveNotice nid outcome =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        cases outcome with
+        | strictRefused =>
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+        | accepted =>
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+        | fallback =>
+            exact ChannelStep.resolveNotice hg.1 hg.2.1 hg.2.2
+      · cases h
+  | resolveEntry nid wid gen outcome cleanup =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        have hfound := hg.2.1
+        have hallowed := hg.2.2.1
+        have hcleanup := hg.2.2.2
+        simp only [ChannelState.resolveEntryFoundBool, List.any_eq_true, Bool.and_eq_true,
+          decide_eq_true_eq] at hfound
+        simp only [ChannelState.resolveEntryAllowedBool, List.any_eq_true, Bool.and_eq_true,
+          decide_eq_true_eq] at hallowed
+        have hfound' : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
+            n.status = .detached ∧ ∃ dw ∈ n.captured, dw.waiterId = wid ∧
+              dw.generation = gen ∧ dw.resolution.isNone ∧ dw.retired = false := by
+          rcases hfound with ⟨n, hn, hnc, dw, hdw, hd⟩
+          exact ⟨n, hn, hnc.1, hnc.2.1, hnc.2.2, dw, hdw, hd.1, hd.2.1,
+            hd.2.2.1, hd.2.2.2⟩
+        have hallowed' : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
+            ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+              s.entryAllowsBool dw outcome = true := by
+          rcases hallowed with ⟨n, hn, hnc, dw, hdw, hd⟩
+          exact ⟨n, hn, hnc.1, hnc.2, dw, hdw, hd.1.1, hd.1.2, hd.2⟩
+        cases outcome with
+        | strictRefused =>
+            cases cleanup with
+            | none => simp [ChannelState.resolveEntryCleanupBool] at hcleanup
+            | some c =>
+                simp only [ChannelState.resolveEntryCleanupBool, List.any_eq_true,
+                  Bool.and_eq_true, decide_eq_true_eq] at hcleanup
+                rcases hcleanup with ⟨n, hn, hnc, dw, hdw, hd⟩
+                have hclean : ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧
+                    ∃ dw ∈ n.captured, dw.waiterId = wid ∧ dw.generation = gen ∧
+                      ∃ owner, dw.owner = some owner ∧ (owner, c) ∈ s.stoppedOwners := by
+                  refine ⟨n, hn, hnc.1, hnc.2, dw, hdw, hd.1.1, hd.1.2, ?_⟩
+                  have hd2 := hd.2
+                  cases how : dw.owner with
+                  | none => simp [how] at hd2
+                  | some owner =>
+                      refine ⟨owner, rfl, ?_⟩
+                      simp [how, decide_eq_true_eq] at hd2
+                      exact hd2
+                exact ChannelStep.resolveEntry hg.1 hfound' hallowed' hclean
+        | accepted =>
+            cases cleanup with
+            | none => exact ChannelStep.resolveEntry hg.1 hfound' hallowed' trivial
+            | some c => simp [ChannelState.resolveEntryCleanupBool] at hcleanup
+        | fallback =>
+            cases cleanup with
+            | none => exact ChannelStep.resolveEntry hg.1 hfound' hallowed' trivial
+            | some c => simp [ChannelState.resolveEntryCleanupBool] at hcleanup
+      · cases h
+  | retireNotice nid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.retireNotice hg.1 hg.2.1 hg.2.2
+      · cases h
+  | wakeWaiter wid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        have hp := hg.2.1
+        have ho := hg.2.2
+        simp only [ChannelState.wakeParkedBool, List.any_eq_true, decide_eq_true_eq] at hp
+        simp only [ChannelState.wakeOwnerAllowedBool, List.any_eq_true, Bool.and_eq_true,
+          decide_eq_true_eq] at ho
+        apply ChannelStep.wakeWaiter hg.1
+        · exact hp
+        · rcases ho with ⟨w, hw, hwidt, hown⟩
+          refine ⟨w, hw, hwidt, ?_⟩
+          cases hwo : w.owner with
+          | none => simp
+          | some o =>
+              simp [hwo] at hown ⊢
+              exact hown
+      · cases h
+  | cancelWaiter wid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.cancelWaiter hg.1 hg.2
+      · cases h
+  | recheckAndRepark wid gen =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        have hf := hg.2.2.2
+        simp only [ChannelState.recheckFoundBool, List.any_eq_true, Bool.and_eq_true,
+          decide_eq_true_eq] at hf
+        rcases hf with ⟨w, hw, hwc, hown⟩
+        apply ChannelStep.recheckAndRepark hg.1 hg.2.1 hg.2.2.1
+        refine ⟨w, hw, hwc.1, hwc.2.1, hwc.2.2.1, hwc.2.2.2, ?_⟩
+        cases hwo : w.owner with
+        | none => simp
+        | some o =>
+            simp [hwo] at hown ⊢
+            exact hown
+      · cases h
+  | settleWaiter nid wid gen =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.settleWaiter hg.1 hg.2.1 hg.2.2
+      · cases h
+  | closeChannel nid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.closeChannel hg.1 hg.2.1 hg.2.2
+      · cases h
+  | deliverCloseNotice nid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.deliverCloseNotice hg.1 hg.2
+      · cases h
+  | takePayload pid wid =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.takePayload hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1
+          hg.2.2.2.2.1 hg.2.2.2.2.2.1 hg.2.2.2.2.2.2.1 hg.2.2.2.2.2.2.2
+      · cases h
+  | settleClose =>
+      simp only [channelApply?] at h
+      split at h
+      · rename_i hg
+        injection h with ht
+        subst ht
+        exact ChannelStep.settleClose hg.1 hg.2.1 hg.2.2.1 hg.2.2.2.1 hg.2.2.2.2
+      · cases h
+
+theorem channelApply?_complete {op : ChannelOp} {s t : ChannelState}
+    (h : ChannelStep op s t) : channelApply? op s = some t := by
+  cases h with
+  | @registerReceiver s wid owner gen openPhase bufferEmpty ownerLive fresh =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨openPhase, bufferEmpty, ownerLive, fresh⟩] <;> rfl
+  | @stopOwner s owner cleanup fresh =>
+      simp only [channelApply?]
+      rw [dif_pos fresh] <;> rfl
+  | @enterLock s free =>
+      simp only [channelApply?]
+      rw [dif_pos free] <;> rfl
+  | @exitLock s held =>
+      simp only [channelApply?]
+      rw [dif_pos held] <;> rfl
+  | @commitSend s producer pid credit noticeId target openPhase capacityOne space locked
+      freshNotice freshPayload freshCredit hasParked targetParked =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨openPhase, capacityOne, space, locked, freshNotice, freshPayload,
+        freshCredit, hasParked, targetParked⟩] <;> rfl <;> rfl
+  | @commitSendNoParked s producer pid credit openPhase capacityOne space locked freshPayload
+      freshCredit noneParked =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨openPhase, capacityOne, space, locked, freshPayload, freshCredit,
+        noneParked⟩] <;> rfl <;> rfl
+  | @resolveNotice s nid outcome free present allowed =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, present, allowed⟩]
+      cases outcome <;> rfl
+  | @resolveEntry s nid wid gen outcome cleanup free found allowed cleanupOk =>
+      simp only [channelApply?]
+      have hf : s.resolveEntryFoundBool nid wid gen = true := by
+        unfold ChannelState.resolveEntryFoundBool
+        simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        rcases found with ⟨n, hn, hnt, hnk, hns, dw, hdw, hwid, hgen, hnone, hret⟩
+        exact ⟨n, hn, ⟨⟨hnt, hnk, hns⟩, ⟨dw, hdw,
+          by simp [hwid, hgen, hnone, hret]⟩⟩⟩
+      have ha : s.resolveEntryAllowedBool nid wid gen outcome = true := by
+        unfold ChannelState.resolveEntryAllowedBool
+        simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        rcases allowed with ⟨n, hn, hnt, hnk, dw, hdw, hwid, hgen, hall⟩
+        exact ⟨n, hn, ⟨⟨hnt, hnk⟩, ⟨dw, hdw,
+          by simp [hwid, hgen, hall]⟩⟩⟩
+      have hc : s.resolveEntryCleanupBool nid wid gen outcome cleanup = true := by
+        cases outcome with
+        | strictRefused =>
+            cases cleanup with
+            | none => exact absurd cleanupOk (by simp)
+            | some c =>
+                unfold ChannelState.resolveEntryCleanupBool
+                simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+                rcases cleanupOk with ⟨n, hn, hnt, hnk, dw, hdw, hwid, hgen, owner, hown, hstop⟩
+                refine ⟨n, hn, ⟨⟨hnt, hnk⟩, ⟨dw, hdw, ?_⟩⟩⟩
+                have hown' : dw.owner = some owner := hown
+                simp [hwid, hgen, hown', hstop]
+        | accepted =>
+            cases cleanup with
+            | none => rfl
+            | some c => exact False.elim cleanupOk
+        | fallback =>
+            cases cleanup with
+            | none => rfl
+            | some c => exact False.elim cleanupOk
+      rw [dif_pos ⟨free, hf, ha, hc⟩]
+      cases outcome <;> rfl
+  | @retireNotice s nid free present resolved =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, present, resolved⟩] <;> rfl
+  | @wakeWaiter s wid free parked ownerAllowed =>
+      simp only [channelApply?]
+      have hp : s.wakeParkedBool wid = true := by
+        unfold ChannelState.wakeParkedBool
+        rw [List.any_eq_true]
+        rcases parked with ⟨w, hw, hid, hph⟩
+        exact ⟨w, hw, by simp [hid, hph]⟩
+      have ho : s.wakeOwnerAllowedBool wid = true := by
+        unfold ChannelState.wakeOwnerAllowedBool
+        simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        rcases ownerAllowed with ⟨w, hw, hid, hall⟩
+        refine ⟨w, hw, ⟨hid, ?_⟩⟩
+        cases hwown : w.owner with
+        | none => simp
+        | some o =>
+            simp [hwown] at hall ⊢
+            exact hall
+      rw [dif_pos ⟨free, hp, ho⟩] <;> rfl
+  | @cancelWaiter s wid free active =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, active⟩] <;> rfl
+  | @recheckAndRepark s wid gen free openPhase emptyBuffer found =>
+      simp only [channelApply?]
+      have hf : s.recheckFoundBool wid gen = true := by
+        unfold ChannelState.recheckFoundBool
+        simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        rcases found with ⟨w, hw, hid, hph, hgen, hnext, hown⟩
+        refine ⟨w, hw, ⟨⟨hid, hph, hgen, hnext⟩, ?_⟩⟩
+        cases hwown : w.owner with
+        | none => simp
+        | some o =>
+            simp [hwown] at hown ⊢
+            exact hown
+      rw [dif_pos ⟨free, openPhase, emptyBuffer, hf⟩] <;> rfl
+  | @settleWaiter s nid wid gen free captured current =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, captured, current⟩] <;> rfl
+  | @closeChannel s nid openPhase free freshNotice =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨openPhase, free, freshNotice⟩] <;> rfl
+  | @deliverCloseNotice s nid free present =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, present⟩] <;> rfl
+  | @takePayload s pid wid free openOrClosing inBuffer bufferSingleton takenWaiter
+      creditPending creditSingleton authority =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨free, openOrClosing, inBuffer, bufferSingleton, takenWaiter,
+        creditPending, creditSingleton, authority⟩] <;> rfl <;> rfl
+  | @settleClose s closing empty noPendingCredits noDetached noPendingWaiter =>
+      simp only [channelApply?]
+      rw [dif_pos ⟨closing, empty, noPendingCredits, noDetached, noPendingWaiter⟩] <;> rfl
+
 inductive ChannelReachable : ChannelState → Prop where
   | init : ChannelReachable channelInitial
   | step {op : ChannelOp} {s t : ChannelState} :
       ChannelReachable s → ChannelStep op s t → ChannelReachable t
+
+/-- Channel conservation: committed payload identity is unique, pending and consumed credits
+partition committed payloads one-for-one, and the buffer/delivery split accounts for every
+committed payload and retained count. -/
+structure ChannelInv (s : ChannelState) : Prop where
+  committed_nodup : s.committedPayloads.Nodup
+  pending_nodup : s.pendingCredits.Nodup
+  consumed_nodup : s.consumedCredits.Nodup
+  pending_consumed_disjoint : ∀ c ∈ s.pendingCredits, c ∉ s.consumedCredits
+  buffer_delivered_partition :
+    s.committedPayloads.Perm (s.buffer ++ s.deliveredPayloads.map Prod.fst)
+  retained_count_eq : s.retainedCount = s.committedPayloads.length
+  credit_conservation :
+    s.pendingCredits.length + s.consumedCredits.length = s.committedPayloads.length
+
+theorem channelInitial_inv : ChannelInv channelInitial := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+private theorem channel_unchanged_lists_inv {s t : ChannelState} (h : ChannelInv s)
+    (hc : t.committedPayloads = s.committedPayloads)
+    (hp : t.pendingCredits = s.pendingCredits)
+    (hu : t.consumedCredits = s.consumedCredits)
+    (hb : t.buffer = s.buffer)
+    (hd : t.deliveredPayloads = s.deliveredPayloads)
+    (hr : t.retainedCount = s.retainedCount) : ChannelInv t := by
+  have hc' : t.committedPayloads.Nodup := hc ▸ h.committed_nodup
+  have hp' : t.pendingCredits.Nodup := hp ▸ h.pending_nodup
+  have hu' : t.consumedCredits.Nodup := hu ▸ h.consumed_nodup
+  refine ⟨hc', hp', hu', ?_, ?_, ?_, ?_⟩
+  · intro c hcm
+    rw [hp] at hcm
+    rw [hu]
+    exact h.pending_consumed_disjoint c hcm
+  · rw [hc, hb, hd]
+    exact h.buffer_delivered_partition
+  · rw [hr, hc]
+    exact h.retained_count_eq
+  · rw [hp, hu, hc]
+    exact h.credit_conservation
+
+theorem channel_step_inv {op : ChannelOp} {s t : ChannelState}
+    (st : ChannelStep op s t) (hinv : ChannelInv s) : ChannelInv t := by
+  cases st with
+  | registerReceiver _ _ _ _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | stopOwner _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | enterLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | exitLock _ => exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | @commitSend _ _ pid credit _ _ _ _ _ _ _ freshPayload freshCredit _ _ =>
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · have hnd : (s.committedPayloads ++ [pid]).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.committed_nodup, by simp, ?_⟩
+          intro x hx y hy
+          simp at hy
+          subst hy
+          exact fun hxy => freshPayload (hxy ▸ hx)
+        simpa using hnd
+      · have hnd : (s.pendingCredits ++ [credit]).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.pending_nodup, by simp, ?_⟩
+          intro x hx y hy
+          simp at hy
+          subst hy
+          exact fun hxy => freshCredit.1 (hxy ▸ hx)
+        simpa using hnd
+      · simpa using hinv.consumed_nodup
+      · intro c hc
+        simp only [List.mem_append, List.mem_singleton] at hc
+        rcases hc with hc | rfl
+        · exact hinv.pending_consumed_disjoint c hc
+        · exact freshCredit.2
+      · have hperm : (s.committedPayloads ++ [pid]).Perm
+            ((s.buffer ++ [pid]) ++ s.deliveredPayloads.map Prod.fst) := by
+          have h0 := hinv.buffer_delivered_partition
+          have hswap := List.perm_append_comm (l₁ := s.deliveredPayloads.map Prod.fst)
+            (l₂ := [pid])
+          refine List.Perm.trans (h0.append_right [pid]) ?_
+          simpa [List.append_assoc] using
+            List.Perm.append_left s.buffer (by simpa using hswap)
+        simpa [List.append_assoc] using hperm
+      · simpa [List.length_append, hinv.retained_count_eq]
+      · have hc := hinv.credit_conservation
+        simp only [List.length_append, List.length_singleton]
+        omega
+  | @commitSendNoParked _ _ pid credit _ _ _ _ freshPayload freshCredit _ =>
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · have hnd : (s.committedPayloads ++ [pid]).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.committed_nodup, by simp, ?_⟩
+          intro x hx y hy
+          simp at hy
+          subst hy
+          exact fun hxy => freshPayload (hxy ▸ hx)
+        simpa using hnd
+      · have hnd : (s.pendingCredits ++ [credit]).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.pending_nodup, by simp, ?_⟩
+          intro x hx y hy
+          simp at hy
+          subst hy
+          exact fun hxy => freshCredit.1 (hxy ▸ hx)
+        simpa using hnd
+      · simpa using hinv.consumed_nodup
+      · intro c hc
+        simp only [List.mem_append, List.mem_singleton] at hc
+        rcases hc with hc | rfl
+        · exact hinv.pending_consumed_disjoint c hc
+        · exact freshCredit.2
+      · have hperm : (s.committedPayloads ++ [pid]).Perm
+            ((s.buffer ++ [pid]) ++ s.deliveredPayloads.map Prod.fst) := by
+          have h0 := hinv.buffer_delivered_partition
+          have hswap := List.perm_append_comm (l₁ := s.deliveredPayloads.map Prod.fst)
+            (l₂ := [pid])
+          refine List.Perm.trans (h0.append_right [pid]) ?_
+          simpa [List.append_assoc] using
+            List.Perm.append_left s.buffer (by simpa using hswap)
+        simpa [List.append_assoc] using hperm
+      · simpa [List.length_append, hinv.retained_count_eq]
+      · have hc := hinv.credit_conservation
+        simp only [List.length_append, List.length_singleton]
+        omega
+  | resolveNotice _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | resolveEntry _ _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | retireNotice _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | wakeWaiter _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | cancelWaiter _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | recheckAndRepark _ _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | settleWaiter _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | closeChannel _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | deliverCloseNotice _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+  | @takePayload _ pid wid _ _ inBuffer bufferSingleton _ _ creditSingleton _ =>
+      have hbuf : s.buffer = [pid] := by
+        cases hb : s.buffer with
+        | nil => simp [hb] at inBuffer
+        | cons x rest =>
+            cases rest with
+            | nil =>
+                simp [hb] at inBuffer
+                have hx : x = pid := inBuffer.symm
+                simp [hb, hx]
+            | cons y ys => simp [hb] at bufferSingleton
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · simpa using hinv.committed_nodup
+      · simp
+      · have hnd : (s.consumedCredits ++ s.pendingCredits).Nodup := by
+          rw [List.nodup_append]
+          refine ⟨hinv.consumed_nodup, hinv.pending_nodup, ?_⟩
+          intro x hx y hy
+          intro hxy
+          subst hxy
+          exact hinv.pending_consumed_disjoint x hy hx
+        simpa using hnd
+      · simp
+      · have hperm := hinv.buffer_delivered_partition
+        rw [hbuf] at hperm
+        have hstep : s.committedPayloads.Perm
+            (s.deliveredPayloads.map Prod.fst ++ [pid]) := by
+          refine List.Perm.trans hperm ?_
+          exact List.perm_append_comm (l₁ := [pid])
+            (l₂ := s.deliveredPayloads.map Prod.fst)
+        simpa [hbuf] using hstep
+      · simpa using hinv.retained_count_eq
+      · have hlen := hinv.credit_conservation
+        have hp1 : s.pendingCredits.length = 1 := creditSingleton
+        simp only [List.length_append, List.length_nil, hp1]
+        omega
+  | settleClose _ _ _ _ _ =>
+      exact channel_unchanged_lists_inv hinv rfl rfl rfl rfl rfl rfl
+
+theorem channel_reachable_inv {s : ChannelState} (h : ChannelReachable s) : ChannelInv s := by
+  induction h with
+  | init => exact channelInitial_inv
+  | step _ st ih => exact channel_step_inv st ih
+
+theorem channel_generation_settles_once {s t : ChannelState} {nid : NoticeId}
+    {wid : WaiterId} {gen : Generation}
+    (h : ChannelStep (.settleWaiter nid wid gen) s t) :
+    ¬ (∃ u, ChannelStep (.settleWaiter nid wid gen) t u) := by
+  intro hu
+  rcases hu with ⟨u, hnext⟩
+  cases h with
+  | settleWaiter _ _ current =>
+      rcases current with ⟨w, hwm, hwid, hwgen, hwphase⟩
+      cases hnext with
+      | settleWaiter _ _ current' =>
+          rcases current' with ⟨w', hw'm, hw'id, hw'gen, hw'phase'⟩
+          simp only [ChannelState.setWaiterPhase] at hw'm
+          rw [List.mem_map] at hw'm
+          rcases hw'm with ⟨w0, hw0m, rfl⟩
+          by_cases h0 : w0.id = wid
+          · simp [h0] at hw'phase'
+          · simp [h0] at hw'id
+
+theorem channel_close_does_not_discard_pending {s t : ChannelState} {nid : NoticeId}
+    (h : ChannelStep (.closeChannel nid) s t) :
+    t.buffer = s.buffer ∧ t.committedPayloads = s.committedPayloads ∧
+      t.deliveredPayloads = s.deliveredPayloads ∧ t.pendingCredits = s.pendingCredits ∧
+      (s.pendingCredits ≠ [] → t.pendingCredits ≠ []) := by
+  cases h with
+  | closeChannel _ _ _ => exact ⟨rfl, rfl, rfl, rfl, fun h => h⟩
+
+theorem channel_close_notice_preserves_cancelled {s t : ChannelState} {nid : NoticeId}
+    {wid : WaiterId}
+    (h : ChannelStep (.deliverCloseNotice nid) s t)
+    (cancelled : ∃ w ∈ s.waiters, w.id = wid ∧ w.phase = .cancelled) :
+    ∃ w ∈ t.waiters, w.id = wid ∧ w.phase = .cancelled := by
+  rcases cancelled with ⟨w, hwm, hwid, hwphase⟩
+  cases h with
+  | deliverCloseNotice _ _ =>
+      refine ⟨w, ?_, hwid, hwphase⟩
+      rw [List.mem_map]
+      refine ⟨w, hwm, ?_⟩
+      simp only [hwphase]
+      split
+      · rename_i n hn
+        split
+        · simp
+        · simp
+      · simp
+
+theorem channel_register_requires_empty_and_live {s t : ChannelState} {wid : WaiterId}
+    {owner : Option OwnerId} {gen : Generation}
+    (h : ChannelStep (.registerReceiver wid owner gen) s t) :
+    s.phase = .open ∧ s.buffer = [] ∧ s.ownerLiveBool owner = true := by
+  cases h with
+  | registerReceiver openPhase bufferEmpty ownerLive _ =>
+      exact ⟨openPhase, bufferEmpty, ownerLive⟩
+
+theorem channel_commit_then_register_refused {s t : ChannelState} {producer : WaiterId}
+    {pid : PayloadId} {credit : CreditId} {nid : NoticeId} {target : WaiterId}
+    (h : ChannelStep (.commitSendNoParked producer pid credit) s t) :
+    ∀ (wid : WaiterId) (owner : Option OwnerId) (gen : Generation) u,
+      ¬ ChannelStep (.registerReceiver wid owner gen) t u := by
+  intro wid owner gen u hreg
+  cases h with
+  | commitSendNoParked _ _ _ _ _ _ _ =>
+      cases hreg with
+      | registerReceiver _ bufferEmpty _ _ =>
+          simp at bufferEmpty
+
+theorem channel_resolve_notice_records_newly_resolved_once {s t : ChannelState}
+    {nid : NoticeId} {outcome : ResolutionOutcome}
+    (h : ChannelStep (.resolveNotice nid outcome) s t) :
+    ∀ n ∈ s.notices, n.noticeId = nid → n.kind = .wake → n.status = .detached →
+      ∀ dw ∈ n.captured,
+        s.entryOutstandingAllows dw outcome = true →
+          ∃ suffix : List (Option OwnerId × ResolutionOutcome),
+            t.resolutionRoute = s.resolutionRoute ++ suffix ∧
+              (dw.owner, outcome) ∈ suffix := by
+  intro n hn hnt hkind hstat dw hdw hallow
+  cases h with
+  | resolveNotice _ present allowed =>
+      refine ⟨s.notices.flatMap (fun m =>
+        if m.noticeId = nid ∧ m.kind = .wake ∧ m.status = .detached then
+          m.captured.filterMap (fun d =>
+            if s.entryOutstandingAllows d outcome then some (d.owner, outcome) else none)
+        else []), rfl, ?_⟩
+      simp only [List.mem_flatMap, List.mem_filterMap]
+      refine ⟨n, hn, ?_⟩
+      simp only [hnt, hkind, hstat, true_and, and_true, if_true]
+      rw [List.mem_filterMap]
+      exact ⟨dw, hdw, by simp [hallow]⟩
+
+theorem channel_retire_requires_disposition {s t : ChannelState} {nid : NoticeId}
+    (h : ChannelStep (.retireNotice nid) s t) :
+    ∀ n ∈ s.notices, n.noticeId = nid → n.kind = .wake → n.status = .detached →
+      ∀ dw ∈ n.captured, dw.resolution.isSome = true ∨ dw.retired = true := by
+  intro n hn hnt hkind hstat dw hdw
+  cases h with
+  | retireNotice _ present resolved =>
+      have hall := List.all_eq_true.mp resolved n hn
+      simp [hnt, hkind, hstat] at hall
+      exact hall dw hdw
+
+
+theorem channel_take_requires_runnable_attempt {s t : ChannelState} {pid : PayloadId}
+    {wid : WaiterId} (h : ChannelStep (.takePayload pid wid) s t) :
+    s.RunnableAttempt wid := by
+  cases h with
+  | takePayload _ _ _ _ _ _ _ authority => exact authority
+
+/-- A waiter with no captured accepted entry in any notice has no take authority: every
+captured entry for `wid` is resolved to something other than `.accepted`, so
+`RunnableAttempt wid` is false. -/
+theorem channel_refused_entry_not_runnable_attempt {s : ChannelState} {wid : WaiterId}
+    (href : ∀ n ∈ s.notices, ∀ dw ∈ n.captured, dw.waiterId = wid →
+      dw.resolution ≠ some .accepted) :
+    ¬ s.RunnableAttempt wid := by
+  intro hauth
+  unfold ChannelState.RunnableAttempt ChannelState.runnableAttemptBool at hauth
+  rw [List.any_eq_true] at hauth
+  obtain ⟨w, _, hw⟩ := hauth
+  rw [Bool.and_eq_true] at hw
+  obtain ⟨_, hw⟩ := hw
+  rw [List.any_eq_true] at hw
+  obtain ⟨n, hn, nAny⟩ := hw
+  rw [List.any_eq_true] at nAny
+  obtain ⟨dw, hdw, dwCond⟩ := nAny
+  have hdwid : dw.waiterId = wid := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at dwCond
+    simp_all
+  have hdwres : dw.resolution = some .accepted := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at dwCond
+    simp_all
+  exact href n hn dw hdw hdwid hdwres
+
+theorem channel_take_requires_open_or_closing {s t : ChannelState} {pid : PayloadId}
+    {wid : WaiterId} (h : ChannelStep (.takePayload pid wid) s t) :
+    s.phase = .open ∨ s.phase = .closing := by
+  cases h with
+  | takePayload _ openOrClosing _ _ _ _ _ => exact openOrClosing
+
+theorem channel_take_requires_buffer_and_credit {s t : ChannelState} {pid : PayloadId}
+    {wid : WaiterId} (h : ChannelStep (.takePayload pid wid) s t) :
+    pid ∈ s.buffer ∧ s.pendingCredits ≠ [] ∧
+      t.pendingCredits = [] ∧ t.consumedCredits = s.consumedCredits ++ s.pendingCredits := by
+  cases h with
+  | takePayload _ _ inBuffer _ _ creditPending _ =>
+      exact ⟨inBuffer, creditPending, rfl, rfl⟩
 
 /-- A native commit under the held lock detaches its notice without resolving Lean: the wake
 resolution counter and Lean call counter are unchanged on the commit edge, and all parked
@@ -8487,22 +10737,6 @@ theorem channel_refusal_preserves_commit {s t : ChannelState} {nid : NoticeId}
       t.refusedOwnerWakes = s.refusedOwnerWakes + 1 := by
   cases h with
   | resolveNotice _ _ _ => exact ⟨rfl, rfl, rfl, rfl⟩
-
-/-- A take is legal on an open or closing channel, requires a buffered payload and a pending
-credit, and consumes the credit once. -/
-theorem channel_take_requires_open_or_closing {s t : ChannelState} {pid : PayloadId}
-    {wid : WaiterId} (h : ChannelStep (.takePayload pid wid) s t) :
-    s.phase = .open ∨ s.phase = .closing := by
-  cases h with
-  | takePayload _ openOrClosing _ _ _ => exact openOrClosing
-
-theorem channel_take_requires_buffer_and_credit {s t : ChannelState} {pid : PayloadId}
-    {wid : WaiterId} (h : ChannelStep (.takePayload pid wid) s t) :
-    pid ∈ s.buffer ∧ s.pendingCredits ≠ [] ∧
-      t.pendingCredits = [] ∧ t.consumedCredits = s.consumedCredits ++ s.pendingCredits := by
-  cases h with
-  | takePayload _ _ inBuffer _ creditPending =>
-      exact ⟨inBuffer, creditPending, rfl, rfl⟩
 
 /-- Close preserves committed, delivered and pending-credit state; it only closes admission,
 detaches parked receivers in a close notice and marks the phase closing. -/
@@ -8596,13 +10830,13 @@ theorem channel_repark_requires_empty_recheck {s t : ChannelState} {wid : Waiter
 
 /-- A notice resolves its captured entries individually, so a batch with a stopped strict owner
 and a live owner can record distinct outcomes; the whole-notice single outcome is refused. -/
-theorem channel_notice_requires_all_entries_allowed {s t : ChannelState} {nid : NoticeId}
+theorem channel_notice_requires_outstanding_allowed {s t : ChannelState} {nid : NoticeId}
     {outcome : ResolutionOutcome}
     (h : ChannelStep (.resolveNotice nid outcome) s t) :
     ∃ n ∈ s.notices, n.noticeId = nid ∧ n.kind = .wake ∧ n.status = .detached ∧
-      s.noticeAllowsBool n outcome = true := by
+      ∃ dw ∈ n.captured, s.entryOutstandingAllows dw outcome = true := by
   cases h with
-  | resolveNotice _ present allowed => exact allowed
+  | resolveNotice _ _ allowed => exact allowed
 
 /-- Terminal settlement requires no buffered payload or pending credit, no unresolved notice and
 no pending waiter. -/
@@ -8663,26 +10897,209 @@ def channelSliceGoodOps : List ChannelOp :=
     .deliverCloseNotice (NoticeId.mk 11),
     .settleClose ]
 
+/-- The exact waiter-swap mutation: settle gives the accepted result to S while the take is
+attempted by the stopped receiver R. -/
+def channelSliceSwappedOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0)
+      .strictRefused (some (OwnerId.mk 9)),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .retireNotice (NoticeId.mk 10),
+    .settleWaiter (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- A stale notice generation: settle refers to generation 1 while the captured attempt is 0. -/
+def channelSliceStaleNoticeOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0)
+      .strictRefused (some (OwnerId.mk 9)),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .retireNotice (NoticeId.mk 10),
+    .settleWaiter (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 1),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- A resolution before unlock: the first entry resolution occurs while the native lock is
+still held. -/
+def channelSlicePreunlockOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0)
+      .strictRefused (some (OwnerId.mk 9)),
+    .exitLock,
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .retireNotice (NoticeId.mk 10),
+    .settleWaiter (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- A repeated whole-notice resolution after both entries were resolved per entry. -/
+def channelSliceRepeatedBulkOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0)
+      .strictRefused (some (OwnerId.mk 9)),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .resolveNotice (NoticeId.mk 10) .accepted,
+    .settleWaiter (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- Legal alternative: both receivers stay live, the accepted resolution lets R take A. -/
+def channelSliceLiveOwnerOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .stopOwner (OwnerId.mk 99) (OwnerId.mk 100),
+    .resolveNotice (NoticeId.mk 10) .accepted,
+    .cancelWaiter (WaiterId.mk 1),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 0),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+/-- Complete stop-before-commit schedule reaching a clean closed terminal. -/
+def channelSliceStopBeforeCommitOps : List ChannelOp :=
+  [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
+    .registerReceiver (WaiterId.mk 1) (some (OwnerId.mk 8)) (Generation.mk 0),
+    .stopOwner (OwnerId.mk 7) (OwnerId.mk 9),
+    .enterLock,
+    .commitSend (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1)
+      (NoticeId.mk 10) (WaiterId.mk 0),
+    .exitLock,
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0)
+      .strictRefused (some (OwnerId.mk 9)),
+    .resolveEntry (NoticeId.mk 10) (WaiterId.mk 1) (Generation.mk 0)
+      .accepted none,
+    .retireNotice (NoticeId.mk 10),
+    .settleWaiter (NoticeId.mk 10) (WaiterId.mk 0) (Generation.mk 0),
+    .takePayload (PayloadId.mk 1) (WaiterId.mk 1),
+    .recheckAndRepark (WaiterId.mk 1) (Generation.mk 1),
+    .closeChannel (NoticeId.mk 11),
+    .deliverCloseNotice (NoticeId.mk 11),
+    .settleClose ]
+
+def channelRun? (s : ChannelState) : List ChannelOp → Option ChannelState
+  | [] => some s
+  | op :: rest =>
+      match channelApply? op s with
+      | some t => channelRun? t rest
+      | none => none
+
+def channelRunStop (s : ChannelState) : List ChannelOp → ChannelState
+  | [] => s
+  | op :: rest =>
+      match channelApply? op s with
+      | some t => channelRunStop t rest
+      | none => s
+
+theorem channelTrace_run {s : ChannelState} {ops : List ChannelOp} {t : ChannelState}
+    (h : ChannelTrace s ops t) : channelRun? s ops = some t := by
+  induction h with
+  | nil => rfl
+  | cons step rest ih =>
+      simp only [channelRun?, channelApply?_complete step]
+      exact ih
+
+theorem channelRun_sound {s : ChannelState} {ops : List ChannelOp} {t : ChannelState}
+    (h : channelRun? s ops = some t) : ChannelTrace s ops t := by
+  induction ops generalizing s with
+  | nil =>
+      simp only [channelRun?] at h
+      injection h with ht
+      subst ht
+      exact ChannelTrace.nil s
+  | cons op rest ih =>
+      simp only [channelRun?] at h
+      split at h
+      · rename_i t0 hap
+        have hstep := channelApply?_sound hap
+        exact ChannelTrace.cons hstep (ih h)
+      · cases h
+
+theorem channel_run_none_rejects {ops : List ChannelOp}
+    (h : channelRun? channelInitial ops = none) : ¬ ChannelSliceAccepted ops := by
+  rintro ⟨s, tr, _⟩
+  have hr := channelTrace_run tr
+  rw [h] at hr
+  cases hr
+
+def channelSliceGoodTerminal : ChannelState :=
+  (channelRun? channelInitial channelSliceGoodOps).getD channelInitial
+
+def channelSliceSwappedTerminal : ChannelState :=
+  channelRunStop channelInitial channelSliceSwappedOps
+
+def channelSliceLiveTerminal : ChannelState :=
+  (channelRun? channelInitial channelSliceLiveOwnerOps).getD channelInitial
+
+def channelSliceStopBeforeCommitTerminal : ChannelState :=
+  (channelRun? channelInitial channelSliceStopBeforeCommitOps).getD channelInitial
+
 /-- Positive witness: capacity-one channel with two receivers R/S, strict owner O for R, a
 surviving route for S, one payload A with credit c, a stop of O racing commit, per-entry
 resolution, a competing take, guarded re-park and a second detach via close. The trace ends
 closed with all obligations discharged and Lean resolutions only after unlock. -/
 theorem capacity_one_channel_two_receivers_witness :
     ∃ (a : PayloadId) (c : CreditId) (oR oS oC : OwnerId)
-      (wR wS : WaiterId) (nWake nClose : NoticeId) (sTerminal : ChannelState),
-      ChannelReachable sTerminal ∧ ChannelSliceAccepted channelSliceGoodOps ∧
-        sTerminal.phase = .closed ∧ sTerminal.closed = true ∧
-        sTerminal.buffer = [] ∧ sTerminal.committedPayloads = [a] ∧
-        sTerminal.deliveredPayloads = [(a, wS)] ∧ sTerminal.pendingCredits = [] ∧
-        sTerminal.consumedCredits = [c] ∧ sTerminal.retainedCount = 1 ∧
-        sTerminal.stoppedOwners = [(oR, oC)] ∧ sTerminal.refusedOwnerWakes = 1 ∧
-        sTerminal.phaseOf wR = some .done ∧ sTerminal.phaseOf wS = some .closed ∧
-        sTerminal.notices.all (fun n => decide (n.status ≠ .detached)) = true ∧
-        sTerminal.resolutionRoute = [(some oR, .strictRefused), (some oS, .accepted)] ∧
-        sTerminal.thread.holdingNativeLock = false ∧
-        sTerminal.thread.underLockLeanCalls = 0 ∧
-        sTerminal.thread.allocations = 0 ∧
-        sTerminal.thread.wakeResolutions = 3 := by
+      (wR wS : WaiterId) (nWake nClose : NoticeId),
+      ChannelTrace channelInitial channelSliceGoodOps channelSliceGoodTerminal ∧
+        ChannelReachable channelSliceGoodTerminal ∧
+        ChannelSliceAccepted channelSliceGoodOps ∧
+        channelSliceGoodTerminal.phase = .closed ∧ channelSliceGoodTerminal.closed = true ∧
+        channelSliceGoodTerminal.buffer = [] ∧ channelSliceGoodTerminal.committedPayloads = [a] ∧
+        channelSliceGoodTerminal.deliveredPayloads = [(a, wS)] ∧
+        channelSliceGoodTerminal.pendingCredits = [] ∧
+        channelSliceGoodTerminal.consumedCredits = [c] ∧ channelSliceGoodTerminal.retainedCount = 1 ∧
+        channelSliceGoodTerminal.stoppedOwners = [(oR, oC)] ∧ channelSliceGoodTerminal.refusedOwnerWakes = 1 ∧
+        channelSliceGoodTerminal.phaseOf wR = some .done ∧ channelSliceGoodTerminal.phaseOf wS = some .closed ∧
+        channelSliceGoodTerminal.notices.all (fun n => decide (n.status ≠ .detached)) = true ∧
+        channelSliceGoodTerminal.resolutionRoute = [(some oR, .strictRefused), (some oS, .accepted)] ∧
+        channelSliceGoodTerminal.thread.holdingNativeLock = false ∧
+        channelSliceGoodTerminal.thread.underLockLeanCalls = 0 ∧
+        channelSliceGoodTerminal.thread.allocations = 0 ∧
+        channelSliceGoodTerminal.thread.wakeResolutions = 3 := by
   let a : PayloadId := PayloadId.mk 1
   let c : CreditId := CreditId.mk 1
   let oR : OwnerId := OwnerId.mk 7
@@ -8805,9 +11222,9 @@ theorem capacity_one_channel_two_receivers_witness :
                           effectTrace := s13.thread.effectTrace ++ [.wakeResolve] } }
   let s15 : ChannelState := { s14 with phase := .closed, closed := true }
   have h1 : ChannelStep (.registerReceiver wR (some oR) (Generation.mk 0)) s0 s1 :=
-    ChannelStep.registerReceiver (by decide) (by decide)
+    ChannelStep.registerReceiver (by decide) (by decide) (by decide) (by decide)
   have h2 : ChannelStep (.registerReceiver wS (some oS) (Generation.mk 0)) s1 s2 :=
-    ChannelStep.registerReceiver (by decide) (by decide)
+    ChannelStep.registerReceiver (by decide) (by decide) (by decide) (by decide)
   have h3 : ChannelStep .enterLock s2 s3 :=
     ChannelStep.enterLock (by decide)
   have h4 : ChannelStep (.commitSend wP a c nWake wR) s3 s4 :=
@@ -8825,8 +11242,11 @@ theorem capacity_one_channel_two_receivers_witness :
     ChannelStep.retireNotice (by decide) (by decide) (by decide)
   have h10 : ChannelStep (.settleWaiter nWake wR (Generation.mk 0)) s9 s10 :=
     ChannelStep.settleWaiter (by decide) (by decide) (by decide)
+  have hauth : s10.RunnableAttempt wS := by
+    change s10.runnableAttemptBool wS = true
+    decide
   have h11 : ChannelStep (.takePayload a wS) s10 s11 :=
-    ChannelStep.takePayload (by decide) (by decide) (by decide) (by decide) (by decide)
+    ChannelStep.takePayload (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) hauth
   have h13 : ChannelStep (.closeChannel nClose) s12 s13 :=
     ChannelStep.closeChannel (by decide) (by decide) (by decide)
   have h12 : ChannelStep (.recheckAndRepark wS (Generation.mk 1)) s11 s12 := by
@@ -8882,10 +11302,118 @@ theorem capacity_one_channel_two_receivers_witness :
     exact ChannelTrace.cons h15 (ChannelTrace.nil s15)
   have haccepted : ChannelSliceAccepted channelSliceGoodOps := by
     refine ⟨s15, tr, by decide, by decide, by decide, by decide, by decide, by decide⟩
-  refine ⟨a, c, oR, oS, oC, wR, wS, nWake, nClose, s15, hr15, haccepted,
+  have hrun : channelRun? channelInitial channelSliceGoodOps = some s15 := channelTrace_run tr
+  have hgt : s15 = channelSliceGoodTerminal := by
+    unfold channelSliceGoodTerminal
+    rw [hrun]
+    rfl
+  rw [← hgt]
+  refine ⟨a, c, oR, oS, oC, wR, wS, nWake, nClose, tr, hr15, haccepted,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide, by decide, by decide, by decide,
     by decide, by decide, by decide, by decide⟩
+
+theorem channel_good_ops_accepted : ChannelSliceAccepted channelSliceGoodOps := by
+  rcases capacity_one_channel_two_receivers_witness with
+    ⟨_, _, _, _, _, _, _, _, _, _, _, hacc, _⟩
+  exact hacc
+
+theorem channel_slice_swapped_mutant_rejected :
+    ChannelSliceAccepted channelSliceGoodOps ∧
+      ¬ ChannelSliceAccepted channelSliceSwappedOps ∧
+      channelSliceGoodOps.length = 15 ∧ channelSliceSwappedOps.length = 15 := by
+  refine ⟨channel_good_ops_accepted, ?_, by decide, by decide⟩
+  exact channel_run_none_rejects (by decide)
+
+theorem channel_slice_stale_notice_rejected :
+    ¬ ChannelSliceAccepted channelSliceStaleNoticeOps :=
+  channel_run_none_rejects (by decide)
+
+theorem channel_slice_preunlock_rejected :
+    ¬ ChannelSliceAccepted channelSlicePreunlockOps :=
+  channel_run_none_rejects (by decide)
+
+theorem channel_slice_repeated_bulk_rejected :
+    ¬ ChannelSliceAccepted channelSliceRepeatedBulkOps :=
+  channel_run_none_rejects (by decide)
+
+theorem channelTrace_reachable {s : ChannelState} {ops : List ChannelOp} {t : ChannelState}
+    (h : ChannelTrace s ops t) (hs : ChannelReachable s) : ChannelReachable t := by
+  induction h with
+  | nil => exact hs
+  | cons step rest ih => exact ih (ChannelReachable.step hs step)
+
+theorem channel_slice_live_owner_terminal_witness :
+    ∃ (a : PayloadId) (c : CreditId) (oR oS : OwnerId)
+      (wR wS : WaiterId) (nWake : NoticeId) (ops : List ChannelOp) (s : ChannelState),
+      ChannelTrace channelInitial ops s ∧ ChannelSliceAccepted ops ∧
+        s.phase = .closed ∧ s.closed = true ∧ s.buffer = [] ∧
+        s.pendingCredits = [] ∧ s.deliveredPayloads = [(a, wR)] ∧
+        s.consumedCredits = [c] ∧ s.phaseOf wR = some .done ∧ ops.length = 12 := by
+  let a : PayloadId := PayloadId.mk 1
+  let c : CreditId := CreditId.mk 1
+  let oR : OwnerId := OwnerId.mk 7
+  let oS : OwnerId := OwnerId.mk 8
+  let wR : WaiterId := WaiterId.mk 0
+  let wS : WaiterId := WaiterId.mk 1
+  let nWake : NoticeId := NoticeId.mk 10
+  have hrun : channelRun? channelInitial channelSliceLiveOwnerOps =
+      some channelSliceLiveTerminal := by decide
+  have htr : ChannelTrace channelInitial channelSliceLiveOwnerOps channelSliceLiveTerminal :=
+    channelRun_sound hrun
+  have hrch : ChannelReachable channelSliceLiveTerminal :=
+    channelTrace_reachable htr ChannelReachable.init
+  have hacc : ChannelSliceAccepted channelSliceLiveOwnerOps :=
+    ⟨channelSliceLiveTerminal, htr, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  exact ⟨a, c, oR, oS, wR, wS, nWake, channelSliceLiveOwnerOps, channelSliceLiveTerminal,
+    htr, hacc, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+theorem capacity_one_channel_stop_before_commit_complete :
+    ∃ (a : PayloadId) (c : CreditId) (oR oS oC : OwnerId)
+      (wR wS : WaiterId) (nWake nClose : NoticeId) (ops : List ChannelOp)
+      (s : ChannelState),
+      ChannelTrace channelInitial ops s ∧ ChannelSliceAccepted ops ∧
+        s.phase = .closed ∧ s.closed = true ∧ s.buffer = [] ∧
+        s.pendingCredits = [] ∧ s.committedPayloads = [a] ∧
+        s.consumedCredits = [c] ∧
+        (∀ n ∈ s.notices, n.status ≠ .detached) ∧
+        s.stoppedOwners = [(oR, oC)] := by
+  let a : PayloadId := PayloadId.mk 1
+  let c : CreditId := CreditId.mk 1
+  let oR : OwnerId := OwnerId.mk 7
+  let oS : OwnerId := OwnerId.mk 8
+  let oC : OwnerId := OwnerId.mk 9
+  let wR : WaiterId := WaiterId.mk 0
+  let wS : WaiterId := WaiterId.mk 1
+  let nWake : NoticeId := NoticeId.mk 10
+  let nClose : NoticeId := NoticeId.mk 11
+  have hrun : channelRun? channelInitial channelSliceStopBeforeCommitOps =
+      some channelSliceStopBeforeCommitTerminal := by decide
+  have htr : ChannelTrace channelInitial channelSliceStopBeforeCommitOps
+      channelSliceStopBeforeCommitTerminal := channelRun_sound hrun
+  have hacc : ChannelSliceAccepted channelSliceStopBeforeCommitOps :=
+    ⟨channelSliceStopBeforeCommitTerminal, htr, by decide, by decide, by decide,
+      by decide, by decide, by decide⟩
+  exact ⟨a, c, oR, oS, oC, wR, wS, nWake, nClose,
+    channelSliceStopBeforeCommitOps, channelSliceStopBeforeCommitTerminal,
+    htr, hacc, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide⟩
+
+theorem channel_slice_swapped_terminal_state :
+    channelSliceSwappedTerminal.phase = .open ∧
+      channelSliceSwappedTerminal.buffer = [PayloadId.mk 1] ∧
+      channelSliceSwappedTerminal.pendingCredits = [CreditId.mk 1] ∧
+      channelSliceSwappedTerminal.deliveredPayloads = [] := by
+  decide
+
+theorem channel_good_trace_credit_prefix :
+    ChannelInv channelSliceGoodTerminal ∧
+      channelSliceGoodTerminal.pendingCredits = [] ∧
+      channelSliceGoodTerminal.consumedCredits = [CreditId.mk 1] ∧
+      channelSliceGoodTerminal.deliveredPayloads = [(PayloadId.mk 1, WaiterId.mk 1)] := by
+  rcases capacity_one_channel_two_receivers_witness with
+    ⟨_, _, _, _, _, _, _, _, _, _, hreach, rest⟩
+  exact ⟨channel_reachable_inv hreach, by decide, by decide, by decide⟩
 
 /-- Racing alternative: stop owner O before commit/resolution still reaches the same clean
 terminal state; no waiter priority is assumed. -/
@@ -8942,9 +11470,9 @@ theorem capacity_one_channel_stop_before_commit_witness :
         { s5.thread with holdingNativeLock := false,
                          effectTrace := s5.thread.effectTrace ++ [.nativeLock] } }
   have h1 : ChannelStep (.registerReceiver wR (some oR) (Generation.mk 0)) s0 s1 :=
-    ChannelStep.registerReceiver (by decide) (by decide)
+    ChannelStep.registerReceiver (by decide) (by decide) (by decide) (by decide)
   have h2 : ChannelStep (.registerReceiver wS (some oS) (Generation.mk 0)) s1 s2 :=
-    ChannelStep.registerReceiver (by decide) (by decide)
+    ChannelStep.registerReceiver (by decide) (by decide) (by decide) (by decide)
   have h3 : ChannelStep (.stopOwner oR oC) s2 s3 :=
     ChannelStep.stopOwner (by decide)
   have h4 : ChannelStep .enterLock s3 s4 :=
@@ -9285,7 +11813,7 @@ inductive SeamEvent where
   | handleClosed (hid : HandleId) (gen : Generation)
   | timerArmed (tid : TimerId) (gen : Generation) (tok : TokenId) (due : Nat)
   | timerFired (tid : TimerId) (gen : Generation)
-  | timerCancelled (tid : TimerId) (gen : Generation)
+  | timerCancelled (tid : TimerId) (gen : Generation) (tok : TokenId)
   | loopWakeQueued
   | loopWakeDrained
   | bufferReleased (key : RequestKey)
@@ -9430,11 +11958,13 @@ inductive IoSeamStep : SeamEvent → IoSeamState → IoSeamState → Prop where
         { s with timers := s.timers.map (fun t =>
             if t.id = tid ∧ t.generation = gen ∧ t.fired = false
               then { t with armed := false, fired := true } else t) }
-  | cancelTimer {s : IoSeamState} {tid : TimerId} {gen : Generation}
-      (armed : ∃ t ∈ s.timers, t.id = tid ∧ t.generation = gen ∧ t.armed = true) :
-      IoSeamStep (.timerCancelled tid gen) s
+  | cancelTimer {s : IoSeamState} {tid : TimerId} {gen : Generation} {tok : TokenId}
+      (armed : ∃ t ∈ s.timers, t.id = tid ∧ t.generation = gen ∧ t.tokenId = tok ∧
+        t.armed = true) :
+      IoSeamStep (.timerCancelled tid gen tok) s
         { s with timers := s.timers.map (fun t =>
-            if t.id = tid ∧ t.generation = gen then { t with armed := false } else t) }
+            if t.id = tid ∧ t.generation = gen ∧ t.tokenId = tok then
+              { t with armed := false } else t) }
   | wakeCrossThread (s : IoSeamState) :
       IoSeamStep .loopWakeQueued s
         { s with loopWakePending := true,
@@ -10318,6 +12848,26 @@ theorem capabilityRegister_complete (c : CapabilityKind) : c ∈ capabilityRegis
 names only capabilities and the abstract carrier types below, with no adapter type. Every
 operation returns an abstract state transition or immediate refusal over the identity-keyed seam
 state; `clockNow` reads the explicit clock state; no operation returns final-looking data. -/
+structure TimerKey where
+  timerId : TimerId
+  generation : Generation
+  tokenId : TokenId
+deriving DecidableEq, Repr
+
+/-- State-aware refusal cause validity: backpressure is never legal for timers or the clock,
+and closed/would-block causes are limited to open-capable I/O methods. -/
+@[expose] def RefusalCauseValid (method : CapabilityKind) (r : RefusalClass) : Bool :=
+  match method, r with
+  | .clockNow, _ => false
+  | .timerArm, .backpressure | .timerArm, .wouldBlock => false
+  | .timerCancel, .backpressure | .timerCancel, .wouldBlock => false
+  | .wakeCrossThread, .wouldBlock => false
+  | _, .backpressure =>
+      method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept
+  | _, .wouldBlock =>
+      method = .streamRead ∨ method = .streamWrite ∨ method = .listenerAccept
+  | _, .closed | _, .invalid | _, .busy | _, .attemptFailed | _, .unrecoverable => true
+
 structure CapabilitySeam
     (Loop Handle Token Listener Stream Bytes : Type) where
   /-- Register readiness interest for a handle; a token-keyed accepted submission or refusal. -/
@@ -10331,7 +12881,7 @@ structure CapabilitySeam
   /-- Arm a timer for a token; a duration is in abstract clock units. -/
   timerArm : Loop → IoSeamState → Nat → TimerId → TokenId → SeamOutcome
   /-- Cancel an armed timer. -/
-  timerCancel : Loop → IoSeamState → TimerId → SeamOutcome
+  timerCancel : Loop → IoSeamState → TimerKey → SeamOutcome
   /-- Read the explicit clock state; it is monotone only by clock events, not a scheduler. -/
   clockNow : Loop → IoSeamState → Nat
   /-- Wake the loop from another thread; coalesced in one loop-wake bit. -/
@@ -10374,6 +12924,8 @@ structure OutcomeAgrees (before : IoSeamState) (o : SeamOutcome)
   admitted_event : o.admitted = true -> acceptEvent o.event
   refusal_legal : o.admitted = false ->
     ∃ r : RefusalClass, o.event = .refused r ∧ legalRefusalFor method r = true
+  refusal_cause_valid : o.admitted = false ->
+    ∃ r : RefusalClass, o.event = .refused r ∧ RefusalCauseValid method r = true
 
 /-- Law restricting a lawful capability seam: every capability outcome is either an immediate
 refusal leaving state unchanged with a legal refusal reason or an identity-keyed transition whose
@@ -10384,7 +12936,9 @@ accepted input so an always-refusing record is not a lawful seam. -/
 structure CapabilityLaw {Loop Handle Token Listener Stream Bytes : Type}
     (seam : CapabilitySeam Loop Handle Token Listener Stream Bytes)
     (loop : Loop) (handle : Handle) (token : Token) (listener : Listener)
-    (stream : Stream) (bytes : Bytes) : Prop where
+    (stream : Stream) (bytes : Bytes)
+    (handleOf : Handle → HandleId) (listenerOf : Listener → HandleId)
+    (streamOf : Stream → HandleId) (bytesLength : Bytes → Nat) : Prop where
   clock_determined : ∀ st, seam.clockNow loop st = st.clock
   readinessRegister_valid : ∀ st h key,
     (seam.readinessRegister loop st h key).WellFormed st
@@ -10396,8 +12950,8 @@ structure CapabilityLaw {Loop Handle Token Listener Stream Bytes : Type}
     (seam.closeHandle loop st h hid).WellFormed st
   timerArm_valid : ∀ st dur tid tok,
     (seam.timerArm loop st dur tid tok).WellFormed st
-  timerCancel_valid : ∀ st tid,
-    (seam.timerCancel loop st tid).WellFormed st
+  timerCancel_valid : ∀ st key,
+    (seam.timerCancel loop st key).WellFormed st
   wakeCrossThread_valid : ∀ st tok,
     (seam.wakeCrossThread loop st tok).WellFormed st
   listenerBind_valid : ∀ st l hid,
@@ -10440,21 +12994,72 @@ structure CapabilityLaw {Loop Handle Token Listener Stream Bytes : Type}
   readinessRegister_agrees : ∀ st h key,
     OutcomeAgrees st (seam.readinessRegister loop st h key) .readinessRegister
       (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId)
+  listenerAccept_agrees : ∀ st l hid key,
+    OutcomeAgrees st (seam.listenerAccept loop st l hid key) .listenerAccept
+      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
+        key.handleId = listenerOf l)
+  streamConnect_agrees : ∀ st str hid key,
+    OutcomeAgrees st (seam.streamConnect loop st str hid key) .streamConnect
+      (fun ev => ∃ bound, ev = .submittedTyped key .streamConnect bound ∧
+        key.handleId = streamOf str)
+  streamRead_agrees : ∀ st str hid bound key,
+    OutcomeAgrees st (seam.streamRead loop st str hid bound key) .streamRead
+      (fun ev => (ev = .submitted key bound ∨
+        ev = .submittedTyped key .streamRead bound) ∧ key.handleId = streamOf str)
+  streamWrite_agrees : ∀ st str hid bytes bound key,
+    OutcomeAgrees st (seam.streamWrite loop st str hid bytes bound key) .streamWrite
+      (fun ev => ev = .submittedTyped key (.streamWrite (bytesLength bytes)) bound ∧
+        key.handleId = streamOf str)
   readinessCancel_agrees : ∀ st h key,
     OutcomeAgrees st (seam.readinessCancel loop st h key) .readinessCancel
       (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId)
-  listenerAccept_agrees : ∀ st l hid key,
-    OutcomeAgrees st (seam.listenerAccept loop st l hid key) .listenerAccept
-      (fun ev => ∃ bound, ev = .submitted key bound)
-  streamConnect_agrees : ∀ st str hid key,
-    OutcomeAgrees st (seam.streamConnect loop st str hid key) .streamConnect
-      (fun ev => ∃ bound, ev = .submitted key bound)
-  streamRead_agrees : ∀ st str hid bound key,
-    OutcomeAgrees st (seam.streamRead loop st str hid bound key) .streamRead
-      (fun ev => ev = .submitted key bound)
-  streamWrite_agrees : ∀ st str hid bytes bound key,
-    OutcomeAgrees st (seam.streamWrite loop st str hid bytes bound key) .streamWrite
-      (fun ev => ev = .submitted key bound)
+  cancel_agrees : ∀ st tok key,
+    OutcomeAgrees st (seam.cancel loop st tok key) .cancel
+      (fun ev => ev = .cancelRequested key ∨ ev = .cancelWon key)
+  closeHandle_agrees : ∀ st h hid,
+    OutcomeAgrees st (seam.closeHandle loop st h hid) .closeHandle
+      (fun ev => (∃ gen, ev = .handleClosing hid gen) ∨ (∃ gen, ev = .handleClosed hid gen))
+  timerArm_agrees : ∀ st dur tid tok,
+    OutcomeAgrees st (seam.timerArm loop st dur tid tok) .timerArm
+      (fun ev => ∃ gen due, ev = .timerArmed tid gen tok due)
+  timerCancel_agrees : ∀ st key,
+    OutcomeAgrees st (seam.timerCancel loop st key) .timerCancel
+      (fun ev => ev = .timerCancelled key.timerId key.generation key.tokenId)
+  wakeCrossThread_agrees : ∀ st tok,
+    OutcomeAgrees st (seam.wakeCrossThread loop st tok) .wakeCrossThread
+      (fun ev => ev = .loopWakeQueued)
+  listenerBind_agrees : ∀ st l hid,
+    OutcomeAgrees st (seam.listenerBind loop st l hid) .listenerBind
+      (fun ev => ∃ gen, ev = .handleRegistered hid gen)
+  streamClose_agrees : ∀ st str hid,
+    OutcomeAgrees st (seam.streamClose loop st str hid) .streamClose
+      (fun ev => ∃ gen, ev = .handleClosed hid gen)
+  refusal_cause_legal : ∀ (st : IoSeamState) (method : CapabilityKind)
+      (o : SeamOutcome) (r : RefusalClass) (acceptEvent : SeamEvent → Prop),
+    OutcomeAgrees st o method acceptEvent →
+      o.event = .refused r → RefusalCauseValid method r = true
+
+/-- An agreeing outcome that carries a refusal must have a valid refusal cause for its method. -/
+private theorem refusalCauseValid_of_outcomeAgrees {st : IoSeamState}
+    {method : CapabilityKind} {o : SeamOutcome} {r : RefusalClass}
+    {acceptEvent : SeamEvent → Prop}
+    (h : OutcomeAgrees st o method acceptEvent) (hev : o.event = .refused r) :
+    RefusalCauseValid method r = true := by
+  cases hadm : o.admitted with
+  | false =>
+      rcases h.refusal_cause_valid hadm with ⟨r', hr', hv⟩
+      rw [hev] at hr'
+      injection hr' with heq
+      subst heq
+      exact hv
+  | true =>
+      have hwf := h.wellFormed
+      unfold SeamOutcome.WellFormed at hwf
+      rcases hwf with ⟨hf, _⟩ | ⟨_, step⟩
+      · rw [hadm] at hf
+        cases hf
+      · rw [hev] at step
+        cases step
 
 /-- A lawful seam's clock is exactly the explicit state clock: identical state and loop input
 yield the same reading, and movement is through clock events only. -/
@@ -10462,7 +13067,10 @@ theorem capability_clock_determined {Loop Handle Token Listener Stream Bytes : T
     {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
     {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
     {stream : Stream} {bytes : Bytes}
-    (law : CapabilityLaw seam loop handle token listener stream bytes) (st : IoSeamState) :
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    (law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf bytesLength) (st : IoSeamState) :
     seam.clockNow loop st = st.clock :=
   law.clock_determined st
 
@@ -10492,15 +13100,20 @@ def unrelatedReadinessAdapter : CapabilitySeam Unit Unit Unit Unit Unit Unit whe
   streamClose := fun _ st _ _ => unrelatedRefusal st
 
 theorem capability_unrelated_readiness_adapter_rejected :
-    ¬ CapabilityLaw unrelatedReadinessAdapter () () () () () () := by
+    ¬ CapabilityLaw unrelatedReadinessAdapter () () () () () ()
+      (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
+      (fun _ => HandleId.mk 0) (fun _ => 0) := by
   intro law
   have h := law.streamRead_agrees ioSeamInitial () (HandleId.mk 0) 4
     { handleId := HandleId.mk 0, generation := Generation.mk 0,
       requestId := RequestId.mk 0, tokenId := TokenId.mk 0 }
-  rcases h with ⟨_, hadmit, _⟩
+  rcases h with ⟨_, hadmit, _, _⟩
   have heq := hadmit rfl
   dsimp [unrelatedReadinessAdapter] at heq
-  cases heq
+  rcases heq with ⟨h1, _⟩
+  rcases h1 with hsub | htyped
+  · cases hsub
+  · cases htyped
 
 structure IoHandleState where
   phase : IoPhase := .open
@@ -11366,10 +13979,2042 @@ theorem io_closed_generation_pending_negative :
   exact io_closed_handle_no_pending hr hhmem hclosed
     ⟨e, he, hk.trans hidEq.symm, hp⟩
 
+theorem resource_permanent_failure_no_success_same_generation
+    (s : ResourceState) (hclosed : s.closed = false) (hfail : s.failed = true)
+    (validInput : Bool) (n : Nat) :
+    (s.repeatOffers validInput n).failed = true ∧
+      (s.repeatOffers validInput n).closed = false ∧
+      (s.repeatOffers validInput n).generation = s.generation ∧
+      (s.repeatTakes n).failed = true ∧
+      (s.repeatTakes n).closed = false ∧
+      (s.repeatTakes n).generation = s.generation ∧
+      ((s.repeatOffers validInput n).offer validInput).2 = .refused .unrecoverable ∧
+      (s.repeatTakes n).take.2 = .refused .unrecoverable := by
+  induction n with
+  | zero =>
+      refine ⟨hfail, hclosed, rfl, hfail, hclosed, rfl, ?_, ?_⟩ <;>
+        simp [ResourceState.repeatOffers, ResourceState.repeatTakes,
+          ResourceState.offer, ResourceState.take, hclosed, hfail]
+  | succ n ih =>
+      have hof : ResourceState.repeatOffers s validInput (n + 1) =
+          ResourceState.repeatOffers s validInput n := by
+        simp [ResourceState.repeatOffers, ResourceState.offer, ih.1, ih.2.1]
+      have htk : ResourceState.repeatTakes s (n + 1) = ResourceState.repeatTakes s n := by
+        simp [ResourceState.repeatTakes, ResourceState.take, ih.2.2.2.1, ih.2.2.2.2.1]
+      rw [hof, htk]
+      refine ⟨ih.1, ih.2.1, ih.2.2.1, ih.2.2.2.1, ih.2.2.2.2.1, ih.2.2.2.2.2.1,
+        ih.2.2.2.2.2.2.1, ih.2.2.2.2.2.2.2⟩
+
+def ioSampleHandle : HandleId := HandleId.mk 1
+def ioSampleGen : Generation := Generation.mk 0
+def ioSampleTok : TokenId := TokenId.mk 0
+def ioKey1 : RequestKey :=
+  { handleId := ioSampleHandle, generation := ioSampleGen,
+    requestId := RequestId.mk 1, tokenId := ioSampleTok }
+def ioKey2 : RequestKey :=
+  { handleId := ioSampleHandle, generation := ioSampleGen,
+    requestId := RequestId.mk 2, tokenId := TokenId.mk 1 }
+
+def ioS1 : IoSeamState :=
+  { ioSeamInitial with handles :=
+      [{ id := ioSampleHandle, generation := ioSampleGen, phase := .open,
+         isListener := false, isStream := false, bound := false }] }
+def ioS2 : IoSeamState :=
+  { ioS1 with readiness :=
+      [{ handleId := ioSampleHandle, generation := ioSampleGen,
+         tokenId := ioSampleTok, active := true }] }
+def ioS3 : IoSeamState :=
+  { ioS2 with readinessObservations := ioS2.readinessObservations + 1 }
+def ioS4 : IoSeamState :=
+  { ioS3 with readiness := ioS3.readiness.map (fun r =>
+      if r.handleId = ioSampleHandle ∧ r.generation = ioSampleGen ∧
+          r.tokenId = ioSampleTok then { r with active := false } else r) }
+def ioS5 : IoSeamState :=
+  { ioS4 with requests := ioS4.requests ++
+      [{ key := ioKey1, bound := 4, kind := .streamRead, status := .pending,
+         bufferReleased := false, backendRetired := false, physicalAck := false }] }
+def ioS6 : IoSeamState :=
+  { ioS5 with requests := ioS5.requests ++
+      [{ key := ioKey2, bound := 4, kind := .streamRead, status := .pending,
+         bufferReleased := false, backendRetired := false, physicalAck := false }] }
+def ioS7 : IoSeamState :=
+  { ioS6 with handles := ioS6.handles.map (fun h =>
+      if h.id = ioSampleHandle ∧ h.generation = ioSampleGen then
+        { h with phase := .closing } else h) }
+def ioS8 : IoSeamState := ioS7.setRequestStatus ioKey1 .cancelRequested
+def ioS9 : IoSeamState :=
+  { (ioS8.setRequestTerminal ioKey1 .cancelled false) with
+      terminalEvents := ioS8.terminalEvents ++ [(ioKey1, .cancelled)] }
+def ioS10 : IoSeamState := ioS9.setPhysicalAck ioKey1
+def ioS11 : IoSeamState := ioS10.setBufferReleased ioKey1
+def ioS12 : IoSeamState := ioS11.setBackendRetired ioKey1
+
+def ioReachableSample : IoSeamState := ioS12
+
+theorem io_reachable_positive_sample :
+    IoSeamReachable ioReachableSample ∧
+      ioReachableSample.handlePhaseOf ioSampleHandle = some .closing ∧
+      ioReachableSample.requests.length = 2 ∧
+      ioReachableSample.requestStatusOf ioKey1 = some (.terminal .cancelled) ∧
+      ioReachableSample.requestStatusOf ioKey2 = some .pending ∧
+      ioReachableSample.bufferReleasedOf ioKey1 = true ∧
+      ioReachableSample.backendRetiredOf ioKey1 = true ∧
+      ioReachableSample.readiness.all (fun r => r.active = false) = true ∧
+      ioReachableSample.readinessObservations = 1 ∧
+      ioReachableSample.terminalEvents.map Prod.fst = [ioKey1] := by
+  have h1 : IoSeamStep (.handleRegistered ioSampleHandle ioSampleGen) ioSeamInitial ioS1 :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (by decide)
+  have h2 : IoSeamStep (.readinessRegistered ioSampleHandle ioSampleGen ioSampleTok) ioS1 ioS2 :=
+    IoSeamStep.registerReadiness (s := ioS1) (key := ioKey1) (by decide) (by decide)
+  have h3 : IoSeamStep (.readinessObserved ioSampleHandle ioSampleGen ioSampleTok) ioS2 ioS3 :=
+    IoSeamStep.observeReadiness (s := ioS2) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (tok := ioSampleTok) (by decide) (by decide)
+  have h4 : IoSeamStep (.readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok) ioS3 ioS4 :=
+    IoSeamStep.cancelReadiness (s := ioS3) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (tok := ioSampleTok) (by decide)
+  have h5 : IoSeamStep (.submittedTyped ioKey1 .streamRead 4) ioS4 ioS5 :=
+    IoSeamStep.submitTyped (s := ioS4) (key := ioKey1) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  have h6 : IoSeamStep (.submittedTyped ioKey2 .streamRead 4) ioS5 ioS6 :=
+    IoSeamStep.submitTyped (s := ioS5) (key := ioKey2) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  have h7 : IoSeamStep (.handleClosing ioSampleHandle ioSampleGen) ioS6 ioS7 :=
+    IoSeamStep.closeHandlePending (s := ioS6) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (by decide) (by decide) (by decide)
+  have h8 : IoSeamStep (.cancelRequested ioKey1) ioS7 ioS8 :=
+    IoSeamStep.requestCancel (s := ioS7) (key := ioKey1) (by decide) (by decide)
+  have h9 : IoSeamStep (.cancelWon ioKey1) ioS8 ioS9 :=
+    IoSeamStep.winCancel (s := ioS8) (key := ioKey1) (by decide) (by decide) (by decide)
+  have h10 : IoSeamStep (.backendAcknowledged ioKey1) ioS9 ioS10 :=
+    IoSeamStep.ackBackendCompletion (s := ioS9) (key := ioKey1) (by decide)
+  have h11 : IoSeamStep (.bufferReleased ioKey1) ioS10 ioS11 :=
+    IoSeamStep.releaseBuffer (s := ioS10) (key := ioKey1) (by decide)
+  have h12 : IoSeamStep (.backendRetired ioKey1) ioS11 ioS12 :=
+    IoSeamStep.retireBackend (s := ioS11) (key := ioKey1) (by decide)
+  have hr1 : IoSeamReachable ioS1 := IoSeamReachable.step IoSeamReachable.init h1
+  have hr2 : IoSeamReachable ioS2 := IoSeamReachable.step hr1 h2
+  have hr3 : IoSeamReachable ioS3 := IoSeamReachable.step hr2 h3
+  have hr4 : IoSeamReachable ioS4 := IoSeamReachable.step hr3 h4
+  have hr5 : IoSeamReachable ioS5 := IoSeamReachable.step hr4 h5
+  have hr6 : IoSeamReachable ioS6 := IoSeamReachable.step hr5 h6
+  have hr7 : IoSeamReachable ioS7 := IoSeamReachable.step hr6 h7
+  have hr8 : IoSeamReachable ioS8 := IoSeamReachable.step hr7 h8
+  have hr9 : IoSeamReachable ioS9 := IoSeamReachable.step hr8 h9
+  have hr10 : IoSeamReachable ioS10 := IoSeamReachable.step hr9 h10
+  have hr11 : IoSeamReachable ioS11 := IoSeamReachable.step hr10 h11
+  have hr12 : IoSeamReachable ioS12 := IoSeamReachable.step hr11 h12
+  exact ⟨hr12, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide⟩
+
+/-- Pure reference capability seam used for constructive realizable I/O paths. -/
+def refRefuse (st : IoSeamState) : SeamOutcome :=
+  { state := st, event := .refused .invalid, admitted := false }
+
+def refRegState (st : IoSeamState) (key : RequestKey) : IoSeamState :=
+  { st with readiness := st.readiness ++
+      [{ handleId := key.handleId, generation := key.generation,
+         tokenId := key.tokenId, active := true }] }
+
+def refWithdrawState (st : IoSeamState) (key : RequestKey) : IoSeamState :=
+  { st with readiness := st.readiness.map (fun r =>
+      if r.handleId = key.handleId ∧ r.generation = key.generation ∧
+          r.tokenId = key.tokenId then { r with active := false } else r) }
+
+def refFindOpenHandle? (st : IoSeamState) (hid : HandleId) : Option IoHandleEntry :=
+  st.handles.find? (fun h => decide (h.id = hid ∧ h.phase = .open))
+
+def refNoActiveReadiness (st : IoSeamState) (hid : HandleId) (gen : Generation) : Bool :=
+  !(st.readiness.any (fun r => decide
+      (r.handleId = hid ∧ r.generation = gen ∧ r.active = true)))
+
+def refCloseHandleState (st : IoSeamState) (hid : HandleId) (gen : Generation) : IoSeamState :=
+  { st with handles := st.handles.map (fun h =>
+      if h.id = hid ∧ h.generation = gen then { h with phase := .closed } else h) }
+
+def refWakeState (st : IoSeamState) : IoSeamState :=
+  { st with loopWakePending := true, loopWakeCoalesced := (if st.loopWakePending then st.loopWakeCoalesced + 1 else st.loopWakeCoalesced) }
+
+def refBindState (st : IoSeamState) (hid : HandleId) : IoSeamState :=
+  { st with handles := st.handles ++
+      [{ id := hid, generation := Generation.mk 0, phase := .open,
+         isListener := false, isStream := false, bound := false }] }
+
+def refSubmitState (st : IoSeamState) (key : RequestKey) (bound : Nat)
+    (kind : IoRequestKind) : IoSeamState :=
+  { st with requests := st.requests ++
+      [{ key := key, bound := bound, kind := kind, status := .pending,
+         bufferReleased := false, backendRetired := false, physicalAck := false }] }
+
+def refNextTimerGen (st : IoSeamState) : Generation :=
+  Generation.mk (st.timers.foldl (fun m t => Nat.max m t.generation.val) 0 + 1)
+
+private theorem foldl_max_ge_start (xs : List IoTimerEntry) (m : Nat) :
+    m ≤ xs.foldl (fun acc t => Nat.max acc t.generation.val) m := by
+  induction xs generalizing m with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.foldl_cons]
+      exact Nat.le_trans (Nat.le_max_left m x.generation.val)
+        (ih (Nat.max m x.generation.val))
+
+private theorem foldl_max_ge_mem (xs : List IoTimerEntry) (m : Nat) :
+    ∀ t ∈ xs, t.generation.val ≤
+      xs.foldl (fun acc t => Nat.max acc t.generation.val) m := by
+  induction xs generalizing m with
+  | nil => intro t ht; cases ht
+  | cons x xs ih =>
+      intro t ht
+      simp only [List.mem_cons] at ht
+      simp only [List.foldl_cons]
+      rcases ht with rfl | htail
+      · exact Nat.le_trans (Nat.le_max_right m t.generation.val)
+          (foldl_max_ge_start xs (Nat.max m t.generation.val))
+      · exact ih (Nat.max m x.generation.val) t htail
+
+private theorem refNextTimerGen_fresh (st : IoSeamState) (tid : TimerId) :
+    ∀ t ∈ st.timers, t.id = tid →
+      t.generation.val < (refNextTimerGen st).val := by
+  intro t ht _
+  have hle := foldl_max_ge_mem st.timers 0 t ht
+  simp only [refNextTimerGen]
+  omega
+
+def refTimerArmState (st : IoSeamState) (dur : Nat) (tid : TimerId) (tok : TokenId) : IoSeamState :=
+  let gen := refNextTimerGen st
+  { st with timers :=
+      (st.timers.filter (fun t => decide (t.id ≠ tid))) ++
+        [{ id := tid, generation := gen, tokenId := tok,
+           due := st.clock + dur, armed := true, fired := false }] }
+
+def refTimerCancelState (st : IoSeamState) (key : TimerKey) : IoSeamState :=
+  { st with timers := st.timers.map (fun t =>
+      if t.id = key.timerId ∧ t.generation = key.generation ∧
+          t.tokenId = key.tokenId then { t with armed := false } else t) }
+
+def refHandleGen (st : IoSeamState) (hid : HandleId) : Generation :=
+  match st.handles.find? (fun h => decide (h.id = hid)) with
+  | some h => h.generation | none => Generation.mk 0
+
+def referenceSeam : CapabilitySeam Nat Nat Nat Nat Nat Nat where
+  readinessRegister := fun _ st _ key =>
+    if st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation ∧ h.phase = .open)) &&
+        !(st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
+          r.generation = key.generation ∧ r.tokenId = key.tokenId))) then
+      { state := refRegState st key,
+        event := .readinessRegistered key.handleId key.generation key.tokenId,
+        admitted := true }
+    else refRefuse st
+  readinessCancel := fun _ st _ key =>
+    if st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
+        r.generation = key.generation ∧ r.tokenId = key.tokenId ∧ r.active = true)) then
+      { state := refWithdrawState st key,
+        event := .readinessWithdrawn key.handleId key.generation key.tokenId,
+        admitted := true }
+    else refRefuse st
+  cancel := fun _ st _ key =>
+    if st.requests.any (fun e => decide (e.key = key ∧ e.status = .pending)) &&
+        st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation)) then
+      { state := st.setRequestStatus key .cancelRequested,
+        event := .cancelRequested key, admitted := true }
+    else refRefuse st
+  closeHandle := fun _ st _ hid =>
+    match refFindOpenHandle? st hid with
+    | some h =>
+        if !st.hasLiveRequests hid && refNoActiveReadiness st hid h.generation then
+          { state := refCloseHandleState st hid h.generation,
+            event := .handleClosed hid h.generation, admitted := true }
+        else refRefuse st
+    | none => refRefuse st
+  timerArm := fun _ st dur tid tok =>
+    let gen := refNextTimerGen st
+    { state := refTimerArmState st dur tid tok,
+      event := .timerArmed tid gen tok (st.clock + dur), admitted := true }
+  timerCancel := fun _ st key =>
+    if st.timers.any (fun t => decide (t.id = key.timerId ∧
+        t.generation = key.generation ∧ t.tokenId = key.tokenId ∧ t.armed = true)) then
+      { state := refTimerCancelState st key,
+        event := .timerCancelled key.timerId key.generation key.tokenId, admitted := true }
+    else refRefuse st
+  clockNow := fun _ st => st.clock
+  wakeCrossThread := fun _ st _ =>
+    { state := refWakeState st, event := .loopWakeQueued, admitted := true }
+  listenerBind := fun _ st _ hid =>
+    if !(st.handles.any (fun h => decide (h.id = hid))) then
+      { state := refBindState st hid,
+        event := .handleRegistered hid (Generation.mk 0), admitted := true }
+    else refRefuse st
+  listenerAccept := fun _ st listener _ key =>
+    if st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation ∧ h.phase = .open)) &&
+        key.handleId = HandleId.mk listener &&
+        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
+      { state := refSubmitState st key 1 .listenerAccept,
+        event := .submittedTyped key .listenerAccept 1, admitted := true }
+    else refRefuse st
+  streamConnect := fun _ st stream _ key =>
+    if st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation ∧ h.phase = .open)) &&
+        key.handleId = HandleId.mk stream &&
+        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) then
+      { state := refSubmitState st key 1 .streamConnect,
+        event := .submittedTyped key .streamConnect 1, admitted := true }
+    else refRefuse st
+  streamRead := fun _ st stream _ bound key =>
+    if st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation ∧ h.phase = .open)) &&
+        key.handleId = HandleId.mk stream &&
+        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) &&
+        0 < bound then
+      { state := refSubmitState st key bound .streamRead,
+        event := .submittedTyped key .streamRead bound, admitted := true }
+    else refRefuse st
+  streamWrite := fun _ st stream _ bytes bound key =>
+    if st.handles.any (fun h => decide (h.id = key.handleId ∧
+          h.generation = key.generation ∧ h.phase = .open)) &&
+        key.handleId = HandleId.mk stream &&
+        !(st.handles.any (fun h => decide (h.id = key.handleId ∧ h.phase = .closed))) &&
+        !(st.requests.any (fun e => decide (e.key.canonical = key.canonical))) &&
+        0 < bound then
+      { state := refSubmitState st key bound (.streamWrite bytes),
+        event := .submittedTyped key (.streamWrite bytes) bound, admitted := true }
+    else refRefuse st
+  streamClose := fun _ st _ hid =>
+    match refFindOpenHandle? st hid with
+    | some h =>
+        if !st.hasLiveRequests hid && refNoActiveReadiness st hid h.generation then
+          { state := refCloseHandleState st hid h.generation,
+            event := .handleClosed hid h.generation, admitted := true }
+        else refRefuse st
+    | none => refRefuse st
+
+private theorem any_true_imp {α : Type} {p : α → Bool} {l : List α}
+    (h : l.any p = true) : ∃ x ∈ l, p x = true := by
+  simpa using (List.any_eq_true.mp h)
+
+private theorem not_any_false {α : Type} {p : α → Bool} {l : List α}
+    (h : (!l.any p) = true) : ∀ x ∈ l, p x = false := by
+  intro x hx
+  have hf : l.any p = false := by simpa using h
+  have hn := (List.any_eq_false.mp hf) x hx
+  cases hp : p x <;> simp_all
+
+private theorem handleOpen_of_any {st : IoSeamState} {key : RequestKey}
+    (h : st.handles.any (fun h => decide (h.id = key.handleId ∧
+      h.generation = key.generation ∧ h.phase = .open)) = true) :
+    HandleOpen st key.handleId key.generation := by
+  rcases any_true_imp h with ⟨h, hmem, hp⟩
+  rcases of_decide_eq_true hp with ⟨hid, hgen, hphase⟩
+  exact ⟨h, hmem, hid, hgen, hphase⟩
+
+private theorem handlePresent_of_any {st : IoSeamState} {key : RequestKey}
+    (h : st.handles.any (fun h => decide (h.id = key.handleId ∧
+      h.generation = key.generation)) = true) :
+    HandlePresent st key.handleId key.generation := by
+  rcases any_true_imp h with ⟨h, hmem, hp⟩
+  rcases of_decide_eq_true hp with ⟨hid, hgen⟩
+  exact ⟨h, hmem, hid, hgen⟩
+
+private theorem requestPending_of_any {st : IoSeamState} {key : RequestKey}
+    (h : st.requests.any (fun e => decide (e.key = key ∧ e.status = .pending)) = true) :
+    ∃ e ∈ st.requests, e.key = key ∧ e.status = .pending := by
+  rcases any_true_imp h with ⟨e, hmem, hp⟩
+  rcases of_decide_eq_true hp with ⟨hkey, hstatus⟩
+  exact ⟨e, hmem, hkey, hstatus⟩
+
+private theorem readinessActive_of_any {st : IoSeamState} {key : RequestKey}
+    (h : st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
+      r.generation = key.generation ∧ r.tokenId = key.tokenId ∧ r.active = true)) = true) :
+    ReadinessActive st key.handleId key.generation key.tokenId := by
+  rcases any_true_imp h with ⟨r, hmem, hp⟩
+  rcases of_decide_eq_true hp with ⟨hid, hgen, htok, hactive⟩
+  exact ⟨r, hmem, hid, hgen, htok, hactive⟩
+
+private theorem timerArmed_of_any {st : IoSeamState} {key : TimerKey}
+    (h : st.timers.any (fun t => decide (t.id = key.timerId ∧
+      t.generation = key.generation ∧ t.tokenId = key.tokenId ∧ t.armed = true)) = true) :
+    ∃ t ∈ st.timers, t.id = key.timerId ∧ t.generation = key.generation ∧
+      t.tokenId = key.tokenId ∧ t.armed = true := by
+  rcases any_true_imp h with ⟨t, hmem, hp⟩
+  rcases of_decide_eq_true hp with ⟨hid, hgen, htok, harmed⟩
+  exact ⟨t, hmem, hid, hgen, htok, harmed⟩
+
+private theorem readiness_fresh_of_notAny {st : IoSeamState} {key : RequestKey}
+    (h : (!(st.readiness.any (fun r => decide (r.handleId = key.handleId ∧
+      r.generation = key.generation ∧ r.tokenId = key.tokenId)))) = true) :
+    ∀ r ∈ st.readiness, ¬(r.handleId = key.handleId ∧
+      r.generation = key.generation ∧ r.tokenId = key.tokenId) := by
+  intro r hr hcond
+  have hfalse := not_any_false h r hr
+  have htrue : decide (r.handleId = key.handleId ∧
+      r.generation = key.generation ∧ r.tokenId = key.tokenId) = true := by
+    simp [hcond]
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem not_closed_handles_of_notAny {st : IoSeamState} {key : RequestKey}
+    (h : (!(st.handles.any (fun h => decide (h.id = key.handleId ∧
+      h.phase = .closed)))) = true) :
+    ∀ h ∈ st.handles, h.id = key.handleId → h.phase ≠ .closed := by
+  intro hh hm hEq hphase
+  have hfalse := not_any_false h hh hm
+  have htrue : decide (hh.id = key.handleId ∧ hh.phase = .closed) = true := by
+    simp [hEq, hphase]
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem canonical_fresh_of_notAny {st : IoSeamState} {key : RequestKey}
+    (h : (!(st.requests.any (fun e => decide (e.key.canonical = key.canonical)))) = true) :
+    ∀ e ∈ st.requests, e.key.canonical ≠ key.canonical := by
+  intro e he hEq
+  have hfalse := not_any_false h e he
+  have htrue : decide (e.key.canonical = key.canonical) = true := by simp [hEq]
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem noActiveReadiness_of_true {st : IoSeamState} {hid : HandleId}
+    {gen : Generation} (h : refNoActiveReadiness st hid gen = true) :
+    ∀ r ∈ st.readiness, ¬(r.handleId = hid ∧ r.generation = gen ∧ r.active = true) := by
+  unfold refNoActiveReadiness at h
+  intro r hr hcond
+  have hfalse := not_any_false h r hr
+  have htrue : decide (r.handleId = hid ∧ r.generation = gen ∧ r.active = true) = true := by
+    simp [hcond]
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem no_handle_of_notAny {st : IoSeamState} {hid : HandleId}
+    (h : (!(st.handles.any (fun h => decide (h.id = hid)))) = true) :
+    ∀ h ∈ st.handles, h.id ≠ hid := by
+  intro hh hm hEq
+  have hfalse := not_any_false h hh hm
+  have htrue : decide (hh.id = hid) = true := by simp [hEq]
+  rw [htrue] at hfalse
+  cases hfalse
+
+private theorem findOpen_some_props {st : IoSeamState} {hid : HandleId}
+    {h : IoHandleEntry} (hf : refFindOpenHandle? st hid = some h) :
+    h ∈ st.handles ∧ h.id = hid ∧ h.phase = .open := by
+  unfold refFindOpenHandle? at hf
+  have hmem := List.mem_of_find?_eq_some hf
+  have hp := List.find?_some hf
+  rcases of_decide_eq_true hp with ⟨hidEq, hphase⟩
+  exact ⟨hmem, hidEq, hphase⟩
+
+private theorem refusalCauseValid_invalid_of_legal {method : CapabilityKind}
+    (h : legalRefusalFor method .invalid = true) :
+    RefusalCauseValid method .invalid = true := by
+  cases method <;> simp [legalRefusalFor, RefusalCauseValid] at h ⊢
+
+private theorem outcomeAgrees_refuse (st : IoSeamState) (method : CapabilityKind)
+    (acceptEvent : SeamEvent → Prop)
+    (hlegal : legalRefusalFor method .invalid = true) :
+    OutcomeAgrees st (refRefuse st) method acceptEvent := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold SeamOutcome.WellFormed refRefuse
+    exact Or.inl ⟨rfl, rfl, .invalid, rfl⟩
+  · intro h; cases h
+  · intro _; exact ⟨.invalid, rfl, hlegal⟩
+  · intro _; exact ⟨.invalid, rfl, refusalCauseValid_invalid_of_legal hlegal⟩
+
+private theorem outcomeAgrees_accept {st state : IoSeamState} {event : SeamEvent}
+    {method : CapabilityKind} {acceptEvent : SeamEvent → Prop}
+    (h : IoSeamStep event st state) (hevent : acceptEvent event) :
+    OutcomeAgrees st { state := state, event := event, admitted := true } method acceptEvent := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold SeamOutcome.WellFormed
+    exact Or.inr ⟨rfl, h⟩
+  · intro _; exact hevent
+  · intro hf; cases hf
+  · intro hf; cases hf
+
+private theorem refSeam_readinessRegister_agrees (st : IoSeamState) (h : Nat)
+    (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.readinessRegister 0 st h key) .readinessRegister
+      (fun ev => ev = .readinessRegistered key.handleId key.generation key.tokenId) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨hopenAny, hfreshAny⟩
+    have hopen := handleOpen_of_any hopenAny
+    have hfresh := readiness_fresh_of_notAny hfreshAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.registerReadiness (s := st) (key := key) hopen hfresh) rfl
+  · exact outcomeAgrees_refuse st .readinessRegister _ (by decide)
+
+private theorem refSeam_readinessCancel_agrees (st : IoSeamState) (h : Nat)
+    (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.readinessCancel 0 st h key) .readinessCancel
+      (fun ev => ev = .readinessWithdrawn key.handleId key.generation key.tokenId) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    have hactive := readinessActive_of_any hcond
+    exact outcomeAgrees_accept
+      (IoSeamStep.cancelReadiness (s := st) (hid := key.handleId)
+        (gen := key.generation) (tok := key.tokenId) hactive) rfl
+  · exact outcomeAgrees_refuse st .readinessCancel _ (by decide)
+
+private theorem refSeam_cancel_agrees (st : IoSeamState) (tok : Nat)
+    (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.cancel 0 st tok key) .cancel
+      (fun ev => ev = .cancelRequested key ∨ ev = .cancelWon key) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨hpendingAny, hpresentAny⟩
+    have hpending := requestPending_of_any hpendingAny
+    have hpresent := handlePresent_of_any hpresentAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.requestCancel (s := st) (key := key) hpending hpresent)
+      (Or.inl rfl)
+  · exact outcomeAgrees_refuse st .cancel _ (by decide)
+
+private theorem refSeam_timerArm_agrees (st : IoSeamState) (dur : Nat)
+    (tid : TimerId) (tok : TokenId) :
+    OutcomeAgrees st (referenceSeam.timerArm 0 st dur tid tok) .timerArm
+      (fun ev => ∃ gen due, ev = .timerArmed tid gen tok due) := by
+  unfold referenceSeam
+  dsimp only
+  exact outcomeAgrees_accept
+    (IoSeamStep.armTimer (s := st) (tid := tid) (gen := refNextTimerGen st)
+      (tok := tok) (duration := dur) (refNextTimerGen_fresh st tid))
+    ⟨refNextTimerGen st, st.clock + dur, rfl⟩
+
+private theorem refSeam_timerCancel_agrees (st : IoSeamState) (key : TimerKey) :
+    OutcomeAgrees st (referenceSeam.timerCancel 0 st key) .timerCancel
+      (fun ev => ev = .timerCancelled key.timerId key.generation key.tokenId) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    have harmed := timerArmed_of_any hcond
+    exact outcomeAgrees_accept
+      (IoSeamStep.cancelTimer (s := st) (tid := key.timerId)
+        (gen := key.generation) (tok := key.tokenId) harmed) rfl
+  · exact outcomeAgrees_refuse st .timerCancel _ (by decide)
+
+private theorem refSeam_wakeCrossThread_agrees (st : IoSeamState) (tok : Nat) :
+    OutcomeAgrees st (referenceSeam.wakeCrossThread 0 st tok) .wakeCrossThread
+      (fun ev => ev = .loopWakeQueued) := by
+  unfold referenceSeam
+  dsimp only
+  exact outcomeAgrees_accept (IoSeamStep.wakeCrossThread st) rfl
+
+private theorem refSeam_listenerBind_agrees (st : IoSeamState) (l : Nat)
+    (hid : HandleId) :
+    OutcomeAgrees st (referenceSeam.listenerBind 0 st l hid) .listenerBind
+      (fun ev => ∃ gen, ev = .handleRegistered hid gen) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    have hfresh := no_handle_of_notAny hcond
+    exact outcomeAgrees_accept
+      (IoSeamStep.registerHandle (s := st) (hid := hid) (gen := Generation.mk 0) hfresh)
+      ⟨Generation.mk 0, rfl⟩
+  · exact outcomeAgrees_refuse st .listenerBind _ (by decide)
+
+private theorem refSeam_closeHandle_agrees (st : IoSeamState) (h : Nat)
+    (hid : HandleId) :
+    OutcomeAgrees st (referenceSeam.closeHandle 0 st h hid) .closeHandle
+      (fun ev => (∃ gen, ev = .handleClosing hid gen) ∨
+        (∃ gen, ev = .handleClosed hid gen)) := by
+  unfold referenceSeam
+  dsimp only
+  generalize hfind : refFindOpenHandle? st hid = f
+  cases f with
+  | none =>
+      simp [hfind]
+      exact outcomeAgrees_refuse st .closeHandle _ (by decide)
+  | some h0 =>
+      simp only [hfind]
+      split
+      · rename_i hcond
+        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨hliveAny, hnoReadAny⟩
+        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
+        have hopenPhase : HandleOpenPhase st hid h0.generation :=
+          ⟨h0, hmem, h0id, rfl, h0phase⟩
+        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
+        have hnoRead := noActiveReadiness_of_true hnoReadAny
+        exact outcomeAgrees_accept
+          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
+            (gen := h0.generation) hopenPhase hlive hnoRead)
+          (Or.inr ⟨h0.generation, rfl⟩)
+      · exact outcomeAgrees_refuse st .closeHandle _ (by decide)
+
+private theorem refSeam_streamClose_agrees (st : IoSeamState) (str : Nat)
+    (hid : HandleId) :
+    OutcomeAgrees st (referenceSeam.streamClose 0 st str hid) .streamClose
+      (fun ev => ∃ gen, ev = .handleClosed hid gen) := by
+  unfold referenceSeam
+  dsimp only
+  generalize hfind : refFindOpenHandle? st hid = f
+  cases f with
+  | none =>
+      simp [hfind]
+      exact outcomeAgrees_refuse st .streamClose _ (by decide)
+  | some h0 =>
+      simp only [hfind]
+      split
+      · rename_i hcond
+        simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+        rcases hcond with ⟨hliveAny, hnoReadAny⟩
+        rcases findOpen_some_props hfind with ⟨hmem, h0id, h0phase⟩
+        have hopenPhase : HandleOpenPhase st hid h0.generation :=
+          ⟨h0, hmem, h0id, rfl, h0phase⟩
+        have hlive : st.hasLiveRequests hid = false := by simpa using hliveAny
+        have hnoRead := noActiveReadiness_of_true hnoReadAny
+        exact outcomeAgrees_accept
+          (IoSeamStep.closeHandleEmpty (s := st) (hid := hid)
+            (gen := h0.generation) hopenPhase hlive hnoRead)
+          ⟨h0.generation, rfl⟩
+      · exact outcomeAgrees_refuse st .streamClose _ (by decide)
+
+private theorem refSeam_listenerAccept_agrees (st : IoSeamState) (listener : Nat)
+    (hid : HandleId) (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.listenerAccept 0 st listener hid key) .listenerAccept
+      (fun ev => ∃ bound, ev = .submittedTyped key .listenerAccept bound ∧
+        key.handleId = HandleId.mk listener) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩
+    have hopen := handleOpen_of_any hopenAny
+    have hfresh := canonical_fresh_of_notAny hfreshAny
+    have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.submitTyped (s := st) (key := key) (kind := .listenerAccept)
+        (bound := 1) hopen hfresh hnotClosed (by decide))
+      ⟨1, rfl, hkeyEq⟩
+  · exact outcomeAgrees_refuse st .listenerAccept _ (by decide)
+
+private theorem refSeam_streamConnect_agrees (st : IoSeamState) (stream : Nat)
+    (hid : HandleId) (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.streamConnect 0 st stream hid key) .streamConnect
+      (fun ev => ∃ bound, ev = .submittedTyped key .streamConnect bound ∧
+        key.handleId = HandleId.mk stream) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩
+    have hopen := handleOpen_of_any hopenAny
+    have hfresh := canonical_fresh_of_notAny hfreshAny
+    have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamConnect)
+        (bound := 1) hopen hfresh hnotClosed (by decide))
+      ⟨1, rfl, hkeyEq⟩
+  · exact outcomeAgrees_refuse st .streamConnect _ (by decide)
+
+private theorem refSeam_streamRead_agrees (st : IoSeamState) (stream : Nat)
+    (hid : HandleId) (bound : Nat) (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.streamRead 0 st stream hid bound key) .streamRead
+      (fun ev => (ev = .submitted key bound ∨
+        ev = .submittedTyped key .streamRead bound) ∧
+        key.handleId = HandleId.mk stream) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩, hbounded⟩
+    have hopen := handleOpen_of_any hopenAny
+    have hfresh := canonical_fresh_of_notAny hfreshAny
+    have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamRead)
+        (bound := bound) hopen hfresh hnotClosed hbounded)
+      ⟨Or.inr rfl, hkeyEq⟩
+  · exact outcomeAgrees_refuse st .streamRead _ (by decide)
+
+private theorem refSeam_streamWrite_agrees (st : IoSeamState) (stream : Nat)
+    (hid : HandleId) (bytes : Nat) (bound : Nat) (key : RequestKey) :
+    OutcomeAgrees st (referenceSeam.streamWrite 0 st stream hid bytes bound key) .streamWrite
+      (fun ev => ev = .submittedTyped key (.streamWrite bytes) bound ∧
+        key.handleId = HandleId.mk stream) := by
+  unfold referenceSeam
+  dsimp only
+  split
+  · rename_i hcond
+    simp only [Bool.and_eq_true, Bool.not_eq_true, decide_eq_true_eq] at hcond
+    rcases hcond with ⟨⟨⟨⟨hopenAny, hkeyEq⟩, hnoClosedAny⟩, hfreshAny⟩, hbounded⟩
+    have hopen := handleOpen_of_any hopenAny
+    have hfresh := canonical_fresh_of_notAny hfreshAny
+    have hnotClosed := not_closed_handles_of_notAny hnoClosedAny
+    exact outcomeAgrees_accept
+      (IoSeamStep.submitTyped (s := st) (key := key) (kind := .streamWrite bytes)
+        (bound := bound) hopen hfresh hnotClosed hbounded)
+      ⟨rfl, hkeyEq⟩
+  · exact outcomeAgrees_refuse st .streamWrite _ (by decide)
+
+theorem referenceSeam_accepts_each_method :
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.readinessRegister 0 s 0 ioKey1).admitted = true ∧
+      (referenceSeam.readinessRegister 0 s 0 ioKey1).event =
+        .readinessRegistered ioSampleHandle ioSampleGen ioSampleTok ∧
+      IoSeamStep (.readinessRegistered ioSampleHandle ioSampleGen ioSampleTok) s
+        (referenceSeam.readinessRegister 0 s 0 ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.readinessCancel 0 s 0 ioKey1).admitted = true ∧
+      (referenceSeam.readinessCancel 0 s 0 ioKey1).event =
+        .readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok ∧
+      IoSeamStep (.readinessWithdrawn ioSampleHandle ioSampleGen ioSampleTok) s
+        (referenceSeam.readinessCancel 0 s 0 ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.cancel 0 s 0 ioKey1).admitted = true ∧
+      (referenceSeam.cancel 0 s 0 ioKey1).event = .cancelRequested ioKey1 ∧
+      IoSeamStep (.cancelRequested ioKey1) s
+        (referenceSeam.cancel 0 s 0 ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.closeHandle 0 s 0 ioSampleHandle).admitted = true ∧
+      (referenceSeam.closeHandle 0 s 0 ioSampleHandle).event =
+        .handleClosed ioSampleHandle ioSampleGen ∧
+      IoSeamStep (.handleClosed ioSampleHandle ioSampleGen) s
+        (referenceSeam.closeHandle 0 s 0 ioSampleHandle).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.timerArm 0 s 5 (TimerId.mk 0) (TokenId.mk 0)).admitted = true ∧
+      (referenceSeam.timerArm 0 s 5 (TimerId.mk 0) (TokenId.mk 0)).event =
+        .timerArmed (TimerId.mk 0) (refNextTimerGen s) (TokenId.mk 0) (s.clock + 5) ∧
+      IoSeamStep (.timerArmed (TimerId.mk 0) (refNextTimerGen s) (TokenId.mk 0)
+          (s.clock + 5)) s
+        (referenceSeam.timerArm 0 s 5 (TimerId.mk 0) (TokenId.mk 0)).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.timerCancel 0 s
+        { timerId := TimerId.mk 0, generation := refNextTimerGen ioSeamInitial,
+          tokenId := TokenId.mk 0 }).admitted = true ∧
+      (referenceSeam.timerCancel 0 s
+        { timerId := TimerId.mk 0, generation := refNextTimerGen ioSeamInitial,
+          tokenId := TokenId.mk 0 }).event =
+        .timerCancelled (TimerId.mk 0) (refNextTimerGen ioSeamInitial) (TokenId.mk 0) ∧
+      IoSeamStep (.timerCancelled (TimerId.mk 0) (refNextTimerGen ioSeamInitial)
+          (TokenId.mk 0)) s
+        (referenceSeam.timerCancel 0 s
+          { timerId := TimerId.mk 0, generation := refNextTimerGen ioSeamInitial,
+            tokenId := TokenId.mk 0 }).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      referenceSeam.clockNow 0 s = s.clock) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.wakeCrossThread 0 s 0).admitted = true ∧
+      (referenceSeam.wakeCrossThread 0 s 0).event = .loopWakeQueued ∧
+      IoSeamStep .loopWakeQueued s
+        (referenceSeam.wakeCrossThread 0 s 0).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).admitted = true ∧
+      (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).event =
+        .handleRegistered (HandleId.mk 9) (Generation.mk 0) ∧
+      IoSeamStep (.handleRegistered (HandleId.mk 9) (Generation.mk 0)) s
+        (referenceSeam.listenerBind 0 s 0 (HandleId.mk 9)).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.listenerAccept 0 s 1 ioSampleHandle ioKey1).admitted = true ∧
+      (referenceSeam.listenerAccept 0 s 1 ioSampleHandle ioKey1).event =
+        .submittedTyped ioKey1 .listenerAccept 1 ∧
+      IoSeamStep (.submittedTyped ioKey1 .listenerAccept 1) s
+        (referenceSeam.listenerAccept 0 s 1 ioSampleHandle ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.streamConnect 0 s 1 ioSampleHandle ioKey1).admitted = true ∧
+      (referenceSeam.streamConnect 0 s 1 ioSampleHandle ioKey1).event =
+        .submittedTyped ioKey1 .streamConnect 1 ∧
+      IoSeamStep (.submittedTyped ioKey1 .streamConnect 1) s
+        (referenceSeam.streamConnect 0 s 1 ioSampleHandle ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.streamRead 0 s 1 ioSampleHandle 4 ioKey1).admitted = true ∧
+      (referenceSeam.streamRead 0 s 1 ioSampleHandle 4 ioKey1).event =
+        .submittedTyped ioKey1 .streamRead 4 ∧
+      IoSeamStep (.submittedTyped ioKey1 .streamRead 4) s
+        (referenceSeam.streamRead 0 s 1 ioSampleHandle 4 ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.streamWrite 0 s 1 ioSampleHandle 4 4 ioKey1).admitted = true ∧
+      (referenceSeam.streamWrite 0 s 1 ioSampleHandle 4 4 ioKey1).event =
+        .submittedTyped ioKey1 (.streamWrite 4) 4 ∧
+      IoSeamStep (.submittedTyped ioKey1 (.streamWrite 4) 4) s
+        (referenceSeam.streamWrite 0 s 1 ioSampleHandle 4 4 ioKey1).state) ∧
+    (∃ s : IoSeamState, IoSeamReachable s ∧
+      (referenceSeam.streamClose 0 s 0 ioSampleHandle).admitted = true ∧
+      (referenceSeam.streamClose 0 s 0 ioSampleHandle).event =
+        .handleClosed ioSampleHandle ioSampleGen ∧
+      IoSeamStep (.handleClosed ioSampleHandle ioSampleGen) s
+        (referenceSeam.streamClose 0 s 0 ioSampleHandle).state) := by
+  let hid : HandleId := ioSampleHandle
+  let gen : Generation := ioSampleGen
+  let tok : TokenId := ioSampleTok
+  let sOpen : IoSeamState := ioS1
+  let sReg : IoSeamState := refRegState sOpen ioKey1
+  let sPending : IoSeamState := refSubmitState sOpen ioKey1 4 .streamRead
+  let sTimer : IoSeamState := refTimerArmState ioSeamInitial 5 (TimerId.mk 0) tok
+  let sWake : IoSeamState := refWakeState ioSeamInitial
+  let sBind : IoSeamState := refBindState ioSeamInitial (HandleId.mk 9)
+  let sAccept : IoSeamState := refSubmitState sOpen ioKey1 1 .listenerAccept
+  let sConnect : IoSeamState := refSubmitState sOpen ioKey1 1 .streamConnect
+  let sWrite : IoSeamState := refSubmitState sOpen ioKey1 4 (.streamWrite 4)
+  let sClosed : IoSeamState := refCloseHandleState sOpen hid gen
+  have hOpen : IoSeamReachable sOpen :=
+    IoSeamReachable.step (ev := .handleRegistered hid gen) IoSeamReachable.init
+      (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := hid) (gen := gen) (by decide))
+  have hReg : IoSeamReachable sReg :=
+    IoSeamReachable.step (ev := .readinessRegistered hid gen tok) hOpen
+      (IoSeamStep.registerReadiness (s := sOpen) (key := ioKey1) (by decide) (by decide))
+  have hPending : IoSeamReachable sPending :=
+    IoSeamReachable.step (ev := .submittedTyped ioKey1 .streamRead 4) hOpen
+      (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamRead)
+        (bound := 4) (by decide) (by decide) (by decide) (by decide))
+  have hTimer : IoSeamReachable sTimer :=
+    IoSeamReachable.step (ev := .timerArmed (TimerId.mk 0) (refNextTimerGen ioSeamInitial)
+        tok 5) IoSeamReachable.init
+      (IoSeamStep.armTimer (s := ioSeamInitial) (tid := TimerId.mk 0)
+        (gen := refNextTimerGen ioSeamInitial) (tok := tok) (duration := 5) (by decide))
+  have hWake : IoSeamReachable sWake :=
+    IoSeamReachable.step (ev := .loopWakeQueued) IoSeamReachable.init
+      (IoSeamStep.wakeCrossThread ioSeamInitial)
+  have hBind : IoSeamReachable sBind :=
+    IoSeamReachable.step (ev := .handleRegistered (HandleId.mk 9) (Generation.mk 0))
+      IoSeamReachable.init
+      (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
+        (gen := Generation.mk 0) (by decide))
+  have hAccept : IoSeamReachable sAccept :=
+    IoSeamReachable.step (ev := .submittedTyped ioKey1 .listenerAccept 1) hOpen
+      (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
+        (bound := 1) (by decide) (by decide) (by decide) (by decide))
+  have hConnect : IoSeamReachable sConnect :=
+    IoSeamReachable.step (ev := .submittedTyped ioKey1 .streamConnect 1) hOpen
+      (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamConnect)
+        (bound := 1) (by decide) (by decide) (by decide) (by decide))
+  have hWrite : IoSeamReachable sWrite :=
+    IoSeamReachable.step (ev := .submittedTyped ioKey1 (.streamWrite 4) 4) hOpen
+      (IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamWrite 4)
+        (bound := 4) (by decide) (by decide) (by decide) (by decide))
+  have hClosed : IoSeamReachable sClosed :=
+    IoSeamReachable.step (ev := .handleClosed hid gen) hOpen
+      (IoSeamStep.closeHandleEmpty (s := sOpen) (hid := hid) (gen := gen)
+        (by decide) (by decide) (by decide))
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.registerReadiness (s := sOpen) (key := ioKey1) (by decide) (by decide)
+  · refine ⟨sReg, hReg, rfl, rfl, ?_⟩
+    exact IoSeamStep.cancelReadiness (s := sReg) (hid := hid) (gen := gen) (tok := tok)
+      (by decide)
+  · refine ⟨sPending, hPending, rfl, rfl, ?_⟩
+    exact IoSeamStep.requestCancel (s := sPending) (key := ioKey1) (by decide) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.closeHandleEmpty (s := sOpen) (hid := hid) (gen := gen)
+      (by decide) (by decide) (by decide)
+  · refine ⟨ioSeamInitial, IoSeamReachable.init, rfl, rfl, ?_⟩
+    exact IoSeamStep.armTimer (s := ioSeamInitial) (tid := TimerId.mk 0)
+      (gen := refNextTimerGen ioSeamInitial) (tok := tok) (duration := 5) (by decide)
+  · refine ⟨sTimer, hTimer, rfl, rfl, ?_⟩
+    exact IoSeamStep.cancelTimer (s := sTimer) (tid := TimerId.mk 0)
+      (gen := refNextTimerGen ioSeamInitial) (tok := tok) (by decide)
+  · exact ⟨ioSeamInitial, IoSeamReachable.init, rfl⟩
+  · refine ⟨ioSeamInitial, IoSeamReachable.init, rfl, rfl, ?_⟩
+    exact IoSeamStep.wakeCrossThread ioSeamInitial
+  · refine ⟨ioSeamInitial, IoSeamReachable.init, rfl, rfl, ?_⟩
+    exact IoSeamStep.registerHandle (s := ioSeamInitial) (hid := HandleId.mk 9)
+      (gen := Generation.mk 0) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamConnect)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.submitTyped (s := sOpen) (key := ioKey1) (kind := .streamWrite 4)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  · refine ⟨sOpen, hOpen, rfl, rfl, ?_⟩
+    exact IoSeamStep.closeHandleEmpty (s := sOpen) (hid := hid) (gen := gen)
+      (by decide) (by decide) (by decide)
+
+theorem referenceSeam_lawful :
+    CapabilityLaw referenceSeam 0 0 0 1 1 0
+      (fun n => HandleId.mk n) (fun n => HandleId.mk n) (fun n => HandleId.mk n)
+      (fun n => n) := by
+  refine {
+    clock_determined := fun _ => rfl
+    readinessRegister_valid := fun st h key =>
+      (refSeam_readinessRegister_agrees st h key).wellFormed
+    readinessCancel_valid := fun st h key =>
+      (refSeam_readinessCancel_agrees st h key).wellFormed
+    cancel_valid := fun st tok key =>
+      (refSeam_cancel_agrees st tok key).wellFormed
+    closeHandle_valid := fun st h hid =>
+      (refSeam_closeHandle_agrees st h hid).wellFormed
+    timerArm_valid := fun st dur tid tok =>
+      (refSeam_timerArm_agrees st dur tid tok).wellFormed
+    timerCancel_valid := fun st key =>
+      (refSeam_timerCancel_agrees st key).wellFormed
+    wakeCrossThread_valid := fun st tok =>
+      (refSeam_wakeCrossThread_agrees st tok).wellFormed
+    listenerBind_valid := fun st l hid =>
+      (refSeam_listenerBind_agrees st l hid).wellFormed
+    listenerAccept_valid := fun st l hid key =>
+      (refSeam_listenerAccept_agrees st l hid key).wellFormed
+    streamConnect_valid := fun st str hid key =>
+      (refSeam_streamConnect_agrees st str hid key).wellFormed
+    streamRead_valid := fun st str hid bound key =>
+      (refSeam_streamRead_agrees st str hid bound key).wellFormed
+    streamWrite_valid := fun st str hid bytes bound key =>
+      (refSeam_streamWrite_agrees st str hid bytes bound key).wellFormed
+    streamClose_valid := fun st str hid =>
+      (refSeam_streamClose_agrees st str hid).wellFormed
+    readiness_submit_shape := fun st h key hadmit => by
+      have hev := (refSeam_readinessRegister_agrees st h key).admitted_event hadmit
+      rw [hev]
+      rfl
+    listenerAccept_submit_shape := fun st l hid key hadmit => by
+      rcases (refSeam_listenerAccept_agrees st l hid key).admitted_event hadmit with
+        ⟨b, hev, _⟩
+      rw [hev]
+      rfl
+    streamConnect_submit_shape := fun st str hid key hadmit => by
+      rcases (refSeam_streamConnect_agrees st str hid key).admitted_event hadmit with
+        ⟨b, hev, _⟩
+      rw [hev]
+      rfl
+    streamRead_submit_shape := fun st str hid bound key hadmit => by
+      rcases (refSeam_streamRead_agrees st str hid bound key).admitted_event hadmit with
+        ⟨hdisj, _⟩
+      rcases hdisj with hsub | htyped
+      · rw [hsub]; rfl
+      · rw [htyped]; rfl
+    streamWrite_submit_shape := fun st str hid bytes bound key hadmit => by
+      rcases (refSeam_streamWrite_agrees st str hid bytes bound key).admitted_event hadmit with
+        ⟨hev, _⟩
+      rw [hev]
+      rfl
+    readiness_accepts := ⟨ioS1, 0, ioKey1, by decide⟩
+    listenerAccept_accepts := ⟨ioS1, ioSampleHandle, ioKey1, by decide⟩
+    streamConnect_accepts := ⟨ioS1, ioSampleHandle, ioKey1, by decide⟩
+    streamRead_accepts := ⟨ioS1, ioSampleHandle, 4, ioKey1, by decide⟩
+    streamWrite_accepts := ⟨ioS1, ioSampleHandle, 4, ioKey1, by decide⟩
+    readinessRegister_agrees := fun st h key =>
+      refSeam_readinessRegister_agrees st h key
+    listenerAccept_agrees := fun st l hid key =>
+      refSeam_listenerAccept_agrees st l hid key
+    streamConnect_agrees := fun st str hid key =>
+      refSeam_streamConnect_agrees st str hid key
+    streamRead_agrees := fun st str hid bound key =>
+      refSeam_streamRead_agrees st str hid bound key
+    streamWrite_agrees := fun st str hid bytes bound key =>
+      refSeam_streamWrite_agrees st str hid bytes bound key
+    readinessCancel_agrees := fun st h key =>
+      refSeam_readinessCancel_agrees st h key
+    cancel_agrees := fun st tok key =>
+      refSeam_cancel_agrees st tok key
+    closeHandle_agrees := fun st h hid =>
+      refSeam_closeHandle_agrees st h hid
+    timerArm_agrees := fun st dur tid tok =>
+      refSeam_timerArm_agrees st dur tid tok
+    timerCancel_agrees := fun st key =>
+      refSeam_timerCancel_agrees st key
+    wakeCrossThread_agrees := fun st tok =>
+      refSeam_wakeCrossThread_agrees st tok
+    listenerBind_agrees := fun st l hid =>
+      refSeam_listenerBind_agrees st l hid
+    streamClose_agrees := fun st str hid =>
+      refSeam_streamClose_agrees st str hid
+    refusal_cause_legal := fun st method o r acceptEvent hagrees hev =>
+      refusalCauseValid_of_outcomeAgrees hagrees hev
+  }
+
+private theorem ioSampleReachable : IoSeamReachable ioS1 :=
+  IoSeamReachable.step (ev := .handleRegistered ioSampleHandle ioSampleGen)
+    IoSeamReachable.init
+    (IoSeamStep.registerHandle (s := ioSeamInitial) (hid := ioSampleHandle)
+      (gen := ioSampleGen) (by decide))
+
+/-- An admitted write submission carries a typed write event whose total is the input byte
+length, keyed by the stream handle. -/
+theorem capability_write_submission_event
+    {Loop Handle Token Listener Stream Bytes : Type}
+    {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
+    {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
+    {stream : Stream} {bytes : Bytes}
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    (law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf bytesLength)
+    (st : IoSeamState) (str : Stream) (hid : HandleId) (bs : Bytes)
+    (bound : Nat) (key : RequestKey)
+    (h : (seam.streamWrite loop st str hid bs bound key).admitted = true) :
+    (seam.streamWrite loop st str hid bs bound key).event =
+        .submittedTyped key (.streamWrite (bytesLength bs)) bound ∧
+      key.handleId = streamOf str :=
+  (law.streamWrite_agrees st str hid bs bound key).admitted_event h
+
+/-- Admitted listener-accept and stream-connect submissions carry typed events of their own kind
+keyed by the handler's handle. -/
+theorem capability_accept_connect_submission_event
+    {Loop Handle Token Listener Stream Bytes : Type}
+    {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
+    {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
+    {stream : Stream} {bytes : Bytes}
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    (law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf bytesLength) :
+    (∀ st l hid key, (seam.listenerAccept loop st l hid key).admitted = true →
+      ∃ bound, (seam.listenerAccept loop st l hid key).event =
+        .submittedTyped key .listenerAccept bound ∧ key.handleId = listenerOf l) ∧
+    (∀ st str hid key, (seam.streamConnect loop st str hid key).admitted = true →
+      ∃ bound, (seam.streamConnect loop st str hid key).event =
+        .submittedTyped key .streamConnect bound ∧ key.handleId = streamOf str) :=
+  ⟨fun st l hid key h =>
+      (law.listenerAccept_agrees st l hid key).admitted_event h,
+    fun st str hid key h =>
+      (law.streamConnect_agrees st str hid key).admitted_event h⟩
+
+/-- A write terminal event is shape-locked to the submitted write total and bound. -/
+theorem capability_write_terminal_shape_locked {s t : IoSeamState} {key : RequestKey}
+    {written total bound : Nat}
+    (h : IoSeamStep (.terminal key (.writeCompleted written total)) s t)
+    (e : IoRequestEntry) (he : e ∈ s.requests) (hkey : e.key = key)
+    (hk : e.kind = .streamWrite total) (hb : e.bound = bound) :
+    written ≤ total ∧ written ≤ bound := by
+  have hs := io_terminal_shape_required h e he hkey
+  rw [hk] at hs
+  have hs' : total = total ∧ written ≤ total ∧ written ≤ e.bound := by
+    simpa [IoRequestKind.acceptsTerminal] using hs
+  rcases hs' with ⟨_, hle, hleB⟩
+  exact ⟨hle, by simpa [hb] using hleB⟩
+
+/-- Every agreeing outcome satisfies well-formedness, admitted event agreement, legal refusal
+classification and valid refusal cause. -/
+theorem capability_every_outcome_method_agrees {Loop Handle Token Listener Stream Bytes : Type}
+    {seam : CapabilitySeam Loop Handle Token Listener Stream Bytes}
+    {loop : Loop} {handle : Handle} {token : Token} {listener : Listener}
+    {stream : Stream} {bytes : Bytes}
+    {handleOf : Handle → HandleId} {listenerOf : Listener → HandleId}
+    {streamOf : Stream → HandleId} {bytesLength : Bytes → Nat}
+    (_law : CapabilityLaw seam loop handle token listener stream bytes
+      handleOf listenerOf streamOf bytesLength)
+    (st : IoSeamState) (method : CapabilityKind) (o : SeamOutcome)
+    (acceptEvent : SeamEvent → Prop) (h : OutcomeAgrees st o method acceptEvent) :
+    o.WellFormed st ∧ (o.admitted = true → acceptEvent o.event) ∧
+      (o.admitted = false → ∃ r : RefusalClass, o.event = .refused r ∧
+        legalRefusalFor method r = true ∧ RefusalCauseValid method r = true) := by
+  rcases h with ⟨hw, he, hl, hc⟩
+  refine ⟨hw, he, ?_⟩
+  intro hf
+  rcases hl hf with ⟨r1, he1, hleg⟩
+  rcases hc hf with ⟨r2, he2, hvalid⟩
+  rw [he1] at he2
+  injection he2 with heq
+  subst heq
+  exact ⟨r1, he1, hleg, hvalid⟩
+
+/-- For the pure `referenceSeam` instance, the law's abstract success existentials have reachable
+witnesses (`IoSeamReachable`); the law itself requires only an accepted input, not reachability. -/
+theorem capability_success_existentials_reachable :
+    (∃ st h key, IoSeamReachable st ∧
+      (referenceSeam.readinessRegister 0 st h key).admitted = true) ∧
+    (∃ st hid key, IoSeamReachable st ∧
+      (referenceSeam.listenerAccept 0 st 1 hid key).admitted = true) ∧
+    (∃ st hid key, IoSeamReachable st ∧
+      (referenceSeam.streamConnect 0 st 1 hid key).admitted = true) ∧
+    (∃ st hid bound key, IoSeamReachable st ∧
+      (referenceSeam.streamRead 0 st 1 hid bound key).admitted = true) ∧
+    (∃ st hid bound key, IoSeamReachable st ∧
+      (referenceSeam.streamWrite 0 st 1 hid 0 bound key).admitted = true) := by
+  refine ⟨⟨ioS1, 0, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, ioSampleHandle, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  refine ⟨⟨ioS1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩, ?_⟩
+  exact ⟨ioS1, ioSampleHandle, 4, ioKey1, ioSampleReachable, by decide⟩
+
+/-- Counterexample: an adapter whose timer refusal uses `backpressure` violates the
+state-dependent refusal-cause law even though the tag is a legal refusal class. -/
+def wrongRefusalAdapter : CapabilitySeam Unit Unit Unit Unit Unit Unit where
+  readinessRegister := fun _ st _ _ => unrelatedRefusal st
+  readinessCancel := fun _ st _ _ => unrelatedRefusal st
+  cancel := fun _ st _ _ => unrelatedRefusal st
+  closeHandle := fun _ st _ _ => unrelatedRefusal st
+  timerArm := fun _ st _ _ _ =>
+    { state := st, event := .refused .backpressure, admitted := false }
+  timerCancel := fun _ st _ => unrelatedRefusal st
+  clockNow := fun _ st => st.clock
+  wakeCrossThread := fun _ st _ => unrelatedRefusal st
+  listenerBind := fun _ st _ _ => unrelatedRefusal st
+  listenerAccept := fun _ st _ _ _ => unrelatedRefusal st
+  streamConnect := fun _ st _ _ _ => unrelatedRefusal st
+  streamRead := fun _ st _ _ _ _ => unrelatedRefusal st
+  streamWrite := fun _ st _ _ _ _ _ => unrelatedRefusal st
+  streamClose := fun _ st _ _ => unrelatedRefusal st
+
+theorem capability_wrong_refusal_adapter_rejected :
+    ¬ CapabilityLaw wrongRefusalAdapter () () () () () ()
+      (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
+      (fun _ => HandleId.mk 0) (fun _ => 0) := by
+  intro law
+  have h := (law.timerArm_agrees ioSeamInitial 0 (TimerId.mk 0) (TokenId.mk 0)).refusal_cause_valid
+    rfl
+  rcases h with ⟨r, hev, hv⟩
+  dsimp [wrongRefusalAdapter] at hev
+  injection hev with heq
+  subst heq
+  exact absurd hv (by decide)
+
+theorem capability_wrong_event_adapter_rejected :
+    ¬ CapabilityLaw unrelatedReadinessAdapter () () () () () ()
+      (fun _ => HandleId.mk 0) (fun _ => HandleId.mk 0)
+      (fun _ => HandleId.mk 0) (fun _ => 0) :=
+  capability_unrelated_readiness_adapter_rejected
+
+/-- A timer cancel for a stale generation/token (no matching armed timer remains) has no
+transition. -/
+theorem io_timer_stale_cancel_refused {s : IoSeamState} {tid : TimerId}
+    {gen : Generation} {tok : TokenId}
+    (hstale : ∀ tm ∈ s.timers, tm.id = tid → tm.generation = gen → tm.tokenId = tok →
+      tm.armed = false) :
+    ¬ (∃ u, IoSeamStep (.timerCancelled tid gen tok) s u) := by
+  rintro ⟨u, step⟩
+  cases step with
+  | cancelTimer armed =>
+      rcases armed with ⟨tm, hmem, hid, hgen, htok, harmed⟩
+      have hfalse := hstale tm hmem hid hgen htok
+      rw [harmed] at hfalse
+      cases hfalse
+
+/-- Positive timer cancel witness: an armed timer at a current generation/token is disarmed by
+the matching cancel transition. -/
+theorem io_timer_current_cancel_witness :
+    ∃ (tid : TimerId) (gen : Generation) (tok : TokenId)
+      (sArmed sCancelled : IoSeamState),
+      IoSeamReachable sCancelled ∧
+        IoSeamStep (.timerArmed tid gen tok 5) ioSeamInitial sArmed ∧
+        IoSeamStep (.timerCancelled tid gen tok) sArmed sCancelled ∧
+        (∃ tm ∈ sCancelled.timers, tm.id = tid ∧ tm.generation = gen ∧
+          tm.tokenId = tok ∧ tm.armed = false ∧ tm.fired = false) := by
+  let tid : TimerId := TimerId.mk 0
+  let gen : Generation := refNextTimerGen ioSeamInitial
+  let tok : TokenId := TokenId.mk 0
+  let sArmed : IoSeamState := refTimerArmState ioSeamInitial 5 tid tok
+  let sCancelled : IoSeamState := refTimerCancelState sArmed
+    { timerId := tid, generation := gen, tokenId := tok }
+  have hArm : IoSeamStep (.timerArmed tid gen tok 5) ioSeamInitial sArmed :=
+    IoSeamStep.armTimer (s := ioSeamInitial) (tid := tid) (gen := gen)
+      (tok := tok) (duration := 5) (by decide)
+  have hrArmed : IoSeamReachable sArmed :=
+    IoSeamReachable.step (ev := .timerArmed tid gen tok 5) IoSeamReachable.init hArm
+  have hCancel : IoSeamStep (.timerCancelled tid gen tok) sArmed sCancelled :=
+    IoSeamStep.cancelTimer (s := sArmed) (tid := tid) (gen := gen) (tok := tok) (by decide)
+  have hrCancelled : IoSeamReachable sCancelled :=
+    IoSeamReachable.step (ev := .timerCancelled tid gen tok) hrArmed hCancel
+  refine ⟨tid, gen, tok, sArmed, sCancelled, hrCancelled, hArm, hCancel, ?_⟩
+  refine ⟨{ id := tid, generation := gen, tokenId := tok, due := 5,
+            armed := false, fired := false }, ?_, rfl, rfl, rfl, rfl, rfl⟩
+  simp [sCancelled, sArmed, refTimerCancelState, refTimerArmState, refNextTimerGen,
+    ioSeamInitial, tid, gen, tok, TimerId.mk, TokenId.mk]
+
+/-- Linked path: listener bind admits a handle, listener accept produces a typed submission, a
+terminal `acceptCompleted` records the child identity, and a fresh child handle registers. -/
+theorem reference_listener_accept_child_path :
+    ∃ (listenerHid childHid : HandleId) (key : RequestKey)
+      (sBind sAccept sAccepted sChild : IoSeamState),
+      IoSeamReachable sChild ∧
+        sBind = (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state ∧
+        (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).admitted = true ∧
+        (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).event =
+          .handleRegistered listenerHid (Generation.mk 0) ∧
+        IoSeamStep (.handleRegistered listenerHid (Generation.mk 0)) ioSeamInitial sBind ∧
+        key.handleId = listenerHid ∧ key.generation = Generation.mk 0 ∧
+        (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).admitted = true ∧
+        (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).event =
+          .submittedTyped key .listenerAccept 1 ∧
+        sAccept = (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state ∧
+        IoSeamStep (.submittedTyped key .listenerAccept 1) sBind sAccept ∧
+        IoSeamStep (.terminal key (.acceptCompleted childHid)) sAccept sAccepted ∧
+        sAccepted.requestStatusOf key = some (.terminal (.acceptCompleted childHid)) ∧
+        sAccepted.terminalEvents = [(key, .acceptCompleted childHid)] ∧
+        childHid ≠ listenerHid ∧
+        (∀ h ∈ sAccepted.handles, h.id ≠ childHid) ∧
+        IoSeamStep (.handleRegistered childHid (Generation.mk 0)) sAccepted sChild ∧
+        HandleOpen sChild childHid (Generation.mk 0) ∧
+        sChild.requestStatusOf key = some (.terminal (.acceptCompleted childHid)) := by
+  let listenerHid : HandleId := HandleId.mk 20
+  let childHid : HandleId := HandleId.mk 21
+  let key : RequestKey :=
+    { handleId := listenerHid, generation := Generation.mk 0,
+      requestId := RequestId.mk 1, tokenId := TokenId.mk 0 }
+  let sBind : IoSeamState :=
+    (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state
+  let sAccept : IoSeamState :=
+    (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state
+  let sAccepted : IoSeamState :=
+    { (sAccept.setRequestTerminal key (.acceptCompleted childHid) true) with
+      terminalEvents := sAccept.terminalEvents ++ [(key, .acceptCompleted childHid)] }
+  let sChild : IoSeamState :=
+    { sAccepted with
+      handles := sAccepted.handles ++
+        [{ id := childHid, generation := Generation.mk 0, phase := .open,
+           isListener := false, isStream := false, bound := false }] }
+  have hBindStep : IoSeamStep (.handleRegistered listenerHid (Generation.mk 0))
+      ioSeamInitial sBind :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := listenerHid)
+      (gen := Generation.mk 0) (by decide)
+  have hBindReach : IoSeamReachable sBind :=
+    IoSeamReachable.step (ev := .handleRegistered listenerHid (Generation.mk 0))
+      IoSeamReachable.init hBindStep
+  have hAcceptStep : IoSeamStep (.submittedTyped key .listenerAccept 1) sBind sAccept :=
+    IoSeamStep.submitTyped (s := sBind) (key := key) (kind := .listenerAccept)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hAcceptReach : IoSeamReachable sAccept :=
+    IoSeamReachable.step (ev := .submittedTyped key .listenerAccept 1)
+      hBindReach hAcceptStep
+  have hComplete : IoSeamStep (.terminal key (.acceptCompleted childHid)) sAccept sAccepted :=
+    IoSeamStep.complete (s := sAccept) key (.acceptCompleted childHid)
+      (by decide) (by decide) (by decide) (by decide)
+  have hAcceptedReach : IoSeamReachable sAccepted :=
+    IoSeamReachable.step (ev := .terminal key (.acceptCompleted childHid))
+      hAcceptReach hComplete
+  have hChildStep : IoSeamStep (.handleRegistered childHid (Generation.mk 0))
+      sAccepted sChild :=
+    IoSeamStep.registerHandle (s := sAccepted) (hid := childHid)
+      (gen := Generation.mk 0) (by decide)
+  have hChildReach : IoSeamReachable sChild :=
+    IoSeamReachable.step (ev := .handleRegistered childHid (Generation.mk 0))
+      hAcceptedReach hChildStep
+  have hBindOut : referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid =
+      { state := refBindState ioSeamInitial listenerHid,
+        event := .handleRegistered listenerHid (Generation.mk 0), admitted := true } := by
+    unfold referenceSeam
+    dsimp only
+    split
+    · rfl
+    · rename_i hcond
+      exfalso
+      exact hcond (by decide)
+  have hAcceptOut : referenceSeam.listenerAccept 0 sBind 20 listenerHid key =
+      { state := refSubmitState sBind key 1 .listenerAccept,
+        event := .submittedTyped key .listenerAccept 1, admitted := true } := by
+    unfold referenceSeam
+    dsimp only
+    split
+    · rfl
+    · rename_i hcond
+      exfalso
+      exact hcond (by decide)
+  have hsBind : sBind = refBindState ioSeamInitial listenerHid := by
+    change (referenceSeam.listenerBind 0 ioSeamInitial 0 listenerHid).state = _
+    rw [hBindOut]
+  have hsAccept : sAccept = refSubmitState sBind key 1 .listenerAccept := by
+    change (referenceSeam.listenerAccept 0 sBind 20 listenerHid key).state = _
+    rw [hAcceptOut]
+  refine ⟨listenerHid, childHid, key, sBind, sAccept, sAccepted, sChild,
+    hChildReach, rfl, rfl, rfl, hBindStep, rfl, rfl, rfl, rfl, rfl, hAcceptStep,
+    hComplete, ?_, ?_, by decide, by decide, hChildStep, ?_, ?_⟩
+  · dsimp only [sAccepted]
+    rw [hsAccept, hsBind]
+    decide
+  · dsimp only [sAccepted]
+    rw [hsAccept, hsBind]
+    decide
+  · refine ⟨IoHandleEntry.mk childHid (Generation.mk 0) .open false false false,
+      ?_, rfl, rfl, rfl⟩
+    simp [sChild]
+  · dsimp only [sChild, sAccepted]
+    rw [hsAccept, hsBind]
+    decide
+
+/-- Linked path: stream connect submits a typed connect request and completes with a typed
+connect terminal. -/
+theorem reference_stream_connect_completed_path :
+    ∃ (streamHid : HandleId) (key : RequestKey) (sH sSubmit sDone : IoSeamState),
+      IoSeamReachable sDone ∧
+        IoSeamStep (.handleRegistered streamHid (Generation.mk 0)) ioSeamInitial sH ∧
+        key.handleId = streamHid ∧ key.generation = Generation.mk 0 ∧
+        sSubmit = (referenceSeam.streamConnect 0 sH 30 streamHid key).state ∧
+        (referenceSeam.streamConnect 0 sH 30 streamHid key).admitted = true ∧
+        (referenceSeam.streamConnect 0 sH 30 streamHid key).event =
+          .submittedTyped key .streamConnect 1 ∧
+        IoSeamStep (.submittedTyped key .streamConnect 1) sH sSubmit ∧
+        IoSeamStep (.terminal key .connectCompleted) sSubmit sDone ∧
+        sDone.requestStatusOf key = some (.terminal .connectCompleted) := by
+  let streamHid : HandleId := HandleId.mk 30
+  let key : RequestKey :=
+    { handleId := streamHid, generation := Generation.mk 0,
+      requestId := RequestId.mk 1, tokenId := TokenId.mk 0 }
+  let sH : IoSeamState := refBindState ioSeamInitial streamHid
+  let sSubmit : IoSeamState := refSubmitState sH key 1 .streamConnect
+  let sDone : IoSeamState :=
+    { (sSubmit.setRequestTerminal key .connectCompleted true) with
+      terminalEvents := sSubmit.terminalEvents ++ [(key, .connectCompleted)] }
+  have hReg : IoSeamStep (.handleRegistered streamHid (Generation.mk 0))
+      ioSeamInitial sH :=
+    IoSeamStep.registerHandle (s := ioSeamInitial) (hid := streamHid)
+      (gen := Generation.mk 0) (by decide)
+  have hrH : IoSeamReachable sH :=
+    IoSeamReachable.step (ev := .handleRegistered streamHid (Generation.mk 0))
+      IoSeamReachable.init hReg
+  have hSub : IoSeamStep (.submittedTyped key .streamConnect 1) sH sSubmit :=
+    IoSeamStep.submitTyped (s := sH) (key := key) (kind := .streamConnect)
+      (bound := 1) (by decide) (by decide) (by decide) (by decide)
+  have hrSub : IoSeamReachable sSubmit :=
+    IoSeamReachable.step (ev := .submittedTyped key .streamConnect 1) hrH hSub
+  have hDone : IoSeamStep (.terminal key .connectCompleted) sSubmit sDone :=
+    IoSeamStep.complete (s := sSubmit) key .connectCompleted
+      (by decide) (by decide) (by decide) (by decide)
+  have hrDone : IoSeamReachable sDone :=
+    IoSeamReachable.step (ev := .terminal key .connectCompleted) hrSub hDone
+  have hSubOut : referenceSeam.streamConnect 0 sH 30 streamHid key =
+      { state := refSubmitState sH key 1 .streamConnect,
+        event := .submittedTyped key .streamConnect 1, admitted := true } := by
+    unfold referenceSeam
+    dsimp only
+    split
+    · rfl
+    · rename_i hcond
+      exfalso
+      exact hcond (by decide)
+  have hsSubmit : sSubmit = refSubmitState sH key 1 .streamConnect := by
+    change (referenceSeam.streamConnect 0 sH 30 streamHid key).state = _
+    rw [hSubOut]
+  refine ⟨streamHid, key, sH, sSubmit, sDone, hrDone, hReg, rfl, rfl, rfl, rfl, rfl,
+    hSub, hDone, ?_⟩
+  dsimp only [sDone]
+  rw [hsSubmit]
+  decide
+
+/-- Linked path: distinct read and write submissions, a 4-byte write completing 2 bytes leaves
+exactly suffix 2, and a read-completion terminal on the write key has no transition. -/
+theorem reference_write_suffix_path :
+    ∃ (keyR keyW : RequestKey) (sRead sBoth sWriteDone : IoSeamState),
+      IoSeamReachable sWriteDone ∧ keyR ≠ keyW ∧
+        sRead = (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).state ∧
+        (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).admitted = true ∧
+        (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).event =
+          .submittedTyped keyR .streamRead 4 ∧
+        IoSeamStep (.submittedTyped keyR .streamRead 4) ioS1 sRead ∧
+        sBoth = (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).state ∧
+        (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).admitted = true ∧
+        (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).event =
+          .submittedTyped keyW (.streamWrite 4) 4 ∧
+        IoSeamStep (.submittedTyped keyW (.streamWrite 4) 4) sRead sBoth ∧
+        sBoth.requestStatusOf keyR = some .pending ∧
+        sBoth.requestStatusOf keyW = some .pending ∧
+        IoSeamStep (.terminal keyW (.writeCompleted 2 4)) sBoth sWriteDone ∧
+        sWriteDone.requestStatusOf keyW = some (.terminal (.writeCompleted 2 4)) ∧
+        writeSuffix 4 2 = 2 ∧ IoRequestKind.writeSuffix (.streamWrite 4) 2 = 2 ∧
+        2 + writeSuffix 4 2 = 4 ∧
+        ¬ (∃ t', IoSeamStep (.terminal keyW (.readCompleted 1 false)) sWriteDone t') := by
+  let keyR : RequestKey :=
+    { handleId := ioSampleHandle, generation := ioSampleGen,
+      requestId := RequestId.mk 10, tokenId := ioSampleTok }
+  let keyW : RequestKey :=
+    { handleId := ioSampleHandle, generation := ioSampleGen,
+      requestId := RequestId.mk 11, tokenId := TokenId.mk 1 }
+  let sRead : IoSeamState :=
+    (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).state
+  let sBoth : IoSeamState :=
+    (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).state
+  let sWriteDone : IoSeamState :=
+    { (sBoth.setRequestTerminal keyW (.writeCompleted 2 4) true) with
+      terminalEvents := sBoth.terminalEvents ++ [(keyW, .writeCompleted 2 4)] }
+  have hReadStep : IoSeamStep (.submittedTyped keyR .streamRead 4) ioS1 sRead :=
+    IoSeamStep.submitTyped (s := ioS1) (key := keyR) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  have hrRead : IoSeamReachable sRead :=
+    IoSeamReachable.step (ev := .submittedTyped keyR .streamRead 4)
+      ioSampleReachable hReadStep
+  have hWriteStep : IoSeamStep (.submittedTyped keyW (.streamWrite 4) 4) sRead sBoth :=
+    IoSeamStep.submitTyped (s := sRead) (key := keyW) (kind := .streamWrite 4)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  have hrBoth : IoSeamReachable sBoth :=
+    IoSeamReachable.step (ev := .submittedTyped keyW (.streamWrite 4) 4)
+      hrRead hWriteStep
+  have hComplete : IoSeamStep (.terminal keyW (.writeCompleted 2 4)) sBoth sWriteDone :=
+    IoSeamStep.complete (s := sBoth) keyW (.writeCompleted 2 4)
+      (by decide) (by decide) (by decide) (by decide)
+  have hrDone : IoSeamReachable sWriteDone :=
+    IoSeamReachable.step (ev := .terminal keyW (.writeCompleted 2 4))
+      hrBoth hComplete
+  have hReadOut : referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR =
+      { state := refSubmitState ioS1 keyR 4 .streamRead,
+        event := .submittedTyped keyR .streamRead 4, admitted := true } := by
+    unfold referenceSeam
+    dsimp only
+    split
+    · rfl
+    · rename_i hcond
+      exfalso
+      exact hcond (by decide)
+  have hsRead : sRead = refSubmitState ioS1 keyR 4 .streamRead := by
+    change (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 keyR).state = _
+    rw [hReadOut]
+  have hWriteOut : referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW =
+      { state := refSubmitState sRead keyW 4 (.streamWrite 4),
+        event := .submittedTyped keyW (.streamWrite 4) 4, admitted := true } := by
+    unfold referenceSeam
+    dsimp only
+    split
+    · rfl
+    · rename_i hcond
+      exfalso
+      exact hcond (by decide)
+  have hsBoth : sBoth = refSubmitState sRead keyW 4 (.streamWrite 4) := by
+    change (referenceSeam.streamWrite 0 sRead 1 ioSampleHandle 4 4 keyW).state = _
+    rw [hWriteOut]
+  refine ⟨keyR, keyW, sRead, sBoth, sWriteDone, hrDone, by decide, rfl, rfl, rfl,
+    hReadStep, rfl, rfl, rfl, hWriteStep, ?_, ?_, hComplete, ?_, by decide, rfl,
+    by decide, io_duplicate_terminal_refused hComplete⟩
+  · change sBoth.requestStatusOf keyR = some .pending
+    rw [hsBoth, hsRead]
+    decide
+  · change sBoth.requestStatusOf keyW = some .pending
+    rw [hsBoth, hsRead]
+    decide
+  · dsimp only [sWriteDone]
+    rw [hsBoth, hsRead]
+    decide
+
+/-- Linked path: cancel-requested, cancellation win with physical acknowledgement still required
+before release, acknowledgement/release/retirement once, and the branch where completion wins
+after cancellation was requested. -/
+theorem reference_cancel_lifecycle_path :
+    ∃ (key : RequestKey) (sPending sCancelReq sCancelWon sAcked sReleased sRetired
+        sCompleteWins : IoSeamState),
+      IoSeamReachable sRetired ∧ IoSeamReachable sCompleteWins ∧
+        sPending = (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 key).state ∧
+        (referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 key).admitted = true ∧
+        IoSeamStep (.submittedTyped key .streamRead 4) ioS1 sPending ∧
+        sCancelReq = (referenceSeam.cancel 0 sPending 0 key).state ∧
+        (referenceSeam.cancel 0 sPending 0 key).admitted = true ∧
+        (referenceSeam.cancel 0 sPending 0 key).event = .cancelRequested key ∧
+        IoSeamStep (.cancelRequested key) sPending sCancelReq ∧
+        IoSeamStep (.cancelWon key) sCancelReq sCancelWon ∧
+        sCancelWon.requestStatusOf key = some (.terminal .cancelled) ∧
+        ¬ (∃ t', IoSeamStep (.bufferReleased key) sCancelWon t') ∧
+        IoSeamStep (.backendAcknowledged key) sCancelWon sAcked ∧
+        IoSeamStep (.bufferReleased key) sAcked sReleased ∧
+        IoSeamStep (.backendRetired key) sReleased sRetired ∧
+        sRetired.backendRetiredOf key = true ∧
+        ¬ (∃ t', IoSeamStep (.backendRetired key) sRetired t') ∧
+        IoSeamStep (.terminal key (.readCompleted 1 false)) sCancelReq sCompleteWins ∧
+        sCompleteWins.requestStatusOf key = some (.terminal (.readCompleted 1 false)) ∧
+        ¬ (∃ t', IoSeamStep (.cancelWon key) sCompleteWins t') := by
+  let key : RequestKey := ioKey1
+  let sPending : IoSeamState := refSubmitState ioS1 key 4 .streamRead
+  let sCancelReq : IoSeamState := sPending.setRequestStatus key .cancelRequested
+  let sCancelWon : IoSeamState :=
+    { (sCancelReq.setRequestTerminal key .cancelled false) with
+      terminalEvents := sCancelReq.terminalEvents ++ [(key, .cancelled)] }
+  let sAcked : IoSeamState := sCancelWon.setPhysicalAck key
+  let sReleased : IoSeamState := sAcked.setBufferReleased key
+  let sRetired : IoSeamState := sReleased.setBackendRetired key
+  let sCompleteWins : IoSeamState :=
+    { (sCancelReq.setRequestTerminal key (.readCompleted 1 false) true) with
+      terminalEvents := sCancelReq.terminalEvents ++ [(key, .readCompleted 1 false)] }
+  have hReadOut : referenceSeam.streamRead 0 ioS1 1 ioSampleHandle 4 key =
+      { state := sPending, event := .submittedTyped key .streamRead 4, admitted := true } := by
+    decide
+  have hPendingStep : IoSeamStep (.submittedTyped key .streamRead 4) ioS1 sPending :=
+    IoSeamStep.submitTyped (s := ioS1) (key := key) (kind := .streamRead)
+      (bound := 4) (by decide) (by decide) (by decide) (by decide)
+  have hrPending : IoSeamReachable sPending :=
+    IoSeamReachable.step (ev := .submittedTyped key .streamRead 4)
+      ioSampleReachable hPendingStep
+  have hCancelOut : referenceSeam.cancel 0 sPending 0 key =
+      { state := sCancelReq, event := .cancelRequested key, admitted := true } := by
+    decide
+  have hCancelStep : IoSeamStep (.cancelRequested key) sPending sCancelReq :=
+    IoSeamStep.requestCancel (s := sPending) (key := key) (by decide) (by decide)
+  have hrCancelReq : IoSeamReachable sCancelReq :=
+    IoSeamReachable.step (ev := .cancelRequested key) hrPending hCancelStep
+  have hWinCancel : IoSeamStep (.cancelWon key) sCancelReq sCancelWon :=
+    IoSeamStep.winCancel (s := sCancelReq) (key := key)
+      (by decide) (by decide) (by decide)
+  have hrCancelWon : IoSeamReachable sCancelWon :=
+    IoSeamReachable.step (ev := .cancelWon key) hrCancelReq hWinCancel
+  have hNoEarlyRelease : ¬ (∃ t', IoSeamStep (.bufferReleased key) sCancelWon t') := by
+    have h := io_cancel_won_requires_backend_ack (ioSeam_reachable_inv hrCancelReq) hWinCancel
+    rcases h with ⟨e, he, hkey, hstat, hack, hbrel, hno⟩
+    exact hno
+  have hAckStep : IoSeamStep (.backendAcknowledged key) sCancelWon sAcked :=
+    IoSeamStep.ackBackendCompletion (s := sCancelWon) (key := key) (by decide)
+  have hrAcked : IoSeamReachable sAcked :=
+    IoSeamReachable.step (ev := .backendAcknowledged key) hrCancelWon hAckStep
+  have hReleaseStep : IoSeamStep (.bufferReleased key) sAcked sReleased :=
+    IoSeamStep.releaseBuffer (s := sAcked) (key := key) (by decide)
+  have hrReleased : IoSeamReachable sReleased :=
+    IoSeamReachable.step (ev := .bufferReleased key) hrAcked hReleaseStep
+  have hRetireStep : IoSeamStep (.backendRetired key) sReleased sRetired :=
+    IoSeamStep.retireBackend (s := sReleased) (key := key) (by decide)
+  have hrRetired : IoSeamReachable sRetired :=
+    IoSeamReachable.step (ev := .backendRetired key) hrReleased hRetireStep
+  have hReqRetired : sRetired.requests =
+      [{ key := key, bound := 4, kind := .streamRead,
+         status := .terminal .cancelled, bufferReleased := true,
+         backendRetired := true, physicalAck := true }] := by
+    decide
+  have hReqCompleteWins : sCompleteWins.requests =
+      [{ key := key, bound := 4, kind := .streamRead,
+         status := .terminal (.readCompleted 1 false), bufferReleased := false,
+         backendRetired := false, physicalAck := true }] := by
+    decide
+  have hNoSecondRetire : ¬ (∃ t', IoSeamStep (.backendRetired key) sRetired t') := by
+    rintro ⟨t', step⟩
+    cases step with
+    | retireBackend _ released =>
+        rcases released with ⟨e, he, hkey, hterm, hbrel, hret⟩
+        rw [hReqRetired] at he
+        simp only [List.mem_singleton] at he
+        subst he
+        simp at hret
+  have hCompleteWin : IoSeamStep (.terminal key (.readCompleted 1 false))
+      sCancelReq sCompleteWins :=
+    IoSeamStep.complete (s := sCancelReq) key (.readCompleted 1 false)
+      (by decide) (by decide) (by decide) (by decide)
+  have hrCompleteWin : IoSeamReachable sCompleteWins :=
+    IoSeamReachable.step (ev := .terminal key (.readCompleted 1 false))
+      hrCancelReq hCompleteWin
+  have hNoCancelAfterComplete : ¬ (∃ t', IoSeamStep (.cancelWon key) sCompleteWins t') := by
+    rintro ⟨t', step⟩
+    cases step with
+    | winCancel _ live _ _ =>
+        rcases live with ⟨e, he, hkey, hauth⟩
+        rw [hReqCompleteWins] at he
+        simp only [List.mem_singleton] at he
+        subst he
+        rcases hauth with h | ⟨h, _⟩ <;> cases h
+  refine ⟨key, sPending, sCancelReq, sCancelWon, sAcked, sReleased, sRetired,
+    sCompleteWins, hrRetired, hrCompleteWin, rfl, rfl, hPendingStep, rfl, rfl, rfl,
+    hCancelStep, hWinCancel, ?_, hNoEarlyRelease, hAckStep, hReleaseStep, hRetireStep,
+    ?_, hNoSecondRetire, hCompleteWin, ?_, hNoCancelAfterComplete⟩
+  · dsimp only [sCancelWon]
+    rw [show (sCancelReq.setRequestTerminal key .cancelled false).requests =
+        sCancelReq.requests.map _ from rfl]
+    decide
+  · decide
+  · dsimp only [sCompleteWins]
+    decide
+
+/-- Linked path: readiness register/observe/withdraw before close; handle reuse invalidates stale
+readiness and refuses a stale observation. -/
+theorem reference_readiness_reuse_path :
+    ∃ (hid : HandleId) (sReg sObs sWithdraw sClosed sReused : IoSeamState),
+      IoSeamReachable sReused ∧
+        sReg = (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).state ∧
+        (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).admitted = true ∧
+        (referenceSeam.readinessRegister 0 ioS1 0 ioKey1).event =
+          .readinessRegistered hid ioSampleGen ioSampleTok ∧
+        IoSeamStep (.readinessRegistered hid ioSampleGen ioSampleTok) ioS1 sReg ∧
+        sObs = { sReg with readinessObservations := sReg.readinessObservations + 1 } ∧
+        IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) sReg sObs ∧
+        sObs.readiness = sReg.readiness ∧
+        ReadinessActive sObs hid ioSampleGen ioSampleTok ∧
+        sWithdraw = (referenceSeam.readinessCancel 0 sObs 0 ioKey1).state ∧
+        (referenceSeam.readinessCancel 0 sObs 0 ioKey1).admitted = true ∧
+        (referenceSeam.readinessCancel 0 sObs 0 ioKey1).event =
+          .readinessWithdrawn hid ioSampleGen ioSampleTok ∧
+        IoSeamStep (.readinessWithdrawn hid ioSampleGen ioSampleTok) sObs sWithdraw ∧
+        sClosed = (referenceSeam.closeHandle 0 sWithdraw 0 hid).state ∧
+        (referenceSeam.closeHandle 0 sWithdraw 0 hid).admitted = true ∧
+        (referenceSeam.closeHandle 0 sWithdraw 0 hid).event =
+          .handleClosed hid ioSampleGen ∧
+        IoSeamStep (.handleClosed hid ioSampleGen) sWithdraw sClosed ∧
+        IoSeamStep (.handleReused hid (Generation.mk 1)) sClosed sReused ∧
+        (∀ r ∈ sReused.readiness, r.handleId = hid → r.active = false) ∧
+        ¬ ReadinessActive sReused hid ioSampleGen ioSampleTok ∧
+        ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) sReused u) ∧
+        (referenceSeam.readinessCancel 0 sReused 0 ioKey1).admitted = false ∧
+        (referenceSeam.readinessCancel 0 sReused 0 ioKey1).event = .refused .invalid := by
+  let hid : HandleId := ioSampleHandle
+  let sOpen : IoSeamState := ioS1
+  let sReg : IoSeamState := refRegState sOpen ioKey1
+  let sObs : IoSeamState := { sReg with readinessObservations := sReg.readinessObservations + 1 }
+  let sWithdraw : IoSeamState := refWithdrawState sObs ioKey1
+  let sClosed : IoSeamState := refCloseHandleState sWithdraw hid ioSampleGen
+  let sReused : IoSeamState :=
+    { sClosed with
+      handles := sClosed.handles.map (fun h =>
+        if h.id = hid then { h with generation := Generation.mk 1, phase := .open } else h)
+      readiness := (sClosed.invalidateReadinessForHandle hid).readiness }
+  have hRegOut : referenceSeam.readinessRegister 0 sOpen 0 ioKey1 =
+      { state := sReg,
+        event := .readinessRegistered hid ioSampleGen ioSampleTok, admitted := true } := by
+    decide
+  have hRegStep : IoSeamStep (.readinessRegistered hid ioSampleGen ioSampleTok)
+      sOpen sReg :=
+    IoSeamStep.registerReadiness (s := sOpen) (key := ioKey1) (by decide) (by decide)
+  have hrReg : IoSeamReachable sReg :=
+    IoSeamReachable.step (ev := .readinessRegistered hid ioSampleGen ioSampleTok)
+      ioSampleReachable hRegStep
+  have hObsStep : IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) sReg sObs :=
+    IoSeamStep.observeReadiness (s := sReg) (hid := hid) (gen := ioSampleGen)
+      (tok := ioSampleTok) (by decide) (by decide)
+  have hrObs : IoSeamReachable sObs :=
+    IoSeamReachable.step (ev := .readinessObserved hid ioSampleGen ioSampleTok)
+      hrReg hObsStep
+  have hWithdrawOut : referenceSeam.readinessCancel 0 sObs 0 ioKey1 =
+      { state := sWithdraw,
+        event := .readinessWithdrawn hid ioSampleGen ioSampleTok, admitted := true } := by
+    decide
+  have hWithdrawStep : IoSeamStep (.readinessWithdrawn hid ioSampleGen ioSampleTok)
+      sObs sWithdraw :=
+    IoSeamStep.cancelReadiness (s := sObs) (hid := hid) (gen := ioSampleGen)
+      (tok := ioSampleTok) (by decide)
+  have hrWithdraw : IoSeamReachable sWithdraw :=
+    IoSeamReachable.step (ev := .readinessWithdrawn hid ioSampleGen ioSampleTok)
+      hrObs hWithdrawStep
+  have hCloseOut : referenceSeam.closeHandle 0 sWithdraw 0 hid =
+      { state := sClosed, event := .handleClosed hid ioSampleGen, admitted := true } := by
+    decide
+  have hCloseStep : IoSeamStep (.handleClosed hid ioSampleGen) sWithdraw sClosed :=
+    IoSeamStep.closeHandleEmpty (s := sWithdraw) (hid := hid) (gen := ioSampleGen)
+      (by decide) (by decide) (by decide)
+  have hrClosed : IoSeamReachable sClosed :=
+    IoSeamReachable.step (ev := .handleClosed hid ioSampleGen) hrWithdraw hCloseStep
+  have hReuseStep : IoSeamStep (.handleReused hid (Generation.mk 1)) sClosed sReused :=
+    IoSeamStep.reuseHandle (s := sClosed) (hid := hid) (newGen := Generation.mk 1) (by decide)
+  have hrReused : IoSeamReachable sReused :=
+    IoSeamReachable.step (ev := .handleReused hid (Generation.mk 1)) hrClosed hReuseStep
+  have hActiveObs : ReadinessActive sObs hid ioSampleGen ioSampleTok := by
+    refine ⟨{ handleId := hid, generation := ioSampleGen, tokenId := ioSampleTok, active := true },
+      ?_, rfl, rfl, rfl, rfl⟩
+    simp [sObs, sReg, refRegState, sOpen, ioS1, hid, ioKey1, ioSampleHandle,
+      ioSampleGen, ioSampleTok, HandleId.mk, Generation.mk, RequestId.mk, TokenId.mk]
+  have hReuseInvalidates := io_reuse_invalidates_readiness hReuseStep
+  have hNotActive : ¬ ReadinessActive sReused hid ioSampleGen ioSampleTok := by
+    rintro ⟨r, hr, hhid, hgen, htok, hact⟩
+    have hfalse := hReuseInvalidates r hr hhid
+    rw [hfalse] at hact
+    cases hact
+  have hStaleObs : ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok)
+      sReused u) :=
+    io_stale_readiness_unobservable_after_reuse hReuseStep ioSampleGen ioSampleTok
+  have hStaleCancelOut : referenceSeam.readinessCancel 0 sReused 0 ioKey1 =
+      { state := sReused, event := .refused .invalid, admitted := false } := by
+    decide
+  refine ⟨hid, sReg, sObs, sWithdraw, sClosed, sReused, hrReused, rfl, rfl, rfl,
+    hRegStep, rfl, hObsStep, rfl, hActiveObs, rfl, rfl, rfl, hWithdrawStep, rfl, rfl,
+    rfl, hCloseStep, hReuseStep, hReuseInvalidates, hNotActive, hStaleObs,
+    ?_, ?_⟩
+  · rw [hStaleCancelOut]
+  · rw [hStaleCancelOut]
+
+/-- Linked path: timer re-arm advances the timer generation and token, replacing the old entry so
+old-generation fire and stale-token/generation cancellation are refused. -/
+theorem reference_timer_rearm_path :
+    ∃ (tid : TimerId) (tokOld tokNew : TokenId) (gen1 gen2 : Generation)
+      (sArm0 sArm1 : IoSeamState),
+      IoSeamReachable sArm1 ∧
+        sArm0 = (referenceSeam.timerArm 0 ioSeamInitial 5 tid tokOld).state ∧
+        (referenceSeam.timerArm 0 ioSeamInitial 5 tid tokOld).admitted = true ∧
+        (referenceSeam.timerArm 0 ioSeamInitial 5 tid tokOld).event =
+          .timerArmed tid gen1 tokOld 5 ∧
+        gen1 = refNextTimerGen ioSeamInitial ∧
+        IoSeamStep (.timerArmed tid gen1 tokOld 5) ioSeamInitial sArm0 ∧
+        sArm1 = (referenceSeam.timerArm 0 sArm0 5 tid tokNew).state ∧
+        (referenceSeam.timerArm 0 sArm0 5 tid tokNew).admitted = true ∧
+        (referenceSeam.timerArm 0 sArm0 5 tid tokNew).event =
+          .timerArmed tid gen2 tokNew 5 ∧
+        gen2 = refNextTimerGen sArm0 ∧
+        IoSeamStep (.timerArmed tid gen2 tokNew 5) sArm0 sArm1 ∧
+        sArm1.timers = [{ id := tid, generation := gen2, tokenId := tokNew, due := 5,
+                          armed := true, fired := false }] ∧
+        gen2 ≠ gen1 ∧
+        ¬ (∃ u, IoSeamStep (.timerFired tid gen1) sArm1 u) ∧
+        (referenceSeam.timerCancel 0 sArm1
+          { timerId := tid, generation := gen1, tokenId := tokOld }).admitted = false ∧
+        ¬ (∃ u, IoSeamStep (.timerCancelled tid gen1 tokOld) sArm1 u) := by
+  let tid : TimerId := TimerId.mk 0
+  let tokOld : TokenId := TokenId.mk 0
+  let tokNew : TokenId := TokenId.mk 1
+  let gen1 : Generation := refNextTimerGen ioSeamInitial
+  let sArm0 : IoSeamState := refTimerArmState ioSeamInitial 5 tid tokOld
+  let gen2 : Generation := refNextTimerGen sArm0
+  let sArm1 : IoSeamState := refTimerArmState sArm0 5 tid tokNew
+  have hArm0Out : referenceSeam.timerArm 0 ioSeamInitial 5 tid tokOld =
+      { state := sArm0, event := .timerArmed tid gen1 tokOld 5, admitted := true } := by
+    decide
+  have hArm0Step : IoSeamStep (.timerArmed tid gen1 tokOld 5) ioSeamInitial sArm0 :=
+    IoSeamStep.armTimer (s := ioSeamInitial) (tid := tid) (gen := gen1)
+      (tok := tokOld) (duration := 5) (by decide)
+  have hrArm0 : IoSeamReachable sArm0 :=
+    IoSeamReachable.step (ev := .timerArmed tid gen1 tokOld 5)
+      IoSeamReachable.init hArm0Step
+  have hArm1Out : referenceSeam.timerArm 0 sArm0 5 tid tokNew =
+      { state := sArm1, event := .timerArmed tid gen2 tokNew 5, admitted := true } := by
+    decide
+  have hArm1Step : IoSeamStep (.timerArmed tid gen2 tokNew 5) sArm0 sArm1 :=
+    IoSeamStep.armTimer (s := sArm0) (tid := tid) (gen := gen2)
+      (tok := tokNew) (duration := 5) (by decide)
+  have hrArm1 : IoSeamReachable sArm1 :=
+    IoSeamReachable.step (ev := .timerArmed tid gen2 tokNew 5) hrArm0 hArm1Step
+  have hTimers : sArm1.timers =
+      [{ id := tid, generation := gen2, tokenId := tokNew, due := 5,
+         armed := true, fired := false }] := by
+    decide
+  have hGenNe : gen2 ≠ gen1 := by decide
+  have hOldFire : ¬ (∃ u, IoSeamStep (.timerFired tid gen1) sArm1 u) := by
+    rintro ⟨u, step⟩
+    cases step with
+    | fireTimer armed =>
+        rcases armed with ⟨tm, htm, hid, hgen, harm, hfired, hdue⟩
+        rw [hTimers] at htm
+        simp only [List.mem_singleton] at htm
+        subst htm
+        exact hGenNe hgen
+  have hStaleCancelOut : referenceSeam.timerCancel 0 sArm1
+      { timerId := tid, generation := gen1, tokenId := tokOld } =
+      { state := sArm1, event := .refused .invalid, admitted := false } := by
+    decide
+  have hStaleCancel : ¬ (∃ u, IoSeamStep (.timerCancelled tid gen1 tokOld) sArm1 u) := by
+    rintro ⟨u, step⟩
+    cases step with
+    | cancelTimer armed =>
+        rcases armed with ⟨tm, htm, hid, hgen, htok, harm⟩
+        rw [hTimers] at htm
+        simp only [List.mem_singleton] at htm
+        subst htm
+        exact hGenNe hgen
+  refine ⟨tid, tokOld, tokNew, gen1, gen2, sArm0, sArm1, hrArm1, rfl, rfl, rfl, rfl,
+    hArm0Step, rfl, rfl, rfl, rfl, hArm1Step, hTimers, hGenNe, hOldFire, ?_, hStaleCancel⟩
+  rw [hStaleCancelOut]
+
+/-- Linked path: two cross-thread wakes coalesce into one pending bit with a coalesced count, and
+the explicit clock advances only by its clock event. -/
+theorem reference_wake_clock_path :
+    ∃ (sWake1 sWake2 sClock : IoSeamState),
+      IoSeamReachable sClock ∧
+        sWake1 = (referenceSeam.wakeCrossThread 0 ioSeamInitial 0).state ∧
+        (referenceSeam.wakeCrossThread 0 ioSeamInitial 0).admitted = true ∧
+        (referenceSeam.wakeCrossThread 0 ioSeamInitial 0).event = .loopWakeQueued ∧
+        IoSeamStep .loopWakeQueued ioSeamInitial sWake1 ∧
+        sWake1.loopWakePending = true ∧ sWake1.loopWakeCoalesced = 0 ∧
+        sWake2 = (referenceSeam.wakeCrossThread 0 sWake1 0).state ∧
+        (referenceSeam.wakeCrossThread 0 sWake1 0).admitted = true ∧
+        (referenceSeam.wakeCrossThread 0 sWake1 0).event = .loopWakeQueued ∧
+        IoSeamStep .loopWakeQueued sWake1 sWake2 ∧
+        sWake2.loopWakePending = true ∧ sWake2.loopWakeCoalesced = 1 ∧
+        IoSeamStep (.clockAdvanced 7) sWake2 sClock ∧
+        sClock.clock = 7 ∧ referenceSeam.clockNow 0 sClock = 7 ∧
+        sWake2.clock ≤ sClock.clock := by
+  let sWake1 : IoSeamState := refWakeState ioSeamInitial
+  let sWake2 : IoSeamState := refWakeState sWake1
+  let sClock : IoSeamState := { sWake2 with clock := sWake2.clock + 7 }
+  have hWake1Out : referenceSeam.wakeCrossThread 0 ioSeamInitial 0 =
+      { state := sWake1, event := .loopWakeQueued, admitted := true } := by
+    decide
+  have hWake1Step : IoSeamStep .loopWakeQueued ioSeamInitial sWake1 :=
+    IoSeamStep.wakeCrossThread ioSeamInitial
+  have hrWake1 : IoSeamReachable sWake1 :=
+    IoSeamReachable.step (ev := .loopWakeQueued) IoSeamReachable.init hWake1Step
+  have hWake2Out : referenceSeam.wakeCrossThread 0 sWake1 0 =
+      { state := sWake2, event := .loopWakeQueued, admitted := true } := by
+    decide
+  have hWake2Step : IoSeamStep .loopWakeQueued sWake1 sWake2 :=
+    IoSeamStep.wakeCrossThread sWake1
+  have hrWake2 : IoSeamReachable sWake2 :=
+    IoSeamReachable.step (ev := .loopWakeQueued) hrWake1 hWake2Step
+  have hClockStep : IoSeamStep (.clockAdvanced 7) sWake2 sClock :=
+    IoSeamStep.advanceClock sWake2 7
+  have hrClock : IoSeamReachable sClock :=
+    IoSeamReachable.step (ev := .clockAdvanced 7) hrWake2 hClockStep
+  refine ⟨sWake1, sWake2, sClock, hrClock, rfl, rfl, rfl, hWake1Step, ?_, ?_, rfl, rfl,
+    rfl, hWake2Step, ?_, ?_, hClockStep, rfl, rfl, io_clock_monotone_step hClockStep⟩
+  · decide
+  · decide
+  · decide
+  · decide
+
+/-- Linked reachable paths through the actual `referenceSeam` instance: listener accept and stream
+connect terminal paths, bounded write suffix and duplicate terminal refusal, cancellation
+lifecycle with completion-wins branch, readiness withdrawal and handle reuse, timer re-arm,
+coalesced wake and monotone clock. -/
+theorem reference_io_linked_witness :
+    (∃ (s : IoSeamState) (key : RequestKey) (child : HandleId),
+      IoSeamReachable s ∧
+        s.requestStatusOf key = some (.terminal (.acceptCompleted child))) ∧
+    (∃ (s : IoSeamState) (key : RequestKey),
+      IoSeamReachable s ∧
+        s.requestStatusOf key = some (.terminal .connectCompleted)) ∧
+    (∃ (keyR keyW : RequestKey) (sBoth s : IoSeamState),
+      keyR ≠ keyW ∧ IoSeamReachable s ∧
+        sBoth.requestStatusOf keyR = some .pending ∧
+        s.requestStatusOf keyW = some (.terminal (.writeCompleted 2 4)) ∧
+        writeSuffix 4 2 = 2 ∧
+        ¬ (∃ t', IoSeamStep (.terminal keyW (.readCompleted 1 false)) s t')) ∧
+    (∃ (key : RequestKey) (sWon sRet sComplete : IoSeamState),
+      IoSeamReachable sRet ∧ IoSeamReachable sComplete ∧
+        sWon.requestStatusOf key = some (.terminal .cancelled) ∧
+        ¬ (∃ t', IoSeamStep (.bufferReleased key) sWon t') ∧
+        sRet.backendRetiredOf key = true ∧
+        ¬ (∃ t', IoSeamStep (.backendRetired key) sRet t') ∧
+        sComplete.requestStatusOf key = some (.terminal (.readCompleted 1 false)) ∧
+        ¬ (∃ t', IoSeamStep (.cancelWon key) sComplete t')) ∧
+    (∃ (hid : HandleId) (s : IoSeamState),
+      IoSeamReachable s ∧
+        ¬ ReadinessActive s hid ioSampleGen ioSampleTok ∧
+        ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) s u)) ∧
+    (∃ (tid : TimerId) (tokOld : TokenId) (gen1 gen2 : Generation)
+        (s : IoSeamState),
+      IoSeamReachable s ∧ gen1 ≠ gen2 ∧
+        ¬ (∃ u, IoSeamStep (.timerFired tid gen1) s u) ∧
+        ¬ (∃ u, IoSeamStep (.timerCancelled tid gen1 tokOld) s u)) ∧
+    (∃ (sWake2 sClock : IoSeamState),
+      IoSeamReachable sClock ∧ sWake2.loopWakeCoalesced = 1 ∧
+        sClock.clock = 7 ∧ referenceSeam.clockNow 0 sClock = 7) := by
+  have h1 : ∃ (s : IoSeamState) (key : RequestKey) (child : HandleId),
+      IoSeamReachable s ∧
+        s.requestStatusOf key = some (.terminal (.acceptCompleted child)) := by
+    rcases reference_listener_accept_child_path with
+      ⟨_, child, key, _, _, _, s, hr, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+        _, hstat⟩
+    exact ⟨s, key, child, hr, hstat⟩
+  have h2 : ∃ (s : IoSeamState) (key : RequestKey),
+      IoSeamReachable s ∧
+        s.requestStatusOf key = some (.terminal .connectCompleted) := by
+    rcases reference_stream_connect_completed_path with
+      ⟨_, key, _, _, s, hr, _, _, _, _, _, _, _, _, hstat⟩
+    exact ⟨s, key, hr, hstat⟩
+  have h3 : ∃ (keyR keyW : RequestKey) (sBoth s : IoSeamState),
+      keyR ≠ keyW ∧ IoSeamReachable s ∧
+        sBoth.requestStatusOf keyR = some .pending ∧
+        s.requestStatusOf keyW = some (.terminal (.writeCompleted 2 4)) ∧
+        writeSuffix 4 2 = 2 ∧
+        ¬ (∃ t', IoSeamStep (.terminal keyW (.readCompleted 1 false)) s t') := by
+    rcases reference_write_suffix_path with
+      ⟨keyR, keyW, _, sBoth, s, hr, hne, _, _, _, _, _, _, _, _, h11, _, _, h14, h15,
+        _, _, hno⟩
+    exact ⟨keyR, keyW, sBoth, s, hne, hr, h11, h14, h15, hno⟩
+  have h4 : ∃ (key : RequestKey) (sWon sRet sComplete : IoSeamState),
+      IoSeamReachable sRet ∧ IoSeamReachable sComplete ∧
+        sWon.requestStatusOf key = some (.terminal .cancelled) ∧
+        ¬ (∃ t', IoSeamStep (.bufferReleased key) sWon t') ∧
+        sRet.backendRetiredOf key = true ∧
+        ¬ (∃ t', IoSeamStep (.backendRetired key) sRet t') ∧
+        sComplete.requestStatusOf key = some (.terminal (.readCompleted 1 false)) ∧
+        ¬ (∃ t', IoSeamStep (.cancelWon key) sComplete t') := by
+    rcases reference_cancel_lifecycle_path with
+      ⟨key, _, _, sWon, _, _, sRet, sComplete, hrRet, hrComplete, _, _, _, _, _, _, _,
+        _, hWonStat, hNoRel, _, _, _, hRetTrue, hNoRet, _, hCompStat, hNoCancel⟩
+    exact ⟨key, sWon, sRet, sComplete, hrRet, hrComplete, hWonStat, hNoRel, hRetTrue,
+      hNoRet, hCompStat, hNoCancel⟩
+  have h5 : ∃ (hid : HandleId) (s : IoSeamState),
+      IoSeamReachable s ∧
+        ¬ ReadinessActive s hid ioSampleGen ioSampleTok ∧
+        ¬ (∃ u, IoSeamStep (.readinessObserved hid ioSampleGen ioSampleTok) s u) := by
+    rcases reference_readiness_reuse_path with
+      ⟨hid, _, _, _, _, s, hr, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+        hNot, hStale, _, _⟩
+    exact ⟨hid, s, hr, hNot, hStale⟩
+  have h6 : ∃ (tid : TimerId) (tokOld : TokenId) (gen1 gen2 : Generation)
+      (s : IoSeamState),
+      IoSeamReachable s ∧ gen1 ≠ gen2 ∧
+        ¬ (∃ u, IoSeamStep (.timerFired tid gen1) s u) ∧
+        ¬ (∃ u, IoSeamStep (.timerCancelled tid gen1 tokOld) s u) := by
+    rcases reference_timer_rearm_path with
+      ⟨tid, tokOld, _, gen1, gen2, _, s, hr, _, _, _, _, _, _, _, _, _, _, _, hne,
+        hFire, _, hCancel⟩
+    exact ⟨tid, tokOld, gen1, gen2, s, hr, hne.symm, hFire, hCancel⟩
+  have h7 : ∃ (sWake2 sClock : IoSeamState),
+      IoSeamReachable sClock ∧ sWake2.loopWakeCoalesced = 1 ∧
+        sClock.clock = 7 ∧ referenceSeam.clockNow 0 sClock = 7 := by
+    rcases reference_wake_clock_path with
+      ⟨_, sWake2, sClock, hr, _, _, _, _, _, _, _, _, _, _, _, hCoalesced, _, hClock,
+        hNow, _⟩
+    exact ⟨sWake2, sClock, hr, hCoalesced, hClock, hNow⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
+
+theorem referenceSeam_wake_and_clock_witness :
+    (referenceSeam.clockNow 0 ioSeamInitial = 0) ∧
+      (referenceSeam.wakeCrossThread 0 ioSeamInitial 0).admitted = true ∧
+      IoSeamStep .loopWakeQueued ioSeamInitial
+        (referenceSeam.wakeCrossThread 0 ioSeamInitial 0).state := by
+  refine ⟨rfl, rfl, ?_⟩
+  exact IoSeamStep.wakeCrossThread ioSeamInitial
+
+theorem wake_proto_register_after_close_refused {s t : WakeProtoState} {wid : WaiterId}
+    {owner : Option OwnerId} {policy : RoutePolicy}
+    (h : WakeProtoStep (.register wid owner policy) s t) : s.closePhase = .open := by
+  cases h with
+  | register openPhase _ _ => exact openPhase
+
+theorem wake_proto_park_after_close_refused {s t : WakeProtoState} {wid : WaiterId}
+    (h : WakeProtoStep (.park wid) s t) : s.closePhase = .open := by
+  cases h with
+  | park openPhase _ _ => exact openPhase
+
+theorem wake_proto_repark_after_close_refused {s t : WakeProtoState} {wid : WaiterId}
+    (h : WakeProtoStep (.repark wid) s t) : s.closePhase = .open := by
+  cases h with
+  | repark openPhase _ _ => exact openPhase
+
+theorem wake_proto_ready_blocks_close_settlement {s t : WakeProtoState}
+    (h : WakeProtoStep .settleClose s t) : s.ready = false := by
+  cases h with
+  | settleClose _ notReady _ => exact notReady
+
+
+theorem wake_proto_close_with_ready_stays_closing :
+    ∃ s : WakeProtoState, WakeProtoReachable s ∧ s.closePhase = .closing ∧
+      s.ready = true ∧ ¬ (∃ v, WakeProtoStep .settleClose s v) := by
+  let s0 := wakeProtoInitial
+  let s1 : WakeProtoState :=
+    { s0 with committed := true, ready := true, committedPayload := some (PayloadId.mk 1), closePhase := .closing }
+  let s1c : WakeProtoState :=
+    { s0 with committed := true, ready := true, committedPayload := some (PayloadId.mk 1) }
+  have hc : WakeProtoStep (.commit (PayloadId.mk 1)) s0 s1c :=
+    WakeProtoStep.commitNoParked (by decide) (by decide) (by decide)
+  have hcl : WakeProtoStep .close s1c s1 :=
+    WakeProtoStep.closeNoParked (by decide) (by decide)
+  have hr : WakeProtoReachable s1 :=
+    WakeProtoReachable.step
+      (WakeProtoReachable.step WakeProtoReachable.init hc) hcl
+  refine ⟨s1, hr, rfl, rfl, ?_⟩
+  intro hx
+  rcases hx with ⟨v, step⟩
+  cases step with
+  | settleClose _ notReady _ =>
+      simp [s1, wakeProtoInitial] at notReady
+
+theorem wake_proto_resolve_entry_requires_unresolved {s t : WakeProtoState}
+    {nid : NoticeId} {wid : WaiterId} {gen : Generation}
+    {outcome : ResolutionOutcome} {cleanup : Option OwnerId}
+    (h : WakeProtoStep (.resolveEntry nid wid gen outcome cleanup) s t) :
+    ∃ n ∈ s.notices, ∃ dw ∈ n.waiters, n.noticeId = nid ∧
+      dw.waiterId = wid ∧ dw.generation = gen ∧ dw.resolution.isNone ∧
+      dw.retired = false := by
+  cases h with
+  | resolveEntry found _ _ => exact found
+
+theorem wake_proto_retire_requires_cause {dws : List DetachedWaiter} {cause : RetireCause} :
+    ∀ dw ∈ retireDetachedEntries dws cause, dw.resolution.isSome = true ∨
+      (dw.retired = true ∧ dw.retireCause = some cause) := by
+  intro dw hdw
+  unfold retireDetachedEntries at hdw
+  simp only [List.mem_map] at hdw
+  rcases hdw with ⟨dw0, hdw0, rfl⟩
+  cases hres : dw0.resolution with
+  | none => simp [hres]
+  | some x => simp [hres]
+
+theorem wake_proto_resolve_requires_allowed {s t : WakeProtoState}
+    {nid : NoticeId} {outcome : ResolutionOutcome}
+    (h : WakeProtoStep (.resolve nid outcome) s t) :
+    ∃ n ∈ s.notices, n.noticeId = nid ∧ s.noticeAllows n outcome := by
+  cases h with
+  | resolve _ allowed => exact allowed
+
+theorem ring_wake_batch_failure_requires_debt {s t : RingState} {notify : NotifyOutcome}
+    {obs : RingObservation} (h : RingStep (.wakeBatch notify) s t obs)
+    (fail : notify.isFailure = true) :
+    ∃ pid, s.kickDebt = some pid ∧ pid ∈ s.retained ∧
+      t.kickDebt = none ∧ t.retained = s.retained ∧ t.phase = .closing ∧
+      ¬ (∃ t' obs', RingStep (.wakeBatch notify) t t' obs') := by
+  cases h with
+  | wakeBatchOk debt kickOk =>
+      rw [fail] at kickOk; cases kickOk
+  | wakeBatchFailed debt kickFail =>
+      rcases debt with ⟨pid, hdebt, hmem⟩
+      refine ⟨pid, hdebt, hmem, rfl, rfl, rfl, ?_⟩
+      intro hx
+      rcases hx with ⟨t', obs', step'⟩
+      cases step' with
+      | wakeBatchOk debt' _ =>
+          rcases debt' with ⟨p', hp', _⟩
+          simp at hp'
+      | wakeBatchFailed debt' _ =>
+          rcases debt' with ⟨p', hp', _⟩
+          simp at hp'
+
+theorem ring_close_notify_failure_requires_arm {s t : RingState} {notify : NotifyOutcome}
+    {obs : RingObservation} (h : RingStep (.close notify) s t obs)
+    (fail : notify.isFailure = true) : s.armed = true := by
+  cases h with
+  | closeClean _ _ kickOk => rw [fail] at kickOk; cases kickOk
+  | closeNotifyFailed _ _ armed _ => exact armed
+  | closeRepeat notOpen noFail =>
+      rw [fail] at noFail
+      cases noFail
+
+theorem ring_wrong_owner_precedes_fault {s : RingState} {pid : PayloadId}
+    {owner expected : OwnerId} {notify : NotifyOutcome}
+    (rec : s.owner = some expected) (mismatch : some owner ≠ some expected) :
+    ∃ t' obs', RingStep (.offer pid (some owner) notify) s t' obs' ∧
+      obs'.commit = some (.refusedBeforeCommit .wrongOwner) ∧
+      t' = { s with refusedPayloads := s.refusedPayloads ++ [pid] } := by
+  refine ⟨{ s with refusedPayloads := s.refusedPayloads ++ [pid] },
+    RingState.observe { s with refusedPayloads := s.refusedPayloads ++ [pid] }
+      (some (.refusedBeforeCommit .wrongOwner)) none, ?_, rfl, rfl⟩
+  exact RingStep.offerWrongOwner (expected := expected) rec mismatch
+
+theorem ring_owner_set_reachable :
+    ∃ s : RingState, RingReachable s ∧ s.owner = some (OwnerId.mk 7) ∧
+      s.retained = [] ∧ ∃ t obs,
+        RingStep (.offer (PayloadId.mk 1) (some (OwnerId.mk 9)) .delivered)
+          s t obs ∧ obs.commit = some (.refusedBeforeCommit .wrongOwner) := by
+  let s0 := ringInitial
+  let s1 : RingState := { s0 with owner := some (OwnerId.mk 7) }
+  have hset : RingStep (.setOwner (OwnerId.mk 7)) s0 s1
+      (RingState.observe s1 none none) :=
+    RingStep.setOwner (by decide) (by decide) (by decide) (by decide)
+  have hr : RingReachable s1 := RingReachable.step RingReachable.init hset
+  let s2 : RingState := { s1 with refusedPayloads := s1.refusedPayloads ++ [PayloadId.mk 1] }
+  let obs : RingObservation :=
+    RingState.observe s2 (some (.refusedBeforeCommit .wrongOwner)) none
+  have hoff : RingStep (.offer (PayloadId.mk 1) (some (OwnerId.mk 9)) .delivered) s1 s2 obs :=
+    RingStep.offerWrongOwner (s := s1) (pid := PayloadId.mk 1)
+      (owner := some (OwnerId.mk 9)) (notify := .delivered)
+      (expected := OwnerId.mk 7) (by decide) (by decide)
+  exact ⟨s1, hr, rfl, rfl, s2, obs, hoff, rfl⟩
+
+def ringABStart : RingState := { ringInitial with armed := true }
+
+def ringABEnd : RingState :=
+  { ringInitial with
+      armed := false
+      phase := .closing
+      faulted := true
+      kickDebt := some (PayloadId.mk 1)
+      faultedPayload := some (PayloadId.mk 1)
+      faultedCommits := [PayloadId.mk 1]
+      notificationFailures := [(PayloadId.mk 1, .kickFailed)]
+      retained := [PayloadId.mk 1]
+      drainable := [PayloadId.mk 1]
+      accepted := [PayloadId.mk 1]
+      refusedPayloads := [PayloadId.mk 2] }
+
 /-! ## Falsifiable implementation/history relation -/
 /-- Identity of one concrete or abstract call in the common history relation. -/
 structure CallId where
   val : Nat
+deriving DecidableEq, Repr
+
+/-- Observable effects attached to one call occurrence. The ownership/waiter effects
+(`retained`, `delivered`, `notified`) are joined by effect evidence for lock-scope ownership,
+allocation, callback invocation and policy decision, each carrying the owner/actor identity it is
+attributed to. -/
+inductive HistoryEffect where
+  | retained (p : PayloadId)
+  | delivered (p : PayloadId)
+  | notified (o : OwnerId)
+  /-- Ownership of one short native lock scope by `owner`. -/
+  | lockScope (owner : OwnerId)
+  /-- An allocation attributed to `actor`. -/
+  | allocated (actor : OwnerId)
+  /-- A callback invocation attributed to `actor`. -/
+  | callbackInvoked (actor : OwnerId)
+  /-- A policy decision attributed to `actor`. -/
+  | policyDecided (actor : OwnerId)
+  | none
 deriving DecidableEq, Repr
 
 inductive ObligationOp where
@@ -11379,6 +16024,8 @@ inductive ObligationOp where
   | take (payload : PayloadId) (credit : CreditId) (receiver : OwnerId)
   | wake (owner : OwnerId) (payload : PayloadId)
   | close
+  /-- An accepted call whose evidence is one call effect `e` with no state change. -/
+  | effect (e : HistoryEffect)
 deriving DecidableEq, Repr
 
 inductive CallResult where
@@ -11387,13 +16034,6 @@ inductive CallResult where
   | submitted (key : RequestId)
   | completed (key : RequestId)
   | cancelled
-deriving DecidableEq, Repr
-
-inductive HistoryEffect where
-  | retained (p : PayloadId)
-  | delivered (p : PayloadId)
-  | notified (o : OwnerId)
-  | none
 deriving DecidableEq, Repr
 
 inductive IdentityTransfer where
@@ -11433,6 +16073,12 @@ structure ConcreteCall where
   result : CallResult := .accepted
   effects : List HistoryEffect := []
   transfers : List IdentityTransfer := []
+  /-- Optional earlier commit point: effects/transfers become visible before the call returns. -/
+  committedAt : Option Nat := none
+  committedEffects : List HistoryEffect := []
+  committedTransfers : List IdentityTransfer := []
+  /-- Whether the invocation has returned; a pending invocation has committed effects first. -/
+  returned : Bool := true
 deriving DecidableEq, Repr
 
 def ConcreteCall.signature (c : ConcreteCall) : CallSignature :=
@@ -11504,7 +16150,8 @@ def historyInitial : HistoryState := {}
 
 /-- Abstract seam semantics for one call: send commits a payload and creates a credit; take
 requires the committed payload, its owner receiver and a pending credit; wake requires the owner;
-submission/completion keep their pending/settled distinction. -/
+accepted submission requires open admission and a fresh key; completion keeps the pending/settled
+distinction. -/
 inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop where
   | send (p : PayloadId) (c : CreditId)
       (hop : a.op = .send p c a.recipient) (hres : a.result = .accepted)
@@ -11534,6 +16181,7 @@ inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop 
       HistoryStep a s s
   | submit (key : RequestId)
       (hop : a.op = .submit key) (hres : a.result = .submitted key)
+      (openAdmit : s.closed = false)
       (fresh : key ∉ s.submittedKeys ∧ key ∉ s.completedKeys) :
       HistoryStep a s { s with submittedKeys := s.submittedKeys ++ [key] }
   | complete (key : RequestId)
@@ -11542,6 +16190,49 @@ inductive HistoryStep (a : AbstractCall) : HistoryState -> HistoryState -> Prop 
       HistoryStep a s { s with completedKeys := s.completedKeys ++ [key] }
   | close (hop : a.op = .close) (openAdmit : s.closed = false) :
       HistoryStep a s { s with closed := true }
+  /-- An accepted effect-bearing call carries exactly its call effect, no transfers and leaves
+  the history state unchanged. -/
+  | effect (e : HistoryEffect)
+      (hop : a.op = .effect e) (hres : a.result = .accepted)
+      (heff : a.effects = [e])
+      (htr : a.transfers = []) :
+      HistoryStep a s s
+  | refuse (r : RefusalClass)
+      (hres : a.result = .refused r)
+      (heff : a.effects = [])
+      (htr : a.transfers = []) :
+      HistoryStep a s s
+
+/-- An accepted abstract submit step requires open admission: `HistoryStep.submit` carries
+`s.closed = false`, so no accepted submit transition exists from a closed state. A refused submit
+is the `refuse` transition with result `.refused r` rather than `.submitted key`. -/
+theorem history_submit_requires_open {a : AbstractCall} {s t : HistoryState} {key : RequestId}
+    (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key) :
+    s.closed = false := by
+  cases h with
+  | send _ _ hsend _ _ _ _ _ =>
+      rw [hop] at hsend
+      cases hsend
+  | take _ _ htake _ _ _ _ _ =>
+      rw [hop] at htake
+      cases htake
+  | wake _ hwake _ _ =>
+      rw [hop] at hwake
+      cases hwake
+  | submit _ _ _ openAdmit _ =>
+      exact openAdmit
+  | complete _ hcomplete _ _ =>
+      rw [hop] at hcomplete
+      cases hcomplete
+  | close hclose _ =>
+      rw [hop] at hclose
+      cases hclose
+  | effect _ heffect _ _ _ =>
+      rw [hop] at heffect
+      cases heffect
+  | refuse r href _ _ =>
+      rw [hres] at href
+      cases href
 
 inductive AbstractTrace : HistoryState -> List AbstractCall -> HistoryState -> Prop where
   | nil (s : HistoryState) : AbstractTrace s [] s
@@ -11562,15 +16253,21 @@ def TransferCommitted (ts : List IdentityTransfer) : List PayloadId :=
     | .payloadTaken p _ => acc.filter (fun x => decide (x ≠ p))
     | _ => acc) []
 
+def ConcreteCall.effectTime (c : ConcreteCall) : Nat :=
+  match c.committedAt with
+  | some t => if c.returned then c.returnedAt else t
+  | none => c.returnedAt
+
 def ConcreteHistory.transfersAt (h : ConcreteHistory) (t : Nat) : List IdentityTransfer :=
-  (h.calls.filter (fun c => decide (c.returnedAt ≤ t))).flatMap (fun c => c.transfers)
+  (h.calls.filter (fun c => decide (c.effectTime ≤ t))).flatMap (fun c =>
+    if c.returned then c.transfers else c.committedTransfers)
 
 def AbstractExecution.transfersAt (abs : AbstractExecution) (t : Nat) : List IdentityTransfer :=
   (abs.calls.filter (fun a => decide (a.linAt ≤ t))).flatMap (fun a => a.transfers)
 
 def historyBoundaries (h : ConcreteHistory) (abs : AbstractExecution) : List Nat :=
   h.calls.map (fun c => c.returnedAt) ++ h.calls.map (fun c => c.invokedAt) ++
-    abs.calls.map (fun a => a.linAt)
+    h.calls.filterMap (fun c => c.committedAt) ++ abs.calls.map (fun a => a.linAt)
 
 def prefixPreservedB (h : ConcreteHistory) (abs : AbstractExecution) : Bool :=
   (historyBoundaries h abs).all (fun t =>
@@ -11603,12 +16300,96 @@ structure AbstractLegal (abs : AbstractExecution) : Prop where
   lin_order : abs.calls.Pairwise (fun a b => a.linAt ≤ b.linAt)
   completions_legal : ∀ comp ∈ abs.completions,
     ∃ a ∈ abs.calls, a.id = comp.callId ∧ a.result = .submitted comp.key ∧ a.linAt ≤ comp.completedAt
+  completions_nodup : (abs.completions.map fun c => c.key).Nodup
+  completion_results_valid : ∀ comp ∈ abs.completions, comp.result = .completed comp.key
+  completion_transfers_backed : ∀ comp ∈ abs.completions, ∀ tr ∈ comp.transfers,
+    ∃ a ∈ abs.calls, tr ∈ a.transfers
 
-/-- Falsifiable common acceptance relation: an abstract execution is legal and matches the
-concrete history's invocation ids, arguments, outcomes, effects, identity transfers, linearization
-windows and nonoverlapping real-time order, with pending-credit/committed-prefix preservation. -/
+/-- A send occurrence visible to the concrete relationship checks. -/
+structure ConcreteSend where
+  payload : PayloadId
+  credit : CreditId
+  receiver : OwnerId
+  time : Nat
+deriving DecidableEq, Repr
+
+/-- A take occurrence visible to the concrete relationship checks. -/
+structure ConcreteTake where
+  payload : PayloadId
+  credit : CreditId
+  receiver : OwnerId
+  time : Nat
+deriving DecidableEq, Repr
+
+def concreteSends (calls : List ConcreteCall) : List ConcreteSend :=
+  calls.filterMap fun c =>
+    match c.op with
+    | .send p cr r => some { payload := p, credit := cr, receiver := r, time := c.invokedAt }
+    | _ => none
+
+def concreteTakes (calls : List ConcreteCall) : List ConcreteTake :=
+  calls.filterMap fun c =>
+    match c.op with
+    | .take p cr r => some { payload := p, credit := cr, receiver := r, time := c.invokedAt }
+    | _ => none
+
+def concreteTakesBacked (calls : List ConcreteCall) : Bool :=
+  (concreteTakes calls).all fun t =>
+    (concreteSends calls).any fun s =>
+      s.payload = t.payload ∧ s.credit = t.credit ∧ s.receiver = t.receiver
+
+def concreteFifoOK (calls : List ConcreteCall) : Bool :=
+  (concreteSends calls).all fun s1 =>
+    (concreteSends calls).all fun s2 =>
+      if s1.receiver = s2.receiver ∧ s1.payload ≠ s2.payload ∧ s1.time < s2.time then
+        match (concreteTakes calls).find? (fun t => decide (t.payload = s1.payload)),
+              (concreteTakes calls).find? (fun t => decide (t.payload = s2.payload)) with
+        | some t1, some t2 => decide (t1.time ≤ t2.time)
+        | _, _ => true
+      else true
+
+def concreteCloseOK (calls : List ConcreteCall) : Bool :=
+  calls.all fun c =>
+    match c.op with
+    | .close => decide (c.effects = [] ∧ c.transfers = [] ∧ c.committedEffects = [])
+    | _ => true
+
+def concreteSubmitAfterCloseOK (calls : List ConcreteCall) : Bool :=
+  calls.all fun close =>
+    match close.op with
+    | .close =>
+        calls.all fun c =>
+          match c.op with
+          | .submit _ => decide (c.invokedAt ≤ close.returnedAt)
+          | _ => true
+    | _ => true
+
+def concreteRefusalEffectFree (calls : List ConcreteCall) : Bool :=
+  calls.all fun c =>
+    match c.result with
+    | .refused _ =>
+        decide (c.effects = [] ∧ c.transfers = [] ∧ c.committedEffects = [])
+    | _ => true
+
+def concreteCompletionChecks (calls : List ConcreteCall)
+    (comps : List ConcreteCompletion) : Bool :=
+  decide ((comps.map fun c => c.key).Nodup) &&
+  comps.all fun comp =>
+    decide (comp.result = .completed comp.key) &&
+    comp.transfers.all fun tr =>
+      (calls.flatMap (fun call => call.transfers)).contains tr
+
+def concreteHistoryOK (h : ConcreteHistory) : Bool :=
+  concreteCompletionChecks h.calls h.completions &&
+  concreteTakesBacked h.calls && concreteFifoOK h.calls &&
+  concreteCloseOK h.calls && concreteSubmitAfterCloseOK h.calls &&
+  concreteRefusalEffectFree h.calls
+
+/-- Common acceptance relation: concrete validity (one-shot completions, keyed result/transfers,
+credit-payload pairing and FIFO, effect-free close/refusal, no post-close submit), an abstract
+execution that is legal under the shared state machine, and a matched concrete/abstract history. -/
 def HistoryAccepted (h : ConcreteHistory) (abs : AbstractExecution) : Prop :=
-  AbstractLegal abs ∧ HistoryMatches h abs
+  concreteHistoryOK h = true ∧ AbstractLegal abs ∧ HistoryMatches h abs
 
 /-- The open common obligation over an implementation's admissible concrete histories. A native
 implementation must satisfy it; the abstract target itself is not discharged. -/
@@ -11758,11 +16539,16 @@ theorem history_relation_accepts_good :
     have htr : AbstractTrace historyInitial [aSend, aTake] s2 :=
       AbstractTrace.cons hSend (AbstractTrace.cons hTake (AbstractTrace.nil s2))
     simpa [historyGoodAbstract, aSend, aTake] using htr
-  refine ⟨?_, ?_⟩
-  · refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨by decide, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · exact ⟨s2, hTrace⟩
     · decide
     · decide
+    · intro comp hc
+      simp [historyGoodAbstract] at hc
+    · decide
+    · intro comp hc
+      simp [historyGoodAbstract] at hc
     · intro comp hc
       simp [historyGoodAbstract] at hc
   · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -11834,7 +16620,7 @@ private theorem signature_fields {a : AbstractCall} {c : ConcreteCall}
 theorem history_rejects_wrong_recipient :
     ∀ abs, ¬ HistoryAccepted historyWrongRecipient abs := by
   intro abs hacc
-  rcases hacc with ⟨hlegal, hmatch⟩
+  rcases hacc with ⟨_, hlegal, hmatch⟩
   rcases abs with ⟨calls, completions⟩
   have hlen : calls.length = 2 := by
     have hp := hmatch.calls_perm.length_eq
@@ -11846,19 +16632,23 @@ theorem history_rejects_wrong_recipient :
   · simp at hlen
   rcases rest2 with _ | ⟨a3, rest3⟩
   · have facts : ∀ a ∈ [a1, a2],
-        a.op = .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) ∨
-        a.op = .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 3) := by
+        (a.op = .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) ∧
+          a.result = .accepted) ∨
+        (a.op = .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 3) ∧
+          a.result = .accepted) := by
       intro a ha
       rcases hmatch.abstractMatch a ha with ⟨c, hc, hs, _⟩
-      rcases signature_fields hs with ⟨_, hop, _, hrec, _, _, _, _⟩
+      rcases signature_fields hs with ⟨_, hop, _, hrec, _, hres, _, _⟩
       simp only [historyWrongRecipient, List.mem_cons, List.not_mem_nil, or_false] at hc
       rcases hc with rfl | rfl
       · left
-        simp [ConcreteCall.signature] at hop
-        exact hop
+        refine ⟨?_, ?_⟩
+        · simpa [ConcreteCall.signature] using hop
+        · simpa [ConcreteCall.signature] using hres
       · right
-        simp [ConcreteCall.signature] at hop
-        exact hop
+        refine ⟨?_, ?_⟩
+        · simpa [ConcreteCall.signature] using hop
+        · simpa [ConcreteCall.signature] using hres
     have hop1 := facts a1 (by simp)
     have hop2 := facts a2 (by simp)
     rcases hlegal.trace with ⟨st, tr⟩
@@ -11868,7 +16658,8 @@ theorem history_rejects_wrong_recipient :
       | cons h2 rest2 =>
         cases rest2 with
         | nil =>
-          rcases hop1 with hop1 | hop1 <;> rcases hop2 with hop2 | hop2
+          rcases hop1 with ⟨hop1, hres1⟩ | ⟨hop1, hres1⟩ <;>
+            rcases hop2 with ⟨hop2, hres2⟩ | ⟨hop2, hres2⟩
           · cases h1 <;> cases h2 <;> simp_all [historyInitial]
           · cases h1 <;> cases h2 <;> simp_all [historyInitial]
           · cases h1 <;> cases h2 <;> simp_all [historyInitial]
@@ -11878,7 +16669,7 @@ theorem history_rejects_wrong_recipient :
 theorem history_rejects_reordered_nonoverlap :
     ∀ abs, ¬ HistoryAccepted historyReorderedNonoverlap abs := by
   intro abs hacc
-  rcases hacc with ⟨hlegal, hmatch⟩
+  rcases hacc with ⟨_, hlegal, hmatch⟩
   rcases abs with ⟨calls, completions⟩
   have hlen : calls.length = 2 := by
     have hp := hmatch.calls_perm.length_eq
@@ -11903,21 +16694,23 @@ theorem history_rejects_reordered_nonoverlap :
                       .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)] }
     have facts : ∀ a ∈ [a1, a2],
         (a.op = .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) ∧
-          a.signature = cTake.signature) ∨
+          a.result = .accepted ∧ a.signature = cTake.signature) ∨
         (a.op = .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1) ∧
-          a.signature = cSend.signature) := by
+          a.result = .accepted ∧ a.signature = cSend.signature) := by
       intro a ha
       rcases hmatch.abstractMatch a ha with ⟨c, hc, hs, _⟩
-      rcases signature_fields hs with ⟨_, hop, _, _, _, _, _, _⟩
+      rcases signature_fields hs with ⟨_, hop, _, _, _, hres, _, _⟩
       simp only [historyReorderedNonoverlap, List.mem_cons, List.not_mem_nil, or_false] at hc
       rcases hc with rfl | rfl
       · left
-        refine ⟨?_, ?_⟩
+        refine ⟨?_, ?_, ?_⟩
         · simpa [ConcreteCall.signature, cTake] using hop
+        · simpa [ConcreteCall.signature, cTake] using hres
         · simpa [cTake] using hs
       · right
-        refine ⟨?_, ?_⟩
+        refine ⟨?_, ?_, ?_⟩
         · simpa [ConcreteCall.signature, cSend] using hop
+        · simpa [ConcreteCall.signature, cSend] using hres
         · simpa [cSend] using hs
     have hord := hlegal.lin_order
     simp at hord
@@ -11931,8 +16724,8 @@ theorem history_rejects_reordered_nonoverlap :
       | cons h2 rest2 =>
         cases rest2 with
         | nil =>
-          rcases hop1 with ⟨hop1, hs1⟩ | ⟨hop1, hs1⟩ <;>
-            rcases hop2 with ⟨hop2, hs2⟩ | ⟨hop2, hs2⟩
+          rcases hop1 with ⟨hop1, hres1, hs1⟩ | ⟨hop1, hres1, hs1⟩ <;>
+            rcases hop2 with ⟨hop2, hres2, hs2⟩ | ⟨hop2, hres2, hs2⟩
           · cases h1 <;> cases h2 <;> simp_all [historyInitial]
           · cases h1 <;> cases h2 <;> simp_all [historyInitial]
           · exact absurd (hmatch.nonoverlap cTake (by simp [historyReorderedNonoverlap, cTake])
@@ -11957,6 +16750,282 @@ theorem history_relation_not_self_fulfilling :
       (∀ abs, ¬ HistoryAccepted historyReorderedNonoverlap abs) :=
   ⟨⟨historyGoodAbstract, history_relation_accepts_good⟩,
    history_rejects_wrong_recipient, history_rejects_reordered_nonoverlap⟩
+
+def historyDuplicateCompletion : ConcreteHistory :=
+  { calls := historyGood.calls,
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
+          result := .completed (RequestId.mk 1) },
+        { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 3,
+          result := .completed (RequestId.mk 1) } ] }
+
+def historyMismatchedCompletion : ConcreteHistory :=
+  { calls := historyGood.calls,
+    completions :=
+      [ { callId := CallId.mk 0, key := RequestId.mk 1, completedAt := 2,
+          result := .completed (RequestId.mk 2) } ] }
+
+def historyWrongCredit : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3 },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 4, returnedAt := 5 },
+        { id := CallId.mk 3, op := .take (PayloadId.mk 2) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 6, returnedAt := 7 } ] }
+
+def historyReversedFifo : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+        { id := CallId.mk 1, op := .send (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 1, returnedAt := 2 },
+        { id := CallId.mk 2, op := .take (PayloadId.mk 2) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3 },
+        { id := CallId.mk 3, op := .take (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 3, returnedAt := 4 } ] }
+
+def historyInventoryClose : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          effects := [.none], transfers := [.creditConsumed (CreditId.mk 1)] } ] }
+
+def historySubmitAfterClose : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+        { id := CallId.mk 1, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .submitted (RequestId.mk 1) } ] }
+
+def historyRefusalEffectful : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .close, actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .refused .invalid, effects := [.none] } ] }
+
+/-- An effect-free refused send accepted by the common history relation. -/
+def historyRefusedSend : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .refused .closed, effects := [], transfers := [] } ] }
+
+def historyRefusedSendAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, result := .refused .closed,
+          effects := [], transfers := [], linAt := 0 } ] }
+
+def historyProjectionMismatch : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1 },
+        { id := CallId.mk 1, op := .take (PayloadId.mk 1) (CreditId.mk 2) (OwnerId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3 } ] }
+
+theorem history_concrete_rejected {h : ConcreteHistory}
+    (hbad : concreteHistoryOK h = false) : ∀ abs, ¬ HistoryAccepted h abs := by
+  intro abs hacc
+  rcases hacc with ⟨hok, _, _⟩
+  rw [hbad] at hok
+  cases hok
+
+theorem history_duplicate_completion_rejected :
+    ∀ abs, ¬ HistoryAccepted historyDuplicateCompletion abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_mismatched_completion_rejected :
+    ∀ abs, ¬ HistoryAccepted historyMismatchedCompletion abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_wrong_credit_pairing_rejected :
+    ∀ abs, ¬ HistoryAccepted historyWrongCredit abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_reversed_fifo_rejected :
+    ∀ abs, ¬ HistoryAccepted historyReversedFifo abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_invented_close_rejected :
+    ∀ abs, ¬ HistoryAccepted historyInventoryClose abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_submit_after_close_rejected :
+    ∀ abs, ¬ HistoryAccepted historySubmitAfterClose abs := by
+  apply history_concrete_rejected
+  decide
+
+theorem history_refusal_effectful_rejected :
+    ∀ abs, ¬ HistoryAccepted historyRefusalEffectful abs := by
+  apply history_concrete_rejected
+  decide
+
+/-- The abstract refusal transition leaves the history state unchanged with no invented
+effects or transfers, and the common relation accepts an effect-free refused send. -/
+theorem history_refusal_transition_witness :
+    ∃ abs, HistoryAccepted historyRefusedSend abs := by
+  let s : HistoryState := historyInitial
+  let a : AbstractCall :=
+    { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+      actor := OwnerId.mk 2, recipient := OwnerId.mk 1, result := .refused .closed,
+      effects := [], transfers := [], linAt := 0 }
+  have hstep : HistoryStep a historyInitial s :=
+    HistoryStep.refuse (s := historyInitial) (r := .closed) rfl rfl rfl
+  have htrace : AbstractTrace historyInitial [a] s :=
+    AbstractTrace.cons hstep (AbstractTrace.nil s)
+  let c : ConcreteCall :=
+    { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+      actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+      result := .refused .closed, effects := [], transfers := [] }
+  have hlegal : AbstractLegal historyRefusedSendAbstract := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · exact ⟨s, by simpa [historyRefusedSendAbstract, a, s] using htrace⟩
+    · decide
+    · decide
+    · intro comp hc; simp [historyRefusedSendAbstract] at hc
+    · decide
+    · intro comp hc; simp [historyRefusedSendAbstract] at hc
+    · intro comp hc; simp [historyRefusedSendAbstract] at hc
+  have hmatch : HistoryMatches historyRefusedSend historyRefusedSendAbstract := by
+    refine ⟨List.Perm.refl _, ?_, ?_, List.Perm.refl _, ?_, ?_, ?_, ?_⟩
+    · intro c' hc'
+      simp only [historyRefusedSend, List.mem_cons, List.not_mem_nil, or_false] at hc'
+      rcases hc' with rfl
+      refine ⟨a, ?_, rfl, ?_⟩
+      · simp [historyRefusedSendAbstract, a]
+      · intro a' ha' _
+        simp only [historyRefusedSendAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha'
+        rcases ha' with rfl
+        rfl
+    · intro a' ha'
+      simp only [historyRefusedSendAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha'
+      rcases ha' with rfl
+      refine ⟨c, ?_, rfl, ?_⟩
+      · simp [historyRefusedSend, c]
+      · intro c' hc' _
+        simp only [historyRefusedSend, List.mem_cons, List.not_mem_nil, or_false] at hc'
+        rcases hc' with rfl
+        rfl
+    · intro a' ha'
+      simp only [historyRefusedSendAbstract, List.mem_cons, List.not_mem_nil, or_false] at ha'
+      rcases ha' with rfl
+      refine ⟨c, ?_, rfl, by decide, by decide⟩
+      simp [historyRefusedSend, c]
+    · intro c1 hc1 c2 hc2 hlt _ _ _ _ _ _
+      simp only [historyRefusedSend, List.mem_cons, List.not_mem_nil, or_false] at hc1 hc2
+      rcases hc1 with rfl
+      rcases hc2 with rfl
+      simp [historyRefusedSend] at hlt
+    · decide
+    · intro comp hc
+      simp [historyRefusedSendAbstract] at hc
+  refine ⟨historyRefusedSendAbstract, ?_, hlegal, hmatch⟩
+  · decide
+
+theorem history_projection_disagreement_rejected :
+    ∀ abs, ¬ HistoryAccepted historyProjectionMismatch abs := by
+  apply history_concrete_rejected
+  decide
+
+def historyPendingCommitSend : ConcreteCall :=
+  { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+    actor := OwnerId.mk 2, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 5,
+    result := .accepted, effects := [.retained (PayloadId.mk 1)],
+    transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                  .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)],
+    committedAt := some 2,
+    committedEffects := [.retained (PayloadId.mk 1)],
+    committedTransfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                           .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)],
+    returned := false }
+
+def historyPendingCommitWake : ConcreteCall :=
+  { id := CallId.mk 1, op := .wake (OwnerId.mk 1) (PayloadId.mk 1),
+    actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+    result := .accepted, effects := [.notified (OwnerId.mk 1)] }
+
+def historyPendingCommit : ConcreteHistory :=
+  { calls := [historyPendingCommitSend, historyPendingCommitWake] }
+
+def historyPendingCommitReordered : ConcreteHistory :=
+  { calls := historyPendingCommit.calls.reverse }
+
+def historyPendingCommitAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.retained (PayloadId.mk 1)],
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1),
+                        .payloadCommitted (PayloadId.mk 1) (OwnerId.mk 1)], linAt := 2 },
+        { id := CallId.mk 1, op := .wake (OwnerId.mk 1) (PayloadId.mk 1),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.notified (OwnerId.mk 1)], linAt := 3 } ] }
+
+private theorem history_pending_commit_legal :
+    AbstractLegal historyPendingCommitAbstract := by
+  let s1 : HistoryState :=
+    { committed := [PayloadId.mk 1], owners := [(PayloadId.mk 1, OwnerId.mk 1)],
+      pendingCredits := [CreditId.mk 1], consumedCredits := [], submittedKeys := [],
+      completedKeys := [], closed := false }
+  let aSend : AbstractCall := historyPendingCommitAbstract.calls[0]' (by decide)
+  let aWake : AbstractCall := historyPendingCommitAbstract.calls[1]' (by decide)
+  have hSend : HistoryStep aSend historyInitial s1 := by
+    refine HistoryStep.send (s := historyInitial) (p := PayloadId.mk 1) (c := CreditId.mk 1)
+      ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hTrace : AbstractTrace historyInitial historyPendingCommitAbstract.calls s1 := by
+    have h1 : AbstractTrace historyInitial [aSend, aWake] s1 := by
+      refine AbstractTrace.cons hSend ?_
+      refine AbstractTrace.cons ?_ (AbstractTrace.nil s1)
+      refine HistoryStep.wake (s := s1) (p := PayloadId.mk 1) ?_ ?_ ?_ ?_
+      · rfl
+      · rfl
+      · decide
+      · rfl
+    simpa [historyPendingCommitAbstract, aSend, aWake] using h1
+  refine ⟨⟨s1, hTrace⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide
+  · decide
+  · intro comp hc; simp [historyPendingCommitAbstract] at hc
+  · decide
+  · intro comp hc; simp [historyPendingCommitAbstract] at hc
+  · intro comp hc; simp [historyPendingCommitAbstract] at hc
+
+private theorem history_pending_commit_matches :
+    HistoryMatches historyPendingCommit historyPendingCommitAbstract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+private theorem history_pending_commit_reordered_matches :
+    HistoryMatches historyPendingCommitReordered historyPendingCommitAbstract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem history_pending_commit_witness :
+    ∃ abs, HistoryAccepted historyPendingCommit abs := by
+  exact ⟨historyPendingCommitAbstract, by decide, history_pending_commit_legal,
+    history_pending_commit_matches⟩
+
+theorem history_storage_order_irrelevant :
+    ∃ abs, HistoryAccepted historyPendingCommit abs ∧
+      ∃ abs', HistoryAccepted historyPendingCommitReordered abs' := by
+  refine ⟨historyPendingCommitAbstract,
+    ⟨by decide, history_pending_commit_legal, history_pending_commit_matches⟩, ?_⟩
+  exact ⟨historyPendingCommitAbstract,
+    ⟨by decide, history_pending_commit_legal, history_pending_commit_reordered_matches⟩⟩
 
 /-! ## Trusted-base assumptions and refinement obligations -/
 
@@ -12413,6 +17482,230 @@ theorem no_obligation_discharged (o : ObligationId) :
 theorem register_sizes :
     assumptionRegister.length = 12 ∧ obligationRegister.length = 8 := by
   decide
+
+theorem argument_credit_disposition_consistent :
+    (∀ r a, argumentCreditAction r a = .createStored →
+      r = .borrowedPublication ∧ a = .accepted) ∧
+    (∀ r a, argumentCreditAction r a = .moveStored →
+      r = .ownedPayloadPublication ∧ a = .accepted) ∧
+    (∀ r a, argumentCreditAction r a = .moveToCaller → r = .takePayload) ∧
+    (∀ r a, argumentCreditAction r a = .consumeCredit → r = .discardPayload) ∧
+    (∀ r a, argumentCreditAction r a = .returnForSlotPublication →
+      r = .refusedOwnedPayload ∨ (r = .ownedPayloadPublication ∧ a = .refused)) ∧
+    (∀ r a, argumentCreditAction r a = .dropAfterUnlock →
+      r = .refusedOwnedWaiterDescriptor) ∧
+    (∀ r a, preMarkPolicy r a = .forbidden →
+      r = .refusedOwnedWaiterDescriptor ∧ a = .refused) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    intro r a <;> cases r <;> cases a <;>
+    simp [argumentCreditAction, preMarkPolicy]
+
+theorem channel_refused_entry_never_authorizes_take {s : ChannelState}
+    {pid : PayloadId} {wid : WaiterId} (hno : ¬ s.RunnableAttempt wid) :
+    ∀ t, ¬ ChannelStep (.takePayload pid wid) s t := by
+  intro t h
+  exact hno (channel_take_requires_runnable_attempt h)
+
+theorem wake_proto_bulk_matches_entry_guards {dws : List DetachedWaiter}
+    {outcome : ResolutionOutcome} :
+    ∀ dw ∈ resolveDetachedEntries dws outcome,
+      ∃ dw0 ∈ dws,
+        (dw0.resolution.isNone = true ∧ dw0.retired = false ∧
+          dw.resolution = some outcome) ∨
+        (dw = dw0 ∧ (dw0.resolution.isSome = true ∨ dw0.retired = true)) := by
+  intro dw hdw
+  unfold resolveDetachedEntries at hdw
+  simp only [List.mem_map] at hdw
+  rcases hdw with ⟨dw0, hdw0, rfl⟩
+  refine ⟨dw0, hdw0, ?_⟩
+  by_cases h : dw0.resolution.isNone ∧ dw0.retired = false
+  · left
+    simp [h]
+  · right
+    rw [if_neg h]
+    refine ⟨rfl, ?_⟩
+    by_cases hn : dw0.resolution.isNone
+    · have hrt : dw0.retired = true := by
+        cases hb : dw0.retired <;> simp_all
+      exact Or.inr hrt
+    · have hs : dw0.resolution.isSome = true := by
+        cases hres : dw0.resolution <;> simp_all
+      exact Or.inl hs
+
+/-- Keyed domain projection of a call signature: ownership pairs, waiter observations, close,
+callback effect, I/O request, policy attribution and call-effect evidence all read from the same
+matched call. `effects` projects every effect with its call and actor identity for every
+obligation; `callback` and the `policy` tuple retain the effect list for the callback and policy
+domains. -/
+structure DomainProjection where
+  ownership : List (PayloadId × CreditId × OwnerId) := []
+  waiters : List (CallId × ObligationOp × OwnerId × CallResult) := []
+  close : List (CallId × ObligationOp) := []
+  callback : List (CallId × OwnerId × HistoryEffect) := []
+  io : List (RequestId × CallId) := []
+  policy : List (CallId × OwnerId × CallResult × List HistoryEffect) := []
+  effects : List (CallId × OwnerId × HistoryEffect) := []
+deriving DecidableEq, Repr
+
+def callEffects (s : CallSignature) : List (CallId × OwnerId × HistoryEffect) :=
+  s.effects.map (fun e => (s.id, s.actor, e))
+
+def callProjection (o : ObligationId) (s : CallSignature) : DomainProjection :=
+  let effects := callEffects s
+  match o with
+  | .objectOwnership =>
+      match s.op with
+      | .send p c r => { effects := effects, ownership := [(p, c, r)] }
+      | .take p c r => { effects := effects, ownership := [(p, c, r)] }
+      | _ => { effects := effects }
+  | .atomicPublication =>
+      match s.op with
+      | .send p c _ => { effects := effects, ownership := [(p, c, s.actor)] }
+      | _ => { effects := effects }
+  | .waiterProtocol =>
+      { effects := effects, waiters := [(s.id, s.op, s.recipient, s.result)] }
+  | .boundedPrimitives =>
+      { effects := effects,
+        ownership := match s.op with | .send p c r => [(p, c, r)] | _ => [] }
+  | .closeDrainVocabulary =>
+      { effects := effects, close := [(s.id, s.op)] }
+  | .callbackBoundary =>
+      { effects := effects, callback := s.effects.map (fun e => (s.id, s.actor, e)) }
+  | .ioCapabilitySeam =>
+      match s.op with
+      | .submit k => { effects := effects, io := [(k, s.id)] }
+      | .complete k => { effects := effects, io := [(k, s.id)] }
+      | _ => { effects := effects }
+  | .leanPolicyBoundary =>
+      { effects := effects, policy := [(s.id, s.actor, s.result, s.effects)] }
+
+def HistoryProjections (h : ConcreteHistory) (abs : AbstractExecution) : Prop :=
+  ∀ o : ObligationId,
+    (h.calls.map (fun c => callProjection o c.signature)).Perm
+      (abs.calls.map (fun a => callProjection o a.signature))
+
+theorem history_accepted_projects_domains {h : ConcreteHistory} {abs : AbstractExecution}
+    (hacc : HistoryAccepted h abs) : HistoryProjections h abs := by
+  rcases hacc with ⟨_, _, hmatch⟩
+  intro o
+  have hp := hmatch.calls_perm.map (fun s => callProjection o s)
+  simpa [List.map_map, Function.comp_def] using hp
+
+/-- Accepted history carrying lock-scope, allocation, callback and policy-decision call effects,
+each with its actor attribution. -/
+def historyEffectEvidence : ConcreteHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .effect (.lockScope (OwnerId.mk 2)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 0, returnedAt := 1,
+          result := .accepted, effects := [.lockScope (OwnerId.mk 2)], transfers := [] },
+        { id := CallId.mk 1, op := .effect (.allocated (OwnerId.mk 1)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3,
+          result := .accepted, effects := [.allocated (OwnerId.mk 1)], transfers := [] },
+        { id := CallId.mk 2, op := .effect (.callbackInvoked (OwnerId.mk 3)),
+          actor := OwnerId.mk 3, recipient := OwnerId.mk 3, invokedAt := 4, returnedAt := 5,
+          result := .accepted, effects := [.callbackInvoked (OwnerId.mk 3)], transfers := [] },
+        { id := CallId.mk 3, op := .effect (.policyDecided (OwnerId.mk 4)),
+          actor := OwnerId.mk 4, recipient := OwnerId.mk 4, invokedAt := 6, returnedAt := 7,
+          result := .accepted, effects := [.policyDecided (OwnerId.mk 4)], transfers := [] } ] }
+
+def historyEffectEvidenceAbstract : AbstractExecution :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .effect (.lockScope (OwnerId.mk 2)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.lockScope (OwnerId.mk 2)], transfers := [], linAt := 1 },
+        { id := CallId.mk 1, op := .effect (.allocated (OwnerId.mk 1)),
+          actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+          effects := [.allocated (OwnerId.mk 1)], transfers := [], linAt := 3 },
+        { id := CallId.mk 2, op := .effect (.callbackInvoked (OwnerId.mk 3)),
+          actor := OwnerId.mk 3, recipient := OwnerId.mk 3, result := .accepted,
+          effects := [.callbackInvoked (OwnerId.mk 3)], transfers := [], linAt := 5 },
+        { id := CallId.mk 3, op := .effect (.policyDecided (OwnerId.mk 4)),
+          actor := OwnerId.mk 4, recipient := OwnerId.mk 4, result := .accepted,
+          effects := [.policyDecided (OwnerId.mk 4)], transfers := [], linAt := 7 } ] }
+
+def historyEffectEvidenceExpected : List (CallId × OwnerId × HistoryEffect) :=
+  [ (CallId.mk 0, OwnerId.mk 1, .lockScope (OwnerId.mk 2)),
+    (CallId.mk 1, OwnerId.mk 1, .allocated (OwnerId.mk 1)),
+    (CallId.mk 2, OwnerId.mk 3, .callbackInvoked (OwnerId.mk 3)),
+    (CallId.mk 3, OwnerId.mk 4, .policyDecided (OwnerId.mk 4)) ]
+
+def historyEffectEvidencePolicyExpected :
+    List (CallId × OwnerId × CallResult × List HistoryEffect) :=
+  [ (CallId.mk 0, OwnerId.mk 1, .accepted, [.lockScope (OwnerId.mk 2)]),
+    (CallId.mk 1, OwnerId.mk 1, .accepted, [.allocated (OwnerId.mk 1)]),
+    (CallId.mk 2, OwnerId.mk 3, .accepted, [.callbackInvoked (OwnerId.mk 3)]),
+    (CallId.mk 3, OwnerId.mk 4, .accepted, [.policyDecided (OwnerId.mk 4)]) ]
+
+private theorem history_effect_evidence_legal :
+    AbstractLegal historyEffectEvidenceAbstract := by
+  let a0 : AbstractCall :=
+    { id := CallId.mk 0, op := .effect (.lockScope (OwnerId.mk 2)),
+      actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+      effects := [.lockScope (OwnerId.mk 2)], transfers := [], linAt := 1 }
+  let a1 : AbstractCall :=
+    { id := CallId.mk 1, op := .effect (.allocated (OwnerId.mk 1)),
+      actor := OwnerId.mk 1, recipient := OwnerId.mk 1, result := .accepted,
+      effects := [.allocated (OwnerId.mk 1)], transfers := [], linAt := 3 }
+  let a2 : AbstractCall :=
+    { id := CallId.mk 2, op := .effect (.callbackInvoked (OwnerId.mk 3)),
+      actor := OwnerId.mk 3, recipient := OwnerId.mk 3, result := .accepted,
+      effects := [.callbackInvoked (OwnerId.mk 3)], transfers := [], linAt := 5 }
+  let a3 : AbstractCall :=
+    { id := CallId.mk 3, op := .effect (.policyDecided (OwnerId.mk 4)),
+      actor := OwnerId.mk 4, recipient := OwnerId.mk 4, result := .accepted,
+      effects := [.policyDecided (OwnerId.mk 4)], transfers := [], linAt := 7 }
+  have h0 : HistoryStep a0 historyInitial historyInitial :=
+    HistoryStep.effect (s := historyInitial) (e := .lockScope (OwnerId.mk 2))
+      rfl rfl rfl rfl
+  have h1 : HistoryStep a1 historyInitial historyInitial :=
+    HistoryStep.effect (s := historyInitial) (e := .allocated (OwnerId.mk 1))
+      rfl rfl rfl rfl
+  have h2 : HistoryStep a2 historyInitial historyInitial :=
+    HistoryStep.effect (s := historyInitial) (e := .callbackInvoked (OwnerId.mk 3))
+      rfl rfl rfl rfl
+  have h3 : HistoryStep a3 historyInitial historyInitial :=
+    HistoryStep.effect (s := historyInitial) (e := .policyDecided (OwnerId.mk 4))
+      rfl rfl rfl rfl
+  have htrace : AbstractTrace historyInitial [a0, a1, a2, a3] historyInitial :=
+    AbstractTrace.cons h0 (AbstractTrace.cons h1
+      (AbstractTrace.cons h2 (AbstractTrace.cons h3 (AbstractTrace.nil historyInitial))))
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨historyInitial, by
+      simpa [historyEffectEvidenceAbstract, a0, a1, a2, a3] using htrace⟩
+  · decide
+  · decide
+  · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
+  · decide
+  · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
+  · intro comp hc; simp [historyEffectEvidenceAbstract] at hc
+
+private theorem history_effect_evidence_matches :
+    HistoryMatches historyEffectEvidence historyEffectEvidenceAbstract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- A concrete and abstract accepted history carrying all four effect kinds (`lockScope`,
+`allocated`, `callbackInvoked`, `policyDecided`) through matched calls, with the callback/effect and
+policy projections retaining every effect and its actor attribution from the same accepted
+execution. -/
+theorem history_effect_evidence_witness :
+    (∃ abs, HistoryAccepted historyEffectEvidence abs) ∧
+      (historyEffectEvidence.calls.flatMap
+        (fun c => (callProjection .callbackBoundary c.signature).effects)) =
+          historyEffectEvidenceExpected ∧
+      (historyEffectEvidenceAbstract.calls.flatMap
+        (fun a => (callProjection .callbackBoundary a.signature).effects)) =
+          historyEffectEvidenceExpected ∧
+      (historyEffectEvidence.calls.flatMap
+        (fun c => (callProjection .callbackBoundary c.signature).callback)) =
+          historyEffectEvidenceExpected ∧
+      (historyEffectEvidenceAbstract.calls.flatMap
+        (fun a => (callProjection .leanPolicyBoundary a.signature).effects)) =
+          historyEffectEvidenceExpected ∧
+      (historyEffectEvidence.calls.flatMap
+        (fun c => (callProjection .leanPolicyBoundary c.signature).policy)) =
+          historyEffectEvidencePolicyExpected := by
+  refine ⟨⟨historyEffectEvidenceAbstract, by decide, history_effect_evidence_legal,
+    history_effect_evidence_matches⟩, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
 
 end LeanIn.Model.RuntimeContract
 

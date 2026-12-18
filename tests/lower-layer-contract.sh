@@ -568,13 +568,13 @@ run_ll2() {
   # Cancellation/close ordering in the contract, identity-keyed histories/law terms and the model
   # I/O state-history vocabulary.
   local lit
-  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted" "Identity-keyed submission and terminal histories" "Buffer access ends at the terminal event" "no backend use is allowed after release" "CapabilityLaw" "constant-clock" "always-refusing"; do
+  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted" "Identity-keyed submission and terminal histories" "Buffer access ends at the terminal event" "no backend use is allowed after release" "CapabilityLaw" "TimerKey" "bytesLength" "constant-clock" "always-refusing"; do
     if ! grep -Fq -- "$lit" "$work/seam"; then
       printf '§8 cancellation/close ordering missing literal: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
-  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused"; do
+  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused"; do
     if ! grep -Fq -- "$lit" "$work/modelcap"; then
       printf 'model capability region missing I/O state-history vocabulary: %s\n' "$lit" >>"$real_log"
       failed=1
@@ -589,7 +589,7 @@ run_ll2() {
     failed=1
   fi
   [ "$failed" -eq 0 ] || assertion_failed "capability seam relations failed" "$(cat "$real_log")"
-  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|lawTerms=checked|done=1\n' \
+  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|done=1\n' \
     "$contract_rel" "$seam_uv" "$model_uv"
 
   # Same-run positive/negative controls on synthetic copies.
@@ -1364,10 +1364,28 @@ run_ll4() {
     badFastInvokesLean badFastHeldLock badFastDrops badFastTakesLock badFastAllocates
     badFastControlCell badFastForeignCallback badFastDropEffect
     ChannelWaiter ChannelNoticeKind ChannelNotice ChannelState ChannelOp ChannelStep ChannelReachable
-    HandleId TimerId RequestKey IoTerminalKind IoRequestStatus IoHandleEntry IoRequestEntry
+    HandleId TimerId RequestKey TimerKey IoTerminalKind IoRequestStatus IoHandleEntry IoRequestEntry
     IoReadinessEntry IoTimerEntry IoSeamState ioSeamInitial SeamEvent SeamOutcome
     SeamOutcome.WellFormed IoSeamStep IoSeamInv IoSeamReachable IoCountProjection CapabilityLaw
-    writeSuffix
+    writeSuffix referenceSeam wrongRefusalAdapter ioSampleHandle ioSampleGen
+    ioSampleTok ioKey1 ioKey2 ioReachableSample ioS1 ioS2 ioS3 ioS4 ioS5 ioS6 ioS7 ioS8 ioS9
+    ioS10 ioS11 ioS12 referenceSeam_lawful
+    ChannelTrace ChannelSliceAccepted ChannelInv ChannelState.RunnableAttempt channelRun? channelRunStop
+    channelSliceGoodOps channelSliceSwappedOps channelSliceStaleNoticeOps
+    channelSlicePreunlockOps channelSliceRepeatedBulkOps channelSliceLiveOwnerOps
+    channelSliceStopBeforeCommitOps channelSliceGoodTerminal channelSliceSwappedTerminal
+    channelSliceLiveTerminal channelSliceStopBeforeCommitTerminal
+    ringABStart ringABEnd
+    historyGood historyGoodAbstract historyWrongRecipient historyReorderedNonoverlap
+    historyDuplicateCompletion historyMismatchedCompletion historyWrongCredit
+    historyReversedFifo historyInventoryClose historySubmitAfterClose historyRefusalEffectful
+    historyRefusedSend historyRefusedSendAbstract
+    historyProjectionMismatch historyPendingCommit historyPendingCommitReordered
+    historyPendingCommitAbstract DomainProjection HistoryProjections
+    HistoryEffect ObligationOp CallSignature
+    historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
+    historyEffectEvidencePolicyExpected
+    composedInitial TeardownQuiescent SlotCreditBound BackingCredit teardownBegin teardownFinish
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -1474,6 +1492,14 @@ run_ll4() {
     io_handle_reuse_generation_witness
     wake_stale_notice_generation_substitution_refused
     wake_mixed_notice_per_entry_resolution_witness
+    wake_proto_register_after_close_refused wake_proto_park_after_close_refused
+    wake_proto_repark_after_close_refused wake_proto_ready_blocks_close_settlement
+    wake_proto_close_with_ready_stays_closing wake_proto_resolve_entry_requires_unresolved
+    wake_proto_retire_requires_cause wake_proto_resolve_requires_allowed
+    wake_proto_bulk_matches_entry_guards
+    ring_unarmed_kick_failure_refused ring_wake_batch_failure_requires_debt
+    ring_close_notify_failure_requires_arm ring_wrong_owner_precedes_fault
+    ring_owner_set_reachable
     armInitial_inv arm_kick_failure_closes_admission
     slot_destroy_claimed_handoff_witness zero_ref_pin_loophole_refused
     live_pin_blocks_finalize pin_authority_return_path_witness
@@ -1482,8 +1508,23 @@ run_ll4() {
     channel_settle_waiter_requires_captured_pair
     channel_stale_notice_generation_substitution_refused
     channel_stopped_owner_wake_refused channel_repark_requires_empty_recheck
-    channel_notice_requires_all_entries_allowed channel_settle_close_clean
+    channel_notice_requires_outstanding_allowed channel_settle_close_clean
+    channelInitial_inv channel_step_inv channel_reachable_inv
+    channelApply?_sound channelApply?_complete
+    channel_generation_settles_once channel_close_does_not_discard_pending
+    channel_close_notice_preserves_cancelled channel_register_requires_empty_and_live
+    channel_commit_then_register_refused channel_resolve_notice_records_newly_resolved_once
+    channel_retire_requires_disposition channel_take_requires_runnable_attempt
+    channel_refused_entry_not_runnable_attempt channel_take_requires_buffer_and_credit
+    channel_close_preserves_committed channel_good_ops_accepted
+    channel_slice_swapped_mutant_rejected channel_slice_stale_notice_rejected
+    channel_slice_preunlock_rejected channel_slice_repeated_bulk_rejected
+    channelTrace_run channelRun_sound channel_run_none_rejects channelTrace_reachable
+    channel_slice_live_owner_terminal_witness
+    capacity_one_channel_stop_before_commit_complete
+    channel_slice_swapped_terminal_state channel_good_trace_credit_prefix
     capacity_one_channel_stop_before_commit_witness
+    channel_refused_entry_never_authorizes_take
     io_terminal_shape_required io_wrong_terminal_kind_refused
     io_failed_wouldblock_terminal_refused io_accept_connect_terminal_shapes
     io_release_requires_physical_ack io_cancel_won_requires_backend_ack
@@ -1492,6 +1533,38 @@ run_ll4() {
     io_duplicate_canonical_request_refused io_closed_pending_unreachable
     io_timer_rearm_new_generation_witness io_closed_generation_pending_negative
     ioSeam_closed_inv_reachable capability_unrelated_readiness_adapter_rejected
+    io_reachable_positive_sample referenceSeam_accepts_each_method referenceSeam_lawful
+    capability_write_submission_event capability_accept_connect_submission_event
+    capability_write_terminal_shape_locked capability_every_outcome_method_agrees
+    capability_success_existentials_reachable capability_wrong_refusal_adapter_rejected
+    capability_wrong_event_adapter_rejected io_timer_stale_cancel_refused
+    io_timer_current_cancel_witness reference_listener_accept_child_path
+    reference_stream_connect_completed_path reference_write_suffix_path
+    reference_cancel_lifecycle_path reference_readiness_reuse_path
+    reference_timer_rearm_path reference_wake_clock_path reference_io_linked_witness
+    referenceSeam_wake_and_clock_witness
+    slot_credit_bound_live slot_claim_requires_bound_credit
+    slot_claim_with_backing_credit_witness caller_credit_cannot_back_slot
+    credit_cannot_be_consumed_while_batch_outstanding
+    batch_shared_credit_consumption_refused batch_shared_credit_refused
+    two_batches_distinct_credits_witness shell_destroy_blocked_while_slot_holds_payload
+    composed_teardown_finish_inv composed_teardown_writer_handoff_witness
+    composed_teardown_extraction_finish_witness composed_raw_teardown_claimed_breaks_inv
+    composed_shell_destroy_then_claim_refused unpin_allowed_after_destroy
+    pin_return_after_destroy_witness zero_ref_access_refused
+    zero_ref_unpinned_access_refused consumed_target_creation_refused
+    nonconsumed_target_creation_witness
+    resource_permanent_failure_no_success_same_generation
+    history_concrete_rejected history_duplicate_completion_rejected
+    history_mismatched_completion_rejected history_wrong_credit_pairing_rejected
+    history_reversed_fifo_rejected history_invented_close_rejected
+    history_submit_after_close_rejected history_submit_requires_open
+    history_refusal_effectful_rejected
+    history_refusal_transition_witness
+    history_projection_disagreement_rejected history_pending_commit_witness
+    history_storage_order_irrelevant history_accepted_projects_domains
+    history_effect_evidence_witness
+    argument_credit_disposition_consistent
     history_relation_accepts_good history_rejects_wrong_recipient
     history_rejects_reordered_nonoverlap history_mutants_equal_totals
     history_relation_not_self_fulfilling implementation_relation_falsifiable
@@ -1710,27 +1783,49 @@ def rcHandoffRecord : String :=
   let outcomeTag : HandoffOutcome → String
     | .accepted => "accepted"
     | .refused => "refused"
-  s!"rc|role=model-behavior|case=obj-handoff|borrowedOutcome={outcomeTag rcHandoffBorrowedAccepted.outcome}|borrowedRetained={rcHandoffBorrowedAccepted.retained}|borrowedStored={rcHandoffBorrowedAccepted.stored}|borrowedDropped={rcHandoffBorrowedAccepted.dropped}|borrowedReturned={rcHandoffBorrowedAccepted.returned}|borrowedRefsDelta={rcHandoffBorrowedAccepted.state.refs - rcHandoffSampleState.refs}|borrowedPublished={rcHandoffBorrowedAccepted.state.published}|borrowedMarked={rcHandoffBorrowedAccepted.state.marked}|ownedOutcome={outcomeTag rcHandoffOwnedAccepted.outcome}|ownedRetained={rcHandoffOwnedAccepted.retained}|ownedStored={rcHandoffOwnedAccepted.stored}|ownedDropped={rcHandoffOwnedAccepted.dropped}|ownedReturned={rcHandoffOwnedAccepted.returned}|ownedRefsDelta={rcHandoffOwnedAccepted.state.refs - rcHandoffSampleState.refs}|ownedPublished={rcHandoffOwnedAccepted.state.published}|ownedMarked={rcHandoffOwnedAccepted.state.marked}|borrowedRefusedOutcome={outcomeTag rcHandoffBorrowedRefused.outcome}|borrowedRefusedRetained={rcHandoffBorrowedRefused.retained}|borrowedRefusedDropped={rcHandoffBorrowedRefused.dropped}|borrowedRefusedStored={rcHandoffBorrowedRefused.stored}|borrowedRefusedReturned={rcHandoffBorrowedRefused.returned}|borrowedRefusedRefsDelta={rcHandoffBorrowedRefused.state.refs - rcHandoffSampleState.refs}|borrowedRefusedDropsDelta={rcHandoffBorrowedRefused.state.drops - rcHandoffSampleState.drops}|borrowedRefusedPublishedUnchanged={rcHandoffBorrowedRefused.state.published == rcHandoffSampleState.published}|borrowedPreMarkMarked={rcHandoffBorrowedPreMark.state.marked}|borrowedPreMarkRefsDelta={rcHandoffBorrowedPreMark.state.refs - objInitial.refs}|ownedRefusedOutcome={outcomeTag rcHandoffOwnedRefused.outcome}|ownedRefusedRetained={rcHandoffOwnedRefused.retained}|ownedRefusedDropped={rcHandoffOwnedRefused.dropped}|ownedRefusedStored={rcHandoffOwnedRefused.stored}|ownedRefusedReturned={rcHandoffOwnedRefused.returned}|ownedRefusedRefsDelta={rcHandoffOwnedRefused.state.refs - rcHandoffSampleState.refs}|ownedRefusedDropsDelta={rcHandoffOwnedRefused.state.drops - rcHandoffSampleState.drops}|ownedRefusedPublishedUnchanged={rcHandoffOwnedRefused.state.published == rcHandoffSampleState.published}|badBorrowedRefusalDropDropped={badBorrowedRefusalDrop.dropped}|badOwnedAcceptDoubleStoreStored={badOwnedAcceptDoubleStore.stored}|branchExamples=checked|breakingControlExamples=checked"
+  s!"rc|role=model-behavior|case=obj-handoff|borrowedOutcome={outcomeTag rcHandoffBorrowedAccepted.outcome}|borrowedRetained={rcHandoffBorrowedAccepted.retained}|borrowedStored={rcHandoffBorrowedAccepted.stored}|borrowedDropped={rcHandoffBorrowedAccepted.dropped}|borrowedReturned={rcHandoffBorrowedAccepted.returned}|borrowedRefsDelta={rcHandoffBorrowedAccepted.state.refs - rcHandoffSampleState.refs}|borrowedPublished={rcHandoffBorrowedAccepted.state.published}|borrowedMarked={rcHandoffBorrowedAccepted.state.marked}|ownedOutcome={outcomeTag rcHandoffOwnedAccepted.outcome}|ownedRetained={rcHandoffOwnedAccepted.retained}|ownedStored={rcHandoffOwnedAccepted.stored}|ownedDropped={rcHandoffOwnedAccepted.dropped}|ownedReturned={rcHandoffOwnedAccepted.returned}|ownedRefsDelta={rcHandoffOwnedAccepted.state.refs - rcHandoffSampleState.refs}|ownedPublished={rcHandoffOwnedAccepted.state.published}|ownedMarked={rcHandoffOwnedAccepted.state.marked}|borrowedRefusedOutcome={outcomeTag rcHandoffBorrowedRefused.outcome}|borrowedRefusedRetained={rcHandoffBorrowedRefused.retained}|borrowedRefusedDropped={rcHandoffBorrowedRefused.dropped}|borrowedRefusedStored={rcHandoffBorrowedRefused.stored}|borrowedRefusedReturned={rcHandoffBorrowedRefused.returned}|borrowedRefusedRefsDelta={rcHandoffBorrowedRefused.state.refs - rcHandoffSampleState.refs}|borrowedRefusedDropsDelta={rcHandoffBorrowedRefused.state.drops - rcHandoffSampleState.drops}|borrowedRefusedPublishedUnchanged={rcHandoffBorrowedRefused.state.published == rcHandoffSampleState.published}|borrowedPreMarkMarked={rcHandoffBorrowedPreMark.state.marked}|borrowedPreMarkRefsDelta={rcHandoffBorrowedPreMark.state.refs - objInitial.refs}|ownedRefusedOutcome={outcomeTag rcHandoffOwnedRefused.outcome}|ownedRefusedRetained={rcHandoffOwnedRefused.retained}|ownedRefusedDropped={rcHandoffOwnedRefused.dropped}|ownedRefusedStored={rcHandoffOwnedRefused.stored}|ownedRefusedReturned={rcHandoffOwnedRefused.returned}|ownedRefusedRefsDelta={rcHandoffOwnedRefused.state.refs - rcHandoffSampleState.refs}|ownedRefusedDropsDelta={rcHandoffOwnedRefused.state.drops - rcHandoffSampleState.drops}|ownedRefusedPublishedUnchanged={rcHandoffOwnedRefused.state.published == rcHandoffSampleState.published}|badBorrowedRefusalDropDropped={badBorrowedRefusalDrop.dropped}|badOwnedAcceptDoubleStoreStored={badOwnedAcceptDoubleStore.stored}"
+
+-- Ring A/B witnesses use the model's shared states and transitions; no checker-local state is
+-- invented for the committed/faulted or refused-payload observations.
+example : RingReachable ringABEnd := by
+  let sA : RingState := { ringABEnd with refusedPayloads := [] }
+  have hArm : RingStep .arm ringInitial ringABStart
+      (RingState.observe ringABStart none none) :=
+    RingStep.arm (by decide) (by decide) (by decide)
+  have hA : RingStep (.offer (PayloadId.mk 1) none .kickFailed) ringABStart sA
+      (RingState.observe sA (some (.committed (PayloadId.mk 1))) (some .kickFailed)) :=
+    RingStep.offerCommittedNotifyFailed (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide)
+  have hB : RingStep (.offer (PayloadId.mk 2) none .delivered) sA ringABEnd
+      (RingState.observe ringABEnd (some (.refusedBeforeCommit .faulted)) none) :=
+    RingStep.offerFaulted (by decide) (by decide)
+  exact RingReachable.step (RingReachable.step (RingReachable.step RingReachable.init hArm) hA) hB
+example := @ring_ab_acceptance_witness
+example := @ring_ab_swap_rejected
+example := @ring_owner_set_reachable
+example := @ring_wrong_owner_precedes_fault
+example := @ring_wake_batch_failure_requires_debt
+example := @ring_close_notify_failure_requires_arm
+example := @wake_proto_register_after_close_refused
+example := @wake_proto_park_after_close_refused
+example := @wake_proto_repark_after_close_refused
+example := @wake_proto_ready_blocks_close_settlement
+example := @wake_proto_close_with_ready_stays_closing
+example := @wake_proto_resolve_entry_requires_unresolved
+example := @wake_proto_retire_requires_cause
+example := @wake_proto_resolve_requires_allowed
+example := @wake_proto_bulk_matches_entry_guards
+
+def rcRingABObsA : RingObservation :=
+  RingState.observe ringABEnd (some (.committed (PayloadId.mk 1))) (some .kickFailed)
+def rcRingABObsB : RingObservation :=
+  RingState.observe ringABEnd (some (.refusedBeforeCommit .faulted)) none
 
 def rcRingABRecord : String :=
-  let a : PayloadId := PayloadId.mk 1
   let b : PayloadId := PayloadId.mk 2
-  let sA : RingState :=
-    { ringInitial with
-      retained := [a]
-      drainable := [a]
-      accepted := [a]
-      armed := false
-      phase := .closing
-      faulted := true
-      faultedPayload := some a
-      faultedCommits := [a]
-      notificationFailures := [(a, .kickFailed)] }
-  let sB : RingState := { sA with refusedPayloads := [b] }
-  let sDrain : RingState := { sB with retained := [], drainable := [], drained := [a] }
-  let sClosed : RingState := { sDrain with phase := .closed }
-  let obsA : RingObservation := RingState.observe sA (some (.committed a)) (some .kickFailed)
-  let obsB : RingObservation := RingState.observe sB (some (.refusedBeforeCommit .faulted)) none
+  let sB := ringABEnd
+  let obsA := rcRingABObsA
+  let obsB := rcRingABObsB
   let tag : LegacyOfferTag → String
     | .accepted => "accepted"
     | .full => "full"
@@ -1756,7 +1851,10 @@ def rcRingABRecord : String :=
     | some .closeBatchFailed => "closeBatchFailed"
     | some _ => "other"
     | none => "none"
-  s!"rc|role=model-behavior|case=ring-ab|commitA={commitTag obsA.commit}|notifyA={notifyTag obsA.notify}|phaseA={phaseTag sA.phase}|faultedA={sA.faulted}|retainedA={sA.retained.map PayloadId.val}|drainableA={sA.drainable.map PayloadId.val}|commitB={commitTag obsB.commit}|bRetained={decide (b ∈ sB.retained)}|bDrainable={decide (b ∈ sB.drainable)}|retainedB={sB.retained.map PayloadId.val}|drained={sDrain.drained.map PayloadId.val}|closedPhase={phaseTag sClosed.phase}|legacyA={tag obsA.legacyTag}|legacyB={tag obsB.legacyTag}|rollbackAllowed={obsA.legacyTag.inference.rollbackAllowed}|payloadMayBeRetained={obsA.legacyTag.inference.payloadMayBeRetained}"
+  let debtTag := match sB.kickDebt with
+    | some p => s!"{p.val}"
+    | none => "none"
+  s!"rc|role=model-behavior|case=ring-ab|commitA={commitTag obsA.commit}|notifyA={notifyTag obsA.notify}|phaseA={phaseTag sB.phase}|faultedA={sB.faulted}|kickDebt={debtTag}|retainedA={sB.retained.map PayloadId.val}|drainableA={sB.drainable.map PayloadId.val}|commitB={commitTag obsB.commit}|bRetained={decide (b ∈ sB.retained)}|bDrainable={decide (b ∈ sB.drainable)}|refusedB={sB.refusedPayloads.map PayloadId.val}|retainedB={sB.retained.map PayloadId.val}|startArmed={ringABStart.armed}|legacyA={tag obsA.legacyTag}|legacyB={tag obsB.legacyTag}|rollbackAllowed={obsA.legacyTag.inference.rollbackAllowed}|payloadMayBeRetained={obsA.legacyTag.inference.payloadMayBeRetained}"
 
 def rcWakeProtoRecord : String :=
   let o7 : OwnerId := OwnerId.mk 7
@@ -1877,7 +1975,7 @@ def rcGuardsRecord : String :=
       completed := 1
       pendingRequests := pending.removePending rid tok
       completedRequests := [(rid, tok)] }
-  s!"rc|role=model-behavior|case=regression-guards|zeroRefs={zeroObj.refs}|zeroPins={zeroObj.pins}|pinnedPins={pinnedObj.pins}|locked={locked.holdingNativeLock}|allocations={locked.allocations}|pendingBefore={pending.pendingRequests.length}|pendingAfterComplete={afterComplete.pendingRequests.length}|completedAfterComplete={afterComplete.completedRequests.length}|pendingKnown={pending.knownRequestIds.map RequestId.val}|completedKnown={afterComplete.knownRequestIds.map RequestId.val}|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked"
+  s!"rc|role=model-behavior|case=regression-guards|zeroRefs={zeroObj.refs}|zeroPins={zeroObj.pins}|pinnedPins={pinnedObj.pins}|locked={locked.holdingNativeLock}|allocations={locked.allocations}|pendingBefore={pending.pendingRequests.length}|pendingAfterComplete={afterComplete.pendingRequests.length}|completedAfterComplete={afterComplete.completedRequests.length}|pendingKnown={pending.knownRequestIds.map RequestId.val}|completedKnown={afterComplete.knownRequestIds.map RequestId.val}"
 
 -- C9 ownership credits: same object offered through two distinct credits, teardown dispositions
 -- and identity-preserving negative controls.
@@ -1937,38 +2035,46 @@ example : ¬ (∃ t, ThreadStep .resolveWake
   rintro ⟨t, ht⟩
   exact resolve_wake_under_lock_refused _ t (by decide) ht
 
--- C8 capacity-one channel disposition record and identity-swap controls.
-def rcChannelA : PayloadId := PayloadId.mk 1
-def rcChannelW0 : WaiterId := WaiterId.mk 0
-def rcChannelW1 : WaiterId := WaiterId.mk 1
-def rcChannelW2 : WaiterId := WaiterId.mk 2
-def rcChannelW3 : WaiterId := WaiterId.mk 3
-def rcChannelSample : ChannelState :=
-  { capacity := 1
-    phase := .closed
-    closed := true
-    buffer := []
-    committedPayloads := [rcChannelA]
-    deliveredPayloads := [(rcChannelA, rcChannelW1)]
-    retainedCount := 1
-    waiters :=
-      [{ id := rcChannelW0, phase := .closed },
-       { id := rcChannelW1, phase := .done },
-       { id := rcChannelW2, phase := .cancelled },
-       { id := rcChannelW3, phase := .closed }]
-    notices :=
-      [{ noticeId := NoticeId.mk 10, kind := .wake, payload := some rcChannelA,
-         waiterIds := [rcChannelW0], status := .delivered .strictRefused },
-       { noticeId := NoticeId.mk 11, kind := .close, payload := none,
-         waiterIds := [rcChannelW0, rcChannelW3], status := .retired }]
-    stoppedOwners := [(OwnerId.mk 7, OwnerId.mk 9)]
-    refusedOwnerWakes := 1
-    thread := { threadingInitial with wakeResolutions := 2 } }
-def rcChannelSwapped : ChannelState :=
-  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW0)] }
-def rcChannelDuplicate : ChannelState :=
-  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW1), (rcChannelA, rcChannelW1)] }
+-- C8 capacity-one channel slice: the record reads the model's computed good terminal and the
+-- model's mutated/swapped terminal; compiled examples apply the acceptance and mutant theorems.
+example : ChannelSliceAccepted channelSliceGoodOps := channel_good_ops_accepted
+example : ¬ ChannelSliceAccepted channelSliceSwappedOps :=
+  channel_slice_swapped_mutant_rejected.2.1
+example : ¬ ChannelSliceAccepted channelSliceStaleNoticeOps :=
+  channel_slice_stale_notice_rejected
+example : ¬ ChannelSliceAccepted channelSlicePreunlockOps :=
+  channel_slice_preunlock_rejected
+example : ¬ ChannelSliceAccepted channelSliceRepeatedBulkOps :=
+  channel_slice_repeated_bulk_rejected
+example := @capacity_one_channel_two_receivers_witness
+example := @capacity_one_channel_stop_before_commit_complete
+example := @channel_slice_live_owner_terminal_witness
+example : channelSliceGoodTerminal.phase = .closed ∧
+    channelSliceGoodTerminal.closed = true ∧
+    channelSliceGoodTerminal.buffer = [] ∧
+    channelSliceGoodTerminal.deliveredPayloads = [(PayloadId.mk 1, WaiterId.mk 1)] ∧
+    channelSliceGoodTerminal.consumedCredits = [CreditId.mk 1] ∧
+    channelSliceGoodTerminal.phaseOf (WaiterId.mk 0) = some .done ∧
+    channelSliceGoodTerminal.phaseOf (WaiterId.mk 1) = some .closed ∧
+    channelSliceGoodTerminal.thread.wakeResolutions = 3 := by
+  decide
+example := @channelInitial_inv
+example := @channel_step_inv
+example := @channel_reachable_inv
+example := @channel_take_requires_runnable_attempt
+example := @channel_refused_entry_never_authorizes_take
+example := @channel_notice_requires_outstanding_allowed
+example := @channel_settle_close_clean
+example := @channel_commit_under_lock_no_resolution
+example := @channel_resolve_requires_unlock
+example := @channel_resolutions_require_unlock
+example := @channel_refusal_preserves_commit
+example := @channel_resolve_entry_strict_refusal_cleanup
+example := @channel_stale_notice_generation_substitution_refused
+
 def rcChannelRecord : String :=
+  let s := channelSliceGoodTerminal
+  let swapped := channelSliceSwappedTerminal
   let phaseTag : Option WaiterPhase → String
     | some .closed => "closed"
     | some .done => "done"
@@ -1983,56 +2089,79 @@ def rcChannelRecord : String :=
     | .delivered .accepted => "delivered:accepted"
     | .delivered .fallback => "delivered:fallback"
     | .retired => "retired"
-  let wakeNotice := match rcChannelSample.notices with
+  let wakeNotice := match s.notices with
     | n :: _ => noticeTag n.status
     | [] => "none"
-  let closeNotice := match rcChannelSample.notices with
+  let closeNotice := match s.notices with
     | _ :: n :: _ => noticeTag n.status
     | _ => "none"
-  s!"rc|role=model-behavior|case=channel-slice|capacity={rcChannelSample.capacity}|phaseClosed={rcChannelSample.phase == .closed}|closed={rcChannelSample.closed}|bufferCount={rcChannelSample.buffer.length}|committed={rcChannelSample.committedPayloads.map PayloadId.val}|delivered={rcChannelSample.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (rcChannelSample.phaseOf rcChannelW0)}|w1={phaseTag (rcChannelSample.phaseOf rcChannelW1)}|w2={phaseTag (rcChannelSample.phaseOf rcChannelW2)}|w3={phaseTag (rcChannelSample.phaseOf rcChannelW3)}|refusedOwnerWakes={rcChannelSample.refusedOwnerWakes}|noDetached={rcChannelSample.notices.all (fun n => decide (n.status ≠ .detached))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|holdingLock={rcChannelSample.thread.holdingNativeLock}|wakeResolutions={rcChannelSample.thread.wakeResolutions}|swapRejected={decide (rcChannelSwapped.deliveredPayloads ≠ rcChannelSample.deliveredPayloads)}|duplicateRejected={decide (rcChannelDuplicate.deliveredPayloads.length ≠ 1)}"
+  let routeTag : Option OwnerId × ResolutionOutcome → String
+    | (o, .accepted) => s!"accepted:{match o with | some x => x.val | none => 0}"
+    | (o, .fallback) => s!"fallback:{match o with | some x => x.val | none => 0}"
+    | (o, .strictRefused) => s!"strictRefused:{match o with | some x => x.val | none => 0}"
+  let swappedPhase : ClosePhase → String
+    | .open => "open"
+    | .closing => "closing"
+    | .closed => "closed"
+  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
 
--- C7 identity-keyed I/O histories, count projection and identity mutations.
-def rcIOKey1 : RequestKey :=
-  { handleId := HandleId.mk 1, generation := Generation.mk 0,
-    requestId := RequestId.mk 1, tokenId := TokenId.mk 1 }
-def rcIOKey2 : RequestKey :=
-  { handleId := HandleId.mk 1, generation := Generation.mk 0,
-    requestId := RequestId.mk 2, tokenId := TokenId.mk 2 }
-def rcIOSwappedKey : RequestKey := { rcIOKey1 with tokenId := TokenId.mk 99 }
-def rcIOSeamSample : IoSeamState :=
-  { clock := 5
-    handles := [{ id := HandleId.mk 1, generation := Generation.mk 0, phase := .closing,
-                  isListener := false, isStream := false, bound := false }]
-    requests :=
-      [{ key := rcIOKey1, bound := 8, status := .terminal .cancelled,
-         bufferReleased := true, backendRetired := true },
-       { key := rcIOKey2, bound := 4, status := .pending,
-         bufferReleased := false, backendRetired := false }]
-    readiness := [{ handleId := HandleId.mk 1, generation := Generation.mk 0,
-                    tokenId := TokenId.mk 1, active := true }]
-    readinessObservations := 1
-    timers := [{ id := TimerId.mk 1, generation := Generation.mk 0,
-                 tokenId := TokenId.mk 1, due := 5, armed := false, fired := true }]
-    loopWakePending := false
-    loopWakeCoalesced := 1
-    terminalEvents := [(rcIOKey1, .cancelled)] }
+-- C7 identity-keyed I/O histories: the record and compiled checks read the model's reachable
+-- positive sample and the pure reference capability instance.
+def rcIOSwappedKey : RequestKey := { ioKey1 with tokenId := TokenId.mk 99 }
 def rcIOTerminalSample : IoSeamState :=
   { ioSeamInitial with
-    requests := [{ key := rcIOKey2, bound := 4, status := .terminal .cancelled,
+    requests := [{ key := ioKey2, bound := 4, status := .terminal .cancelled,
                    bufferReleased := false, backendRetired := false }]
-    terminalEvents := [(rcIOKey2, .cancelled)] }
-example : ¬ (∃ u, IoSeamStep (.terminal rcIOKey2 (.readCompleted 0 false))
+    terminalEvents := [(ioKey2, .cancelled)] }
+example : ¬ (∃ u, IoSeamStep (.terminal ioKey2 (.readCompleted 0 false))
     rcIOTerminalSample u) := by
-  have h := io_stale_identity_completion_refused rcIOTerminalSample rcIOKey2
+  have h := io_stale_identity_completion_refused rcIOTerminalSample ioKey2
     (.readCompleted 0 false) (by decide)
   exact h.1
-example : rcIOSeamSample.requestStatusOf rcIOSwappedKey = none := by decide
-example : rcIOKey1.requestId ≠ rcIOKey2.requestId := by decide
-example : rcIOSeamSample.countProjection.submitted = 2 := by decide
-example : rcIOSeamSample.countProjection.pending = 1 := by decide
-example : rcIOSeamSample.countProjection.terminal = 1 := by decide
+example := @io_reachable_positive_sample
+example : ioReachableSample.requestStatusOf rcIOSwappedKey = none := by decide
+example : ioKey1.requestId ≠ ioKey2.requestId := by decide
+example : ioReachableSample.countProjection.submitted = 2 := by decide
+example : ioReachableSample.countProjection.pending = 1 := by decide
+example : ioReachableSample.countProjection.terminal = 1 := by decide
+example : ioReachableSample.clock = 0 ∧ ioReachableSample.timers = [] ∧
+    ioReachableSample.loopWakePending = false ∧ ioReachableSample.loopWakeCoalesced = 0 ∧
+    ioReachableSample.readiness.all (fun r => r.active = false) = true ∧
+    ioReachableSample.requestStatusOf ioKey1 = some (.terminal .cancelled) ∧
+    ioReachableSample.requestStatusOf ioKey2 = some .pending ∧
+    ioReachableSample.bufferReleasedOf ioKey1 = true ∧
+    ioReachableSample.backendRetiredOf ioKey1 = true ∧
+    (ioReachableSample.requests.find? (fun e => e.key = ioKey1)).map
+      (fun e => e.physicalAck) = some true := by
+  decide
+example := io_timer_stale_cancel_refused (s := ioSeamInitial) (tid := TimerId.mk 0)
+  (gen := Generation.mk 0) (tok := TokenId.mk 0) (by
+    intro tm hmem
+    simp [ioSeamInitial] at hmem)
+example := @io_timer_current_cancel_witness
+example := @referenceSeam_lawful
+example := @referenceSeam_accepts_each_method
+example := @capability_write_submission_event
+example := @capability_accept_connect_submission_event
+example := @capability_write_terminal_shape_locked
+example := @capability_every_outcome_method_agrees
+example := @capability_success_existentials_reachable
+example := @capability_wrong_refusal_adapter_rejected
+example := @capability_wrong_event_adapter_rejected
+example := @capability_unrelated_readiness_adapter_rejected
+example := @reference_listener_accept_child_path
+example := @reference_stream_connect_completed_path
+example := @reference_write_suffix_path
+example := @reference_cancel_lifecycle_path
+example := @reference_readiness_reuse_path
+example := @reference_timer_rearm_path
+example := @reference_wake_clock_path
+example := @reference_io_linked_witness
+example := @referenceSeam_wake_and_clock_witness
+
 def rcIoSeamRecord : String :=
-  let c := rcIOSeamSample.countProjection
+  let s := ioReachableSample
+  let c := s.countProjection
   let statusTag : Option IoRequestStatus → String
     | some .pending => "pending"
     | some .cancelRequested => "cancelRequested"
@@ -2044,7 +2173,10 @@ def rcIoSeamRecord : String :=
     | some .closing => "closing"
     | some .closed => "closed"
     | none => "none"
-  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey1)}|k2Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey2)}|swappedStatus={statusTag (rcIOSeamSample.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (rcIOSeamSample.handlePhaseOf (HandleId.mk 1))}|bufferReleased={rcIOSeamSample.bufferReleasedOf rcIOKey1}|backendRetired={rcIOSeamSample.backendRetiredOf rcIOKey1}|clock={rcIOSeamSample.clock}|timerFired={match rcIOSeamSample.timers with | [t] => t.fired | _ => false}|wakePending={rcIOSeamSample.loopWakePending}|wakeCoalesced={rcIOSeamSample.loopWakeCoalesced}|readinessObs={rcIOSeamSample.readinessObservations}|terminalEvents={rcIOSeamSample.terminalEvents.length}|terminalKeysUnique={decide ((rcIOSeamSample.terminalEvents.map Prod.fst).Nodup)}"
+  let ack := match s.requests.find? (fun e => e.key = ioKey1) with
+    | some e => e.physicalAck
+    | none => false
+  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}"
 
 -- C11 quantified transition properties with positive reachability of their premises.
 example : ClosePhase.rank mailboxInitial.phase ≤ ClosePhase.rank mailboxInitial.close.phase :=
@@ -2146,7 +2278,7 @@ def rcMutexRecord : String :=
   let mSecond := mAcq.1.acquireRight rcMutexRight2.id rcMutexRight2.actor
   let mRel := mAcq.1.releaseRight rcMutexRight1.id rcMutexRight1.actor
   let mUnmatched := m0.releaseRight rcMutexRight2.id rcMutexRight2.actor
-  s!"rc|role=model-behavior|case=mutex-matched|oldReleasePermits={s1.permits}|oldFirstAccept={sa.2}|oldSecondAccept={sb.2}|oldAcquired={sb.1.acquired}|oldReleased={sb.1.released}|oldOutstanding={sb.1.outstanding}|oldPermits={sb.1.permits}|matchedFirstAccept={mAcq.2}|matchedHeldAfterFirst={mAcq.1.held.length}|matchedSecondAccept={mSecond.2}|matchedHeldAfterSecond={mSecond.1.held.length}|matchedReleaseAccept={mRel.2}|matchedHeldAfterRelease={mRel.1.held.length}|matchedReleasedCount={mRel.1.released.length}|unmatchedReleaseAccept={mUnmatched.2}|unmatchedHeldAfter={mUnmatched.1.held.length}|twoHeldLength={badMutexTwoHeld.held.length}|oldCounterexampleNotMatched=checked"
+  s!"rc|role=model-behavior|case=mutex-matched|oldReleasePermits={s1.permits}|oldFirstAccept={sa.2}|oldSecondAccept={sb.2}|oldAcquired={sb.1.acquired}|oldReleased={sb.1.released}|oldOutstanding={sb.1.outstanding}|oldPermits={sb.1.permits}|matchedFirstAccept={mAcq.2}|matchedHeldAfterFirst={mAcq.1.held.length}|matchedSecondAccept={mSecond.2}|matchedHeldAfterSecond={mSecond.1.held.length}|matchedReleaseAccept={mRel.2}|matchedHeldAfterRelease={mRel.1.held.length}|matchedReleasedCount={mRel.1.released.length}|unmatchedReleaseAccept={mUnmatched.2}|unmatchedHeldAfter={mUnmatched.1.held.length}|twoHeldLength={badMutexTwoHeld.held.length}"
 
 -- C11 resource-generation sticky refusal behavior.
 def rcRefusalTag : RefusalClass → String
@@ -2243,6 +2375,104 @@ def rcTrustedBaseRecord : String :=
 #eval IO.println rcQueueRecord
 #eval IO.println rcMutexRecord
 #eval IO.println rcRefusalRecord
+-- Common-history rejection and pending-commit/order/projection checks.
+example : ∀ abs, ¬ HistoryAccepted historyDuplicateCompletion abs :=
+  history_duplicate_completion_rejected
+example : ∀ abs, ¬ HistoryAccepted historyMismatchedCompletion abs :=
+  history_mismatched_completion_rejected
+example : ∀ abs, ¬ HistoryAccepted historyWrongCredit abs :=
+  history_wrong_credit_pairing_rejected
+example : ∀ abs, ¬ HistoryAccepted historyReversedFifo abs :=
+  history_reversed_fifo_rejected
+example : ∀ abs, ¬ HistoryAccepted historyInventoryClose abs :=
+  history_invented_close_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitAfterClose abs :=
+  history_submit_after_close_rejected
+example {a : AbstractCall} {s t : HistoryState} {key : RequestId}
+    (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key) :
+    s.closed = false :=
+  history_submit_requires_open h hop hres
+example {a : AbstractCall} {s t : HistoryState} {key : RequestId}
+    (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key)
+    (closed : s.closed = true) : False := by
+  have hopen := history_submit_requires_open h hop hres
+  rw [closed] at hopen
+  cases hopen
+example :
+    HistoryStep
+      { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+        recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1) }
+      historyInitial { historyInitial with submittedKeys := [RequestId.mk 1] } := by
+  exact HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) rfl rfl
+    (by decide) (by decide)
+example : ∀ abs, ¬ HistoryAccepted historyRefusalEffectful abs :=
+  history_refusal_effectful_rejected
+example := @history_refusal_transition_witness
+example : ∀ abs, ¬ HistoryAccepted historyProjectionMismatch abs :=
+  history_projection_disagreement_rejected
+example :
+    (callProjection .waiterProtocol
+      (ConcreteCall.signature
+        { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1,
+          result := .refused .closed })).waiters =
+      [(CallId.mk 0, .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+        OwnerId.mk 1, .refused .closed)] := by decide
+example : ∃ abs, HistoryAccepted historyPendingCommit abs :=
+  history_pending_commit_witness
+example : ∃ abs, HistoryAccepted historyPendingCommit abs ∧
+    ∃ abs', HistoryAccepted historyPendingCommitReordered abs' :=
+  history_storage_order_irrelevant
+example {h : ConcreteHistory} {abs : AbstractExecution} (hacc : HistoryAccepted h abs) :
+    HistoryProjections h abs := history_accepted_projects_domains hacc
+example :
+    HistoryStep
+      { id := CallId.mk 4, op := .effect (.lockScope (OwnerId.mk 1)),
+        actor := OwnerId.mk 1, recipient := OwnerId.mk 1,
+        result := .accepted, effects := [.lockScope (OwnerId.mk 1)], transfers := [] }
+      historyInitial historyInitial := by
+  exact HistoryStep.effect (s := historyInitial) (e := .lockScope (OwnerId.mk 1))
+    rfl rfl rfl rfl
+example := @history_effect_evidence_witness
+example : ∃ abs, HistoryAccepted historyEffectEvidence abs :=
+  history_effect_evidence_witness.1
+example :
+    (historyEffectEvidenceAbstract.calls.flatMap
+      (fun a => (callProjection .callbackBoundary a.signature).effects)) =
+        historyEffectEvidenceExpected := by decide
+example :
+    (historyEffectEvidence.calls.flatMap
+      (fun c => (callProjection .leanPolicyBoundary c.signature).policy)) =
+        historyEffectEvidencePolicyExpected := by decide
+
+-- Ownership, pin, credit, batch and teardown composition checks.
+example := @slot_credit_bound_live
+example := @slot_claim_requires_bound_credit
+example := @slot_claim_with_backing_credit_witness
+example := @caller_credit_cannot_back_slot
+example := @credit_cannot_be_consumed_while_batch_outstanding
+example := @batch_shared_credit_consumption_refused
+example := @batch_shared_credit_refused
+example := @two_batches_distinct_credits_witness
+example := @shell_destroy_blocked_while_slot_holds_payload
+example := @composed_teardown_finish_inv
+example := @composed_teardown_writer_handoff_witness
+example := @composed_teardown_extraction_finish_witness
+example := @composed_raw_teardown_claimed_breaks_inv
+example := @composed_shell_destroy_then_claim_refused
+example := @unpin_allowed_after_destroy
+example := @pin_return_after_destroy_witness
+example := @zero_ref_access_refused
+example := @zero_ref_unpinned_access_refused
+example := @consumed_target_creation_refused
+example := @nonconsumed_target_creation_witness
+example (validInput : Bool) (n : Nat) :
+    ((resourceInitial.permanentFail.repeatOffers validInput n).offer validInput).2 =
+      .refused .unrecoverable := by
+  have h := resource_permanent_failure_no_success_same_generation
+    resourceInitial.permanentFail (by decide) (by decide) validInput n
+  exact h.2.2.2.2.2.2.1
+
 def rcNewEvidenceRecord : String :=
   let totalsEqual := decide (historyTotals historyGood = historyTotals historyWrongRecipient ∧
     historyTotals historyGood = historyTotals historyReorderedNonoverlap)
@@ -2250,8 +2480,7 @@ def rcNewEvidenceRecord : String :=
     IoRequestKind.streamConnect.acceptsTerminal .connectCompleted 4 &&
     !(IoRequestKind.streamRead.acceptsTerminal (.writeCompleted 1 999) 4) &&
     !(IoRequestKind.streamRead.acceptsTerminal (.failed .wouldBlock) 4)
-  let relationShared := true
-  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyRelationShared={relationShared}"
+  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}"
 
 #eval IO.println rcTrustedBaseRecord
 #eval IO.println rcNewEvidenceRecord
@@ -2367,25 +2596,25 @@ LEAN
   assert_field "$handoff_rec" ownedRefusedPublishedUnchanged true
   assert_field "$handoff_rec" badBorrowedRefusalDropDropped 1
   assert_field "$handoff_rec" badOwnedAcceptDoubleStoreStored 2
-  assert_field "$handoff_rec" branchExamples checked
-  assert_field "$handoff_rec" breakingControlExamples checked
+
   assert_field "$ring_rec" commitA committed:1
   assert_field "$ring_rec" notifyA kickFailed
   assert_field "$ring_rec" phaseA closing
   assert_field "$ring_rec" faultedA true
+  assert_field "$ring_rec" kickDebt 1
   assert_field "$ring_rec" retainedA '[1]'
   assert_field "$ring_rec" drainableA '[1]'
   assert_field "$ring_rec" commitB refused:faulted
   assert_field "$ring_rec" bRetained false
   assert_field "$ring_rec" bDrainable false
+  assert_field "$ring_rec" refusedB '[2]'
   assert_field "$ring_rec" retainedB '[1]'
-  assert_field "$ring_rec" drained '[1]'
-  assert_field "$ring_rec" closedPhase closed
+  assert_field "$ring_rec" startArmed true
   assert_field "$ring_rec" legacyA wakeFailed
   assert_field "$ring_rec" legacyB wakeFailed
   assert_field "$ring_rec" rollbackAllowed false
   assert_field "$ring_rec" payloadMayBeRetained true
-  printf 'll4|role=model-behavior|case=ring-ab|commitA=committed:1|notifyA=kickFailed|phaseA=closing|faultedA=true|retainedA=[1]|drainableA=[1]|commitB=refused:faulted|bRetained=false|bDrainable=false|retainedB=[1]|drained=[1]|closedPhase=closed|legacyA=wakeFailed|legacyB=wakeFailed|rollbackAllowed=false|done=1\n'
+  printf 'll4|role=model-behavior|case=ring-ab|commitA=committed:1|notifyA=kickFailed|phaseA=closing|faultedA=true|kickDebt=1|retainedA=[1]|drainableA=[1]|commitB=refused:faulted|bRetained=false|bDrainable=false|refusedB=[2]|retainedB=[1]|startArmed=true|legacyA=wakeFailed|legacyB=wakeFailed|rollbackAllowed=false|done=1\n'
 
   assert_field "$wake_proto_rec" committed true
   assert_field "$wake_proto_rec" ready true
@@ -2434,9 +2663,7 @@ LEAN
   assert_field "$guards_rec" completedAfterComplete 1
   assert_field "$guards_rec" pendingKnown '[0]'
   assert_field "$guards_rec" completedKnown '[0]'
-  assert_field "$guards_rec" staleCompletionRefusedProof checked
-  assert_field "$guards_rec" duplicateCompletionRefusedProof checked
-  printf 'll4|role=model-behavior|case=regression-guards|zeroRefs=0|zeroPins=0|pinnedPins=1|locked=true|allocations=0|pendingAfterComplete=0|completedAfterComplete=1|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked|done=1\n'
+  printf 'll4|role=model-behavior|case=regression-guards|zeroRefs=0|zeroPins=0|pinnedPins=1|locked=true|allocations=0|pendingAfterComplete=0|completedAfterComplete=1|done=1\n'
   assert_field "$credit_rec" credits 2
   assert_field "$credit_rec" sameObject true
   assert_field "$credit_rec" ids '[1, 2]'
@@ -2474,19 +2701,25 @@ LEAN
   assert_field "$channel_rec" bufferCount 0
   assert_field "$channel_rec" committed '[1]'
   assert_field "$channel_rec" delivered '[1:1]'
-  assert_field "$channel_rec" w0 closed
-  assert_field "$channel_rec" w1 done
-  assert_field "$channel_rec" w2 cancelled
-  assert_field "$channel_rec" w3 closed
+  assert_field "$channel_rec" w0 done
+  assert_field "$channel_rec" w1 closed
+  assert_field "$channel_rec" waiterCount 2
+  assert_field "$channel_rec" retainedCount 1
+  assert_field "$channel_rec" pendingCredits '[]'
+  assert_field "$channel_rec" consumedCredits '[1]'
+  assert_field "$channel_rec" stoppedOwners '[7:9]'
   assert_field "$channel_rec" refusedOwnerWakes 1
   assert_field "$channel_rec" noDetached true
-  assert_field "$channel_rec" wakeNotice delivered:strictRefused
+  assert_field "$channel_rec" wakeNotice retired
   assert_field "$channel_rec" closeNotice retired
+  assert_field "$channel_rec" resolutionRoute '[strictRefused:7, accepted:8]'
   assert_field "$channel_rec" holdingLock false
-  assert_field "$channel_rec" wakeResolutions 2
-  assert_field "$channel_rec" swapRejected true
-  assert_field "$channel_rec" duplicateRejected true
-  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=closed|w1=done|w2=cancelled|w3=closed|refusedOwnerWakes=1|noDetached=true|wakeNotice=delivered:strictRefused|closeNotice=retired|swapRejected=true|duplicateRejected=true|done=1\n'
+  assert_field "$channel_rec" wakeResolutions 3
+  assert_field "$channel_rec" swappedPhase open
+  assert_field "$channel_rec" swappedBuffer '[1]'
+  assert_field "$channel_rec" swappedPending '[1]'
+  assert_field "$channel_rec" swappedDelivered 0
+  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
 
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
@@ -2498,11 +2731,13 @@ LEAN
   assert_field "$io_seam_rec" handlePhase closing
   assert_field "$io_seam_rec" bufferReleased true
   assert_field "$io_seam_rec" backendRetired true
-  assert_field "$io_seam_rec" clock 5
-  assert_field "$io_seam_rec" timerFired true
+  assert_field "$io_seam_rec" physicalAck true
+  assert_field "$io_seam_rec" clock 0
+  assert_field "$io_seam_rec" timeoutCount 0
   assert_field "$io_seam_rec" wakePending false
-  assert_field "$io_seam_rec" wakeCoalesced 1
+  assert_field "$io_seam_rec" wakeCoalesced 0
   assert_field "$io_seam_rec" readinessObs 1
+  assert_field "$io_seam_rec" readinessActive false
   assert_field "$io_seam_rec" terminalEvents 1
   assert_field "$io_seam_rec" terminalKeysUnique true
   assert_field "$new_evidence_rec" goodCalls 2
@@ -2513,11 +2748,10 @@ LEAN
   assert_field "$new_evidence_rec" channelSliceOps 15
   assert_field "$new_evidence_rec" terminalShapes true
   assert_field "$new_evidence_rec" obligationsOpen true
-  assert_field "$new_evidence_rec" historyRelationShared true
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen=true|historyRelationShared=true|done=1\n'
-  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|clock=5|timerFired=true|wakePending=false|wakeCoalesced=1|readinessObs=1|terminalEvents=1|terminalKeysUnique=true|done=1\n'
-  printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|branchExamples=checked|breakingControlExamples=checked|done=1\n'
-  printf 'll4|role=model-behavior|case=wake-route-proofs|strictNoFallback=checked|genericFallback=checked|strictBreakingControl=checked|done=1\n'
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|done=1\n'
+  printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
+
 
   assert_field "$mailbox_public_rec" closePhase closing
   assert_field "$mailbox_public_rec" closeTake empty
@@ -2563,7 +2797,7 @@ LEAN
   assert_field "$mutex_rec" unmatchedReleaseAccept false
   assert_field "$mutex_rec" unmatchedHeldAfter 0
   assert_field "$mutex_rec" twoHeldLength 2
-  assert_field "$mutex_rec" oldCounterexampleNotMatched checked
+
   printf 'll4|role=model-behavior|case=mutex-matched|oldSecondAccept=true|oldOutstanding=1|matchedSecondAccept=false|matchedHeldAfterSecond=1|matchedReleaseAccept=true|unmatchedReleaseAccept=false|twoHeldLength=2|done=1\n'
 
   assert_field "$refusal_rec" closedOffer closed
@@ -2611,18 +2845,8 @@ LEAN
   assert_field "$new_evidence_rec" goodLinearization '[1, 3]'
   assert_field "$new_evidence_rec" channelSliceOps 15
   assert_field "$new_evidence_rec" terminalShapes true
-  assert_field "$new_evidence_rec" closedPendingNegativeChecked true
-  assert_field "$new_evidence_rec" channelStopRaceChecked true
-  assert_field "$new_evidence_rec" noticePartitionChecked true
-  assert_field "$new_evidence_rec" armResponsibilityChecked true
-  assert_field "$new_evidence_rec" claimHandoffChecked true
-  assert_field "$new_evidence_rec" readinessReuseChecked true
-  assert_field "$new_evidence_rec" timerRearmChecked true
-  assert_field "$new_evidence_rec" capabilityAdapterRejectedChecked true
   assert_field "$new_evidence_rec" obligationsOpen true
-  assert_field "$new_evidence_rec" historyRelationShared true
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen=true|historyRelationShared=true|done=1\n'
-  printf 'll4|role=quantified-transition|closeEdge=checked|closeTrace=checked|queueAnyCapacity=checked|queueMutations=checked|mutexMatched=checked|refusalSticky=checked|trustedBaseClasses=checked|obligationSpecs=checked|traceCriterion=checked|done=1\n'
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
 
   # Axiom audit over every required theorem/witness.
   local theorem axioms_file bad_file audit_rc killed=0

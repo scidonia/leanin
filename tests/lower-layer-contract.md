@@ -74,14 +74,15 @@ failure (exit `2`).
 
 ## Limits
 
-- LL1, LL2, LL3 and LL5 are deterministic text/structure checks over the tracked files. They show the
-  required wording and bindings are present in their owning sections and the linked files agree;
-  they do not prove the prose is mathematically sufficient.
-- LL4 checks the pure abstract protocol model's declarations, kernel-checked theorems, the listed
-  semantic evaluations and the axiom dependency sets of the required theorems/witnesses, including
-  the identity-keyed ring, wake/notice, arm, slot, capacity-one channel, credit-ledger/composed
-  ownership, effect-trace/fast-path and identity-keyed I/O seam models. It does not prove the
-  existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
+- LL1, LL2, LL3 and LL5 are deterministic text/structure checks over the tracked files. They show
+  the required wording, sections, links, registers and capability bindings are present in their
+  owning locations and agree; they cannot establish semantic coverage or prove the prose is
+  mathematically sufficient.
+- LL4 checks the pure abstract protocol model's declarations, kernel-checked theorems, compiled
+  example proofs over model transitions and witnesses, evaluated values read from model definitions
+  (including the computed channel terminals, ring A/B states, reachable I/O sample and history
+  projections) and the axiom dependency sets of the required theorems/witnesses. It does not prove
+  the existing C state machines, refinement to the Lean wrappers, linearizability or a weak-memory
   property; those remain the recorded refinement obligations.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
@@ -206,8 +207,10 @@ declare the abstract parameters `Loop`, `Handle`, `Token`, `Listener`, `Stream`,
 model `CapabilitySeam` field and `CapabilityKind` constructor; each non-clock capability field is bound
 to a state-history `SeamOutcome` return and `clockNow` to the explicit `IoSeamState → Nat` clock,
 and the model region carries `SeamEvent`, `SeamOutcome.WellFormed`, `IoSeamStep`, `IoSeamState`,
-`IoSeamInv`, `CapabilityLaw` and `capability_clock_determined`. Cancellation/close ordering is
-present in §8 and `IoPhase`/`IoHandleState` in the model. The adapter note sits outside the seam
+`IoSeamInv`, `CapabilityLaw`, `TimerKey`, `bytesLength` (the write-submission byte-length mapping)
+and `capability_clock_determined`. Cancellation/close ordering is present in §8 (including
+`TimerKey` for timer cancellation and `bytesLength` in write submissions) and
+`IoPhase`/`IoHandleState` in the model. The adapter note sits outside the seam
 definitions, states `libuv is one adapter`, references `c/netuv.c`/`LeanIn/Runtime/Io.lean`, and says
 `epoll`, `io_uring` and `kqueue` remain future possibilities. A synthetic seam containing
 `uv_loop_t` is rejected by the same detector; a synthetic seam with the required capability names and
@@ -348,13 +351,21 @@ witnesses: identity newtypes `PayloadId`, `OwnerId`, `WaiterId`, `NoticeId`, `Ge
 `RequestId`, `TokenId`; `CommitOutcome`/`NotifyOutcome`/`CommitRefusal`/`LegacyOfferTag` and the
 `RingState`/`RingStep` model with `ring_precommit_refusal_retains_nothing`,
 `ring_commit_notify_failure_retains_once`, `ring_offer_on_faulted_refused`,
-`ring_ab_acceptance_witness`, `ring_ab_swap_rejected` and
-`legacy_wake_failed_conservative_inference`; the multi-waiter
+`ring_ab_acceptance_witness`, `ring_ab_swap_rejected`,
+`legacy_wake_failed_conservative_inference`, `ringABStart`/`ringABEnd`,
+`ring_wake_batch_failure_requires_debt`, `ring_close_notify_failure_requires_arm`,
+`ring_wrong_owner_precedes_fault`, `ring_owner_set_reachable` and
+`ring_unarmed_kick_failure_refused`; the multi-waiter
 `WakeProtoState`/`WakeProtoStep`/`WakeNotice` protocol with
 `wake_detached_notice_conservation`, `wake_notice_resolve_once`,
 `wake_commit_enabled_for_legal_parked_route`, `wake_commit_then_strict_refusal_witness`,
 `wake_repark_stale_notice_refused_witness`, `wake_shared_owner_route_no_silent_bypass` and the
-two-waiter/cancel/close witnesses; the separate `SpscArmState`/`ArmStep` protocol with
+two-waiter/cancel/close witnesses, plus the wake/close alignment theorems
+`wake_proto_register_after_close_refused`, `wake_proto_park_after_close_refused`,
+`wake_proto_repark_after_close_refused`, `wake_proto_ready_blocks_close_settlement`,
+`wake_proto_close_with_ready_stays_closing`, `wake_proto_resolve_entry_requires_unresolved`,
+`wake_proto_retire_requires_cause`, `wake_proto_resolve_requires_allowed` and
+`wake_proto_bulk_matches_entry_guards`; the separate `SpscArmState`/`ArmStep` protocol with
 `arm_projection_requires_empty`, `arm_then_park_legal_witness`,
 `publish_before_arm_recheck_witness`, `arm_then_publish_race_witness` and
 `close_while_armed_empty_witness`; and the extended slot model with
@@ -372,41 +383,80 @@ vocabulary and witnesses (`CreditId`, `Credit`, `CreditLedger`, `CreditStep`,
 `credit_consumed_no_reuse`, `credit_duplicate_object_teardown_witness`,
 `composed_teardown_disposes_credits_once`, `composed_duplicate_object_teardown_witness`,
 `obj_finalize_only_release_once_witness`, `handoff_credit_identity` and
-`handoff_owned_accept_requires_authority`); the effect/fast-path slice (`Effect`, `ThreadOp`,
+`handoff_owned_accept_requires_authority`), plus `SlotCreditBound`, `BackingCredit`,
+`TeardownQuiescent`, `teardownBegin`, `teardownFinish`, `slot_credit_bound_live`,
+`slot_claim_requires_bound_credit`, `slot_claim_with_backing_credit_witness`,
+`caller_credit_cannot_back_slot`, `credit_cannot_be_consumed_while_batch_outstanding`,
+`batch_shared_credit_consumption_refused`, `batch_shared_credit_refused`,
+`two_batches_distinct_credits_witness`, `shell_destroy_blocked_while_slot_holds_payload`,
+`composed_teardown_finish_inv`, `composed_teardown_writer_handoff_witness`,
+`composed_teardown_extraction_finish_witness`, `composed_raw_teardown_claimed_breaks_inv`,
+`composed_shell_destroy_then_claim_refused`, `unpin_allowed_after_destroy`,
+`pin_return_after_destroy_witness`, `zero_ref_access_refused`,
+`zero_ref_unpinned_access_refused`, `consumed_target_creation_refused` and
+`nonconsumed_target_creation_witness`; the effect/fast-path slice (`Effect`, `ThreadOp`,
 `thread_step_records_effect`, `finalizing_drop_under_lock_refused`,
 `forbidden_effect_under_lock_breaks_invariant`, `native_allocation_under_lock_witness`, the
 single-field `fast_path_*_rejected` negative controls and `callback_context_checked`); the capacity-
-one channel slice (`ChannelState`, `ChannelStep`, `ChannelReachable`,
-`channel_commit_under_lock_no_resolution`, `channel_resolve_requires_unlock`,
-`channel_refusal_preserves_commit`, `channel_take_requires_open_or_closing` and
-`capacity_one_channel_two_receivers_witness`); and the identity-keyed I/O seam
-(`HandleId`, `TimerId`, `RequestKey`, `IoTerminalKind`, `IoRequestStatus`, `IoSeamState`,
-`SeamEvent`, `SeamOutcome`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `IoCountProjection`,
-`CapabilityLaw`, `capability_clock_determined`, `ioSeam_reachable_inv`,
-`io_count_projection_partition`, `io_pending_terminal_disjoint`,
-`io_duplicate_terminal_refused`, `io_stale_identity_completion_refused`,
-`io_two_token_cancel_close_witness`, `io_readiness_interest_witness`,
-`io_bounded_read_eof_and_would_block_witness`, `io_timer_stale_generation_witness`,
-`io_loop_wake_coalesced_witness`, `io_logical_cancel_retire_witness`,
-`io_handle_reuse_generation_witness` and the extension of
-`io_closing_refuses_and_settles_witness` through completion and settlement). Evaluated
-behavior records additionally cover `ring-ab` (committed A with `kickFailed` retained/drainable
-once, distinct B refused pre-publication on the faulted ring, legacy `wakeFailed` conservative
-inference), `wake-protocol` (strict-refused resolution preserving committed state, owner
-stop/cleanup and re-parked generation), `spsc-arm` (projection only while empty, named obligation
-and fault), `slot-reuse` (extracting/tombstoned/drain-complete/safe-free fields, idempotent destroy,
-aborted payload owner and identity histories `[1, 2]`), `regression-guards` (zero-reference
-pin authority, locked allocation count, request-keyed completion removal), `credit-teardown` (two
-distinct credits on one object disposed once with identity-preserving teardown and a swapped-id
-negative control), `effects-fastpath` (forbidden-under-lock/forbidden-on-fast-path effect values
-and single-field bad fast-path controls), `channel-slice` (capacity-one payload A delivered once,
-waiter dispositions closed/done/cancelled, no detached notices, delivered-identity swap and
-duplicate-delivery negative controls), `io-seam` (pending/cancel-requested/terminal count
-projection, closed handle, released buffer and retired backend flags, timer/wake/readiness fields,
-terminal-history uniqueness and a swapped-token identity control) and `trusted-base` (12
-assumptions split 5/4/3, 8 obligation specifications with per-obligation assumption/event lengths
-and responsible layers, shared criterion, criterion validity, nonempty specs, all obligations
-undischarged and zero progress premises in safety obligations). The C11 trace-level protocol
+one channel slice (`ChannelState`, `ChannelStep`, `ChannelReachable`, `ChannelInv`,
+`ChannelSliceAccepted`, `ChannelTrace`, `channelRun?`, `channelRunStop`,
+`channelSliceGoodOps`/`channelSliceGoodTerminal`, `channelSliceSwappedOps`/
+`channelSliceSwappedTerminal`, `channelSliceStaleNoticeOps`, `channelSlicePreunlockOps`,
+`channelSliceRepeatedBulkOps`, `channelSliceLiveOwnerOps`, `channelSliceStopBeforeCommitOps`,
+`ChannelState.RunnableAttempt`/`channel_take_requires_runnable_attempt` and
+`channel_refused_entry_never_authorizes_take` for take authority,
+`channel_notice_requires_outstanding_allowed`, `channel_commit_under_lock_no_resolution`,
+`channel_resolve_requires_unlock`, `channel_resolutions_require_unlock`,
+`channel_refusal_preserves_commit`, `channel_take_requires_open_or_closing`,
+`channel_good_ops_accepted`, the exact rejection theorems
+`channel_slice_swapped_mutant_rejected`, `channel_slice_stale_notice_rejected`,
+`channel_slice_preunlock_rejected`, `channel_slice_repeated_bulk_rejected`, and the witness
+theorems `capacity_one_channel_two_receivers_witness`,
+`channel_slice_live_owner_terminal_witness` and
+`capacity_one_channel_stop_before_commit_complete`); and the identity-keyed I/O seam
+(`HandleId`, `TimerId`, `RequestKey`, `TimerKey`, `IoTerminalKind`, `IoRequestStatus`,
+`IoSeamState`, `SeamEvent`, `SeamOutcome`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`,
+`IoCountProjection`, `CapabilityLaw`, `referenceSeam`, `wrongRefusalAdapter`,
+`capability_clock_determined`, `ioSeam_reachable_inv`, `io_count_projection_partition`,
+`io_pending_terminal_disjoint`, `io_duplicate_terminal_refused`,
+`io_stale_identity_completion_refused`, `io_two_token_cancel_close_witness`,
+`io_readiness_interest_witness`, `io_bounded_read_eof_and_would_block_witness`,
+`io_timer_stale_generation_witness`, `io_loop_wake_coalesced_witness`,
+`io_logical_cancel_retire_witness`, `io_handle_reuse_generation_witness`, the extension of
+`io_closing_refuses_and_settles_witness` through completion and settlement,
+`ioReachableSample`/`io_reachable_positive_sample`, `referenceSeam_lawful`,
+`referenceSeam_accepts_each_method`, `capability_write_submission_event`,
+`capability_accept_connect_submission_event`, `capability_write_terminal_shape_locked`,
+`capability_every_outcome_method_agrees`, `capability_success_existentials_reachable`,
+`capability_wrong_refusal_adapter_rejected`, `capability_wrong_event_adapter_rejected`,
+`io_timer_stale_cancel_refused`, `io_timer_current_cancel_witness`, the linked reference paths
+`reference_listener_accept_child_path`, `reference_stream_connect_completed_path`,
+`reference_write_suffix_path`, `reference_cancel_lifecycle_path`,
+`reference_readiness_reuse_path`, `reference_timer_rearm_path`, `reference_wake_clock_path`,
+`reference_io_linked_witness` and `referenceSeam_wake_and_clock_witness`). Evaluated
+behavior records additionally cover `ring-ab` (read from the model's `ringABStart`/`ringABEnd`
+states with a compiled `RingStep` chain proving `RingReachable ringABEnd`: committed A with
+`kickFailed`, `kickDebt = some 1`, retained/drainable once, distinct B refused pre-publication with
+`refusedB = [2]` and legacy `wakeFailed` conservative inference), `wake-protocol` (strict-refused
+resolution preserving committed state, owner stop/cleanup and re-parked generation), `spsc-arm`
+(projection only while empty, named obligation and fault), `slot-reuse`
+(extracting/tombstoned/drain-complete/safe-free fields, idempotent destroy, aborted payload owner
+and identity histories `[1, 2]`), `regression-guards` (zero-reference pin authority, locked
+allocation count, request-keyed completion removal), `credit-teardown` (two distinct credits on one
+object disposed once with identity-preserving teardown and a swapped-id negative control),
+`effects-fastpath` (forbidden-under-lock/forbidden-on-fast-path effect values and single-field bad
+fast-path controls), `channel-slice` (read from the model's computed `channelSliceGoodTerminal`
+and `channelSliceSwappedTerminal`: capacity-one payload A delivered once to receiver S, waiter
+phases `done`/`closed`, two waiters, retired wake and close notices, resolution route
+`[strictRefused:7, accepted:8]`, holding lock false, wake resolutions 3, and the swapped terminal
+phase `open` with buffer `[1]` and pending credit `[1]`), `io-seam` (read from the model's
+reachable `ioReachableSample`: pending/cancel-requested/terminal count projection, closing handle,
+released buffer, retired backend and physical ack flags, clock `0`, no timers, wake coalescing `0`,
+one readiness observation with inactive readiness, terminal-history uniqueness and a swapped-token
+identity control) and `trusted-base` (12 assumptions split 5/4/3, 8 obligation specifications with
+per-obligation assumption/event lengths and responsible layers, shared criterion, criterion
+validity, nonempty specs, all obligations undischarged and zero progress premises in safety
+obligations). The C11 trace-level protocol
 claims are checked with quantified transition properties, reachable premises and evaluated records:
 `MailboxStep`/`MailboxTrace` prove close-phase rank nondecreasing on every offer/take/close/settle
 edge and lifted to traces/reachable histories via `close_phase_monotone` (used positively on an
@@ -437,8 +487,8 @@ parsed and field-asserted in the shell: `mailbox-public`, `queue-identity` (ghos
 vs mutations `[2, 1]` and `[1, 1]` with equal totals and false history detector), `mutex-matched`
 (net-count old counterexample versus matched refusal/exclusion), and `refusal-sticky` (closed
 offer/take/retry outcomes, same-generation preservation, new-generation success and all recovery
-classes), plus a `quantified-transition` record marking the compiled quantified checks. The axiom
-audit confirms every required theorem/witness depends only on a subset of
+classes). The quantified checks are compiled examples rather than self-reported `checked` marker
+fields. The axiom audit confirms every required theorem/witness depends only on a subset of
 `{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Same-run controls: a
 synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
 `sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
@@ -450,20 +500,59 @@ controls. The `theorems` probe and axiom audit include the common falsifiable hi
 its good/rejected histories (`history_relation_accepts_good`,
 `history_rejects_wrong_recipient`, `history_rejects_reordered_nonoverlap`,
 `history_mutants_equal_totals`, `history_relation_not_self_fulfilling`,
-`implementation_relation_falsifiable`, `obligationSpecs_share_history_relation`), the per-entry
-wake-generation and mixed-batch witnesses, the arm responsibility/fault-closure facts, the
-claimed-slot destroy handoff and pin/finalization controls, composed caller-credit preservation,
-the aligned capacity-one channel slice and mutation guards, the I/O terminal-shape/bounds,
-physical-ack buffer lifetime, stale-readiness/reuse, canonical request and timer-rearm facts, and
-the method-indexed capability agreement counterexample. A new evaluated behavior record,
-`post-r228-evidence`, asserts the good/mutant call lengths and equal totals, the good linearization,
-the channel slice operation count, terminal-shape booleans and the open-obligation status. The I/O
-positive sample uses `closing`; the closed generation-0 handle with a pending request is exercised
-as the negative fixture (`io_closed_generation_pending_negative`, `io_closed_pending_unreachable`),
-not as reachable positive behavior. The model proves abstract protocol invariants and witness
-reachability only: native refinement, the Lean/native ABI mapping, compiler/FFI correspondence and
-weak-memory obligations remain explicitly undischarged, and the capacity-one channel proof-slice
-acceptance is abstract only.
+`implementation_relation_falsifiable`, `obligationSpecs_share_history_relation`), the concrete
+history validation mutants rejected by `history_duplicate_completion_rejected`,
+`history_mismatched_completion_rejected`, `history_wrong_credit_pairing_rejected`,
+`history_reversed_fifo_rejected`, `history_invented_close_rejected`,
+`history_submit_after_close_rejected`, `history_refusal_effectful_rejected` and
+`history_projection_disagreement_rejected` (with `history_submit_requires_open` proving the
+accepted abstract `HistoryStep.submit` requires `s.closed = false`, so no post-close abstract
+submit transition exists alongside the concrete submit-after-close mutant), the effect-free
+refusal transition witness
+`history_refusal_transition_witness` (`historyRefusedSend`/`historyRefusedSendAbstract`), the
+pending-commit/event-time witnesses (`historyPendingCommit`, `historyPendingCommitReordered`,
+`history_pending_commit_witness`, `history_storage_order_irrelevant`), domain projection
+`history_accepted_projects_domains` with call-derived waiter projection fields (checked with
+`callProjection .waiterProtocol` retaining the refused result rather than a hard-coded accepted
+outcome) and the call-effect evidence witness `history_effect_evidence_witness` (`HistoryEffect`
+constructors `lockScope`/`allocated`/`callbackInvoked`/`policyDecided`, accepted
+`ObligationOp.effect`/`HistoryStep.effect` calls, `historyEffectEvidence`/
+`historyEffectEvidenceAbstract`, `historyEffectEvidenceExpected`/
+`historyEffectEvidencePolicyExpected`, and `DomainProjection.effects` plus the callback and policy
+tuple projections retaining all four effect kinds with actor attribution from the same accepted
+execution, abstract-only);
+the ownership composition and teardown quiescence theorems (`composed_teardown_finish_inv`,
+`composed_teardown_writer_handoff_witness`, `composed_teardown_extraction_finish_witness`,
+`composed_raw_teardown_claimed_breaks_inv`, `caller_credit_cannot_back_slot`,
+`slot_claim_with_backing_credit_witness`, `credit_cannot_be_consumed_while_batch_outstanding`,
+`batch_shared_credit_refused`, `shell_destroy_blocked_while_slot_holds_payload`,
+`pin_return_after_destroy_witness`, `zero_ref_unpinned_access_refused` and
+`consumed_target_creation_refused`); the per-entry wake-generation and mixed-batch witnesses, the
+arm responsibility/fault-closure facts, the claimed-slot destroy handoff and pin/finalization
+controls; the aligned capacity-one channel slice with take authority and the exact
+swap/stale-notice/preunlock/repeated-bulk mutants plus live-owner and stop-before-commit
+witnesses; the I/O terminal-shape/bounds, physical-ack buffer lifetime, stale-readiness/reuse,
+canonical request and timer-rearm facts, the pure `referenceSeam` capability instance with
+`referenceSeam_lawful`, `referenceSeam_accepts_each_method`,
+`capability_write_submission_event`, `capability_accept_connect_submission_event`,
+`capability_wrong_refusal_adapter_rejected`, `capability_wrong_event_adapter_rejected`, the linked
+reference paths (`reference_listener_accept_child_path`, `reference_stream_connect_completed_path`,
+`reference_write_suffix_path`, `reference_cancel_lifecycle_path`, `reference_readiness_reuse_path`,
+`reference_timer_rearm_path`, `reference_wake_clock_path`, `reference_io_linked_witness` and
+`referenceSeam_wake_and_clock_witness`) and the reachable positive sample
+`ioReachableSample`/`io_reachable_positive_sample` (closing handle, physical ack before release,
+inactive readiness, key1 terminal cancelled, key2 pending, clock/timer/wake values); and the
+permanent-failure universal theorem
+`resource_permanent_failure_no_success_same_generation`. The evaluated `post-r228-evidence` record
+contains only values computed from model definitions (`goodCalls`, `badCalls`, `reorderedCalls`,
+`totalsEqual`, `goodLinearization`, `channelSliceOps`, `terminalShapes`, `obligationsOpen`), with
+no literal self-fulfilling `checked` or `relationShared` fields; the other behavior records remove
+the same literal markers. The closed generation-0 handle with a pending request is exercised as the
+negative fixture (`io_closed_generation_pending_negative`, `io_closed_pending_unreachable`), not as
+reachable positive behavior. The model proves abstract protocol invariants and witness reachability
+only: native refinement, the Lean/native ABI mapping, compiler/FFI correspondence and weak-memory
+obligations remain explicitly undischarged, and the capacity-one channel proof-slice acceptance is
+abstract only.
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
