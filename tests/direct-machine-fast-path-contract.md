@@ -575,8 +575,8 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 192`, `M2 = 172`, `M3a = 641`, `M3b = 368`, the page's pinned table and sum carry the
-    same four values and sum `1373`, the live `## DC1` Then states the same four values, and the
+    `M1 = 196`, `M2 = 172`, `M3a = 641`, `M3b = 371`, the page's pinned table and sum carry the
+    same four values and sum `1380`, the live `## DC1` Then states the same four values, and the
     page retains the old-to-new provenance history for `tests/direct-machine-fast-path-contract.sh`
     (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`). The `LeanIn/Async.lean` module docstring
     states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the

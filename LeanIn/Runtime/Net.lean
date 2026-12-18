@@ -2410,6 +2410,286 @@ def recvAsync (pc : PinnedConn) (size : UInt64 := 65536) :
               let pendingNow ← state.atomically do return (← get).pending.isSome
               if pendingNow then waitSettled⟩
 
+/-- The result type of one plain machine-awaitable pinned write. -/
+private abbrev SendAsyncOutcome := Except LeanIn.Net.Error Unit
+
+/-- The cleanup actions taken once from an armed machine-awaitable pinned write. -/
+private structure SendAsyncCleanupRefs where
+  /-- The write seam's withdrawal action. -/
+  withdrawWrite : Option (IO Unit) := none
+  /-- The operation-context cancellation token and its observer identity. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
+
+/-- The mutex-guarded arbitration state of one plain machine-awaitable pinned write. -/
+private structure SendAsyncArbState where
+  /-- The OS thread that is arming the write. -/
+  armingTid : Nat := 0
+  /-- Whether the arming thread is still recording the cleanup actions and cancellation observer. -/
+  arming : Bool := true
+  /-- Whether all cleanup actions and the cancellation observer have been recorded. -/
+  armed : Bool := false
+  /-- The first non-close winner, if one has been recorded. -/
+  pending : Option SendAsyncOutcome := none
+  /-- Whether a thread has claimed the right to clean up and commit the pending winner. -/
+  settling : Bool := false
+  /-- Whether the pending winner's cleanup and commit attempt have finished. -/
+  settled : Bool := false
+  /-- Whether the operation's single continuation has been published. -/
+  published : Bool := false
+  /-- Whether cleanup has been claimed and its recorded actions taken. -/
+  cleanupStarted : Bool := false
+  /-- Whether the recorded cleanup actions have finished. -/
+  cleanupDone : Bool := false
+  /-- The write seam's withdrawal action, once the seam returned it. -/
+  withdrawWrite : Option (IO Unit) := none
+  /-- The operation-context cancellation token and its observer identity, once registered. -/
+  cancelWatch : Option (Task.Cancel × Nat) := none
+
+/-- The shared arbitration for one plain machine-awaitable pinned write: owner-lane check, empty-payload
+no-op, stopped-owner registration, one ticketed write submission through `submit`, and first-wins
+settlement of write completion, owner close and context cancellation on the connection owner lane. -/
+private def sendAsyncCore (pc : PinnedConn) (what : String) (empty : Bool)
+    (submit : (Except IO.Error Unit → IO Unit) → IO (IO Unit)) :
+    Task.EAsync LeanIn.Net.Error Unit :=
+  ⟨fun k ctx => do
+    let env := PinnedConn.envOf pc
+    match ctx.currentOwnerLane? with
+    | none =>
+        k (.error (.io (toString (laneRefusal what none env.owner)))) ctx
+    | some lane =>
+        if !laneOwns (some lane) env.executorToken env.owner then
+          k (.error (.io (toString (laneRefusal what (some lane) env.owner)))) ctx
+        else if empty then
+          k (.ok ()) ctx
+        else
+          let armingTid := (← IO.getTID).toNat
+          let state ← Std.Mutex.new ({ armingTid := armingTid } : SendAsyncArbState)
+          let cv ← Std.Condvar.new
+          let cleanupAll : IO Unit := do
+            -- Never take cleanup refs while the arming thread is still recording them.
+            state.atomicallyOnce cv
+              (pred := do return (← get).armed)
+              (k := pure ())
+            let claimed : Option SendAsyncCleanupRefs ← state.atomically do
+              let s ← get
+              if s.cleanupStarted || s.cleanupDone then
+                return none
+              else
+                set { s with cleanupStarted := true,
+                             withdrawWrite := none, cancelWatch := none }
+                return some { withdrawWrite := s.withdrawWrite
+                              cancelWatch := s.cancelWatch }
+            match claimed with
+            | none =>
+                state.atomicallyOnce cv
+                  (pred := do return (← get).cleanupDone)
+                  (k := pure ())
+            | some refs =>
+                try
+                  let mut acts : List (IO Unit) := []
+                  match refs.withdrawWrite with
+                  | some withdraw => acts := acts ++ [withdraw]
+                  | none => pure ()
+                  match refs.cancelWatch with
+                  | some (tok, id) => acts := acts ++ [Leaf.unwatchCancel tok id]
+                  | none => pure ()
+                  let failure ← IO.mkRef (none : Option IO.Error)
+                  for act in acts do
+                    try act
+                    catch e =>
+                      match ← failure.get with
+                      | none => failure.set (some e)
+                      | some _ => pure ()
+                  match ← failure.get with
+                  | some e => throw e
+                  | none => pure ()
+                finally
+                  state.atomically do
+                    set { (← get) with cleanupDone := true }
+                    cv.notifyAll
+          let publish (outcome : SendAsyncOutcome) (ctx' : Task.Ctx) : IO Unit := do
+            let first ← state.atomically do
+              let s ← get
+              if s.published then return false
+              set { s with published := true }
+              return true
+            if first then k outcome ctx' else pure ()
+          let closedItem : Task.Item :=
+            Task.Item.ofIndexed none (fun i => do
+              cleanupAll
+              publish (.error .closed) (ctx.rebind i))
+          match ← env.onStopItem closedItem with
+          | none =>
+              k (.error .closed) ctx
+          | some stopId =>
+              let settlePending : IO Unit := do
+                let claimed? : Option SendAsyncOutcome ← state.atomically do
+                  let s ← get
+                  match s.pending with
+                  | some outcome =>
+                      if s.armed && !s.settling && !s.settled then
+                        set { s with settling := true }
+                        return some outcome
+                      else
+                        return none
+                  | none => return none
+                match claimed? with
+                | none => pure ()
+                | some outcome =>
+                    try
+                      cleanupAll
+                      let item : Task.Item :=
+                        Task.Item.ofIndexed none (fun i => publish outcome (ctx.rebind i))
+                      let _ ← env.commitStop stopId item
+                      pure ()
+                    finally
+                      state.atomically do
+                        set { (← get) with settled := true }
+                        cv.notifyAll
+              let waitSettled : IO Unit := do
+                let done? ← state.atomically do return (← get).settled
+                if !done? then
+                  state.atomicallyOnce cv
+                    (pred := do return (← get).settled)
+                    (k := pure ())
+              let recordWriteWinner (outcome : SendAsyncOutcome) : IO Unit := do
+                let tid := (← IO.getTID).toNat
+                let first ← state.atomically do
+                  let s ← get
+                  if s.pending.isSome then return false
+                  set { s with pending := some outcome }
+                  return true
+                if !first then return ()
+                let s ← state.atomically do return (← get)
+                if !s.armed && tid != s.armingTid then
+                  state.atomicallyOnce cv
+                    (pred := do return (← get).armed)
+                    (k := pure ())
+                if s.armed || tid != s.armingTid then
+                  settlePending
+                  waitSettled
+              let recordCancelWinner : IO Unit := do
+                let tid := (← IO.getTID).toNat
+                let first ← state.atomically do
+                  let s ← get
+                  if s.pending.isSome then return false
+                  set { s with pending := some (.error .cancelled) }
+                  return true
+                let s ← state.atomically do return (← get)
+                if !s.armed && tid == s.armingTid then
+                  -- A cancellation observed synchronously while the arming thread is still recording its
+                  -- actions: that thread settles the recorded winner before the sendAsync step returns.
+                  pure ()
+                else
+                  if !s.armed then
+                    state.atomicallyOnce cv
+                      (pred := do return (← get).armed)
+                      (k := pure ())
+                  if first then settlePending
+                  -- A cancellation observer invoked off the arming thread returns only after the winner's
+                  -- cleanup and commit attempt have completed, including when the write already claimed pending.
+                  waitSettled
+              let armFailure : Option IO.Error ←
+                try
+                  let withdraw ←
+                    submit (fun r =>
+                      recordWriteWinner (match r with
+                        | .ok _ => .ok ()
+                        | .error e => .error (.io (toString e))))
+                  state.atomically do
+                    set { (← get) with withdrawWrite := some withdraw }
+                  match ← Leaf.watchCancel ctx.cancel recordCancelWinner with
+                  | some id =>
+                      state.atomically do
+                        set { (← get) with cancelWatch := some (ctx.cancel, id) }
+                  | none => pure ()
+                  pure none
+                catch e =>
+                  pure (some e)
+              state.atomically do
+                let s ← get
+                let s :=
+                  match armFailure with
+                  | some e =>
+                      if s.pending.isNone then
+                        { s with pending := some (.error (.io (toString e))) }
+                      else s
+                  | none => s
+                set { s with arming := false, armed := true }
+                cv.notifyAll
+              settlePending
+              let pendingNow ← state.atomically do return (← get).pending.isSome
+              if pendingNow then waitSettled⟩
+
+/-- **A plain machine-awaitable send over a pinned connection.** One write is submitted through
+`Io.sendWithdrawable`, and the outcome is typed: `.ok ()` means the whole buffer was accepted and written (no
+short-write count in success), `.error (.io ...)` is a raw write or loop failure, registration-ticket
+exhaustion, a refused submission, or a foreign/absent-lane refusal (reported before any socket submission),
+`.error .closed` is the owner-stop settlement (owner executor stopped, stop registration refused, or
+registered closed settlement published), an explicit `PinnedConn.close` on a live owner followed by `sendAsync`
+reports `.error (.io detail)` with non-empty carrier detail, and `.error .cancelled` is the cancellation of the
+operation context's token. An empty buffer (`data.size = 0`) settles `.ok ()` once on the calling
+owner-lane step without submitting a socket write or registering a stop settlement; the owner-lane check runs
+first, so an absent or foreign lane still refuses before any no-op success. There is no Clock, no deadline, no
+timer and no per-call control; `.deadline` and `.busy` are not produced. Each call is one submission in program
+order, with no hidden coalescing, retry or resend.
+
+The closed settlement item is registered before the write is submitted, so no close can fire without taking
+the registration; a refused registration settles `.error .closed` inline without submitting a write. Write
+completion, owner-stop settlement and context cancellation are arbitrated first-wins under one private
+mutex/condvar state. The single winner withdraws the Lean write registration exactly once, detaches the
+cancellation observer registered through `Leaf.watchCancel`, retires the stop registration on an accepted
+`env.commitStop`, and publishes once on the connection owner lane. A refused commit means the owner stop section
+already owns settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner
+lane; late write completions, late close candidates and late cancellation are inert and never cause a second
+settlement or a resend.
+
+**Limit:** withdrawing this operation's Lean registration makes its completion inert, but a native libuv write
+request already accepted by a loop cannot be recalled; the shim owns a copy of the bytes, so the caller's
+buffer may be dropped immediately, and a peer may still receive bytes submitted before close or cancellation
+while the withdrawn continuation settles once and later completions are discarded.
+
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def sendAsync (pc : PinnedConn) (data : ByteArray) :
+    Task.EAsync LeanIn.Net.Error Unit :=
+  sendAsyncCore pc "PinnedConn.sendAsync" (data.size == 0)
+    (fun resume => Io.sendWithdrawable (PinnedConn.raw pc) data resume)
+
+/-- **A plain machine-awaitable vectored send over a pinned connection.** One vectored write of all chunks is
+submitted through `Io.sendAllWithdrawable`, and the outcome is typed: `.ok ()` means every chunk was accepted
+and written in array order as one submission (no short-write count in success), `.error (.io ...)` is a raw
+write or loop failure, registration-ticket exhaustion, a refused submission, or a foreign/absent-lane refusal
+(reported before any socket submission), `.error .closed` is the owner-stop settlement (owner executor stopped,
+stop registration refused, or registered closed settlement published), an explicit `PinnedConn.close` on a live
+owner followed by `sendAllAsync` reports `.error (.io detail)` with non-empty carrier detail, and
+`.error .cancelled` is the cancellation of the operation context's token. An empty chunks array
+(`chunks.size = 0`) settles `.ok ()` once on the calling owner-lane step without submitting a socket write or
+registering a stop settlement; the owner-lane check runs first, so an absent or foreign lane still refuses
+before any no-op success. A non-empty array of zero-length buffers follows the normal write path. There is no
+Clock, no deadline, no timer and no per-call control; `.deadline` and `.busy` are not produced. Each call is one
+submission in program order, with no hidden coalescing, retry or resend.
+
+The closed settlement item is registered before the write is submitted, so no close can fire without taking
+the registration; a refused registration settles `.error .closed` inline without submitting a write. Write
+completion, owner-stop settlement and context cancellation are arbitrated first-wins under one private
+mutex/condvar state. The single winner withdraws the Lean write registration exactly once, detaches the
+cancellation observer registered through `Leaf.watchCancel`, retires the stop registration on an accepted
+`env.commitStop`, and publishes once on the connection owner lane. A refused commit means the owner stop section
+already owns settlement, so the registered closed item cleans up and publishes `.error .closed` on the owner
+lane; late write completions, late close candidates and late cancellation are inert and never cause a second
+settlement or a resend.
+
+**Limit:** withdrawing this operation's Lean registration makes its completion inert, but a native libuv write
+request already accepted by a loop cannot be recalled; the shim owns a copy of the chunks, so the caller's
+buffers may be dropped immediately, and a peer may still receive bytes submitted before close or cancellation
+while the withdrawn continuation settles once and later completions are discarded.
+
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) :
+    Task.EAsync LeanIn.Net.Error Unit :=
+  sendAsyncCore pc "PinnedConn.sendAllAsync" (chunks.size == 0)
+    (fun resume => Io.sendAllWithdrawable (PinnedConn.raw pc) chunks resume)
+
 /-- **Receive on the connection's delivery route, pinned.** End of stream is `none`, which is not a failure. The completion follows the
 connection's recorded delivery route (`Conn.deliver`): the accepting worker's pinned lane for a
 `Runtime.serveGroupCarriers` connection, and inline on the delivering loop thread when no route is recorded (the

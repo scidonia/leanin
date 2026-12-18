@@ -6859,8 +6859,8 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 195' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=195"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 196' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=196"
   grep -Fxq 'check_equal "total M2" "$total_m2" 172' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M2=172"
   grep -Fxq 'check_equal "total M3a" "$total_m3a" 641' "$census_sh" ||
@@ -6868,19 +6868,19 @@ EOF
   grep -Fxq 'check_equal "total M3b" "$total_m3b" 371' "$census_sh" ||
     then_failed "DM6 census pin Then: census script does not pin M3b=371"
   for needle in \
-    '| M1 | 195 |' \
+    '| M1 | 196 |' \
     '| M2 | 172 |' \
     '| M3a | 641 |' \
     '| M3b | 371 |' \
-    'Sum of the four marker-line counts: 1379.' \
-    'M1 = 195`, `M2 = 172`, `M3a = 641`, `M3b = 371' \
+    'Sum of the four marker-line counts: 1380.' \
+    'M1 = 196`, `M2 = 172`, `M3a = 641`, `M3b = 371' \
     'tests/direct-machine-fast-path-contract.sh' \
     'base `0/0/0/0` → current `1/0/0/0`' \
     'slice 1 `1/0/0/0` → current `2/0/0/4`' \
     'slice 2 `2/0/0/4` → current `5/0/2/8`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=195|m2=172|m3a=641|m3b=371|sum=1379|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=196|m2=172|m3a=641|m3b=371|sum=1380|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \

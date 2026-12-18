@@ -29,12 +29,12 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 195 |
+| M1 | 196 |
 | M2 | 172 |
 | M3a | 641 |
 | M3b | 371 |
 
-Sum of the four marker-line counts: 1379.
+Sum of the four marker-line counts: 1380.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -76,6 +76,25 @@ the current merged totals M1 = 192, M2 = 172, M3a = 641, M3b = 368 (sum 1373, 18
 spawned bracket-task settlement additions raise the total on the current tree, giving the current merged
 totals M1 = 195, M2 = 172, M3a = 641, M3b = 371 (sum 1379, 186 scope files). The prior values remain recorded
 above as historical re-pin steps.
+
+### Re-pin (2026-12-18) — machine-awaitable pinned send fixture (MA14–MA16)
+
+The MA14–MA16 machine-awaitable pinned send fixture additions in `tests/machine-await-contract.sh`
+re-pinned the M1 total on 2026-12-18, measured on the working tree based at
+`bc60ecb8c8402998b298dc1f24c36523e17be4b5` with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` (scope 186 files; `LeanIn/Runtime/Net.lean`,
+the contract pages and the implementation docs are outside the detector scope and add no marker lines).
+Old → new values: M1 `195 → 196`, M2 `172 → 172`, M3a `641 → 641`, M3b `371 → 371`, sum
+`1379 → 1380`; the old M1 and sum values remain recorded above and in the earlier re-pin history as
+withdrawn rather than erased. M2, M3a and M3b were re-measured unchanged, the affirmative needles and
+ported-file arms are unchanged and still hold. Only `tests/machine-await-contract.sh` adds a marker line
+in scope: its MA14–MA16 caller adds M1 +1 from the compiled machine wrapper's continuation lambda at
+`:2716`; the fixture uses no direct `.step ` line and adds no typed `Task.EAsync` or `Task.Async`
+line. The other changed scope fixture `tests/dogfood-census-contract.sh` carries `0/0/0/0` before and
+after, and the non-marker scope fixture `tests/direct-machine-fast-path-contract.sh` keeps its counts
+before and after this census edit. The added line is the public-API observation caller's genuine
+compiled-machine wrapper, not an alias or spelling distorted to avoid the census. Measured on
+2026-12-18; `DC1` exits 0 with `M1=196 M2=172 M3a=641 M3b=371`.
 
 ### Re-pin (2026-12-18) — C225 spawned bracket-task settlement additions
 
@@ -849,7 +868,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 195`, `M2 = 172`, `M3a = 641`, `M3b = 371`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 196`, `M2 = 172`, `M3a = 641`, `M3b = 371`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

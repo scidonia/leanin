@@ -37,6 +37,14 @@
 # compiled machine, observing owner-lane resume and cleanup delivery, the failure-sink finalizer-failure arm,
 # and cancellation preservation.
 #
+# MA14-MA16: machine-awaitable pinned sends. MA14 awaits `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` from a
+# compiled PinnedConn-carried machine, direct `.step` calls and retained `PinnedConn.send`/`sendAll` controls,
+# checking full-write bytes, array order, empty no-op settlement and owner-lane resume over loopback peers. MA15
+# checks typed `.io`/`.closed` outcomes for absent/foreign-lane refusals, an owner executor stop, an explicit
+# `PinnedConn.close` on a live owner (`.io`) and an owner executor stop while a large write is parked. MA16
+# checks direct cancellation, compiled route stop/abort and a parked direct-path owner executor stop with
+# exact-once withdrawal, owner-lane settlement and inert late completion.
+#
 # Exit: 0 when the selected scenario's record and same-run controls hold; 1 when the scenario's own Then fails;
 # 2 on a setup error (build, compile, link, run, watchdog, connection, missing/repeated/malformed record, or a
 # detector self-control that did not reject its near miss).
@@ -54,9 +62,9 @@ readonly watchdog="${LEANIN_MACHINE_AWAIT_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_MACHINE_AWAIT_BUILD_WATCHDOG:-1800}"
 
 case "$scenario" in
-  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13) ;;
+  MA1 | MA2 | MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13 | MA14 | MA15 | MA16) ;;
   *)
-    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11|MA12|MA13\n' "$0" >&2
+    printf 'setup error: usage: %s MA1|MA2|MA3|MA4|MA5|MA6|MA7|MA8|MA9|MA10|MA11|MA12|MA13|MA14|MA15|MA16\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -134,6 +142,35 @@ import sys
 port = int(sys.argv[1])
 mode = sys.argv[2]
 
+if mode == "stall":
+    drain_path = sys.argv[3]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(60)
+    sock.connect(("127.0.0.1", port))
+    print("client|mode=stall|connected", flush=True)
+    sock.settimeout(None)
+    with open(drain_path, "r") as f:
+        f.read(1)
+    head = b""
+    total = 0
+    eof = 0
+    while True:
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            break
+        if not chunk:
+            eof = 1
+            break
+        if len(head) < 64:
+            head += chunk[:64 - len(head)]
+        total += len(chunk)
+    print("client|mode=stall|sentHex=|sentLen=0|replyHex=%s|replyLen=%d|eof=%d|drained=yes"
+          % (head.hex(), total, eof))
+    sock.close()
+    sys.exit(0)
+
 sock = socket.create_connection(("127.0.0.1", port), timeout=60)
 try:
     sock.settimeout(None)
@@ -164,7 +201,7 @@ import LeanIn.Runtime.Net
 LEAN
   case "$scenario" in
     MA1 | MA2) ;;
-    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13)
+    MA3 | MA4 | MA5 | MA6 | MA7 | MA8 | MA9 | MA10 | MA11 | MA12 | MA13 | MA14 | MA15 | MA16)
       cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
 import LeanIn.Async
 import LeanIn.Async.Op
@@ -2129,6 +2166,660 @@ public def main (args : List String) : IO UInt32 :=
     IO.Process.exit 2
 LEAN
       ;;
+    MA14 | MA15 | MA16)
+      cat >>"$tmp/MachineAwaitContract.lean" <<'LEAN'
+private abbrev Ex := LeanIn.Sched.Executor LeanIn.Task.Item 256
+
+private def bump (r : Rec) (k : String) (delta : Nat := 1) : IO Nat :=
+  r.m.atomically do
+    let lst ← get
+    let cur := match lst.find? (fun kv => kv.1 == k) with
+      | some (_, v) => (v.toNat?).getD 0
+      | none        => 0
+    let n := cur + delta
+    set ((k, toString n) :: lst.filter (fun kv => kv.1 != k))
+    return n
+
+private def readNatKey (r : Rec) (k : String) : IO Nat := do
+  let v ← r.finding k
+  pure ((v.toNat?).getD 0)
+
+private def netTag : LeanIn.Net.Error → String
+  | .closed     => "closed"
+  | .cancelled  => "cancelled"
+  | .deadline   => "deadline"
+  | .busy       => "busy"
+  | .connect _  => "connect"
+  | .dns _      => "dns"
+  | .io _       => "io"
+
+private def netDetail : LeanIn.Net.Error → String
+  | .io m      => m
+  | .connect m => m
+  | .dns m     => m
+  | _          => ""
+
+private def recordNet (rec : Rec) (pfx : String) (r : Except LeanIn.Net.Error Unit) : IO Unit := do
+  match r with
+  | .ok () =>
+      rec.put (pfx ++ "Class") "ok"
+      rec.put (pfx ++ "Kind") "none"
+      rec.put (pfx ++ "DetailLen") "0"
+  | .error e =>
+      rec.put (pfx ++ "Class") "error"
+      rec.put (pfx ++ "Kind") (netTag e)
+      rec.put (pfx ++ "DetailLen") (toString (netDetail e).toUTF8.size)
+
+private def bumpAction (r : Rec) (ownerKey : String) : IO Unit := do
+  let tid := toString (← tidNow)
+  let owner ← r.finding "ownerTid"
+  if tid == owner then
+    let _ ← bump r ownerKey 1
+    pure ()
+  else
+    let _ ← bump r "nonOwnerActionCount" 1
+    pure ()
+
+private def maAction (r : Rec) : IO Unit := do
+  r.put "resumeTid" (toString (← tidNow))
+  let _ ← bump r "resumeCount" 1
+  bumpAction r "ownerActionCount"
+
+private def printActorsArm (arm : String) (e : Ex) : IO Unit := do
+  let w0 ← actorTid e 0
+  let w1 ← actorTid e 1
+  let caller ← tidNow
+  say s!"ma|actors|arm={arm}|worker0Tid={w0}|worker1Tid={w1}|callerTid={caller}"
+
+private def ownerCtxWith (e : Ex) (cancel : LeanIn.Task.Cancel) : IO LeanIn.Task.Ctx := do
+  let shared := Runtime.sharedPush e
+  let ownerWake : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e n it
+  let cap := Sched.Executor.ownerStop e (Sched.Executor.workerId e 0)
+  pure (LeanIn.Task.Ctx.at cancel (fun _ it => shared it) shared ownerWake
+    (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 none (some cap)
+    (Runtime.ownerIdentities e))
+
+private def foreignCtxWith (e2 : Ex) (worker : Nat) (cancel : LeanIn.Task.Cancel) :
+    IO LeanIn.Task.Ctx := do
+  let shared2 := Runtime.sharedPush e2
+  let wake2 : Nat → LeanIn.Task.Item → BaseIO Sched.Executor.PinnedAdmission :=
+    fun n it => Sched.Executor.tryPushPinnedRaw e2 n it
+  pure (LeanIn.Task.Ctx.at cancel (fun _ it => shared2 it) shared2 wake2
+    (Sched.Executor.ownerToken e2) ({} : LeanIn.Task.Local) worker none
+    (some (Sched.Executor.ownerStop e2 (Sched.Executor.workerId e2 worker)))
+    (Runtime.ownerIdentities e2))
+
+private def ownerFence (e : Ex) : IO Event := do
+  let ev ← Event.new
+  let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Event.signal ev)
+  match ← Sched.Executor.tryPushPinnedRaw e 0 item with
+  | .accepted => pure ev
+  | .refused => throw (IO.userError "MA14-MA16: owner-lane fence push was refused")
+
+private def parkHandler (e : Ex) (rec : Rec) (entered : Event)
+    (pcSlot : Std.Mutex (Option Runtime.PinnedConn))
+    (resumeSlot : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) :
+    Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+  let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+    rec.put "ownerTid" (toString (← actorTid e 0))
+    pcSlot.atomically do set (some pc : Option Runtime.PinnedConn)
+    resumeSlot.atomically do set (some (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit))
+    Event.signal entered)
+  pure ()
+
+private def takePc (pcSlot : Std.Mutex (Option Runtime.PinnedConn)) : IO Runtime.PinnedConn := do
+  let some pc ← pcSlot.atomically do pure (← get)
+    | throw (IO.userError "MA14-MA16: the connection slot was not recorded")
+  pure pc
+
+private def releaseHandler
+    (resumeSlot : Std.Mutex (Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))) : IO Unit := do
+  match ← resumeSlot.atomically do pure (← get) with
+  | some resume => resume (.value ())
+  | none => throw (IO.userError "MA14-MA16: the handler resume slot was not recorded")
+
+private def directCallback (rec : Rec) (pfx : String) (ev : Event)
+    (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit := do
+  rec.put (pfx ++ "ResumeTid") (toString (← tidNow))
+  let _ ← bump rec (pfx ++ "Count") 1
+  recordNet rec pfx r
+  Event.signal ev
+
+private def bigPayload : ByteArray :=
+  ByteArray.mk (Array.replicate (8 * 1024 * 1024) (0x5A : UInt8))
+
+private def bigChunks : Array ByteArray :=
+  let chunk : ByteArray := ByteArray.mk (Array.replicate (1024 * 1024) (0x5A : UInt8))
+  Array.replicate 16 chunk
+
+async def ma14Machine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec) : String := do
+  let r1 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-one\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "sendOne" r1)
+  let r2 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-two\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "sendTwo" r2)
+  let r3 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.sendAllAsync c #["ma14-a\n".toUTF8, "ma14-b\n".toUTF8, "ma14-c\n".toUTF8]))
+  (do
+    maAction rec
+    recordNet rec "sendAll" r3)
+  let r4 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c ByteArray.empty))
+  (do
+    maAction rec
+    recordNet rec "emptySend" r4)
+  let r5 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAllAsync c #[]))
+  (do
+    maAction rec
+    recordNet rec "emptyAll" r5)
+  let r6 : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c "ma14-after-empty\n".toUTF8))
+  (do
+    maAction rec
+    recordNet rec "afterEmpty" r6)
+  let out : String := "ma14-compiled-value"
+  (do rec.put "bodyValue" out)
+  return out
+
+async def ma16StopMachine (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rec : Rec)
+    (big : ByteArray) (nearSend : Event) : String := do
+  (do Event.signal nearSend)
+  let r : Except LeanIn.Net.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c big))
+  let out : String := "ma16-stop-value"
+  (do
+    rec.put "bodyResumeTid" (toString (← tidNow))
+    let _ ← bump rec "bodyResumeCount" 1
+    recordNet rec "body" r)
+  return out
+
+private def runMA14Compiled : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("resumeTid", "none"), ("resumeCount", "0"),
+    ("ownerActionCount", "0"), ("nonOwnerActionCount", "0"),
+    ("sendOneClass", "none"), ("sendOneKind", "none"), ("sendOneDetailLen", "0"),
+    ("sendTwoClass", "none"), ("sendTwoKind", "none"), ("sendTwoDetailLen", "0"),
+    ("sendAllClass", "none"), ("sendAllKind", "none"), ("sendAllDetailLen", "0"),
+    ("emptySendClass", "none"), ("emptySendKind", "none"), ("emptySendDetailLen", "0"),
+    ("emptyAllClass", "none"), ("emptyAllKind", "none"), ("emptyAllDetailLen", "0"),
+    ("afterEmptyClass", "none"), ("afterEmptyKind", "none"), ("afterEmptyDetailLen", "0"),
+    ("resultChannel", "none"), ("resultValue", "none"), ("bodyValue", "none"),
+    ("error", "none"), ("errorMessage", ""), ("closed", "none")]
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let res ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => ma14Machine pc' (Runtime.sharedPush e) rec)
+    let _ ← ownerTry pc (do
+      match res with
+      | .error err =>
+          rec.put "error" (errorKind err)
+          rec.put "resultChannel" "thrown"
+          rec.put "errorMessage" (errorText err)
+      | .ok v =>
+          rec.put "error" "none"
+          rec.put "resultChannel" "ok"
+          rec.put "resultValue" v)
+    pure ()
+  let server ← startRoute e 2 "compiled" handler []
+  let _ ← IO.wait server
+  printActorsArm "compiled" e
+  let line ← rowLine rec "ma14|arm=compiled" [
+    "ownerTid", "resumeTid", "resumeCount", "ownerActionCount", "nonOwnerActionCount",
+    "sendOneClass", "sendOneKind", "sendOneDetailLen",
+    "sendTwoClass", "sendTwoKind", "sendTwoDetailLen",
+    "sendAllClass", "sendAllKind", "sendAllDetailLen",
+    "emptySendClass", "emptySendKind", "emptySendDetailLen",
+    "emptyAllClass", "emptyAllKind", "emptyAllDetailLen",
+    "afterEmptyClass", "afterEmptyKind", "afterEmptyDetailLen",
+    "resultChannel", "resultValue", "bodyValue", "error", "errorMessage", "closed"]
+  say line
+  pure ()
+
+private def runMA14Direct : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"),
+    ("directSendResumeTid", "none"), ("directSendCount", "0"),
+    ("directSendClass", "none"), ("directSendKind", "none"), ("directSendDetailLen", "0"),
+    ("directAllResumeTid", "none"), ("directAllCount", "0"),
+    ("directAllClass", "none"), ("directAllKind", "none"), ("directAllDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "direct" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneSend ← Event.new
+  let doneAll ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma14-direct-one\n".toUTF8).step
+    (directCallback rec "directSend" doneSend) ctx
+  (Runtime.PinnedConn.sendAllAsync pc
+      #["ma14-direct-a\n".toUTF8, "ma14-direct-b\n".toUTF8]).step
+    (directCallback rec "directAll" doneAll) ctx
+  let _ ← Event.wait doneSend
+  let _ ← Event.wait doneAll
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  printActorsArm "direct" e
+  let line ← rowLine rec "ma14|arm=direct" [
+    "ownerTid",
+    "directSendResumeTid", "directSendCount", "directSendClass", "directSendKind",
+    "directSendDetailLen", "directAllResumeTid", "directAllCount",
+    "directAllClass", "directAllKind", "directAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA14Control : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("controlTid", "none"), ("controlCount", "0")]
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do
+      rec.put "ownerTid" (← actorTid e 0)
+      rec.put "controlTid" (toString (← tidNow))
+      let _ ← bump rec "controlCount" 1)
+    let _ ← Runtime.PinnedConn.send pc "ma14-control-send\n".toUTF8
+    let _ ← Runtime.PinnedConn.sendAll pc
+      #["ma14-control-a\n".toUTF8, "ma14-control-b\n".toUTF8]
+    pure ()
+  let server ← startRoute e 2 "control" handler []
+  let _ ← IO.wait server
+  printActorsArm "control" e
+  let line ← rowLine rec "ma14|arm=control" ["ownerTid", "controlTid", "controlCount"]
+  say line
+  pure ()
+
+private def runMA14 : IO UInt32 := do
+  runMA14Compiled
+  runMA14Direct
+  runMA14Control
+  return 0
+
+private def runMA15Refuse : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"),
+    ("absentSendResumeTid", "none"), ("absentSendCount", "0"),
+    ("absentSendClass", "none"), ("absentSendKind", "none"), ("absentSendDetailLen", "0"),
+    ("absentAllResumeTid", "none"), ("absentAllCount", "0"),
+    ("absentAllClass", "none"), ("absentAllKind", "none"), ("absentAllDetailLen", "0"),
+    ("foreignSendResumeTid", "none"), ("foreignSendCount", "0"),
+    ("foreignSendClass", "none"), ("foreignSendKind", "none"), ("foreignSendDetailLen", "0"),
+    ("foreignAllResumeTid", "none"), ("foreignAllCount", "0"),
+    ("foreignAllClass", "none"), ("foreignAllKind", "none"), ("foreignAllDetailLen", "0"),
+    ("refuseControlResumeTid", "none"), ("refuseControlCount", "0"),
+    ("refuseControlClass", "none"), ("refuseControlKind", "none"),
+    ("refuseControlDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "refuse" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA := LeanIn.Task.Ctx.unbound tokenA (Runtime.sharedPush e)
+  let evAS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refused-absent\n".toUTF8).step
+    (directCallback rec "absentSend" evAS) ctxA
+  let _ ← Event.wait evAS
+  let evAA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-refused-absent-all\n".toUTF8]).step
+    (directCallback rec "absentAll" evAA) ctxA
+  let _ ← Event.wait evAA
+  let e2 ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let tokenF ← LeanIn.Task.Cancel.new
+  let ctxF ← foreignCtxWith e2 1 tokenF
+  let evFS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refused-foreign\n".toUTF8).step
+    (directCallback rec "foreignSend" evFS) ctxF
+  let _ ← Event.wait evFS
+  let evFA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-refused-foreign-all\n".toUTF8]).step
+    (directCallback rec "foreignAll" evFA) ctxF
+  let _ ← Event.wait evFA
+  let tokenL ← LeanIn.Task.Cancel.new
+  let ctxL ← ownerCtxWith e tokenL
+  let evLC ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-refuse-control\n".toUTF8).step
+    (directCallback rec "refuseControl" evLC) ctxL
+  let _ ← Event.wait evLC
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  printActorsArm "refuse" e
+  let line ← rowLine rec "ma15|arm=refuse" [
+    "ownerTid",
+    "absentSendResumeTid", "absentSendCount", "absentSendClass", "absentSendKind",
+    "absentSendDetailLen", "absentAllResumeTid", "absentAllCount", "absentAllClass",
+    "absentAllKind", "absentAllDetailLen", "foreignSendResumeTid",
+    "foreignSendCount", "foreignSendClass", "foreignSendKind", "foreignSendDetailLen",
+    "foreignAllResumeTid", "foreignAllCount", "foreignAllClass", "foreignAllKind",
+    "foreignAllDetailLen", "refuseControlResumeTid", "refuseControlCount",
+    "refuseControlClass", "refuseControlKind", "refuseControlDetailLen"]
+  say line
+  pure ()
+
+private def runMA15Stopped : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("routeSettledCount", "0"),
+    ("stoppedSendResumeTid", "none"), ("stoppedSendCount", "0"),
+    ("stoppedSendClass", "none"), ("stoppedSendKind", "none"), ("stoppedSendDetailLen", "0"),
+    ("stoppedAllResumeTid", "none"), ("stoppedAllCount", "0"),
+    ("stoppedAllClass", "none"), ("stoppedAllKind", "none"), ("stoppedAllDetailLen", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "stopped" (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let tokenS ← LeanIn.Task.Cancel.new
+  let ctxS ← ownerCtxWith e tokenS
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA ← ownerCtxWith e tokenA
+  Sched.Executor.stop e
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  let evS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-stopped\n".toUTF8).step
+    (directCallback rec "stoppedSend" evS) ctxS
+  let _ ← Event.wait evS
+  let evA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-stopped-all\n".toUTF8]).step
+    (directCallback rec "stoppedAll" evA) ctxA
+  let _ ← Event.wait evA
+  printActorsArm "stopped" e
+  let line ← rowLine rec "ma15|arm=stopped" [
+    "ownerTid", "routeSettledCount",
+    "stoppedSendResumeTid", "stoppedSendCount", "stoppedSendClass",
+    "stoppedSendKind", "stoppedSendDetailLen", "stoppedAllResumeTid",
+    "stoppedAllCount", "stoppedAllClass", "stoppedAllKind", "stoppedAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA15Close : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("routeSettledCount", "0"),
+    ("afterCloseSendResumeTid", "none"), ("afterCloseSendCount", "0"),
+    ("afterCloseSendClass", "none"), ("afterCloseSendKind", "none"),
+    ("afterCloseSendDetailLen", "0"),
+    ("afterCloseAllResumeTid", "none"), ("afterCloseAllCount", "0"),
+    ("afterCloseAllClass", "none"), ("afterCloseAllKind", "none"),
+    ("afterCloseAllDetailLen", "0")]
+  let closedEv ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do
+      rec.put "ownerTid" (toString (← actorTid e 0))
+      pcSlot.atomically do set (some pc : Option Runtime.PinnedConn))
+    let _ ← Runtime.PinnedConn.close pc
+    let _ ← Runtime.PinnedConn.awaitLeaf (α := Unit) pc (fun resume => do
+      resumeSlot.atomically do
+        set (some (resume : Runtime.PinnedConn.LeafResult Unit → IO Unit))
+      Event.signal closedEv)
+    pure ()
+  let server ← startRoute e 2 "close" handler []
+  let _ ← Event.wait closedEv
+  let pc ← takePc pcSlot
+  let tokenS ← LeanIn.Task.Cancel.new
+  let ctxS ← ownerCtxWith e tokenS
+  let tokenA ← LeanIn.Task.Cancel.new
+  let ctxA ← ownerCtxWith e tokenA
+  let evS ← Event.new
+  (Runtime.PinnedConn.sendAsync pc "ma15-after-close\n".toUTF8).step
+    (directCallback rec "afterCloseSend" evS) ctxS
+  let _ ← Event.wait evS
+  let evA ← Event.new
+  (Runtime.PinnedConn.sendAllAsync pc #["ma15-after-close-all\n".toUTF8]).step
+    (directCallback rec "afterCloseAll" evA) ctxA
+  let _ ← Event.wait evA
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  printActorsArm "close" e
+  let line ← rowLine rec "ma15|arm=close" [
+    "ownerTid", "routeSettledCount",
+    "afterCloseSendResumeTid", "afterCloseSendCount", "afterCloseSendClass",
+    "afterCloseSendKind", "afterCloseSendDetailLen", "afterCloseAllResumeTid",
+    "afterCloseAllCount", "afterCloseAllClass", "afterCloseAllKind",
+    "afterCloseAllDetailLen"]
+  say line
+  pure ()
+
+private def runMA15ParkedClose : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"), ("routeSettledCount", "0"),
+    ("closedResumeTid", "none"), ("closedCount", "0"),
+    ("closedClass", "none"), ("closedKind", "none"), ("closedDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "parkedclose"
+    (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  (Runtime.PinnedConn.sendAsync pc bigPayload).step
+    (directCallback rec "closed" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "closedCount"))
+  Sched.Executor.stop e
+  let _ ← Event.wait doneEv
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "closedCount"))
+  say "ma|drainparkedclose=ready"
+  printActorsArm "parkedclose" e
+  let line ← rowLine rec "ma15|arm=parkedclose" [
+    "ownerTid", "parkedBeforeStop", "routeSettledCount", "closedResumeTid",
+    "closedCount", "closedClass", "closedKind", "closedDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA15 : IO UInt32 := do
+  runMA15Refuse
+  runMA15Stopped
+  runMA15Close
+  runMA15ParkedClose
+  return 0
+
+private def runMA16CancelArm (arm : String) (useAll : Bool) : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeCancel", "0"), ("routeSettledCount", "0"),
+    ("cancelResumeTid", "none"), ("cancelCount", "0"),
+    ("cancelClass", "none"), ("cancelKind", "none"), ("cancelDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 arm (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  if useAll then
+    (Runtime.PinnedConn.sendAllAsync pc bigChunks).step
+      (directCallback rec "cancel" doneEv) ctx
+  else
+    (Runtime.PinnedConn.sendAsync pc bigPayload).step
+      (directCallback rec "cancel" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeCancel" (toString (← readNatKey rec "cancelCount"))
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let task : LeanIn.Task.Task Unit := LeanIn.Task.Task.mk cell token
+  LeanIn.Task.Task.cancel task (Runtime.sharedPush e) ()
+  let _ ← Event.wait doneEv
+  say s!"ma|drain{arm}=ready"
+  releaseHandler resumeSlot
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "cancelCount"))
+  printActorsArm arm e
+  let line ← rowLine rec s!"ma16|arm={arm}" [
+    "ownerTid", "parkedBeforeCancel", "routeSettledCount", "cancelResumeTid",
+    "cancelCount", "cancelClass", "cancelKind", "cancelDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA16CompiledStop : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"),
+    ("bodyResumeTid", "none"), ("bodyResumeCount", "0"),
+    ("bodyClass", "none"), ("bodyKind", "none"), ("bodyDetailLen", "0"),
+    ("abortTid", "none"), ("abortCount", "0"), ("abortReasonKind", "none"),
+    ("abortReasonMatchesClosed", "none"),
+    ("handlerClosedCount", "0"), ("handlerClosedKind", "none"),
+    ("routeSettledCount", "0"), ("resultChannel", "none"), ("resultValue", "none"),
+    ("routeOuterMatchesClosed", "none"),
+    ("bodyValue", "none"), ("error", "none"), ("errorMessage", ""), ("closed", "none")]
+  let nearSend ← Event.new
+  let parkedFence ← Event.new
+  let handler : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← ownerTry pc (do rec.put "ownerTid" (← actorTid e 0))
+    let route := Runtime.PinnedConn.route pc
+    let closedText := errorText route.closedError
+    let abortCb : LeanIn.Async.AbortDestination := fun reason => do
+      rec.put "abortTid" (toString (← tidNow))
+      rec.put "abortReasonKind" (errorKind reason)
+      rec.put "abortReasonMatchesClosed"
+        (if errorText reason == closedText then "yes" else "no")
+      let _ ← bump rec "abortCount" 1
+    let routeVal ← route.run
+      (fun pc' => ⟨fun k ctx =>
+        ma16StopMachine.runWithAbort pc' (Runtime.sharedPush e) rec bigPayload nearSend
+          ({ done := fun v => k (.ok v) ctx,
+             fail := fun err => k (.error err) ctx } :
+            LeanIn.Async.CompletionOf IO.Error String)
+          abortCb⟩)
+    let _ ← ownerTry pc (do
+      match routeVal with
+      | .ok v =>
+          rec.put "resultChannel" "ok"
+          rec.put "resultValue" v
+          rec.put "error" "none"
+          rec.put "closed" "none"
+      | .error err =>
+          rec.put "resultChannel" "error"
+          rec.put "error" (errorKind err)
+          rec.put "errorMessage" (errorText err)
+          rec.put "closed" "yes"
+          rec.put "routeOuterMatchesClosed"
+            (if errorText err == closedText then "yes" else "no")
+          rec.put "handlerClosedKind" (errorKind err)
+          let _ ← bump rec "handlerClosedCount" 1)
+    pure ()
+  let server ← startRoute e 2 "compiledStop" handler []
+  let _ ← Event.wait nearSend
+  let fence : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (Event.signal parkedFence)
+  let _ ← e.tryPushPinnedRaw 0 (LeanIn.Task.Item.sendable fence).val
+  let _ ← Event.wait parkedFence
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "bodyResumeCount"))
+  Sched.Executor.stop e
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  say "ma|draincompiledStop=ready"
+  printActorsArm "compiledStop" e
+  let line ← rowLine rec "ma16|arm=compiledStop" [
+    "ownerTid", "parkedBeforeStop",
+    "bodyResumeTid", "bodyResumeCount", "bodyClass", "bodyKind", "bodyDetailLen",
+    "abortTid", "abortCount", "abortReasonKind", "abortReasonMatchesClosed",
+    "handlerClosedCount", "handlerClosedKind", "routeSettledCount",
+    "resultChannel", "resultValue", "routeOuterMatchesClosed",
+    "bodyValue", "error", "errorMessage", "closed"]
+  say line
+  pure ()
+
+private def runMA16DirectClose : IO Unit := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 2
+  let rec ← Rec.new [
+    ("ownerTid", "none"), ("parkedBeforeStop", "0"), ("routeSettledCount", "0"),
+    ("closedResumeTid", "none"), ("closedCount", "0"),
+    ("closedClass", "none"), ("closedKind", "none"), ("closedDetailLen", "0"),
+    ("afterLateCount", "0")]
+  let entered ← Event.new
+  let pcSlot ← Std.Mutex.new (none : Option Runtime.PinnedConn)
+  let resumeSlot ← Std.Mutex.new
+    (none : Option (Runtime.PinnedConn.LeafResult Unit → IO Unit))
+  let server ← startRoute e 2 "directClose"
+    (parkHandler e rec entered pcSlot resumeSlot) []
+  let _ ← Event.wait entered
+  let pc ← takePc pcSlot
+  let token ← LeanIn.Task.Cancel.new
+  let ctx ← ownerCtxWith e token
+  let doneEv ← Event.new
+  (Runtime.PinnedConn.sendAsync pc bigPayload).step
+    (directCallback rec "closed" doneEv) ctx
+  let fenceEv ← ownerFence e
+  let _ ← Event.wait fenceEv
+  rec.put "parkedBeforeStop" (toString (← readNatKey rec "closedCount"))
+  Sched.Executor.stop e
+  let _ ← Event.wait doneEv
+  let _ ← IO.wait server
+  let _ ← bump rec "routeSettledCount" 1
+  rec.put "afterLateCount" (toString (← readNatKey rec "closedCount"))
+  say "ma|draindirectClose=ready"
+  printActorsArm "directClose" e
+  let line ← rowLine rec "ma16|arm=directClose" [
+    "ownerTid", "parkedBeforeStop", "routeSettledCount", "closedResumeTid",
+    "closedCount", "closedClass", "closedKind", "closedDetailLen", "afterLateCount"]
+  say line
+  pure ()
+
+private def runMA16 : IO UInt32 := do
+  runMA16CancelArm "cancelSend" false
+  runMA16CancelArm "cancelAll" true
+  runMA16CompiledStop
+  runMA16DirectClose
+  return 0
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MA14" :: _ => runMA14
+  | "MA15" :: _ => runMA15
+  | "MA16" :: _ => runMA16
+  | _ =>
+      say "ma|usage=MA14|MA15|MA16"
+      return 2
+
+end MachineAwaitContract
+
+public def main (args : List String) : IO UInt32 :=
+  try
+    MachineAwaitContract.main args
+  catch err =>
+    IO.eprintln s!"machine-await-contract: setup failure: {err}"
+    IO.Process.exit 2
+LEAN
+      ;;
   esac
 }
 
@@ -2180,8 +2871,12 @@ client_run() {
 }
 
 start_client() {
-  local port="$1" mode="$2" out="$3"
-  timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" >"$out" 2>&1 &
+  local port="$1" mode="$2" out="$3" extra="${4:-}"
+  if [ -n "$extra" ]; then
+    timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" "$extra" >"$out" 2>&1 &
+  else
+    timeout "$((watchdog + 60))" python3 "$tmp/client.py" "$port" "$mode" >"$out" 2>&1 &
+  fi
   client_pids+=("$!")
 }
 
@@ -3980,6 +4675,525 @@ run_ma13() {
   check_ma13 "$log"
 }
 
+# hex_of <text> — the lowercase hex encoding of the text's bytes.
+hex_of() {
+  printf '%s' "$1" | od -An -tx1 | tr -d '[:space:]'
+}
+
+check_hold_client_hex() { # <file> <expected-text> <arm> <what>
+  local file="$1" expected="$2" arm="$3" what="$4" row want len
+  row="$(one_row "$file" '^client\|mode=hold\|' "the loopback client row for $arm $what")"
+  want="$(hex_of "$expected")"
+  len="$(printf '%s' "$expected" | wc -c | tr -d ' ')"
+  ma_expect "$row" replyHex "$want" "$arm $what peer bytes"
+  ma_expect "$row" replyLen "$len" "$arm $what peer length"
+  ma_expect "$row" eof 1 "$arm $what peer eof"
+}
+
+check_stall_client() { # <file> <arm>
+  local file="$1" arm="$2" row
+  row="$(one_row "$file" '^client\|mode=stall\|sentHex=' "the stalled loopback peer row for $arm")"
+  ma_expect "$row" drained yes "$arm stalled peer drain"
+}
+
+run_stall_arm() { # <log> <scenario> <tag>
+  local log="$1" name="$2" tag="$3" port cout fifo cpid wrc
+  port="$(ready_port "$log" "$tag")"
+  cout="$tmp/${name}-${tag}-client.log"
+  fifo="$tmp/${name}-${tag}-drain.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || setup_error "$name $tag: cannot create the stalled-peer drain fifo"
+  start_client "$port" stall "$cout" "$fifo"
+  cpid="${client_pids[${#client_pids[@]}-1]}"
+  wait_for_line "$log" "^ma\\|drain${tag}=ready\$" "$helper_pid"
+  wrc=$?
+  if [ "$wrc" -ne 0 ]; then
+    cleanup_helper
+    if [ "$wrc" -eq 2 ]; then
+      setup_error "$name $tag: the caller did not reach the drain point" "$(tail -n 20 "$log")"
+    fi
+    setup_error "$name $tag: the caller exited before reaching the drain point" "$(tail -n 20 "$log")"
+  fi
+  exec 3<>"$fifo" || setup_error "$name $tag: cannot open the stalled-peer drain fifo"
+  printf 'd' >&3 || setup_error "$name $tag: cannot release the stalled peer"
+  exec 3>&-
+  exec 3<&-
+  wait_client "$cpid" "$cout"
+  check_stall_client "$cout" "$name-$tag"
+}
+
+# ma14_core <record> <arm> <actors> — MA14's own relational assertions.
+ma14_core() {
+  local line="$1" arm="$2" actors="$3" w0 p detail body_value
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    compiled)
+      require_nat "$line" "MA14 compiled record" resumeCount ownerActionCount nonOwnerActionCount
+      ma_expect "$line" ownerTid "$w0" "compiled ownerTid vs worker0Tid"
+      ma_expect "$line" resumeTid "$w0" "compiled resume thread"
+      ma_expect "$line" resumeCount 6 "compiled settlement count"
+      ma_expect "$line" ownerActionCount 6 "compiled owner-lane continuation count"
+      ma_expect "$line" nonOwnerActionCount 0 "compiled off-owner continuation count"
+      for p in sendOne sendTwo sendAll emptySend emptyAll afterEmpty; do
+        ma_expect "$line" "${p}Class" ok "$arm ${p} channel"
+        ma_expect "$line" "${p}Kind" none "$arm ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "$arm ${p} detail length"
+      done
+      ma_expect "$line" resultChannel ok "compiled placement channel"
+      ma_expect "$line" error none "compiled placement outer error"
+      ma_expect "$line" closed none "compiled closed settlement"
+      body_value="$(field "$line" bodyValue)"
+      [ "$body_value" != "none" ] && [ -n "$body_value" ] ||
+        setup_error "MA14 compiled: the machine recorded no body value" "record: $line"
+      ma_expect "$line" resultValue "$body_value" "compiled result value relation"
+      ;;
+    direct)
+      require_nat "$line" "MA14 direct record" directSendCount directAllCount
+      ma_expect "$line" ownerTid "$w0" "direct ownerTid vs worker0Tid"
+      for p in directSend directAll; do
+        ma_expect "$line" "${p}Class" ok "$arm ${p} channel"
+        ma_expect "$line" "${p}Kind" none "$arm ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "$arm ${p} detail length"
+        ma_expect "$line" "${p}Count" 1 "$arm ${p} settlement count"
+        ma_expect "$line" "${p}ResumeTid" "$w0" "$arm ${p} resume thread"
+      done
+      ;;
+    control)
+      require_nat "$line" "MA14 control record" controlCount
+      ma_expect "$line" ownerTid "$w0" "control ownerTid vs worker0Tid"
+      ma_expect "$line" controlTid "$w0" "control send thread"
+      ma_expect "$line" controlCount 1 "control sendAll count"
+      ;;
+    *) setup_error "unknown MA14 arm: $arm" ;;
+  esac
+}
+
+expect_ma14_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma14_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA14 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma14_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    compiled)
+      mutant="$(printf '%s' "$line" | sed 's/|resumeCount=[^|]*/|resumeCount=5/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resumeCount"
+      mutant="$(printf '%s' "$line" | sed 's/|ownerActionCount=[^|]*/|ownerActionCount=5/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "ownerActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|nonOwnerActionCount=[^|]*/|nonOwnerActionCount=1/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "nonOwnerActionCount"
+      mutant="$(printf '%s' "$line" | sed 's/|sendOneClass=[^|]*/|sendOneClass=error/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "sendOneClass"
+      mutant="$(printf '%s' "$line" | sed 's/|sendOneKind=[^|]*/|sendOneKind=io/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "sendOneKind"
+      mutant="$(printf '%s' "$line" | sed 's/|emptySendKind=[^|]*/|emptySendKind=closed/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "emptySendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|resumeTid=[^|]*/|resumeTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|resultValue=[^|]*/|resultValue=mutated-value/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "resultValue"
+      ;;
+    direct)
+      mutant="$(printf '%s' "$line" | sed 's/|directSendCount=[^|]*/|directSendCount=2/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directSendCount"
+      mutant="$(printf '%s' "$line" | sed 's/|directAllClass=[^|]*/|directAllClass=error/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directAllClass"
+      mutant="$(printf '%s' "$line" | sed 's/|directSendResumeTid=[^|]*/|directSendResumeTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directSendResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|directAllKind=[^|]*/|directAllKind=io/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "directAllKind"
+      ;;
+    control)
+      mutant="$(printf '%s' "$line" | sed 's/|controlCount=[^|]*/|controlCount=0/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "controlCount"
+      mutant="$(printf '%s' "$line" | sed 's/|controlTid=[^|]*/|controlTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "controlTid"
+      mutant="$(printf '%s' "$line" | sed 's/|ownerTid=[^|]*/|ownerTid=999999/')"
+      expect_ma14_rejected "$mutant" "$arm" "$actors" "ownerTid"
+      ;;
+  esac
+}
+
+check_ma14() {
+  local log="$1" arm line actors want
+  for arm in compiled direct control; do
+    line="$(one_row "$log" "^ma14\\|arm=${arm}\\|" "MA14's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma14_self_controls "$line" "$arm" "$actors"
+    ma14_core "$line" "$arm" "$actors"
+    case "$arm" in
+      compiled)
+        want=$'ma14-one\nma14-two\nma14-a\nma14-b\nma14-c\nma14-after-empty\n'
+        check_hold_client_hex "$tmp/ma14-compiled-client.log" "$want" "$arm" "compiled payload"
+        ;;
+      direct)
+        want=$'ma14-direct-one\nma14-direct-a\nma14-direct-b\n'
+        check_hold_client_hex "$tmp/ma14-direct-client.log" "$want" "$arm" "direct payload"
+        ;;
+      control)
+        want=$'ma14-control-send\nma14-control-a\nma14-control-b\n'
+        check_hold_client_hex "$tmp/ma14-control-client.log" "$want" "$arm" "control payload"
+        ;;
+    esac
+    printf 'machine-await-contract|MA14|arm=%s|ownerTid=%s\n' \
+      "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+# ma15_core <record> <arm> <actors> — MA15's own relational assertions.
+ma15_core() {
+  local line="$1" arm="$2" actors="$3" w0 p detail
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    refuse)
+      require_nat "$line" "MA15 refuse record" absentSendCount absentAllCount \
+        foreignSendCount foreignAllCount refuseControlCount
+      ma_expect "$line" ownerTid "$w0" "refuse ownerTid vs worker0Tid"
+      ma_expect "$line" refuseControlClass ok "refuse valid owner-lane control channel"
+      ma_expect "$line" refuseControlKind none "refuse valid owner-lane control error kind"
+      ma_expect "$line" refuseControlDetailLen 0 "refuse valid owner-lane control detail length"
+      ma_expect "$line" refuseControlCount 1 "refuse valid owner-lane control settlement count"
+      ma_expect "$line" refuseControlResumeTid "$w0" "refuse valid control resume thread"
+      for p in absentSend absentAll foreignSend foreignAll; do
+        ma_expect "$line" "${p}Class" error "refuse ${p} channel"
+        ma_expect "$line" "${p}Kind" io "refuse ${p} error kind"
+        ma_expect "$line" "${p}Count" 1 "refuse ${p} settlement count"
+        detail="$(field "$line" "${p}DetailLen")"
+        is_nat "$detail" && [ "$detail" -gt 0 ] ||
+          assertion_failed "refuse ${p} detail length was '${detail}', not a positive decimal" \
+            "record: $line"
+      done
+      ;;
+    stopped)
+      require_nat "$line" "MA15 stopped record" routeSettledCount stoppedSendCount stoppedAllCount
+      ma_expect "$line" ownerTid "$w0" "stopped ownerTid vs worker0Tid"
+      ma_expect "$line" routeSettledCount 1 "stopped route settled count"
+      for p in stoppedSend stoppedAll; do
+        ma_expect "$line" "${p}Class" error "stopped ${p} channel"
+        ma_expect "$line" "${p}Kind" closed "stopped ${p} error kind"
+        ma_expect "$line" "${p}DetailLen" 0 "stopped ${p} detail length"
+        ma_expect "$line" "${p}Count" 1 "stopped ${p} settlement count"
+      done
+      ;;
+    close)
+      require_nat "$line" "MA15 close record" routeSettledCount afterCloseSendCount afterCloseAllCount
+      ma_expect "$line" ownerTid "$w0" "close ownerTid vs worker0Tid"
+      ma_expect "$line" routeSettledCount 1 "close route settled count"
+      for p in afterCloseSend afterCloseAll; do
+        ma_expect "$line" "${p}Class" error "close ${p} channel"
+        ma_expect "$line" "${p}Kind" io "close ${p} error kind"
+        ma_expect "$line" "${p}Count" 1 "close ${p} settlement count"
+        detail="$(field "$line" "${p}DetailLen")"
+        is_nat "$detail" && [ "$detail" -gt 0 ] ||
+          assertion_failed "close ${p} detail length was '${detail}', not a positive decimal" \
+            "record: $line"
+      done
+      ;;
+    parkedclose)
+      require_nat "$line" "MA15 parkedclose record" parkedBeforeStop closedCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "parkedclose ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "parkedclose premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "parkedclose route settled count"
+      ma_expect "$line" closedClass error "parkedclose channel"
+      ma_expect "$line" closedKind closed "parkedclose error kind"
+      ma_expect "$line" closedDetailLen 0 "parkedclose detail length"
+      ma_expect "$line" closedCount 1 "parkedclose settlement count"
+      ma_expect "$line" closedResumeTid "$w0" "parkedclose resume thread"
+      ma_expect "$line" afterLateCount 1 "parkedclose count after late completion"
+      ;;
+    *) setup_error "unknown MA15 arm: $arm" ;;
+  esac
+}
+
+expect_ma15_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma15_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA15 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma15_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    refuse)
+      mutant="$(printf '%s' "$line" | sed 's/|refuseControlClass=[^|]*/|refuseControlClass=error/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "refuseControlClass"
+      mutant="$(printf '%s' "$line" | sed 's/|refuseControlCount=[^|]*/|refuseControlCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "refuseControlCount"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendClass=[^|]*/|absentSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendKind=[^|]*/|absentSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|absentSendDetailLen=[^|]*/|absentSendDetailLen=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "absentSendDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|foreignAllCount=[^|]*/|foreignAllCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "foreignAllCount"
+      mutant="$(printf '%s' "$line" | sed 's/|foreignSendKind=[^|]*/|foreignSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "foreignSendKind"
+      ;;
+    stopped)
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedSendClass=[^|]*/|stoppedSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedSendKind=[^|]*/|stoppedSendKind=io/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedAllDetailLen=[^|]*/|stoppedAllDetailLen=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedAllDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|stoppedAllCount=[^|]*/|stoppedAllCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "stoppedAllCount"
+      ;;
+    close)
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendClass=[^|]*/|afterCloseSendClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendClass"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendKind=[^|]*/|afterCloseSendKind=closed/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendKind"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseSendDetailLen=[^|]*/|afterCloseSendDetailLen=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseSendDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|afterCloseAllCount=[^|]*/|afterCloseAllCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterCloseAllCount"
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      ;;
+    parkedclose)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|closedClass=[^|]*/|closedClass=ok/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedClass"
+      mutant="$(printf '%s' "$line" | sed 's/|closedKind=[^|]*/|closedKind=io/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|closedDetailLen=[^|]*/|closedDetailLen=1/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|closedCount=[^|]*/|closedCount=2/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|closedResumeTid=[^|]*/|closedResumeTid=999999/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "closedResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma15_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+  esac
+}
+
+check_ma15() {
+  local log="$1" arm line actors
+  for arm in refuse stopped close parkedclose; do
+    line="$(one_row "$log" "^ma15\\|arm=${arm}\\|" "MA15's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma15_self_controls "$line" "$arm" "$actors"
+    ma15_core "$line" "$arm" "$actors"
+    case "$arm" in
+      refuse)
+        check_hold_client_hex "$tmp/ma15-refuse-client.log" \
+          $'ma15-refuse-control\n' "$arm" "owner-lane control payload"
+        ;;
+      stopped)
+        check_hold_client_hex "$tmp/ma15-stopped-client.log" '' "$arm" "stopped peer payload"
+        ;;
+      close)
+        check_hold_client_hex "$tmp/ma15-close-client.log" '' "$arm" "closed peer payload"
+        ;;
+    esac
+    printf 'machine-await-contract|MA15|arm=%s|ownerTid=%s\n' "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+# ma16_core <record> <arm> <actors> — MA16's own relational assertions.
+ma16_core() {
+  local line="$1" arm="$2" actors="$3" w0
+  w0="$(field "$actors" worker0Tid)"
+  case "$arm" in
+    cancelSend | cancelAll)
+      require_nat "$line" "MA16 $arm record" parkedBeforeCancel cancelCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "$arm ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeCancel 0 "$arm premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "$arm route settled count"
+      ma_expect "$line" cancelClass error "$arm channel"
+      ma_expect "$line" cancelKind cancelled "$arm error kind"
+      ma_expect "$line" cancelDetailLen 0 "$arm detail length"
+      ma_expect "$line" cancelCount 1 "$arm settlement count"
+      ma_expect "$line" cancelResumeTid "$w0" "$arm resume thread"
+      ma_expect "$line" afterLateCount 1 "$arm count after late completion"
+      ;;
+    compiledStop)
+      require_nat "$line" "MA16 compiledStop record" parkedBeforeStop bodyResumeCount \
+        abortCount handlerClosedCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "compiledStop ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "compiledStop premature resume count"
+      ma_expect "$line" bodyResumeTid none "compiledStop body resume thread"
+      ma_expect "$line" bodyResumeCount 0 "compiledStop body resume count"
+      ma_expect "$line" abortTid "$w0" "compiledStop abort thread"
+      ma_expect "$line" abortCount 1 "compiledStop abort count"
+      ma_expect "$line" abortReasonKind userError "compiledStop abort reason kind"
+      ma_expect "$line" abortReasonMatchesClosed yes "compiledStop abort reason vs closedError"
+      ma_expect "$line" handlerClosedCount 1 "compiledStop handler closed count"
+      ma_expect "$line" handlerClosedKind userError "compiledStop handler closed kind"
+      ma_expect "$line" routeSettledCount 1 "compiledStop route settled count"
+      ma_expect "$line" resultChannel error "compiledStop route outer settlement channel"
+      ma_expect "$line" error userError "compiledStop outer error kind"
+      ma_expect "$line" routeOuterMatchesClosed yes "compiledStop route outer closedError match"
+      ma_expect "$line" closed yes "compiledStop closed settlement"
+      ;;
+    directClose)
+      require_nat "$line" "MA16 directClose record" parkedBeforeStop closedCount \
+        afterLateCount routeSettledCount
+      ma_expect "$line" ownerTid "$w0" "directClose ownerTid vs worker0Tid"
+      ma_expect "$line" parkedBeforeStop 0 "directClose premature settlement count"
+      ma_expect "$line" routeSettledCount 1 "directClose route settled count"
+      ma_expect "$line" closedClass error "directClose channel"
+      ma_expect "$line" closedKind closed "directClose error kind"
+      ma_expect "$line" closedDetailLen 0 "directClose detail length"
+      ma_expect "$line" closedCount 1 "directClose settlement count"
+      ma_expect "$line" closedResumeTid "$w0" "directClose resume thread"
+      ma_expect "$line" afterLateCount 1 "directClose count after late completion"
+      ;;
+    *) setup_error "unknown MA16 arm: $arm" ;;
+  esac
+}
+
+expect_ma16_rejected() {
+  local mutant="$1" arm="$2" actors="$3" what="$4" rc
+  ( ma16_core "$mutant" "$arm" "$actors" ) >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] ||
+    setup_error "MA16 detector self-control did not reject a near miss on $what (status $rc)" \
+      "mutant: $mutant"
+}
+
+ma16_self_controls() {
+  local line="$1" arm="$2" actors="$3" mutant
+  case "$arm" in
+    cancelSend | cancelAll)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeCancel=[^|]*/|parkedBeforeCancel=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeCancel"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelClass=[^|]*/|cancelClass=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelClass"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelKind=[^|]*/|cancelKind=closed/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelKind"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelDetailLen=[^|]*/|cancelDetailLen=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelCount=[^|]*/|cancelCount=2/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelCount"
+      mutant="$(printf '%s' "$line" | sed 's/|cancelResumeTid=[^|]*/|cancelResumeTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "cancelResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+    compiledStop)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|bodyResumeCount=[^|]*/|bodyResumeCount=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "bodyResumeCount"
+      mutant="$(printf '%s' "$line" | sed 's/|abortCount=[^|]*/|abortCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortCount"
+      mutant="$(printf '%s' "$line" | sed 's/|abortTid=[^|]*/|abortTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortTid"
+      mutant="$(printf '%s' "$line" | sed 's/|abortReasonKind=[^|]*/|abortReasonKind=other/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortReasonKind"
+      mutant="$(printf '%s' "$line" | sed 's/|abortReasonMatchesClosed=[^|]*/|abortReasonMatchesClosed=no/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "abortReasonMatchesClosed"
+      mutant="$(printf '%s' "$line" | sed 's/|handlerClosedCount=[^|]*/|handlerClosedCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "handlerClosedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|handlerClosedKind=[^|]*/|handlerClosedKind=other/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "handlerClosedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|routeSettledCount=[^|]*/|routeSettledCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "routeSettledCount"
+      mutant="$(printf '%s' "$line" | sed 's/|resultChannel=[^|]*/|resultChannel=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "resultChannel"
+      mutant="$(printf '%s' "$line" | sed 's/|routeOuterMatchesClosed=[^|]*/|routeOuterMatchesClosed=no/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "routeOuterMatchesClosed"
+      mutant="$(printf '%s' "$line" | sed 's/|error=[^|]*/|error=none/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "error"
+      mutant="$(printf '%s' "$line" | sed 's/|closed=[^|]*/|closed=none/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closed"
+      ;;
+    directClose)
+      mutant="$(printf '%s' "$line" | sed 's/|parkedBeforeStop=[^|]*/|parkedBeforeStop=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "parkedBeforeStop"
+      mutant="$(printf '%s' "$line" | sed 's/|closedClass=[^|]*/|closedClass=ok/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedClass"
+      mutant="$(printf '%s' "$line" | sed 's/|closedKind=[^|]*/|closedKind=io/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedKind"
+      mutant="$(printf '%s' "$line" | sed 's/|closedDetailLen=[^|]*/|closedDetailLen=1/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedDetailLen"
+      mutant="$(printf '%s' "$line" | sed 's/|closedCount=[^|]*/|closedCount=2/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedCount"
+      mutant="$(printf '%s' "$line" | sed 's/|closedResumeTid=[^|]*/|closedResumeTid=999999/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "closedResumeTid"
+      mutant="$(printf '%s' "$line" | sed 's/|afterLateCount=[^|]*/|afterLateCount=0/')"
+      expect_ma16_rejected "$mutant" "$arm" "$actors" "afterLateCount"
+      ;;
+  esac
+}
+
+check_ma16() {
+  local log="$1" arm line actors
+  for arm in cancelSend cancelAll compiledStop directClose; do
+    line="$(one_row "$log" "^ma16\\|arm=${arm}\\|" "MA16's $arm record")"
+    actors="$(actors_row_arm "$log" "$arm")"
+    check_actors_distinct_arm "$actors" "$arm"
+    ma16_self_controls "$line" "$arm" "$actors"
+    ma16_core "$line" "$arm" "$actors"
+    printf 'machine-await-contract|MA16|arm=%s|ownerTid=%s\n' "$arm" "$(field "$line" ownerTid)"
+  done
+}
+
+run_ma14() {
+  local log="$tmp/ma14.log" arm port
+  out="$log"
+  start_scenario MA14 "$log"
+  for arm in compiled direct control; do
+    port="$(ready_port "$log" "$arm")"
+    client_run "$port" hold "$tmp/ma14-${arm}-client.log"
+  done
+  finish_scenario "$log"
+  for arm in compiled direct control; do
+    require_group_ok "$log" "$arm"
+  done
+  check_ma14 "$log"
+}
+
+run_ma15() {
+  local log="$tmp/ma15.log" port
+  out="$log"
+  start_scenario MA15 "$log"
+  port="$(ready_port "$log" refuse)"
+  client_run "$port" hold "$tmp/ma15-refuse-client.log"
+  port="$(ready_port "$log" stopped)"
+  client_run "$port" hold "$tmp/ma15-stopped-client.log"
+  port="$(ready_port "$log" close)"
+  client_run "$port" hold "$tmp/ma15-close-client.log"
+  run_stall_arm "$log" ma15 parkedclose
+  finish_scenario "$log"
+  require_group_ok "$log" refuse
+  require_group_ok "$log" close
+  check_ma15 "$log"
+}
+
+run_ma16() {
+  local log="$tmp/ma16.log"
+  out="$log"
+  start_scenario MA16 "$log"
+  run_stall_arm "$log" ma16 cancelSend
+  run_stall_arm "$log" ma16 cancelAll
+  run_stall_arm "$log" ma16 compiledStop
+  run_stall_arm "$log" ma16 directClose
+  finish_scenario "$log"
+  require_group_ok "$log" cancelSend
+  require_group_ok "$log" cancelAll
+  check_ma16 "$log"
+}
+
 write_client_script
 build_driver
 
@@ -3997,4 +5211,7 @@ case "$scenario" in
   MA11) run_ma11 ;;
   MA12) run_ma12 ;;
   MA13) run_ma13 ;;
+  MA14) run_ma14 ;;
+  MA15) run_ma15 ;;
+  MA16) run_ma16 ;;
 esac

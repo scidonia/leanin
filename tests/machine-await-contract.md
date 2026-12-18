@@ -521,3 +521,129 @@ Exit 2 is never a check result: the run did not reach the assertion.
 - **A strand is a watchdog setup error.** A failed gate, parked release, fence or route join leaves a gate or route task unset; the shell's watchdog bounds the run and reports exit 2, not the scenario's own assertion.
 - **No external system or live clock.** The MA13 loopback client is a same-host raw TCP peer that only connects and reads to close; no byte assertion involves it. No scenario reaches a network service, a language model or a live clock, and no scenario reads private queue state, a waiter record or a private machine state field.
 - **Public APIs only.** The scenario fixtures use public `Task.Async.finallyWith`/`Task.Async.spawn`/`Task.Async.await`, public `Task.Task.cancel`/`Task.Task.awaitCleanup`, public `Task.Join` cells, public executor pushes, public `Runtime.Scope`, public `Pinned.placeOn`/`PinnedConn.route` lowering, public `IO.getTID` and public metered-executor carrier thread records. No production seam is added for the tests.
+
+# Machine-awaitable pinned sends (MA14–MA16)
+
+MA14–MA16 pin the machine-awaitable pinned send surface: `PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit`. The tests use the public `LeanIn.Runtime.PinnedConn` operations, their public `Task.EAsync` result type, public `(PinnedConn.route c).awaitOp` lowering through compiled `async def` awaits, public direct `.step` calls with a public `Task.Ctx`, public `Task.Task.cancel`/`Sched.Executor.stop`/`PinnedConn.close`, and in-process same-host loopback peers.
+
+The actor in MA14 is a compiled `PinnedConn`-carried `async def` machine on worker 0's owner lane of a two-worker metered executor through `Runtime.serveGroupCarriers`, plus a direct/monadic `.step` caller using a public owner-lane `Task.Ctx` and the retained `PinnedConn.send`/`sendAll` operations as same-run controls, all over same-host loopback peers. In MA15 the actor adds the absent-lane `Task.Ctx.unbound` and a foreign-lane `Task.Ctx` naming another executor's worker, a stopped owner executor, an explicit `PinnedConn.close` on a live owner (which yields `.error (.io detail)`), and an owner executor stop while a large write is parked over a non-reading small-receive-buffer peer. In MA16 the actor adds non-reading small-receive-buffer loopback peers, a large payload whose native write parks, explicit owner-lane fence items and public one-shot events, with direct cancellation, compiled pinned-body route stop/abort, and a parked direct-path owner executor stop.
+
+## The MA14–MA16 fixture
+
+The same `tests/machine-await-contract.sh` fixture compiles the temporary caller for the selected scenario. The MA14–MA16 caller imports `LeanIn.Runtime.Net`, `LeanIn.Async` and `LeanIn.Async.Op` and declares the compiled machines inline with `async def`. The compiled machine awaits `await (LeanIn.Async.awaitOp push (PinnedConn.sendAsync c data))` and `await (LeanIn.Async.awaitOp push (PinnedConn.sendAllAsync c chunks))`, which lower through `(PinnedConn.route c).awaitOp` because the carried connection's declared type resolves to `PinnedConn`. Direct callers invoke `(PinnedConn.sendAsync pc data).step k ctx` and `(PinnedConn.sendAllAsync pc chunks).step k ctx` with a public `Task.Ctx` built through `Task.Ctx.at`/`Task.Ctx.unbound`. The retained controls call `PinnedConn.send` and `PinnedConn.sendAll` on the same handler owner lane.
+
+The hold peers are the same-host raw loopback Python peers that read to the server's close and print their exact received hex/length. The stall peers connect with a small `SO_RCVBUF` before the handshake, signal `client|mode=stall|connected`, wait for the shell's one-shot drain FIFO before reading, and then drain and print a bounded head hex, total length and `drained=yes`. The drain FIFO is released by the shell only after the caller emits its structured `ma|drain<tag>=ready` line, so parked-write ordering is gate-based and never elapsed-time based. Every missing write recipient is bounded by the shell watchdog, and no assertion reads elapsed time or private queue state.
+
+## Records for MA14–MA16
+
+Each arm prints one `ma|actors|arm=<arm>|worker0Tid=<tid>|worker1Tid=<tid>|callerTid=<tid>` actors row and one scenario row (`ma14|arm=<arm>|…`, `ma15|arm=<arm>|…` or `ma16|arm=<arm>|…`). MA14 arms are `compiled`, `direct` and `control`; MA15 arms are `refuse`, `stopped`, `close` and `parkedclose`; MA16 arms are `cancelSend`, `cancelAll`, `compiledStop` and `directClose`. Numeric fields are decimal and thread-id fields are recorded carrier thread ids or `none`.
+
+```
+ma|actors|arm=<arm>|worker0Tid=<tid>|worker1Tid=<tid>|callerTid=<tid>
+ma|ready<arm>=127.0.0.1:<port>
+ma|group<arm>=<ok|error>[|errorKind=<userError|other>|errorText=<payload>]
+ma|drain<arm>=ready
+ma14|arm=compiled|ownerTid=<tid>|resumeTid=<tid>|resumeCount=<n>|ownerActionCount=<n>|nonOwnerActionCount=<n>|sendOneClass=<ok|error>|sendOneKind=<none|closed|cancelled|deadline|busy|io|connect|dns>|sendOneDetailLen=<n>|sendTwoClass=…|sendTwoKind=…|sendTwoDetailLen=<n>|sendAllClass=…|sendAllKind=…|sendAllDetailLen=<n>|emptySendClass=…|emptySendKind=…|emptySendDetailLen=<n>|emptyAllClass=…|emptyAllKind=…|emptyAllDetailLen=<n>|afterEmptyClass=…|afterEmptyKind=…|afterEmptyDetailLen=<n>|resultChannel=<ok|thrown|exceptValue>|resultValue=<text>|bodyValue=<text>|error=<none|userError|other>|errorMessage=<text>|closed=<yes|none>
+ma14|arm=direct|ownerTid=<tid>|directSendResumeTid=<tid>|directSendCount=<n>|directSendClass=<ok|error>|directSendKind=<none|…>|directSendDetailLen=<n>|directAllResumeTid=<tid>|directAllCount=<n>|directAllClass=<ok|error>|directAllKind=<none|…>|directAllDetailLen=<n>
+ma14|arm=control|ownerTid=<tid>|controlTid=<tid>|controlCount=<n>
+ma15|arm=refuse|ownerTid=<tid>|absentSendResumeTid=<tid>|absentSendCount=<n>|absentSendClass=<ok|error>|absentSendKind=<none|…>|absentSendDetailLen=<n>|absentAllResumeTid=<tid>|absentAllCount=<n>|absentAllClass=<ok|error>|absentAllKind=<none|…>|absentAllDetailLen=<n>|foreignSendResumeTid=<tid>|foreignSendCount=<n>|foreignSendClass=<ok|error>|foreignSendKind=<none|…>|foreignSendDetailLen=<n>|foreignAllResumeTid=<tid>|foreignAllCount=<n>|foreignAllClass=<ok|error>|foreignAllKind=<none|…>|foreignAllDetailLen=<n>|refuseControlResumeTid=<tid>|refuseControlCount=<n>|refuseControlClass=<ok|error>|refuseControlKind=<none|…>|refuseControlDetailLen=<n>
+ma15|arm=stopped|ownerTid=<tid>|routeSettledCount=<n>|stoppedSendResumeTid=<tid>|stoppedSendCount=<n>|stoppedSendClass=<ok|error>|stoppedSendKind=<none|…>|stoppedSendDetailLen=<n>|stoppedAllResumeTid=<tid>|stoppedAllCount=<n>|stoppedAllClass=<ok|error>|stoppedAllKind=<none|…>|stoppedAllDetailLen=<n>
+ma15|arm=close|ownerTid=<tid>|routeSettledCount=<n>|afterCloseSendResumeTid=<tid>|afterCloseSendCount=<n>|afterCloseSendClass=<ok|error>|afterCloseSendKind=<none|…>|afterCloseSendDetailLen=<n>|afterCloseAllResumeTid=<tid>|afterCloseAllCount=<n>|afterCloseAllClass=<ok|error>|afterCloseAllKind=<none|…>|afterCloseAllDetailLen=<n>
+ma15|arm=parkedclose|ownerTid=<tid>|parkedBeforeStop=<n>|routeSettledCount=<n>|closedResumeTid=<tid>|closedCount=<n>|closedClass=<ok|error>|closedKind=<none|…>|closedDetailLen=<n>|afterLateCount=<n>
+ma16|arm=cancelSend|cancelAll|ownerTid=<tid>|parkedBeforeCancel=<n>|routeSettledCount=<n>|cancelResumeTid=<tid>|cancelCount=<n>|cancelClass=<ok|error>|cancelKind=<none|…>|cancelDetailLen=<n>|afterLateCount=<n>
+ma16|arm=compiledStop|ownerTid=<tid>|parkedBeforeStop=<n>|bodyResumeTid=<tid|none>|bodyResumeCount=<n>|bodyClass=<ok|error|none>|bodyKind=<none|…>|bodyDetailLen=<n>|abortTid=<tid>|abortCount=<n>|abortReasonKind=<userError|other|none>|abortReasonMatchesClosed=<yes|no|none>|handlerClosedCount=<n>|handlerClosedKind=<userError|other|none>|routeSettledCount=<n>|resultChannel=<ok|error|none>|resultValue=<text|none>|routeOuterMatchesClosed=<yes|no|none>|bodyValue=<text|none>|error=<none|userError|other>|errorMessage=<text>|closed=<yes|none>
+ma16|arm=directClose|ownerTid=<tid>|parkedBeforeStop=<n>|routeSettledCount=<n>|closedResumeTid=<tid>|closedCount=<n>|closedClass=<ok|error>|closedKind=<none|…>|closedDetailLen=<n>|afterLateCount=<n>
+client|mode=hold|sentHex=|sentLen=0|replyHex=<hex>|replyLen=<n>|eof=<0|1>
+client|mode=stall|sentHex=|sentLen=0|replyHex=<hex>|replyLen=<n>|eof=<0|1>|drained=yes
+```
+
+Error fields record the typed constructor name (`ok`/`error`, `Kind` = `none`/`closed`/`cancelled`/`io` and the `DetailLen` of the carrier detail string); message text is never asserted. `parkedBeforeStop`/`parkedBeforeCancel` record the settlement count observed after the owner-lane fence and before the stop or cancellation, so a premature completion is visible as a nonzero value. `afterLateCount` records the settlement count again after the route completes and any post-close owner-lane fence has passed; for `parkedclose` and `directClose` it is read before the peer drain release.
+
+## Reachability / Base observation — `new surface` (MA14–MA16)
+
+At base `bc60ecb8c8402998b298dc1f24c36523e17be4b5` MA14–MA16 are `new surface`: the names `PinnedConn.sendAsync` and `PinnedConn.sendAllAsync` are absent under any name. The base observation is made on an isolated copy of that base revision with separately named roles on the same search and compile probe. Absence evidence: an exact-name search over `LeanIn/` for `sendAsync`/`sendAllAsync` finds zero occurrences (grep exit 1), and a public import/elaboration probe importing `LeanIn.Runtime.Net` and naming `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` fails with unknown-constant diagnostics (compiler exit 1). Detector-validity control: the same search on the same base finds `PinnedConn.recvAsync`, `PinnedConn.recvWith?`, `PinnedConn.send` and `PinnedConn.sendAll`; the same import probe resolves their types (exit 0). Equivalent exposure: `PinnedConn.send`/`sendAll` return the `Pinned` monad over `IO.Error`, `PinnedConn.recvAsync`/`recvWith?` are receive-only, and `Io.send`/`Io.sendAll` are unpinned `Conn` operations returning `Task.EAsync IO.Error Unit`; no public `PinnedConn` declaration returns a machine-awaitable typed send result. No cut is staged; the same contract bytes run green on the implemented bytes.
+
+### MA14
+
+**Machine-awaitable pinned send/sendAll deliver full bytes in program/array order, settle empty payloads as explicit no-ops, and resume on the connection owner lane beside retained send/sendAll controls.**
+
+**Actor.** A compiled `PinnedConn`-carried `async def` machine on worker 0's owner lane of a two-worker metered executor through `Runtime.serveGroupCarriers`, a direct/monadic `.step` caller with a public owner-lane `Task.Ctx`, and a same-host loopback peer; the retained `PinnedConn.send`/`sendAll` operations run on the handler owner lane as controls.
+
+**Boundary.** Public `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` awaited through `LeanIn.Async.awaitOp push`/`(PinnedConn.route pc).awaitOp`, direct `.step` calls with a public `Task.Ctx`, and retained `PinnedConn.send`/`PinnedConn.sendAll`.
+
+**Given.** Three arms run on fresh two-worker metered executors with group routes on worker 0 and hold loopback peers: `compiled` serves a compiled machine that awaits `sendAsync` with `ma14-one\n` and then `ma14-two\n`, awaits `sendAllAsync` with chunks `ma14-a\n`, `ma14-b\n`, `ma14-c\n`, awaits `sendAsync` with `ByteArray.empty`, awaits `sendAllAsync` with `#[]`, and then awaits `sendAsync` with `ma14-after-empty\n`; `direct` parks its handler through the public `awaitLeaf` resume slot, invokes the two direct `.step` operations from the off-carrier driver with an owner-lane `Task.Ctx`, and resumes the handler after both settle; `control` calls `PinnedConn.send` with `ma14-control-send\n` and `PinnedConn.sendAll` with `ma14-control-a\n` and `ma14-control-b\n`.
+
+**When.** The operator runs `nix develop -c bash tests/machine-await-contract.sh MA14`; the shell starts one hold client per arm, the compiled machine finishes its awaits, the driver performs the direct calls and releases the parked handler, and each arm closes its connection so the peer's exact received bytes are recorded.
+
+**Then.** Each arm prints one actors row and one `ma14` row; all three threads in an actors row are distinct. The `compiled` arm has `ownerTid = resumeTid = worker0Tid`, `resumeCount = 6`, `ownerActionCount = 6`, `nonOwnerActionCount = 0`; every one of `sendOne`, `sendTwo`, `sendAll`, `emptySend`, `emptyAll` and `afterEmpty` records `Class = ok`, `Kind = none`, `DetailLen = 0`; the placed result is `resultChannel = ok`, `resultValue = bodyValue` (non-empty), `error = none`, `closed = none`; and the peer received exactly `ma14-one\nma14-two\nma14-a\nma14-b\nma14-c\nma14-after-empty\n` with the matching length and EOF. The `direct` arm records `ownerTid = worker0Tid`, `directSendCount = directAllCount = 1`, both channel/kind/detail-length pairs `ok`/`none`/`0`, both resume thread ids equal `worker0Tid`, and the peer received exactly `ma14-direct-one\nma14-direct-a\nma14-direct-b\n`. The `control` arm records `ownerTid = controlTid = worker0Tid`, `controlCount = 1`, a clean `ma|groupcontrol=ok`, and the peer received exactly `ma14-control-send\nma14-control-a\nma14-control-b\n`.
+
+**Why.** A machine-awaitable pinned send must write every submitted byte/chunk in program order with no short-write success shape or hidden coalescing, settle an empty payload as an explicit `.ok ()` without a socket write, resume caller code on the connection owner lane, and leave the existing pinned send operations unchanged.
+
+### MA15
+
+**Typed error outcomes distinguish pre-submission lane refusal, owner-stop `.closed`, and live-owner write `.io` failures (including an explicit `PinnedConn.close` on a live owner), with affirmative controls.**
+
+**Actor.** The MA14 actors plus an absent-lane `Task.Ctx.unbound`, a foreign-lane `Task.Ctx` naming another executor's worker 1, a stopped owner executor, an explicit `PinnedConn.close` on a live owner, and a non-reading small-receive-buffer stall peer for a parked owner executor stop.
+
+**Boundary.** Public `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` direct `.step` outcomes typed as `LeanIn.Net.Error`, public `Task.Ctx.unbound`/`Task.Ctx.at`, `Sched.Executor.stop`, `PinnedConn.close`, and the public owner-lane fence item.
+
+**Given.** Four arms run on fresh two-worker executors with group routes on worker 0: `refuse` parks a handler, then invokes `sendAsync` and `sendAllAsync` with `Ctx.unbound` and with a foreign `Ctx.at` naming a second executor's worker 1, followed by one valid owner-lane `sendAsync` control; `stopped` parks the handler, creates owner contexts, stops the executor, and then invokes both operations; `close` closes the connection through `PinnedConn.close` while the executor is live and then invokes both operations from an owner-lane context; `parkedclose` parks a direct `sendAsync` of an 8 MiB buffer to a stalled peer with a 4 KiB receive buffer, fences the owner lane, and stops the owner executor while the write is parked.
+
+**When.** The operator runs `nix develop -c bash tests/machine-await-contract.sh MA15`; hold peers serve `refuse`, `stopped` and `close`, the stall peer is released only through its drain FIFO after the caller's `ma|drainparkedclose=ready` line, and the driver records the outcomes and counts.
+
+**Then.** Each arm prints exactly one actors row and one `ma15` row with distinct thread identities. In `refuse`, the valid owner-lane control comes first and records `refuseControlClass = ok`, `refuseControlKind = none`, `refuseControlDetailLen = 0`, `refuseControlCount = 1`, `refuseControlResumeTid = worker0Tid`; each of `absentSend`, `absentAll`, `foreignSend` and `foreignAll` records `Class = error`, `Kind = io`, `Count = 1` and a positive `DetailLen`; the peer received exactly `ma15-refuse-control\n` (the refused calls submitted no bytes). In `stopped`, both operations record `Class = error`, `Kind = closed`, `DetailLen = 0`, `Count = 1`, `routeSettledCount = 1`, and the peer received zero bytes. In `close`, both after-close operations record `Class = error`, `Kind = io`, `Count = 1`, a positive `DetailLen` distinct from `closed`, `routeSettledCount = 1`, and the peer received zero bytes. In `parkedclose`, `parkedBeforeStop = 0`, the settlement is `Class = error`, `Kind = closed`, `DetailLen = 0`, `Count = 1`, `closedResumeTid = worker0Tid`, `routeSettledCount = 1`, and the settlement count read after route completion and before the peer drain release is still `afterLateCount = 1`. Every arm's near-miss record mutants are rejected by its own detector self-controls.
+
+**Why.** Failures must remain typed constructors on the `LeanIn.Net.Error` channel rather than flattened messages: an absent or foreign lane refuses before socket work as `.io`, a stopped owner executor's owner-stop settlement (including `parkedclose` stopping the executor while the write is parked) reports `.closed`, and a live owner's write after an explicit `PinnedConn.close` reports `.io` with non-empty carrier detail, settling exactly once.
+
+### MA16
+
+**Direct cancellation, compiled route stop/abort and a parked direct-path owner executor stop each settle exactly once on the owner lane with withdrawal, inert late completion and no body resumption.**
+
+**Actor.** A served pinned handler on worker 0 of a two-worker metered executor through `Runtime.serveGroupCarriers`, a direct `.step` caller, a non-reading small-receive-buffer stall peer and a large payload (8 MiB single buffer or 16 × 1 MiB chunks), explicit owner-lane fence items and public one-shot events.
+
+**Boundary.** Public `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync`, public `Task.Task.cancel`, `Task.Cancel`, `Sched.Executor.stop`, public `Pinned.placeOn 0 .strict` with the compiled machine's generated `runWithAbort` abort destination, public `PinnedConn.route.closedError`, and the public owner-lane fence item.
+
+**Given.** Four arms run on fresh two-worker executors: `cancelSend` and `cancelAll` park a direct `.step` send (8 MiB buffer or 16 × 1 MiB chunks) to a stalled peer, confirm parking through the owner-lane fence and count, then call public `Task.Task.cancel` on the call's context token; `compiledStop` places a compiled `PinnedConn`-carried machine that signals `nearSend` and awaits `PinnedConn.sendAsync` of an 8 MiB buffer, fences the owner lane after the await suspends, and stops the owner executor, with an explicit abort destination recording the route's `closedError`; `directClose` parks a direct `.step` `sendAsync` of an 8 MiB buffer, fences, and stops the owner executor.
+
+**When.** The operator runs `nix develop -c bash tests/machine-await-contract.sh MA16`; each arm starts a stall peer whose drain FIFO is released only after the caller emits `ma|drain<arm>=ready`, and the driver records the settlement, owner-lane resume thread, handler closed settlement, abort destination, route settlement and post-late counts.
+
+**Then.** Each arm prints exactly one actors row and one `ma16` row with distinct thread identities. In `cancelSend` and `cancelAll`, `parkedBeforeCancel = 0`, the settlement is `Class = error`, `Kind = cancelled`, `DetailLen = 0`, `Count = 1`, `cancelResumeTid = worker0Tid`, `routeSettledCount = 1`, a clean `ma|group<arm>=ok` exists, and the count after the late peer drain remains `afterLateCount = 1`. In `compiledStop`, `parkedBeforeStop = 0`, `bodyResumeTid = none`, `bodyResumeCount = 0`, the abort destination ran exactly once on the owner lane (`abortTid = worker0Tid`, `abortCount = 1`, `abortReasonKind = userError`, `abortReasonMatchesClosed = yes`), the handler's placement settled closed once (`handlerClosedCount = 1`, `handlerClosedKind = userError`, `resultChannel = error`, `error = userError`, `routeOuterMatchesClosed = yes`, `closed = yes`), `routeSettledCount = 1`, and the machine body was not resumed. In `directClose`, `parkedBeforeStop = 0`, the settlement is `Class = error`, `Kind = closed`, `DetailLen = 0`, `Count = 1`, `closedResumeTid = worker0Tid`, `routeSettledCount = 1`, and the settlement count read after route completion and before the peer drain release is `afterLateCount = 1`. Every arm's near-miss record mutants are rejected by its own detector self-controls.
+
+**Why.** Cancellation and an owner executor stop (including `directClose` stopping the executor while the write is parked) must settle the awaited send exactly once on the connection owner lane, withdraw the Lean write registration so late native completions and route stops are inert, and in a compiled pinned body follow the route's closed abort destination rather than resuming the machine body; no resend or duplicate settlement is permitted.
+
+## Commands for MA14–MA16
+
+In a clean checkout, run the setup step once:
+
+```bash
+nix develop -c lake build controls
+```
+
+Then run one scenario:
+
+```bash
+nix develop -c bash tests/machine-await-contract.sh MA14
+nix develop -c bash tests/machine-await-contract.sh MA15
+nix develop -c bash tests/machine-await-contract.sh MA16
+```
+
+Each invocation builds `controls` once, copies its link response, appends the runtime, task, executor and scope objects the caller needs, compiles the temporary caller against the tree it sits in, links it with the socket shim, and drives the loopback hold or stalled peers.
+
+## Exit codes for MA14–MA16
+
+| status | meaning |
+| --- | --- |
+| 0 | every arm's own assertions and same-run controls hold |
+| 1 | the selected scenario's own Then failed: a typed outcome class/kind/detail length, settlement count, owner-lane resume thread, peer byte/length relation, route settlement, abort relation, handler closed settlement or post-late count differed |
+| 2 | setup failure: the target did not build, the caller did not compile or link, the caller exited nonzero, a record is missing, repeated or malformed, a gate/fence/drain did not arrive, the peer did not run, a detector self-control did not reject its near miss, or the watchdog expired |
+
+Exit 2 is never a check result: the run did not reach the assertion.
+
+## Limits for MA14–MA16
+
+- **Worker identity is equality against worker-ordered records.** Each arm's actors row names worker 0's and worker 1's metered carrier threads and the off-carrier caller thread, all distinct; firing-thread assertions compare recorded thread ids by equality, never treated as worker indices.
+- **Empty no-op is bounded by peer bytes and settlement counts.** An empty payload has no socket write to observe directly; the scenario proves the empty arms contributed zero bytes (the peer's exact received hex equals the submitted non-empty concatenation) while each awaited continuation resumed once on the owner lane with `.ok ()`.
+- **Parked writes use a non-reading small-receive-buffer peer and an explicit fence.** The stall peer sets `SO_RCVBUF` before connecting and reads only after the shell's drain FIFO is released; the driver records `parkedBefore* = 0` after an owner-lane fence so an early completion is detected as a Then failure rather than hidden by timing. No scenario asserts elapsed time.
+- **Native write cannot be recalled.** Withdrawal removes the Lean write registration and makes late completions inert; a native libuv write already accepted by the loop may still deliver bytes to the peer. The stall peer records only a bounded head hex and total length, and the settlement-count assertions require no second settlement or body resumption.
+- **Message text is diagnostic only.** Error fields are bound to parsed typed constructors and detail lengths; generated message text is never asserted.
+- **No external system or live clock.** All peers are same-host raw loopback peers; no scenario reaches a network service, a language model or a live clock, and no scenario reads private queue state or a waiter record.
