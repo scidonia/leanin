@@ -31,10 +31,10 @@ The four totals over the scope are:
 | --- | --- |
 | M1 | 196 |
 | M2 | 172 |
-| M3a | 641 |
+| M3a | 643 |
 | M3b | 371 |
 
-Sum of the four marker-line counts: 1380.
+Sum of the four marker-line counts: 1382.
 
 ### Merged benchmark-line addendum (2026-12-17)
 
@@ -95,6 +95,24 @@ after, and the non-marker scope fixture `tests/direct-machine-fast-path-contract
 before and after this census edit. The added line is the public-API observation caller's genuine
 compiled-machine wrapper, not an alias or spelling distorted to avoid the census. Measured on
 2026-12-18; `DC1` exits 0 with `M1=196 M2=172 M3a=641 M3b=371`.
+
+### Re-pin (2026-12-18) — MA17 machine-awaitable pinned send documentation detector
+
+The MA17 documentation and awaitability detector added to `tests/machine-await-contract.sh` re-pinned
+the M3a total on 2026-12-18, measured on the working tree based at
+`bc60ecb8c8402998b298dc1f24c36523e17be4b5` with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` (scope 186 files; the changed
+documentation pages, contract pages, `README.md` and `AGENTS.md` are outside the detector scope and
+add no marker lines). Old → new values: M1 `196 → 196`, M2 `172 → 172`, M3a `641 → 643`,
+M3b `371 → 371`, sum `1380 → 1382`; the old M3a and sum values remain recorded above and in the
+earlier re-pin history as withdrawn rather than erased. M1, M2 and M3b were re-measured unchanged;
+the affirmative needles and ported-file arms are unchanged and still hold. Only
+`tests/machine-await-contract.sh` adds marker lines in scope: its MA17 detector carries the two
+public-API signature strings at `:230` and `:231`, each a genuine typed `Task.EAsync` recipient
+signature line (M3a +2), and adds no M1, M2 or M3b line. The other changed scope fixtures
+(`tests/compiled-item-guard-contract.sh` 10/0/7/10, `tests/direct-machine-fast-path-contract.sh`
+5/0/2/8, `tests/dogfood-census-contract.sh` 0/0/0/0) keep their counts before and after this edit.
+Measured on 2026-12-18; `DC1` exits 0 with `M1=196 M2=172 M3a=643 M3b=371`.
 
 ### Re-pin (2026-12-18) — C225 spawned bracket-task settlement additions
 
@@ -868,7 +886,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 196`, `M2 = 172`, `M3a = 641`, `M3b = 371`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 196`, `M2 = 172`, `M3a = 643`, `M3b = 371`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 

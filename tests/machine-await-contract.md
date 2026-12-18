@@ -647,3 +647,74 @@ Exit 2 is never a check result: the run did not reach the assertion.
 - **Native write cannot be recalled.** Withdrawal removes the Lean write registration and makes late completions inert; a native libuv write already accepted by the loop may still deliver bytes to the peer. The stall peer records only a bounded head hex and total length, and the settlement-count assertions require no second settlement or body resumption.
 - **Message text is diagnostic only.** Error fields are bound to parsed typed constructors and detail lengths; generated message text is never asserted.
 - **No external system or live clock.** All peers are same-host raw loopback peers; no scenario reaches a network service, a language model or a live clock, and no scenario reads private queue state or a waiter record.
+
+# Machine-awaitable pinned send documentation detector (MA17)
+
+MA17 is the pure-text documentation and awaitability-surface detector for the machine-awaitable pinned send surface. It reads the owned reader pages only: `docs/interface.md`, `docs/async-guide.md`, `docs/pinned-conn.md`, `docs/design/04-pinning.md`, `docs/design/06-io-and-timers.md`, `docs/design/12-machine-spec.md`, `README.md`, `AGENTS.md` and `docs/decisions.md` (retained D39 anchors). It performs no Lean build, compiles no caller, starts no loopback peer and opens no network or clock.
+
+**Actor.** A reader of the owned documentation pages invoking `tests/machine-await-contract.sh MA17`; the pure-text fixture's structured record is the observer.
+
+**Boundary.** The nine tracked documentation files as external text, plus the fixture's own structured detector record. Nothing reaches runtime internals, a Lean environment, an executor, a socket or a clock.
+
+**Given.** The reader pages on the tree under test carrying the machine-awaitable pinned send surface, the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows in the awaitability table, the localized notes, status and S2-deferral statements, and the retained anchors, together with the fixture's detector helpers (`ma17_bit`, `ma17_exact_bit`, `ma17_in_note_bit`, `ma17_in_row_bit`, `ma17_spec_row_bit`).
+
+**When.** The operator runs `nix develop -c bash tests/machine-await-contract.sh MA17`; the fixture emits one `record:ma17|<key>=<0|1>|...` line from `ma17_detect`, validates its key order and `0`/`1` field shape, then asserts the named fields in three ordered passes.
+
+**Then.** Every field of the validated `record:ma17` line holds, in this order:
+
+1. **Same-detector affirmative controls over existing anchors.** The exact existing `LeanIn.Runtime.PinnedConn.recvAsync` and `recvWith?` machine-op rows and the exact existing `PinnedConn.send` and `sendAll` pinned rows are present in `docs/interface.md`; the existing controlled and plain pinned receive notes and the `**Pinned-body machines.**` note are present in `docs/async-guide.md`; `docs/design/12-machine-spec.md` contains the existing `| Op-route await |`, controlled pinned receive and plain pinned receive rows and the channel-matrix raw-IO exclusion row; `docs/pinned-conn.md` contains the accepted-connection intro anchor; `docs/design/04-pinning.md` contains the pinned stream record note; `docs/design/06-io-and-timers.md` contains the controlled pinned receive note; and `docs/decisions.md` contains the `### D39` heading and the D39 last-entry sentence.
+2. **Required new rows, notes, claims and the S2 deferral.** `docs/interface.md` contains the exact ``| `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |`` and ``| `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |`` rows and the `**A pinned connection exposes machine-awaitable pinned sends.**` note. That note records both signatures (`PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit`), no `Clock`/deadline/timer/controls/stop handle, full-write `.ok ()` with no short-write count and array order, the empty payload explicit no-op after the connection owner check without socket submission or stop registration, typed `.error (.io ...)` for raw write/loop failure and pre-submission lane refusal, `.error .closed` as the owner-stop settlement (owner executor stopped, stop registration refused or registered closed settlement published), the explicit live-owner `PinnedConn.close` distinction (`.error (.io detail)` with non-empty carrier detail rather than `.closed`), `.error .cancelled` through operation-context cancellation and its pre-settlement drain, no `.deadline`/`.busy`, owner-lane first-wins settlement delivery, compiled `(PinnedConn.route c).awaitOp` lowering with the preserved closed abort (MA8, MA10, MA11), one write submission in program order with no hidden coalescing/reordering/retry/resend and explicit `sendAllAsync` coalescing, unchanged existing `PinnedConn.send`/`sendAll`, the withdrawal and native-write limit, and the S2 deferral with the post-R228 stop-versus-commit, owner-affinity, accepted-prefix/remaining-suffix, in-flight buffer lifetime, no-resend and readiness-versus-completion conditions left to the #185/#188 scope plus downstream writer-bridge/h2-serve-4 measurement ownership at sc-http-lean #123/#232 and no local timing claim, citing MA14–MA17.
+
+   `docs/async-guide.md` contains `**Pinned send through the op route.**` with both signatures, `(PinnedConn.route c).awaitOp` lowering and no compiler/classifier change, no clock/controls, full-write/empty/order/no-coalescing, typed outcomes including owner-stop `.closed` versus explicit-close `.io`, `.cancelled`, no `.deadline`/`.busy`, owner-lane delivery, preserved route closed abort, unchanged existing sends, the withdrawal limit, the S2 deferral and downstream measurement ownership, and no new compiled-form table row. `docs/pinned-conn.md` carries the intro send sentence, the `## The machine-awaitable pinned sends (PinnedConn.sendAsync, PinnedConn.sendAllAsync)` section with both signatures, typed outcomes including owner-stop versus explicit-close `.io`, full-write/empty/order/no-coalescing, owner-lane settlement, withdrawal limit, unchanged existing sends and the S2 deferral with downstream measurement ownership, and a Limits bullet recording the no-coalescing/order contract and the owner-stop `.closed` versus explicit-close `.io` distinction.
+
+   `docs/design/04-pinning.md` and `docs/design/06-io-and-timers.md` each contain the ``**The machine-awaitable pinned sends are `PinnedConn.sendAsync` and `PinnedConn.sendAllAsync`.**`` note recording the `route.awaitOp` lowering, owner-stop `.closed` versus explicit-close `.io`, owner-lane settlement, order/no-coalescing, withdrawal/native-write limit and the S2 deferral with constraints and downstream measurement ownership. `docs/design/12-machine-spec.md` contains the two six-column await-entry rows (``| Plain pinned send (`PinnedConn.sendAsync`) |`` and ``| Vectored pinned send (`PinnedConn.sendAllAsync`) |``, each exactly seven pipes with a trailing `|`) with their route, owner-lane, typed, order, limit and contract claims; the `**Machine-awaitable pinned send status.**` note with no channel/compiler form, unchanged lowering, no clock, full-write/empty/order/no-coalescing, owner-stop `.closed` versus explicit-close `.io`, `.cancelled`, owner-lane settlement, withdrawal limit, preserved route abort, unchanged existing sends and contract citation; and the `**Owner-origin commit fast-path deferral (S2).**` paragraph with the post-R228 constraints, D39 socket-refinement limit, #185/#188 scope and downstream measurement ownership. `README.md` names `(MA1–MA17)`, `machine-awaitable pinned sends` in the contract command and the expanded `docs/pinned-conn.md` index row. `AGENTS.md` names `(also MA2–MA17)`, `machine-awaitable pinned sends`, `MA17` and the documentation and awaitability detector.
+3. **Retained anchors.** `docs/interface.md` keeps its pinned stream, controlled receive and plain receive notes, its exact `recvWith?`/`recvAsync`/`send`/`sendAll` rows and its 82-row refusal statement; `docs/async-guide.md` keeps its controlled/plain receive notes, pinned-body note and pinned-only lowering text; `docs/design/12-machine-spec.md` keeps the `| Op-route await |`, controlled and plain receive rows and status notes, channel matrix heading and raw-IO exclusion row; `docs/pinned-conn.md` keeps its controlled and plain receive sections; `docs/design/04-pinning.md` and `docs/design/06-io-and-timers.md` keep their retained notes; and `docs/decisions.md` keeps the D39 last-entry sentence.
+
+The fixture also validates that the record begins with `record:ma17`, carries every expected key exactly once in order with a `0` or `1` value, and completes with `done=1`; it prints `machine-await-contract|MA17|ok=1` on success. A missing, repeated, reordered or malformed record field is a setup error (exit 2), never a Then failure.
+
+**Why.** The machine-awaitable pinned send rows, reader notes, status text and S2 rationale are the public documentation surface of the new operations; the detector keeps the awaitability table, typed owner-stop/explicit-close distinction, no-clock and full-write/no-coalescing rules, owner-lane and withdrawal limits, S2 deferral constraints and downstream measurement ownership aligned with the pinned contract pages without requiring a Lean build or runtime peer.
+
+## Reachability for MA17
+
+**Reachability: `red`** at the nominated pre-change base `bc60ecb8c8402998b298dc1f24c36523e17be4b5`.
+
+**Base observation.** On an isolated copy of that base (`git archive bc60ecb8c8402998b298dc1f24c36523e17be4b5 | tar -x -C <fresh temporary directory outside the repository>`), the same fixture bytes run as a pure-text detector. The same-detector affirmative controls pass (the existing receive/send rows, receive notes, op-route row, channel matrix exclusion row, stream note and D39 anchors are present), while the required new-material fields are `0` (the awaitability table has no `PinnedConn.sendAsync`/`sendAllAsync` rows, the send notes and sections are absent, the machine-spec send rows/status/S2 paragraph are absent, and README/AGENTS lack the MA17 index text). The scenario's own Then fails with exit 1, naming the first missing field, not a setup error; no cut is staged. After this change the same contract bytes run green on the tree.
+
+## Mock/fake shape for MA17
+
+No mock, fake, peer, executor or clock is used: MA17 is pure text over the nine named files. The only generated data is the `record:ma17` line produced by the fixture's own detector helpers; there is no Lean build, caller compilation, network, loopback peer, live clock, private queue state or external system.
+
+## Records for MA17
+
+```
+record:ma17|ctlIfaceRecvAsyncRow=<0|1>|...|done=1
+machine-await-contract|MA17|ok=1
+```
+
+The first line carries every expected key in fixed order with a `0` or `1` value; `ma17_detect` builds it, `load_ma17_record` validates its header, key order and field shape, and `ma17_assert` checks the named fields in the three ordered passes. The second line is printed only after every assertion holds.
+
+## Commands for MA17
+
+MA17 is pure text and needs no `lake build` setup; the nix dev shell still provides the repository shell:
+
+```bash
+nix develop -c bash tests/machine-await-contract.sh MA17
+```
+
+## Exit codes for MA17
+
+| status | meaning |
+| --- | --- |
+| 0 | every ordered-pass assertion and the structured record validation hold |
+| 1 | the scenario's own Then failed: a required affirmative control, new row/note/claim, S2 statement, README/AGENTS entry or retained anchor field was `0` |
+| 2 | setup failure: a required page is absent, the detector produced no record, or the record is missing, repeated, reordered or malformed |
+
+Exit 2 is never a check result: the run did not reach the assertion.
+
+## Limits for MA17
+
+- **Pure text, literal matching.** MA17 reads only the nine named pages and matches exact line rows or paragraph substrings with the fixture's literal helpers; it compiles nothing, runs no Lean runtime and does not verify the operations' runtime behavior (MA14–MA16 and the regression contracts do).
+- **Paragraph-scoped notes.** Note and status claims are matched within the paragraph beginning at the named heading/prefix (or its terminating blank line), and row claims within the named table row; an exact table row additionally requires the whole line.
+- **No line-number anchors.** The detector binds headings, rows and paragraph text, not source line numbers, so unrelated edits that move lines do not break it while changed wording does.
+- **No external system or live clock.** No network, socket, clock, language model, private state or file outside the repository is read.
+- **Retained D39 is read-only.** `docs/decisions.md` is read only for the existing D39 heading and last-entry sentence; the detector asserts that the register remains D0–D39 and does not modify or re-pin it.
