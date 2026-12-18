@@ -5925,6 +5925,70 @@ private def serveProgram (e : Executor cap) (hooks : Hooks) (l : Listener)
   | none, some closeError => throw closeError
   | none, none => pure ()
 
+/-- **The ordinary `serveShared` body launch with the single-owner direct branch.** Its first step on worker
+`0`'s pinned lane asks `Io.directViewPlan` to qualify the connection. On success it publishes the serving root
+route on the accepted connection through `Conn.setDelivery` (the direct view shares that route cell), then runs
+the handler against the direct view without `Conn.serveBody`'s close wrapper, with one first-wins terminal: a
+typed failure already reached the group through `groupReportShared`, and a raw throw before the terminal records
+the group failure and stops accepts; either then closes the connection through `Io.close` (a close refusal
+becomes the outcome), commits through `serveBodyCommit`, and settles the launch once. A throw after the terminal
+is rethrown unchanged. On `none` the launch delegates unchanged to `serveSharedBodyLaunched` and
+`serveSharedBody`, whose route publication and close lifetime stay as they were. -/
+private def serveSharedBodyDispatched (e : Executor cap) (session : Nat)
+    (cap : Sched.Executor.OwnerStop Task.Item) (id : Nat) (slot : ServeBodySlot)
+    (group : GroupListeners) (body : Conn → Shared (Except IO.Error Unit))
+    (c : Conn) : Task.Async (Except IO.Error Unit) :=
+  ⟨fun k ctx => do
+    let started ← Std.Mutex.new (false : Bool)
+    let claim : IO Bool :=
+      started.atomically do
+        if ← get then return false
+        set true
+        return true
+    let closeAndCommit (r : Except IO.Error Unit) : IO (Except IO.Error Unit) := do
+      let outcome : Except IO.Error Unit ←
+        try
+          Io.close c
+          pure r
+        catch closeError => pure (.error closeError)
+      serveBodyCommit e session cap ctx id slot outcome
+      pure outcome
+    let handleThrow : IO.Error → IO Unit := fun err => do
+      let first ← claim
+      if first then
+        group.recordTerminalError err
+        group.abortAccepts e none
+        let outcome ← closeAndCommit (.error err)
+        k outcome ctx
+      else
+        throw err
+    let plan := Io.directViewPlan c handleThrow
+    match ← plan.run with
+    | none =>
+        serveSharedBodyLaunched e session cap id slot
+          (serveSharedBody (fun c' => groupReportShared e group none (body c')) c) |>.step k ctx
+    | some direct =>
+        let publish : IO (Option IO.Error) := do
+          try
+            Conn.setDelivery c ctx.resumeShared ctx.resumeShared
+            pure none
+          catch err => pure (some err)
+        match ← publish with
+        | some err => handleThrow err
+        | none =>
+            let directBody : Task.Async (Except IO.Error Unit) :=
+              Shared.toAsync (groupReportShared e group none (body direct))
+            try
+              directBody.step (fun r _ctx' => do
+                let first ← claim
+                if first then
+                  let outcome ← closeAndCommit r
+                  k outcome ctx
+                else
+                  pure ()) ctx
+            catch err =>
+              handleThrow err⟩
+
 /-- The shared route's body launch on worker `0`'s pinned lane, exactly as `serveShared` has always launched
 it: a refused root cancels the settlement registration and reports the spawn refusal to the accept loop. -/
 private def serveSharedLaunch (e : Executor cap) (session : Nat)
@@ -5933,8 +5997,7 @@ private def serveSharedLaunch (e : Executor cap) (session : Nat)
     (c : Conn) : IO (Except IO.Error Unit) := do
   try
     let _ ← Spawn.spawnCallerLaneOn e (some session)
-      (serveSharedBodyLaunched e session cap id slot
-        (serveSharedBody (fun c' => groupReportShared e group none (body c')) c))
+      (serveSharedBodyDispatched e session cap id slot group body c)
     pure (.ok ())
   catch spawnError =>
     -- The root was refused, so no body will commit this registration: retire it here rather than leave a stop
