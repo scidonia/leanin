@@ -7,7 +7,9 @@ single-owner direct delivery usable on the ordinary `serveShared`/echo route and
 #232 S2 pinned-body-await measurement; A255 reduces remaining per-suspension Lean
 allocation/refcount/shared-marking cost; L256 reduces remaining lock/syscall and scheduler/executor
 hot-path cost. All preserve observable semantics, owner-lane/stop/close/no-loss contracts and the
-benchmark protocol; #232 S2 is not a separate parallel implementation item.
+benchmark protocol; R248 is pulled in after L256 as a bounded triage/fix item for the native-registration
+NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-runtime expectations first;
+#232 S2 is not a separate parallel implementation item.
 
 ```json
 {
@@ -104,6 +106,34 @@ benchmark protocol; #232 S2 is not a separate parallel implementation item.
         "callgrind pthread/uv lock counts and post-v0.25 CPU-time profile deltas with paired throughput limits; no timing threshold"
       ],
       "commit": "perf: reduce remaining echo lock and executor hot-path cost"
+    },
+    {
+      "id": "R248",
+      "title": "Native-registration gate triage and fix: NR8-timeout/NR9/NR13/NR24-NR26 on base 3be602b (#248)",
+      "outcome": "The native-registration failures on base 3be602b are triaged to an explicit fixture-versus-runtime disposition: legacy/ticketed raw-registry symbol expectations and unbound-context semantics are repaired either in the test/fixture contract or in runtime behavior, with base/fixed evidence; the six failing selectors NR8-timeout, NR9, NR13, NR24, NR25 and NR26 pass under the corrected contract without weakening any real owner/publication or stop-refusal assertion.",
+      "dependsOn": [
+        "L256"
+      ],
+      "ownedPaths": [
+        "tests/native-registration-contract.md",
+        "tests/native-registration-contract.sh",
+        "tests/native-registration-driver.c",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Runtime/Io.lean",
+        "c/netuv.c"
+      ],
+      "overlap": "advisory",
+      "order": 4,
+      "overlapNote": "Queued after L256 because it shares Runtime/Io, netuv and controls surfaces; no separate native-registration feature work.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "base 3be602b and fixed-tree observations for the six failing selectors, with an explicit legacy-ticketed/unbound-context expectation decision",
+        "focused native-registration contract scenarios pass after the repair; real owner/publication and stop-refusal assertions remain unchanged",
+        "no unrelated runtime behavior change; docs state the settled expectation where relevant"
+      ],
+      "commit": "fix: reconcile native-registration expectations and unbound-context behavior"
     }
   ]
 }
