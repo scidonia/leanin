@@ -1388,10 +1388,25 @@ run_ll4() {
     historyGood historyGoodAbstract historyWrongRecipient historyReorderedNonoverlap
     historyDuplicateCompletion historyMismatchedCompletion historyWrongCredit
     historyReversedFifo historyInventoryClose historySubmitAfterClose historyRefusalEffectful
-    historyRefusedSend historyRefusedSendAbstract
+    historyRefusedSend historyRefusedSendAbstract historyRefusedSendOpen
+    historyFifoHeadSkipped historyRefusedSendBacking historyDuplicateTerminalAcrossForms
+    historyCompletionFutureTransfer historyCompletionDoubleConsume historyCloseCompletedResult
+    historyAgreeingTerminalForms historyAgreeingTerminalFormsAbstract
+    historyRefusedCloseThenSubmit historyRefusedCloseThenSubmitAbstract
+    historySubmitAfterCloseRefused historySubmitAfterCloseRefusedAbstract
+    historyFreeDelivery historyWrongAllocator historyRefusedTakeEmpty
+    historyRefusedTakeEmptyAbstract
     historyProjectionMismatch historyPendingCommit historyPendingCommitReordered
-    historyPendingCommitAbstract DomainProjection HistoryProjections
-    HistoryEffect ObligationOp CallSignature
+    historyPendingCommitAbstract historyPendingCommitBadEffect
+    historyPendingCommitSendReturned historyReturnedCommitAt2
+    DomainProjection HistoryProjections completionProjection acceptedCallTuples
+    HistoryEffect HistoryEffect.freeAllowed HistoryEffect.actorMatches
+    ObligationOp CallSignature CallResult.closed
+    HistoryState HistoryState.queueOf HistoryState.appendQueue HistoryState.setQueue
+    TimedEntry TimedEntry.le sortTimed concreteEntriesUpTo abstractEntriesUpTo
+    entryEffects entryTransfers TransferBackedAt transferOccurrences
+    TransferConsumptionUnique historyRefusalJustified
+    concreteCommittedConsistentOK concreteCallIdsOK
     historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
     historyEffectEvidencePolicyExpected
     composedInitial TeardownQuiescent SlotCreditBound BackingCredit teardownBegin teardownFinish
@@ -1610,6 +1625,22 @@ run_ll4() {
     history_submit_after_close_rejected history_submit_requires_open
     history_refusal_effectful_rejected
     history_refusal_transition_witness
+    history_take_requires_fifo_head history_fifo_take_skipping_head_rejected
+    history_take_requires_committed_bound_credit history_refused_send_not_backing_rejected
+    history_terminal_forms_agree history_duplicate_terminal_across_forms_rejected
+    history_agreeing_terminal_forms_witness
+    history_completion_transfers_prior_and_unique
+    history_completion_transfer_future_rejected history_completion_double_consume_rejected
+    history_close_requires_closed_result history_close_completed_result_rejected
+    history_refused_close_no_cutoff_witness history_submit_after_close_refused_witness
+    history_free_effect_restricted history_free_delivery_refused
+    history_wrong_allocator_rejected history_prefix_sorted_event_time
+    history_committed_effect_swap_rejected history_returned_commit_visible_at_commit
+    history_accepted_storage_permutation history_transfer_storage_order_irrelevant
+    history_refusal_state_justified history_refused_send_open_rejected
+    history_refused_take_without_send_witness
+    history_projection_replay_excludes_refused_sends
+    history_projection_retains_completions_and_io_lifecycle
     history_projection_disagreement_rejected history_pending_commit_witness
     history_storage_order_irrelevant history_accepted_projects_domains
     history_effect_evidence_witness
@@ -2522,7 +2553,59 @@ example :
         result := .accepted, effects := [.lockScope (OwnerId.mk 1)], transfers := [] }
       historyInitial historyInitial := by
   exact HistoryStep.effect (s := historyInitial) (e := .lockScope (OwnerId.mk 1))
-    rfl rfl rfl rfl
+    rfl rfl rfl rfl (by decide) (by decide)
+example := @history_take_requires_fifo_head
+example := @history_take_requires_committed_bound_credit
+example : ∀ abs, ¬ HistoryAccepted historyFifoHeadSkipped abs :=
+  history_fifo_take_skipping_head_rejected
+example : ∀ abs, ¬ HistoryAccepted historyRefusedSendBacking abs :=
+  history_refused_send_not_backing_rejected
+example := @history_terminal_forms_agree
+example : ∀ abs, ¬ HistoryAccepted historyDuplicateTerminalAcrossForms abs :=
+  history_duplicate_terminal_across_forms_rejected
+example := @history_agreeing_terminal_forms_witness
+example := @history_completion_transfers_prior_and_unique
+example : ∀ abs, ¬ HistoryAccepted historyCompletionFutureTransfer abs :=
+  history_completion_transfer_future_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionDoubleConsume abs :=
+  history_completion_double_consume_rejected
+example := @history_close_requires_closed_result
+example : ∀ abs, ¬ HistoryAccepted historyCloseCompletedResult abs :=
+  history_close_completed_result_rejected
+example := @history_refused_close_no_cutoff_witness
+example := @history_submit_after_close_refused_witness
+example := @history_free_effect_restricted
+example : ∀ abs, ¬ HistoryAccepted historyFreeDelivery abs :=
+  history_free_delivery_refused
+example : ∀ abs, ¬ HistoryAccepted historyWrongAllocator abs :=
+  history_wrong_allocator_rejected
+example := @history_prefix_sorted_event_time
+example : ∀ abs, ¬ HistoryAccepted historyPendingCommitBadEffect abs :=
+  history_committed_effect_swap_rejected
+example := @history_returned_commit_visible_at_commit
+example := @history_accepted_storage_permutation
+example := @history_transfer_storage_order_irrelevant
+example := @history_refusal_state_justified
+example : ∀ abs, ¬ HistoryAccepted historyRefusedSendOpen abs :=
+  history_refused_send_open_rejected
+example := @history_refused_take_without_send_witness
+example := @history_projection_replay_excludes_refused_sends
+example := @history_projection_retains_completions_and_io_lifecycle
+example :
+    (callProjection .objectOwnership
+      (ConcreteCall.signature
+        { id := CallId.mk 0,
+          op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1,
+          result := .refused .closed })).ownership = [] := by decide
+example :
+    (callProjection .ioCapabilitySeam
+      (ConcreteCall.signature
+        { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1),
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] })).ioLifecycle =
+      [(CallId.mk 0, RequestId.mk 1, .submitted (RequestId.mk 1),
+        [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)])] := by decide
 example := @history_effect_evidence_witness
 example : ∃ abs, HistoryAccepted historyEffectEvidence abs :=
   history_effect_evidence_witness.1
@@ -2570,7 +2653,14 @@ def rcNewEvidenceRecord : String :=
     IoRequestKind.streamConnect.acceptsTerminal .connectCompleted 4 &&
     !(IoRequestKind.streamRead.acceptsTerminal (.writeCompleted 1 999) 4) &&
     !(IoRequestKind.streamRead.acceptsTerminal (.failed .wouldBlock) 4)
-  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}"
+  let fifoRejected := concreteHistoryOK historyFifoHeadSkipped == false
+  let refusedBackingRejected := concreteHistoryOK historyRefusedSendBacking == false
+  let closeResultRejected := concreteHistoryOK historyCloseCompletedResult == false
+  let badEffectRejected := concreteHistoryOK historyPendingCommitBadEffect == false
+  let refusedCloseOpen := concreteHistoryOK historyRefusedCloseThenSubmit == true
+  let submitAfterCloseRefused := concreteHistoryOK historySubmitAfterCloseRefused == true
+  let refusedTakeEmpty := concreteHistoryOK historyRefusedTakeEmpty == true
+  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyFifoRejected={fifoRejected}|historyRefusedBackingRejected={refusedBackingRejected}|historyCloseResultRejected={closeResultRejected}|historyBadEffectRejected={badEffectRejected}|historyRefusedCloseOpen={refusedCloseOpen}|historySubmitAfterCloseRefused={submitAfterCloseRefused}|historyRefusedTakeEmpty={refusedTakeEmpty}"
 
 #eval IO.println rcTrustedBaseRecord
 #eval IO.println rcNewEvidenceRecord
@@ -2957,8 +3047,15 @@ LEAN
   assert_field "$new_evidence_rec" channelSliceOps 15
   assert_field "$new_evidence_rec" terminalShapes true
   assert_field "$new_evidence_rec" obligationsOpen true
+  assert_field "$new_evidence_rec" historyFifoRejected true
+  assert_field "$new_evidence_rec" historyRefusedBackingRejected true
+  assert_field "$new_evidence_rec" historyCloseResultRejected true
+  assert_field "$new_evidence_rec" historyBadEffectRejected true
+  assert_field "$new_evidence_rec" historyRefusedCloseOpen true
+  assert_field "$new_evidence_rec" historySubmitAfterCloseRefused true
+  assert_field "$new_evidence_rec" historyRefusedTakeEmpty true
   printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=9|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|done=1\n'
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|done=1\n'
   printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
 
@@ -3056,7 +3153,14 @@ LEAN
   assert_field "$new_evidence_rec" channelSliceOps 15
   assert_field "$new_evidence_rec" terminalShapes true
   assert_field "$new_evidence_rec" obligationsOpen true
-  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|done=1\n'
+  assert_field "$new_evidence_rec" historyFifoRejected true
+  assert_field "$new_evidence_rec" historyRefusedBackingRejected true
+  assert_field "$new_evidence_rec" historyCloseResultRejected true
+  assert_field "$new_evidence_rec" historyBadEffectRejected true
+  assert_field "$new_evidence_rec" historyRefusedCloseOpen true
+  assert_field "$new_evidence_rec" historySubmitAfterCloseRefused true
+  assert_field "$new_evidence_rec" historyRefusedTakeEmpty true
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|done=1\n'
 
   # Axiom audit over every required theorem/witness.
   local theorem axioms_file bad_file audit_rc killed=0
