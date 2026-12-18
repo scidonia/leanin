@@ -4536,32 +4536,44 @@ EOF
   md7_para "$spec" '**Direct single-owner connections and VM no-scope runners add no compiler form.**' \
     "$md7dir/spec.txt"
   for phrase in \
-    'adding no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
+    '`Runtime.serveSingleOwner` remains the opt-in single-owner serving entry' \
+    'serving a listener on a caller-owned carrier loop with an `IO` body over `Conn` and `CompletionOf IO.Error Unit`' \
+    'ordinary `Runtime.serveShared` also selects direct delivery automatically on the qualified single-owner shape with no separate entry point' \
+    'accepted connection on a carrier-owned context `ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop the calling thread'"'"'s current loop and not stopping' \
+    'Both use the existing `Conn` and `Op.Interface` (`Op.leanIn`) surfaces' \
+    'and add no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
     'a compiled machine runs over the direct-view connection with the same lowering as over `serveShared`' \
     '`recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw` called from the loop owner thread complete inline through an owner-only direct slot table' \
-    'default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'serving root'"'"'s delivery route is published internally on the direct view (sharing the accepted connection'"'"'s route cell) so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep the existing routing' \
+    'The default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
     'overlapping reads on one connection are unsupported' \
     '`Conn.setDelivery` is refused on a direct view' \
     '`VMOf.runK none` takes the no-scope fast path (raw leaves, no per-leaf delivery-vs-cancellation mutex guard or withdrawable wrapper) while `scope = some` retains the guarded path' \
     '`VM.runAsync` resumes a private pure-body normalization (including `VM.attempt (pure v)`) inline with no cell and uses a private lock-free single-shot cell for other machines' \
     'keeping public `RawCell`, `runToCell`, `runAsyncScoped` and the scoped path guarded' \
     'These are runtime cost and eligibility shapes, not compiler classifier forms' \
-    'local H1-shaped fixture measurements are recorded in `docs/PERFORMANCE.md` §17 and H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
+    'local single-owner fixture and H1-shaped fixture measurements are recorded in `docs/PERFORMANCE.md` §17' \
+    'ordinary `serveShared` direct-delivery measurements are recorded in §18' \
+    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
     md7_require_text "design 12 direct/VM passage" "$md7dir/spec.txt" "$phrase"
   done
 
   md7_para "$compiled" '**Direct single-owner serving.**' "$md7dir/compiled-serve.txt"
   for phrase in \
-    '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
-    'direct-view `Conn` whose raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw`' \
-    'complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
-    '`closeRaw` stays synchronous and unchanged' \
-    'Default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
-    'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view' \
+    '`Runtime.serveSingleOwner` remains the opt-in single-owner serving entry beside `Runtime.serveShared`' \
+    'ordinary `Runtime.serveShared` also selects direct delivery automatically on the qualified single-owner shape with no separate entry point' \
+    'when a connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread'"'"'s current loop and is not stopping, both entry points hand the body a direct-view `Conn`' \
+    'the raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called from the loop owner thread complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`closeRaw` stays synchronous and unchanged, and `recvStallRaw` deadlines use the loop'"'"'s wheel' \
+    'The serving root'"'"'s delivery route is published internally on the direct view (sharing the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep the existing routing' \
+    'Default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view with the existing text' \
     '`Op.Interface`/`Op.leanIn` lower as before over the direct-view `Conn`' \
     'The compiler'"'"'s classifier recognizes no new form or name for this route' \
     'per-connection accept/body-slot/owner-stop accounting remains on the general path' \
-    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143) with the local fixture measurements in `docs/PERFORMANCE.md` §17'; do
+    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)' \
+    'local single-owner fixture measurements are recorded in `docs/PERFORMANCE.md` §17' \
+    'ordinary `serveShared` direct-delivery measurements are recorded in §18'; do
     md7_require_text "design 07 direct-serving passage" "$md7dir/compiled-serve.txt" "$phrase"
   done
 

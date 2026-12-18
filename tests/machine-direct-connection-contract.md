@@ -572,11 +572,23 @@ anchored paragraphs, sections, tables and code blocks instead of searching conca
   scoped path, pure-body `runAsync` inline normalization including `VM.attempt (pure v)`, the
   private lock-free single-shot cell with `Std.Mutex` absent, inline/cross-carrier once-only resume,
   and unchanged public `RawCell`/`runToCell`/`runAsyncScoped`/scoped semantics.
-- `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` each state that direct
-  single-owner connections and VM no-scope/pure-body/lock-free `runAsync` paths add no compiler
-  form, awaitability row, generated declaration or rewrite; they preserve `Conn`/`Op.Interface`/
-  `Op.leanIn` lowering, the direct/fallback/refusal limits, guarded scoped path and separate H1 codec
-  cost. `docs/design/05-cancellation.md` states the scoped (`scope = some`) delivery-vs-cancellation
+- `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` state that ordinary
+  `Runtime.serveShared` selects direct delivery automatically on the qualified single-owner shape
+  with no separate entry point, alongside the retained opt-in `Runtime.serveSingleOwner` entry and
+  its caller-owned-loop `IO` body shape; both state internal publication of the serving root's
+  delivery route on the direct view (sharing the accepted connection's route cell) for awaited
+  `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations, the owner-thread direct
+  raw leaves, the exact fallback list (default context, non-qualifying `serveShared` shapes,
+  group/pinned connections, cross-thread calls, occupied same-direction slots,
+  withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads), unsupported
+  overlapping reads, refusal of `Conn.setDelivery` on a direct view, unchanged
+  `Conn`/`Op.Interface`/`Op.leanIn` lowering, and that direct single-owner connections and VM
+  no-scope/pure-body/lock-free `runAsync` paths add no compiler form, awaitability row, generated
+  declaration or rewrite while preserving the guarded scoped path and separate H1 codec cost; both
+  carry the `docs/PERFORMANCE.md` §17 and §18 measurement references, and
+  `docs/design/07-compiled-machines.md` additionally pins unchanged `closeRaw` and wheel-swept
+  `recvStallRaw` deadlines and the general-path per-connection accounting. `docs/design/05-cancellation.md` states the
+  scoped (`scope = some`) delivery-vs-cancellation
   guard/scope-wait path and that the no-scope/single-owner path bypasses per-leaf guards while
   retaining the guarded general path, with these two anchored paragraphs and no other line on that
   page carrying `single-owner`/`no-scope` wording.
