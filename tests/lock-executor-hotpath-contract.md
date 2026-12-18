@@ -9,7 +9,7 @@ task/channel and default-context driver surfaces at the `controls` boundary:
 * stop/close/admission refusal, typed channel close settlement and post-stop admitted item drain (`LH3`);
 * default-context driver lease owner reentrancy and foreign driver serialization (`LH4`).
 
-The `EVIDENCE` selector additionally pins the committed §18 measurement record, campaign sidecar and
+The `EVIDENCE` selector additionally pins the committed §19 measurement record, campaign sidecar and
 parameterized harness against the documented evidence claims and the historical §1–§17 boundary; it reads
 repository files directly and adds no controls mode. The `SCOPE` selector pins the protected file hashes,
 the unchanged submission-wake count, absence of the removed default-driver hooks, and—when `.git` metadata
@@ -46,7 +46,7 @@ The shell builds `controls` once with its own build watchdog, runs `PARSER` (and
 self-test) before the selected case, then invokes `lake exe controls --lock-hotpath <case>` under
 `LEANIN_LOCK_HOTPATH_WATCHDOG` (default 300 seconds). `LEANIN_LOCK_HOTPATH_BUILD_WATCHDOG` (default 1800 seconds)
 bounds the single build. `EVIDENCE` neither builds nor runs `controls`: it checks the committed measurement
-record, campaign sidecar, harness script and `docs/PERFORMANCE.md` §18 directly. `all` runs `PARSER` and
+record, campaign sidecar, harness script and `docs/PERFORMANCE.md` §19 directly. `all` runs `PARSER` and
 `LH1`–`LH4` only. `SCOPE` also neither builds nor runs `controls`: it hashes and greps source files and, when
 `.git` metadata is present at the repository root, queries git against the base commit; without that metadata
 it runs the file and symbol checks only.
@@ -321,9 +321,9 @@ lets the foreign drive complete, and `errors=none`.
 **Why.** Exercises the owner-thread driver lease re-entrant acquire/release and the foreign serialization
 fallback without introducing any timing claim.
 
-## EVIDENCE — committed measurement record and §18 evidence pin
+## EVIDENCE — committed measurement record and §19 evidence pin
 
-**Actor.** A reader of `docs/PERFORMANCE.md` §18 and the committed `bench/results/` evidence, verifying that the
+**Actor.** A reader of `docs/PERFORMANCE.md` §19 and the committed `bench/results/` evidence, verifying that the
 measured base/final records, harness commands and documented claims agree and that historical sections §1–§17
 are unchanged.
 
@@ -333,7 +333,7 @@ repository files, with no git, build, controls executable, network or live clock
 `bench/results/lock-hotpath-harness-14a0ea4.sh` and `docs/PERFORMANCE.md`.
 
 **Given.** The two measurement records, the parameterized harness and `docs/PERFORMANCE.md` with its historical
-§1–§17 and §18 `## 18. ... (measured on 14a0ea4)` section are present in the repository at the invoked root.
+§1–§17, the D254 §18 section, and the §19 `## 19. ... (measured on 14a0ea4)` section are present in the repository at the invoked root.
 
 **When.** The `EVIDENCE` selector runs its content checks over those files without building or executing
 `controls`.
@@ -344,9 +344,9 @@ repository files, with no git, build, controls executable, network or live clock
   shebang, has at least one substantive command line, carries the parameterized `valgrind`/`callgrind`, `perf`,
   `paired`, `wake` and `echo-client` commands, and names none of the uncommitted scratch runners
   (`profile-callgrind.sh`, `profile-perf.sh`, `run-paired.sh`, `run-wake-sanity.sh`, `run-wake3.sh`). Those five
-  runner names are also absent from the raw record, the sidecar and `docs/PERFORMANCE.md` §18. Every absence scan
+  runner names are also absent from the raw record, the sidecar and `docs/PERFORMANCE.md` §19. Every absence scan
   runs a same-run positive control through the same fixed-string `grep` detector first: `valgrind` is found in the
-  harness, the harness path is found in the raw record, sidecar and §18, and `guanyin`/device text is found by the
+  harness, the harness path is found in the raw record, sidecar and §19, and `guanyin`/device text is found by the
   case-insensitive extended-`grep` pattern engine before the sidecar vocabulary pattern is run.
 * **Raw measurement record.** `bench/results/lock-hotpath-14a0ea4.txt` binds `# base=c4373a601aeeeda8db413209c01520cfdc202e79`
   and `# head=14a0ea4db97f4f99762118013ded8914520e82e8` in its header, contains the callgrind (§1), CPU-time
@@ -362,36 +362,36 @@ repository files, with no git, build, controls executable, network or live clock
   computing each group's median and min–max range. Raw §4.1 `wake` lines yield each worker/side min–max range;
   raw §4.2 base/head lines yield the 16-sample recorded upper-middle (9th sorted) value, min–max range and
   >130 ms count.
-* **`docs/PERFORMANCE.md` §18.** The `## 18.` heading names `measured on 14a0ea4`; the section binds the full
+* **`docs/PERFORMANCE.md` §19.** The `## 19.` heading names `measured on 14a0ea4`; the section binds the full
   base id `c4373a601aeeeda8db413209c01520cfdc202e79` to the reference tree and the full final id
   `14a0ea4db97f4f99762118013ded8914520e82e8` to the measured final tree; it references
   `bench/results/lock-hotpath-14a0ea4.txt`, `bench/results/campaign-lock-hotpath-14a0ea4.md` and
-  `bench/results/lock-hotpath-harness-14a0ea4.sh` (the harness in §18.7 and the committed-file list). It records
+  `bench/results/lock-hotpath-harness-14a0ea4.sh` (the harness in §19.7 and the committed-file list). It records
   `no throughput claim` wording and a negated timing-threshold statement, records ICF attribution for
   `OwnerToken_mint`/`ProcessWaits` folded generic bodies, labels the paired-throughput cycle column
   `head/base RPS multipliers per paired cycle`, and its submission-wake statement orders `push_submit` before
   `uv_async_send` with the per-shape pairs (`1,002/1,002`, `1,016/1,016`, `2,003/2,003`, `6,006/6,006`,
-  `6,048/6,048`, `2,024/2,024`). The §18.2 table cells (total Ir, pthread lock calls, uv lock calls) and prose
+  `6,048/6,048`, `2,024/2,024`). The §19.2 table cells (total Ir, pthread lock calls, uv lock calls) and prose
   (`std_mutex_lock` calls for all four shapes; pthread inclusive Ir pairs for the three shapes stated) are
-  checked against the parsed raw §1.2 values. The §18.3 table contains the raw-derived
+  checked against the parsed raw §1.2 values. The §19.3 table contains the raw-derived
   `1,693,670 + 47,160 → 907,334 + 8,580` relation and the raw-derived base total `1,740,830` and final total
   `915,914`; `916,004` is asserted absent after the same fixed-string detector finds the computed total
-  present. §18.5 table rows contain exactly the six raw `headOverBase` values, computed median and computed
+  present. §19.5 table rows contain exactly the six raw `headOverBase` values, computed median and computed
   range for each paired group; wake ranges and the 16-rep recorded upper-middle medians, ranges and >130 ms
-  counts are checked against raw §4. §18.4 (`### 18.4 CPU-time profile delta`) is present and its table rows
+  counts are checked against raw §4. §19.4 (`### 19.4 CPU-time profile delta`) is present and its table rows
   bind the raw §2.2 report sample counts (`674`/`581` and `2309`/`2624`, formatted `674`/`581` and
   `2,309`/`2,624`) and raw §2.1 metadata rps (`142395.3`/`117146.8` and `93452.4`/`80456.9`, formatted with
   commas) to docs and sidecar; the workers-1 top self-time row is derived from raw §2.2
   (`__syscall_cancel_arch_end` 21.96%→24.96%, `syscall` 9.50%→11.53%, `mi_free` 6.38%→2.75%,
   `pthread_mutex_lock` 2.67%→2.24%, `uv__io_poll` 1.48%→2.24%), the workers-2 row keeps its raw §2
-  selected-rows reference, and the no-profile-threshold wording remains. §18.7 contains the literal setup lines `scratch=<scratch>`,
+  selected-rows reference, and the no-profile-threshold wording remains. §19.7 contains the literal setup lines `scratch=<scratch>`,
   `repo_root="$(pwd)"`, `mkdir -p "$scratch/base-src" "$scratch/cg" "$scratch/perf"`, the base-`c4373a6`
   archive extraction, base/head `nix develop -c lake build defuncEcho controls` builds with copies to
   `$scratch/base-defuncEcho` and `$scratch/head-defuncEcho`,
   `rustc -O "$repo_root/bench/echo-client.rs" -o "$scratch/echo-client"`, `perf_bin=...`, and the literal
   `"$scratch/base-defuncEcho"`, `"$scratch/head-defuncEcho"`, `"$scratch/echo-client"`, `"$scratch/cg/`,
   `"$scratch/perf"` and `"$perf_bin"` command paths. The historical §1–§17 prefix is unchanged: its SHA-256
-  digest before `## 18.` matches, and its last two nonblank lines before `## 18.` are the
+  digest before the D254 `## 18.` section matches, and its last two nonblank lines before `## 18.` are the
   `vm-head-scoped.annotate.txt` marker and the closing fence.
 * **Campaign sidecar.** `bench/results/campaign-lock-hotpath-14a0ea4.md` binds the full base and final ids to
   its `Base commit` and `Measured final commit` lines, carries `Provenance`, `Commands and method`,
@@ -409,13 +409,14 @@ repository files, with no git, build, controls executable, network or live clock
   case-insensitive extended-`grep` engine finds `guanyin`/device text.
 * **Status.** `0` all assertions hold; `1` a relation or content assertion fails (missing expected literal or
   pattern, forbidden literal or vocabulary, altered digest, number, label or wake-count relation); `2` setup is
-  missing or malformed (required file missing, unreadable or empty, malformed harness, absent §18/§18.5/§18.7 or
+  missing or malformed (required file missing, unreadable or empty, malformed harness, absent §19/§19.5/§19.7 or
   sidecar section, or absent, repeated or malformed raw per-shape symbol rows).
 
 **Base observation and `new surface` classification.** At `c4373a6` (isolated archive extraction, no `.git`),
 the evidence boundary is absent under any name:
 
-1. **Absence evidence (role: absence).** `grep -n '^## 18\.' docs/PERFORMANCE.md` finds zero lines while
+1. **Absence evidence (role: absence).** `grep -n '^## 19\.' docs/PERFORMANCE.md` finds zero lines and
+   `grep -n '^## 18\.' docs/PERFORMANCE.md` finds zero lines while
    `grep -n '^## 17\.' docs/PERFORMANCE.md` finds one line; `bench/results/lock-hotpath-14a0ea4.txt`,
    `bench/results/campaign-lock-hotpath-14a0ea4.md` and `bench/results/lock-hotpath-harness-14a0ea4.sh` are
    absent; `tests/lock-executor-hotpath-contract.md` and `tests/lock-executor-hotpath-contract.sh` (and their
@@ -433,15 +434,16 @@ the evidence boundary is absent under any name:
 **Mock shape.** None. The check reads only repository files; it reaches no network service, model, clock or
 external system and runs no build or controls executable.
 
-**Limit.** `EVIDENCE` checks the literal setup/invocation text in §18.7 and the harness content; it does not
+**Limit.** `EVIDENCE` checks the literal setup/invocation text in §19.7 and the harness content; it does not
 execute the base/head builds, callgrind, perf, paired-throughput or wake-sanity commands (they need a full
 toolchain and measurement host), so reproducibility is pinned by literal setup/command text and committed
 harness content rather than a re-run.
 
 ## SCOPE — changed-path and protected-surface pin (C12)
 
-**Actor.** A reader verifying that L256 changed only the allowed paths, left the protected source surfaces at
-their pinned base hashes, kept every submission wake unchanged, and removed the default-driver hook surface.
+**Actor.** A reader verifying that L256 (including its integration with merged `release/0.26.0`) changed only
+the allowed paths, left the protected source surfaces at their pinned hashes, kept every submission wake
+unchanged, and removed the default-driver hook surface.
 
 **Boundary.** `nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE` over the repository tree;
 with `.git` metadata it also runs git against base `c4373a601aeeeda8db413209c01520cfdc202e79`; without `.git`
@@ -460,16 +462,18 @@ working tree/index and untracked nonignored files.
 * **Invariant mapping.** `D254` direct-delivery: `direct` line sets in `c/netuv.c` and `LeanIn/Runtime/Io.lean`,
   `direct_entry_t` in `c/netuv.c`, `npCtxDirectPoll` in `LeanIn/Runtime/Io.lean`, and `setDelivery` in
   `LeanIn/Runtime/Io.lean` (absent in `c/netuv.c`), plus full-function block hashes for all direct-route
-  helper declarations and their caller/dispatch/completion blocks. `A255` codegen/allocation: the protected base hashes of
-  `LeanIn/Async.lean`, `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining protected
-  library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
+  helper declarations and their caller/dispatch/completion blocks. `A255` codegen/allocation: the protected
+  hashes of `LeanIn/Async.lean` (the merged release/0.26.0 A255 value; the other nine protected files are at
+  their `c4373a6` base hashes), `LeanIn/Task/Basic.lean`, `LeanIn/Exe/DefuncEcho.lean` (and the remaining
+  protected library/core files). Submission wakes: `uv_async_send` line set in `c/netuv.c`, zero occurrences in
   `LeanIn/Runtime/Io.lean`, and complete function-block hashes for `push_submit` and `np_uv_ctx_writev_t` in
   `c/netuv.c` so a conditional wrap inside either wake site cannot pass on a count alone.
 * **Token line-set invariants.** Sorted (`LC_ALL=C sort`) matching-line SHA-256 and exact line counts:
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
   - `c/netuv.c` `direct`: 236 lines, `4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f`;
-    `LeanIn/Runtime/Io.lean` `direct`: 211 lines, `002a32df4a06f620b61189ace2287a68c3c8365590ec0fbaae0a5df2aa99a5a4`.
+    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `899c2d0a5e84c5dc0c28baa4375d8e9e265dff999fd4d16b2dbd8254fb2b369f`
+    (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `ead220e6dfa91c59ab2276d99aa2087bab946c8af9d1b15e66823695bcbaeebf`; `c/netuv.c` `setDelivery`: 0 lines.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
@@ -515,13 +519,15 @@ working tree/index and untracked nonignored files.
     unchanged; its pinned hash is the final full block. Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
-* **Protected file hashes.** The SHA-256 digest of each file equals its pinned base digest:
+* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (nine equal the
+  `c4373a6` base digest; `LeanIn/Async.lean` is pinned at the merged `release/0.26.0` A255 digest
+  `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`, and L256 does not modify it):
   `LeanIn/Runtime/Basic.lean` `e4094528461b63c48cf6494831a3a95f02378c51fd33a0b6c618e74c16a8db28`;
   `LeanIn/Task/Sync.lean` `bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
   `LeanIn/Runtime/Driver.lean` `b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc`;
-  `LeanIn/Async.lean` `b56ea2721ee7215dc75a3172b833f585b54b35708e068d6641c0cd62f70798ca`;
+  `LeanIn/Async.lean` `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
   `c/pinned_cell.c` `3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f`;
@@ -536,11 +542,19 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 11 paths: `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`,
-  `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
-  `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
-  `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
-  `bench/results/lock-hotpath-harness-14a0ea4.sh`. Any path outside it fails the Then (`exit 1`).
+  exactly these 27 paths (the original 11 L256 paths, the exact 16 additional paths from merged
+  `release/0.26.0` and the authorized integration set): `LeanIn/Exe/Controls.lean`,
+  `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`,
+  `docs/PERFORMANCE.md`, `tests/lock-executor-hotpath-contract.md`,
+  `tests/lock-executor-hotpath-contract.sh`, `bench/results/campaign-lock-hotpath-14a0ea4.md`,
+  `bench/results/lock-hotpath-14a0ea4.txt`, `bench/results/lock-hotpath-harness-14a0ea4.sh`,
+  `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`, `ROADMAP.md`, `docs/async-guide.md`,
+  `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md`, `docs/interface.md`,
+  `docs/design/02-sharing.md`, `tests/direct-machine-fast-path-contract.md`,
+  `tests/direct-machine-fast-path-contract.sh`, `tests/dogfood-census-contract.md`,
+  `tests/dogfood-census-contract.sh`, `tests/echo-allocation-contract.md`,
+  `tests/echo-allocation-contract.sh`, `tests/machine-direct-connection-contract.md`,
+  `tests/machine-direct-connection-contract.sh`. Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

@@ -223,7 +223,7 @@ exit 1, final watchdog exit 124). See raw record §5.
 - `bench/results/campaign-lock-hotpath-14a0ea4.md` — this sidecar.
 - `bench/results/lock-hotpath-harness-14a0ea4.sh` — parameterized measurement harness
   (`callgrind`, `perf`, `paired`, `wake` subcommands) for the recorded commands.
-- `docs/PERFORMANCE.md` §18 — narrative record, tables, decision, residual and limits.
+- `docs/PERFORMANCE.md` §19 — narrative record, tables, decision, residual and limits.
 - `tests/lock-executor-hotpath-contract.md` / `.sh`, `LeanIn/Test/Control.lean` (`--lock-hotpath`
   LH1–LH4) and `LeanIn/Exe/Controls.lean` — pinned focused contract.
 - External scratch (not committed): raw `.cg`, `.cg.1`, perf `.data` and server logs for the

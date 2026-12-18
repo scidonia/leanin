@@ -1,6 +1,6 @@
 # 02 — Sharing
 
-The executor schedules at two scales: a pool for each worker, and one shared inject ([Executor:379–395](../../LeanIn/Sched/Executor.lean#L379-L395)). This chapter follows the ordinary path between a worker's pool and the shared list, then the `Shared` computation type, which is a different use of the word “shared.” The owner-only pinned lane — [04 — Pinning](04-pinning.md)'s subject — is a third path; `takeFor` may alternate it with the ordinary one, but its mechanics are not repeated here ([Executor:745–750](../../LeanIn/Sched/Executor.lean#L745-L750)).
+The executor schedules at two scales: a pool for each worker, and one shared inject ([Executor:451–494](../../LeanIn/Sched/Executor.lean#L451-L494)). This chapter follows the ordinary path between a worker's pool and the shared list, then the `Shared` computation type, which is a different use of the word “shared.” The owner-only pinned lane — [04 — Pinning](04-pinning.md)'s subject — is a third path; `takeFor` may alternate it with the ordinary one, but its mechanics are not repeated here ([Executor:1492–1526](../../LeanIn/Sched/Executor.lean#L1492-L1526)).
 
 ## The worker's pool
 
@@ -10,15 +10,15 @@ When the ring is full, it does not grow and nothing is dropped: the *older* half
 
 The LIFO slot is served while its allowance lasts. When the allowance is spent with the slot occupied, the slot is cleared for the shared inject before the ring is consulted ([Pool:136–171](../../LeanIn/Sched/Pool.lean#L136-L171)).
 
-The ordinary take runs that pool decision. If it finds no item, it tries one steal from the next worker's ring only when another worker exists, then pops the shared inject ([Executor:711–743](../../LeanIn/Sched/Executor.lean#L711-L743)). The steal takes one item from the victim's ring and never the LIFO slot ([Executor:695–709](../../LeanIn/Sched/Executor.lean#L695-L709), [Pool:90–93](../../LeanIn/Sched/Pool.lean#L90-L93)).
+The ordinary take runs that pool decision. If it finds no item, it tries one steal from the next worker's ring only when another worker exists, then pops the shared inject ([Executor:1472–1490](../../LeanIn/Sched/Executor.lean#L1472-L1490)). The steal takes one item from the victim's ring and never the LIFO slot ([Executor:1427–1446](../../LeanIn/Sched/Executor.lean#L1427-L1446), [Pool:90–93](../../LeanIn/Sched/Pool.lean#L90-L93)).
 
-When nothing is found, the worker parks only after re-checking its own queue, pinned lane, shared list, local-ready word (set by a foreign maker's push into its own queue) and stopping flag ([Executor:1310–1337](../../LeanIn/Sched/Executor.lean#L1310-L1337)). The operational contracts for queue order, the allowance and the scheduling obligations are in [`docs/interface.md:25–69`](../interface.md#L25-L69), [`docs/interface.md:111–126`](../interface.md#L111-L126), and [`docs/interface.md:160–168`](../interface.md#L160-L168).
+When nothing is found, the worker parks only after re-checking its own queue, pinned lane, shared list, local-ready word (set by a foreign maker's push into its own queue) and stopping flag ([Executor:1528–1599](../../LeanIn/Sched/Executor.lean#L1528-L1599)). The operational contracts for queue order, the allowance and the scheduling obligations are in [`docs/interface.md:25–69`](../interface.md#L25-L69), [`docs/interface.md:111–126`](../interface.md#L111-L126), and [`docs/interface.md:160–168`](../interface.md#L160-L168).
 
 ## The shared inject
 
-The inject is one cell holding the shared items and the idle bookkeeping, under one lock; the lock order is pool before inject ([Executor:19–36](../../LeanIn/Sched/Executor.lean#L19-L36)).
+The inject is one cell holding the shared items and the idle bookkeeping, under one lock; the lock order is pool before inject ([Executor:46–55](../../LeanIn/Sched/Executor.lean#L46-L55)).
 
-`Executor.pushItems` appends a batch and unparks one parked worker; `pushInjectRaw` pushes one item; `popInject` takes the front ([Executor:500–522](../../LeanIn/Sched/Executor.lean#L500-L522)). `Runtime.sharedPush` is the shared route as a push function: it pushes into the inject and also wakes the I/O loop's park ([Runtime/Basic:66–81](../../LeanIn/Runtime/Basic.lean#L66-L81)). A root normally enters the shared list because no worker owns it; `runFresh` and `run`'s fresh branch are the exception, firing the root on the calling thread ([Runtime/Basic:33–42](../../LeanIn/Runtime/Basic.lean#L33-L42)).
+`Executor.pushItems` appends a batch and unparks one parked worker ([Executor:716–724](../../LeanIn/Sched/Executor.lean#L716-L724)); `pushInjectRaw` pushes one item; `popInject` takes the front ([Executor:815–835](../../LeanIn/Sched/Executor.lean#L815-L835)). `Runtime.sharedPush` is the shared route as a push function: it pushes into the inject and also wakes the I/O loop's park ([Runtime/Basic:66–81](../../LeanIn/Runtime/Basic.lean#L66-L81)). A root normally enters the shared list because no worker owns it; `runFresh` and `run`'s fresh branch are the exception, firing the root on the calling thread ([Runtime/Basic:33–42](../../LeanIn/Runtime/Basic.lean#L33-L42)).
 
 ## Two different shareds
 

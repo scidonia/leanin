@@ -17,11 +17,12 @@
 # `lake exe controls --lock-hotpath <case>` under an external watchdog. Each live record must print exactly one
 # line after the controls baseline header, in the exact field order below, and satisfy the case's relations.
 #
-# `EVIDENCE` reads the committed bench/results records, docs/PERFORMANCE.md §18 and the parameterized harness
+# `EVIDENCE` reads the committed bench/results records, docs/PERFORMANCE.md §19 and the parameterized harness
 # instead of building or running `controls`; it checks the documented measurement/evidence claims and historical
 # §1-§17 boundary without git or a live clock. `SCOPE` pins the protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit; without `.git` metadata it runs the file and symbol checks only.
+# path allowlist against the base commit (the exact union of L256's paths, merged release/0.26.0 paths, and the
+# authorized integration paths); without `.git` metadata it runs the file and symbol checks only.
 #
 # Exit status: 0 the scenario's Then and all same-run controls hold (for EVIDENCE, every evidence assertion holds);
 # 1 the selected scenario's Then fails on its record fields, relations or evidence content; 2 setup before the
@@ -847,7 +848,7 @@ run_scope_pin() {
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
-    "b56ea2721ee7215dc75a3172b833f585b54b35708e068d6641c0cd62f70798ca"
+    "8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f"
@@ -912,8 +913,8 @@ run_scope_pin() {
     "1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8" "submission wake uv_async_send"
   scope_expect_lineset "$scope_netuv" "direct" 236 \
     "4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f" "D254 direct token"
-  scope_expect_lineset "$scope_io" "direct" 211 \
-    "002a32df4a06f620b61189ace2287a68c3c8365590ec0fbaae0a5df2aa99a5a4" "D254 direct token"
+  scope_expect_lineset "$scope_io" "direct" 212 \
+    "899c2d0a5e84c5dc0c28baa4375d8e9e265dff999fd4d16b2dbd8254fb2b369f" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "ead220e6dfa91c59ab2276d99aa2087bab946c8af9d1b15e66823695bcbaeebf" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
@@ -1076,6 +1077,23 @@ IODIRECTCALLERS
     scope_allow[bench/results/campaign-lock-hotpath-14a0ea4.md]=1
     scope_allow[bench/results/lock-hotpath-14a0ea4.txt]=1
     scope_allow[bench/results/lock-hotpath-harness-14a0ea4.sh]=1
+    # Integration with merged release/0.26.0 (D254/A255) and the newly authorized integration paths.
+    scope_allow[LeanIn/Async.lean]=1
+    scope_allow[LeanIn/Runtime/Net.lean]=1
+    scope_allow[ROADMAP.md]=1
+    scope_allow[docs/async-guide.md]=1
+    scope_allow[docs/design/07-compiled-machines.md]=1
+    scope_allow[docs/design/12-machine-spec.md]=1
+    scope_allow[docs/interface.md]=1
+    scope_allow[docs/design/02-sharing.md]=1
+    scope_allow[tests/direct-machine-fast-path-contract.md]=1
+    scope_allow[tests/direct-machine-fast-path-contract.sh]=1
+    scope_allow[tests/dogfood-census-contract.md]=1
+    scope_allow[tests/dogfood-census-contract.sh]=1
+    scope_allow[tests/echo-allocation-contract.md]=1
+    scope_allow[tests/echo-allocation-contract.sh]=1
+    scope_allow[tests/machine-direct-connection-contract.md]=1
+    scope_allow[tests/machine-direct-connection-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
@@ -1094,8 +1112,8 @@ IODIRECTCALLERS
 run_evidence_pin() {
   local raw_text sidecar_text harness_text
   local first_line workflow_regex wake_counts_regex token
-  local n18 prefix_digest heading18 flat18 section18 section18_5 section18_7
-  local section18_2 section18_3 section18_4 section18_4_flat
+  local n18 n19 prefix_digest heading19 flat19 section19 section19_5 section19_7
+  local section19_2 section19_3 section19_4 section19_4_flat
   local docs_tp_header sidecar_tp_header base_line final_line
   local sidecar_flat sidecar_cmds sidecar_index docs_committed_list
   local raw_s1 raw_s2 raw_s3 raw_s4 raw_section12 raw_s42
@@ -1145,7 +1163,7 @@ run_evidence_pin() {
     setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: no §18 heading"
   fi
   if ! awk '/^## 18\./{exit} NF{last2=last1; last1=$0} END{exit !(last1 == "```" && last2 == "/tmp/f246-measure/vm-head-scoped.annotate.txt")}' "$evidence_docs"; then
-    assertion_failed "docs §§1-17 boundary: the last two nonblank lines before §18 are not the vm-head-scoped annotate marker and closing fence"
+    assertion_failed "docs §§1-17 boundary: the last two nonblank lines before §18 (D254) are not the vm-head-scoped annotate marker and closing fence"
   fi
   if ! command -v sha256sum >/dev/null 2>&1; then
     setup_error "EVIDENCE: sha256sum is required for the docs §§1-17 prefix digest"
@@ -1156,33 +1174,40 @@ run_evidence_pin() {
       "expected=$evidence_docs_prefix_sha256" "observed=$prefix_digest"
   fi
 
-  section18="$(awk '/^## 18\./{p=1; print; next} /^## [0-9]+\./{if(p) exit} p' "$evidence_docs")"
-  if [ -z "$section18" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18 region is empty"
+  n19="$(grep -n '^## 19\.' "$evidence_docs" | head -n 1 | cut -d: -f1 || true)"
+  if [ -z "$n19" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: no §19 heading"
   fi
-  heading18="$(printf '%s\n' "$section18" | head -n 1)"
-  flat18="$(printf '%s\n' "$section18" | tr '\n' ' ' | tr -s ' ')"
-  section18_5="$(awk '/^### 18\.5 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section18")"
-  if [ -z "$section18_5" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18.5 heading absent"
+  if [ "$n19" -le "$n18" ]; then
+    assertion_failed "docs section order: §19 must follow the D254 §19 section" "n18=$n18" "n19=$n19"
   fi
-  section18_7="$(awk '/^### 18\.7 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section18")"
-  if [ -z "$section18_7" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18.7 heading absent"
+  section19="$(awk '/^## 19\./{p=1; print; next} /^## /{if(p) exit} p' "$evidence_docs")"
+  if [ -z "$section19" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19 region is empty"
   fi
-  section18_2="$(awk '/^### 18\.2 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section18")"
-  if [ -z "$section18_2" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18.2 heading absent"
+  heading19="$(printf '%s\n' "$section19" | head -n 1)"
+  flat19="$(printf '%s\n' "$section19" | tr '\n' ' ' | tr -s ' ')"
+  section19_5="$(awk '/^### 19\.5 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section19")"
+  if [ -z "$section19_5" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19.5 heading absent"
   fi
-  section18_3="$(awk '/^### 18\.3 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section18")"
-  if [ -z "$section18_3" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18.3 heading absent"
+  section19_7="$(awk '/^### 19\.7 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section19")"
+  if [ -z "$section19_7" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19.7 heading absent"
   fi
-  section18_4="$(awk '/^### 18\.4 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section18")"
-  if [ -z "$section18_4" ]; then
-    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §18.4 heading absent"
+  section19_2="$(awk '/^### 19\.2 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section19")"
+  if [ -z "$section19_2" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19.2 heading absent"
   fi
-  section18_4_flat="$(printf '%s\n' "$section18_4" | tr '\n' ' ' | tr -s ' ')"
+  section19_3="$(awk '/^### 19\.3 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section19")"
+  if [ -z "$section19_3" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19.3 heading absent"
+  fi
+  section19_4="$(awk '/^### 19\.4 /{p=1; print; next} /^###? /{if(p) exit} p' <<< "$section19")"
+  if [ -z "$section19_4" ]; then
+    setup_error "EVIDENCE: malformed docs/PERFORMANCE.md: §19.4 heading absent"
+  fi
+  section19_4_flat="$(printf '%s\n' "$section19_4" | tr '\n' ' ' | tr -s ' ')"
   for setup_line in \
     'scratch=<scratch>' \
     'repo_root="$(pwd)"' \
@@ -1194,44 +1219,44 @@ run_evidence_pin() {
     'cp "$repo_root/.lake/build/bin/defuncEcho" "$scratch/head-defuncEcho"' \
     'rustc -O "$repo_root/bench/echo-client.rs" -o "$scratch/echo-client"' \
     'perf_bin="$(nix build nixpkgs#linuxPackages.perf --no-link --print-out-paths)/bin/perf"'; do
-    evidence_expect_literal "docs §18.7 setup" "$section18_7" "$setup_line"
+    evidence_expect_literal "docs §19.7 setup" "$section19_7" "$setup_line"
   done
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$scratch/base-defuncEcho"' 1
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$scratch/head-defuncEcho"' 1
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$scratch/echo-client"' 1
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$scratch/cg/' 1
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$scratch/perf"' 1
-  evidence_expect_min_matching_lines "docs §18.7" "$section18_7" '"$perf_bin"' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$scratch/base-defuncEcho"' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$scratch/head-defuncEcho"' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$scratch/echo-client"' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$scratch/cg/' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$scratch/perf"' 1
+  evidence_expect_min_matching_lines "docs §19.7" "$section19_7" '"$perf_bin"' 1
 
-  evidence_expect_regex "docs §18 heading" "$heading18" '^## 18\..*measured on .{0,3}14a0ea4'
-  evidence_expect_literal "docs §18" "$section18" "$evidence_base_full"
-  evidence_expect_literal "docs §18" "$section18" "$evidence_final_full"
-  evidence_expect_regex "docs §18 provenance" "$flat18" "reference tree is base commit .{0,10}${evidence_base_full}"
-  evidence_expect_regex "docs §18 provenance" "$flat18" "final tree is .{0,10}${evidence_final_full}"
-  evidence_expect_literal "docs §18" "$section18" "$evidence_raw"
-  evidence_expect_literal "docs §18" "$section18" "$evidence_sidecar"
-  evidence_expect_min_matching_lines "docs §18" "$section18" "$evidence_harness" 2
-  evidence_expect_literal "docs §18.7" "$section18_7" "$evidence_harness"
-  docs_committed_list="$(awk 'f{print} /committed with this section/{f=1}' <<< "$section18")"
-  evidence_expect_literal "docs §18 committed-file list" "$docs_committed_list" "$evidence_raw"
-  evidence_expect_literal "docs §18 committed-file list" "$docs_committed_list" "$evidence_sidecar"
-  evidence_expect_literal "docs §18 committed-file list" "$docs_committed_list" "$evidence_harness"
+  evidence_expect_regex "docs §19 heading" "$heading19" '^## 19\..*measured on .{0,3}14a0ea4'
+  evidence_expect_literal "docs §19" "$section19" "$evidence_base_full"
+  evidence_expect_literal "docs §19" "$section19" "$evidence_final_full"
+  evidence_expect_regex "docs §19 provenance" "$flat19" "reference tree is base commit .{0,10}${evidence_base_full}"
+  evidence_expect_regex "docs §19 provenance" "$flat19" "final tree is .{0,10}${evidence_final_full}"
+  evidence_expect_literal "docs §19" "$section19" "$evidence_raw"
+  evidence_expect_literal "docs §19" "$section19" "$evidence_sidecar"
+  evidence_expect_min_matching_lines "docs §19" "$section19" "$evidence_harness" 2
+  evidence_expect_literal "docs §19.7" "$section19_7" "$evidence_harness"
+  docs_committed_list="$(awk 'f{print} /committed with this section/{f=1}' <<< "$section19")"
+  evidence_expect_literal "docs §19 committed-file list" "$docs_committed_list" "$evidence_raw"
+  evidence_expect_literal "docs §19 committed-file list" "$docs_committed_list" "$evidence_sidecar"
+  evidence_expect_literal "docs §19 committed-file list" "$docs_committed_list" "$evidence_harness"
   for script in "${scratch_scripts[@]}"; do
-    evidence_expect_absent_with_control "docs §18" "$section18" "$evidence_harness" "$script"
+    evidence_expect_absent_with_control "docs §19" "$section19" "$evidence_harness" "$script"
   done
-  evidence_expect_literal "docs §18" "$section18" "OwnerToken_mint"
-  evidence_expect_literal "docs §18" "$section18" "ProcessWaits"
-  evidence_expect_literal "docs §18" "$section18" "ICF"
-  evidence_expect_regex_i "docs §18" "$section18" 'folded generic'
-  evidence_expect_regex_i "docs §18" "$section18" 'no[[:space:]]+throughput[[:space:]]+claim'
-  evidence_expect_regex_i "docs §18" "$section18" 'no[^.]*timing[[:space:]]+threshold|timing[[:space:]]+threshold[[:space:]]+is[[:space:]]+not[[:space:]]+asserted'
-  docs_tp_header="$(grep -E '^\|[[:space:]]*invocation[[:space:]]*\|[[:space:]]*cycles[[:space:]]*\|' <<< "$section18_5" | head -n 1 || true)"
+  evidence_expect_literal "docs §19" "$section19" "OwnerToken_mint"
+  evidence_expect_literal "docs §19" "$section19" "ProcessWaits"
+  evidence_expect_literal "docs §19" "$section19" "ICF"
+  evidence_expect_regex_i "docs §19" "$section19" 'folded generic'
+  evidence_expect_regex_i "docs §19" "$section19" 'no[[:space:]]+throughput[[:space:]]+claim'
+  evidence_expect_regex_i "docs §19" "$section19" 'no[^.]*timing[[:space:]]+threshold|timing[[:space:]]+threshold[[:space:]]+is[[:space:]]+not[[:space:]]+asserted'
+  docs_tp_header="$(grep -E '^\|[[:space:]]*invocation[[:space:]]*\|[[:space:]]*cycles[[:space:]]*\|' <<< "$section19_5" | head -n 1 || true)"
   if [ -z "$docs_tp_header" ]; then
-    assertion_failed "docs §18.5 paired-throughput header row is absent"
+    assertion_failed "docs §19.5 paired-throughput header row is absent"
   fi
-  evidence_expect_literal "docs §18.5 paired-throughput header" "$docs_tp_header" "head/base RPS multipliers per paired cycle"
+  evidence_expect_literal "docs §19.5 paired-throughput header" "$docs_tp_header" "head/base RPS multipliers per paired cycle"
   wake_counts_regex='push_submit.{1,40}1,002/1,002.{1,80}1,016/1,016.{1,40}uv_async_send.{1,40}2,003/2,003.{1,40}6,006/6,006.{1,40}6,048/6,048.{1,40}2,024/2,024'
-  evidence_expect_regex "docs §18 submission wake counts" "$flat18" "$wake_counts_regex"
+  evidence_expect_regex "docs §19 submission wake counts" "$flat19" "$wake_counts_regex"
 
   sidecar_flat="$(printf '%s\n' "$sidecar_text" | tr '\n' ' ' | tr -s ' ')"
   evidence_expect_regex "campaign sidecar" "$sidecar_text" '^## Provenance'
@@ -1332,14 +1357,14 @@ SHAPES
     b_uir_fmt="$(evidence_commas "$b_uir")"; h_uir_fmt="$(evidence_commas "$h_uir")"
     b_ucalls_fmt="$(evidence_commas "$b_ucalls")"; h_ucalls_fmt="$(evidence_commas "$h_ucalls")"
     b_scalls_fmt="$(evidence_commas "$b_scalls")"; h_scalls_fmt="$(evidence_commas "$h_scalls")"
-    evidence_require_row "docs §18.2" "$section18_2" "$docs_label"
-    evidence_expect_literal "docs §18.2 row $shape total Ir" "$EVIDENCE_ROW" "| ${b_total_fmt} | ${h_total_fmt} ("
-    evidence_expect_literal "docs §18.2 row $shape pthread call count" "$EVIDENCE_ROW" "| ${b_pcalls_fmt} | ${h_pcalls_fmt} ("
-    evidence_expect_literal "docs §18.2 row $shape uv call count" "$EVIDENCE_ROW" "| ${b_ucalls_fmt} | ${h_ucalls_fmt} ("
-    evidence_expect_literal "docs §18.2 std_mutex_lock calls $shape" "$section18_2" "${b_scalls_fmt} → ${h_scalls_fmt}"
+    evidence_require_row "docs §19.2" "$section19_2" "$docs_label"
+    evidence_expect_literal "docs §19.2 row $shape total Ir" "$EVIDENCE_ROW" "| ${b_total_fmt} | ${h_total_fmt} ("
+    evidence_expect_literal "docs §19.2 row $shape pthread call count" "$EVIDENCE_ROW" "| ${b_pcalls_fmt} | ${h_pcalls_fmt} ("
+    evidence_expect_literal "docs §19.2 row $shape uv call count" "$EVIDENCE_ROW" "| ${b_ucalls_fmt} | ${h_ucalls_fmt} ("
+    evidence_expect_literal "docs §19.2 std_mutex_lock calls $shape" "$section19_2" "${b_scalls_fmt} → ${h_scalls_fmt}"
     case "$shape" in
       async1w1 | async1w2 | async8w2)
-        evidence_expect_literal "docs §18.2 pthread inclusive Ir $shape" "$section18_2" "${b_pir_fmt} → ${h_pir_fmt}"
+        evidence_expect_literal "docs §19.2 pthread inclusive Ir $shape" "$section19_2" "${b_pir_fmt} → ${h_pir_fmt}"
         ;;
     esac
     evidence_require_row "campaign sidecar Callgrind" "$sidecar_text" "$sidecar_label"
@@ -1366,19 +1391,19 @@ CGSHAPES
   final_ctx_total=$((h_ctx_acq + h_ctx_admit))
   base_ctx_total_fmt="$(evidence_commas "$base_ctx_total")"
   final_ctx_total_fmt="$(evidence_commas "$final_ctx_total")"
-  evidence_expect_literal "docs §18.3 ctx base-to-final relation" "$section18_3" \
+  evidence_expect_literal "docs §19.3 ctx base-to-final relation" "$section19_3" \
     "$(evidence_commas "$b_ctx_acq") + $(evidence_commas "$b_ctx_admit") → $(evidence_commas "$h_ctx_acq") + $(evidence_commas "$h_ctx_admit")"
-  evidence_expect_literal "docs §18.3 base ctx total" "$section18_3" "$base_ctx_total_fmt"
-  evidence_expect_literal "docs §18.3 computed final ctx total" "$section18_3" "$final_ctx_total_fmt"
-  evidence_expect_literal "docs §18 computed ctx total positive control" "$section18" "$final_ctx_total_fmt"
-  evidence_expect_absent "docs §18" "$section18" "916,004"
+  evidence_expect_literal "docs §19.3 base ctx total" "$section19_3" "$base_ctx_total_fmt"
+  evidence_expect_literal "docs §19.3 computed final ctx total" "$section19_3" "$final_ctx_total_fmt"
+  evidence_expect_literal "docs §19 computed ctx total positive control" "$section19" "$final_ctx_total_fmt"
+  evidence_expect_absent "docs §19" "$section19" "916,004"
 
   # Paired-throughput rows bound to raw paircycle headOverBase sequences and computed median/range.
   while IFS='|' read -r workers rounds docs_tp_label sidecar_tp_label; do
     [ -n "$workers" ] || continue
     evidence_pair_metrics "$workers" "$rounds"
-    evidence_require_row "docs §18.5 paired throughput" "$section18_5" "$docs_tp_label"
-    evidence_expect_literal "docs §18.5 row workers=$workers rounds=$rounds" "$EVIDENCE_ROW" \
+    evidence_require_row "docs §19.5 paired throughput" "$section19_5" "$docs_tp_label"
+    evidence_expect_literal "docs §19.5 row workers=$workers rounds=$rounds" "$EVIDENCE_ROW" \
       "| 6 | ${EVIDENCE_PAIR_RATIOS} | ${EVIDENCE_PAIR_MEDIAN} | ${EVIDENCE_PAIR_RANGE} |"
     evidence_require_row "campaign sidecar paired throughput" "$sidecar_text" "$sidecar_tp_label"
     evidence_expect_literal "campaign sidecar paired-throughput row workers=$workers rounds=$rounds" "$EVIDENCE_ROW" \
@@ -1403,7 +1428,7 @@ PAIREDROWS
     stats="$(printf '%s\n' "${wvals[@]}" | LC_ALL=C sort -n | LC_ALL=C awk '{a[NR]=$1} END {printf "%d %d", a[1], a[NR]}')"
     read -r min max <<< "$stats"
     docs_wake_range="$(evidence_commas "$min")–$(evidence_commas "$max") µs"
-    evidence_expect_literal "docs §18.5 wake range workers=$workers side=$side" "$section18_5" "$docs_wake_range"
+    evidence_expect_literal "docs §19.5 wake range workers=$workers side=$side" "$section19_5" "$docs_wake_range"
     evidence_expect_literal "campaign sidecar wake range workers=$workers side=$side" "$sidecar_text" "$docs_wake_range"
   done <<'WAKEROWS'
 1 base
@@ -1431,16 +1456,16 @@ WAKEROWS
     read -r min max gt130 upper_mid <<< "$stats"
     word="$(evidence_number_word "$gt130")"
     docs_wake_range="$(evidence_commas "$min")–$(evidence_commas "$max") µs"
-    evidence_expect_literal "docs §18.5 16-rep $side median" "$section18_5" "$(evidence_commas "$upper_mid") µs"
+    evidence_expect_literal "docs §19.5 16-rep $side median" "$section19_5" "$(evidence_commas "$upper_mid") µs"
     evidence_expect_literal "campaign sidecar 16-rep $side median" "$sidecar_text" "$(evidence_commas "$upper_mid") µs"
-    evidence_expect_literal "docs §18.5 16-rep $side range" "$section18_5" "$docs_wake_range"
+    evidence_expect_literal "docs §19.5 16-rep $side range" "$section19_5" "$docs_wake_range"
     evidence_expect_literal "campaign sidecar 16-rep $side range" "$sidecar_text" "$docs_wake_range"
-    evidence_expect_literal "docs §18.5 16-rep $side >130 ms count" "$section18_5" "${word} >130 ms samples"
+    evidence_expect_literal "docs §19.5 16-rep $side >130 ms count" "$section19_5" "${word} >130 ms samples"
     evidence_expect_literal "campaign sidecar 16-rep $side >130 ms count" "$sidecar_text" "${word} >130 ms samples"
   done
 
-  # §18.4 CPU-time profile delta bound to raw §2.1 metadata and §2.2 reports.
-  evidence_expect_regex "docs §18.4 heading" "$section18_4" '^### 18\.4 CPU-time profile delta'
+  # §19.4 CPU-time profile delta bound to raw §2.1 metadata and §2.2 reports.
+  evidence_expect_regex "docs §19.4 heading" "$section19_4" '^### 19\.4 CPU-time profile delta'
   while IFS='|' read -r base_perf_label head_perf_label docs_perf_label; do
     [ -n "$base_perf_label" ] || continue
     evidence_raw_perf_block "$raw_s2" "$base_perf_label"; b_block="$EVIDENCE_BLOCK"
@@ -1453,8 +1478,8 @@ WAKEROWS
     h_samples_fmt="$(evidence_commas "$h_samples")"
     b_rps_fmt="$(evidence_commas_decimal "$b_rps")"
     h_rps_fmt="$(evidence_commas_decimal "$h_rps")"
-    evidence_require_row "docs §18.4" "$section18_4" "$docs_perf_label"
-    evidence_expect_literal "docs §18.4 row $docs_perf_label samples/rps" "$EVIDENCE_ROW" \
+    evidence_require_row "docs §19.4" "$section19_4" "$docs_perf_label"
+    evidence_expect_literal "docs §19.4 row $docs_perf_label samples/rps" "$EVIDENCE_ROW" \
       "| ${b_samples_fmt} / ${b_rps_fmt} | ${h_samples_fmt} / ${h_rps_fmt} |"
     evidence_expect_literal "campaign sidecar $docs_perf_label base samples" "$sidecar_text" "${b_samples_fmt} samples"
     evidence_expect_literal "campaign sidecar $docs_perf_label head samples" "$sidecar_text" "${h_samples_fmt} samples"
@@ -1491,12 +1516,12 @@ pthread_mutex_lock
 uv__io_poll
 PERFSYMS
   sidecar_perf_chain="${sidecar_base_chain} to ${sidecar_head_chain}"
-  evidence_require_row "docs §18.4" "$section18_4" "8c × 40,000 × 1024 B, workers 1"
-  evidence_expect_literal "docs §18.4 workers-1 top self-time rows" "$EVIDENCE_ROW" "$perf_chain"
+  evidence_require_row "docs §19.4" "$section19_4" "8c × 40,000 × 1024 B, workers 1"
+  evidence_expect_literal "docs §19.4 workers-1 top self-time rows" "$EVIDENCE_ROW" "$perf_chain"
   evidence_expect_literal "campaign sidecar workers-1 top self-time rows" "$sidecar_flat" "$sidecar_perf_chain"
-  evidence_expect_literal "docs §18.4 workers-2 raw §2 reference" "$section18_4" \
+  evidence_expect_literal "docs §19.4 workers-2 raw §2 reference" "$section19_4" \
     'selected rows and top-12 extracts in `lock-hotpath-14a0ea4.txt` §2'
-  evidence_expect_regex_i "docs §18.4" "$section18_4_flat" 'no profile threshold or paired speedup is claimed'
+  evidence_expect_regex_i "docs §19.4" "$section19_4_flat" 'no profile threshold or paired speedup is claimed'
 
   printf 'EVIDENCE: Then holds — evidence pin checked %s, %s, %s and %s\n' \
     "$evidence_raw" "$evidence_sidecar" "$evidence_harness" "$evidence_docs"
