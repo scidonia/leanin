@@ -43,6 +43,46 @@ remain out of this line until a concrete need or prerequisite lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "O249 adds public awaitability rows and a worker-observation contract; authorize CIG4/DM6 doc-pin updates and documentation index entries",
+      "changes": [
+        {
+          "item": "O249",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "tests/worker-observation-contract.md",
+            "tests/worker-observation-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md"
+          ],
+          "to": [
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Async.lean",
+            "LeanIn/Async/Machine.lean",
+            "tests/worker-observation-contract.md",
+            "tests/worker-observation-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/12-machine-spec.md",
+            "docs/design/07-compiled-machines.md",
+            "AGENTS.md",
+            "README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.25",
@@ -116,10 +156,16 @@ remain out of this line until a concrete need or prerequisite lands.
         "LeanIn/Async/Machine.lean",
         "tests/worker-observation-contract.md",
         "tests/worker-observation-contract.sh",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/12-machine-spec.md",
-        "docs/design/07-compiled-machines.md"
+        "docs/design/07-compiled-machines.md",
+        "AGENTS.md",
+        "README.md"
       ],
       "overlap": "serialize",
       "order": 3,
