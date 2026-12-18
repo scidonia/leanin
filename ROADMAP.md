@@ -352,6 +352,37 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "no unrelated runtime behavior change; docs state the settled expectation where relevant"
       ],
       "commit": "fix: reconcile native-registration expectations and unbound-context behavior"
+    },
+    {
+      "id": "P259",
+      "title": "Public pinned caller-owned serve entry for PinnedConn bodies (#259)",
+      "outcome": "A public caller-owned serve entry accepts a listener on a caller-owned CarrierLoop with count?/announce/stop-safe drain and launches each accepted connection's supplied PinnedConn -> Pinned Unit body on the accepting worker's owner lane with pinned delivery installed, without blocking the accept loop on the body handle; typed refusals for non-owner/unregistered/stopped lanes and a matching executable contract/control; existing public APIs and serveShared/servePinned/servePinnedJoin/serveSingleOwner contracts remain unchanged.",
+      "dependsOn": [
+        "L256"
+      ],
+      "ownedPaths": [
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Exe/Controls.lean",
+        "LeanIn/Test/Control.lean",
+        "tests/pinned-caller-owned-serve-contract.md",
+        "tests/pinned-caller-owned-serve-contract.sh",
+        "docs/interface.md",
+        "docs/async-guide.md",
+        "docs/design/07-compiled-machines.md",
+        "docs/design/12-machine-spec.md"
+      ],
+      "overlap": "advisory",
+      "order": 5,
+      "overlapNote": "Queued after L256; shares Runtime/Basic and controls with L256/R248 and is integrated by the conductor. Existing serveShared/servePinned/servePinnedJoin/serveSingleOwner behavior is not replaced.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused contract proves caller-owned accept/count/announce/stop-safe drain, non-blocking per-accepted PinnedConn body launch on the accepting owner lane with pinned delivery, typed lane/registration/liveness refusals, and no accept-loop blocking",
+        "existing pinned/caller-owned/serve/owner-lane/stop/no-loss contracts stay green",
+        "docs update interface/async-guide/design pages with the exact public entry, non-awaiting launch, refusal and drain contract; awaitability/pin updates only as mechanically required"
+      ],
+      "commit": "runtime: add pinned caller-owned serve entry for PinnedConn bodies"
     }
   ]
 }
