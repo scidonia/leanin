@@ -1266,16 +1266,36 @@ obligation is over an `Implementation`, its admissible shared observations and a
 relation: `Implementation.admits : SharedObservation → Prop`, where `SharedObservation` carries a
 common `ConcreteHistory`, an optional `ReadHistory`, an optional list of `ChannelOp`s and a shared
 `DomainIdentity`; `ImplementationRefines impl` requires every admissible observation to admit an
-abstract execution for the common history (`∃ abs, HistoryAccepted obs.common abs`), to satisfy
-the applicable read replay (`ReadHistoryAccepted r` when `obs.read = some r`) and channel replay
-(`ChannelSliceAccepted ops` when `obs.channel = some ops`), and to satisfy
-`SharedIdentityMatches obs` (`implementation_refines_applicable_domains`). `SharedIdentityMatches`
-relates `DomainIdentity.requestIds` and `creditOwners` carried by common and read calls and
-`DomainIdentity.notices`/`waiterGenerations` carried by channel operations (`DomainIdentity`,
-`channelSliceIdentities`); the eight obligations remain parameterized by the same
-`ImplementationRefines` relation (`obligationSpecs_share_history_relation`), and H9b full ordered
-`DomainReplay` for shared waiter generations, notice IDs and prefix `HistoryState` snapshots
-remains deferred and unclaimed. A
+abstract execution for the common history (`∃ abs, HistoryAccepted obs.common abs`) and to satisfy
+`SharedDomainsAgree obs` (`implementation_refines_applicable_domains`). Required views are derived
+from accepted common activity: `commonRequiresRead` demands a read view when the common history has
+accepted submit/complete calls or completion events, and `commonRequiresChannel` demands a channel
+view when it has accepted send/take calls or a successful close. A present read view must satisfy
+`ReadHistoryAccepted r` and `ReadCommonAgreement obs.common r` (an order-insensitive bijection of
+submit occurrences matching call ID, `RequestId`, credit, holder, actor and visible/commit/return
+times, with full `RequestKey` event binding checked separately by the read-side
+`readFullKeyBindingOK`, expected common completions at read buffer release, and pending
+credit/holder agreement at every cut); a present channel view must satisfy
+`ChannelObservationAccepted ops` and `ChannelCommonAgreement obs.common ops` (projected
+send/close/take occurrences matched to common accepted occurrences by payload, credit and exact
+attribution args, with takes matched by consumer owner route, full bijection and terminality for
+terminal traces and ordered injection for ongoing traces). The channel acceptance
+split is explicit: `ChannelTracePrefix ops` accepts an ongoing/open prefix whose trace state is
+non-closed, `ChannelObservationAccepted ops` accepts that non-closed trace or a closed/drained
+terminal trace via `ChannelSliceAccepted ops`, and a closed-but-not-drained terminal trace
+(including the no-take closing-drain trace) is rejected by both branches. `SharedIdentityMatches`
+remains the metadata-summary check only — it concatenates the common and read `requestIds` and
+`creditOwners` and requires `DomainIdentity.notices`/`waiterGenerations` to match
+`channelSliceIdentities` of the channel operations (`DomainIdentity`) — and is not event
+agreement: removing a required view and recomputing the summary cannot pass
+`commonRequiresRead`/`commonRequiresChannel`, and supplying a bad view with a recomputed summary
+cannot pass `ReadCommonAgreement`/`ChannelCommonAgreement`. The eight obligations remain
+parameterized by the same `ImplementationRefines` relation
+(`obligationSpecs_share_history_relation`), and H9b full ordered `DomainReplay` for shared waiter
+generations, notice IDs and prefix `HistoryState` snapshots remains deferred and unclaimed. The
+four-conjunct `implementation_relation_falsifiable` witnesses one read-refining implementation,
+one channel-refining implementation, a singleton observation that admits no `ImplementationRefines`
+for any recomputed `DomainIdentity`, and the rejected `historyWrongRecipient` common history. A
 `ConcreteHistory` records keyed `ConcreteCall` entries (invocation id, obligation op, actor,
 recipient, arguments, invocation time, optional `committedAt` with committed effects and transfers,
 return time, result, effects and identity transfers) plus separate `ConcreteCompletion` events.
@@ -1455,8 +1475,10 @@ the common ordered call/completion replay at commit/return boundaries is now pre
 (`HistoryCompletionStep`, `AbstractEvent`, `AbstractReplay`, `canonicalAbstractEvents`); H9b full
 ordered `DomainReplay` remains not implemented for shared waiter generations, notice IDs and
 prefix `HistoryState` snapshots and remains an explicit residual, while the shared-observation
-`Implementation` gate enforces applicable `ReadHistoryAccepted` and `ChannelSliceAccepted`
-replays and `SharedIdentityMatches` on the same observation
+`Implementation` gate (extended by issue #258) enforces required read/channel views derived from
+common activity, the applicable `ReadHistoryAccepted`/`ReadCommonAgreement` and
+`ChannelObservationAccepted`/`ChannelCommonAgreement` relations on the same observation, and
+`SharedIdentityMatches` as the metadata-summary check only
 (`implementation_refines_applicable_domains`). The smallest proof slice over the existing three
 calls and one completion proves both count directions of the amended credit-binding invariant
 (`HistoryState.creditBindingInvariant`, with `HistoryState.creditedLiveRequestKeys`,
@@ -1641,7 +1663,11 @@ bind linearization and close cutoff exactly
   `history_closed_take_empty_refusal_witness` and replay `historyClosedTakeEmptyRefusalAbstract`),
   and the
 invocation-order FIFO/backing profile restriction is explicit while `HistoryMatches.nonoverlap`
-preserves the real-time ordering of nonoverlapping calls. `HistoryAccepted` remains H9a/non-cancellable; H9b full ordered
+preserves the real-time ordering of nonoverlapping calls. That concrete invocation-order profile
+restriction is distinct from both `HistoryMatches.nonoverlap` real-time ordering and the deferred
+general overlapping/blocking `DomainReplay` (H9b), which remains unimplemented for shared waiter
+generations, notice IDs and prefix `HistoryState` snapshots. `HistoryAccepted` remains
+H9a/non-cancellable; H9b full ordered
 `DomainReplay` remains open. Ownership requires positive payload references while a residual live
 credit exists (`ComposedInv.residual_credit_payload_refs_positive`,
 `composed_last_payload_release_with_residual_credit_refused`,
@@ -1690,7 +1716,9 @@ early-commit/late-return and its pending committed prefix are accepted
 (`history_early_commit_late_return_accepted`, `history_early_commit_pending_prefix_accepted`);
 `concretePendingRecordOK` rejects pending uncommitted/unreturned common outcome records
 (`history_pending_uncommitted_close_rejected`, `history_pending_uncommitted_submit_rejected`)
-while the read profile keeps its pending invocation-only prefix. Ordinary FIFO receive is not
+while the read profile keeps its pending invocation-only prefix; `historyEarlyCommitPendingPrefix`
+withholds the submit return at 5 while retaining a later take in a longer history, and a literal
+time cut before return 5 also omits that later take. Ordinary FIFO receive is not
 selective: a `.wouldBlock` take refusal requires `s.queueOf rcv = []`
 (`history_refused_take_behind_head_rejected`), preserving empty-take and buffered closed-refusal
 controls. `CapabilityLaw.listenerBind_agrees` requires an admitted ordinary bind to exclude
@@ -1720,11 +1748,15 @@ credit/owner/key per request entry — and its preservation across transitions, 
 `history_accepted_prefix_credit_binding`), the five-state prefix witness
 `history_completion_fixture_prefix_states`, and transfer-fold equality with replay
 pending/committed projections (`history_accepted_transfer_folds_match_replay`). `Implementation`
-now admits `SharedObservation`; `ImplementationRefines` enforces common `HistoryAccepted`,
-applicable `ReadHistoryAccepted` and `ChannelSliceAccepted`, and `SharedIdentityMatches` carrying
-`requestIds`, `creditOwners`, `notices` and `waiterGenerations` (`DomainIdentity`,
-`implementation_refines_applicable_domains`); `obligationSpecs_share_history_relation` keeps the
-same parameterization. H9b full ordered `DomainReplay`, common-history keyed cancellation,
+now admits `SharedObservation`; the issue #253 gate originally required common `HistoryAccepted`,
+applicable `ReadHistoryAccepted` and `ChannelSliceAccepted` supplied-view checks and
+`SharedIdentityMatches` carrying `requestIds`, `creditOwners`, `notices` and
+`waiterGenerations` (`DomainIdentity`, `implementation_refines_applicable_domains`). Issue #258
+extends that gate so it enforces required read/channel views derived from accepted common activity
+(`commonRequiresRead`/`commonRequiresChannel`), event agreement (`ReadCommonAgreement` and
+`ChannelObservationAccepted`/`ChannelCommonAgreement`, with `ChannelTracePrefix` accepting an
+ongoing non-closed trace), and `SharedIdentityMatches` only as the metadata-summary check;
+`obligationSpecs_share_history_relation` keeps the same parameterization. H9b full ordered `DomainReplay`, common-history keyed cancellation,
 invocation-order concrete FIFO/backing, specific backing-credit identity/storage generation,
 numerical refcount correspondence and native refinement/ABI/compiler/weak-memory/linearizability/
 progress remain deferred, and all eight obligations remain undischarged. Related issues are #125,
@@ -1819,7 +1851,8 @@ issues #125, #188, #214, #215, #216, #241, #250 and #253. The linked-doc updates
   common-history keyed cancellation is open, with `ReadHistoryAccepted` as the one-request
   cancellable-read profile; the common concrete FIFO/backing checks use invocation order as an
   explicit profile restriction while `HistoryMatches.nonoverlap` preserves real-time order for
-  nonoverlapping calls; the common ordered call/completion replay at commit/return boundaries is
+  nonoverlapping calls, distinct from the deferred general overlapping/blocking `DomainReplay`
+  (H9b); the common ordered call/completion replay at commit/return boundaries is
   present; H9b full ordered `DomainReplay` remains not implemented for shared waiter generations,
   notice IDs and prefix `HistoryState` snapshots, and H9a projection strengthening is not full
   ordered domain replay; no linearizability,
@@ -1862,8 +1895,10 @@ issues #125, #188, #214, #215, #216, #241, #250 and #253. The linked-doc updates
   and places call-only evidence outside the profile (`read_call_only_terminal_rejected`);
   separately, same-length credit-ID substitution is rejected (`read_substituted_credit_id_rejected`);
   the
-  `SharedObservation` gate enforces applicable `ReadHistoryAccepted` and `ChannelSliceAccepted`
-  replays and `SharedIdentityMatches` on the same observation
+  `SharedObservation` gate (extended by issue #258) enforces required read/channel views derived
+  from accepted common activity (`commonRequiresRead`/`commonRequiresChannel`), event agreement
+  (`ReadCommonAgreement` and `ChannelObservationAccepted`/`ChannelCommonAgreement` on the same
+  observation), and `SharedIdentityMatches` only as the metadata-summary check
   (`implementation_refines_applicable_domains`) without claiming full H9b ordered `DomainReplay`.
   H9b full ordered `DomainReplay` for shared waiter generations, notice IDs and prefix `HistoryState`
   snapshots, common-history keyed cancellation, invocation-order concrete FIFO/backing, specific
@@ -1874,3 +1909,63 @@ issues #125, #188, #214, #215, #216, #241, #250 and #253. The linked-doc updates
 The model's `#print axioms` audit and the contract fixture check these claims at the model/test
 boundary; the design text makes no promise that the existing C state machines are refined or
 proved. Issue #253 is recorded alongside issues #125, #188, #214, #215, #216, #241 and #250.
+
+**Post-review repair (issue #258).** The issue #258 repair addresses the remaining
+acceptance-boundary findings while the issue #235, #236, #241, #250 and #253 paragraphs above
+remain as history (with the shared-gate statement in the issue #253 paragraph superseded as
+described there). Blocker A makes every successful send use a fresh payload occurrence:
+`TransferConsumptionUnique` requires at most one credit consumption, take and payload commit per
+ID across call and completion transfers (`concreteConsumptionUnique`, `concreteCommittedPayloads`),
+so `historyRepeatedPayloadAfterDrain` is rejected for every abstract execution
+(`history_repeated_payload_after_drain_rejected`) and a fresh `B` occurrence followed by its drain
+is accepted (`historyFreshPayloadAfterDrain`, `history_fresh_payload_after_drain_accepted`,
+`history_accepted_payload_occurrence_unique`); same-object reuse remains possible through a fresh
+occurrence. Blocker B pins keyed settlement authority to visibility: `ConcreteCall.keyAuthority`
+fixes submit/complete/close calls to `ConcreteCall.visibilityTime` (or the explicit commit time
+when committed), `concreteSettlementAuthorityOK` requires a prior visible successful submit in
+canonical `(time, rank, callId)` order for call-only, event-only and paired completions, and
+`HistoryOrderedPrefixes` adds `foldKeyActions` correspondence for submitted keys, completed keys
+and closed admission at every canonical prefix (`historyStep_key_fold`,
+`historyCompletionStep_key_fold`, `abstractReplay_key_projection`, `concreteKeyEntriesForPrefix`).
+Call-only, event-only and paired settlement at 3 under a submit returning at 5 with no early
+commit are rejected (`history_settlement_call_no_commit_rejected`,
+`history_settlement_event_no_commit_rejected`, `history_settlement_paired_no_commit_rejected`),
+the explicit commit at 1 remains positive (`historySettlementCallEarlyCommit`,
+`history_settlement_call_early_commit_accepted` and event/paired counterparts), tied returns with
+reversed call IDs are rejected (`history_tied_reversed_settlement_rejected`) and the legal tie is
+accepted (`history_tied_legal_settlement_accepted`). Blocker C replaces supplied-view validation
+with joined agreement from one observation: `SharedObservation` and `SharedIdentityMatches` keep
+their shape, with `SharedIdentityMatches` documented only as the metadata summary, while
+`SharedDomainsAgree` requires views demanded by `commonRequiresRead`/`commonRequiresChannel`,
+`ReadCommonAgreement` (submit-occurrence matching on call ID, `RequestId`, credit, holder, actor
+and times, with full `RequestKey` binding checked separately by `readFullKeyBindingOK`),
+`ChannelObservationAccepted` and `ChannelCommonAgreement`, and
+`ChannelTracePrefix` accepts ongoing non-closed channel prefixes while `ChannelObservationAccepted`
+reserves closed/drained terminal traces for `ChannelSliceAccepted`; the joined read uses common
+completion at release 9 with logical read terminal at 8 and storage debt until release 9, with cut
+agreement at 1, 2, 8 and 9 (`read_joined_cut_1`, `read_joined_cut_2`, `read_joined_cut_8`,
+`read_joined_cut_9`), and `sharedReadJoinedGood`/`readJoinedImpl` (`read_joined_impl_refines`) and
+`sharedChannelJoinedGood`/`channelJoinedImpl` (`channel_joined_impl_refines`) plus the ongoing
+channel prefix implementation (`sharedChannelJoinedOpenGood`, `channelJoinedOpenImpl`,
+`channel_joined_open_impl_refines`) refine. Missing required views, early common release, one-sided
+owner or credit renaming, splice combinations, wrong channel credit and substituted consumer or
+generation are rejected for every recomputed `shared` summary
+(`read_joined_missing_read_not_refines`, `channel_joined_missing_channel_not_refines`,
+`read_joined_early_completion_not_refines`, `read_joined_owner_renamed_not_refines`,
+`read_joined_credit_renamed_not_refines`, `shared_splice_bad_not_refines`,
+`channel_joined_wrong_credit_not_refines`, `channel_joined_consumer_substituted_not_refines`,
+`channel_joined_generation_substituted_not_refines`), while storage permutation and globally
+consistent renaming remain accepted (`read_joined_permuted_impl_refines`,
+`read_renamed_impl_refines`). `implementation_relation_falsifiable` has four conjuncts: the two
+refining implementations, a failed singleton for every `DomainIdentity` summary
+(`sharedSpliceBad`) and the rejected common history (`historyWrongRecipient`). The contract
+fixture's LL4 checker record and axiom audit cover the new definitions and witnesses, with only
+`propext`, `Classical.choice` and `Quot.sound` allowed and no `sorryAx`;
+`historyEarlyCommitPendingPrefix` withholds the submit return at 5 while retaining a later take,
+and a literal time cut before return 5 also omits that later take. The invocation-order concrete
+FIFO/backing restriction remains a separate profile restriction from `HistoryMatches.nonoverlap`
+real-time ordering and from the deferred general overlapping/blocking H9b `DomainReplay`; H9b full
+ordered `DomainReplay`, common-history keyed cancellation, specific backing-credit
+identity/storage generation, numerical refcount correspondence and native
+refinement/ABI/compiler/weak-memory/linearizability/progress remain deferred, and all eight
+obligations remain undischarged.

@@ -113,7 +113,22 @@ failure (exit `2`).
   gate. H9b full ordered `DomainReplay`, common-history keyed cancellation, invocation-order
   concrete FIFO/backing, specific backing-credit identity/storage generation, numerical refcount
   correspondence and native refinement/ABI/compiler/weak-memory/linearizability/progress remain
-  deferred and unclaimed, and all eight obligations remain undischarged.
+  deferred and unclaimed, and all eight obligations remain undischarged. The issue #258 repairs add
+  no new claim beyond these: payload occurrence uniqueness (`TransferConsumptionUnique`,
+  `concreteConsumptionUnique`, `concreteCommittedPayloads`) rejects a repeated payload after drain
+  and accepts a fresh occurrence; keyed settlement visibility (`ConcreteCall.keyAuthority`,
+  `concreteSettlementAuthorityOK`, `HistoryOrderedPrefixes` with `foldKeyActions`) pins
+  key-authority calls to visibility and requires a prior visible successful submit in canonical
+  `(time, rank, callId)` order; joined read/channel agreement from one `SharedObservation` uses
+  required views (`commonRequiresRead`/`commonRequiresChannel`), `ReadCommonAgreement`,
+  `ChannelTracePrefix`/`ChannelObservationAccepted`/`ChannelCommonAgreement` and keeps
+  `SharedIdentityMatches` only as the metadata-summary check; `implementation_relation_falsifiable`
+  carries two refining implementations, a failed singleton for every recomputed `DomainIdentity`
+  and the rejected common history. H9b full ordered `DomainReplay`, common-history keyed
+  cancellation, invocation-order concrete FIFO/backing, specific backing-credit
+  identity/storage generation, numerical refcount correspondence, capability reservation limit,
+  read call-only restriction and native refinement/ABI/compiler/weak-memory/linearizability/
+  progress remain deferred and unclaimed, and all eight obligations remain undischarged.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -283,6 +298,68 @@ refusal, claim/reservation, read-profile and shared-observation terms, the prese
 the "every credited settlement has a release" term, `noOutstandingRequestCredit`, a §8 claim/reservation
 term and the raw-external-terminal requirement, appending each term to §10 where applicable, and
 the matcher rejects every copy while accepting the real document; the existing controls remain.
+
+The issue #258 repair keeps those section-scoped relations, required fragments and same-run
+controls unchanged and extends the §9/§10 relations with the joined-observation and evidence
+wording. §9 requires required read/channel views (`commonRequiresRead`,
+`commonRequiresChannel`, `required read/channel views`), event agreement (`ReadCommonAgreement`,
+`ChannelCommonAgreement`, `event agreement`) distinct from the `SharedIdentityMatches`
+`metadata-summary` check, the channel acceptance split (`ChannelTracePrefix`,
+`ChannelObservationAccepted`, `ChannelSliceAccepted`, `ongoing/open prefix`,
+`closed-but-not-drained`, `no-take closing-drain`), full bijection for terminal traces and ordered
+injection for ongoing traces, the `SharedDomainsAgree` gate, and the
+`historyEarlyCommitPendingPrefix` wording withholds the submit return at 5 while retaining a later
+take and a literal time cut before return 5 also omits that later take, plus `issue #258`. §10
+requires the Blocker A payload-occurrence terms (`TransferConsumptionUnique`,
+`concreteConsumptionUnique`, `concreteCommittedPayloads`, `historyRepeatedPayloadAfterDrain`,
+`history_repeated_payload_after_drain_rejected`, `historyFreshPayloadAfterDrain`,
+`history_fresh_payload_after_drain_accepted`, `history_accepted_payload_occurrence_unique`), the
+keyed settlement terms (`ConcreteCall.keyAuthority`, `concreteSettlementAuthorityOK`,
+`foldKeyActions`, `concreteKeyEntriesForPrefix`, `historyStep_key_fold`,
+`historyCompletionStep_key_fold`, `abstractReplay_key_projection`,
+`history_settlement_call_no_commit_rejected`,
+`history_settlement_event_no_commit_rejected`,
+`history_settlement_paired_no_commit_rejected`, `historySettlementCallEarlyCommit`,
+`history_settlement_call_early_commit_accepted`, `event/paired counterparts`,
+`history_tied_reversed_settlement_rejected`, `history_tied_legal_settlement_accepted`), the
+joined read/channel terms (`commonRequiresRead`, `commonRequiresChannel`,
+`ReadCommonAgreement`, `ChannelTracePrefix`, `ChannelObservationAccepted`,
+`ChannelCommonAgreement`, `ChannelSliceAccepted`, `SharedDomainsAgree`, `metadata summary`,
+`metadata-summary`, `event agreement`, `read_joined_cut_1`, `read_joined_cut_2`,
+`read_joined_cut_8`, `read_joined_cut_9`, `release 9`, `logical read terminal at 8`,
+`storage debt until release 9`, `cut agreement at 1, 2, 8 and 9`), the refining and negative
+witness names (`sharedReadJoinedGood`, `readJoinedImpl`, `read_joined_impl_refines`,
+`sharedChannelJoinedGood`, `channelJoinedImpl`, `channel_joined_impl_refines`,
+`sharedChannelJoinedOpenGood`, `channelJoinedOpenImpl`, `channel_joined_open_impl_refines`,
+`read_joined_missing_read_not_refines`, `channel_joined_missing_channel_not_refines`,
+`read_joined_early_completion_not_refines`, `read_joined_owner_renamed_not_refines`,
+`read_joined_credit_renamed_not_refines`, `shared_splice_bad_not_refines`,
+`channel_joined_wrong_credit_not_refines`,
+`channel_joined_consumer_substituted_not_refines`,
+`channel_joined_generation_substituted_not_refines`), storage permutation and globally consistent
+renaming acceptance (`storage permutation`, `globally consistent renaming`,
+`read_joined_permuted_impl_refines`, `read_renamed_impl_refines`), the four-conjunct
+`implementation_relation_falsifiable` (`four conjuncts`, `two refining implementations`,
+`failed singleton for every`, `sharedSpliceBad`, `historyWrongRecipient`), the pending-prefix cut
+wording and `issue #258`. New same-run near-miss controls remove `ReadCommonAgreement` from a copy
+and change the `#258` marker, and both are rejected while the real document is accepted; the
+existing controls remain. The issue #258 projection refinements stay inside the same section-scoped
+joined-observation relations: cross-kind ordered agreement across send/take/close occurrences,
+state-faithful close capture with parked/cancelled/substituted controls, send-target presence
+encoding and the zero-target collision control, and explicit-presence encoding for optional
+owner/notice/waiter fields are model and LL4 controls within the `ChannelCommonAgreement` scope.
+The corrected channel attribution matches sends by payload, credit and the eight-slot
+producer/notice/target-identity argument encoding with the send receiver `none`, while takes match
+the consumer owner route and waiter/generation; fresh-consumer registration does not attach a
+consumer to a send, and a send consumer is derived only from an actual take transition. The
+corrected read agreement matches submit occurrences by call ID, `RequestId`, credit, holder, actor
+and visible/commit/return times, with full `RequestKey` event binding checked separately by the
+read-side `readFullKeyBindingOK`.
+The close-only required-view control is part of that scope: `commonRequiresChannel` holds for
+`channelCloseCaptureCommonHistory` because a successful close requires a channel view, so the
+close-only common history with no channel view (`sharedChannelCloseOnlyMissingView`) is rejected
+(`channel_close_capture_requires_channel`, `channel_close_only_missing_channel_not_refines`);
+the §9/§10 required fragments, near-miss controls and issue-marker controls remain unchanged.
 
 **Why.** A reader must find each normative boundary in the section that owns it, and the corrected
 mutex/semaphore, route/fallback, refusal, close/drain and fast-path statements must not be omitted or
@@ -496,6 +573,40 @@ read-profile visibility and raw-terminal choices (`readCallCreditOK`,
 issue links including `#253` and all existing same-run controls. A same-run control removes a new
 required term from a temporary glossary row and D38 copy and shows the same matcher rejects both
 while accepting the real files.
+
+The issue #258 repair extends the deterministic fixed-term checks on `docs/primitive-theory.md`,
+`docs/proof-strategy.md`, `docs/decisions.md` D38 and the `Lower-layer runtime contract` and
+`History relation` glossary rows with the payload-occurrence, keyed-settlement and joined-agreement
+names and scope wording: `TransferConsumptionUnique`, `concreteConsumptionUnique`,
+`concreteCommittedPayloads`, `historyRepeatedPayloadAfterDrain`,
+`history_repeated_payload_after_drain_rejected`, `historyFreshPayloadAfterDrain`,
+`history_fresh_payload_after_drain_accepted`, `history_accepted_payload_occurrence_unique`,
+`ConcreteCall.keyAuthority`, `concreteSettlementAuthorityOK`, `foldKeyActions`,
+`concreteKeyEntriesForPrefix`, `historyStep_key_fold`, `historyCompletionStep_key_fold`,
+`abstractReplay_key_projection`, `commonRequiresRead`, `commonRequiresChannel`,
+`ReadCommonAgreement`, `ChannelTracePrefix`, `ChannelObservationAccepted`,
+`ChannelSliceAccepted`, `ChannelCommonAgreement`, `SharedDomainsAgree`, `metadata-summary` or
+`metadata summary`, `event agreement`, `full bijection`, `ordered injection`, `release 9`,
+`terminal at 8`, `storage debt`, `cut agreement at 1, 2, 8 and 9`, `cuts at 1, 2, 8 and 9`,
+`two refining implementations`, `failed singleton`, `sharedSpliceBad`, `historyWrongRecipient`,
+`historyEarlyCommitPendingPrefix`, the literal time cut before return 5 wording, and `issue #258`
+plus `#258` in the issue-reference loops. D0–D39 order, historical D38 paragraphs, fallback
+wording, anchors, issue links including `#258` and all existing same-run controls remain; new
+same-run controls remove `historyRepeatedPayloadAfterDrain`, `ReadCommonAgreement` or the `#258`
+marker from temporary decisions copies and confirm the same matcher rejects them while accepting
+the real files. The issue #258 projection controls (cross-kind ordered agreement, state-faithful
+close capture with parked/cancelled/substituted controls, send-target presence encoding and the
+zero-target collision control, explicit-presence encoding, and the close-only required-view
+control rejecting a close-only common history with no channel view through
+`channel_close_capture_requires_channel` and `channel_close_only_missing_channel_not_refines`)
+remain within the shared-history settlement scope of the owned pages; they add no new public API or
+replacement claim and leave the existing link, anchor, D0-D39, fallback-phrase and same-run
+controls unchanged. The owned-page issue #258 wording is read with the corrected consumer
+attribution: projected sends encode producer, notice and target identity with receiver `none` and
+no fresh-registration consumer, takes match the consumer owner route and waiter/generation, and
+only an actual take attaches a send consumer; and read/common agreement matches submit occurrences
+on call ID, `RequestId`, credit, holder, actor and visible/commit/return times while full
+`RequestKey` event binding remains the separate read-side `readFullKeyBindingOK` check.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
 promises, axioms, TCB rows, the D0–D39 heading order or the D37/D38 historical checks; link-target
@@ -1080,7 +1191,8 @@ only). Behavior records are model-derived
 (`sem`, `mailbox-closing`, `wake-breaking`, `obj-handoff`, `ring-ab`, `wake-protocol`, `spsc-arm`,
 `slot-reuse`, `regression-guards`, `credit-teardown`, `effects-fastpath`, `channel-slice`,
 `io-seam`, `read-replay`, `mailbox-public`, `queue-identity`, `mutex-matched`, `refusal-sticky`,
-`trusted-base`, `post-r228-evidence`) rather than self-fulfilling literal markers; the channel,
+`trusted-base`, `post-r228-evidence`, `issue-253`, `issue-258`) rather than self-fulfilling
+literal markers; the channel,
 capability/child-claim, read-replay and common-history record fields are computed from model
 definitions; channel mixed-bulk/cancel-retire/stale-cancel-retire/fresh-receive/closing-drain
 outcomes, capability-law refusal/due/reachable/child facts, ownership/backing/root-guard/teardown
@@ -1091,6 +1203,111 @@ projection strengthening is not full ordered domain replay; H9b full ordered `Do
 common-history keyed cancellation, specific backing-credit identity/storage generation, numerical
 refcount correspondence and native refinement/ABI/weak-memory/linearizability/progress are not
 claimed or checked as proved.
+
+Issue #258 extends the same compiled checker and axiom audit without weakening controls. The LL4
+`vocab` and `theorems` arrays and compiled examples cover the repeated/fresh payload fixtures
+(`historyRepeatedPayloadAfterDrain`, `historyFreshPayloadAfterDrain`,
+`concreteCommittedPayloads`, `TransferConsumptionUnique`, `concreteConsumptionUnique`,
+`history_repeated_payload_after_drain_rejected`, `history_fresh_payload_after_drain_accepted`,
+`history_accepted_payload_occurrence_unique`), the keyed settlement fixtures and fold helpers
+(`ConcreteCall.keyAuthority`, `KeyAction`, `TimedKeyEntry`, `ConcreteCall.keyAction?`,
+`ConcreteCall.visibleKeyEntries`, `ConcreteCompletion.visibleKeyEntry`, `concreteKeyEntries`,
+`abstractKeyEntries`, `foldKeyActions`, `concreteKeyEntriesForPrefix`, `settlementAuthorityWalk`,
+`concreteSettlementAuthorityOK`, `historyStep_key_fold`, `historyCompletionStep_key_fold`,
+`abstractReplay_key_projection`, the call/event/paired no-commit and early-commit fixtures, and
+the tied reversed/legal fixtures with their acceptance and rejection theorems), the shared
+read/channel observation definitions and fixtures (`commonRequiresRead`,
+`commonRequiresChannel`, `ReadSubmitOccurrence`, `CommonSubmitOccurrence`, `ReadCommonAgreement`,
+`ChannelWaiterIdentity`, `ChannelSendOccurrence`, `ChannelCloseOccurrence`,
+`ChannelTakeOccurrence`, `ChannelProjection`, `channelProjection`, `ChannelTracePrefix`,
+`ChannelObservationAccepted`, `ChannelCommonAgreement`, `listInjectionB`,
+`canonicalCommonCalls`, `commonChannelOccurrences`, `channelProjectionOccurrences`,
+`ReadSubmitOccurrence.matchKey`, `CommonSubmitOccurrence.matchKey`, `SubmitMatchKey`,
+`readFullKeyBindingOK`, `ChannelEvent`, `ChannelOccurrence`, `ChannelOccurrenceKind`,
+`channelProjection`, `channelProjectionOccurrences`, `channelProjectionAttachConsumerEvents`,
+`channelProjectionParkedToTaken`, `channelProjectionParkedIdentities`,
+`channelProjectionSetWaiterPhase`, `channelRunClosedB`,
+`SharedDomainsActivityOK`, `SharedDomainsAgree`, `readJoinedReadHistory`,
+`readJoinedCommonHistory`, `sharedReadJoinedGood`, `readJoinedImpl`, the permuted and renamed
+fixtures, the explicit-presence channel encoders (`encodeChannelOption`, `encodeChannelNatOption`,
+`encodeChannelNotice`, `encodeChannelOwner`, `encodeChannelWaiterOption`,
+`ChannelSendOccurrence.targetWaiterIdentity`), the unified cross-kind ordered agreement and
+send-target/close-capture projection fixtures (`channelCloseOnlyConcreteCall`,
+`channelCloseOnlyAbstractCall`, `channelCloseOnlyHistory`, `channelCloseOnlyAbstract`,
+`channelSendOnlyConcreteCall`, `channelSendOnlyAbstractCall`, `channelSendOnlyHistory`,
+`channelSendOnlyAbstract`, `channel_close_only_common_accepted`,
+`channel_send_only_common_accepted`, `channelSliceCrossKindReorderedOps`,
+`sharedChannelCrossKindReordered`, `channel_cross_kind_reordered_core_false`,
+`channel_cross_kind_reordered_not_refines`, `channel_endpoint_common_occurrence_order`,
+`channelSliceCloseCaptureOps`, `channelCloseCaptureCommonHistory`,
+`channelCloseCaptureCommonAbstract`, `channelCloseCaptureImpl`, `sharedChannelCloseCaptureGood`,
+`channelCloseCaptureSubstitutedHistory`, `sharedChannelCloseCaptureSubstituted`,
+`sharedChannelCloseOnlyMissingView`, `channel_close_capture_requires_channel`,
+`channel_close_only_missing_channel_not_refines`,
+`channelSliceCloseNoCaptureOps`, `channelCloseNoCaptureCommonHistory`,
+`channelCloseNoCaptureCommonAbstract`, `channelCloseNoCaptureImpl`,
+`sharedChannelCloseNoCaptureGood`, `channelSendTargetPrefixOps`,
+`channelSendTargetCommonHistory`, `channelSendTargetCommonAbstract`, `channelSendTargetImpl`,
+`sharedChannelSendTargetGood`, `channelSendTargetCommonSubstitutedHistory`,
+`sharedChannelSendTargetCommonSubstituted`, `channelSendTargetTraceSubstitutedOps`,
+`sharedChannelSendTargetTraceSubstituted`, `channelZeroTargetPresentOps`,
+`channelZeroTargetAbsentOps`, `channelZeroTargetAbsentCommonHistory`,
+`channelZeroTargetAbsentCommonAbstract`, `sharedChannelZeroTargetMismatch`, `channelZeroTargetFreshConsumerRouteCommonHistory`,
+`channel_closing_drain_prefix_send_consumers_none`,
+`channel_closing_drain_terminal_send_consumer`,
+`channel_closing_drain_terminal_take_consumer`,
+`channel_zero_target_fresh_consumer_not_attached`,
+`channel_zero_target_fresh_consumer_route_not_matched`) and all
+missing-view/early-release/rename/splice/wrong-credit/consumer/generation negatives), and
+`implementation_relation_falsifiable` with its four conjuncts. Compiled examples additionally
+check cross-kind ordered agreement by rejecting reordered send/take/close traces while accepting
+the common canonical order, state-faithful close capture with parked/cancelled/substituted
+controls (parked close captures `[11, 0, 0, 1, 7]`, cancelled-consumer close captures only
+`[11]`, and substituted capture is rejected), the close-only required-view control proving
+`commonRequiresChannel channelCloseCaptureCommonHistory = true` and rejecting
+`sharedChannelCloseOnlyMissingView` with no channel view, the send-target positive plus
+common/trace substituted negatives, zero-target present/absent send-argument projection difference and mismatch
+rejection, and explicit-presence encoding shapes (`[0, ...]` absent, `[1, ...]` present). The
+corrected send schema encodes only producer, notice and target identity (eight slots, receiver
+`none`), so a fresh-consumer registration never attaches a consumer to a send and the consumer is
+filled only by an actual take: the prefix closing-drain send consumers are `none`
+(`channel_closing_drain_prefix_send_consumers_none`), the terminal send and take consumer identity
+is waiter 0 at generation 0 owned by owner 7
+(`channel_closing_drain_terminal_send_consumer`,
+`channel_closing_drain_terminal_take_consumer`), zero-target present/absent sends remain
+unattached (`channel_zero_target_fresh_consumer_not_attached`), and the fresh-consumer-route
+common history does not match either zero-target projection
+(`channel_zero_target_fresh_consumer_route_not_matched`) with a compiled non-refinement example
+over its `ImplementationRefines` singleton. Read/common agreement matches submit occurrences on
+call ID, `RequestId`, credit, holder, actor and visible/commit/return times through
+`ReadSubmitOccurrence.matchKey`/`CommonSubmitOccurrence.matchKey`/`SubmitMatchKey`; full
+`RequestKey` event binding is the separate `readFullKeyBindingOK` check. The
+checked examples assert positive acceptance and universal rejection for the new fixtures, the cut
+values at 1/2/8/9, the refining read/channel/prefix implementations and the failed-singleton
+rejection for every `DomainIdentity`; the axiom audit covers the new theorem names with only
+`{propext, Classical.choice, Quot.sound}` and no `sorryAx`. The computed `issue-258` record uses
+model definitions for every field (payload acceptance/rejection and commit lists, settlement
+authority and concrete acceptance across call/event/paired forms, tied controls, key-prefix fold
+correspondence, read cut credit/holder/status/debt and common pending counts, missing-view,
+early-completion, owner/credit-rename, splice and failed-singleton rejection signals, storage
+permutation and consistent-rename acceptance, channel ongoing-prefix/terminal/no-take acceptance,
+prefix-against-endpoint agreement, wrong-credit/consumer/generation rejection signals,
+cross-kind reorder order/core-rejection, close-capture/no-capture/substituted core signals and
+computed close args, close-only required-view and missing-channel-view rejection signals
+(`closeCaptureRequiresChannel`, `closeOnlyMissingViewSignal`), send-target core plus
+common/trace substituted rejection signals and
+computed send args (`[[5, 1, 10, 1, 0, 0, 1, 7]]`), zero-target present/absent send args
+(`[[5, 1, 0, 1, 0, 0, 0, 0]]` and `[[5, 0, 0, 0, 0, 0, 0, 0]]`), projections-differ, mismatch
+rejection and only-absent agreement signals, the corrected consumer-attribution fields
+(`prefixSendConsumers = [none]`, `terminalSendConsumer = [0:0:some:7]`,
+`terminalTakeConsumer = [0:0:some:7]`, `zeroTargetFreshNotAttached = true`,
+`zeroTargetFreshRouteMismatchCoreFalse = true`), read/channel/prefix refining evidence and
+nonempty shared-summary presence counts), and the shell
+parses, requires one record and asserts every field; no literal self-fulfilling `checked` field is
+used. The superseded fresh-registration consumer-attribution helpers and fields are absent from
+the vocab/record references and replaced by the take-derived consumer controls above.
+Missing/failed declarations, build/compile failure, malformed checker records or failed controls
+remain setup failures (exit `2`).
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
@@ -1196,6 +1413,32 @@ claiming full H9b ordered `DomainReplay`, and `issue #253`/`#253` alongside the 
 Every existing removed-row, class-mismatch, model-class-mismatch, discharged-marker,
 missing-residual-term and missing-issue control remains, and new controls reject copies missing a
 new profile-restriction term or the `#253` reference while accepting the real files.
+
+The issue #258 repair keeps the register sizes (12 assumptions, 8 obligations), the 5/4/3 class
+split, the ids and all eight undischarged obligations unchanged and extends the §9/§10 scope text
+with the acceptance-boundary distinctions: payload occurrence uniqueness and the
+`historyRepeatedPayloadAfterDrain`/`historyFreshPayloadAfterDrain` fixtures; keyed settlement
+visibility through `ConcreteCall.keyAuthority` and `concreteSettlementAuthorityOK` with
+`foldKeyActions` prefix correspondence; the joined read/channel gate through
+`commonRequiresRead`/`commonRequiresChannel`, `ReadCommonAgreement`,
+`ChannelTracePrefix`/`ChannelObservationAccepted`/`ChannelCommonAgreement` and
+`SharedIdentityMatches` as the metadata-summary check only; the literal pending-prefix cut wording
+for `historyEarlyCommitPendingPrefix`; the two refining implementations and failed-singleton
+conjuncts of `implementation_relation_falsifiable`; and `issue #258`/`#258` alongside the earlier
+issues. Every existing removed-row, class-mismatch, model-class-mismatch, discharged-marker,
+missing-residual-term and missing-issue control remains, and new controls reject copies missing the
+payload term, the agreement term or the `#258` reference while accepting the real files. The
+issue #258 projection refinements (cross-kind ordered agreement, state-faithful close capture with
+parked/cancelled/substituted controls, the close-only required-view control rejecting a close-only
+common history with no channel view through `channel_close_capture_requires_channel` and
+`channel_close_only_missing_channel_not_refines`, send-target presence encoding and the
+zero-target collision control, and explicit-presence encoding) remain inside the same
+non-cancellable common-history and undischarged-refinement scope; no register row, class split,
+obligation disposition or non-goal changes. The corrected consumer attribution attaches a send
+consumer only from an actual take transition, with projected send arguments limited to producer,
+notice and target identity and fresh-consumer registration never attaching to sends; read/common
+agreement matches on call ID, `RequestId`, credit, holder, actor and visible/commit/return times
+with full `RequestKey` event binding checked separately by the read-side `readFullKeyBindingOK`.
 
 **Why.** The issue requires an explicit categorized trusted-base inventory naming platform
 guarantees, implementation duties and optional adapter choices, missing dependencies, liveness-only
