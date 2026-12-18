@@ -445,6 +445,26 @@ synthetic custom axiom is detected and rejected by the same auditor; a synthetic
 declarations, build/compile failure, malformed checker records or failed controls are setup
 failures (exit `2`).
 
+Post-R228 evidence (issue #235) is checked by the same compiled checker without weakening those
+controls. The `theorems` probe and axiom audit include the common falsifiable history relation and
+its good/rejected histories (`history_relation_accepts_good`,
+`history_rejects_wrong_recipient`, `history_rejects_reordered_nonoverlap`,
+`history_mutants_equal_totals`, `history_relation_not_self_fulfilling`,
+`implementation_relation_falsifiable`, `obligationSpecs_share_history_relation`), the per-entry
+wake-generation and mixed-batch witnesses, the arm responsibility/fault-closure facts, the
+claimed-slot destroy handoff and pin/finalization controls, composed caller-credit preservation,
+the aligned capacity-one channel slice and mutation guards, the I/O terminal-shape/bounds,
+physical-ack buffer lifetime, stale-readiness/reuse, canonical request and timer-rearm facts, and
+the method-indexed capability agreement counterexample. A new evaluated behavior record,
+`post-r228-evidence`, asserts the good/mutant call lengths and equal totals, the good linearization,
+the channel slice operation count, terminal-shape booleans and the open-obligation status. The I/O
+positive sample uses `closing`; the closed generation-0 handle with a pending request is exercised
+as the negative fixture (`io_closed_generation_pending_negative`, `io_closed_pending_unreachable`),
+not as reachable positive behavior. The model proves abstract protocol invariants and witness
+reachability only: native refinement, the Lean/native ABI mapping, compiler/FFI correspondence and
+weak-memory obligations remain explicitly undischarged, and the capacity-one channel proof-slice
+acceptance is abstract only.
+
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
 with a negative control establishes the boundary.
@@ -493,8 +513,10 @@ scheduler/cancellation policy moved out of Lean; no libuv replacement and no lib
 seam; libuv one adapter with epoll/io_uring/kqueue future; no runtime implementation edits; no new
 Lean axioms beyond Lean built-ins, no `sorry`, no `@[extern]`, no FFI/IO; no obligation discharge or
 enumeration as semantic evidence with progress premises liveness-only; no public API/README/CLI/
-performance claim). §9 references issues `#125`, `#188`, `#214`, `#215`, `#216` and the owned
-cross-doc pages. A temporary copy with one assumption row removed is rejected by the same detector,
+performance claim). §9 references issues `#125`, `#188`, `#214`, `#215`, `#216`, the post-R228
+repair issue `#235`, and the owned cross-doc pages; the register and model also carry the open
+`historyRelation`/`ImplementationRefines` relation shared across all eight obligations while every
+native refinement/ABI/weak-memory obligation remains undischarged. A temporary copy with one assumption row removed is rejected by the same detector,
 a copy with a mismatched contract row class is rejected against the model mapping, a copy with a
 mismatched model `assumptionClass` entry is rejected against the contract, and a copy with
 `obligationDischarged` changed to `true` is rejected; the real files are accepted.

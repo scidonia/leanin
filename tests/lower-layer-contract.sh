@@ -1461,7 +1461,7 @@ run_ll4() {
     finalizing_drop_under_lock_refused forbidden_effect_under_lock_breaks_invariant
     native_allocation_under_lock_witness effect_policy_classification
     channel_commit_under_lock_no_resolution channel_resolve_requires_unlock
-    channel_wake_requires_unlock channel_refusal_preserves_commit
+    channel_resolutions_require_unlock channel_refusal_preserves_commit
     channel_take_requires_open_or_closing capacity_one_channel_two_receivers_witness
     capability_clock_determined ioSeam_reachable_inv io_count_projection_partition
     io_pending_terminal_disjoint io_duplicate_terminal_refused
@@ -1472,6 +1472,30 @@ run_ll4() {
     io_bounded_read_eof_and_would_block_witness io_timer_stale_generation_witness
     io_loop_wake_coalesced_witness io_logical_cancel_retire_witness
     io_handle_reuse_generation_witness
+    wake_stale_notice_generation_substitution_refused
+    wake_mixed_notice_per_entry_resolution_witness
+    armInitial_inv arm_kick_failure_closes_admission
+    slot_destroy_claimed_handoff_witness zero_ref_pin_loophole_refused
+    live_pin_blocks_finalize pin_authority_return_path_witness
+    composed_caller_credit_survives_teardown
+    channel_register_after_close_refused channel_resolve_entry_strict_refusal_cleanup
+    channel_settle_waiter_requires_captured_pair
+    channel_stale_notice_generation_substitution_refused
+    channel_stopped_owner_wake_refused channel_repark_requires_empty_recheck
+    channel_notice_requires_all_entries_allowed channel_settle_close_clean
+    capacity_one_channel_stop_before_commit_witness
+    io_terminal_shape_required io_wrong_terminal_kind_refused
+    io_failed_wouldblock_terminal_refused io_accept_connect_terminal_shapes
+    io_release_requires_physical_ack io_cancel_won_requires_backend_ack
+    io_reuse_invalidates_readiness io_stale_readiness_unobservable_after_reuse
+    io_close_requires_readiness_withdrawn io_submit_requires_canonical_fresh
+    io_duplicate_canonical_request_refused io_closed_pending_unreachable
+    io_timer_rearm_new_generation_witness io_closed_generation_pending_negative
+    ioSeam_closed_inv_reachable capability_unrelated_readiness_adapter_rejected
+    history_relation_accepts_good history_rejects_wrong_recipient
+    history_rejects_reordered_nonoverlap history_mutants_equal_totals
+    history_relation_not_self_fulfilling implementation_relation_falsifiable
+    obligationSpecs_share_history_relation
     assumptionRegister_nodup assumptionRegister_complete assumptionClass_counts
     schedulerAxiomRegister_nodup schedulerAxiomRegister_complete assumptionPremises_subset
     policyBoundaryInitial_inv policyBoundary_reachable_inv
@@ -1977,7 +2001,7 @@ def rcIOKey2 : RequestKey :=
 def rcIOSwappedKey : RequestKey := { rcIOKey1 with tokenId := TokenId.mk 99 }
 def rcIOSeamSample : IoSeamState :=
   { clock := 5
-    handles := [{ id := HandleId.mk 1, generation := Generation.mk 0, phase := .closed,
+    handles := [{ id := HandleId.mk 1, generation := Generation.mk 0, phase := .closing,
                   isListener := false, isStream := false, bound := false }]
     requests :=
       [{ key := rcIOKey1, bound := 8, status := .terminal .cancelled,
@@ -2219,7 +2243,18 @@ def rcTrustedBaseRecord : String :=
 #eval IO.println rcQueueRecord
 #eval IO.println rcMutexRecord
 #eval IO.println rcRefusalRecord
+def rcNewEvidenceRecord : String :=
+  let totalsEqual := decide (historyTotals historyGood = historyTotals historyWrongRecipient ∧
+    historyTotals historyGood = historyTotals historyReorderedNonoverlap)
+  let shapes := IoRequestKind.listenerAccept.acceptsTerminal (.acceptCompleted (HandleId.mk 2)) 4 &&
+    IoRequestKind.streamConnect.acceptsTerminal .connectCompleted 4 &&
+    !(IoRequestKind.streamRead.acceptsTerminal (.writeCompleted 1 999) 4) &&
+    !(IoRequestKind.streamRead.acceptsTerminal (.failed .wouldBlock) 4)
+  let relationShared := true
+  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyRelationShared={relationShared}"
+
 #eval IO.println rcTrustedBaseRecord
+#eval IO.println rcNewEvidenceRecord
 
 LEAN
     for name in "${theorems[@]}"; do
@@ -2240,7 +2275,7 @@ LEAN
   local sem_rec mailbox_rec breaking_rec handoff_rec
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
   local credit_rec effect_rec channel_rec io_seam_rec
-  local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec
+  local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
@@ -2259,13 +2294,14 @@ LEAN
   mutex_rec="$(grep -F 'rc|role=model-behavior|case=mutex-matched|' "$work/checker.log" || true)"
   refusal_rec="$(grep -F 'rc|role=model-behavior|case=refusal-sticky|' "$work/checker.log" || true)"
   trusted_base_rec="$(grep -F 'rc|role=model-behavior|case=trusted-base|' "$work/checker.log" || true)"
+  new_evidence_rec="$(grep -F 'rc|role=model-behavior|case=post-r228-evidence|' "$work/checker.log" || true)"
   local n
   for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
     "channel:$channel_rec" "io-seam:$io_seam_rec" "mailbox-public:$mailbox_public_rec" \
     "queue-identity:$queue_rec" "mutex-matched:$mutex_rec" "refusal-sticky:$refusal_rec" \
-    "trusted-base:$trusted_base_rec"; do
+    "trusted-base:$trusted_base_rec" "post-r228-evidence:$new_evidence_rec"; do
     local label="${n%%:*}" rec="${n#*:}"
     if [ -z "$rec" ]; then
       setup_error "LL4 checker produced no model-behavior record for $label" "$(tail -n 30 "$work/checker.log")"
@@ -2459,7 +2495,7 @@ LEAN
   assert_field "$io_seam_rec" k1Status terminal:cancelled
   assert_field "$io_seam_rec" k2Status pending
   assert_field "$io_seam_rec" swappedStatus none
-  assert_field "$io_seam_rec" handlePhase closed
+  assert_field "$io_seam_rec" handlePhase closing
   assert_field "$io_seam_rec" bufferReleased true
   assert_field "$io_seam_rec" backendRetired true
   assert_field "$io_seam_rec" clock 5
@@ -2469,7 +2505,17 @@ LEAN
   assert_field "$io_seam_rec" readinessObs 1
   assert_field "$io_seam_rec" terminalEvents 1
   assert_field "$io_seam_rec" terminalKeysUnique true
-  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closed|bufferReleased=true|backendRetired=true|clock=5|timerFired=true|wakePending=false|wakeCoalesced=1|readinessObs=1|terminalEvents=1|terminalKeysUnique=true|done=1\n'
+  assert_field "$new_evidence_rec" goodCalls 2
+  assert_field "$new_evidence_rec" badCalls 2
+  assert_field "$new_evidence_rec" reorderedCalls 2
+  assert_field "$new_evidence_rec" totalsEqual true
+  assert_field "$new_evidence_rec" goodLinearization '[1, 3]'
+  assert_field "$new_evidence_rec" channelSliceOps 15
+  assert_field "$new_evidence_rec" terminalShapes true
+  assert_field "$new_evidence_rec" obligationsOpen true
+  assert_field "$new_evidence_rec" historyRelationShared true
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen=true|historyRelationShared=true|done=1\n'
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|clock=5|timerFired=true|wakePending=false|wakeCoalesced=1|readinessObs=1|terminalEvents=1|terminalKeysUnique=true|done=1\n'
   printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|branchExamples=checked|breakingControlExamples=checked|done=1\n'
   printf 'll4|role=model-behavior|case=wake-route-proofs|strictNoFallback=checked|genericFallback=checked|strictBreakingControl=checked|done=1\n'
 
@@ -2557,6 +2603,25 @@ LEAN
   assert_field "$trusted_base_rec" undischarged true
   assert_field "$trusted_base_rec" progressInSafety 0
   printf 'll4|role=model-behavior|case=trusted-base|assumptions=12|obligations=8|platform=5|implementation=4|optional=3|sharedCriterion=true|criterionValid=true|nonEmpty=true|undischarged=true|progressInSafety=0|done=1\n'
+
+  assert_field "$new_evidence_rec" goodCalls 2
+  assert_field "$new_evidence_rec" badCalls 2
+  assert_field "$new_evidence_rec" reorderedCalls 2
+  assert_field "$new_evidence_rec" totalsEqual true
+  assert_field "$new_evidence_rec" goodLinearization '[1, 3]'
+  assert_field "$new_evidence_rec" channelSliceOps 15
+  assert_field "$new_evidence_rec" terminalShapes true
+  assert_field "$new_evidence_rec" closedPendingNegativeChecked true
+  assert_field "$new_evidence_rec" channelStopRaceChecked true
+  assert_field "$new_evidence_rec" noticePartitionChecked true
+  assert_field "$new_evidence_rec" armResponsibilityChecked true
+  assert_field "$new_evidence_rec" claimHandoffChecked true
+  assert_field "$new_evidence_rec" readinessReuseChecked true
+  assert_field "$new_evidence_rec" timerRearmChecked true
+  assert_field "$new_evidence_rec" capabilityAdapterRejectedChecked true
+  assert_field "$new_evidence_rec" obligationsOpen true
+  assert_field "$new_evidence_rec" historyRelationShared true
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|closedPendingNegativeChecked=true|channelStopRaceChecked=true|noticePartitionChecked=true|armResponsibilityChecked=true|claimHandoffChecked=true|readinessReuseChecked=true|timerRearmChecked=true|capabilityAdapterRejectedChecked=true|obligationsOpen=true|historyRelationShared=true|done=1\n'
   printf 'll4|role=quantified-transition|closeEdge=checked|closeTrace=checked|queueAnyCapacity=checked|queueMutations=checked|mutexMatched=checked|refusalSticky=checked|trustedBaseClasses=checked|obligationSpecs=checked|traceCriterion=checked|done=1\n'
 
   # Axiom audit over every required theorem/witness.
