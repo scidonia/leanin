@@ -3542,3 +3542,425 @@ automated benchmark cadence was added. Workers and the temporary GCE rule were d
 cleanup was verified (absence check at `2026-12-18T10:26:57Z`); the host firewall rule existed
 only on the ephemeral workers' boot disks and was removed with them; worker-side captures stay
 outside the repository.
+
+## 15. Echo and await allocation, refcount and GC reductions (measured on `bfe8522`)
+
+### 15.1 Provenance, workload and method
+
+These rows were measured on 2026-12-18 on local host `guanyin`, NixOS 27.05, kernel `6.18.67`,
+AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs. No cloud worker was created,
+reused or deleted. The reference tree is base commit
+`3be602b21f7d10d2a78233ca5ae209bdd40fc63e` and the measured tree is commit
+`bfe8522bdd3d173012b2c9a163ab560107e80e12` (`bfe8522`) on branch `wi/a243`; the three code
+commits on that branch are `e9f9c33`, `872a165` and `bfe8522`. The changes are confined to
+`LeanIn/Task/Basic.lean`; no public API, generated async family shape, `Runtime/Io.lean`,
+`Sched/Executor.lean`, `LeanIn/Exe/DefuncEcho.lean` or benchmark protocol was changed.
+
+The callgrind rows use `defuncEcho --workers 2` in modes `async` and `cps` with 1 connection ×
+1,000 rounds and with 8 connections × 125 rounds (1,000 rounds total), payload 1,024 bytes,
+and `callgrind` instrumentation enabled only for the client phase:
+
+```text
+valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=<scratch>/<shape>.cg \
+  <defuncEcho-binary> <port> <mode> --workers 2
+# after the server listens and before the client starts:
+callgrind_control -i on <pid>
+echo-client 127.0.0.1 <port> <connections> <rounds> 1024
+callgrind_control -i off <pid>
+callgrind_control --dump client <pid>
+```
+
+The single-worker control uses the same command with `--workers 1` for the 1-connection shape.
+The eight `callgrind` load samples (1/5/15-minute) ranged from `13.03–17.67 / 14.07–14.89 /
+11.49–11.75`; the single-worker samples ranged from `9.02–10.36 / 12.90–13.40 / 11.30–11.42`.
+Load was high and shared, so run-to-run scheduler and event-loop work is a limit on
+instruction totals. The raw callgrind files and paired throughput streams were kept as
+external scratch evidence and are not committed under `bench/results` (outside the task layer
+this change touched, `LeanIn/Task/Basic.lean`). The "memory/refcount/GC sum" below is the
+self-instruction sum of the
+eight symbols `lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`,
+`lean_alloc_small_object_core`, `lean_free_object`, `lean_dec_ref_known`, `mi_malloc` and
+`lean_alloc_object`.
+
+### 15.2 Callgrind: instruction share and allocation/refcount call counts
+
+| workload | workers | total Ir base → head | memory/refcount/GC Ir sum base → head | share base → head | observed note |
+| --- | --- | ---: | ---: | ---: | --- |
+| `async`, 1 conn × 1,000 | 2 | 82,161,861 → 74,687,731 | 25,504,266 → 22,545,491 | 31.04% → 30.19% | single run; event-loop work moved the total (see single-worker control) |
+| `cps`, 1 conn × 1,000 | 2 | 105,248,367 → 102,091,051 | 39,080,268 → 36,308,673 | 37.13% → 35.56% | delete/refcount and small-object allocations reduced |
+| `async`, 8 conns × 125 | 2 | 38,096,133 → 37,627,807 | 13,105,298 → 12,765,588 | 34.40% → 33.93% | modest reduction on the compiled async shape |
+| `cps`, 8 conns × 125 | 2 | 83,596,504 → 80,666,969 | 35,750,509 → 33,039,402 | 42.77% → 40.96% | delete/refcount and small-object allocations reduced |
+| `async`, 1 conn × 1,000 | 1 | 40,688,954 → 40,750,294 | 12,098,649 → 12,117,282 | 29.73% → 29.74% | total within +0.15%; owned `Item.cancelled` allocations fell 2,003 → 0 |
+| `cps`, 1 conn × 1,000 | 1 | 96,072,832 → 93,161,932 | 37,980,030 → 35,299,536 | 39.53% → 37.89% | confirms the cps reduction without the second carrier |
+
+| workload | allocation / refcount function calls (base → head) | observed change |
+| --- | --- | --- |
+| `cps`, 1 conn, workers 2 | `alloc_small` 275,849 → 255,122; `alloc_object` 86,448 → 83,999; `dec_ref_cold` 606,430 → 589,402; `mi_free` 366,309 → 343,133 | small-object calls −7.5%, object calls −2.8%, cold decrefs −2.8% |
+| `cps`, 8 conns, workers 2 | `alloc_small` 228,951 → 208,704; `alloc_object` 70,099 → 68,075; `dec_ref_cold` 478,041 → 461,864; `mi_free` 303,146 → 280,875 | small-object calls −8.8%, object calls −2.9%, cold decrefs −3.4% |
+| `cps`, 1 conn, workers 1 | `alloc_small` 266,593 → 246,603; `alloc_object` 85,173 → 83,186; `dec_ref_cold` 514,036 → 498,073; `mi_free` 355,778 → 333,800 | small-object calls −7.5%, object calls −2.3%, cold decrefs −3.1% |
+| `async`, 8 conns, workers 2 | `alloc_small` 102,312 → 99,534; `alloc_object` 27,945 → 27,633; `dec_ref_cold` 185,874 → 179,532; `mi_free` 130,322 → 127,231 | owned `Item.cancelled` calls removed; remaining async budget dominated by other sites |
+
+Within the task layer on the 1-connection `cps` profile, the Task-owned allocation calls fell
+from 48,091 to 32,068 `lean_alloc_small_object_core` calls (−33.3%) and from 16,029 to 14,026
+`lean_alloc_object` calls (−12.5%). On the 1-connection `async` profile, Task-owned small
+allocations fell from 4,036 to 2,027, with `Item.cancelled` going from 2,003 calls to zero while
+`Item.ofAction` stayed at 2,001 calls. The implemented changes are: inline the item cancellation
+check in `Item.fireWith` (removing the `Item.cancelled` IO-result wrapper on the common path),
+let `Async.await` go directly to `Join.onReady` (one acquire/register read), store `Join` waiters
+as one private linked node with an encoded watch id and construct deferred delivery items
+directly, store `Cancel` wait nodes as one private linked list with single-read/single-write
+table updates, and reuse unchanged owner-state and owner-stop options in `Ctx.rebind`.
+
+### 15.3 Paired same-host throughput
+
+Two paired invocations ran on the same host, each alternating `base head` and `head base`
+cycle order in one invocation with `defuncEcho --workers 2`, 8 connections, 1,024-byte payload.
+The first used 5,000 rounds per connection × 6 cycles; the second used 10,000 rounds per
+connection × 6 cycles. Load (1/5/15) was `11.55–13.84 / 12.52–12.98 / 10.37–10.57` for the first
+invocation and `11.50–15.01 / 10.92–11.39 / 10.71–10.85` for the second.
+
+| invocation | mode | same-invocation head/base rps ratios per cycle | median | range |
+| --- | --- | --- | ---: | ---: |
+| 8 conns × 5,000 × 6 | `async` | 0.854, 0.994, 1.130, 1.321, 1.143, 0.877 | 1.062 | 0.854–1.321 |
+| 8 conns × 5,000 × 6 | `cps` | 1.178, 0.585, 0.575, 1.147, 0.718, 0.858 | 0.788 | 0.575–1.178 |
+| 8 conns × 10,000 × 6 | `async` | 1.047, 0.948, 1.140, 1.084, 1.115, 1.069 | 1.077 | 0.948–1.140 |
+| 8 conns × 10,000 × 6 | `cps` | 0.977, 1.380, 0.735, 1.759, 1.387, 0.889 | 1.178 | 0.735–1.759 |
+
+A separate 1-connection throughput attempt was not used: runs on both binaries showed
+1-connection stalls (two `cps` runs took 114 s and 152 s for 10,000 rounds) while 8-connection
+runs completed normally; the attempt is excluded from the throughput record.
+
+### 15.4 Decision, residual and limits
+
+**Keep** the task-layer allocation/refcount reductions: the `cps` await profile shows a
+7.06–7.58% reduction in the memory/refcount/GC instruction sum (7.1% in the single-worker
+control), lower total instructions, and 7.5–8.8% fewer `lean_alloc_small_object_core` calls.
+The compiled `async` shape changed only at `Item.fireWith` in this scope: the
+`Item.cancelled` allocations it removes are gone, but the overall compiled-`async` memory share
+remains dominated by event-loop/scheduler allocations and by the `Runtime/Io.lean`
+raw-delivery path (`Conn.deliverOn` constructing a `Task.Item.ofAction` wrapper closure plus
+the `Item` record), outside the task layer this change touched. Generated `amEcho` state and
+continuation allocations are also unchanged because the generated `.St`/`.step` shapes are
+pinned by the machine contracts. The raw-delivery finding is deferred to the L244 work in
+`Runtime/Io.lean`; no edit was made to `Runtime/Io.lean`, `Sched/Executor.lean`, `Async.lean`
+code generation or `DefuncEcho.lean`.
+
+Throughput is reported, not asserted: host load was high, the async medians were near 1.06–1.08
+with ranges crossing 1, and the `cps` medians differed between the two invocations (0.788 and
+1.178) with broad within-invocation ranges. No timing threshold is set, and no stable speedup
+percentage is claimed. Historical sections §1–§14 remain unchanged.
+
+### 15.5 Exact invocations and raw records
+
+Both server binaries were built from the corresponding source trees with
+`nix develop -c lake build defuncEcho` (base `3be602b` and measured head `bfe8522`) and copied
+to the scratch paths shown in the invocations below. The callgrind script invoked from the
+checkout for each shape was:
+
+```text
+/tmp/a243-profile2.sh async 19211 1 1000 /tmp/a243-final-base-async1.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh cps   19212 1 1000 /tmp/a243-final-base-cps1.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh async 19213 8 125  /tmp/a243-final-base-async8.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh cps   19214 8 125  /tmp/a243-final-base-cps8.cg /tmp/a243-base-defuncEcho 2
+/tmp/a243-profile2.sh async 19211 1 1000 /tmp/a243-final-after-async1.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh cps   19212 1 1000 /tmp/a243-final-after-cps1.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh async 19213 8 125  /tmp/a243-final-after-async8.cg /tmp/a243-head-defuncEcho 2
+/tmp/a243-profile2.sh cps   19214 8 125  /tmp/a243-final-after-cps8.cg /tmp/a243-head-defuncEcho 2
+```
+
+The profile script ran `valgrind --tool=callgrind --instr-atstart=no --dump-instr=yes
+--callgrind-out-file=<out> <binary> <port> <mode> --workers <workers>`, waited for the port with
+a Python connect probe, slept 0.2 s, ran `callgrind_control -i on <pid>`, ran the compiled
+echo client, then `callgrind_control -i off <pid>`, slept 0.1 s, ran
+`callgrind_control --dump=<mode> <pid>`, slept 0.1 s and terminated the server. The client
+command was:
+
+```text
+/tmp/a243-echo-client 127.0.0.1 <port> <conns> <rounds> 1024
+```
+
+The single-worker controls used the same script with `--workers 1`; their callgrind output
+paths and the raw captures were:
+
+```text
+/tmp/a243-final-w1-base-async.cg  ->  /tmp/a243-final-w1-base-async.cg.1
+/tmp/a243-final-w1-after-async.cg ->  /tmp/a243-final-w1-after-async.cg.1
+/tmp/a243-final-w1-base-cps.cg    ->  /tmp/a243-final-w1-base-cps.cg.1
+/tmp/a243-final-w1-after-cps.cg   ->  /tmp/a243-final-w1-after-cps.cg.1
+/tmp/a243-final-{base,after}-{async1,cps1,async8,cps8}.cg.1
+```
+
+Those captures were retained as external scratch evidence rather than committed under
+`bench/results`.
+
+The two paired throughput invocations were run as:
+
+```text
+MODES="async cps" CONNS=8 ROUNDS=5000  PAYLOAD=1024 CYCLES=6 /tmp/a243-paired.sh \
+  /tmp/a243-base-defuncEcho /tmp/a243-head-defuncEcho /tmp/a243-paired.txt
+MODES="async cps" CONNS=8 ROUNDS=10000 PAYLOAD=1024 CYCLES=6 /tmp/a243-paired2.sh \
+  /tmp/a243-base-defuncEcho /tmp/a243-head-defuncEcho /tmp/a243-paired2.txt
+```
+
+Both scripts ran the same compiled echo client against alternating base/head servers with
+`--workers 2`, recorded `/proc/loadavg` before and after each run, and kept the raw streams
+named in the commands above. Every raw run (rps, order and same-invocation head/base ratio)
+is:
+
+| invocation | mode | cycle | order | base rps | head rps | head/base |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| 5,000 × 6 | `async` | 1 | base head | 92099.8 | 78640.7 | 0.854 |
+| 5,000 × 6 | `async` | 2 | head base | 79274.0 | 78794.4 | 0.994 |
+| 5,000 × 6 | `async` | 3 | base head | 68753.6 | 77704.5 | 1.130 |
+| 5,000 × 6 | `async` | 4 | head base | 67149.4 | 88705.7 | 1.321 |
+| 5,000 × 6 | `async` | 5 | base head | 29642.6 | 33871.2 | 1.143 |
+| 5,000 × 6 | `async` | 6 | head base | 50886.9 | 44638.1 | 0.877 |
+| 5,000 × 6 | `cps` | 1 | base head | 28108.3 | 33099.3 | 1.178 |
+| 5,000 × 6 | `cps` | 2 | head base | 37196.5 | 21762.3 | 0.585 |
+| 5,000 × 6 | `cps` | 3 | base head | 44435.0 | 25549.4 | 0.575 |
+| 5,000 × 6 | `cps` | 4 | head base | 27911.9 | 32008.0 | 1.147 |
+| 5,000 × 6 | `cps` | 5 | base head | 45947.7 | 33005.6 | 0.718 |
+| 5,000 × 6 | `cps` | 6 | head base | 46213.8 | 39665.2 | 0.858 |
+| 10,000 × 6 | `async` | 1 | base head | 53321.6 | 55845.7 | 1.047 |
+| 10,000 × 6 | `async` | 2 | head base | 65972.2 | 62536.8 | 0.948 |
+| 10,000 × 6 | `async` | 3 | base head | 58111.8 | 66236.2 | 1.140 |
+| 10,000 × 6 | `async` | 4 | head base | 61422.6 | 66582.7 | 1.084 |
+| 10,000 × 6 | `async` | 5 | base head | 62759.3 | 69986.7 | 1.115 |
+| 10,000 × 6 | `async` | 6 | head base | 76339.5 | 81626.4 | 1.069 |
+| 10,000 × 6 | `cps` | 1 | base head | 51262.0 | 50088.7 | 0.977 |
+| 10,000 × 6 | `cps` | 2 | head base | 29085.4 | 40129.3 | 1.380 |
+| 10,000 × 6 | `cps` | 3 | base head | 45160.8 | 33208.1 | 0.735 |
+| 10,000 × 6 | `cps` | 4 | head base | 26571.8 | 46745.6 | 1.759 |
+| 10,000 × 6 | `cps` | 5 | base head | 38567.3 | 53485.9 | 1.387 |
+| 10,000 × 6 | `cps` | 6 | head base | 46452.0 | 41281.5 | 0.889 |
+
+The complete allocation/refcount/GC function call counts (base → head) for each callgrind
+workload are below. Counts are Callgrind call-arc counts where the profile records a call
+arc; where Callgrind folds or omits an arc (for example through symbol folding or inlined
+allocation entry points), the count is the sum of the receiver's caller-arc entries and
+entry-execution counts, matching the printed caller tree used by `callgrind_annotate`.
+
+| workload | alloc_small | alloc_object | mark_mt | free_object | dec_ref_cold | dec_ref_known | mi_malloc | mi_free |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async`, 1 conn, workers 2 | 210,536 → 193,806 | 59,321 → 52,762 | 40,259 → 36,146 | 167,702 → 156,302 | 461,978 → 413,292 | 46,846 → 44,581 | 59,329 → 52,770 | 269,866 → 246,575 |
+| `cps`, 1 conn, workers 2 | 275,849 → 255,122 | 86,448 → 83,999 | 48,293 → 48,157 | 180,615 → 179,703 | 606,430 → 589,402 | 52,358 → 52,169 | 90,460 → 88,011 | 366,309 → 343,133 |
+| `async`, 8 conns, workers 2 | 102,312 → 99,534 | 27,945 → 27,633 | 15,254 → 14,978 | 64,722 → 64,429 | 185,874 → 179,532 | 6,272 → 6,188 | 28,009 → 27,697 | 130,322 → 127,231 |
+| `cps`, 8 conns, workers 2 | 228,951 → 208,704 | 70,099 → 68,075 | 32,574 → 32,574 | 116,011 → 116,006 | 478,041 → 461,864 | 20,901 → 20,901 | 74,195 → 72,171 | 303,146 → 280,875 |
+| `async`, 1 conn, workers 1 | 111,421 → 111,593 | 36,126 → 36,182 | 24,096 → 24,141 | 97,335 → 97,492 | 137,638 → 137,883 | 21,083 → 21,129 | 36,129 → 36,185 | 147,550 → 147,777 |
+| `cps`, 1 conn, workers 1 | 266,593 → 246,603 | 85,173 → 83,186 | 48,118 → 48,129 | 167,395 → 167,433 | 514,036 → 498,073 | 35,086 → 35,096 | 89,185 → 87,198 | 355,778 → 333,800 |
+
+## 16. Echo-path mutex and waiter-registration reductions (measured on `07e170e`)
+
+This section records the L244 echo-path lock/waiter reduction on the 0.25.0 branch
+(`07e170eaa446632d9f3150dc39f1c060a310afe7`, base `3be602b21f7d10d2a78233ca5ae209bdd40fc63e`),
+measured on 2026-12-18 on the shared workstation AMD Ryzen 9 7950X3D. Workloads were two-worker
+`defuncEcho` with the client instrumented only during the client phase (1,000 rounds x 1,024 B
+per connection). Raw callgrind captures were retained as external scratch evidence
+(`/tmp/l244-base-*.cg`, `/tmp/l244-s3g-*.cg`), not committed under `bench/results/`.
+
+### 16.1 Callgrind instruction and lock-call counts
+
+| workload | base Ir | final Ir | base pthread locks | final pthread locks | base uv locks | final uv locks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async`, 1 conn, workers 2 | 80,259,517 | 56,835,261 (-29.2%) | 150,122 | 68,142 (-54.6%) | 74,846 | 41,377 (-44.7%) |
+| `cps`, 1 conn, workers 2 | 102,488,128 | 88,792,606 (-13.4%) | 135,193 | 71,173 (-47.4%) | 66,174 | 35,079 (-47.0%) |
+| `vm`, 1 conn, workers 2 | 82,032,194 | 70,047,587 (-14.6%) | 147,434 | 78,845 (-46.5%) | 75,167 | 44,349 (-41.0%) |
+| `async`, 8 conns, workers 2 | 37,594,454 | 30,658,752 (-18.4%) | 66,023 | 42,481 (-35.7%) | 42,353 | 28,842 (-31.9%) |
+
+`ctx_acquire` call counts also fell (`async` 1c `20,754 → 17,793`, `cps` 1c `17,043 → 13,026`,
+`vm` 1c `20,306 → 18,118`, `async` 8c `13,909 → 13,620`). Names reported by ICF-folded
+symbols (`ProcessWaits.register`, `OwnerToken.mint`) were checked with `objdump`; the
+deterministic instruction/lock counts are the primary evidence.
+
+### 16.2 Paired same-host throughput and limits
+
+Interleaved base/final arms on the same loaded workstation (fresh server per arm, compiled echo
+client, no timing threshold):
+
+| workload | cycles | median final/base ratio | observed range | decision |
+| --- | ---: | ---: | ---: | --- |
+| `async`, 1 conn, 5,000 x 1,024 | 7 | 0.891 | 0.279-3.642 | noisy; no throughput claim |
+| `async`, 8 conns, 2,000 x 1,024 | 7 | 1.175 | 0.861-1.476 | noisy; no throughput claim |
+| `vm`, 1 conn, 1,000 x 1,024 | 7 | 1.275 | 0.185-6.144 | noisy; no throughput claim |
+| `cps`, 1 conn, 1,000 x 1,024 | 5 | degenerate (host outliers) | 0.0010-248.0 | no throughput claim |
+
+The host was loaded and the cps paired arm contained isolated 24-28 s host-outlier cycles; the
+paired ratios do not support a timing claim. The direct echo binary sanity run was clean
+(1 conn x 5,000 x 1,024: `26,771.8 rps`; 8 conns x 2,000 x 1,024: `96,604.7 rps`), and the
+pre-existing base failures (`#247` stop-drain SD18T/SD18TN/SD24/SD11 and `#248`
+native-registration NR8-timeout/NR9/NR13/NR24-NR26) were reproduced on base and left tracked,
+not attributed to this change. S2 owner-origin await fast path was evaluated and left deferred:
+the focused evidence did not show it as the dominant remaining cost.
+
+## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)
+
+### 17.1 Provenance, workloads and method
+
+These rows were measured on 2026-12-18 (primary records 17:55:52Z–17:57:19Z, repeat echo/H1
+records 17:57:49Z–17:58:09Z) on local host `guanyin`, kernel `6.18.67`, AMD Ryzen 9 7950X3D
+16-Core Processor, 32 online logical CPUs. The measured tree is head commit
+`ec36dfca916b078aa665c71fa188296276a4e02e` (`ec36dfc`; runtime includes `a7db89f`, `9e74ee3`,
+`39c9f16`, `444ee15`, and the contract at `ec36dfc`) against base commit
+`86ff04b280e12ec58fec810054a1bd214aacf4ec` (`86ff04b`), unpacked as an isolated archive outside
+the repository. No cloud worker was created, reused or deleted.
+
+The two connection workloads are local loopback only, one server process and one deterministic
+client, 1 connection × 1,000 rounds × 1,024-byte payload. `echo` is the old-style raw loopback
+echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`): base serves it through `Runtime.serveShared` with a
+general raw-resume body, head through `Runtime.serveSingleOwner` with the direct body. Both echo
+sides use the loop's normal wheel reading with a 60,000 ms `recvStallRaw` deadline (no
+`HarnessClock`; the 60 s timeout never fires on either side). `h1` is an H1-shaped compiled
+`Op.Interface` body (a 1-byte read per round and a fixed 1,024-byte response), base through
+`Runtime.serveShared` with the general route and head through `Runtime.serveSingleOwner` with
+`Op.leanIn c clock`. Both H1 sides create a `HarnessClock` and arm a 60,000 ms harness timer on the
+loop before serving, using `{ hcClock with swept := true }` (virtual wheel 0, same deterministic
+setup on both sides). The fixture is not the `sc-http-lean` H1 codec; H1 codec/parser cost remains
+separate in `sc-http-lean` (#141/#142/#143).
+
+The VM rows use whole-process callgrind (instrumentation on from process start, 1,000 iterations):
+`runK` is a no-scope `recvE`/`sendE` loop over a pipe pair, `runAsync` runs a leaf machine,
+`pure-attempt` runs `VM.runAsync (VM.attempt (pure (1 : Nat)))`, and `scoped` is a
+`VM.withScope`/`runAsyncScoped` control. Whole-process Ir includes startup, executor and loop
+scaffolding common to both sides; the deltas, lock counts and symbol counts are the evidence, not
+an absolute per-iteration cost.
+
+For the server workloads, callgrind is enabled only for the client exchange
+(`callgrind_control -i on` before the client, `callgrind_control -i off` after it, then
+`callgrind_control --dump`), and the server only is measured. The `locks` column is the sum of the
+`pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`.
+
+Primary load snapshots (1/5/15-minute, before/after): echo base `3.53,5.04,7.89` /
+`3.41,4.99,7.86` and head `3.41,4.99,7.86` / `3.45,4.97,7.83`; h1 base `4.94,5.26,7.91` /
+`5.35,5.33,7.92` and head `5.35,5.33,7.92` / `5.56,5.38,7.92`; VM base `5.44–5.68 / 5.36–5.41 /
+7.87–7.92` and head `5.28–5.51 / 5.34–5.38 / 7.76–7.84`. Repeat echo/H1 snapshots ranged across
+`4.86–6.16 / 5.22–5.50 / 7.62–7.66`.
+
+### 17.2 Callgrind: echo and H1-shaped fixture
+
+| workload | side | commit | Ir (primary) | locks (primary) | Ir (repeat) | locks (repeat) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `echo` | base | `86ff04b` | 53,502,425 | 4,159,332 | 53,519,958 | 4,159,332 |
+| `echo` | head | `ec36dfc` | 40,878,202 | 2,048,790 | 40,907,575 | 2,051,704 |
+| `h1` | base | `86ff04b` | 62,095,412 | 4,595,998 | 62,062,890 | 4,593,553 |
+| `h1` | head | `ec36dfc` | 49,794,961 | 2,545,472 | 49,786,744 | 2,545,472 |
+
+Primary deltas head against base: echo Ir −12,624,223 (−23.6%), locks −2,110,542 (−50.7%); h1 Ir
+−12,300,451 (−19.8%), locks −2,050,526 (−44.6%). In the echo primary record, base shows
+`np_ctx_raw_register_t=222,111` and `np_ctx_raw_take_t=190,000` with no `np_ctx_direct_` row; head
+shows `np_ctx_raw_register_t=n/a`, `np_ctx_raw_take_t=n/a` and a `np_ctx_direct_` symbol-class sum
+of `702,004` self Ir (the symbol classes differ, so this is not a same-symbol delta).
+
+### 17.3 Callgrind: VM `runK`, `runAsync`, `pure-attempt` and scoped control (whole-process)
+
+| arm | side | commit | Ir | locks | RawCell Ir | VmCell/`vm_cell` Ir |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `runK` (no scope, recv/send loop) | base | `86ff04b` | 216,444,456 | 2,808,048 | 268,131 | n/a |
+| `runK` | head | `ec36dfc` | 207,757,441 | 2,560,048 | n/a | n/a |
+| `runAsync` (leaf machine) | base | `86ff04b` | 184,911,068 | 320,918 | 658,931 | n/a |
+| `runAsync` | head | `ec36dfc` | 178,956,663 | 0 | n/a | 123,000 |
+| `pure-attempt` (`attempt (pure 1)`) | base | `86ff04b` | 182,545,742 | 128,384 | 486,921 | n/a |
+| `pure-attempt` | head | `ec36dfc` | 175,168,725 | 0 | n/a | n/a |
+| `scoped` (`withScope` `runK`) | base | `86ff04b` | 222,731,669 | 3,304,110 | 512,131 | n/a |
+| `scoped` | head | `ec36dfc` | 223,303,007 | 3,304,110 | 512,000 | n/a |
+
+- `runK`: Ir −8,687,015 (−4.0%), locks −248,000 (−8.8%). The head still uses the raw registry
+  (`np_ctx_raw_register_t=222,000`, `np_ctx_raw_take_t=190,000`, unchanged from base); the
+  reduction is the per-leaf `Std.Mutex` delivery-vs-cancellation gate and retirement locks removed
+  only for `scope = none`.
+- `runAsync`: Ir −5,954,405 (−3.2%), locks −320,918 to 0 (all pthread mutex rows gone); base
+  `RawCell` 658,931 → head `np_vm_cell_*` self Ir 123,000 (42,000 new + 31,000 await + 21,000
+  resolve + other matching symbol rows; the annotate output is the source of truth).
+- `pure-attempt`: Ir −7,377,017 (−4.0%), locks −128,384 to 0; no cell allocation on head. The
+  earlier scratch single-process microbenchmark of `attempt (pure 1)` (10,542,688 base vs
+  10,770,681 head before pure-body normalization) used a different instrument and is not an
+  official row here; the official MEASURE whole-process row is 182,545,742 → 175,168,725 Ir.
+- `scoped` control: locks `3,304,110` and `RawCell` `~512,000` identical base/head; head Ir
+  +571,338 (+0.3%, within host/noise). The guarded scoped path is retained unchanged.
+
+### 17.4 Paired same-host throughput, decision, residual and limits
+
+Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 1,000 rounds ×
+1,024 bytes, base `86ff04b` against head `ec36dfc`, order alternating `base,head` / `head,base`,
+load snapshot `5.42,5.37,7.76` constant.
+
+| cycle | order | base rps | head rps | head/base |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | base head | 19,996.80 | 24,322.02 | 1.2163 |
+| 2 | head base | 25,409.09 | 26,828.35 | 1.0559 |
+| 3 | base head | 25,744.00 | 25,374.91 | 0.9857 |
+| 4 | head base | 26,204.76 | 26,607.77 | 1.0154 |
+| 5 | base head | 26,567.48 | 26,082.42 | 0.9817 |
+| 6 | head base | 25,324.79 | 25,658.13 | 1.0132 |
+
+Head/base ratios are 1.2163, 1.0559, 0.9857, 1.0154, 0.9817, 1.0132 (median ~1.0143; range
+0.9817–1.2163). With concurrent host work and first-cycle warmup/noise, the paired decision is
+`inconclusive; no throughput claim`; callgrind instruction/lock counts are the primary evidence
+and no timing threshold or guaranteed speedup ratio is asserted. The measured `ec36dfc` fixture
+printed a stale prior-cycle `baseRps`/`ratio` on head-first per-side records; the table derives
+each ratio from the same-cycle recorded base and head rps rows, and the accompanying
+`measure_paired` repair resets per-cycle rate state for future runs.
+
+**Decision:** keep the opt-in single-owner direct serving path and the VM no-scope/pure-body/
+lock-free `runAsync` paths: callgrind shows the intended raw-registry/direct-wrapper lock and
+symbol work reduced or removed, while default `serveShared`/group/pinned/`Conn`/`Op.Interface`/
+public `RawCell` and scoped paths remain unchanged.
+
+**Limits and residuals.** The connection rows are local loopback only, and the H1-shaped fixture
+is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`,
+#141/#142/#143). The direct route is opt-in only and falls back to the general ticketed path for
+default context, `serveShared`/group/pinned connections, cross-thread calls, an occupied
+same-direction slot, withdrawable/timeout/control forms, unswept deadlined reads, awaited
+`Conn.*` and `sleepRaw`/`acceptRaw`; overlapping reads on one connection are unsupported (the C
+shim has one native read slot), overlapping same-direction writes queue through the fallback,
+`Conn.setDelivery` is refused on a direct view, and `directOpCounts` counts raw leaves only
+(`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted). Per-connection
+accept, `ServeBodySlot` and `OwnerStop` registration/commit remain on the `serveSingleOwner`
+path and are not eliminated by the raw fast path; direct `recvStallRaw` deadline expiry is not
+exercised by the contract. VM numbers are whole-process counts, not per-operation costs; the
+lock-free cell still allocates one native cell per non-pure machine that reaches `runAsync`, and
+`pureBody?` covers `.pure`, `.tryE` and `.tryAbortE` over a pure body only. Raw callgrind files,
+annotate output and `records.txt` were kept as external scratch evidence and are not committed
+under `bench/results/`.
+
+### 17.5 Exact invocations and raw records
+
+Primary (from the worktree at `ec36dfc`, all exit 0):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side head --tree . --out /tmp/f246-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side head --tree . --out /tmp/f246-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side base --tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --iterations 1000
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload vm --side head --tree . --out /tmp/f246-measure --iterations 1000
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired --tree . --base-tree /tmp/f246-base --out /tmp/f246-measure --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024 --cycles 6
+```
+
+Repeat echo/H1 in a second scratch output directory (same arguments, with the base-side commit
+named in the commands below):
+
+```text
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side base --tree /tmp/f246-base --out /tmp/f246-measure-rep --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload echo --side head --tree . --out /tmp/f246-measure-rep --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side base --tree /tmp/f246-base --out /tmp/f246-measure-rep --commit 86ff04b280e12ec58fec810054a1bd214aacf4ec --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload h1 --side head --tree . --out /tmp/f246-measure-rep --conns 1 --rounds 1000 --payload 1024
+```
+
+Raw records and profiles (external scratch, not committed):
+
+```text
+/tmp/f246-measure/records.txt
+/tmp/f246-measure-rep/records.txt
+/tmp/f246-measure/echo-base.annotate.txt
+/tmp/f246-measure/echo-head.annotate.txt
+/tmp/f246-measure/h1-base.annotate.txt
+/tmp/f246-measure/h1-head.annotate.txt
+/tmp/f246-measure/vm-base-runK.annotate.txt
+/tmp/f246-measure/vm-head-runK.annotate.txt
+/tmp/f246-measure/vm-base-runAsync.annotate.txt
+/tmp/f246-measure/vm-head-runAsync.annotate.txt
+/tmp/f246-measure/vm-base-pure-attempt.annotate.txt
+/tmp/f246-measure/vm-head-pure-attempt.annotate.txt
+/tmp/f246-measure/vm-base-scoped.annotate.txt
+/tmp/f246-measure/vm-head-scoped.annotate.txt
+```

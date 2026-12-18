@@ -2,8 +2,8 @@
 #
 # Accepted PinnedConn server contract. See tests/pinned-conn-contract.md.
 #
-# Resolve the local packages and build the controls executable once in a clean checkout; the guard below
-# checks `.lake/packages`, which this setup step creates:
+# Resolve the local packages and build the controls executable once in a clean checkout. The setup below
+# ensures `.lake/packages` exists for this empty-package manifest without fetching or mutating the manifest:
 #
 #   nix develop -c lake build controls
 #
@@ -100,8 +100,8 @@ is_nat() {
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Runtime/Net.lean ]] || setup_error "LeanIn/Runtime/Net.lean is absent"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; run 'nix develop -c lake build controls' in this checkout first" \
+[[ -d .lake/packages ]] || mkdir -p .lake/packages ||
+  setup_error "cannot create .lake/packages" \
     "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"

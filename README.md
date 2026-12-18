@@ -92,6 +92,7 @@ nix develop -c bash tests/signal-contract.sh SG1      # the per-delivery signal 
 nix develop -c bash tests/machine-bracket-contract.sh MB1   # finalizer brackets and compiled finalizers (MB1–MB17)
 nix develop -c bash tests/machine-await-contract.sh MA1     # pinned-body machine-await, spawned bracket-task settlement and machine-awaitable pinned sends (MA1–MA17)
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
+nix develop -c bash tests/worker-observation-contract.sh WO1  # task-op worker and owner-lane observations (WO1–WO6)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
 nix develop -c bash tests/public-wake-contract.sh PWC1      # public wake/waiter contract and controls --public-wake (PARSER, PWC1–PWC8)
 nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff common core (C1–C5)
@@ -101,6 +102,7 @@ nix develop -c bash tests/mpsc-control-contract.sh MH7      # MPSC control-prior
 nix develop -c bash tests/pinned-recv-contract.sh PR-a      # pinned receives (PR-a–PR-i)
 nix develop -c bash tests/teardown-order-contract.sh TO1    # pinned-group teardown order (TO1)
 nix develop -c bash tests/pinned-conn-contract.sh SC1       # accepted connection contract (SC1–SC6)
+nix develop -c bash tests/pinned-placement-entry-contract.sh PE1  # public pinned-lane placement entry from unpinned steps (PE1–PE13)
 nix develop -c bash tests/lane-integration-contract.sh LI1  # wake adapters and controls --lane-handoff (LI1–LI5, LI8, base)
 nix develop -c bash tests/lane-benchmark-contract.sh LB1  # handoff/native-sync benchmark grammar and campaign records (LB1–LB8)
 nix develop -c bash tests/handoff-hang-contract.sh HH1    # handoff-matrix SPSC hang contract (HH1–HH3)
@@ -194,7 +196,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | Document                                                           | Contents                                                                                                                             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | [`PLAN.md`](docs/PLAN.md#012-roadmap)                              | The plan, the 0.12 roadmap that shipped, and the status                                                                              |
-| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.24.0 follow-up roadmap: the next-release draft items                                                                          |
+| [`ROADMAP.md`](ROADMAP.md)                                         | The 0.25.0 follow-up roadmap: the next-release draft items                                                                          |
 | [`docs/releases/0.14.0.md`](docs/releases/0.14.0.md)               | The 0.14.0 release record: the stream abstraction and the pinning work                                                               |
 | [`docs/releases/0.14.1.md`](docs/releases/0.14.1.md)               | The 0.14.1 release record: fixture repairs, rehome robustness, listener close, and the pinned-cell wake fixes                                  |
 | [`docs/releases/0.15.0.md`](docs/releases/0.15.0.md)               | The 0.15.0 release record: async-def awaitability, the stream seam's next half, and runtime robustness                              |
@@ -209,6 +211,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/releases/0.22.1.md`](docs/releases/0.22.1.md)               | The 0.22.1 release record: the serveShared non-pinned published-route fix for capability-less awaits |
 | [`docs/releases/0.23.0.md`](docs/releases/0.23.0.md)               | The 0.23.0 release record: machine-awaitable pinned send and the M4 socket-effects scope |
 | [`docs/releases/0.24.0.md`](docs/releases/0.24.0.md)               | The 0.24.0 release record: true separate-host echo, controlled UDP receive and the raw-registration hot-path fix |
+| [`docs/releases/0.25.0.md`](docs/releases/0.25.0.md)               | The 0.25.0 release record: echo-profile allocation/lock follow-ups, machine-direct fast paths and pinned-lane entry |
 | [`ROADMAP-0.14.md`](ROADMAP-0.14.md)                               | The 0.14.0 plan: the stream abstraction, pipes and subprocess stdio, and the accept-time pinning work                               |
 | [`docs/decisions.md`](docs/decisions.md)                           | D0–D39 plus the R1 rider, all closed, each with its evidence — and the limits each entry leaves open                                |
 | [`docs/channels.md`](docs/channels.md)                             | The bounded channel mailbox pattern, its native core, owner-route wake and sibling handoffs                                          |
@@ -219,6 +222,8 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/design/13-runtime-contract.md`](docs/design/13-runtime-contract.md) | The backend-neutral lower-layer runtime contract, pure Lean protocol model and trusted-base/refinement-obligation register   |
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL5 and the base-absence observation)                                           |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
+| [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
+| [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |
 | [`docs/tokio-workplan.md`](docs/tokio-workplan.md)                 | The eighteen deliverables of the current milestone, with the evidence each requires                                                  |
 | [`docs/nats-transport-plan.md`](docs/nats-transport-plan.md)       | The NATS transport workplan: deliverables, start gates, and the order each unblocks the next                                         |
@@ -267,4 +272,5 @@ Copyright 2026 Scidonia Limited.
 - **0.22.1** — patch fix for the `serveShared` handler-entry placement regression exposed by the guarded compiled-await path (#233): capability-less awaits on a non-pinned, non-default connection now follow the connection's published serving route instead of falling back to the awaiting context's shared route; pinned/owner-stop and default-context behavior unchanged; adds the compiled-body `CMS2` regression. Released as `v0.22.1` ([`docs/releases/0.22.1.md`](docs/releases/0.22.1.md)).
 - **0.23.0** — machine-awaitable pinned send (`PinnedConn.sendAsync` / `sendAllAsync`, typed `LeanIn.Net.Error`, full-write and explicit empty-no-op semantics, owner-lane/stop/cancel/abort contracts, MA14-MA17) and the M4 socket-effects scope pin (#232 S1, #185 S0). Existing `PinnedConn.send`/`sendAll` unchanged; #232 S2 and downstream W14 measurement deferred. Released as `v0.23.0` ([`docs/releases/0.23.0.md`](docs/releases/0.23.0.md)).
 - **0.24.0** — true VPC-internal separate-host echo benchmark (#213), controlled no-loss UDP receive with private retained reader and capacity-one slot (#238), and the cached `NETUV_RAW_CHECK` hot-path fix (#242). The C218 formal-contract track and #232 S2 remain outside this release. Released as `v0.24.0` ([`docs/releases/0.24.0.md`](docs/releases/0.24.0.md)).
+- **0.25.0** — echo-profile performance follow-ups: Task allocation/refcount reductions (#243), runtime lock and waiter-registration reductions (#244), public worker/owner-lane observations (#249), single-owner machine-direct connection and VM fast paths (#246/#251), and the public pinned-lane entry/awaitable settlement from unpinned tasks (#252). Released as `v0.25.0` ([`docs/releases/0.25.0.md`](docs/releases/0.25.0.md)).
 - **0.16.0** - scoped spawn: `Process.withSpawn`/`withSpawnPinned` brackets guarantee kill-then-await on every exit path, making the live-child release refusal structurally impossible for scoped spawns (#171); the `select!` sugar desugars heterogeneous branches onto the homogeneous select (#167); `Runtime.withDeadline` races a deadline with full-protocol loser cancellation (#168); and `Registry.cancelAll` cancels all members with exactly-once cleanup held under a two-carrier race (#169). Released as `v0.16.0` ([`docs/releases/0.16.0.md`](docs/releases/0.16.0.md)).

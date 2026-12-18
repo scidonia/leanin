@@ -131,6 +131,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
 #include <time.h>
 #include <string.h>
 
@@ -520,6 +521,24 @@ typedef struct {
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; } raw_entry_t;
 typedef struct { lean_object *k; uint64_t ticket; uint32_t id; uint32_t idx; uint32_t op; } raw_extra_t;
 
+/* **The owner-only direct slot table.** A direct single-owner connection has at most one raw read and one raw
+   write outstanding at a time, so the table has one slot per `(connection index, direction)` and takes no lock:
+   only the loop's owner thread registers, takes, clears and sweeps it. It is separate from the raw registry so a
+   direct registration never touches `raw_lock` and the general registry keeps its own exact-ticket protocol.
+   Entries carry the full generation-bearing connection identity, the high-bit direct stamp, and for a read the
+   absolute deadline on the loop's wheel clock (`DIRECT_NO_DEADLINE` when the read is unbounded). The table and
+   its compact armed-deadline list are allocated lazily on first use; `direct_drain` frees both. */
+#define DIRECT_OPS 2
+#define MAX_DIRECT (DIRECT_OPS * MAX_CONN)
+#define DIRECT_STAMP_BIT 0x8000000000000000ULL
+#define DIRECT_NO_DEADLINE UINT64_MAX
+typedef struct {
+  lean_object *k;
+  uint32_t id;
+  uint64_t stamp;
+  uint64_t deadline;
+} direct_entry_t;
+
 /* **A connection's delivery route, published once.** The runtime installs a connection's route before the
    body's first step and only reads it afterwards, from whichever thread delivers a completion. This cell is
    that one-shot slot: `np_route_cell_publish` fills it and `np_route_cell_acquire` reads it, with an empty
@@ -707,6 +726,148 @@ LEAN_EXPORT lean_object *np_join_value_acquire(b_lean_obj_arg cell_arg) {
   return lean_io_result_mk_ok(r);
 }
 
+/* **A VM runAsync single-shot completion cell.** One machine completion meets one awaited continuation across
+   threads, with no mutex. The cell holds two atomic slots:
+
+   - `result`: NULL while unresolved, then the published value, owned by the cell. A compare-exchange from NULL
+     is the first-wins resolution; a losing or duplicate resolve drops its own reference and reports no waiter.
+   - `waiter`: NULL while no continuation is parked, then the awaited resume closure, owned by the cell until
+     claimed by the resolver or withdrawn by the awaiter. Every claim and every withdrawal is an atomic
+     exchange with NULL, so exactly one side moves the closure out.
+
+   The logical states are: empty (both NULL before a park), awaiting (`result` NULL, `waiter` set), and
+   resolved (`result` non-NULL, `waiter` NULL or a transient parking/withdrawal overlap). The cell is a Lean
+   external object: its finalizer drops both retained references if still present and frees the cell;
+   `foreach` reports both so a traversal that marks the cell's graph multi-threaded reaches them. It is marked
+   multi-threaded at creation because the completing and awaiting threads differ.
+
+   Order. The resolution CAS, the waiter store, the result loads and the two waiter exchanges are all
+   `memory_order_seq_cst`. N1570 7.17.3p5-6 gives all sequentially consistent operations a single total order
+   consistent with each operation's modification order, which is what makes the two-slot handshake sound: if
+   the awaiter's final result load reads NULL it precedes the resolver's CAS in the total order, so the
+   resolver's later waiter exchange follows the awaiter's waiter store and must observe and claim it; if the
+   load reads the result, the awaiter tries to withdraw its waiter and the single exchange on `waiter` lets
+   exactly one side win. Acquire/release alone (N1570 7.17.3p2-p4, 5.1.2.4p10-p11) does not rule out both
+   sides missing the other on the two different slots. Publication still marks a non-scalar value or closure
+   multi-threaded before making it reachable through either slot.
+
+   Invariants: `result` never changes after its first CAS; `waiter` is written by at most one await and moved
+   out by exactly one exchange (or left for the finalizer if the cell dies unresolved); a resolve claims at
+   most one waiter and returns it once. */
+typedef struct {
+  lean_object *result;
+  lean_object *waiter;
+} vm_cell_t;
+
+static void vm_cell_finalize(void *data);
+static void vm_cell_foreach(void *data, b_lean_obj_arg fn);
+
+static lean_external_class *g_vm_cell_class;
+static uv_once_t g_vm_cell_once = UV_ONCE_INIT;
+
+static void init_vm_cell_class(void) {
+  g_vm_cell_class = lean_register_external_class(vm_cell_finalize, vm_cell_foreach);
+}
+
+/* Drop the cell's retained result and any unclaimed waiter, then release the cell. Both were marked
+   multi-threaded before publication, so these releases may run on any thread. */
+static void vm_cell_finalize(void *data) {
+  vm_cell_t *cell = (vm_cell_t *)data;
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_ACQUIRE);
+  if (r != NULL) lean_dec(r);
+  lean_object *w = __atomic_load_n(&cell->waiter, __ATOMIC_ACQUIRE);
+  if (w != NULL) lean_dec(w);
+  free(cell);
+}
+
+/* Report the cell's retained result and waiter as Lean objects the cell keeps alive, so a traversal that
+   marks the cell's graph multi-threaded reaches them too. The callback consumes the reference it is handed
+   and the runtime keeps its own reference to the callback, so both are incremented here and the cell's own
+   references are not moved. */
+static void vm_cell_foreach(void *data, b_lean_obj_arg fn) {
+  vm_cell_t *cell = (vm_cell_t *)data;
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_ACQUIRE);
+  if (r != NULL) {
+    lean_inc(r);
+    lean_inc(fn);
+    lean_apply_1(fn, r);
+  }
+  lean_object *w = __atomic_load_n(&cell->waiter, __ATOMIC_ACQUIRE);
+  if (w != NULL) {
+    lean_inc(w);
+    lean_inc(fn);
+    lean_apply_1(fn, w);
+  }
+}
+
+/* An empty cell, marked multi-threaded at creation because the completing and awaiting threads differ. */
+LEAN_EXPORT lean_object *np_vm_cell_new(void) {
+  uv_once(&g_vm_cell_once, init_vm_cell_class);
+  vm_cell_t *cell = (vm_cell_t *)malloc(sizeof(vm_cell_t));
+  if (cell == NULL)
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+      "VM.runAsync: the completion cell could not be allocated")));
+  cell->result = NULL;
+  cell->waiter = NULL;
+  lean_object *o = lean_alloc_external(g_vm_cell_class, cell);
+  lean_mark_mt(o);
+  return lean_io_result_mk_ok(o);
+}
+
+/* Resolve first-wins, taking ownership of `v`. A successful CAS publishes `v` as the cell's result and
+   reports `none` unless a waiter was already parked; then the single exchange moves that waiter out and
+   returns it as `some waiter`, so the caller invokes it on the resolving thread exactly once. A duplicate
+   resolution loses the CAS, drops `v`, and reports `none`. The published result is marked multi-threaded
+   before the exchange, so the resolving thread and any later reader share it safely. */
+LEAN_EXPORT lean_object *np_vm_cell_resolve(b_lean_obj_arg cell_arg, lean_object *v) {
+  vm_cell_t *cell = (vm_cell_t *)lean_get_external_data(cell_arg);
+  if (!lean_is_scalar(v)) lean_mark_mt(v);
+  lean_object *expected = NULL;
+  if (!__atomic_compare_exchange_n(&cell->result, &expected, v, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    lean_dec(v);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  lean_object *w = __atomic_exchange_n(&cell->waiter, NULL, __ATOMIC_SEQ_CST);
+  if (w == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_object *r = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(r, 0, w);
+  return lean_io_result_mk_ok(r);
+}
+
+/* Park `resume`, taking ownership of it, or return the already-published result as `some result` (owning a
+   reference and dropping the unused resume). The first load takes the fast path of an already-resolved cell;
+   otherwise the resume is stored in `waiter` and the result is loaded again. A second NULL load means the
+   waiter is parked and the resolver's later exchange will claim it. A non-NULL second load races with the
+   resolver: the single exchange on `waiter` decides whether this call withdraws its own resume and runs it
+   with the result, or the resolver already claimed it and will run it. The resume is marked multi-threaded
+   before it becomes reachable through `waiter`. */
+LEAN_EXPORT lean_object *np_vm_cell_await(b_lean_obj_arg cell_arg, lean_object *resume) {
+  vm_cell_t *cell = (vm_cell_t *)lean_get_external_data(cell_arg);
+  lean_object *r = __atomic_load_n(&cell->result, __ATOMIC_SEQ_CST);
+  if (r != NULL) {
+    lean_dec(resume);
+    lean_inc(r);
+    lean_object *some = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(some, 0, r);
+    return lean_io_result_mk_ok(some);
+  }
+  if (!lean_is_scalar(resume)) lean_mark_mt(resume);
+  __atomic_store_n(&cell->waiter, resume, __ATOMIC_SEQ_CST);
+  r = __atomic_load_n(&cell->result, __ATOMIC_SEQ_CST);
+  if (r == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_object *w = __atomic_exchange_n(&cell->waiter, NULL, __ATOMIC_SEQ_CST);
+  if (w == NULL)
+    return lean_io_result_mk_ok(lean_box(0));
+  lean_dec(w);
+  lean_inc(r);
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, r);
+  return lean_io_result_mk_ok(some);
+}
+
 /* **A 64-bit atomic cell shared by Lean threads.** The scheduler's per-worker readiness bits are written by a
    pusher on whatever thread delivers work and read by a parking carrier under the shared cell's lock, so the
    word itself must be atomic rather than a `List Bool` in a mutex-guarded structure. This cell is that word: an
@@ -865,6 +1026,16 @@ struct loop_ctx {
   size_t raw_live_count;
   uv_mutex_t raw_lock;
   int raw_up;
+  /* The lazy owner-only direct slot table and its compact list of armed read slots. `direct_live_count` is
+     maintained by every owner-thread insert/remove, and the two counters are relaxed atomics read only by the
+     read-only per-loop observation. */
+  direct_entry_t *direct;
+  uint32_t *direct_deadlines;
+  size_t direct_deadline_n;
+  size_t direct_live_count;
+  uint64_t direct_stamp_seq;
+  uint64_t direct_hits;
+  uint64_t direct_fallbacks;
   /* Each event records its kind, connection, argument, the private registration ticket it belongs to, and the
      loop epoch current when it was queued. The public drain still yields the established (kind, conn, arg)
      prefix; the private ticketed drain appends the ticket words, and both drop records from an earlier epoch. */
@@ -880,6 +1051,9 @@ struct loop_ctx {
   int loop_running;
   submit_t sub[MAX_SUBMIT];
   int sub_head, sub_n;
+  /* Acquire-loaded mirror of `sub_head < sub_n`, written under `sub_lock` after every queue insertion or
+     removal. It only says that the queue may hold work; a stale true bit costs a locked empty check. */
+  int sub_pending;
   /* Submission slots reserved for the commit of a move in flight (guarded by `sub_lock`). Every ordinary
      admission counts them, so a reserved slot cannot be taken by other work before the target consumes it. */
   int sub_reserved;
@@ -892,6 +1066,9 @@ struct loop_ctx {
      registrations do not scan the environment per operation. */
   int raw_check;
   int stopping;
+  /* Acquire-loaded mirror of `stopping`, written under `sub_lock` alongside every `stopping` assignment, so
+     the loop thread can test for a stop without taking the lifecycle lock. */
+  int stopping_mirror;
   int listening;
   /* How this context's listening handle was obtained: 0 none, 1 SO_REUSEPORT, 2 plain listener (the
      fallback acceptor's own socket, which it alone accepts from). */
@@ -923,6 +1100,8 @@ struct loop_ctx {
   int res_intent_n;
   uint32_t res_cancel[MAX_RES_CANCEL];
   int res_cancel_n;
+  /* Acquire-loaded mirror of `res_cancel_n > 0`, written under `resint_lock` with every list change. */
+  int res_cancel_pending;
   resolve_slot_t resolved[MAX_RESOLVE];
   resolve_req_t *res_requests[MAX_RESOLVE_REQ];
   /* Child processes, kept apart from the connection table: a `uv_process_t` handle has its own callbacks and
@@ -942,6 +1121,25 @@ static loop_ctx g_default_ctx = { .ops_report = -1 };
    already adopted the descriptor. The caller holds `sub_lock`. */
 static int submit_room(loop_ctx *ctx) {
   return ctx->sub_n + ctx->sub_reserved < MAX_SUBMIT;
+}
+
+/* Refresh the queue's lock-free presence mirror. Every queue insertion and removal holds `sub_lock` and calls
+   this, so an acquire load that returns 0 proves the queue held no submission at that moment; a stale 1 is
+   safe because the reader still takes the lock and finds the authoritative range. */
+static void sub_publish_locked(loop_ctx *ctx) {
+  __atomic_store_n(&ctx->sub_pending, ctx->sub_head < ctx->sub_n, __ATOMIC_RELEASE);
+}
+
+/* Assign the stop flag and publish its acquire-readable mirror. Every write of `ctx->stopping` happens under
+   `sub_lock` (or while the context has no lock and is single-threaded during construction/teardown). */
+static void stopping_set_locked(loop_ctx *ctx, int v) {
+  ctx->stopping = v;
+  __atomic_store_n(&ctx->stopping_mirror, v, __ATOMIC_RELEASE);
+}
+
+/* Refresh the cancel-list mirror under `resint_lock` after any change to `res_cancel_n`. */
+static void res_cancel_publish_locked(loop_ctx *ctx) {
+  __atomic_store_n(&ctx->res_cancel_pending, ctx->res_cancel_n > 0, __ATOMIC_RELEASE);
 }
 
 /* **Opaque context identities.** A handle `np_uv_ctx_new` returns is an identity, never a storage address: a
@@ -972,14 +1170,21 @@ struct ctx_owner {
 typedef struct ctx_entry {
   uint64_t id;
   loop_ctx *ctx;
-  /* Admitted export calls and live asynchronous operations that may still touch `ctx`. Both are changed only
-     under `g_ctx_lock`. The free path seals the entry so no new admission enters, waits for the admitted calls
-     to retire, retires the loop, then requires the callbacks to have retired before releasing the storage.
-     While an owner record is published, `uses` also carries the record's own reference; the drain excludes it,
-     because the record is not an admitted call and only the successful free path retires it. */
+  /* Admitted export calls and live asynchronous operations that may still touch `ctx`. All accesses are atomic:
+     admission increments it under `g_ctx_lock` after checking `sealed`, while release decrements it without the
+     lock. The free path seals the entry so no new admission enters, waits for the admitted calls to retire,
+     retires the loop, then requires the callbacks to have retired before releasing the storage. While an owner
+     record is published, `uses` also carries the record's own reference; the drain excludes it, because the
+     record is not an admitted call and only the successful free path retires it. */
   size_t uses;
   size_t callbacks;
-  int sealed; /* no new use may be admitted; one free owns the teardown */
+  /* Atomic flag under `g_ctx_lock` writes: no new use may be admitted; one free owns the teardown. Release
+     tests it with an atomic load so the unsealed path takes no lock. */
+  int sealed;
+  /* How many `ctx_release` calls are still touching this entry. Release increments it before its atomic `uses`
+     decrement and decrements it as its last access; the free path waits until it is zero before releasing the
+     entry, so a lock-free release can never observe freed storage. */
+  size_t release_gate;
   /* The immutable owner record, or NULL while the context is unbound. It is published exactly once, under
      `g_ctx_lock`, by native `np_uv_ctx_bind_owner`; no loop-affine call claims it implicitly. Handle 0 is never
      registered and never bound. */
@@ -1022,8 +1227,11 @@ static int ctx_acquire(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
   if (!g_ctx_lock_up) return 0;
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
-  if (e == NULL || e->sealed) { uv_mutex_unlock(&g_ctx_lock); return 0; }
-  e->uses++;
+  if (e == NULL || __atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return 0;
+  }
+  __atomic_fetch_add(&e->uses, 1, __ATOMIC_SEQ_CST);
   *out = e->ctx;
   *ref = e;
   uv_mutex_unlock(&g_ctx_lock);
@@ -1047,16 +1255,26 @@ static int ctx_owner_check(ctx_entry *ref) {
    it. The caller holds `g_ctx_lock`. */
 static int ctx_uses_retired(ctx_entry *e) {
   ctx_owner *owner = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
-  return e->uses == (owner != NULL ? owner->uses : 0);
+  return __atomic_load_n(&e->uses, __ATOMIC_ACQUIRE) == (owner != NULL ? owner->uses : 0);
 }
 
-/* Drop an admitted call's reference. A NULL entry is the default context, which holds none. */
+/* Drop an admitted call's reference. A NULL entry is the default context, which holds none. The unsealed path
+   is lock-free: the release gate is raised before the atomic decrement and lowered as the last touch of the
+   entry, so the free path's gate check covers every access a release makes. Only when the entry is already
+   sealed (teardown) does release take `g_ctx_lock` and broadcast, so the waiting free sees the retired count.
+   The sequentially consistent operations order the gate, the use count and the seal check so a free that
+   observes a retired count either also observes the gate or waits for the release's broadcast. */
 static void ctx_release(ctx_entry *ref) {
   if (ref == NULL) return;
-  uv_mutex_lock(&g_ctx_lock);
-  if (ref->uses > 0) ref->uses--;
-  if (ref->sealed && ctx_uses_retired(ref)) uv_cond_broadcast(&g_ctx_cond);
-  uv_mutex_unlock(&g_ctx_lock);
+  __atomic_fetch_add(&ref->release_gate, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_sub(&ref->uses, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&ref->sealed, __ATOMIC_SEQ_CST)) {
+    uv_mutex_lock(&g_ctx_lock);
+    if (__atomic_load_n(&ref->sealed, __ATOMIC_ACQUIRE) && ctx_uses_retired(ref))
+      uv_cond_broadcast(&g_ctx_cond);
+    uv_mutex_unlock(&g_ctx_lock);
+  }
+  __atomic_fetch_sub(&ref->release_gate, 1, __ATOMIC_SEQ_CST);
 }
 
 /* Admit one loop-affine call on a nonzero handle without ever claiming ownership. The registry lock resolves
@@ -1076,8 +1294,11 @@ static int ctx_admit_affine(uint64_t handle, loop_ctx **out, ctx_entry **ref, in
   if (!g_ctx_lock_up) return 0;
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
-  if (e == NULL || e->sealed) { uv_mutex_unlock(&g_ctx_lock); return 0; }
-  e->uses++;
+  if (e == NULL || __atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
+    uv_mutex_unlock(&g_ctx_lock);
+    return 0;
+  }
+  __atomic_fetch_add(&e->uses, 1, __ATOMIC_SEQ_CST);
   uv_mutex_unlock(&g_ctx_lock);
   if (!ctx_owner_check(e)) {
     ctx_release(e);
@@ -1105,7 +1326,8 @@ static void ctx_cb_release(loop_ctx *ctx) {
   if (ctx == NULL || ctx->reg == NULL) return;
   uv_mutex_lock(&g_ctx_lock);
   if (ctx->reg->callbacks > 0) ctx->reg->callbacks--;
-  if (ctx->reg->callbacks == 0 && ctx->reg->sealed) uv_cond_broadcast(&g_ctx_cond);
+  if (ctx->reg->callbacks == 0 && __atomic_load_n(&ctx->reg->sealed, __ATOMIC_ACQUIRE))
+    uv_cond_broadcast(&g_ctx_cond);
   uv_mutex_unlock(&g_ctx_lock);
 }
 
@@ -1131,9 +1353,10 @@ static uint64_t ctx_id_assign(loop_ctx *ctx) {
     if (e != NULL) {
       e->id = g_ctx_next_id;
       e->ctx = ctx;
-      e->uses = 0;
+      __atomic_store_n(&e->uses, 0, __ATOMIC_SEQ_CST);
       e->callbacks = 0;
-      e->sealed = 0;
+      __atomic_store_n(&e->sealed, 0, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&e->release_gate, 0, __ATOMIC_SEQ_CST);
       e->owner = NULL;
       id = e->id;
       g_ctx_entries[g_ctx_entries_n++] = e;
@@ -1573,6 +1796,730 @@ LEAN_EXPORT lean_object *np_ctx_raw_live(uint64_t handle) {
   CTX_RETURN(lean_io_result_mk_ok(lean_box(live)));
 }
 
+/* **The direct slot table's owner-only protocol.**
+   `direct_index` maps `(full id, direction)` to the one slot table entry for it (direction 0 is read, 1 is
+   write); the slot's stored full id still has to match the event exactly. `direct_ensure` lazily allocates the
+   table and its armed-deadline list; allocation failure refuses the registration. `direct_deadline_remove`
+   compacts the armed-deadline list when a read slot is taken or cleared, and `direct_validate` checks the
+   bookkeeping under `NETUV_RAW_CHECK`. All of these run on the loop owner thread, except where noted for the two
+   relaxed counters. */
+static int direct_index(uint32_t full_id, uint32_t op, size_t *out) {
+  uint32_t idx = full_id & CONN_IDX_MASK;
+  if (idx >= MAX_CONN || op >= DIRECT_OPS) return 0;
+  *out = (size_t)idx * DIRECT_OPS + (size_t)op;
+  return 1;
+}
+
+static int direct_ensure(loop_ctx *ctx) {
+  if (ctx->direct != NULL) return 1;
+  direct_entry_t *table = malloc((size_t)MAX_DIRECT * sizeof(*table));
+  if (table == NULL) return 0;
+  uint32_t *deadlines = malloc((size_t)MAX_CONN * sizeof(*deadlines));
+  if (deadlines == NULL) {
+    free(table);
+    return 0;
+  }
+  memset(table, 0, (size_t)MAX_DIRECT * sizeof(*table));
+  ctx->direct = table;
+  ctx->direct_deadlines = deadlines;
+  ctx->direct_deadline_n = 0;
+  ctx->direct_live_count = 0;
+  return 1;
+}
+
+static void direct_deadline_remove(loop_ctx *ctx, size_t slot) {
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    if (ctx->direct_deadlines[i] == (uint32_t)slot) {
+      ctx->direct_deadline_n--;
+      ctx->direct_deadlines[i] = ctx->direct_deadlines[ctx->direct_deadline_n];
+      return;
+    }
+  }
+}
+
+static void direct_validate(loop_ctx *ctx) {
+  if (!ctx->raw_check) return;
+  if (ctx->direct == NULL) {
+    if (ctx->direct_live_count != 0 || ctx->direct_deadline_n != 0) {
+      fprintf(stderr, "direct table invariant: absent table with live=%zu deadlines=%zu\n",
+              ctx->direct_live_count, ctx->direct_deadline_n);
+      abort();
+    }
+    return;
+  }
+  size_t live = 0, armed = 0;
+  for (size_t i = 0; i < MAX_DIRECT; i++) {
+    if (ctx->direct[i].k != NULL) {
+      live++;
+      if (ctx->direct[i].deadline != DIRECT_NO_DEADLINE) armed++;
+    }
+  }
+  if (live != ctx->direct_live_count || armed != ctx->direct_deadline_n) {
+    fprintf(stderr, "direct table invariant: live=%zu/%zu armed=%zu/%zu\n",
+            live, ctx->direct_live_count, armed, ctx->direct_deadline_n);
+    abort();
+  }
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    if (slot >= MAX_DIRECT || ctx->direct[slot].k == NULL ||
+        ctx->direct[slot].deadline == DIRECT_NO_DEADLINE) {
+      fprintf(stderr, "direct table invariant: deadline list entry %u is not an armed slot\n", slot);
+      abort();
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (ctx->direct_deadlines[j] == slot) {
+        fprintf(stderr, "direct table invariant: deadline list repeats slot %u\n", slot);
+        abort();
+      }
+    }
+  }
+}
+
+static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticket,
+                       char *p, size_t n, size_t want);
+
+/* Check whether `(full id, direction)` can take a direct slot: the identity/direction must be in range, the
+   context must not be stopping and its table must exist, and the direction slot must be free. Returns 1 when a
+   registration may proceed, 0 when the slot is occupied (caller falls back), and 2 on refusal. */
+static uint32_t direct_slot_check(loop_ctx *ctx, uint32_t full_id, uint32_t op, size_t *slot) {
+  if (full_id == 0 || !direct_index(full_id, op, slot)) return 2;
+  if (__atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE)) return 2;
+  if (!direct_ensure(ctx)) return 2;
+  return ctx->direct[*slot].k != NULL ? 0 : 1;
+}
+
+/* Mint one high-bit direct stamp from the loop's owner-only monotone counter. */
+static uint64_t direct_mint_stamp(loop_ctx *ctx) {
+  uint64_t seq = (ctx->direct_stamp_seq + 1) & (DIRECT_STAMP_BIT - 1);
+  if (seq == 0) seq = 1;
+  ctx->direct_stamp_seq = seq;
+  return DIRECT_STAMP_BIT | seq;
+}
+
+/* Store `k` in a checked-free direct slot under `stamp`. Returns 1 on acceptance (table owns `k`) or 2 on
+   refusal (the deadline list is full or a scalar callback was offered under `NETUV_RAW_CHECK`; `k` is left
+   owned by the caller). The callback is marked shared before it is stored. */
+static uint32_t direct_insert_checked_locked(loop_ctx *ctx, uint32_t full_id, uint32_t op,
+                                             size_t slot, uint64_t deadline, uint64_t stamp,
+                                             lean_object *k) {
+  if (op == 0 && deadline != DIRECT_NO_DEADLINE && ctx->direct_deadline_n >= MAX_CONN) return 2;
+  if (ctx->raw_check && lean_is_scalar(k)) return 2;
+  if (!lean_is_scalar(k)) lean_mark_mt(k);
+  direct_entry_t *e = &ctx->direct[slot];
+  e->k = k;
+  e->id = full_id;
+  e->stamp = stamp;
+  e->deadline = (op == 0 && deadline != DIRECT_NO_DEADLINE) ? deadline : DIRECT_NO_DEADLINE;
+  if (e->deadline != DIRECT_NO_DEADLINE) {
+    ctx->direct_deadlines[ctx->direct_deadline_n++] = (uint32_t)slot;
+  }
+  ctx->direct_live_count++;
+  __atomic_fetch_add(&ctx->direct_hits, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
+/* Clear a direct slot on a refused submission, releasing its callback and armed-deadline entry. */
+static void direct_remove_slot_dec(loop_ctx *ctx, size_t slot) {
+  direct_entry_t *e = &ctx->direct[slot];
+  lean_object *k = e->k;
+  if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+  e->k = NULL;
+  e->id = 0;
+  e->stamp = 0;
+  e->deadline = DIRECT_NO_DEADLINE;
+  if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+  if (k != NULL) lean_dec(k);
+}
+
+/* Drop every residual direct callback and free the lazily allocated table. Teardown only: the Lean owner
+   drains live callbacks through `np_ctx_direct_take_all` first, so this normally finds an empty table. */
+static void direct_drain(loop_ctx *ctx) {
+  if (ctx->direct != NULL) {
+    for (size_t i = 0; i < MAX_DIRECT; i++) {
+      if (ctx->direct[i].k != NULL) {
+        lean_dec(ctx->direct[i].k);
+        ctx->direct[i].k = NULL;
+        ctx->direct[i].id = 0;
+        ctx->direct[i].stamp = 0;
+        ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+      }
+    }
+    free(ctx->direct);
+    ctx->direct = NULL;
+  }
+  if (ctx->direct_deadlines != NULL) {
+    free(ctx->direct_deadlines);
+    ctx->direct_deadlines = NULL;
+  }
+  ctx->direct_deadline_n = 0;
+  ctx->direct_live_count = 0;
+}
+
+/* Mint one high-bit direct stamp from the loop's owner-only monotone counter, or 0 when the context cannot be
+   admitted by its owner. Direct stamps are disjoint from general tickets (which stay in the low half), so a
+   high-bit event can never match a general raw registration and a general event can never match a direct slot. */
+LEAN_EXPORT lean_object *np_ctx_direct_stamp(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box_uint64(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
+  uint64_t stamp = direct_mint_stamp(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint64(stamp));
+}
+
+/* Register a direct callback for `(full id, direction)` under `stamp`. Returns 1 on acceptance (the table owns
+   `k`), 0 when the direction slot is already occupied (`k` released; the caller falls back to the general raw
+   path), or 2 on refusal — stopped or unavailable context, out-of-range identity/direction, zero or non-direct
+   stamp, table allocation failure, or a scalar callback under `NETUV_RAW_CHECK` (`k` released in every refusal).
+   The owner check is the same context admission every export takes; the table itself needs no lock because all
+   of its mutators run on that owner thread. */
+LEAN_EXPORT lean_object *np_ctx_direct_register(uint64_t handle, uint32_t full_id, uint32_t op,
+                                                uint64_t stamp, uint64_t deadline, lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  if (!ctx_owner_check(ctx_ref)) {
+    lean_dec(k);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  if (stamp != 0 && (stamp & DIRECT_STAMP_BIT) != 0) {
+    uint32_t check = direct_slot_check(ctx, full_id, op, &slot);
+    if (check == 0) {
+      status = 0;
+    } else if (check == 1) {
+      if (direct_insert_checked_locked(ctx, full_id, op, slot, deadline, stamp, k) == 1) {
+        status = 1;
+      }
+    }
+  }
+  if (status != 1) lean_dec(k);
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* Take one direct slot only when the exact full identity and stamp match. The slot is cleared and its
+   callback returned owned; a stale or mismatched event gets `none` and never touches a successor registration. */
+LEAN_EXPORT lean_object *np_ctx_direct_take(uint64_t handle, uint32_t full_id, uint32_t op, uint64_t stamp) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  }
+  lean_object *k = NULL;
+  size_t slot = 0;
+  if (ctx->direct != NULL && stamp != 0 && direct_index(full_id, op, &slot)) {
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k != NULL && e->id == full_id && e->stamp == stamp) {
+      k = e->k;
+      if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+    }
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *r;
+  if (k != NULL) {
+    r = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(r, 0, k);
+  } else {
+    r = lean_alloc_ctor(0, 0, 0);
+  }
+  return lean_io_result_mk_ok(r);
+}
+
+/* Drop one direct slot without resuming it, only when the exact full identity and stamp match. The stored
+   callback is released, the armed-deadline list is compacted, and the answer reports whether an entry was
+   cleared. Used for rollback of a registration whose native submission was refused. */
+LEAN_EXPORT lean_object *np_ctx_direct_clear(uint64_t handle, uint32_t full_id, uint32_t op, uint64_t stamp) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  int cleared = 0;
+  size_t slot = 0;
+  if (ctx->direct != NULL && stamp != 0 && direct_index(full_id, op, &slot)) {
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k != NULL && e->id == full_id && e->stamp == stamp) {
+      lean_object *k = e->k;
+      if (e->deadline != DIRECT_NO_DEADLINE) direct_deadline_remove(ctx, slot);
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+      lean_dec(k);
+      cleared = 1;
+    }
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box(cleared));
+}
+
+/* Take every direct callback the context still holds, clearing the table, its deadline list and its live
+   count. The array owns the callbacks; the caller invokes each with the teardown error. */
+LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref))
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  if (ctx->direct == NULL || ctx->direct_live_count == 0) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  lean_object **taken = malloc((size_t)MAX_DIRECT * sizeof(*taken));
+  if (taken == NULL) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io: the direct slot table could not be drained at teardown")));
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < MAX_DIRECT; i++) {
+    if (ctx->direct[i].k != NULL) {
+      taken[n++] = ctx->direct[i].k;
+      ctx->direct[i].k = NULL;
+      ctx->direct[i].id = 0;
+      ctx->direct[i].stamp = 0;
+      ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+    }
+  }
+  ctx->direct_live_count = 0;
+  ctx->direct_deadline_n = 0;
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
+  for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
+  free(taken);
+  return lean_io_result_mk_ok(arr);
+}
+
+/* Whether the context's direct table has any live slot. Owner-only; a driver's idle test uses it to keep the
+   owner pumping while a direct operation is outstanding. */
+LEAN_EXPORT lean_object *np_ctx_direct_live(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  int live = ctx->direct != NULL && ctx->direct_live_count != 0;
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box(live));
+}
+
+/* The earliest armed direct read deadline on the loop's wheel clock, or 0 when none is armed. Owner-only. */
+LEAN_EXPORT lean_object *np_ctx_direct_next_deadline(uint64_t handle) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_box_uint64(0));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
+  uint64_t min = 0;
+  if (ctx->direct != NULL) {
+    for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+      uint32_t slot = ctx->direct_deadlines[i];
+      if (slot >= MAX_DIRECT) continue;
+      direct_entry_t *e = &ctx->direct[slot];
+      if (e->k == NULL || e->deadline == DIRECT_NO_DEADLINE) continue;
+      if (min == 0 || e->deadline < min) min = e->deadline;
+    }
+  }
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint64(min));
+}
+
+/* Take every direct read whose deadline is due at `now`, clearing those slots and returning their callbacks.
+   The loop owner invokes each returned callback with the timeout result on the owner thread. The armed list is
+   compacted in place; the caller supplies the loop's own wheel-clock reading. */
+LEAN_EXPORT lean_object *np_ctx_direct_sweep(uint64_t handle, uint64_t now) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!ctx_acquire(handle, &ctx, &ctx_ref))
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  if (ctx->direct == NULL || ctx->direct_deadline_n == 0) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  size_t cap = ctx->direct_deadline_n;
+  lean_object **taken = malloc(cap * sizeof(*taken));
+  if (taken == NULL) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_error(lean_mk_io_user_error(
+      lean_mk_string("Io: the direct read deadline sweep could not allocate its result")));
+  }
+  size_t n = 0;
+  size_t keep = 0;
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+    if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) {
+      taken[n++] = e->k;
+      e->k = NULL;
+      e->id = 0;
+      e->stamp = 0;
+      e->deadline = DIRECT_NO_DEADLINE;
+      if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+    } else if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE) {
+      ctx->direct_deadlines[keep++] = slot;
+    }
+  }
+  ctx->direct_deadline_n = keep;
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
+  for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
+  free(taken);
+  return lean_io_result_mk_ok(arr);
+}
+
+static lean_object *direct_counts_result(uint64_t hits, uint64_t fallbacks) {
+  lean_object *payload = lean_alloc_sarray(1, 16, 16);
+  unsigned char *p = lean_sarray_cptr(payload);
+  for (int i = 0; i < 8; i++) {
+    p[i] = (unsigned char)(hits >> (8 * i));
+    p[8 + i] = (unsigned char)(fallbacks >> (8 * i));
+  }
+  return payload;
+}
+
+/* Read-only per-loop direct counters, `(directHits, fallbacks)` as sixteen little-endian bytes. Relaxed loads:
+   the observation never changes a decision and may be taken from any thread. */
+LEAN_EXPORT lean_object *np_ctx_direct_counts(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(direct_counts_result(0, 0));
+  uint64_t hits = __atomic_load_n(&ctx->direct_hits, __ATOMIC_RELAXED);
+  uint64_t fallbacks = __atomic_load_n(&ctx->direct_fallbacks, __ATOMIC_RELAXED);
+  CTX_RETURN(lean_io_result_mk_ok(direct_counts_result(hits, fallbacks)));
+}
+
+/* Note one raw-leaf fallback on this loop. May be called from any thread (a cross-thread raw leaf on a direct
+   view falls back to the general path); only the relaxed counter is touched. */
+LEAN_EXPORT lean_object *np_ctx_direct_note_fallback(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box(0));
+  __atomic_fetch_add(&ctx->direct_fallbacks, 1, __ATOMIC_RELAXED);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box(0)));
+}
+
+/* Admit a direct combined export on a nonzero carrier context owned by the caller. Handle 0 is the default
+   context and is never direct. */
+static int direct_admit_ctx(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
+  *out = NULL;
+  *ref = NULL;
+  if (handle == 0) return 0;
+  if (!ctx_acquire(handle, out, ref)) return 0;
+  if (!ctx_owner_check(*ref)) {
+    ctx_release(*ref);
+    *ref = NULL;
+    return 0;
+  }
+  return 1;
+}
+
+/* **Combined direct read registration + submission.** One context admission mints the high-bit stamp, takes
+   the free read slot, registers the callback and submits the native read. Statuses: 1 admitted (table owns
+   `k`), 0 occupied (fallback; `k` released), 2 registration refused (`k` released; no slot), 3 submission
+   refused (slot cleared and `k` released). */
+LEAN_EXPORT lean_object *np_ctx_direct_read(uint64_t handle, uint32_t full_id, uint64_t size,
+                                            uint64_t deadline, lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 0, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    uint64_t stamp = direct_mint_stamp(ctx);
+    if (direct_insert_checked_locked(ctx, full_id, 0, slot, deadline, stamp, k) != 1) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      size_t want = (size_t)size;
+      if (want == 0 || want > MAX_READ) want = MAX_READ;
+      if (push_submit(ctx, SUB_READ, full_id, stamp, NULL, 0, want) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* Copy one write buffer into request-owned memory, reporting failure without touching `k`. */
+static int direct_copy_bytes(lean_object *bytes, char **out_p, size_t *out_n) {
+  size_t n = lean_sarray_size(bytes);
+  char *p = NULL;
+  if (n > 0) {
+    p = malloc(n);
+    if (p == NULL) return 0;
+    memcpy(p, lean_sarray_cptr(bytes), n);
+  }
+  *out_p = p;
+  *out_n = n;
+  return 1;
+}
+
+/* Copy every chunk into one request-owned block, refusing overwrapping sums. */
+static int direct_copy_chunks(lean_object *chunks, char **out_p, size_t *out_total) {
+  size_t total = 0;
+  size_t cnt = lean_array_size(chunks);
+  for (size_t i = 0; i < cnt; i++) {
+    size_t n = lean_sarray_size(lean_array_get_core(chunks, i));
+    if (n > SIZE_MAX - total) return 0;
+    total += n;
+  }
+  char *p = NULL;
+  if (total > 0) {
+    p = malloc(total);
+    if (p == NULL) return 0;
+    size_t off = 0;
+    for (size_t i = 0; i < cnt; i++) {
+      lean_object *b = lean_array_get_core(chunks, i);
+      size_t n = lean_sarray_size(b);
+      if (n > 0) {
+        memcpy(p + off, lean_sarray_cptr(b), n);
+        off += n;
+      }
+    }
+  }
+  *out_p = p;
+  *out_total = total;
+  return 1;
+}
+
+/* Queue one vectored write under the same queue checks `np_uv_ctx_writev_t` uses; `p` is owned here on every
+   path (freed on refusal, transferred to the submission on success). */
+static int direct_push_writev(loop_ctx *ctx, uint32_t full_id, uint64_t ticket, char *p, size_t total) {
+  if (!ctx->mutex_up) {
+    free(p);
+    return 0;
+  }
+  uv_mutex_lock(&ctx->sub_lock);
+  if (ctx->loop == NULL || !submit_room(ctx) || ctx->stopping) {
+    uv_mutex_unlock(&ctx->sub_lock);
+    free(p);
+    return 0;
+  }
+  submit_t *sv = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
+  memset(sv, 0, sizeof(*sv));
+  sv->kind = SUB_WRITEV;
+  sv->conn = full_id & CONN_IDX_MASK;
+  sv->id = full_id;
+  sv->ticket = ticket;
+  sv->epoch = ctx->epoch;
+  sv->buf = p;
+  sv->n = total;
+  sv->fd = -1;
+  if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
+  uv_mutex_unlock(&ctx->sub_lock);
+  return 1;
+}
+
+/* **Combined direct write registration + submission** for one buffer. Statuses are those of
+   `np_ctx_direct_read`: 1 admitted, 0 occupied, 2 registration refused, 3 submission refused. */
+LEAN_EXPORT lean_object *np_ctx_direct_write(uint64_t handle, uint32_t full_id, lean_object *bytes,
+                                             lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 1, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    char *p = NULL;
+    size_t n = 0;
+    if (!direct_copy_bytes(bytes, &p, &n)) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      uint64_t stamp = direct_mint_stamp(ctx);
+      if (direct_insert_checked_locked(ctx, full_id, 1, slot, DIRECT_NO_DEADLINE, stamp, k) != 1) {
+        free(p);
+        status = 2;
+        lean_dec(k);
+      } else if (push_submit(ctx, SUB_WRITE, full_id, stamp, p, n, 0) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* **Combined direct vectored-write registration + submission.** Statuses are those of
+   `np_ctx_direct_read`. */
+LEAN_EXPORT lean_object *np_ctx_direct_writev(uint64_t handle, uint32_t full_id, lean_object *chunks,
+                                              lean_object *k) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    lean_dec(k);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
+  uint32_t status = 2;
+  size_t slot = 0;
+  uint32_t check = direct_slot_check(ctx, full_id, 1, &slot);
+  if (check == 0) {
+    status = 0;
+    lean_dec(k);
+  } else if (check == 1) {
+    char *p = NULL;
+    size_t total = 0;
+    if (!direct_copy_chunks(chunks, &p, &total)) {
+      status = 2;
+      lean_dec(k);
+    } else {
+      uint64_t stamp = direct_mint_stamp(ctx);
+      if (direct_insert_checked_locked(ctx, full_id, 1, slot, DIRECT_NO_DEADLINE, stamp, k) != 1) {
+        free(p);
+        status = 2;
+        lean_dec(k);
+      } else if (direct_push_writev(ctx, full_id, stamp, p, total) == 0) {
+        direct_remove_slot_dec(ctx, slot);
+        status = 3;
+      } else {
+        status = 1;
+      }
+    }
+  } else {
+    status = 2;
+    lean_dec(k);
+  }
+  direct_validate(ctx);
+  ctx_release(ctx_ref);
+  return lean_io_result_mk_ok(lean_box_uint32(status));
+}
+
+/* DirectPoll is `{ due : Option (Array callback), nextDeadline : UInt64, live : Bool }`. Lean places the
+   single object field first and the scalar fields after it in declaration order: one object field, an unboxed
+   UInt64 at byte offset `sizeof(void*)`, and a Bool byte after it (scalar size 9). */
+static lean_object *direct_poll_result(lean_object *due_option, uint64_t next, int live) {
+  lean_object *o = lean_alloc_ctor(0, 1, 9);
+  lean_ctor_set(o, 0, due_option);
+  lean_ctor_set_uint64(o, sizeof(void*) * 1, next);
+  lean_ctor_set_uint8(o, sizeof(void*) * 1 + 8, live ? 1 : 0);
+  return o;
+}
+
+/* **Combined direct poll.** Under one context admission: when no direct slot is live, return `none` as
+   `lean_box(0)` with no allocation. Otherwise sweep due direct read deadlines, compact the armed list, and
+   report due callbacks, earliest remaining deadline and live state in DirectPoll's scalar layout. `due` is
+   `none` (`lean_box(0)`) when no callbacks are due, so a quiet poll allocates no array. */
+LEAN_EXPORT lean_object *np_ctx_direct_poll(uint64_t handle, uint64_t now) {
+  loop_ctx *ctx = NULL;
+  ctx_entry *ctx_ref = NULL;
+  if (!direct_admit_ctx(handle, &ctx, &ctx_ref)) {
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  if (ctx->direct == NULL || ctx->direct_live_count == 0) {
+    direct_validate(ctx);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  lean_object *due_option = lean_box(0);
+  if (ctx->direct_deadline_n > 0) {
+    size_t due_n = 0;
+    for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+      uint32_t slot = ctx->direct_deadlines[i];
+      direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+      if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) due_n++;
+    }
+    if (due_n > 0) {
+      lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(due_n));
+      size_t keep = 0;
+      for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+        uint32_t slot = ctx->direct_deadlines[i];
+        direct_entry_t *e = (slot < MAX_DIRECT) ? &ctx->direct[slot] : NULL;
+        if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE && e->deadline <= now) {
+          arr = lean_array_push(arr, e->k);
+          e->k = NULL;
+          e->id = 0;
+          e->stamp = 0;
+          e->deadline = DIRECT_NO_DEADLINE;
+          if (ctx->direct_live_count > 0) ctx->direct_live_count--;
+        } else if (e != NULL && e->k != NULL && e->deadline != DIRECT_NO_DEADLINE) {
+          ctx->direct_deadlines[keep++] = slot;
+        }
+      }
+      ctx->direct_deadline_n = keep;
+      lean_object *some = lean_alloc_ctor(1, 1, 0);
+      lean_ctor_set(some, 0, arr);
+      due_option = some;
+    }
+  }
+  uint64_t next = 0;
+  for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
+    uint32_t slot = ctx->direct_deadlines[i];
+    if (slot >= MAX_DIRECT) continue;
+    direct_entry_t *e = &ctx->direct[slot];
+    if (e->k == NULL || e->deadline == DIRECT_NO_DEADLINE) continue;
+    if (next == 0 || e->deadline < next) next = e->deadline;
+  }
+  int live = ctx->direct_live_count != 0;
+  direct_validate(ctx);
+  lean_object *poll = direct_poll_result(due_option, next, live);
+  ctx_release(ctx_ref);
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, poll);
+  return lean_io_result_mk_ok(some);
+}
+
 /* Per-kind operation counters, and the loop's own progress. Held unconditionally -- an increment is three
    instructions -- and reported from the loop thread every few seconds as `npuv ops` when NPUV_OPS is set, so a
    measurement does not need a graceful exit to read them. Off by default, and the environment is consulted once. */
@@ -1609,15 +2556,11 @@ static void report_counts(loop_ctx *ctx) {
           (unsigned long long)res_started, (unsigned long long)res_live, (unsigned long long)res_late);
 }
 
-/* The loop thread's synchronized view of a stop request. Every write of `ctx->stopping` (stop, start-failure,
-   teardown) is under the lifecycle lock, so this read shares that lock rather than racing them. */
+/* The loop thread's view of a stop request, read from the acquire-published mirror so the poll path takes no
+   lifecycle lock. Every write of `ctx->stopping` (stop, start-failure, teardown) also writes the mirror under
+   `sub_lock`. */
 static int stopping_requested(loop_ctx *ctx) {
-  ensure_ctx_locks(ctx);
-  if (!ctx->mutex_up) return 0;
-  uv_mutex_lock(&ctx->sub_lock);
-  int v = ctx->stopping;
-  uv_mutex_unlock(&ctx->sub_lock);
-  return v;
+  return __atomic_load_n(&ctx->stopping_mirror, __ATOMIC_ACQUIRE);
 }
 
 #define RES_CANCEL_QUEUED 1
@@ -2286,6 +3229,7 @@ static int push_accept_fd(loop_ctx *target, int fd) {
     return 0;
   }
   submit_t *s = &target->sub[target->sub_n++];
+  sub_publish_locked(target);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_ACCEPT_FD;
   s->fd = fd;
@@ -2309,6 +3253,7 @@ static int push_rehome_fd(loop_ctx *target, int fd, uint64_t ticket, uint64_t so
     return 0;
   }
   submit_t *s = &target->sub[target->sub_n++];
+  sub_publish_locked(target);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_REHOME_FD;
   s->fd = fd;
@@ -2352,6 +3297,7 @@ static int push_rehome_commit(loop_ctx *source, uint64_t source_handle, uint32_t
       conn_set_reserved(c, 0);
       if (source->sub_reserved > 0) source->sub_reserved--;
       submit_t *s = &source->sub[source->sub_n++];
+      sub_publish_locked(source);
       memset(s, 0, sizeof(*s));
       s->kind = SUB_REHOME_COMMIT;
       s->conn = idx;
@@ -2775,6 +3721,7 @@ static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticke
     return 0;
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = kind;
   s->conn = conn_op ? idx : 0;
@@ -2834,6 +3781,7 @@ static int push_rehome(loop_ctx *ctx, uint32_t full_id, uint64_t target, uint64_
   }
   if (refuse) { uv_mutex_unlock(&ctx->sub_lock); return 0; }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_REHOME;
   s->conn = idx;
@@ -2864,6 +3812,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect_t(uint64_t handle, uint32_t addr, uin
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_CONNECT; s->n = addr; s->want = port;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
@@ -2888,6 +3837,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_connect6_t(uint64_t handle, lean_object *addr
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_CONNECT; s->want = port;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
@@ -2923,6 +3873,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_pipe_connect(uint64_t handle, lean_object *pa
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PIPE_CONNECT; s->p = copy; s->n = n;
   s->token = token; s->timeout = timeout_ms; s->ticket = ticket; s->epoch = ctx->epoch;
@@ -2978,6 +3929,7 @@ static void on_resolve(uv_getaddrinfo_t *req, int status, struct addrinfo *res) 
     uv_mutex_lock(&ctx->resint_lock);
     res_token_remove(ctx->res_active, &ctx->res_active_n, token);
     res_token_remove(ctx->res_cancel, &ctx->res_cancel_n, token);  /* a pending drain will find no request */
+    res_cancel_publish_locked(ctx);
     if (res_token_index(ctx->res_intent, ctx->res_intent_n, token) >= 0) {
       res_token_remove(ctx->res_intent, &ctx->res_intent_n, token);
       late = 1;
@@ -3049,6 +4001,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_t(uint64_t handle, lean_object *host,
   }
   if (!submit_room(ctx)) { uv_mutex_unlock(&ctx->sub_lock); free(h); CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0))); }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_RESOLVE; s->p = h;
   s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
@@ -3095,6 +4048,13 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_cancel(uint64_t handle, uint32_t toke
       free(ctx->sub[i].p);
       memmove(&ctx->sub[i], &ctx->sub[i + 1], (size_t)(ctx->sub_n - i - 1) * sizeof(submit_t));
       ctx->sub_n--;
+      /* Removing the last queued record empties the queue; reset the counters so later queues reuse the array
+         from the start and the capacity bound does not leak retired head positions. */
+      if (ctx->sub_head >= ctx->sub_n) {
+        ctx->sub_n = 0;
+        ctx->sub_head = 0;
+      }
+      sub_publish_locked(ctx);
       removed = 1;
       break;
     }
@@ -3126,6 +4086,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_cancel(uint64_t handle, uint32_t toke
           status = RES_CANCEL_REFUSED;
         } else {
           ctx->res_cancel[ctx->res_cancel_n++] = token;
+          res_cancel_publish_locked(ctx);
           wake = 1;
           status = RES_CANCEL_ACCEPTED;
         }
@@ -3814,6 +4775,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         uv_mutex_lock(&ctx->resint_lock);
         res_token_remove(ctx->res_intent, &ctx->res_intent_n, s->token);
         res_token_remove(ctx->res_cancel, &ctx->res_cancel_n, s->token);
+        res_cancel_publish_locked(ctx);
         ctx->res_claimed = 0; ctx->res_claimed_token = 0;
         uv_mutex_unlock(&ctx->resint_lock);
       }
@@ -3836,6 +4798,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
       if (res_token_index(ctx->res_intent, ctx->res_intent_n, s->token) >= 0) {
         res_token_remove(ctx->res_intent, &ctx->res_intent_n, s->token);
         res_token_remove(ctx->res_cancel, &ctx->res_cancel_n, s->token);
+        res_cancel_publish_locked(ctx);
         ctx->res_claimed = 0; ctx->res_claimed_token = 0;
         cancelled = 1;
       }
@@ -3860,6 +4823,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
         uv_mutex_lock(&ctx->resint_lock);
         res_token_remove(ctx->res_intent, &ctx->res_intent_n, s->token);
         res_token_remove(ctx->res_cancel, &ctx->res_cancel_n, s->token);
+        res_cancel_publish_locked(ctx);
         ctx->res_claimed = 0; ctx->res_claimed_token = 0;
         uv_mutex_unlock(&ctx->resint_lock);
       }
@@ -4311,6 +5275,7 @@ static void apply_submit(loop_ctx *ctx, submit_t *s) {
    withdrawn rather than left to be counted against a future request. */
 static void drain_resolve_cancels(loop_ctx *ctx) {
   if (!ctx->resint_up) return;
+  if (__atomic_load_n(&ctx->res_cancel_pending, __ATOMIC_ACQUIRE) == 0) return;
   uint32_t tokens[MAX_RES_CANCEL];
   int n;
   uv_mutex_lock(&ctx->resint_lock);
@@ -4318,6 +5283,7 @@ static void drain_resolve_cancels(loop_ctx *ctx) {
   if (n > 0) {
     memcpy(tokens, ctx->res_cancel, (size_t)n * sizeof(uint32_t));
     ctx->res_cancel_n = 0;
+    res_cancel_publish_locked(ctx);
   }
   uv_mutex_unlock(&ctx->resint_lock);
   for (int k = 0; k < n; k++) {
@@ -4363,6 +5329,7 @@ static void drain_submissions(loop_ctx *ctx) {
     }
   }
   ctx->sub_head = 0; ctx->sub_n = 0;
+  sub_publish_locked(ctx);
   uv_mutex_unlock(&ctx->sub_lock);
 }
 
@@ -4403,12 +5370,27 @@ static void drop_submit_payload(loop_ctx *ctx, submit_t *s) {
 /* The loop thread's half of the queue. Submissions are applied in arrival order, and one arriving while this
    runs is picked up in the same pass: the lock is held only for the take, never across a libuv call. A record
    enqueued for an earlier loop epoch is dropped here: the default context restarts with a new epoch, and no
-   prior-epoch work may be applied to the restarted loop or its registrations. */
+   prior-epoch work may be applied to the restarted loop or its registrations. The acquire-loaded mirror lets
+   an empty queue return without the lock; a stale true only takes it to find the range empty. */
 static void apply_submits(loop_ctx *ctx) {
   for (;;) {
+    if (__atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE) == 0) return;
     uv_mutex_lock(&ctx->sub_lock);
-    if (ctx->sub_head >= ctx->sub_n) { ctx->sub_n = 0; ctx->sub_head = 0; uv_mutex_unlock(&ctx->sub_lock); return; }
+    if (ctx->sub_head >= ctx->sub_n) {
+      ctx->sub_n = 0;
+      ctx->sub_head = 0;
+      sub_publish_locked(ctx);
+      uv_mutex_unlock(&ctx->sub_lock);
+      return;
+    }
     submit_t s = ctx->sub[ctx->sub_head++];
+    /* Taking the last record empties the queue; reset the ring here, under the lock, because the pending
+       mirror is about to report empty and the next pass will return before reaching the empty branch. */
+    if (ctx->sub_head >= ctx->sub_n) {
+      ctx->sub_n = 0;
+      ctx->sub_head = 0;
+    }
+    sub_publish_locked(ctx);
     if (s.epoch != ctx->epoch) {
       uv_mutex_unlock(&ctx->sub_lock);
       drop_submit_payload(ctx, &s);
@@ -4447,6 +5429,7 @@ static void close_all(loop_ctx *ctx) {
         uv_mutex_lock(&ctx->resint_lock);
         res_token_add(ctx->res_intent, &ctx->res_intent_n, MAX_RES_CANCEL, tok);
         res_token_remove(ctx->res_cancel, &ctx->res_cancel_n, tok);
+        res_cancel_publish_locked(ctx);
         uv_mutex_unlock(&ctx->resint_lock);
       }
       uv_cancel((uv_req_t *)&ctx->res_requests[i]->req);
@@ -4487,6 +5470,7 @@ static void close_all(loop_ctx *ctx) {
    erasing them would lose the only pointer to a loop that is still live. */
 static int destroy_loop(loop_ctx *ctx) {
   raw_drain(ctx);
+  direct_drain(ctx);
   drain_submissions(ctx);
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
@@ -4510,20 +5494,21 @@ static int destroy_loop(loop_ctx *ctx) {
     }
     free(ctx->loop);
     ctx->loop = NULL;
-    ctx->stopping = 0;
+    stopping_set_locked(ctx, 0);
     /* A closed loop has no live request, so every callback that could consume a cancel intent has run;
        anything left belongs to the destroyed loop. */
     if (ctx->resint_up) {
       uv_mutex_lock(&ctx->resint_lock);
       ctx->res_active_n = 0; ctx->res_claimed = 0; ctx->res_claimed_token = 0;
       ctx->res_intent_n = 0; ctx->res_cancel_n = 0;
+      res_cancel_publish_locked(ctx);
       uv_mutex_unlock(&ctx->resint_lock);
     }
     uv_mutex_unlock(&ctx->sub_lock);
     return 1;
   }
   ctx->loop = NULL;
-  ctx->stopping = 0;
+  stopping_set_locked(ctx, 0);
   return 1;
 }
 
@@ -4555,7 +5540,7 @@ static int start_listener(loop_ctx *ctx, const struct sockaddr *sa, int flags) {
       uv_listen((uv_stream_t *)&ctx->server, 511, on_conn) != 0) {
     ctx->listening = 1;
     uv_mutex_lock(&ctx->sub_lock);
-    ctx->stopping = 1;
+    stopping_set_locked(ctx, 1);
     uv_mutex_unlock(&ctx->sub_lock);
     close_all(ctx);
     while (uv_run(ctx->loop, UV_RUN_NOWAIT) != 0) { }
@@ -4976,12 +5961,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_once_timeout(uint64_t handle, uint32_t ti
   /* Non-blocking iterations while submissions are queued: a submission landing during one is found by the next
      `apply_submits` in this same call, which is what makes skipping its wake safe. The blocking poll below runs
      with the flag clear, because a submission arriving while the loop is parked there must wake it. */
-  for (;;) {
-    int queued;
-    uv_mutex_lock(&ctx->sub_lock);
-    queued = ctx->sub_head < ctx->sub_n;
-    uv_mutex_unlock(&ctx->sub_lock);
-    if (!queued) break;
+  while (__atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE)) {
     ctx->loop_running = 1;
     uv_run(ctx->loop, UV_RUN_NOWAIT);
     ctx->loop_running = 0;
@@ -5012,12 +5992,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_run_nowait(uint64_t handle) {
     if (active == 0) CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(destroy_loop(ctx) ? 2 : 1)));
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(1)));
   }
-  for (;;) {
-    int queued;
-    uv_mutex_lock(&ctx->sub_lock);
-    queued = ctx->sub_head < ctx->sub_n;
-    uv_mutex_unlock(&ctx->sub_lock);
-    if (!queued) break;
+  while (__atomic_load_n(&ctx->sub_pending, __ATOMIC_ACQUIRE)) {
     ctx->loop_running = 1;
     uv_run(ctx->loop, UV_RUN_NOWAIT);
     ctx->loop_running = 0;
@@ -5113,7 +6088,10 @@ LEAN_EXPORT lean_object *np_uv_conn_context_owner(uint32_t id) {
   size_t m = 0;
   for (size_t i = 0; i < n; i++) {
     ctx_entry *e = g_ctx_entries[i];
-    if (e != NULL && !e->sealed) { e->uses++; snap[m++] = e; }
+    if (e != NULL && !__atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
+      __atomic_fetch_add(&e->uses, 1, __ATOMIC_SEQ_CST);
+      snap[m++] = e;
+    }
   }
   uv_mutex_unlock(&g_ctx_lock);
   uint64_t found = 0;
@@ -5240,6 +6218,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_writev_t(uint64_t handle, uint32_t full_id, l
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *sv = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(sv, 0, sizeof(*sv));
   sv->kind = SUB_WRITEV; sv->conn = idx; sv->id = full_id;
   sv->ticket = ticket; sv->epoch = ctx->epoch;
@@ -5605,6 +6584,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_pipe_open(uint64_t handle, uint32_t fd, uint3
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PIPE_OPEN; s->fd = sfd; s->token = token; s->ticket = ticket; s->epoch = ctx->epoch;
   if (!ctx->stopping && ctx->async_up) uv_async_send(&ctx->async);
@@ -5714,6 +6694,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_spawn_t(uint64_t handle, lean_object 
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PROCESS_SPAWN;
   s->token = token;
@@ -5781,6 +6762,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_process_kill_t(uint64_t handle, uint32_t id, 
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   memset(s, 0, sizeof(*s));
   s->kind = SUB_PROCESS_KILL;
   s->token = id;
@@ -5849,7 +6831,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_stop(uint64_t handle) {
   if (ctx->mutex_up) {
     uv_mutex_lock(&ctx->sub_lock);
     if (ctx->loop != NULL) {
-      ctx->stopping = 1;
+      stopping_set_locked(ctx, 1);
       if (ctx->async_up) uv_async_send(&ctx->async);   /* end the poll the loop thread is parked in */
     }
     uv_mutex_unlock(&ctx->sub_lock);
@@ -5942,6 +6924,26 @@ LEAN_EXPORT lean_object *np_uv_ctx_resolve_live(uint64_t handle) {
   uint64_t started, live, late;
   res_counts_read(ctx, &started, &live, &late);
   CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32((uint32_t)live)));
+}
+
+/* **One context's per-poll status, for the runtime driver.** Packs the same three readings its separate
+   exports return — the live resolution count in the low 32 bits, bit 32 for an outstanding ticketed raw
+   registration, and bit 33 for an outstanding legacy raw registration — under one context admission, so a
+   driver pass takes one registry lock instead of three. The individual exports stay unchanged for their other
+   callers. */
+LEAN_EXPORT lean_object *np_uv_ctx_poll_status(uint64_t handle) {
+  CTX_ADMIT(handle) return lean_io_result_mk_ok(lean_box_uint64(0));
+  uint64_t started, live, late;
+  res_counts_read(ctx, &started, &live, &late);
+  uint64_t ticketed = 0, legacy = 0;
+  if (ctx->raw_up) {
+    uv_mutex_lock(&ctx->raw_lock);
+    ticketed = ctx->raw_live_count != 0 ? 1 : 0;
+    legacy = ctx->raw_legacy_count != 0 ? 1 : 0;
+    uv_mutex_unlock(&ctx->raw_lock);
+  }
+  uint64_t packed = ((uint64_t)(uint32_t)live) | (ticketed << 32) | (legacy << 33);
+  CTX_RETURN(lean_io_result_mk_ok(lean_box_uint64(packed)));
 }
 
 LEAN_EXPORT lean_object *np_uv_ctx_resolve_late(uint64_t handle) {
@@ -6097,7 +7099,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
      immutable and only a free retires it, so the answer needs neither an allocation nor a second publication. */
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
-  if (e == NULL || e->sealed) {
+  if (e == NULL || __atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
     uv_mutex_unlock(&g_ctx_lock);
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
@@ -6120,7 +7122,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
   int published = 0;
   uv_mutex_lock(&g_ctx_lock);
   e = ctx_entry_find(handle);
-  if (e != NULL && !e->sealed) {
+  if (e != NULL && !__atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
     cur = __atomic_load_n(&e->owner, __ATOMIC_ACQUIRE);
     if (cur == NULL) {
       record->tid = self;
@@ -6128,7 +7130,7 @@ LEAN_EXPORT lean_object *np_uv_ctx_bind_owner(uint64_t handle) {
       /* The record's own context reference, counted before the release store: while the record is published
          the storage it names cannot be released. */
       record->uses = 1;
-      e->uses++;
+      __atomic_fetch_add(&e->uses, 1, __ATOMIC_SEQ_CST);
       __atomic_store_n(&e->owner, record, __ATOMIC_RELEASE);
       published = 1;
       ok = 1;
@@ -6177,7 +7179,7 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
   uv_thread_t self = uv_thread_self();
   uv_mutex_lock(&g_ctx_lock);
   ctx_entry *e = ctx_entry_find(handle);
-  if (e == NULL || e->sealed) {
+  if (e == NULL || __atomic_load_n(&e->sealed, __ATOMIC_ACQUIRE)) {
     uv_mutex_unlock(&g_ctx_lock);
     return 0;
   }
@@ -6186,14 +7188,18 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
     uv_mutex_unlock(&g_ctx_lock);
     return 0;
   }
-  e->sealed = 1;
+  __atomic_store_n(&e->sealed, 1, __ATOMIC_SEQ_CST);
   /* Drain the calls admitted before the seal. The condition releases the registry lock while it waits, so a
      finishing caller can drop its reference; no storage is released here yet. The published record's own
      reference is not an admitted call and does not hold the drain open, so a partial teardown below can still
      be retried with the record in place. */
   while (!ctx_uses_retired(e)) uv_cond_wait(&g_ctx_cond, &g_ctx_lock);
+  /* No new use can be admitted after the seal and no new release can begin once the uses are retired, so only
+     releases already in flight remain. They lower the gate as their last touch of the entry; release the
+     registry lock while waiting so an in-flight release that is taking it to broadcast can finish. */
   loop_ctx *ctx = e->ctx;
   uv_mutex_unlock(&g_ctx_lock);
+  while (__atomic_load_n(&e->release_gate, __ATOMIC_ACQUIRE) != 0) sched_yield();
 
   if (ctx->loop != NULL) {
     /* With no admitted call running, this thread is the loop's only driver. Retire the loop; every asynchronous
@@ -6201,7 +7207,7 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
     ensure_ctx_locks(ctx);
     if (ctx->mutex_up) {
       uv_mutex_lock(&ctx->sub_lock);
-      ctx->stopping = 1;
+      stopping_set_locked(ctx, 1);
       if (ctx->async_up) uv_async_send(&ctx->async);
       uv_mutex_unlock(&ctx->sub_lock);
     }
@@ -6212,12 +7218,13 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
       /* A partial teardown keeps the loop, the stop request and the storage reachable so the owner can retry.
          The seal is withdrawn because this attempt released nothing. */
       uv_mutex_lock(&g_ctx_lock);
-      e->sealed = 0;
+      __atomic_store_n(&e->sealed, 0, __ATOMIC_SEQ_CST);
       uv_mutex_unlock(&g_ctx_lock);
       return 0;
     }
   } else {
     raw_drain(ctx);
+    direct_drain(ctx);
     drain_submissions(ctx);
   }
 
@@ -6237,7 +7244,7 @@ static uint32_t ctx_free_impl(uint64_t handle, uint64_t *final_started, uint64_t
     /* Retire the record: the entry leaves the registry in this same critical section, so no reader can reach
        the record after this, and the context reference it carried is released with it. */
     owner->uses = 0;
-    owner->reg->uses--;
+    __atomic_fetch_sub(&owner->reg->uses, 1, __ATOMIC_SEQ_CST);
   }
   uv_mutex_unlock(&g_ctx_lock);
   if (removed == NULL) return 0;
@@ -6823,6 +7830,7 @@ static int udp_queue(loop_ctx *ctx, const submit_t *proto) {
     return 0;
   }
   submit_t *s = &ctx->sub[ctx->sub_n++];
+  sub_publish_locked(ctx);
   *s = *proto;
   s->epoch = ctx->epoch;
   s->fd = -1;

@@ -542,16 +542,29 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     `tests/machine-await-contract.md` states MA5/MA10's non-adjacent spawn+join stays on the
     existing cell+`RawCell.await` path under the immediate-only collapse rule, and
     `tests/machine-inlining-contract.md` keeps its existing MI1-MI6 scenario structure.
-  - `docs/interface.md` §4 awaitability table has 10 class headings and 578 table rows, including
-    the controlled UDP receive `machine-op` rows `LeanIn.Net.Udp.Client.recvFromWith?` and
-    `LeanIn.Net.Udp.PinnedClient.recvFromWith?` (re-pinned on 2026-12-18 with the CIG4/DM6 extraction
+  - `docs/interface.md` §4 awaitability table has 10 class headings and 590 table rows, including
+    the worker and owner-lane observation `task-op` rows `LeanIn.Task.Async.currentOwnerLane?` and
+    `LeanIn.Task.Async.worker?`, the controlled UDP receive `machine-op` rows
+    `LeanIn.Net.Udp.Client.recvFromWith?` and `LeanIn.Net.Udp.PinnedClient.recvFromWith?`, the two
+    F246 single-owner direct-path `io` rows `LeanIn.Runtime.Io.CarrierLoop.directOpCounts` and
+    `LeanIn.Runtime.serveSingleOwner`, and the eight pinned-lane placement entry rows
+    `LeanIn.Runtime.Pinned.start`, `LeanIn.Runtime.Pinned.startOn`,
+    `LeanIn.Runtime.Pinned.startShared`, `LeanIn.Runtime.Pinned.startOnShared`,
+    `LeanIn.Runtime.PinnedEntry.await`, `LeanIn.Runtime.PinnedEntry.awaitShared`,
+    `LeanIn.Runtime.PinnedEntry.cancel` and `LeanIn.Runtime.PinnedEntry.cancelShared`
+    (re-pinned on 2026-12-18 with the CIG4/DM6 extraction
     `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
-    from the prior 576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin, now
-    hashing to `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`), the
+    from the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`
+    value and the earlier 578-row /
+    `0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf`,
+    580-row / `51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4` and
+    580-row / `a655a3cd4f5abbbf92310af316b7f8968a4c202d227bb7e1affee3da871d9aaa` pins and the earlier
+    576-row / `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` pin, now hashing to
+    `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f`), the
     machine-awaitable pinned send `machine-op` rows `LeanIn.Runtime.PinnedConn.sendAsync` and
     `LeanIn.Runtime.PinnedConn.sendAllAsync` beside C224's `LeanIn.Runtime.PinnedConn.recvAsync` row
     and the retained classes and rows, including `machine-op`, `machine-direct`, `cps-only` and `io`;
-    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (578 rows, 10 headings, the same
+    C225's existing `LeanIn.Task.Async.finallyWith` row note remains (590 rows, 10 headings, the same
     21 machine-direct rows and the 82-row refusal table/hash unchanged); the machine-direct rows are
     exactly the same 21 existing
     rows (`LeanIn.Async.Machine.awaitOp`, `LeanIn.Async.Op.close/read/send/sendAll`,
@@ -578,12 +591,14 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 201`, `M2 = 176`, `M3a = 670`, `M3b = 371`, the page's pinned table and sum carry the
-    same four values and sum `1418`, the live `## DC1` Then states the same four values, and the
-    page retains the old-to-new provenance history for `tests/direct-machine-fast-path-contract.sh`
-    (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`) and records the 2026-12-18 U238 controlled
-    UDP receive re-pin (`tests/udp-contract.sh` `3/2/7/0` -> `8/6/34/0`; totals `196/172/643/371`
-    -> `201/176/670/371`, sum `1382` -> `1418`). The `LeanIn/Async.lean` module docstring
+    `M1 = 207`, `M2 = 190`, `M3a = 672`, `M3b = 402`, the page's pinned table and sum carry the
+    same four values and sum `1471` (189 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for
+    `tests/direct-machine-fast-path-contract.sh` (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`)
+    and records the 2026-12-18 U238 controlled UDP receive re-pin (`tests/udp-contract.sh`
+    `3/2/7/0` -> `8/6/34/0`; totals `196/172/643/371` -> `201/176/670/371`, sum `1382` -> `1418`)
+    and the pinned-lane placement entry re-pin (new `tests/pinned-placement-entry-contract.sh`
+    `3/2/2/18`; totals `204/188/670/384` -> `207/190/672/402`, sum `1446` -> `1471`). The `LeanIn/Async.lean` module docstring
     states the ready channel/sync/select lowering and limits, the Tier-1 timeout rule and the
     spawn+join collapse value/ascription/pinned rules. The implemented/measurement prose in design
     chapter 14, the design chapter 12 additions, the design chapter 07, async-guide and interface
