@@ -38,13 +38,16 @@ default loop would stall the executor it belongs to. The thread is `IO.asTask �
 `npUvRunOnce` until the shim reports the loop drained. A carrier's own loop uses bounded polls in its idle step
 instead, so it never blocks the executor it belongs to.
 Carrier-owned loop completions are delivered as shared executor work on the ordinary route: resolving a cell calls
-the registering step's `ctx.resumeShared`, and a carrier-bound connection body captures its shared route through
-`Conn.serveBody` in its first step, so asynchronous socket completions enqueue the body's continuation instead of
-running it on the loop's callback thread. A group listener's connection is the scoped exception: its route
-records the accepting worker and its two pinned verbs, installed before the body starts. A raw completion the
-owning loop drains is owner-made and takes the lane alone; an awaited completion picks its verb from the
-registering step's `Ctx.worker?`; and a timeout that fires on another thread is delivered foreign, taking the
-lane, the readiness bit and the broadcast so the owning loop is woken. That installation belongs to the group
+the registering step's `ctx.resumeShared`, and a carrier-bound connection body publishes the serving root's shared
+route through `Conn.serveBody` in its first step, so raw socket completions enqueue the body's continuation
+through it instead of running it on the loop's callback thread. An awaited connection completion whose
+step carries no owner-stop capability follows that published provider route's foreign push. A group listener's
+connection is the scoped exception: its route records the accepting worker and its two pinned verbs, installed
+before the body starts. A raw completion the owning loop drains is owner-made and takes the lane alone; an
+awaited completion with a settlement capability selects its commit origin from the current firing identity
+against the route's stop capability (`Ctx.matchesCurrentOwnerStop`, owner `commitOwner` versus foreign
+`commit`); and a timeout that fires on another thread is delivered foreign, taking the lane, the readiness bit
+and the broadcast so the owning loop is woken. That installation belongs to the group
 wrapper (`Runtime.serveGroupCarriers`), not to the listener: `Io.accept`, `Io.acceptRaw` and `Io.tryAccept` do
 not perform it, so calling them directly on a group listener does not give a connection's body the owner
 placement described here. In the default context, `Conn` has no shared route and a raw completion runs inline on
@@ -976,9 +979,10 @@ pushes plus the route's stop capability when available. Raw completions state th
 For an awaited completion, the context's current firing identity is compared with the route's `stopCap` via
 `Ctx.matchesCurrentOwnerStop`: only the same lane, on a thread the runtime registered as that lane, may use
 `commitOwner`, while a known different lane, a thread the runtime did not register as that lane, or an absent
-identity takes the foreign `commit`. An exclusive connection without a pinned route keeps the shared push for both
-verbs. No bare worker index establishes owner identity; the runtime's registration for the calling thread is the
-only thread fact consulted. -/
+identity takes the foreign `commit`. On the ordinary exclusive path `Conn.serveBody` publishes the serving root's
+shared route in both verbs, and a capability-less awaited completion follows its foreign push. No bare worker
+index establishes owner identity; the runtime's registration for the calling thread is the only thread fact
+consulted. -/
 private structure Delivery where
 
   /-- The owner's pinned verb: the lane only. -/
@@ -1047,11 +1051,13 @@ private structure ConnImpl where
   connection: the context that accepted or connected it until a move, the target context after `Io.rehome`. -/
   ctx : UInt64
   /-- The route an asynchronous completion resumes its suspended body through, published once. `Conn.serveBody`
-  publishes the shared route from the body's first step on the ordinary exclusive path, so a completion the
-  loop delivers is enqueued for a carrier instead of running the body's continuation on the loop thread. A
-  group listener's connection has the accepting worker's two pinned verbs published here before its body
-  starts, so an owner-made delivery takes the lane alone and a foreign one wakes the owner; an empty cell keeps
-  the inline delivery for a connection served outside that wrapper and for every default-context connection. -/
+  publishes the serving root's shared-route verb for both pushes from the body's first step on the ordinary
+  exclusive path, so a completion the loop delivers is enqueued for a carrier instead of running the body's
+  continuation on the loop thread; a capability-less awaited completion follows that published route's foreign
+  push, preserving any caller-owned lane the serving root published. A group listener's connection has the
+  accepting worker's two pinned verbs published here before its body starts, so an owner-made delivery takes
+  the lane alone and a foreign one wakes the owner; an empty cell keeps the inline delivery for a connection
+  served outside that wrapper and for every default-context connection. -/
   route : RouteCell
   /-- The carrier thread of the loop that currently owns this connection. An accepted connection that has not
   been moved names the accepting listener's thread (when that listener has one), a connection produced by
@@ -1337,7 +1343,8 @@ this route capability through `Ctx.matchesCurrentOwnerStop`, so owner origin req
 executor token and worker index *and* the calling thread to be registered by the runtime as that lane.
 No bare worker number is stored in `Delivery`. A pinned outbound connect passes
 the captured foreign-safe `Ctx.ownerWake?` route as both pushes because that route already selects the owner lane
-from the caller context.
+from the caller context. A non-pinned route published by `Conn.serveBody` carries the serving root's shared route
+in both pushes, and a capability-less awaited completion takes the foreign push.
 
 A connection installs its route exactly once: a second call is an invariant failure reported as an I/O error
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
@@ -1382,9 +1389,10 @@ private def deliverResult {α : Type} (push : Task.Item → BaseIO Unit) (deferr
 
 `push` is the verb the loop's completion hands the delivery item to. `deferred` says the item publishes the
 parked cell and resumes its waiter on the carrier that fires it, which is what lets the owner-keyed stop
-settlement be the only other settlement. A route with no capability keeps the ordinary non-deferred shape.
-`cancel` retires the close registration this delivery made, when the operation's setup fails before it can
-park; it is a no-op for a delivery that registered none. -/
+settlement be the only other settlement. A non-capability provider route uses its non-deferred `foreignPush`,
+while the fallback keeps the shared Unit route's non-deferred shape. `cancel` retires the close registration this
+delivery made, when the operation's setup fails before it can park; it is a no-op for a delivery that
+registered none. -/
 private structure JoinDelivery where
   push : Task.Item → BaseIO Unit
   deferred : Bool := false
@@ -1439,11 +1447,15 @@ installed capability: the same lane uses `commitOwner`, a different lane uses th
 with no current identity is foreign too. The registration itself stays on that settlement capability. A caller
 without a settlement capability registers and commits through the route's capability, and its origin still comes
 from the current firing identity compared with that capability the same way — no self-comparison as a fallback.
-A pinned connect with neither capability is refused before parking or native submission. An ordinary connection,
-or a carrier-owned route whose capability is not installed, keeps the shared Unit route only for a synthetic
-context with no executor token; a runtime-built context in that position is answered `none` so the operation
-settles through its pre-park error, because no capability arbitrates its close. This is what keeps a multi-step
-handler on its carrier across awaited reads, sends, shutdowns and closes, not only across raw callbacks.
+A pinned connect with neither capability is refused before parking or native submission. With `c.ctx != 0`, a
+capability-less context on a non-pinned connection takes the published provider route's non-deferred
+`foreignPush` when that route carries no stop capability; a default-context connection (`c.ctx == 0`), a missing
+route, or a non-pinned connection whose published route carries a stop capability keeps the shared Unit route
+fallback, which is available only for a synthetic context with no executor token and answers `none` for a
+runtime-built token-bearing context so the operation settles through its pre-park error. A pinned connection
+with a published stop capability uses owner-keyed settlement, while a pinned connection whose published route
+carries no stop capability answers `none`. This is what keeps a multi-step handler on its carrier across awaited
+reads, sends, shutdowns and closes, not only across raw callbacks.
 
 With an owner-stop capability — every runtime-built context carries one — the waiter's closed settlement is
 registered **before the operation can park** (`closedItem`, built from the operation's own cell by the caller).
@@ -1470,18 +1482,23 @@ delivery commits with the foreign `OwnerStop.commit`, which
 makes the lane ready and counts one broadcast only when it wakes a parked carrier; that is the shape for a
 completion that can arrive off the loop, including a timer fire and a teardown's abort.
 
-A context with no capability uses the capability the connection installed on its route: the closed item is
-registered before the operation parks and the resolution item is committed through the same registry as the sole
-arbitration, so a refused wake never loses a waiter a published cell has already taken. That route exists only
-on a carrier-owned pinned connection. The caller records no step capability, so the route's capability is the
-settlement target; its origin still comes from the context's current firing identity compared with that
-capability through `Ctx.matchesCurrentOwnerStop` — the same lane, on a thread the runtime registered as it, takes
-`commitOwner`, while a known different lane, a thread not registered as the waiter's lane, or no identity takes
-the foreign `commit`, and nothing is compared with itself as a fallback. A runtime-built
-context that carries neither a step capability nor an installed route capability — including the ordinary
-connection and missing-route cases — is answered `none`, so the operation settles through its own error path
-before anything is registered or submitted rather than appending to a lane after the close; only a token-less
-synthetic context keeps the shared route. -/
+A context with no capability on a pinned connection whose published route carries a stop capability uses the
+capability the connection installed on its route: the closed item is registered before the operation parks and
+the resolution item is committed through the same registry as the sole arbitration, so a refused wake never
+loses a waiter a published cell has already taken. That path applies only when the connection is pinned; a
+non-pinned connection whose route carries a stop capability keeps the shared fallback. The caller records no
+step capability, so the route's capability is the settlement target; its origin still
+comes from the context's current firing identity compared with that capability through
+`Ctx.matchesCurrentOwnerStop` — the same lane, on a thread the runtime registered as it, takes `commitOwner`,
+while a known different lane, a thread not registered as the waiter's lane, or no identity takes the foreign
+`commit`, and nothing is compared with itself as a fallback. On a non-pinned connection with `c.ctx != 0` whose
+published route carries no stop capability, a capability-less context instead follows the provider route's
+non-deferred `foreignPush`, registering no capability and no close registration; this route is what
+`Conn.serveBody` publishes with the serving root's shared route. A runtime-built (token-bearing) context that
+reaches the shared fallback without a step capability — on the default context (`c.ctx == 0`) or a missing
+route — is answered `none`, so the operation settles through its own error path before anything is registered or
+submitted rather than appending to a lane after the close; only a token-less synthetic context keeps the shared
+route. A pinned connection whose published route carries no stop capability is also answered `none`. -/
 private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) (closedItem : Task.Item) :
     IO (Option JoinDelivery) := do
   match ctx.ownerStop with
@@ -1504,19 +1521,26 @@ private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) (closedItem : Task
                     pure () }
       | none => return none
   | none =>
-      -- A context without its own settlement capability has only the connection's route capability to
-      -- arbitrate the close. A runtime-built (token-bearing) context that finds none must settle through its
-      -- pre-park error instead: handing it the shared Unit route would ignore the typed settlement whole. Only
-      -- a synthetic context with no executor token keeps the shared route.
+      -- A context without its own settlement capability follows the connection's published route when it
+      -- provides one: a pinned connection with a stop capability registers through it, while a non-pinned
+      -- connection with `c.ctx != 0` and no route stop capability takes the provider route's foreign push.
+      -- Otherwise the shared fallback is available only to a synthetic context with no executor token; a
+      -- runtime-built (token-bearing) context answers `none` so the operation settles through its pre-park
+      -- error.
       let sharedOnly : Option JoinDelivery :=
         if ctx.executorToken.isSome then none
         else some { push := ctx.resumeShared, deferred := false, cancel := pure () }
-      if !c.pinned || c.ctx == 0 then
+      if c.ctx == 0 then
         return sharedOnly
       match ← routeCellAcquire c.route with
+      | none => return sharedOnly
       | some d =>
           match d.stopCap with
           | some cap => do
+              if !c.pinned then
+                -- A non-pinned connection whose published route carries a stop capability keeps the shared
+                -- fallback.
+                return sharedOnly
               -- The connection installed the owner-keyed close capability on this route: register the closed
               -- settlement before the operation parks and commit the result item through the same registry.
               -- A refused registration means the close already took its registrations, so the caller settles
@@ -1542,12 +1566,15 @@ private def ConnImpl.joinPush (c : ConnImpl) (ctx : Task.Ctx) (closedItem : Task
                         pure () }
               | none => return none
           | none =>
-              -- No step capability and no pre-registered owner settlement on this route: no route can settle
-              -- a refused admission, so the operation settles through its own error path before it registers
-              -- or submits any work.
-              return none
-      | none =>
-          return sharedOnly
+              if c.pinned then
+                -- No step capability and no pre-registered owner settlement on this route: no route can
+                -- settle a refused admission, so the operation settles through its own error path before it
+                -- registers or submits any work.
+                return none
+              -- A non-pinned provider route with no stop capability: follow its non-deferred foreign push,
+              -- which `Conn.serveBody` publishes as the serving root's shared route. No capability is
+              -- registered and no close registration is made.
+              return some { push := d.foreignPush, deferred := false, cancel := pure () }
 
 /-- **Settle one parked operation.** A deferred entry hands the resolution item to its push; an ordinary one
 publishes here, as before. The deferred item's own publication is what makes the owner-keyed arbitration
@@ -9443,13 +9470,15 @@ private def Conn.serve (body : Conn → Task.EAsync IO.Error Unit) (c : Conn) : 
 
 /-- Public wrapper for a connection body with the close-on-exit lifetime rule.
 
-The body's own first step publishes its shared route on the connection, so an asynchronous socket completion the
-loop delivers enqueues the body's continuation for a carrier instead of running it inline on the loop thread. A
-connection on the default context publishes no route and keeps that inline delivery. A connection a group
-listener accepted (`pinned`) already has the accepting worker's two pinned verbs installed by `Conn.setDelivery`
-before its first step, so this wrapper leaves that route alone: an owner-made completion takes the lane alone,
-a foreign one wakes the owner, and an awaited completion on a step without an owner-stop capability picks
-between those two by the step's recorded worker.
+The body's own first step publishes the serving root's shared-route verb for both pushes on a non-pinned,
+non-default connection, so an asynchronous socket completion the loop delivers enqueues the body's continuation
+for a carrier instead of running it inline on the loop thread, and a capability-less awaited connection
+completion follows that published route's foreign push. A connection on the default context publishes no route
+and keeps that inline delivery. A connection a group listener accepted (`pinned`) already has the accepting
+worker's two pinned verbs installed by `Conn.setDelivery` before its first step, so this wrapper leaves that
+route alone: an owner-made completion takes the lane alone, a foreign one wakes the owner, and an awaited
+completion with a settlement capability selects its commit origin from the current firing identity against the
+route's stop capability.
 
 A handler reports failure through its `Task.EAsync IO.Error Unit` error rather than by throwing from that
 body. The group-serving routes resolve a carrier's raw-exit failure as the existing inner `.error` after

@@ -4,6 +4,7 @@
 # tests/caller-multicarrier-serve-contract.md.
 #
 #   nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS1
+#   nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS2
 #
 # The boundary is this invocation. It builds `tcpClient` for its native link response, compiles and links the
 # standalone caller in `tests/caller-multicarrier-serve-contract.lean`, starts the caller, reads the address its
@@ -14,9 +15,11 @@
 # the client's request through the accepted connection, sends the fixed response, stops the pump, and records the
 # thread each observation ran on. After the route returns the caller uses the same loop once, rebinds the
 # announced address, runs a bind/close/flush/rebind control on a separate ephemeral address, and stops and joins
-# the carrier. The caller prints one record and the client reports the bytes it received. Nothing here reads a
-# registry, an executor queue, a listener field, an accept loop or a private serving function, and no clock
-# reading or elapsed time is asserted.
+# the carrier. The caller prints one record and the client reports the bytes it received. CMS1's handler is a
+# direct EAsync/CPS body; CMS2's handler is a compiled `async def` body whose `Conn.sendAll`/`Conn.recv` awaits
+# go through `LeanIn.Async.awaitOp` with `Runtime.sharedPush e`. Nothing here reads a registry, an executor queue,
+# a listener field, an accept loop or a private serving function, and no clock reading or elapsed time is
+# asserted.
 #
 # Exit status: 0 the scenario's Then holds and its controls held; 1 the scenario's own Then does not hold — a
 # serveShared result that failed, a handler that did not enter or did not stay on the loop owner's thread, a
@@ -35,16 +38,17 @@ cd "$repo_root" || {
 
 readonly scenario="${1:-}"
 case "$scenario" in
-CMS1) ;;
+CMS1) readonly prefix=cms1 ;;
+CMS2) readonly prefix=cms2 ;;
 *)
-  printf 'setup error: usage: %s CMS1\n' "$0" >&2
+  printf 'setup error: usage: %s CMS1|CMS2\n' "$0" >&2
   exit 2
   ;;
 esac
 
-readonly ready_line='cms1-ready'
-readonly request_line='cms1-request'
-readonly response_line='cms1-response'
+readonly ready_line="${prefix}-ready"
+readonly request_line="${prefix}-request"
+readonly response_line="${prefix}-response"
 
 readonly RSP=".lake/build/bin/tcpClient.rsp"
 build_watchdog="${LEANIN_CMS1_BUILD_WATCHDOG:-1800}"
@@ -188,14 +192,15 @@ command -v python3 >/dev/null 2>&1 ||
   setup_error "python3 is absent; the local loopback client needs it"
 
 # --- the deterministic loopback client, under the fixture's temporary directory ————————————————————————————
-cat >"$tmp/cms1-client.py" <<'PY'
+cat >"$tmp/client.py" <<'PY'
 import socket
 import sys
 import time
 
-port = int(sys.argv[1])
-request = sys.argv[2]
-window = float(sys.argv[3])
+prefix = sys.argv[1]
+port = int(sys.argv[2])
+request = sys.argv[3]
+window = float(sys.argv[4])
 
 
 def emit(line):
@@ -245,18 +250,18 @@ except OSError as err:
 # observed before any request bytes exist.
 ready, ready_state = read_until_newline(sock, deadline)
 if ready_state != "line":
-    emit("cms1Client|result=%s|ready=%s|bytes=%s" % (ready_state, shown(ready), shown(b"")))
+    emit("%sClient|result=%s|ready=%s|bytes=%s" % (prefix, ready_state, shown(ready), shown(b"")))
     sys.exit(0)
 
 try:
     sock.sendall((request + "\n").encode("utf-8"))
 except OSError:
-    emit("cms1Client|result=reset|ready=%s|bytes=%s" % (shown(ready), shown(b"")))
+    emit("%sClient|result=reset|ready=%s|bytes=%s" % (prefix, shown(ready), shown(b"")))
     sys.exit(0)
 
 resp, resp_state = read_until_newline(sock, deadline)
 result = "reply" if resp_state == "line" else resp_state
-emit("cms1Client|result=%s|ready=%s|bytes=%s" % (result, shown(ready), shown(resp)))
+emit("%sClient|result=%s|ready=%s|bytes=%s" % (prefix, result, shown(ready), shown(resp)))
 PY
 
 # --- the build the fixture runs in ——————————————————————————————————————————————————————————————————————————
@@ -283,26 +288,26 @@ bounded_build "${CC:-cc}" -shared -fPIC -o "$tmp/lp-atomic.so" "$atomic_obj" "$n
   >"$tmp/dynlib.log" 2>&1 ||
   setup_error "the fixture's interpreter library did not build" "$(tail -n 20 "$tmp/dynlib.log")"
 
-bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/CMS1.c" \
+bounded_build lake env lean --load-dynlib="$tmp/lp-atomic.so" --stdin -c "$tmp/caller.c" \
   <"tests/caller-multicarrier-serve-contract.lean" \
   >"$tmp/lean.log" 2>&1 ||
   setup_error "the scenario caller did not compile" "$(tail -n 30 "$tmp/lean.log")"
-[ -s "$tmp/CMS1.c" ] ||
-  setup_error "the scenario caller produced no C output" "expected a nonempty $tmp/CMS1.c"
+[ -s "$tmp/caller.c" ] ||
+  setup_error "the scenario caller produced no C output" "expected a nonempty $tmp/caller.c"
 
-bounded_build lake env leanc -o "$tmp/cms1Driver" "$tmp/CMS1.c" "@$tmp/link.rsp" \
+bounded_build lake env leanc -o "$tmp/callerDriver" "$tmp/caller.c" "@$tmp/link.rsp" \
   >"$tmp/link.log" 2>&1 ||
   setup_error "the scenario caller did not link" "$(tail -n 30 "$tmp/link.log")"
-[ -x "$tmp/cms1Driver" ] ||
-  setup_error "the scenario caller was not produced" "expected $tmp/cms1Driver to be executable"
-caller_exe="$tmp/cms1Driver"
+[ -x "$tmp/callerDriver" ] ||
+  setup_error "the scenario caller was not produced" "expected $tmp/callerDriver to be executable"
+caller_exe="$tmp/callerDriver"
 
 # --- the caller ———————————————————————————————————————————————————————————————————————————————————————————————
 announce="$tmp/announce"
 caller_out="$tmp/caller.out"
 caller_err="$tmp/caller.err"
 rm -f "$announce" "$caller_out" "$caller_err"
-timeout -k 5 "$caller_bound" "$caller_exe" "$announce" >"$caller_out" 2>"$caller_err" &
+timeout -k 5 "$caller_bound" "$caller_exe" "$announce" "$scenario" >"$caller_out" 2>"$caller_err" &
 caller_pid=$!
 
 server_port=""
@@ -323,7 +328,7 @@ while [ "$SECONDS" -lt "$serve_deadline" ]; do
   fi
   # The caller's own record is the other way this wait ends: a serving call that failed reports its failure
   # instead of announcing, and the record is where that outcome is read.
-  grep -q '^cms1|result|' "$caller_out" 2>/dev/null && break
+  grep -q "^${prefix}|result|" "$caller_out" 2>/dev/null && break
   kill -0 "$caller_pid" 2>/dev/null || break
   sleep 0.02
 done
@@ -342,9 +347,9 @@ if [ -z "$server_port" ]; then
   # A record the caller wrote is an observation of its serving call, so a returned failure — or a return with no
   # usable announced address — is this scenario's own Then. Only a caller that reported no record at all is a
   # fixture or wait fault.
-  if grep -q '^cms1|result|' "$caller_out" 2>/dev/null; then
-    early_record="$(grep '^cms1|result|' "$caller_out" | head -n 1)"
-    early_payload="${early_record#cms1|result|}"
+  if grep -q "^${prefix}|result|" "$caller_out" 2>/dev/null; then
+    early_record="$(grep "^${prefix}|result|" "$caller_out" | head -n 1)"
+    early_payload="${early_record#${prefix}|result|}"
     record_is "$early_payload" "${RESULT_FIELDS[@]}" ||
       setup_error "the caller's result record is not the declared field list" "record: [$early_record]"
     early_outcome="$(field serveOutcome "$early_payload")" ||
@@ -370,13 +375,13 @@ fi
 # caller has already returned — with or without a result record — it did not stay to serve the request the client
 # below would send, and that is this scenario's own Then, not a setup fault. A malformed or repeated record is the
 # fixture's own recording fault, and a caller still running is the normal path.
-early_results="$(grep -c '^cms1|result|' "$caller_out" 2>/dev/null || true)"
+early_results="$(grep -c "^${prefix}|result|" "$caller_out" 2>/dev/null || true)"
 [ "$early_results" -le 1 ] ||
   setup_error "the caller wrote $early_results result records before the fixture client's request, expected 1" \
     "caller output: $(tr '\n' ' ' <"$caller_out" | cut -c1-400)"
 if [ "$early_results" -eq 1 ]; then
-  early_record="$(grep '^cms1|result|' "$caller_out" | head -n 1)"
-  early_payload="${early_record#cms1|result|}"
+  early_record="$(grep "^${prefix}|result|" "$caller_out" | head -n 1)"
+  early_payload="${early_record#${prefix}|result|}"
   record_is "$early_payload" "${RESULT_FIELDS[@]}" ||
     setup_error "the caller's result record is not the declared field list" "record: [$early_record]"
   early_outcome="$(field serveOutcome "$early_payload")" ||
@@ -406,7 +411,7 @@ fi
 
 # --- the fixture's one client request ————————————————————————————————————————————————————————————————————————
 client_status=0
-timeout "$client_bound" python3 -u "$tmp/cms1-client.py" "$server_port" "$request_line" "$client_window" \
+timeout "$client_bound" python3 -u "$tmp/client.py" "$prefix" "$server_port" "$request_line" "$client_window" \
   >"$tmp/client.out" 2>"$tmp/client.err" || client_status=$?
 if [ "$client_status" -eq 124 ]; then
   setup_error "the fixture client did not finish within ${client_bound}s" \
@@ -429,12 +434,12 @@ fi
     ;;
   esac
 
-client_records="$(grep -c '^cms1Client|' "$tmp/client.out" 2>/dev/null || true)"
+client_records="$(grep -c "^${prefix}Client|" "$tmp/client.out" 2>/dev/null || true)"
 [ "$client_records" -eq 1 ] ||
   setup_error "the fixture client wrote $client_records connection records, expected 1" \
     "client output: $(tr '\n' ' ' <"$tmp/client.out" | cut -c1-400)"
-client_line="$(grep '^cms1Client|' "$tmp/client.out" | head -n 1)"
-client_payload="${client_line#cms1Client|}"
+client_line="$(grep "^${prefix}Client|" "$tmp/client.out" | head -n 1)"
+client_payload="${client_line#${prefix}Client|}"
 record_is "$client_payload" result ready bytes ||
   setup_error "the fixture client record is not result/ready/bytes" "record: [$client_line]"
 client_result="$(field result "$client_payload")" ||
@@ -461,13 +466,13 @@ caller_pid=""
 
 while IFS= read -r line; do
   case "$line" in
-  'cms1|start|'* | 'cms1|result|'*) : ;;
+  "${prefix}|start|"* | "${prefix}|result|"*) : ;;
   '') : ;;
   *) setup_error "the caller wrote an unrecognized record" "line: [$line]" ;;
   esac
 done <"$caller_out"
-starts="$(grep -c '^cms1|start|' "$caller_out" 2>/dev/null || true)"
-results="$(grep -c '^cms1|result|' "$caller_out" 2>/dev/null || true)"
+starts="$(grep -c "^${prefix}|start|" "$caller_out" 2>/dev/null || true)"
+results="$(grep -c "^${prefix}|result|" "$caller_out" 2>/dev/null || true)"
 # The listener announced a bound address, so a caller that stops without reporting a result failed in the serving
 # exchange it announced for: that is this scenario's own Then. A repeated record, a missing start record, or an
 # unrecognized line is the fixture's own recording fault and stays a setup error.
@@ -484,8 +489,8 @@ fi
 [ "$starts" -eq 1 ] ||
   setup_error "the caller did not write exactly one start record" "start records: $starts"
 
-start_line="$(grep '^cms1|start|' "$caller_out" | head -n 1)"
-start_payload="${start_line#cms1|start|}"
+start_line="$(grep "^${prefix}|start|" "$caller_out" | head -n 1)"
+start_payload="${start_line#${prefix}|start|}"
 record_is "$start_payload" "${START_FIELDS[@]}" ||
   setup_error "the caller's start record is not the declared field list" "record: [$start_line]"
 start_loop="$(field loopOwnerTid "$start_payload")" ||
@@ -493,8 +498,8 @@ start_loop="$(field loopOwnerTid "$start_payload")" ||
 start_caller="$(field callerTid "$start_payload")" ||
   setup_error "the start record has no single callerTid field" "record: [$start_line]"
 
-result_line="$(grep '^cms1|result|' "$caller_out" | head -n 1)"
-payload="${result_line#cms1|result|}"
+result_line="$(grep "^${prefix}|result|" "$caller_out" | head -n 1)"
+payload="${result_line#${prefix}|result|}"
 record_is "$payload" "${RESULT_FIELDS[@]}" ||
   setup_error "the caller's result record is not the declared field list" "record: [$result_line]"
 

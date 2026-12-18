@@ -130,6 +130,64 @@ private def handlerBody (hooks : LeanIn.Runtime.Hooks) (readyBytes responseBytes
         throw err
     | none => pure ())
 
+/-- Record the handler's entry thread. -/
+private def recordEntryTid (observed : Std.Mutex (Option BodyObservation)) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  observed.atomically do set (some ({ entryTid := tid } : BodyObservation))
+
+/-- Record the thread after the readiness send completes. -/
+private def recordAfterReadyTid (observed : Std.Mutex (Option BodyObservation)) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  updateObservation observed (fun o => { o with afterReadySendTid? := some tid })
+
+/-- Record the thread after the request read completes. -/
+private def recordAfterRecvTid (observed : Std.Mutex (Option BodyObservation)) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  updateObservation observed (fun o => { o with afterRecvTid? := some tid })
+
+/-- Record the thread after the response send completes. -/
+private def recordAfterResponseTid (observed : Std.Mutex (Option BodyObservation)) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  updateObservation observed (fun o => { o with afterResponseSendTid? := some tid })
+
+/-- Rethrow a failed unit result so the compiled machine reports it. -/
+private def unwrapUnitResult : Except IO.Error Unit → IO Unit
+  | .ok () => pure ()
+  | .error e => throw e
+
+/-- Require the request read to have returned bytes rather than end of stream. -/
+private def requireRequestResult : Except IO.Error (Option ByteArray) → IO Unit
+  | .ok (some _) => pure ()
+  | .ok none => throw (IO.userError "the client closed before sending its request")
+  | .error e => throw e
+
+/-- A compiled `async def` handler body: awaits its public connection operations through
+`LeanIn.Async.awaitOp` with the executor's shared inject and records the thread at each completion. -/
+private async def compiledHandlerBody (c : LeanIn.Runtime.Conn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (hooks : LeanIn.Runtime.Hooks) (readyBytes : ByteArray) (responseBytes : ByteArray)
+    (responseText : String) (enabled : Std.Mutex Bool) (stopped : LeanIn.Task.Join Unit)
+    (observed : Std.Mutex (Option BodyObservation)) : Unit := do
+  recordEntryTid observed
+  let readyResult : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.Conn.sendAll c hooks #[readyBytes]))
+  recordAfterReadyTid observed
+  unwrapUnitResult readyResult
+  let requestResult : Except IO.Error (Option ByteArray) :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.Conn.recv c hooks 4096))
+  recordAfterRecvTid observed
+  requireRequestResult requestResult
+  let responseResult : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.Conn.sendAll c hooks #[responseBytes]))
+  recordAfterResponseTid observed
+  unwrapUnitResult responseResult
+  updateObservation observed (fun o => { o with response? := some responseText })
+  writeFlag enabled false
+  let stopResult : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (awaitJoin stopped))
+  unwrapUnitResult stopResult
+  return ()
+
 /-- What the caller observed, bound to the public operation each value came from. -/
 private structure ServeReport where
   loopOwnerTid : Nat
@@ -166,7 +224,8 @@ private def failureField : Option BodyObservation → String
 
 /-- Run the scenario. The owner-thread control is read before any carrier starts; the pump's first step is
 enqueued before the carrier starts, so the base composition leaves the shared body to that carrier. -/
-private def runCase (announcePath : String) : IO UInt32 := do
+private def runCase (scenario announcePath : String) : IO UInt32 := do
+  let recordPrefix := if scenario == "CMS2" then "cms2" else "cms1"
   let hooks ← LeanIn.Runtime.Hooks.new
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
   let enabled : Std.Mutex Bool ← Std.Mutex.new true
@@ -178,7 +237,7 @@ private def runCase (announcePath : String) : IO UInt32 := do
         let some loopOwner ← lp.ownerTid?
           | return .error "the caller-owned loop reports no owning thread"
         let callerTid : Nat := (← (show BaseIO UInt64 from IO.getTID)).toNat
-        say s!"cms1|start|loopOwnerTid={loopOwner}|callerTid={callerTid}"
+        say s!"{recordPrefix}|start|loopOwnerTid={loopOwner}|callerTid={callerTid}"
         if callerTid != loopOwner then
           return .error s!"the loop owner control failed: loop owner {loopOwner}, calling thread {callerTid}"
         -- The pump's first step is a worker-0 `.high` task; the carrier starts after it, so the base route's
@@ -194,10 +253,19 @@ private def runCase (announcePath : String) : IO UInt32 := do
               fun addr _ => do
                 announced.atomically do set (some addr)
                 IO.FS.writeFile ⟨announcePath⟩ (toString addr ++ "\n")
-            let readyLine := "cms1-ready"
-            let responseLine := "cms1-response"
-            let body := handlerBody hooks (readyLine ++ "\n").toUTF8 (responseLine ++ "\n").toUTF8
-              responseLine enabled stopped observed
+            let readyLine := s!"{recordPrefix}-ready"
+            let responseLine := s!"{recordPrefix}-response"
+            let body :
+                LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+              match scenario with
+              | "CMS2" =>
+                  let push := LeanIn.Runtime.sharedPush e
+                  fun c => LeanIn.Runtime.Shared.ofEAsync
+                    (compiledHandlerBody c push hooks (readyLine ++ "\n").toUTF8
+                      (responseLine ++ "\n").toUTF8 responseLine enabled stopped observed)
+              | _ =>
+                  handlerBody hooks (readyLine ++ "\n").toUTF8 (responseLine ++ "\n").toUTF8
+                    responseLine enabled stopped observed
             let serve : Except (String × String) Unit ←
               try
                 match ← LeanIn.Runtime.serveShared lp e hooks (LeanIn.Runtime.loopback 0) (some 1) announce
@@ -325,7 +393,7 @@ private def runCase (announcePath : String) : IO UInt32 := do
       let reboundAddress : String := match r.rebind with
         | .ok text => text
         | .error _ => "-"
-      say (s!"cms1|result|loopOwnerTid={r.loopOwnerTid}|callerTid={r.callerTid}"
+      say (s!"{recordPrefix}|result|loopOwnerTid={r.loopOwnerTid}|callerTid={r.callerTid}"
         ++ s!"|serveOutcome={serveOutcome}|serveKind={serveKind}|serveText={serveText}"
         ++ s!"|handlerRan={handlerRan}|bodyEntryTid={entryTidText r.observed}"
         ++ s!"|afterReadySendTid={optTidText (fun o => o.afterReadySendTid?) r.observed}"
@@ -341,10 +409,15 @@ private def runCase (announcePath : String) : IO UInt32 := do
 
 end CallerMulticarrierServeContract
 
-/-- `caller-multicarrier-serve-contract <announce-file>`. -/
+/-- `caller-multicarrier-serve-contract <announce-file> <CMS1|CMS2>`. -/
 def main (args : List String) : IO UInt32 :=
   match args with
-  | announcePath :: _ => CallerMulticarrierServeContract.runCase announcePath
+  | [announcePath, scenario] =>
+      if scenario == "CMS1" || scenario == "CMS2" then
+        CallerMulticarrierServeContract.runCase scenario announcePath
+      else do
+        IO.eprintln "usage: caller-multicarrier-serve-contract <announce-file> <CMS1|CMS2>"
+        return 2
   | _ => do
-      IO.eprintln "usage: caller-multicarrier-serve-contract <announce-file>"
+      IO.eprintln "usage: caller-multicarrier-serve-contract <announce-file> <CMS1|CMS2>"
       return 2
