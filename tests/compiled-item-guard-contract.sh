@@ -1321,34 +1321,34 @@ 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
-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
-i+YN/R99xNap5/QAAA==
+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
+TzBW0vkI7EI6Rz8qUGgvmjf0fycx8prF9QAA
 EOF
 }
 
@@ -1492,12 +1492,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 578 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 578\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 580 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 580\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected 0307109fadceccf4bf7dca218cf841e4c696f2107f0f6b80b552c6501d156ebf\n' \
+    if [ "$if_sha" != "51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected 51ffd998c7221c760bcf5ebc04aca8963e5b3fd512e68fef59a2b4dc1e7702f4\n' \
         "$if_sha" >>"$log"
       missing=1
     fi
