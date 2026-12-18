@@ -204,6 +204,14 @@ private structure CancelSettlement where
   cleanup : CleanupState := {}
   deriving Inhabited, Nonempty
 
+/-- One registered cancellation wait as a private linked node: its id, its one-shot action, and the next older
+wait in one allocation. `nil` ends a newest-first list. -/
+private inductive WaitNode where
+  | nil
+  | cons (id : Nat) (act : IO Unit) (next : WaitNode)
+
+private instance : Inhabited WaitNode := ⟨WaitNode.nil⟩
+
 /-- The per-token cancellation wait table: one-shot actions run when the token is cancelled. `draining` is the
 latched cancellation of this table, so a watch registration observes cancellation either by its recheck running
 the action itself or by the drain taking its entry, never both. -/
@@ -211,7 +219,7 @@ private structure WaitState where
   nextId : Nat := 0
   draining : Bool := false
   /-- Registered waits, newest first; `drainWaitActions` reverses them to registration order. -/
-  waiters : List (Nat × IO Unit) := []
+  waiters : WaitNode := WaitNode.nil
   deriving Inhabited
 
 /-- The representation behind a `Cancel`: one monotone atomic cancellation flag, the token's id, whether it is a
@@ -907,6 +915,27 @@ def set (c : Cancel) : BaseIO Unit :=
 def isSet (c : Cancel) : BaseIO Bool := do
   return (← LeanIn.Runtime.AtomicUInt64.loadAcquire (Cancel.toImpl c).flag) == 1
 
+/-- Remove the wait registration for `id` from a newest-first list, returning the remaining list, or `none`
+when no entry carries that id. Dropping the head releases its tail without rebuilding it, and an absent id
+allocates nothing and reports no change. -/
+private def removeWaitNode (id : Nat) : WaitNode → Option WaitNode
+  | .nil => none
+  | .cons headId act next =>
+      if headId == id then
+        some next
+      else
+        match removeWaitNode id next with
+        | none => none
+        | some next' => some (.cons headId act next')
+
+private def waitActionsOldestFirstAcc : WaitNode → List (IO Unit) → List (IO Unit)
+  | .nil, acc => acc
+  | .cons _ act next, acc => waitActionsOldestFirstAcc next (act :: acc)
+
+/-- The actions of a newest-first wait list in registration order (oldest first). -/
+private def waitActionsOldestFirst (node : WaitNode) : List (IO Unit) :=
+  waitActionsOldestFirstAcc node []
+
 /-- **Register a cancellation wait on a token.** Returns `some id` when the wait was registered before
 cancellation; `none` when the token was already set or a cancellation drain observed it during registration, in
 which case `act` ran once on this thread. `act` runs at most once: either from the cancellation drain or from an
@@ -921,8 +950,8 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
     let st ← get
     if st.draining then return (none : Option Nat)
     let id := st.nextId
-    -- Prepend: one cons without copying the table; the drain reverses back to registration order.
-    modify fun _ => { st with nextId := id + 1, waiters := (id, act) :: st.waiters }
+    -- Prepend: one node without copying the table; the drain reverses back to registration order.
+    StateRefT'.set { st with nextId := id + 1, waiters := WaitNode.cons id act st.waiters }
     return some id
   match registered with
   | none =>
@@ -933,10 +962,11 @@ def watch (c : Cancel) (act : IO Unit) : IO (Option Nat) := do
       -- Recheck after publishing: a cancellation may have set the token and drained, or missed, this entry.
       let tookMine ← ci.waits.atomically do
         let st ← get
-        let present := st.waiters.any (fun p => p.1 == id)
-        if present then
-          modify fun _ => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
-        return present
+        match removeWaitNode id st.waiters with
+        | none => return false
+        | some waiters' =>
+            StateRefT'.set { st with waiters := waiters' }
+            return true
       if tookMine then act
       return none
 
@@ -947,24 +977,21 @@ the head — releases the tail without walking or copying the list.
 def unwatch (c : Cancel) (id : Nat) : IO Unit :=
   (Cancel.toImpl c).waits.atomically do
     let st ← get
-    match st.waiters with
-    | (headId, _) :: rest =>
-        if headId == id then
-          modify fun _ => { st with waiters := rest }
-        else
-          modify fun _ => { st with waiters := st.waiters.filter (fun p => p.1 != id) }
-    | [] => pure ()
+    match removeWaitNode id st.waiters with
+    | none => pure ()
+    | some waiters' =>
+        StateRefT'.set { st with waiters := waiters' }
 
 /-- Take and run every registered wait exactly once, returning the first failure without stopping the rest. A
 second call is a no-op because `draining` latches the first drain. -/
 private def drainWaitActions (c : Cancel) : IO (Option IO.Error) := do
   let ws ← (Cancel.toImpl c).waits.atomically do
     let st ← get
-    if st.draining then return ([] : List (IO Unit))
-    modify fun _ => { st with draining := true, waiters := [] }
-    return st.waiters.reverse.map (fun p => p.2)
+    if st.draining then return WaitNode.nil
+    StateRefT'.set { st with draining := true, waiters := WaitNode.nil }
+    return st.waiters
   let mut failure : Option IO.Error := none
-  for act in ws do
+  for act in waitActionsOldestFirst ws do
     try
       act
     catch e =>
@@ -1357,13 +1384,35 @@ def Ctx.rebind (c : Ctx) (i : Nat) : Ctx :=
     | none => none
   let state : Option Ctx.OwnerState :=
     match c.ownerState with
-    | some st => some ⟨st.lookup, current⟩
-    | none    => none
+    | none => none
+    | some st =>
+        let unchanged :=
+          match st.current, current with
+          | none, none => true
+          | some old, some fresh =>
+              Sched.Executor.OwnerToken.same old.token fresh.token && old.index == fresh.index
+          | _, _ => false
+        -- Reuse the existing identity state and its option when the firing identity is unchanged.
+        if unchanged then c.ownerState else some ⟨st.lookup, current⟩
+  let ownerStop : Option (Sched.Executor.OwnerStop Item) :=
+    match c.ownerStop, c.executorToken with
+    | none, _ => none
+    | some _, none => none
+    | some cap, some token =>
+        match current with
+        | some id =>
+            -- Reuse the carried capability when it already names the firing identity of this executor.
+            if Sched.Executor.OwnerToken.same id.token token
+                && Sched.Executor.OwnerStop.identifies cap id then
+              c.ownerStop
+            else
+              settlementOwnerStopAt c.executorToken c.ownerStop i
+        | none => settlementOwnerStopAt c.executorToken c.ownerStop i
   { c with
     resume := c.routeAt i
     worker := i
     ownerState := state
-    ownerStop := settlementOwnerStopAt c.executorToken c.ownerStop i }
+    ownerStop := ownerStop }
 
 /-- **Whether this context is currently firing on the lane `routeCap` names.** `some true` only when the opaque
 current identity belongs to the context's recorded executor, the capability names that same executor and worker,
