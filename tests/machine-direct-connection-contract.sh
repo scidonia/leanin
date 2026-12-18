@@ -11,23 +11,29 @@
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD5
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD6
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MD7
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD8
+#   nix develop -c bash tests/machine-direct-connection-contract.sh MD9
 #
 # MD7 is the pure file-text documentation and measurement-record pin over the committed docs and
-# docs/PERFORMANCE.md §17; it builds and executes nothing.
+# docs/PERFORMANCE.md §17 and §18; it builds and executes nothing.
 #
 # The non-asserting measurement mode prints callgrind/paired records for docs/PERFORMANCE.md §17:
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
 #   nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE \
 #     --workload echo --side head --tree . --out /tmp/mdmeasure --conns 1 --rounds 1000 --payload 1024
 #
-# MD1-MD6 compile a temporary public LeanIn caller from an embedded heredoc into mktemp scratch, link
-# it against the checkout's objects through the `controls` link response (minus the controls export),
-# and drive it with a deterministic local loopback client. No tracked Lean source is written. MD7 reads
-# tracked documentation as text only. No scenario reaches an external service, model, external network
-# or live clock as evidence; a bounded watchdog only turns a hang into a setup error.
+# The non-asserting source mode writes the embedded ordinary MEASURE caller source without compiling or running it:
+#   nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE \
+#     --workload ordinary-echo --side head --out /tmp/d254-echo.lean
 #
-# Exit status: 0 the selected scenario's Then holds or MEASURE printed its record; 1 the selected
-# scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
+# MD1-MD6, MD8 and MD9 compile a temporary public LeanIn caller from an embedded heredoc into mktemp
+# scratch, link it against the checkout's objects through the `controls` link response (minus the
+# controls export), and drive it with a deterministic local loopback client. No tracked Lean source is
+# written. MD7 reads tracked documentation as text only. No scenario reaches an external service, model,
+# external network or live clock as evidence; a bounded watchdog only turns a hang into a setup error.
+#
+# Exit status: 0 the selected scenario's Then holds, MEASURE printed its record or SOURCE wrote its
+# source; 1 the selected scenario's own Then failed; 2 a setup error before or around the assertion (build, compile or link
 # failure, missing executable, unknown selector, missing or malformed record, absent expected record,
 # missing measurement tool, or watchdog expiry).
 
@@ -44,10 +50,11 @@ cd "$repo_root" || {
 
 readonly selector="${1:-}"
 case "$selector" in
-  MD1 | MD2 | MD3 | MD4 | MD5 | MD6 | MD7) ;;
+  MD1 | MD2 | MD3 | MD4 | MD5 | MD6 | MD7 | MD8 | MD9) ;;
   MEASURE) ;;
+  SOURCE) ;;
   *)
-    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MD7|MEASURE [options]\n' "$0" >&2
+    printf 'setup error: usage: %s MD1|MD2|MD3|MD4|MD5|MD6|MD7|MD8|MD9|MEASURE|SOURCE [options]\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -2467,23 +2474,924 @@ run_md6() {
 }
 
 # ---------------------------------------------------------------------------------------------------
+# MD8 — ordinary serveShared single-owner raw echo selects the direct path
+# ---------------------------------------------------------------------------------------------------
+md8_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md8Obs where
+  bodyTid : Nat := 0
+  readTid : Nat := 0
+  writeTid : Nat := 0
+  requestHex : String := ""
+  responseHex : String := ""
+  closeOk : Bool := false
+  failText : String := ""
+deriving Inhabited
+
+private async def md8Echo (c : Runtime.Conn) (obs : Std.Mutex Md8Obs)
+    (hc : Runtime.HarnessClock) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+    let hcClock := Runtime.HarnessClock.clock hc
+    let noFire ← LeanIn.Task.Cancel.new
+    let _ ← hcClock.scheduleCancel (offset 60000) noFire (pure ()) (pure ()))
+  let r : Option (Except IO.Error (Option ByteArray)) :=
+    await (LeanIn.Runtime.Io.recvStallRaw c (offset 60000) 1024)
+  match r with
+  | some (.ok (some req)) =>
+      let reply : ByteArray := req ++ "md8-reply\n".toUTF8
+      (do
+        let readTid := (← IO.getTID).toNat
+        obs.atomically do modify (fun o =>
+          { o with readTid := readTid, requestHex := hexBytes req, responseHex := hexBytes reply }))
+      let sent : Except IO.Error Unit := await (LeanIn.Runtime.Io.sendAllRaw c #[reply])
+      match sent with
+      | .ok () =>
+          (do
+            let writeTid := (← IO.getTID).toNat
+            obs.atomically do modify (fun o => { o with writeTid := writeTid }))
+          let closed : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+          (do obs.atomically do modify (fun o => { o with closeOk := closed }))
+          if closed then
+            return ()
+          else
+            throw (IO.userError "md8: closeRaw returned false")
+      | .error err =>
+          (do obs.atomically do modify (fun o =>
+            { o with failText := errorKind err ++ ":" ++ errorText err }))
+          throw err
+  | some (.ok none) =>
+      (do obs.atomically do modify (fun o => { o with failText := "eof" }))
+      throw (IO.userError "md8: eof before request")
+  | some (.error err) =>
+      (do obs.atomically do modify (fun o =>
+        { o with failText := errorKind err ++ ":" ++ errorText err }))
+      throw err
+  | none =>
+      (do obs.atomically do modify (fun o => { o with failText := "stall" }))
+      throw (IO.userError "md8: read stalled")
+
+private def runMd8 (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let hc ← Runtime.HarnessClock.new
+  let obs ← Std.Mutex.new ({} : Md8Obs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let addrRef ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      addrRef.atomically do set (some addr)
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from md8Echo c obs hc)
+    let serve : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+    let addr? ← addrRef.atomically do pure (← get)
+    let rebind ← match addr? with
+      | none => pure "noaddr"
+      | some addr =>
+          try
+            let l2 ← Runtime.Listener.bind addr
+            Runtime.Listener.close l2
+            let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+            pure "ok"
+          catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, rebind, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, rebind, o) =>
+      say (s!"md8|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|readTid={o.readTid}" ++
+        s!"|writeTid={o.writeTid}|requestHex={orDash o.requestHex}" ++
+        s!"|responseHex={orDash o.responseHex}|closeOk={boolText o.closeOk}" ++
+        s!"|failText={orDash o.failText}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}|rebind={rebind}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | path :: _ => MachineDirectContract.runMd8 path
+  | _ => IO.println "md|usage=MD8 <announce>"; return 2
+LEAN
+}
+
+run_md8() {
+  local src="$tmp/Md8.lean" exe="$tmp/md8" log="$tmp/md8.log"
+  local announce="$tmp/md8.announce" marker_dir="$tmp/md8.markers"
+  local request=$'md8-request\n' expected=$'md8-request\nmd8-reply\n'
+  local rec fields client_fields loop_owner body_tid read_tid write_tid
+  local request_hex response_hex close_ok fail_text serve rebind bh bf ah af
+  local want_req_hex want_resp_hex
+  mkdir -p "$marker_dir"
+  md8_source "$src"
+  prepare_caller "$src" "$exe"
+  start_caller_and_wait_addr "$exe" "$log" "$announce" "$announce"
+  run_client_simple "$addr_port" "$marker_dir" "" "$(hex_of "$request")" "$tmp/md8.client"
+  finish_caller "$log" || then_failed "the MD8 caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md8)"
+  record_is "$rec" loopOwnerTid bodyTid readTid writeTid requestHex responseHex closeOk failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve rebind ||
+    setup_error "the MD8 caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD8 loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD8 bodyTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD8 readTid absent" "$rec"
+  write_tid="$(field writeTid "$rec")" || setup_error "MD8 writeTid absent" "$rec"
+  request_hex="$(field requestHex "$rec")" || setup_error "MD8 requestHex absent" "$rec"
+  response_hex="$(field responseHex "$rec")" || setup_error "MD8 responseHex absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "MD8 closeOk absent" "$rec"
+  fail_text="$(field failText "$rec")" || setup_error "MD8 failText absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD8 serve absent" "$rec"
+  rebind="$(field rebind "$rec")" || setup_error "MD8 rebind absent" "$rec"
+  bh="$(field beforeHits "$rec")" || setup_error "MD8 beforeHits absent" "$rec"
+  bf="$(field beforeFallbacks "$rec")" || setup_error "MD8 beforeFallbacks absent" "$rec"
+  ah="$(field afterHits "$rec")" || setup_error "MD8 afterHits absent" "$rec"
+  af="$(field afterFallbacks "$rec")" || setup_error "MD8 afterFallbacks absent" "$rec"
+  [ "$serve" = "ok" ] ||
+    then_failed "serveShared returned [$serve], expected ok" "record: [$rec]"
+  [ "$fail_text" = "-" ] ||
+    then_failed "MD8 body recorded a failure: $fail_text" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] ||
+    then_failed "body/read/write tids $body_tid/$read_tid/$write_tid are not all loop owner tid $loop_owner" \
+      "record: [$rec]"
+  want_req_hex="$(hex_field "$request")"
+  want_resp_hex="$(hex_field "$expected")"
+  [ "$request_hex" = "$want_req_hex" ] ||
+    then_failed "body recorded request hex $request_hex, expected $want_req_hex" "record: [$rec]"
+  [ "$response_hex" = "$want_resp_hex" ] ||
+    then_failed "body recorded response hex $response_hex, expected $want_resp_hex" "record: [$rec]"
+  [ "$close_ok" = "1" ] ||
+    then_failed "closeRaw returned $close_ok, expected 1" "record: [$rec]"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "directOpCounts delta is hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  [ "$rebind" = "ok" ] ||
+    then_failed "rebinding the announced address after one no-op runOn failed: [$rebind]" \
+      "the listener was not closed once"
+  fields="$(one_complete_record "$tmp/md8.client" client)"
+  record_is "$fields" result len hex ||
+    setup_error "the MD8 client record is not the declared field list" "record: [$fields]"
+  client_fields="$fields"
+  [ "$(field result "$client_fields")" = "eof" ] ||
+    then_failed "the client observed $(field result "$client_fields"), expected eof"
+  [ "$(field len "$client_fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$client_fields")" = "$want_resp_hex" ] ||
+    then_failed "the client received len=$(field len "$client_fields") hex=$(field hex "$client_fields"), expected the derived response $expected" \
+      "record: [$client_fields]"
+  printf 'MD8 Then holds — loopOwnerTid=%s hits=2 fallbacks=0 closeRaw=1 rebind=ok response=%s\n' \
+    "$loop_owner" "$response_hex"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# MD9 — ordinary serveShared fallback cross-thread/control, close/stop/no-loss, raw-throw precedence
+# ---------------------------------------------------------------------------------------------------
+md9_source() {
+  local file="$1"
+  write_lean_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MachineDirectContract
+
+private structure Md9Obs where
+  bodyTid : Nat := 0
+  readTid : Nat := 0
+  writeTid : Nat := 0
+  foreignCallerTid : Nat := 0
+  readHex : String := ""
+  writeHex : String := ""
+  replyHex : String := ""
+  closeOk : Bool := false
+  failText : String := ""
+  withdrawableResumeCount : Nat := 0
+  terminalCalls : Nat := 0
+  stoppedWrote : Bool := false
+  stewardError : String := "-"
+  rebindControl : String := "-"
+deriving Inhabited
+
+private async def md9aBody (c : Runtime.Conn) (obs : Std.Mutex Md9Obs) (markerDir : String)
+    (gate : IO.Promise Unit)
+    (readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)))
+    (writeCell : LeanIn.Runtime.RawCell (Except IO.Error Unit)) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+    Runtime.Io.recvRaw c 1 (fun r => do
+      let readTid := (← IO.getTID).toNat
+      obs.atomically do modify (fun o => { o with readTid := readTid })
+      LeanIn.Runtime.RawCell.resolve readCell r)
+    writeMarker markerDir "md9a-read-ordered"
+    let _ ← IO.asTask (do
+        try
+          let _ ← IO.wait (IO.Promise.result? gate)
+          let ftid := (← IO.getTID).toNat
+          obs.atomically do modify (fun o => { o with foreignCallerTid := ftid })
+          Runtime.Io.sendRaw c "md9a-foreign".toUTF8 (fun w => do
+            let wtid := (← IO.getTID).toNat
+            obs.atomically do modify (fun o =>
+              { o with writeTid := wtid, writeHex := hexBytes "md9a-foreign".toUTF8 })
+            LeanIn.Runtime.RawCell.resolve writeCell w)
+        catch err =>
+          obs.atomically do modify (fun o =>
+            { o with failText := "foreign:" ++ errorKind err ++ ":" ++ errorText err })
+          LeanIn.Runtime.RawCell.resolve writeCell (.error err)) _root_.Task.Priority.dedicated
+    IO.Promise.resolve () gate)
+  let rr : Except IO.Error (Option ByteArray) := await (LeanIn.Runtime.RawCell.await readCell)
+  let wr : Except IO.Error Unit := await (LeanIn.Runtime.RawCell.await writeCell)
+  match rr with
+  | .error err =>
+      (do obs.atomically do modify (fun o =>
+        { o with failText := errorKind err ++ ":" ++ errorText err }))
+      throw err
+  | .ok none =>
+      (do obs.atomically do modify (fun o => { o with failText := "eof" }))
+      throw (IO.userError "md9a: eof before request byte")
+  | .ok (some bytes) =>
+      match wr with
+      | .error err =>
+          (do obs.atomically do modify (fun o =>
+            { o with failText := errorKind err ++ ":" ++ errorText err }))
+          throw err
+      | .ok () =>
+          (do
+            let closeOk ← Runtime.Io.closeRaw c
+            obs.atomically do modify (fun o =>
+              { o with readHex := hexBytes bytes, closeOk := closeOk,
+                       terminalCalls := o.terminalCalls + 1 }))
+          return ()
+
+private async def md9bBody (c : Runtime.Conn) (obs : Std.Mutex Md9Obs)
+    (resumeCount : Std.Mutex Nat) (markerDir : String)
+    (readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray))) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+    let resume : Except IO.Error (Option ByteArray) → IO Unit := fun _ =>
+      resumeCount.atomically do modify (· + 1)
+    let withdraw ← Runtime.Io.recvWithdrawable c 1 resume
+    withdraw
+    let afterWithdraw ← resumeCount.atomically do pure (← get)
+    obs.atomically do modify (fun o => { o with withdrawableResumeCount := afterWithdraw })
+    Runtime.Io.recvRaw c 1 (fun r => do
+      let readTid := (← IO.getTID).toNat
+      let hex := match r with
+        | .ok (some bytes) => hexBytes bytes
+        | _ => "-"
+      obs.atomically do modify (fun o => { o with readTid := readTid, readHex := hex })
+      LeanIn.Runtime.RawCell.resolve readCell r)
+    writeMarker markerDir "md9b-read-ordered")
+  let rr : Except IO.Error (Option ByteArray) := await (LeanIn.Runtime.RawCell.await readCell)
+  match rr with
+  | .error err =>
+      (do obs.atomically do modify (fun o =>
+        { o with failText := errorKind err ++ ":" ++ errorText err }))
+      throw err
+  | .ok none =>
+      (do obs.atomically do modify (fun o => { o with failText := "eof" }))
+      throw (IO.userError "md9b: eof before byte")
+  | .ok (some bytes) =>
+      (do
+        let lateCount ← resumeCount.atomically do pure (← get)
+        let closeOk ← Runtime.Io.closeRaw c
+        obs.atomically do modify (fun o =>
+          { o with readHex := hexBytes bytes, withdrawableResumeCount := lateCount,
+                   closeOk := closeOk, terminalCalls := o.terminalCalls + 1 }))
+      return ()
+
+private async def md9cBody (c : Runtime.Conn) (obs : Std.Mutex Md9Obs) (markerDir : String)
+    (readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)))
+    (writeCell : LeanIn.Runtime.RawCell (Except IO.Error Unit)) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+    Runtime.Io.recvRaw c 1 (fun r => do
+      let readTid := (← IO.getTID).toNat
+      let hex := match r with
+        | .ok (some bytes) => hexBytes bytes
+        | _ => "-"
+      obs.atomically do modify (fun o => { o with readTid := readTid, readHex := hex })
+      LeanIn.Runtime.RawCell.resolve readCell r)
+    writeMarker markerDir "bodyReadArmed")
+  let rr : Except IO.Error (Option ByteArray) := await (LeanIn.Runtime.RawCell.await readCell)
+  match rr with
+  | .error err =>
+      (do obs.atomically do modify (fun o =>
+        { o with failText := errorKind err ++ ":" ++ errorText err }))
+      throw err
+  | .ok none =>
+      (do obs.atomically do modify (fun o => { o with failText := "eof" }))
+      throw (IO.userError "md9c: eof before request byte")
+  | .ok (some bytes) =>
+      let reply : ByteArray := bytes ++ "-md9c-reply".toUTF8
+      (do
+        Runtime.Io.sendAllRaw c #[reply] (fun w => do
+          let writeTid := (← IO.getTID).toNat
+          obs.atomically do modify (fun o =>
+            { o with writeTid := writeTid, replyHex := hexBytes reply })
+          LeanIn.Runtime.RawCell.resolve writeCell w))
+      let wr : Except IO.Error Unit := await (LeanIn.Runtime.RawCell.await writeCell)
+      match wr with
+      | .error err =>
+          (do obs.atomically do modify (fun o =>
+            { o with failText := errorKind err ++ ":" ++ errorText err }))
+          throw err
+      | .ok () =>
+          let closed : Bool := await (LeanIn.Runtime.Io.closeRaw c)
+          (do
+            obs.atomically do modify (fun o =>
+              { o with closeOk := closed, terminalCalls := o.terminalCalls + 1 }))
+          if closed then
+            return ()
+          else
+            throw (IO.userError "md9c: closeRaw returned false")
+
+private async def md9d1Body (c : Runtime.Conn) (obs : Std.Mutex Md9Obs)
+    (neverCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray))) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid })
+    Runtime.Io.recvRaw c 1 (fun _r => do
+      let readTid := (← IO.getTID).toNat
+      obs.atomically do modify (fun o => { o with readTid := readTid })
+      throw (IO.userError "md9d-raw-throw")))
+  let _rr : Except IO.Error (Option ByteArray) := await (LeanIn.Runtime.RawCell.await neverCell)
+  return ()
+
+private async def md9d2Body (c : Runtime.Conn) (obs : Std.Mutex Md9Obs) : Unit := do
+  (do
+    let bodyTid := (← IO.getTID).toNat
+    obs.atomically do modify (fun o => { o with bodyTid := bodyTid }))
+  throw (IO.userError "md9d-body-error")
+
+private def rebindControlCheck {cap : Nat} (lp : Runtime.Io.CarrierLoop)
+    (e : Runtime.Executor cap) : IO String := do
+  try
+    let first ← Runtime.Listener.bind (Runtime.loopback 0)
+    let firstAddr ← Runtime.Listener.sockName first
+    Runtime.Listener.close first
+    let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+    let second ← Runtime.Listener.bind firstAddr
+    let secondAddr ← Runtime.Listener.sockName second
+    Runtime.Listener.close second
+    let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+    if toString secondAddr != toString firstAddr then
+      pure "error:mismatch"
+    else pure "ok"
+  catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+
+private def runMd9a (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md9Obs)
+  let gate ← IO.Promise.new (α := Unit)
+  let readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)) ←
+    LeanIn.Runtime.RawCell.new
+  let writeCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) ← LeanIn.Runtime.RawCell.new
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync
+        (show LeanIn.Task.EAsync IO.Error Unit from md9aBody c obs markerDir gate readCell writeCell)
+    let serve : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, o) =>
+      say (s!"md9a|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|foreignCallerTid={o.foreignCallerTid}" ++
+        s!"|readTid={o.readTid}|writeTid={o.writeTid}|readHex={orDash o.readHex}" ++
+        s!"|writeHex={orDash o.writeHex}|closeOk={boolText o.closeOk}|failText={orDash o.failText}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd9b (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md9Obs)
+  let resumeCount ← Std.Mutex.new (0 : Nat)
+  let readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)) ←
+    LeanIn.Runtime.RawCell.new
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync
+        (show LeanIn.Task.EAsync IO.Error Unit from md9bBody c obs resumeCount markerDir readCell)
+    let serve : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve, o) =>
+      say (s!"md9b|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|readTid={o.readTid}" ++
+        s!"|readHex={orDash o.readHex}|withdrawableResumeCount={o.withdrawableResumeCount}" ++
+        s!"|closeOk={boolText o.closeOk}|failText={orDash o.failText}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd9c (announcePath markerDir : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md9Obs)
+  let readCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)) ←
+    LeanIn.Runtime.RawCell.new
+  let writeCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) ← LeanIn.Runtime.RawCell.new
+  let stewardErr ← Std.Mutex.new (none : Option String)
+  let steward ← IO.asTask (do
+      try
+        waitMarker markerDir "bodyReadArmed" 20000
+        e.stop
+        writeMarker markerDir "stopped"
+        obs.atomically do modify (fun o => { o with stoppedWrote := true })
+      catch err =>
+        stewardErr.atomically do set (some (errorKind err ++ ":" ++ errorText err))) _root_.Task.Priority.dedicated
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync
+        (show LeanIn.Task.EAsync IO.Error Unit from md9cBody c obs markerDir readCell writeCell)
+    let serve : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () => pure "ok"
+        | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+      catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks, serve)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serve) =>
+      let _ ← IO.wait steward
+      let o ← obs.atomically do pure (← get)
+      let err ← stewardErr.atomically do pure ((← get).getD "-")
+      say (s!"md9c|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|readTid={o.readTid}" ++
+        s!"|writeTid={o.writeTid}|requestHex={orDash o.readHex}|replyHex={orDash o.replyHex}" ++
+        s!"|closeOk={boolText o.closeOk}|failText={orDash o.failText}" ++
+        s!"|terminalCalls={o.terminalCalls}|stoppedWrote={boolText o.stoppedWrote}" ++
+        s!"|stewardError={orDash err}|beforeHits={bh}|beforeFallbacks={bf}" ++
+        s!"|afterHits={ah}|afterFallbacks={af}|serve={serve}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd9d1 (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md9Obs)
+  let neverCell : LeanIn.Runtime.RawCell (Except IO.Error (Option ByteArray)) ←
+    LeanIn.Runtime.RawCell.new
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let addrRef ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      addrRef.atomically do set (some addr)
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from md9d1Body c obs neverCell)
+    let serveKind ← Std.Mutex.new "none"
+    let serveText ← Std.Mutex.new "-"
+    let serveOutcome : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () =>
+            serveKind.atomically do set "ok"
+            pure "ok"
+        | .error err =>
+            serveKind.atomically do set (errorKind err)
+            serveText.atomically do set (errorText err)
+            pure "error"
+      catch err =>
+        serveKind.atomically do set (errorKind err)
+        serveText.atomically do set (errorText err)
+        pure "throw"
+    let kind ← serveKind.atomically do pure (← get)
+    let text ← serveText.atomically do pure (← get)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+    let rebindControl ← rebindControlCheck lp e
+    let addr? ← addrRef.atomically do pure (← get)
+    let rebind ← match addr? with
+      | none => pure "noaddr"
+      | some addr =>
+          try
+            let l2 ← Runtime.Listener.bind addr
+            Runtime.Listener.close l2
+            let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+            pure "ok"
+          catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks,
+      serveOutcome, kind, text, rebindControl, rebind, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serveOutcome, kind, text, rebindControl, rebind, o) =>
+      say (s!"md9d1|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|readTid={o.readTid}" ++
+        s!"|terminalCalls={o.terminalCalls}|serve={serveOutcome}|serveKind={kind}" ++
+        s!"|serveText={orDash text}|rebindControl={rebindControl}|rebind={rebind}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}")
+      Runtime.Io.stop
+      return 0
+
+private def runMd9d2 (announcePath : String) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let obs ← Std.Mutex.new ({} : Md9Obs)
+  let report ← Runtime.withCarrierLoop fun lp => do
+    let some loopOwner ← lp.ownerTid?
+      | return Except.error "the caller-owned loop reports no owning thread"
+    let (beforeHits, beforeFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let addrRef ← Std.Mutex.new (none : Option Std.Net.SocketAddress)
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      addrRef.atomically do set (some addr)
+      IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+    let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+      Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from md9d2Body c obs)
+    let serveKind ← Std.Mutex.new "none"
+    let serveText ← Std.Mutex.new "-"
+    let serveOutcome : String ← try
+        match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body with
+        | .ok () =>
+            serveKind.atomically do set "ok"
+            pure "ok"
+        | .error err =>
+            serveKind.atomically do set (errorKind err)
+            serveText.atomically do set (errorText err)
+            pure "error"
+      catch err =>
+        serveKind.atomically do set (errorKind err)
+        serveText.atomically do set (errorText err)
+        pure "throw"
+    let kind ← serveKind.atomically do pure (← get)
+    let text ← serveText.atomically do pure (← get)
+    let (afterHits, afterFallbacks) ← Runtime.Io.CarrierLoop.directOpCounts lp
+    let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+    let rebindControl ← rebindControlCheck lp e
+    let addr? ← addrRef.atomically do pure (← get)
+    let rebind ← match addr? with
+      | none => pure "noaddr"
+      | some addr =>
+          try
+            let l2 ← Runtime.Listener.bind addr
+            Runtime.Listener.close l2
+            let _ ← Runtime.runOn lp e (pure () : LeanIn.Task.Async Unit)
+            pure "ok"
+          catch err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    let o ← obs.atomically do pure (← get)
+    return Except.ok (loopOwner, beforeHits, beforeFallbacks, afterHits, afterFallbacks,
+      serveOutcome, kind, text, rebindControl, rebind, o)
+  match report with
+  | .error msg =>
+      IO.eprintln s!"mdcontract: {msg}"
+      return 2
+  | .ok (loopOwner, bh, bf, ah, af, serveOutcome, kind, text, rebindControl, rebind, o) =>
+      say (s!"md9d2|loopOwnerTid={loopOwner}|bodyTid={o.bodyTid}|terminalCalls={o.terminalCalls}" ++
+        s!"|serve={serveOutcome}|serveKind={kind}|serveText={orDash text}" ++
+        s!"|rebindControl={rebindControl}|rebind={rebind}" ++
+        s!"|beforeHits={bh}|beforeFallbacks={bf}|afterHits={ah}|afterFallbacks={af}")
+      Runtime.Io.stop
+      return 0
+
+end MachineDirectContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "MD9a" :: announce :: marker :: _ => MachineDirectContract.runMd9a announce marker
+  | "MD9b" :: announce :: marker :: _ => MachineDirectContract.runMd9b announce marker
+  | "MD9c" :: announce :: marker :: _ => MachineDirectContract.runMd9c announce marker
+  | "MD9d1" :: announce :: _ => MachineDirectContract.runMd9d1 announce
+  | "MD9d2" :: announce :: _ => MachineDirectContract.runMd9d2 announce
+  | _ => IO.println "md|usage=MD9a|MD9b|MD9c|MD9d1|MD9d2 <announce> [marker-dir]"; return 2
+LEAN
+}
+
+check_client_exact() {
+  local client_log="$1" expected="$2" arm="$3" fields
+  fields="$(one_complete_record "$client_log" client)"
+  record_is "$fields" result len hex ||
+    setup_error "$arm client record is not the declared field list" "record: [$fields]"
+  [ "$(field result "$fields")" = "eof" ] ||
+    then_failed "$arm client observed $(field result "$fields"), expected eof" "record: [$fields]"
+  [ "$(field len "$fields")" = "$(printf '%s' "$expected" | wc -c | tr -d ' ')" ] &&
+    [ "$(field hex "$fields")" = "$(hex_field "$expected")" ] ||
+    then_failed "$arm client received len=$(field len "$fields") hex=$(field hex "$fields"), expected [$expected]" \
+      "record: [$fields]"
+}
+
+run_md9a() {
+  local log="$tmp/md9a.log" announce="$tmp/md9a.announce" mdir="$tmp/md9a.markers"
+  local client_log="$tmp/md9a.client" rec
+  local loop_owner body_tid fc_tid read_tid write_tid read_hex write_hex close_ok fail_text serve
+  local bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md9" "$log" "$announce" MD9a "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "md9a-read-ordered" "$(hex_of "R")" "$client_log"
+  finish_caller "$log" || then_failed "the MD9a caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md9a)"
+  record_is "$rec" loopOwnerTid bodyTid foreignCallerTid readTid writeTid readHex writeHex \
+    closeOk failText beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD9a caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD9a loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD9a bodyTid absent" "$rec"
+  fc_tid="$(field foreignCallerTid "$rec")" || setup_error "MD9a foreignCallerTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD9a readTid absent" "$rec"
+  write_tid="$(field writeTid "$rec")" || setup_error "MD9a writeTid absent" "$rec"
+  read_hex="$(field readHex "$rec")" || setup_error "MD9a readHex absent" "$rec"
+  write_hex="$(field writeHex "$rec")" || setup_error "MD9a writeHex absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "MD9a closeOk absent" "$rec"
+  fail_text="$(field failText "$rec")" || setup_error "MD9a failText absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD9a serve absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$serve" = "ok" ] ||
+    then_failed "MD9a serveShared returned [$serve], expected ok" "record: [$rec]"
+  [ "$fail_text" = "-" ] ||
+    then_failed "MD9a recorded a failure: $fail_text" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] ||
+    then_failed "MD9a body/read/write tids $body_tid/$read_tid/$write_tid are not loop owner tid $loop_owner" \
+      "record: [$rec]"
+  [ "$fc_tid" != "$loop_owner" ] ||
+    then_failed "MD9a foreign caller tid $fc_tid equals loop owner tid $loop_owner; the call was not cross-thread" \
+      "record: [$rec]"
+  [ "$read_hex" = "$(hex_of "R")" ] ||
+    then_failed "MD9a read hex $read_hex, expected $(hex_of "R")" "record: [$rec]"
+  [ "$write_hex" = "$(hex_of "md9a-foreign")" ] ||
+    then_failed "MD9a foreign write hex $write_hex, expected $(hex_of "md9a-foreign")" "record: [$rec]"
+  [ "$close_ok" = "1" ] || then_failed "MD9a closeRaw was not 1" "record: [$rec]"
+  [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 1 ] ||
+    then_failed "MD9a directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=1" \
+      "record: [$rec]"
+  check_client_exact "$client_log" "md9a-foreign" MD9a
+  printf 'MD9a Then holds — cross-thread raw leaf fallback owner-tid hits=1 fallbacks=1 exact bytes+EOF\n'
+}
+
+run_md9b() {
+  local log="$tmp/md9b.log" announce="$tmp/md9b.announce" mdir="$tmp/md9b.markers"
+  local client_log="$tmp/md9b.client" rec loop_owner body_tid read_tid read_hex
+  local resume_count close_ok fail_text serve bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md9" "$log" "$announce" MD9b "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "md9b-read-ordered" "$(hex_of "C")" "$client_log"
+  finish_caller "$log" || then_failed "the MD9b caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md9b)"
+  record_is "$rec" loopOwnerTid bodyTid readTid readHex withdrawableResumeCount closeOk failText \
+    beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD9b caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD9b loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD9b bodyTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD9b readTid absent" "$rec"
+  read_hex="$(field readHex "$rec")" || setup_error "MD9b readHex absent" "$rec"
+  resume_count="$(field withdrawableResumeCount "$rec")" ||
+    setup_error "MD9b withdrawableResumeCount absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "MD9b closeOk absent" "$rec"
+  fail_text="$(field failText "$rec")" || setup_error "MD9b failText absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD9b serve absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$serve" = "ok" ] ||
+    then_failed "MD9b serveShared returned [$serve], expected ok" "record: [$rec]"
+  [ "$fail_text" = "-" ] ||
+    then_failed "MD9b recorded a failure: $fail_text" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] ||
+    then_failed "MD9b body/read tids $body_tid/$read_tid are not loop owner tid $loop_owner" "record: [$rec]"
+  [ "$read_hex" = "$(hex_of "C")" ] ||
+    then_failed "MD9b direct read hex $read_hex, expected $(hex_of "C")" "record: [$rec]"
+  [ "$resume_count" = "0" ] ||
+    then_failed "MD9b withdrawable resume ran $resume_count times, expected 0" "record: [$rec]"
+  [ "$close_ok" = "1" ] || then_failed "MD9b closeRaw was not 1" "record: [$rec]"
+  [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 1 ] ||
+    then_failed "MD9b directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=1" \
+      "record: [$rec]"
+  check_client_exact "$client_log" "" MD9b
+  printf 'MD9b Then holds — withdrawable withdrawn (resume=0) then direct one-byte read hits=1 fallbacks=1 EOF\n'
+}
+
+run_md9c() {
+  local log="$tmp/md9c.log" announce="$tmp/md9c.announce" mdir="$tmp/md9c.markers"
+  local client_log="$tmp/md9c.client" rec loop_owner body_tid read_tid write_tid request_hex reply_hex
+  local close_ok fail_text terminal_calls stopped_wrote steward_error serve bh bf ah af
+  local expected="Q-md9c-reply"
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md9" "$log" "$announce" MD9c "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "stopped" "$(hex_of "Q")" "$client_log"
+  finish_caller "$log" || then_failed "the MD9c caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md9c)"
+  record_is "$rec" loopOwnerTid bodyTid readTid writeTid requestHex replyHex closeOk failText \
+    terminalCalls stoppedWrote stewardError beforeHits beforeFallbacks afterHits afterFallbacks serve ||
+    setup_error "the MD9c caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD9c loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD9c bodyTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD9c readTid absent" "$rec"
+  write_tid="$(field writeTid "$rec")" || setup_error "MD9c writeTid absent" "$rec"
+  request_hex="$(field requestHex "$rec")" || setup_error "MD9c requestHex absent" "$rec"
+  reply_hex="$(field replyHex "$rec")" || setup_error "MD9c replyHex absent" "$rec"
+  close_ok="$(field closeOk "$rec")" || setup_error "MD9c closeOk absent" "$rec"
+  fail_text="$(field failText "$rec")" || setup_error "MD9c failText absent" "$rec"
+  terminal_calls="$(field terminalCalls "$rec")" || setup_error "MD9c terminalCalls absent" "$rec"
+  stopped_wrote="$(field stoppedWrote "$rec")" || setup_error "MD9c stoppedWrote absent" "$rec"
+  steward_error="$(field stewardError "$rec")" || setup_error "MD9c stewardError absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD9c serve absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$serve" = "ok" ] ||
+    then_failed "MD9c serveShared returned [$serve], expected ok" "record: [$rec]"
+  [ "$stopped_wrote" = "1" ] ||
+    then_failed "MD9c steward did not write the stopped marker after Executor.stop" "record: [$rec]"
+  [ "$steward_error" = "-" ] ||
+    then_failed "MD9c steward reported an error: $steward_error" "record: [$rec]"
+  [ "$terminal_calls" = "1" ] ||
+    then_failed "MD9c body terminal count is $terminal_calls, expected 1" "record: [$rec]"
+  [ "$fail_text" = "-" ] ||
+    then_failed "MD9c body recorded a failure: $fail_text" "record: [$rec]"
+  [ "$request_hex" = "$(hex_field "Q")" ] ||
+    then_failed "MD9c body read hex $request_hex, expected $(hex_field "Q")" "record: [$rec]"
+  [ "$reply_hex" = "$(hex_field "$expected")" ] ||
+    then_failed "MD9c body reply hex $reply_hex, expected $(hex_field "$expected")" "record: [$rec]"
+  [ "$close_ok" = "1" ] || then_failed "MD9c closeRaw was not 1" "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] && [ "$write_tid" = "$loop_owner" ] ||
+    then_failed "MD9c body/read/write tids $body_tid/$read_tid/$write_tid are not loop owner tid $loop_owner" \
+      "record: [$rec]"
+  [ $((ah - bh)) -eq 2 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD9c directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=2 fallbacks=0" \
+      "record: [$rec]"
+  check_client_exact "$client_log" "$expected" MD9c
+  printf 'MD9c Then holds — stop relieved pending direct read, serve=ok, exact reply+EOF, terminalCalls=1 hits=2\n'
+}
+
+run_md9d1() {
+  local log="$tmp/md9d1.log" announce="$tmp/md9d1.announce" mdir="$tmp/md9d1.markers"
+  local client_log="$tmp/md9d1.client" rec loop_owner body_tid read_tid terminal_calls
+  local serve serve_kind serve_text rebind_control rebind bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md9" "$log" "$announce" MD9d1 "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "" "$(hex_of "X")" "$client_log"
+  finish_caller "$log" || then_failed "the MD9d1 caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md9d1)"
+  record_is "$rec" loopOwnerTid bodyTid readTid terminalCalls serve serveKind serveText \
+    rebindControl rebind beforeHits beforeFallbacks afterHits afterFallbacks ||
+    setup_error "the MD9d1 caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD9d1 loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD9d1 bodyTid absent" "$rec"
+  read_tid="$(field readTid "$rec")" || setup_error "MD9d1 readTid absent" "$rec"
+  terminal_calls="$(field terminalCalls "$rec")" || setup_error "MD9d1 terminalCalls absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD9d1 serve absent" "$rec"
+  serve_kind="$(field serveKind "$rec")" || setup_error "MD9d1 serveKind absent" "$rec"
+  serve_text="$(field serveText "$rec")" || setup_error "MD9d1 serveText absent" "$rec"
+  rebind_control="$(field rebindControl "$rec")" || setup_error "MD9d1 rebindControl absent" "$rec"
+  rebind="$(field rebind "$rec")" || setup_error "MD9d1 rebind absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$rebind_control" = "ok" ] ||
+    setup_error "MD9d1 affirmative bind-close-rebind control failed: [$rebind_control]" \
+      "record: [$rec]"
+  [ "$serve" = "error" ] ||
+    then_failed "MD9d1 serveShared returned [$serve], expected the raw callback error" "record: [$rec]"
+  [ "$serve_kind" = "userError" ] && [ "$serve_text" = "md9d-raw-throw" ] ||
+    then_failed "MD9d1 serveShared returned $serve_kind [$serve_text], expected userError [md9d-raw-throw]" \
+      "record: [$rec]"
+  [ "$terminal_calls" = "0" ] ||
+    then_failed "MD9d1 body reached its terminal $terminal_calls times after a raw callback throw" \
+      "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] && [ "$read_tid" = "$loop_owner" ] ||
+    then_failed "MD9d1 body/read tids $body_tid/$read_tid are not loop owner tid $loop_owner" "record: [$rec]"
+  [ $((ah - bh)) -eq 1 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD9d1 directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected hits=1 fallbacks=0" \
+      "record: [$rec]"
+  [ "$rebind" = "ok" ] ||
+    then_failed "MD9d1 rebinding the announced address after one no-op runOn failed: [$rebind]" \
+      "the listener was not closed once"
+  check_client_exact "$client_log" "" MD9d1
+  printf 'MD9d1 Then holds — raw callback throw returned userError, peer EOF, rebind=ok hits=1 fallbacks=0\n'
+}
+
+run_md9d2() {
+  local log="$tmp/md9d2.log" announce="$tmp/md9d2.announce" mdir="$tmp/md9d2.markers"
+  local client_log="$tmp/md9d2.client" rec loop_owner body_tid terminal_calls
+  local serve serve_kind serve_text rebind_control rebind bh bf ah af
+  mkdir -p "$mdir"
+  start_caller_and_wait_addr "$tmp/md9" "$log" "$announce" MD9d2 "$announce" "$mdir"
+  run_client_simple "$addr_port" "$mdir" "" "" "$client_log"
+  finish_caller "$log" || then_failed "the MD9d2 caller exited nonzero" "log: $(tr '\n' ' ' <"$log" | cut -c1-500)"
+  rec="$(one_complete_record "$log" md9d2)"
+  record_is "$rec" loopOwnerTid bodyTid terminalCalls serve serveKind serveText \
+    rebindControl rebind beforeHits beforeFallbacks afterHits afterFallbacks ||
+    setup_error "the MD9d2 caller record is not the declared field list" "record: [$rec]"
+  loop_owner="$(field loopOwnerTid "$rec")" || setup_error "MD9d2 loopOwnerTid absent" "$rec"
+  body_tid="$(field bodyTid "$rec")" || setup_error "MD9d2 bodyTid absent" "$rec"
+  terminal_calls="$(field terminalCalls "$rec")" || setup_error "MD9d2 terminalCalls absent" "$rec"
+  serve="$(field serve "$rec")" || setup_error "MD9d2 serve absent" "$rec"
+  serve_kind="$(field serveKind "$rec")" || setup_error "MD9d2 serveKind absent" "$rec"
+  serve_text="$(field serveText "$rec")" || setup_error "MD9d2 serveText absent" "$rec"
+  rebind_control="$(field rebindControl "$rec")" || setup_error "MD9d2 rebindControl absent" "$rec"
+  rebind="$(field rebind "$rec")" || setup_error "MD9d2 rebind absent" "$rec"
+  bh="$(field beforeHits "$rec")"; bf="$(field beforeFallbacks "$rec")"
+  ah="$(field afterHits "$rec")"; af="$(field afterFallbacks "$rec")"
+  [ "$rebind_control" = "ok" ] ||
+    setup_error "MD9d2 affirmative bind-close-rebind control failed: [$rebind_control]" \
+      "record: [$rec]"
+  [ "$serve" = "error" ] ||
+    then_failed "MD9d2 serveShared returned [$serve], expected the body error" "record: [$rec]"
+  [ "$serve_kind" = "userError" ] && [ "$serve_text" = "md9d-body-error" ] ||
+    then_failed "MD9d2 serveShared returned $serve_kind [$serve_text], expected userError [md9d-body-error]" \
+      "record: [$rec]"
+  [ "$terminal_calls" = "0" ] ||
+    then_failed "MD9d2 body terminal counter is $terminal_calls, expected 0 after a first-step throw" \
+      "record: [$rec]"
+  [ "$body_tid" = "$loop_owner" ] ||
+    then_failed "MD9d2 body tid $body_tid is not loop owner tid $loop_owner" "record: [$rec]"
+  [ $((ah - bh)) -eq 0 ] && [ $((af - bf)) -eq 0 ] ||
+    then_failed "MD9d2 directOpCounts delta hits=$((ah - bh)) fallbacks=$((af - bf)), expected 0/0" \
+      "record: [$rec]"
+  [ "$rebind" = "ok" ] ||
+    then_failed "MD9d2 rebinding the announced address after one no-op runOn failed: [$rebind]" \
+      "the listener was not closed once"
+  check_client_exact "$client_log" "" MD9d2
+  printf 'MD9d2 Then holds — normal body error returned userError, peer EOF, rebind=ok hits=0 fallbacks=0\n'
+}
+
+run_md9() {
+  local src="$tmp/Md9.lean" exe="$tmp/md9"
+  md9_source "$src"
+  prepare_caller "$src" "$exe"
+  run_md9a
+  run_md9b
+  run_md9c
+  run_md9d1
+  run_md9d2
+  printf 'MD9 Then holds\n'
+}
+
+# ---------------------------------------------------------------------------------------------------
 # MEASURE — non-asserting callgrind and paired measurement mode
 # ---------------------------------------------------------------------------------------------------
 measure_usage() {
   cat <<'EOF'
-usage: tests/machine-direct-connection-contract.sh MEASURE --workload echo|h1|vm|paired
+usage: tests/machine-direct-connection-contract.sh MEASURE
+         --workload echo|h1|ordinary-echo|ordinary-h1|pinned-await|vm|paired|paired-ordinary
          --side base|head --tree <repo-root> --out <scratch-dir-outside-repo>
          [--commit <sha>] [--conns <n>] [--rounds <n>] [--payload <bytes>]
          [--iterations <n>] [--cycles <n>] [--base-tree <repo-root>]
 
-Single-side workloads (echo, h1, vm) build a temporary caller against --tree and print one or more
-`mdmeasure|...` records with callgrind Ir/lock/key-count evidence and host/load/commit metadata.
+Single-side workloads (echo, h1, ordinary-echo, ordinary-h1, pinned-await, vm) build a temporary
+caller against --tree and print one or more `mdmeasure|...` records with callgrind Ir/lock/key-count
+evidence and host/load/commit metadata. `echo`/`h1` serve base through `Runtime.serveShared` and
+head through `Runtime.serveSingleOwner`; `ordinary-echo`/`ordinary-h1` serve both sides through
+`Runtime.serveShared` with the same ordinary caller, so a base tree and the head tree run identical
+ordinary callers; `pinned-await` runs a compiled pinned-body echo handler over `PinnedConn` through
+`Runtime.serveGroupCarriers` on a one-worker executor with one carrier.
 `--side base` is for an isolated base archive tree; `--side head` is for the implementation tree.
 `paired` alternates fresh base/head echo servers for --cycles and records per-cycle order, rates and
-load; it takes the base tree from --base-tree (or --tree when --tree is a base tree) and the head tree
-from the invoking checkout or --tree. For paired, `--commit <sha>` supplies the base tree commit when
-the base tree is an isolated archive with no `.git`; the head commit is still read from the head tree.
-No field is compared against a timing threshold or ratio bound.
+load; `paired-ordinary` is the same loop with the ordinary `Runtime.serveShared` echo caller on both
+sides. They take the base tree from --base-tree (or --tree when --tree is a base tree) and the head
+tree from the invoking checkout or --tree. For paired or paired-ordinary, `--commit <sha>` supplies
+the base tree commit when the base tree is an isolated archive with no `.git`; the head commit is
+still read from the head tree. No field is compared against a timing threshold or ratio bound.
 EOF
 }
 
@@ -2604,7 +3512,7 @@ LEAN
 }
 
 measure_echo_source() {
-  local file="$1" side="$2"
+  local file="$1" side="$2" workload="${3:-echo}" ordinary="${4:-0}"
   measure_write_header "$file"
   cat >>"$file" <<'LEAN'
 
@@ -2631,7 +3539,7 @@ private def runServer (side announcePath : String) (conns rounds payload : Nat) 
   let serve ← Runtime.withCarrierLoop fun lp => do
     try
 LEAN
-  if [ "$side" = base ]; then
+  if [ "$ordinary" = 1 ] || [ "$side" = base ]; then
     cat >>"$file" <<'LEAN'
       match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
           (fun c => Runtime.Shared.ofEAsync (echoHandler c rounds payload)) with
@@ -2649,7 +3557,7 @@ LEAN
 LEAN
   fi
   cat >>"$file" <<'LEAN'
-  IO.println s!"measure|workload=echo|side={side}|serve={serve}|done=1"
+  IO.println s!"measure|workload=$workload|side={side}|serve={serve}|done=1"
   (← IO.getStdout).flush
   waitStop (announcePath ++ ".stop")
   Runtime.Io.stop
@@ -2667,7 +3575,7 @@ LEAN
 }
 
 measure_h1_source() {
-  local file="$1" side="$2"
+  local file="$1" side="$2" workload="${3:-h1}" ordinary="${4:-0}"
   measure_write_header "$file"
   cat >>"$file" <<'LEAN'
 
@@ -2705,7 +3613,7 @@ private def runServer (side announcePath : String) (conns rounds payload : Nat) 
     let clock : Runtime.Clock := { hcClock with swept := true }
     try
 LEAN
-  if [ "$side" = base ]; then
+  if [ "$ordinary" = 1 ] || [ "$side" = base ]; then
     cat >>"$file" <<'LEAN'
       match ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some conns) announce
           (fun c => Runtime.Shared.ofEAsync
@@ -2725,7 +3633,7 @@ LEAN
 LEAN
   fi
   cat >>"$file" <<'LEAN'
-  IO.println s!"measure|workload=h1|side={side}|serve={serve}|done=1"
+  IO.println s!"measure|workload=$workload|side={side}|serve={serve}|done=1"
   (← IO.getStdout).flush
   waitStop (announcePath ++ ".stop")
   Runtime.Io.stop
@@ -2739,6 +3647,63 @@ public def main (args : List String) : IO UInt32 := do
       MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
         (MeasureContract.parseNat rounds 1000) (MeasureContract.parseNat payload 1024)
   | _ => IO.eprintln "usage: measure-h1 <announce> <conns> <rounds> <payload> <side>"; return 2
+LEAN
+}
+
+measure_pinned_await_source() {
+  local file="$1" side="$2"
+  measure_write_header "$file"
+  cat >>"$file" <<'LEAN'
+
+namespace MeasureContract
+
+async def pinnedEcho (c : Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (rounds : Nat) (payload : Nat) : Unit := do
+  for _i in Array.range rounds do
+    let r : Except LeanIn.Net.Error (Option ByteArray) :=
+      await (LeanIn.Async.awaitOp push
+        (Runtime.PinnedConn.recvAsync c (UInt64.ofNat payload)))
+    match r with
+    | .ok (some data) =>
+        let s : Except LeanIn.Net.Error Unit :=
+          await (LeanIn.Async.awaitOp push (Runtime.PinnedConn.sendAsync c data))
+        match s with
+        | .ok () => pure ()
+        | .error _ => throw (IO.userError "measure pinned-await: send failed")
+    | .ok none => throw (IO.userError "measure pinned-await: eof")
+    | .error _ => throw (IO.userError "measure pinned-await: recv failed")
+  return ()
+
+private def runServer (side announcePath : String) (conns rounds payload : Nat) : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ =>
+    IO.FS.writeFile ⟨announcePath⟩ (addrText addr ++ "\n")
+  let body : Runtime.PinnedConn → Runtime.Pinned Unit := fun pc => do
+    let _ ← (Runtime.PinnedConn.route pc).run
+      (fun pc' => pinnedEcho pc' (Runtime.sharedPush e) rounds payload)
+    pure ()
+  let serve : String ← try
+      let (_, outcome) ← Runtime.serveGroupCarriers e hooks 1 (Runtime.loopback 0)
+        (some conns) true announce body
+      match outcome with
+      | .ok () => pure "ok"
+      | .error err => pure ("error:" ++ errorKind err ++ ":" ++ errorText err)
+    catch err => pure ("throw:" ++ errorKind err ++ ":" ++ errorText err)
+  IO.println s!"measure|workload=pinned-await|side={side}|serve={serve}|done=1"
+  (← IO.getStdout).flush
+  waitStop (announcePath ++ ".stop")
+  Runtime.Io.stop
+  return 0
+
+end MeasureContract
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | announce :: conns :: rounds :: payload :: side :: _ =>
+      MeasureContract.runServer side announce (MeasureContract.parseNat conns 1)
+        (MeasureContract.parseNat rounds 100) (MeasureContract.parseNat payload 64)
+  | _ => IO.eprintln "usage: measure-pinned-await <announce> <conns> <rounds> <payload> <side>"; return 2
 LEAN
 }
 
@@ -2867,8 +3832,16 @@ measure_run_single() {
     measure_echo_source "$src" "$side"
   elif [ "$workload" = h1 ]; then
     measure_h1_source "$src" "$side"
-  else
+  elif [ "$workload" = ordinary-echo ]; then
+    measure_echo_source "$src" "$side" "$workload" 1
+  elif [ "$workload" = ordinary-h1 ]; then
+    measure_h1_source "$src" "$side" "$workload" 1
+  elif [ "$workload" = pinned-await ]; then
+    measure_pinned_await_source "$src" "$side"
+  elif [ "$workload" = vm ]; then
     measure_vm_source "$src"
+  else
+    setup_error "unknown MEASURE workload: $workload"
   fi
   measure_build_lean "$tree" "$src" "$exe"
   measure_host_fields
@@ -2922,7 +3895,12 @@ measure_run_single() {
   port="$addr_port"
   callgrind_control -i on "$vpid" >/dev/null 2>&1 ||
     setup_error "callgrind_control -i on failed for $workload $side"
-  timeout "$watchdog" python3 "$tmp/client.py" "$workload" "$port" "$conns" "$rounds" "$payload" \
+  local client_mode="$workload"
+  case "$workload" in
+    ordinary-echo | pinned-await) client_mode=echo ;;
+    ordinary-h1) client_mode=h1 ;;
+  esac
+  timeout "$watchdog" python3 "$tmp/client.py" "$client_mode" "$port" "$conns" "$rounds" "$payload" \
     "$watchdog" >"$outdir/$workload-$side.client.log" 2>&1 || client_status=$?
   if [ "$client_status" -ne 0 ]; then
     kill -TERM "$vpid" 2>/dev/null || true
@@ -2965,13 +3943,20 @@ measure_run_single() {
   [ -s "$cg.$side" ] || setup_error "callgrind dump file was not produced: $cg.$side"
   bounded_build callgrind_annotate --inclusive=no "$cg.$side" >"$annot" 2>"$outdir/$workload-$side.annotate.err" ||
     setup_error "callgrind_annotate failed for $workload $side"
-  parse="$(measure_extract "$annot" \
-    'Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_')"
+  local syms='Task.Item Task.Join Task.Cancel Std.Mutex RawCell VmCell np_ctx_raw_register_t np_ctx_raw_take_t np_ctx_direct_'
+  if [ "$workload" = pinned-await ]; then
+    syms='pinnedAwaitOp commitCallerItem OwnerStop_register OwnerStop_commit OwnerStop_identifies recvAsync sendAsyncCore'
+  fi
+  parse="$(measure_extract "$annot" "$syms")"
   IFS=$'\t' read -r ir locks keycounts_line <<<"$parse"
-  command="valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=$cg $exe $announce $conns $rounds $payload $side; python3 client.py $workload $port $conns $rounds $payload"
+  command="valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=$cg $exe $announce $conns $rounds $payload $side; python3 client.py $client_mode $port $conns $rounds $payload"
   dims="conns=$conns|rounds=$rounds|payload=$payload"
-  if [ "$workload" = h1 ]; then
+  if [ "$workload" = h1 ] || [ "$workload" = ordinary-h1 ]; then
     limits="local H1-shaped fixture, not the sc-http-lean codec (H1 codec cost remains #141/#142/#143); both base and head use the same deterministic HarnessClock swept=true setup with a long loop-armed timer before serving; loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  elif [ "$workload" = ordinary-echo ]; then
+    limits="ordinary serveShared caller on both base and head; local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
+  elif [ "$workload" = pinned-await ]; then
+    limits="compiled pinned-body echo over PinnedConn through serveGroupCarriers on a one-worker executor and one carrier; local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
   else
     limits="local loopback only; callgrind self Ir/locks diagnostic only; no timing threshold; raw annotate file is the source of truth"
   fi
@@ -3011,13 +3996,18 @@ measure_stop_plain_server() {
 
 measure_paired() {
   local tree="$1" base_tree="$2" outdir="$3" conns="$4" rounds="$5" payload="$6" cycles="$7"
-  local base_commit_arg="${8:-}"
+  local base_commit_arg="${8:-}" workload="${9:-paired}" ordinary="${10:-0}"
   local base_src="$tmp/measure-echo-base.lean" head_src="$tmp/measure-echo-head.lean"
   local base_exe="$tmp/measure-echo-base" head_exe="$tmp/measure-echo-head"
   local base_commit head_commit side order exe port start_ns end_ns elapsed ratio
   local load_before load_after dims keycounts
-  measure_echo_source "$base_src" base
-  measure_echo_source "$head_src" head
+  if [ "$ordinary" = 1 ]; then
+    measure_echo_source "$base_src" base ordinary-echo 1
+    measure_echo_source "$head_src" head ordinary-echo 1
+  else
+    measure_echo_source "$base_src" base
+    measure_echo_source "$head_src" head
+  fi
   measure_build_lean "$base_tree" "$base_src" "$base_exe"
   measure_build_lean "$tree" "$head_src" "$head_exe"
   if ! base_commit="$(git -C "$base_tree" rev-parse HEAD 2>/dev/null)"; then
@@ -3029,6 +4019,10 @@ measure_paired() {
   fi
   head_commit="$(git -C "$tree" rev-parse HEAD 2>/dev/null || printf unknown)"
   measure_host_fields
+  local paired_limits="local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+  if [ "$ordinary" = 1 ]; then
+    paired_limits="local loopback only; paired ordinary serveShared echo callers on both base and head; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+  fi
   declare -A rps_by_side=() side_load_before=() side_load_after=() side_port=()
   local cycle_index
   for cycle_index in $(seq 1 "$cycles"); do
@@ -3069,13 +4063,94 @@ measure_paired() {
       dims="conns=$conns|rounds=$rounds|payload=$payload|cycles=$cycles"
       local record_commit="$head_commit"
       if [ "$side" = base ]; then record_commit="$base_commit"; fi
-      measure_finish_record paired "$side" "$record_commit" "${record_commit:0:7}" \
+      measure_finish_record "$workload" "$side" "$record_commit" "${record_commit:0:7}" \
         "python3 client.py echo ${side_port[$side]} $conns $rounds $payload (base=$base_commit head=$head_commit order=$order cycle=$cycle_index)" \
         "$dims" "$outdir" "n/a" "n/a" "$keycounts" "inconclusive; no throughput claim" \
-        "local loopback only; paired same-host readings supported by callgrind counts only; no timing threshold or ratio bound"
+        "$paired_limits"
       measure_host_fields
     done
   done
+}
+
+source_usage() {
+  cat <<'EOF'
+usage: tests/machine-direct-connection-contract.sh SOURCE
+         --workload ordinary-echo|ordinary-h1 --side base|head --out <path-outside-repo>
+
+Non-asserting source emitter: writes the embedded ordinary `MEASURE` caller source that the
+`ordinary-echo` or `ordinary-h1` workload compiles for `--side`, to `--out` outside the repository,
+without building, compiling or running it, then exits 0. Missing selector arguments, an unknown
+option or an output path inside the repository exits 2.
+EOF
+}
+
+source_main() {
+  shift
+  local workload="" side="" out=""
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    source_usage
+    exit 0
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workload)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --workload"
+        workload="$2"
+        shift 2
+        ;;
+      --side)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --side"
+        side="$2"
+        shift 2
+        ;;
+      --out)
+        [ $# -ge 2 ] || setup_error "SOURCE requires a value for --out"
+        out="$2"
+        shift 2
+        ;;
+      *)
+        setup_error "unknown SOURCE option: $1" "$(source_usage)"
+        ;;
+    esac
+  done
+  case "$workload" in
+    ordinary-echo | ordinary-h1) ;;
+    *) setup_error "SOURCE requires --workload ordinary-echo|ordinary-h1" ;;
+  esac
+  case "$side" in
+    base | head) ;;
+    *) setup_error "SOURCE requires --side base|head" ;;
+  esac
+  [ -n "$out" ] || setup_error "SOURCE requires --out <path outside the repository>"
+  local out_dir out_base out_abs repo_real
+  out_dir="$(dirname -- "$out")"
+  out_base="$(basename -- "$out")"
+  [ -n "$out_base" ] && [ "$out_base" != "." ] && [ "$out_base" != ".." ] ||
+    setup_error "SOURCE --out must name a file: $out"
+  out_abs="$(realpath -m -- "$out" 2>/dev/null || true)"
+  if [ -z "$out_abs" ]; then
+    [ -d "$out_dir" ] || setup_error "SOURCE cannot resolve --out parent directory: $out_dir"
+    out_abs="$(cd "$out_dir" && pwd)/$out_base"
+  fi
+  case "$out_abs" in
+    "$repo_root" | "$repo_root"/*)
+      setup_error "SOURCE --out must be outside the repository: $out_abs"
+      ;;
+  esac
+  repo_real="$(realpath -m -- "$repo_root" 2>/dev/null || printf '%s' "$repo_root")"
+  case "$out_abs" in
+    "$repo_real" | "$repo_real"/*)
+      setup_error "SOURCE --out must be outside the repository: $out_abs"
+      ;;
+  esac
+  mkdir -p -- "$(dirname -- "$out_abs")" ||
+    setup_error "SOURCE cannot create the --out directory: $(dirname -- "$out_abs")"
+  case "$workload" in
+    ordinary-echo) measure_echo_source "$out_abs" "$side" "$workload" 1 ;;
+    ordinary-h1) measure_h1_source "$out_abs" "$side" "$workload" 1 ;;
+  esac
+  [ -s "$out_abs" ] || setup_error "SOURCE wrote no source: $out_abs"
+  exit 0
 }
 
 measure_main() {
@@ -3105,12 +4180,12 @@ measure_main() {
     esac
   done
   case "$workload" in
-    echo | h1 | vm | paired) ;;
-    *) setup_error "MEASURE requires --workload echo|h1|vm|paired" ;;
+    echo | h1 | ordinary-echo | ordinary-h1 | pinned-await | vm | paired | paired-ordinary) ;;
+    *) setup_error "MEASURE requires --workload echo|h1|ordinary-echo|ordinary-h1|pinned-await|vm|paired|paired-ordinary" ;;
   esac
-  if [ "$workload" = paired ]; then
+  if [ "$workload" = paired ] || [ "$workload" = paired-ordinary ]; then
     if [ -z "$tree" ] || [ -z "$out" ]; then
-      setup_error "MEASURE paired requires --tree and --out"
+      setup_error "MEASURE $workload requires --tree and --out"
     fi
   else
     if [ -z "$side" ] || { [ "$side" != base ] && [ "$side" != head ]; }; then
@@ -3139,7 +4214,7 @@ measure_main() {
     command -v "$tool" >/dev/null 2>&1 ||
       setup_error "MEASURE requires $tool on PATH"
   done
-  if [ "$workload" = paired ]; then
+  if [ "$workload" = paired ] || [ "$workload" = paired-ordinary ]; then
     if [ -z "$base_tree" ]; then
       if [ -f "$tree/LeanIn/Runtime/Net.lean" ] && \
         grep -q 'serveSingleOwner' "$tree/LeanIn/Runtime/Net.lean"; then
@@ -3150,9 +4225,12 @@ measure_main() {
       fi
     fi
     [ -n "$base_tree" ] ||
-      setup_error "MEASURE paired needs --base-tree <isolated base tree> when --tree is the head tree"
+      setup_error "MEASURE $workload needs --base-tree <isolated base tree> when --tree is the head tree"
     base_tree="$(cd "$base_tree" && pwd)"
-    measure_paired "$tree" "$base_tree" "$out" "$conns" "$rounds" "$payload" "$cycles" "$commit"
+    local ordinary=0
+    if [ "$workload" = paired-ordinary ]; then ordinary=1; fi
+    measure_paired "$tree" "$base_tree" "$out" "$conns" "$rounds" "$payload" "$cycles" "$commit" \
+      "$workload" "$ordinary"
     return 0
   fi
   if [ -z "$commit" ]; then
@@ -3214,6 +4292,21 @@ md7_compare_rows() { # label actual expected
   fi
 }
 
+md7_compare_rows18() { # label actual expected
+  local label="$1" actual="$2" expected="$3" diff_out="$tmp/md7.diff"
+  if ! diff -u "$expected" "$actual" >"$diff_out"; then
+    then_failed "MD7 Then: $label rows differ from the recorded §18 identity values" \
+      "$(head -n 20 "$diff_out")"
+  fi
+}
+
+md7_table_block() { # file header_exact out
+  local file="$1" header="$2" out="$3" block="$tmp/md7.table.block"
+  awk -v h="$header" '$0 == h { f = 1 } f && /^$/ { exit } f { print }' "$file" >"$block"
+  [ -s "$block" ] || then_failed "MD7 Then: anchored table is absent" "file: $file" "header: $header"
+  md7_table_rows "$block" "$out"
+}
+
 run_md7() {
   local interface="docs/interface.md" guide="docs/async-guide.md"
   local spec="docs/design/12-machine-spec.md" compiled="docs/design/07-compiled-machines.md"
@@ -3225,6 +4318,11 @@ run_md7() {
   for file in "$interface" "$guide" "$spec" "$compiled" "$cancel" "$perf"; do
     [ -f "$file" ] || then_failed "MD7 Then: required documentation file is absent" "file: $file"
   done
+
+  md7_para_flat "tests/machine-direct-connection-contract.md" '`SOURCE` is a non-asserting helper' \
+    "$md7dir/source-mode.txt"
+  md7_require_text "contract measurement SOURCE mode" "$md7dir/source-mode.txt" \
+    '`SOURCE` is a non-asserting helper: `--workload ordinary-echo|ordinary-h1 --side base|head --out <path-outside-repo>` writes the same embedded ordinary `MEASURE` caller source to the output path without building, compiling or running it and exits `0`; missing selector arguments or an output path inside the repository exits `2`'
 
   # docs/interface.md: awaitability rows, direct serve/limits passage, and directOpCounts.
   md7_section "$interface" '### Awaitability table' "$md7dir/interface.table"
@@ -3247,6 +4345,93 @@ run_md7() {
     END { exit !found }' "$md7dir/interface.table" ||
     then_failed "MD7 Then: interface awaitability table lacks the directOpCounts io row"
 
+  awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' \
+    "$interface" >"$md7dir/interface.table.region"
+  local if_sha if_headings if_rows
+  if_sha="$(sha256sum "$md7dir/interface.table.region" | awk '{print $1}')"
+  if_headings="$(grep -c '^#### ' "$md7dir/interface.table.region" || true)"
+  if_rows="$(grep -c '^| ' "$md7dir/interface.table.region" || true)"
+  [ "$if_sha" = 'ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f' ] ||
+    then_failed "MD7 Then: interface awaitability table class/row region changed" \
+      "sha256=$if_sha" "expected_sha256=ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f"
+  [ "$if_headings" -eq 10 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 10 class headings" \
+      "heading_count=$if_headings"
+  [ "$if_rows" -eq 590 ] ||
+    then_failed "MD7 Then: interface awaitability table must have 590 table rows" \
+      "row_count=$if_rows"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    $0 == "#### machine-direct" { on = 1; next }
+    on && /^#### / { exit }
+    on && substr($0, 1, 1) == "|" {
+      line = $0
+      sub(/^[ \t]*\|/, "", line)
+      n = split(line, f, "|")
+      if (n >= 3) {
+        name = trim(f[1]); gsub(/`/, "", name); name = trim(name)
+        cls = trim(f[2])
+        if (name != "" && name != "Name" && name !~ /^-+$/) print name "|" cls
+      }
+    }
+  ' "$interface" >"$md7dir/interface.machine-direct"
+  local md_rows
+  md_rows="$(wc -l <"$md7dir/interface.machine-direct" | tr -d ' ')"
+  [ "$md_rows" -eq 21 ] ||
+    then_failed "MD7 Then: interface awaitability table must keep 21 machine-direct rows" \
+      "machine_direct_rows=$md_rows"
+  cat >"$md7dir/interface.machine-direct.expected" <<'EOF'
+LeanIn.Async.Machine.awaitOp|machine-direct
+LeanIn.Async.Op.close|machine-direct
+LeanIn.Async.Op.read|machine-direct
+LeanIn.Async.Op.send|machine-direct
+LeanIn.Async.Op.sendAll|machine-direct
+LeanIn.Async.awaitOp|machine-direct
+LeanIn.Runtime.Io.acceptRaw|machine-direct
+LeanIn.Runtime.Io.closeRaw|machine-direct
+LeanIn.Runtime.Io.recvRaw|machine-direct
+LeanIn.Runtime.Io.recvStallRaw|machine-direct
+LeanIn.Runtime.Io.recvTimeoutRaw|machine-direct
+LeanIn.Runtime.Io.sendAllRaw|machine-direct
+LeanIn.Runtime.Io.sendRaw|machine-direct
+LeanIn.Runtime.Io.sleepRaw|machine-direct
+LeanIn.Runtime.RawCell.await|machine-direct
+LeanIn.Runtime.RawCell.new|machine-direct
+LeanIn.Runtime.RawCell.resolve|machine-direct
+LeanIn.Runtime.VM.runAsync|machine-direct
+LeanIn.Runtime.selectRaw|machine-direct
+LeanIn.Runtime.timeoutRaw|machine-direct
+LeanIn.Runtime.timerRaw|machine-direct
+EOF
+  LC_ALL=C sort "$md7dir/interface.machine-direct" >"$md7dir/interface.machine-direct.sorted"
+  LC_ALL=C sort "$md7dir/interface.machine-direct.expected" >"$md7dir/interface.machine-direct.expected.sorted"
+  diff -u "$md7dir/interface.machine-direct.expected.sorted" "$md7dir/interface.machine-direct.sorted" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: interface awaitability table machine-direct row set changed" \
+      "$(head -n 20 "$tmp/md7.diff")"
+  awk '/^## 9\. Refusal messages/{f=1} f && /^\| MT/{print}' "$interface" >"$md7dir/interface.mt"
+  local mt_rows mt_sha
+  mt_rows="$(wc -l <"$md7dir/interface.mt" | tr -d ' ')"
+  mt_sha="$(sha256sum "$md7dir/interface.mt" | awk '{print $1}')"
+  [ "$mt_rows" -eq 82 ] ||
+    then_failed "MD7 Then: interface refusal table must keep 82 MT rows" "mt_rows=$mt_rows"
+  [ "$mt_sha" = '1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719' ] ||
+    then_failed "MD7 Then: interface refusal table MT rows changed" \
+      "sha256=$mt_sha" "expected_sha256=1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719"
+
+  md7_para_flat "$interface" '**The caller-owned serve route serves one listener on a loop the caller already owns.**' \
+    "$md7dir/interface-shared.txt"
+  for phrase in \
+    'On the qualified single-owner shape — the connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread'"'"'s current loop and is not stopping — an ordinary `Runtime.serveShared` body receives a direct-view `Conn` automatically, with no separate entry point' \
+    '`recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called from the loop owner thread take the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw-registry entry, `Task`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel' \
+    'the serving root'"'"'s delivery route is published internally on that direct view so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep routing through the existing machinery' \
+    'Unqualified shapes delegate unchanged to the general path' \
+    '`Conn.setDelivery` still refuses a direct view with the existing exact text' \
+    'all public signatures and the `Conn`/`Op.Interface` contracts are unchanged' \
+    'no timing or throughput promise is made'; do
+    md7_require_text "interface serveShared direct-delivery passage" "$md7dir/interface-shared.txt" "$phrase"
+  done
+
   md7_para "$interface" '**The single-owner direct serve route is opt-in and restricted.**' \
     "$md7dir/interface-serve.txt"
   local phrase
@@ -3260,7 +4445,7 @@ run_md7() {
     '`closeRaw` stays the unchanged synchronous close' \
     '`Conn` remains opaque and `Op.Interface`/`Op.leanIn` work unchanged over the direct view' \
     'default context (`ctx = 0`)' \
-    '`serveShared`/group/pinned connections' \
+    'non-qualifying `serveShared` shapes, group/pinned connections' \
     'cross-thread calls' \
     'an already-occupied same-direction direct slot' \
     'withdrawable/timeout/control raw forms' \
@@ -3292,6 +4477,10 @@ run_md7() {
   # docs/async-guide.md: direct serve section, Op.Interface/no-new-form, VM runner fast paths.
   md7_section "$guide" '### Serving one caller-owned loop directly' "$md7dir/guide-serve.txt"
   for phrase in \
+    'Ordinary `Runtime.serveShared` can select direct delivery automatically on the qualified single-owner shape, with no separate entry point' \
+    '-- inside Runtime.withCarrierLoop with Runtime.runOn lp e' \
+    'Runtime.serveShared lp e hooks addr count? announce fun c =>' \
+    'Runtime.Shared.ofEAsync (echo c)' \
     '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
     'Runtime.withCarrierLoop' \
     'Runtime.runOn lp e' \
@@ -3302,25 +4491,28 @@ run_md7() {
     'no new interface builder or classifier form' \
     'codec.run (LeanIn.Async.Op.leanIn c clock) completion' \
     '`ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop is the calling thread'"'"'s current loop and not stopping' \
+    'both an ordinary `Runtime.serveShared` body and a `Runtime.serveSingleOwner` body receive the direct-view `Conn`' \
     '`Io.recvRaw`, `Io.recvStallRaw`, `Io.sendRaw` and `Io.sendAllRaw`' \
     'owner-only direct slot table' \
     'no per-operation ticket, raw-registry entry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
     '`recvStallRaw` deadlines are swept on the loop'"'"'s own wheel and `closeRaw` is unchanged' \
+    'On the ordinary `serveShared` body the serving root'"'"'s delivery route is published internally on that direct view, so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations keep routing through the existing machinery' \
     '`Op.leanIn c clock` keeps the same `Op.Interface`' \
     'unswept deadlined read falls back to the general `recvTimeoutRaw` path' \
     'default context' \
-    '`serveShared`/group/pinned connections' \
+    'non-qualifying `serveShared` shapes, group/pinned connections' \
     'calls from another thread' \
     'an occupied same-direction direct slot' \
     'withdrawable/timeout/control raw forms' \
     'awaited `Conn.*`, `sleepRaw`/`acceptRaw`' \
     'whose deadline cannot be measured on the loop'"'"'s own wheel' \
     'Overlapping same-direction writes queue through the general fallback; overlapping reads on one connection are unsupported because the C shim has one native read slot' \
-    '`Conn.setDelivery` is refused on a direct view with a typed `IO.Error.userError`' \
+    '`Conn.setDelivery` is refused on a direct view with the existing exact text and `IO.Error.userError`' \
     '`Io.CarrierLoop.directOpCounts lp` reports `(directHits, fallbacks)` for raw leaves only' \
     '`closeRaw` is not counted; awaited `Conn.*` general-path operations do not increment the raw-leaf fallback counter' \
     'Per-connection accept, body-slot and owner-stop registration/commit remain on the general accounting path' \
     'the shape makes no timing or throughput promise' \
+    'ordinary `serveShared` single-owner direct delivery measurements are in `docs/PERFORMANCE.md` §18' \
     'local H1-shaped fixture records in `docs/PERFORMANCE.md` §17 are not `sc-http-lean` H1 codec cost (that remains separate, #141/#142/#143)'; do
     md7_require_text "async-guide direct-serve section" "$md7dir/guide-serve.txt" "$phrase"
   done
@@ -3344,32 +4536,44 @@ run_md7() {
   md7_para "$spec" '**Direct single-owner connections and VM no-scope runners add no compiler form.**' \
     "$md7dir/spec.txt"
   for phrase in \
-    'adding no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
+    '`Runtime.serveSingleOwner` remains the opt-in single-owner serving entry' \
+    'serving a listener on a caller-owned carrier loop with an `IO` body over `Conn` and `CompletionOf IO.Error Unit`' \
+    'ordinary `Runtime.serveShared` also selects direct delivery automatically on the qualified single-owner shape with no separate entry point' \
+    'accepted connection on a carrier-owned context `ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop the calling thread'"'"'s current loop and not stopping' \
+    'Both use the existing `Conn` and `Op.Interface` (`Op.leanIn`) surfaces' \
+    'and add no classifier-recognized name, awaitability row, generated declaration or compiler rewrite' \
     'a compiled machine runs over the direct-view connection with the same lowering as over `serveShared`' \
     '`recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw` called from the loop owner thread complete inline through an owner-only direct slot table' \
-    'default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'On an ordinary `Runtime.serveShared` body, the qualified branch publishes the serving root'"'"'s delivery route internally on the accepted connection before the body runs (the direct view shares the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view keep the existing routing; the `Runtime.serveSingleOwner` direct view publishes no route' \
+    'The default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
     'overlapping reads on one connection are unsupported' \
     '`Conn.setDelivery` is refused on a direct view' \
     '`VMOf.runK none` takes the no-scope fast path (raw leaves, no per-leaf delivery-vs-cancellation mutex guard or withdrawable wrapper) while `scope = some` retains the guarded path' \
     '`VM.runAsync` resumes a private pure-body normalization (including `VM.attempt (pure v)`) inline with no cell and uses a private lock-free single-shot cell for other machines' \
     'keeping public `RawCell`, `runToCell`, `runAsyncScoped` and the scoped path guarded' \
     'These are runtime cost and eligibility shapes, not compiler classifier forms' \
-    'local H1-shaped fixture measurements are recorded in `docs/PERFORMANCE.md` §17 and H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
+    'local single-owner fixture and H1-shaped fixture measurements are recorded in `docs/PERFORMANCE.md` §17' \
+    'ordinary `serveShared` direct-delivery measurements are recorded in §18' \
+    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)'; do
     md7_require_text "design 12 direct/VM passage" "$md7dir/spec.txt" "$phrase"
   done
 
   md7_para "$compiled" '**Direct single-owner serving.**' "$md7dir/compiled-serve.txt"
   for phrase in \
-    '`Runtime.serveSingleOwner` is the opt-in single-owner serving entry beside `Runtime.serveShared`' \
-    'direct-view `Conn` whose raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw`' \
-    'complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
-    '`closeRaw` stays synchronous and unchanged' \
-    'Default context, `serveShared`/group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
-    'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view' \
+    '`Runtime.serveSingleOwner` remains the opt-in single-owner serving entry beside `Runtime.serveShared`' \
+    'ordinary `Runtime.serveShared` also selects direct delivery automatically on the qualified single-owner shape with no separate entry point' \
+    'when a connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread'"'"'s current loop and is not stopping, both entry points hand the body a direct-view `Conn`' \
+    'the raw leaves `recvRaw`, `recvStallRaw`, `sendRaw` and `sendAllRaw` called from the loop owner thread complete inline through the loop'"'"'s owner-only direct slot table with no per-operation ticket, raw registry, `Task`/`Join`/`Cancel`, delivery route or `OwnerStop` registration' \
+    '`closeRaw` stays synchronous and unchanged, and `recvStallRaw` deadlines use the loop'"'"'s wheel' \
+    'The ordinary `Runtime.serveShared` body'"'"'s qualified branch publishes the serving root'"'"'s delivery route internally on the accepted connection before the body runs (the direct view shares the accepted connection'"'"'s route cell), so awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view keep the existing routing; the `Runtime.serveSingleOwner` direct view publishes no route' \
+    'Default context, non-qualifying `serveShared` shapes, group/pinned connections, cross-thread calls, occupied same-direction slots, withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads fall back to the unchanged general path' \
+    'overlapping reads on one connection are unsupported, and `Conn.setDelivery` is refused on a direct view with the existing text' \
     '`Op.Interface`/`Op.leanIn` lower as before over the direct-view `Conn`' \
     'The compiler'"'"'s classifier recognizes no new form or name for this route' \
     'per-connection accept/body-slot/owner-stop accounting remains on the general path' \
-    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143) with the local fixture measurements in `docs/PERFORMANCE.md` §17'; do
+    'H1 codec cost remains separate in `sc-http-lean` (#141/#142/#143)' \
+    'local single-owner fixture measurements are recorded in `docs/PERFORMANCE.md` §17' \
+    'ordinary `serveShared` direct-delivery measurements are recorded in §18'; do
     md7_require_text "design 07 direct-serving passage" "$md7dir/compiled-serve.txt" "$phrase"
   done
 
@@ -3408,25 +4612,32 @@ run_md7() {
     then_failed "MD7 Then: cancellation page carries no-scope/single-owner wording outside the two scoped paragraphs" \
       "matching_lines=$cancel_hits"
 
-  # docs/PERFORMANCE.md: §1-§17 structure, §17 metadata, exact tables and invocations, decision/limits.
+  # docs/PERFORMANCE.md: §1-§18 structure, §17 metadata, exact tables and invocations, decision/limits.
   local perf_heading='## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on `ec36dfc`)'
+  local perf18_heading='## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)'
   grep -Fxq -- "$perf_heading" "$perf" ||
     then_failed "MD7 Then: PERFORMANCE lacks the §17 heading" "expected: $perf_heading"
+  grep -Fxq -- "$perf18_heading" "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE lacks the §18 heading" "expected: $perf18_heading"
   local heading_numbers
   heading_numbers="$(grep -cE '^## [0-9]+\. ' "$perf" || true)"
-  [ "$heading_numbers" -eq 17 ] ||
-    then_failed "MD7 Then: PERFORMANCE must have §1-§17 headings" "heading_count=$heading_numbers"
+  [ "$heading_numbers" -eq 18 ] ||
+    then_failed "MD7 Then: PERFORMANCE must have §1-§18 headings" "heading_count=$heading_numbers"
   awk '/^## [0-9]+\. / { n = $2; sub(/\./, "", n); want++; if (n + 0 != want) exit 1 }
-    END { if (want != 17) exit 1 }' "$perf" ||
-    then_failed "MD7 Then: PERFORMANCE §1-§17 headings are not in numeric order"
-  local line15 line16 line17
+    END { if (want != 18) exit 1 }' "$perf" ||
+    then_failed "MD7 Then: PERFORMANCE §1-§18 headings are not in numeric order"
+  local line15 line16 line17 line18
   line15="$(grep -nE '^## 15\. Echo and await allocation, refcount and GC reductions \(measured on `bfe8522`\)' "$perf" | cut -d: -f1 || true)"
   line16="$(grep -nE '^## 16\. Echo-path mutex and waiter-registration reductions \(measured on `07e170e`\)' "$perf" | cut -d: -f1 || true)"
   line17="$(grep -nF -- "$perf_heading" "$perf" | cut -d: -f1 || true)"
+  line18="$(grep -nF -- "$perf18_heading" "$perf" | cut -d: -f1 || true)"
   [ -n "$line15" ] && [ -n "$line16" ] && [ -n "$line17" ] &&
     [ "$line15" -lt "$line16" ] && [ "$line16" -lt "$line17" ] ||
     then_failed "MD7 Then: PERFORMANCE §15/§16/§17 order changed" \
       "line15=${line15:-none}" "line16=${line16:-none}" "line17=${line17:-none}"
+  [ -n "$line18" ] && [ "$line17" -lt "$line18" ] ||
+    then_failed "MD7 Then: PERFORMANCE §17/§18 order changed" \
+      "line17=${line17:-none}" "line18=${line18:-none}"
 
   awk '/^## 17\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 17\. / { exit } f { print }' \
     "$perf" >"$md7dir/perf17.md"
@@ -3631,7 +4842,335 @@ EOF
   grep -Fxq -- "$expected" "$md7dir/commands.txt" ||
     then_failed "MD7 Then: performance 17.5 paired invocation is absent or changed" "expected: $expected"
 
-  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §17 metadata/tables/invocations/decision/limits pinned by text identity\n'
+  # docs/PERFORMANCE.md: §18 ordinary serveShared direct delivery and pinned-body-await S2 profile.
+  awk '/^## 18\. / { f = 1 } f && /^## [0-9]+\. / && !/^## 18\. / { exit } f { print }' \
+    "$perf" >"$md7dir/perf18.md"
+  local perf18="$md7dir/perf18.md"
+  for phrase in \
+    '### 18.1 Provenance, workloads and method' \
+    '### 18.2 Callgrind: ordinary serveShared echo and H1-shaped fixture' \
+    '### 18.3 Paired same-host throughput, decision, residual and limits' \
+    '### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)' \
+    '### 18.5 Pinned-body-await S2 profile, disposition and commands'; do
+    md7_require_text "performance §18 subsection" "$perf18" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'These rows were measured on' "$md7dir/p18-provenance.txt"
+  for phrase in \
+    'These rows were measured on 2026-12-18' \
+    'local host `guanyin`' \
+    'kernel `6.18.67`' \
+    'AMD Ryzen 9 7950X3D 16-Core Processor' \
+    '32 online logical CPUs' \
+    'The base is v0.25.0 commit `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (`b79cb0d`)' \
+    'unpacked as an isolated archive outside the repository' \
+    'the head is runtime commit `8b87d0446c545754fee124801a657053519d0288` (`8b87d04`)' \
+    'measured on that clean commit' \
+    'head rows are labeled with `--commit 8b87d0446c545754fee124801a657053519d0288`' \
+    'Measurements are local loopback only, one server process and one deterministic client' \
+    'No cloud worker was created, reused or deleted'; do
+    md7_require_text "performance 18.1 provenance" "$md7dir/p18-provenance.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'The isolated base archive is created' "$md7dir/p18-base-archive.txt"
+  md7_require_text "performance 18.1 base archive prose" "$md7dir/p18-base-archive.txt" \
+    'The isolated base archive is created from the repository root (the v0.25.0 commit `b79cb0d` is code-identical to `c4373a6`, differing only in `ROADMAP.md`)'
+  md7_require_text "performance 18.1 base archive creation command" "$perf18" \
+    'mkdir -p /tmp/d254-base-v025 && git archive b79cb0d482c651a50b30d4999c8f9fa90b429cb0 | tar -x -C /tmp/d254-base-v025'
+  md7_para_flat "$perf18" 'The head commands using' "$md7dir/p18-head-preconditions.txt"
+  for phrase in \
+    'The head commands using `--tree . --commit 8b87d0446c545754fee124801a657053519d0288` were run from a clean checkout at `8b87d04`' \
+    'For single-side commands, `--commit` is a label for the recorded row and is not validated against `--tree`' \
+    'reproducing the recorded executable bytes therefore requires running at `8b87d04` or an archive of it' \
+    '(for paired-ordinary, `--commit` supplies the base archive'"'"'s commit label and the head commit is read from `--tree`)' \
+    'After `8b87d04`, the only later change on this path is a doc comment on `Io.directViewPlan`; `8b87d04` remains the measured runtime commit and executable behavior is unchanged'; do
+    md7_require_text "performance 18.1 head preconditions" "$md7dir/p18-head-preconditions.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'The two connection workloads both serve through ordinary' "$md7dir/p18-workloads.txt"
+  for phrase in \
+    'ordinary `Runtime.serveShared` with a `Shared.ofEAsync` body on base and head' \
+    '1 connection × 1,000 rounds × 1,024-byte payload' \
+    '`ordinary-echo` is the raw loopback echo (`recvStallRaw`/`sendAllRaw`/`closeRaw`) with a 60,000 ms `recvStallRaw` deadline on the loop'"'"'s normal wheel (no `HarnessClock`; the timeout never fires)' \
+    '`ordinary-h1` is an H1-shaped compiled `Op.Interface` body (a 1-byte read per round and a fixed 1,024-byte response) over `Op.leanIn c clock`' \
+    'both sides create a `HarnessClock` and arm a 60,000 ms harness timer on the loop before serving, using `{ hcClock with swept := true }` (virtual wheel 0, same deterministic setup on both sides)' \
+    'The fixture is not the `sc-http-lean` H1 codec; H1 codec/parser cost remains separate in `sc-http-lean` (#141/#142/#143)' \
+    'Base serves both workloads through the general ticketed route; head selects the direct view automatically on the qualified single-owner `serveShared` shape'; do
+    md7_require_text "performance 18.1 connection workloads" "$md7dir/p18-workloads.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'For the server workloads, callgrind is enabled only' "$md7dir/p18-method.txt"
+  for phrase in \
+    'callgrind is enabled only for the client exchange (`callgrind_control -i on` before the client, `callgrind_control -i off` after it, then `callgrind_control --dump`)' \
+    'the server only is measured' \
+    'The `locks` column is the sum of the `pthread_mutex_lock` and `pthread_mutex_unlock` rows in `callgrind_annotate`' \
+    'callgrind Ir and lock counts are deterministic and are the primary evidence'; do
+    md7_require_text "performance 18.1 method" "$md7dir/p18-method.txt" "$phrase"
+  done
+
+  md7_para_flat "$perf18" 'Primary load snapshots' "$md7dir/p18-loads.txt"
+  for phrase in \
+    'Primary load snapshots (1/5/15-minute, before/after): echo base `10.58,12.88,12.14` / `11.02,12.93,12.16` and head `11.02,12.93,12.16` / `10.62,12.82,12.13`' \
+    'h1 base `10.25,12.71,12.10` / `10.55,12.73,12.11` and head `10.55,12.73,12.11` / `9.94,12.57,12.06`'; do
+    md7_require_text "performance 18.1 load snapshots" "$md7dir/p18-loads.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.2 Callgrind: ordinary serveShared echo and H1-shaped fixture' "$md7dir/s18-2.md"
+  md7_table_block "$md7dir/s18-2.md" '| workload | side | commit | Ir | locks |' "$md7dir/s18-2.rows"
+  grep -Fxq 'workload|side|commit|Ir|locks' "$md7dir/s18-2.rows" ||
+    then_failed "MD7 Then: performance 18.2 callgrind table header changed"
+  tail -n +3 "$md7dir/s18-2.rows" >"$md7dir/s18-2.data"
+  cat >"$md7dir/s18-2.expected" <<'EOF'
+`ordinary-echo`|base|`b79cb0d`|54,131,056|4,158,154
+`ordinary-echo`|head|`8b87d04`|40,920,003|2,051,235
+`ordinary-h1`|base|`b79cb0d`|62,781,067|4,592,526
+`ordinary-h1`|head|`8b87d04`|50,472,238|2,549,998
+EOF
+  md7_compare_rows18 "performance 18.2 ordinary callgrind table" "$md7dir/s18-2.data" "$md7dir/s18-2.expected"
+
+  md7_table_block "$md7dir/s18-2.md" '| workload | side | `np_ctx_raw_register_t` | `np_ctx_raw_take_t` | `np_ctx_direct_` self Ir |' "$md7dir/s18-2-keys.rows"
+  grep -Fxq 'workload|side|`np_ctx_raw_register_t`|`np_ctx_raw_take_t`|`np_ctx_direct_` self Ir' "$md7dir/s18-2-keys.rows" ||
+    then_failed "MD7 Then: performance 18.2 key-count table header changed"
+  tail -n +3 "$md7dir/s18-2-keys.rows" >"$md7dir/s18-2-keys.data"
+  cat >"$md7dir/s18-2-keys.expected" <<'EOF'
+`ordinary-echo`|base|222,111|190,000|n/a
+`ordinary-echo`|head|n/a|n/a|702,004
+`ordinary-h1`|base|222,111|190,000|n/a
+`ordinary-h1`|head|n/a|n/a|702,004
+EOF
+  md7_compare_rows18 "performance 18.2 key-count table" "$md7dir/s18-2-keys.data" "$md7dir/s18-2-keys.expected"
+
+  md7_para_flat "$perf18" 'Head against base: `ordinary-echo` Ir' "$md7dir/p18-2-delta.txt"
+  for phrase in \
+    'Head against base: `ordinary-echo` Ir −13,211,053 (−24.4%) and locks −2,106,919 (−50.7%)' \
+    '`ordinary-h1` Ir −12,308,829 (−19.6%) and locks −2,042,528 (−44.5%)'; do
+    md7_require_text "performance 18.2 head-against-base" "$md7dir/p18-2-delta.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'The raw-registry entries report' "$md7dir/p18-2-keys-note.txt"
+  md7_require_text "performance 18.2 key-count note" "$md7dir/p18-2-keys-note.txt" \
+    'The raw-registry entries report `n/a` on head and the direct-leaf symbol-class sum is reported on head; these are different symbol classes, so the count is not a same-symbol delta'
+  md7_para_flat "$perf18" '**Decision:** keep automatic direct delivery' "$md7dir/p18-2-decision.txt"
+  for phrase in \
+    '**Decision:** keep automatic direct delivery for ordinary `Runtime.serveShared` on the qualified single-owner shape' \
+    'Callgrind shows the intended raw-registry and direct-wrapper work reduced and the direct slot table accounting for the raw leaves; no timing threshold or speedup ratio is asserted'; do
+    md7_require_text "performance 18.2 decision" "$md7dir/p18-2-decision.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.3 Paired same-host throughput, decision, residual and limits' "$md7dir/s18-3.md"
+  md7_table_block "$md7dir/s18-3.md" '| cycle | order | base rps | head rps | head/base |' "$md7dir/s18-3.rows"
+  grep -Fxq 'cycle|order|base rps|head rps|head/base' "$md7dir/s18-3.rows" ||
+    then_failed "MD7 Then: performance 18.3 paired table header changed"
+  tail -n +3 "$md7dir/s18-3.rows" >"$md7dir/s18-3.data"
+  cat >"$md7dir/s18-3.expected" <<'EOF'
+1|base head|44,865.18|48,839.57|1.0886
+2|head base|46,645.27|48,803.82|1.0463
+3|base head|46,467.11|42,217.96|0.9086
+4|head base|47,544.34|46,792.38|0.9842
+5|base head|46,967.32|47,629.03|1.0141
+6|head base|47,165.81|48,516.84|1.0286
+EOF
+  md7_compare_rows18 "performance 18.3 paired table" "$md7dir/s18-3.data" "$md7dir/s18-3.expected"
+  md7_para_flat "$perf18" 'Paired interleaved throughput is supporting evidence only:' "$md7dir/p18-3-paired.txt"
+  for phrase in \
+    'Paired interleaved throughput is supporting evidence only: 6 cycles, 1 connection × 5,000 rounds × 1,024 bytes' \
+    'ordinary `serveShared` echo' \
+    'base `b79cb0d` against head `8b87d04`' \
+    'order alternating `base,head` / `head,base`' \
+    'Load snapshot started at `10.19,12.57,12.06` and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6'; do
+    md7_require_text "performance 18.3 paired passage" "$md7dir/p18-3-paired.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'Head/base ratios are' "$md7dir/p18-3-ratios.txt"
+  for phrase in \
+    'Head/base ratios are 1.0886, 1.0463, 0.9086, 0.9842, 1.0141, 1.0286 (sorted 0.9086, 0.9842, 1.0141, 1.0286, 1.0463, 1.0886; median ~1.021; range 0.9086–1.0886)' \
+    'The paired measurements ran on the clean commit `8b87d04`' \
+    'the paired decision is `inconclusive; no throughput claim`; no timing threshold or ratio bound is asserted' \
+    'Callgrind instruction and lock counts are the primary evidence'; do
+    md7_require_text "performance 18.3 ratio/decision passage" "$md7dir/p18-3-ratios.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '**Limits and residuals.**' "$md7dir/p18-3-limits.txt"
+  for phrase in \
+    'The connection rows are local loopback only' \
+    'the H1-shaped fixture is not the `sc-http-lean` codec (H1 codec/parser cost remains separate in `sc-http-lean`, #141/#142/#143)' \
+    'Per-connection accept, `ServeBodySlot` and `OwnerStop` registration/commit remain on the general accounting path' \
+    'direct `recvStallRaw` deadline expiry is not exercised by the contract' \
+    '`Conn.setDelivery` is refused on a direct view' \
+    '`directOpCounts` counts raw leaves only (`closeRaw` is uncounted; awaited `Conn.*` general-path calls are not counted)' \
+    'Raw callgrind files, annotate output and `records.txt` were kept as external scratch evidence and are not committed under `bench/results/`'; do
+    md7_require_text "performance 18.3 limits" "$md7dir/p18-3-limits.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.4 Post-v0.25 CPU-time profile (perf cpu-clock)' "$md7dir/s18-4.md"
+  md7_para_flat "$perf18" 'Software-event profile of the server only' "$md7dir/p18-4-profile.txt"
+  for phrase in \
+    'a perf 7.3.8 binary executed from a local scratch copy outside the checkout' \
+    '(the Nix perf 7.3.8 wrapper store binary copied to the scratch path; if that store path is GC'"'"'d, a perf 7.x build is needed for a fresh profile)' \
+    '`perf record -e cpu-clock -F 999` under `perf_event_paranoid=2`' \
+    'user-space self-time symbols and no callgraph' \
+    '`ordinary-echo` ran 1 connection × 100,000 rounds × 1,024 bytes; `ordinary-h1` ran 1 connection × 50,000 rounds × 1,024 bytes'; do
+    md7_require_text "performance 18.4 profile passage" "$md7dir/p18-4-profile.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'The four server executables' "$md7dir/p18-4-servers.txt"
+  for phrase in \
+    'The four server executables (the ordinary-echo base/head and ordinary-h1 base/head binaries named in the command block below)' \
+    'were compiled from the same ordinary `serveShared` echo/H1 bodies embedded in the `MEASURE` `ordinary-echo`/`ordinary-h1` sources, against the base and head trees' \
+    'using the same temporary-caller compile and link steps as `MEASURE`: in each tree, `lake build controls`, filter `controls.rsp` to drop the controls export, compile the generated source with `lake env lean --stdin -c`, and link with `lake env leanc -o` and `@rsp`'; do
+    md7_require_text "performance 18.4 server-source note" "$md7dir/p18-4-servers.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" 'The literal commands below materialize' "$md7dir/p18-4-creation.txt"
+  md7_require_text "performance 18.4 creation introduction" "$md7dir/p18-4-creation.txt" \
+    'The literal commands below materialize the two ordinary sources outside the repository and build the four executables from the base archive and the head checkout'
+  local compile_line
+  for compile_line in \
+    'nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-echo --side head --out /tmp/d254-echo.lean' \
+    'nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --workload ordinary-h1 --side head --out /tmp/d254-h1.lean' \
+    'build_d254_server() {' \
+    '(cd "$tree" && lake build controls) || return 1' \
+    '(cd "$tree" && grep -v "LeanIn/Exe/Controls\.c\.o\.export" .lake/build/bin/controls.rsp) >"$rsp" || return 1' \
+    '(cd "$tree" && lake env lean --stdin -c "$cfile") <"$src" || return 1' \
+    '(cd "$tree" && lake env leanc -o "$exe" "$cfile" "@$rsp") || return 1' \
+    'build_d254_server /tmp/d254-base-v025 /tmp/d254-echo.lean /tmp/d254-echo-base' \
+    'build_d254_server /tmp/d254-base-v025 /tmp/d254-h1.lean /tmp/d254-h1-base' \
+    'build_d254_server . /tmp/d254-echo.lean /tmp/d254-echo-head' \
+    'build_d254_server . /tmp/d254-h1.lean /tmp/d254-h1-head'; do
+    md7_require_text "performance 18.4 creation command" "$perf18" "$compile_line"
+  done
+  md7_para_flat "$perf18" 'The Nix perf 7.3.8 wrapper binary' "$md7dir/p18-4-perf-copy.txt"
+  md7_require_text "performance 18.4 perf copy note" "$md7dir/p18-4-perf-copy.txt" \
+    'if the store path is GC'"'"'d, a perf 7.x build is needed for a fresh profile'
+  md7_require_text "performance 18.4 perf copy step" "$perf18" \
+    'cp /nix/store/qkg6ilbi5dvhyygm6hizg9hhy8yw3qwl-perf-linux-7.3.8/bin/perf /tmp/d254-perf-real'
+  md7_require_text "performance 18.4 profile directory creation" "$perf18" \
+    'mkdir -p /tmp/d254-r2-cpu-profile'
+  awk 'index($0, "/tmp/d254-perf-real record -e cpu-clock -F 999 ") { print }' "$md7dir/s18-4.md" \
+    >"$md7dir/s18-4.commands"
+  local perf_cmd_count
+  perf_cmd_count="$(wc -l <"$md7dir/s18-4.commands" | tr -d ' ')"
+  [ "$perf_cmd_count" -eq 4 ] ||
+    then_failed "MD7 Then: performance 18.4 must record 4 exact perf invocations" \
+      "command_count=$perf_cmd_count"
+  cat >"$md7dir/s18-4.commands.expected" <<'EOF'
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/echo-base.perf.data -- /tmp/d254-echo-base /tmp/d254-r2-cpu-profile/echo-base.port 1 100000 1024 base
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/echo-head.perf.data -- /tmp/d254-echo-head /tmp/d254-r2-cpu-profile/echo-head.port 1 100000 1024 head
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/h1-base.perf.data -- /tmp/d254-h1-base /tmp/d254-r2-cpu-profile/h1-base.port 1 50000 1024 base
+/tmp/d254-perf-real record -e cpu-clock -F 999 -o /tmp/d254-r2-cpu-profile/h1-head.perf.data -- /tmp/d254-h1-head /tmp/d254-r2-cpu-profile/h1-head.port 1 50000 1024 head
+EOF
+  diff -u "$md7dir/s18-4.commands.expected" "$md7dir/s18-4.commands" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: performance 18.4 perf invocations changed" "$(head -n 20 "$tmp/md7.diff")"
+  md7_table_block "$md7dir/s18-4.md" '| workload | side | samples | event count (approx., ns) | load before/after |' "$md7dir/s18-4.rows"
+  grep -Fxq 'workload|side|samples|event count (approx., ns)|load before/after' "$md7dir/s18-4.rows" ||
+    then_failed "MD7 Then: performance 18.4 perf table header changed"
+  tail -n +3 "$md7dir/s18-4.rows" >"$md7dir/s18-4.data"
+  cat >"$md7dir/s18-4.expected" <<'EOF'
+`ordinary-echo`|base|1,016 (header 1K)|1,017,017,016|`21.51,15.37,13.14` / `21.31,15.43,13.17`
+`ordinary-echo`|head|953|953,953,953|`21.31,15.43,13.17` / `21.31,15.43,13.17`
+`ordinary-h1`|base|556|556,556,556|`20.32,15.32,13.15` / `20.32,15.32,13.15`
+`ordinary-h1`|head|518|518,518,518|`20.32,15.32,13.15` / `20.38,15.42,13.19`
+EOF
+  md7_compare_rows18 "performance 18.4 perf table" "$md7dir/s18-4.data" "$md7dir/s18-4.expected"
+  md7_para_flat "$perf18" 'A `python3` echo-protocol client' "$md7dir/p18-4-client.txt"
+  for phrase in \
+    'A `python3` echo-protocol client ran against the announced port of each server' \
+    '`perf report -i <data> --stdio --no-children --percent-limit 0.5 --sort symbol`'; do
+    md7_require_text "performance 18.4 client report note" "$md7dir/p18-4-client.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '63,063,063' "$md7dir/p18-4-delta.txt"
+  md7_require_text "performance 18.4 head-against-base" "$md7dir/p18-4-delta.txt" \
+    '`ordinary-echo` −63,063,063 ns (−6.2%); `ordinary-h1` −38,038,038 ns (−6.8%)'
+  md7_para_flat "$perf18" 'Top user-space self-time symbol changes' "$md7dir/p18-4-symbols.txt"
+  for phrase in \
+    '`pthread_mutex_lock` 1.57% → head 1.26%' \
+    '`lean_dec_ref_cold` 4.33% → 5.25%' \
+    '`lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce` 2.17% → 1.99%' \
+    '`lean_alloc_small_object_core` 4.72% → 2.94%' \
+    '`ordinary-h1` base `pthread_mutex_lock` 2.34% → head 1.35%' \
+    '`lean_dec_ref_cold` 7.73% → 5.02%' \
+    '`driveOnce` 1.98% → 2.12%' \
+    '`lean_alloc_small_object_core` 5.04% → 4.44%' \
+    'The host was heavily loaded (load ~20–21), the samples are coarse single readings, and these are not paired ratios; callgrind counts above are the primary evidence and no timing threshold is asserted'; do
+    md7_require_text "performance 18.4 symbol passage" "$md7dir/p18-4-symbols.txt" "$phrase"
+  done
+
+  md7_section "$perf18" '### 18.5 Pinned-body-await S2 profile, disposition and commands' "$md7dir/s18-5.md"
+  md7_para_flat "$perf18" 'The pinned-body-await workload is on the head tree' "$md7dir/p18-5-profile.txt"
+  for phrase in \
+    'The pinned-body-await workload is on the head tree (`8b87d04`) only' \
+    '1 connection, 16-byte payload' \
+    'callgrind enabled for the client phase (server only)' \
+    '`PinnedConn.recvAsync`/`sendAsync` through `Async.awaitOp`' \
+    'Rounds 100 against rounds 200'; do
+    md7_require_text "performance 18.5 profile passage" "$md7dir/p18-5-profile.txt" "$phrase"
+  done
+  md7_table_block "$md7dir/s18-5.md" '| rounds | total Ir | pthread mutex lock-sum |' "$md7dir/s18-5.rows"
+  grep -Fxq 'rounds|total Ir|pthread mutex lock-sum' "$md7dir/s18-5.rows" ||
+    then_failed "MD7 Then: performance 18.5 rounds table header changed"
+  tail -n +3 "$md7dir/s18-5.rows" >"$md7dir/s18-5.data"
+  cat >"$md7dir/s18-5.expected" <<'EOF'
+100|21,724,455|782,440
+200|43,431,344|1,574,800
+EOF
+  md7_compare_rows18 "performance 18.5 rounds table" "$md7dir/s18-5.data" "$md7dir/s18-5.expected"
+  md7_para_flat "$perf18" 'Delta per 100 rounds:' "$md7dir/p18-5-delta.txt"
+  for phrase in \
+    'Delta per 100 rounds: 21,706,889 Ir / 792,360 lock-sum = 217,068.89 Ir/round' \
+    '2 awaits per round = 108,534.44 Ir/await' \
+    '7,923.6 lock-sum calls/round'; do
+    md7_require_text "performance 18.5 delta passage" "$md7dir/p18-5-delta.txt" "$phrase"
+  done
+  md7_table_block "$md7dir/s18-5.md" '| symbol | self Ir / 100 rounds | per round | per await |' "$md7dir/s18-5-symbols.rows"
+  grep -Fxq 'symbol|self Ir / 100 rounds|per round|per await' "$md7dir/s18-5-symbols.rows" ||
+    then_failed "MD7 Then: performance 18.5 symbol table header changed"
+  tail -n +3 "$md7dir/s18-5-symbols.rows" >"$md7dir/s18-5-symbols.data"
+  cat >"$md7dir/s18-5-symbols.expected" <<'EOF'
+`PinnedConn.pinnedAwaitOp`|38,400|384|192
+`PinnedConn.commitCallerItem`|13,400|134|67
+`OwnerStop.commit`|18,400|184|92
+`OwnerStop.register`|14,800|148|74
+`OwnerStop.identifies`|14,600|146|73
+EOF
+  md7_compare_rows18 "performance 18.5 symbol table" "$md7dir/s18-5-symbols.data" "$md7dir/s18-5-symbols.expected"
+  md7_para_flat "$perf18" 'Their sum is 99,600' "$md7dir/p18-5-sum.txt"
+  md7_require_text "performance 18.5 symbol sum" "$md7dir/p18-5-sum.txt" \
+    'Their sum is 99,600 self-Ir/100 rounds = 996/round = 498/await, approximately 0.46% of the per-await total Ir'
+  md7_para_flat "$perf18" '**Disposition:**' "$md7dir/p18-5-disposition.txt"
+  for phrase in \
+    '**Disposition:** non-material after the ordinary direct-path work' \
+    '#232 S2 remains deferred/closed as a separate implementation item' \
+    'no second await fast path was added' \
+    '`LeanIn/Async.lean` and `LeanIn/Exe/DefuncEcho.lean` are unchanged' \
+    '#232 remains the tracking issue and no separate implementation item is opened'; do
+    md7_require_text "performance 18.5 disposition" "$md7dir/p18-5-disposition.txt" "$phrase"
+  done
+  md7_para_flat "$perf18" '**Limits.** Local loopback only' "$md7dir/p18-5-limits.txt"
+  for phrase in \
+    'Local loopback only' \
+    'callgrind annotate labels are proxy labels for the owner-origin commit and owner-stop work' \
+    'no timing threshold or ratio bound is asserted'; do
+    md7_require_text "performance 18.5 limits" "$md7dir/p18-5-limits.txt" "$phrase"
+  done
+  awk '/^nix develop -c bash tests\/machine-direct-connection-contract\.sh MEASURE / { print }' \
+    "$perf18" >"$md7dir/commands18.txt"
+  local cmd18_count
+  cmd18_count="$(wc -l <"$md7dir/commands18.txt" | tr -d ' ')"
+  [ "$cmd18_count" -eq 7 ] ||
+    then_failed "MD7 Then: performance 18.5 must record 7 exact MEASURE invocations" \
+      "command_count=$cmd18_count"
+  cat >"$md7dir/commands18.expected" <<'EOF'
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-echo --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side base --tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload ordinary-h1 --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-measure --conns 1 --rounds 1000 --payload 1024
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload paired-ordinary --tree . --base-tree /tmp/d254-base-v025 --commit b79cb0d482c651a50b30d4999c8f9fa90b429cb0 --out /tmp/d254-r2-paired --conns 1 --rounds 5000 --payload 1024 --cycles 6
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-s2 --conns 1 --rounds 100 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree . --commit 8b87d0446c545754fee124801a657053519d0288 --out /tmp/d254-r2-s2 --conns 1 --rounds 200 --payload 16
+EOF
+  diff -u "$md7dir/commands18.expected" "$md7dir/commands18.txt" >"$tmp/md7.diff" ||
+    then_failed "MD7 Then: performance 18.5 MEASURE invocations are absent or changed" \
+      "$(head -n 20 "$tmp/md7.diff")"
+  md7_para_flat "$perf18" 'The CPU-time profile is recorded in §18.4' "$md7dir/p18-5-profile-note.txt"
+  md7_require_text "performance 18.5 CPU-time profile note" "$md7dir/p18-5-profile-note.txt" \
+    '§18.4 as the software-event `perf record -e cpu-clock -F 999` instrument over the same server workloads for 100,000 (`ordinary-echo`) and 50,000 (`ordinary-h1`) rounds with a 1,024-byte payload'
+
+  printf 'MD7 Then holds - docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces, cancellation scoped wording, PERFORMANCE §17 and §18 metadata/tables/invocations/decision/limits pinned by text identity\n'
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -3645,5 +5184,8 @@ case "$selector" in
   MD5) run_md5 ;;
   MD6) run_md6 ;;
   MD7) run_md7 ;;
+  MD8) run_md8 ;;
+  MD9) run_md9 ;;
   MEASURE) measure_main "$@" ;;
+  SOURCE) source_main "$@" ;;
 esac

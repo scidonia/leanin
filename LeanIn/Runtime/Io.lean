@@ -1205,7 +1205,8 @@ private structure ConnImpl where
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
   /-- Whether this connection is a direct single-owner view: its raw reads and writes on the owning loop thread
   use the owner-only native direct slot table instead of ticketed general registrations. Private to the view
-  `Runtime.serveSingleOwner` hands its body; `connOfRehomed` never copies it. -/
+  `Runtime.serveSingleOwner` hands its body and to `Runtime.serveShared`'s qualified ordinary body; `connOfRehomed`
+  never copies it. -/
   direct : Bool := false
   /-- The owning loop thread's id captured when the direct view was admitted; a raw operation re-checks this
   thread id (together with the loop's own owner tid) before taking the direct path. -/
@@ -1431,8 +1432,9 @@ private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
     false, none, none, none⟩
 
 /-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
-connection's slot, identity, loop, context and (still empty) route cell, and adds the loop owner's thread id and
-the body's throw hook. Only `Runtime.serveSingleOwner` reaches this through `directViewPlan`. -/
+connection's slot, identity, loop, context and route cell, and adds the loop owner's thread id and the body's
+throw hook. Both `Runtime.serveSingleOwner` and `Runtime.serveShared`'s qualified ordinary body reach this
+through `directViewPlan`. -/
 private def connDirectView (source : ConnImpl) (ownerTid : Option Nat)
     (onThrow : IO.Error → IO Unit) (arm : BaseIO Unit) : Conn :=
   Conn.ofImpl { source with direct := true, directOwnerTid := ownerTid, directOnThrow := some onThrow, directArm := some arm }
@@ -1502,9 +1504,12 @@ A connection installs its route exactly once: a second call is an invariant fail
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
 carrier.
 
-On a direct single-owner view (`Runtime.serveSingleOwner`'s connection) this call is refused before publishing:
-its completions run inline on the owning loop thread through the owner-only direct slot table and it has no
-installable delivery route. The refusal is the `userError`
+On a direct single-owner view (the view `Runtime.serveSingleOwner` hands its body, and the view
+`Runtime.serveShared`'s qualified ordinary body receives) this call is refused before publishing: its raw
+completions on the owning loop thread run inline through the owner-only direct slot table, and it has no
+installable delivery route (the direct view shares the accepted connection's route cell, whose serving-root route
+the ordinary `serveShared` launch publishes on the accepted connection before handing out the view). The refusal
+is the `userError`
 `Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop
 thread and it has no installable delivery route`.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
@@ -2741,8 +2746,8 @@ structure DirectViewPlan where
   run : IO (Option Conn)
 
 /-- Build the qualification-and-view thunk for the connection `c`. Internal plumbing for
-`Runtime.serveSingleOwner`; not a consumer effect verb, and callers cannot supply qualification or obtain a
-direct `Conn` unchecked. -/
+`Runtime.serveSingleOwner` and for `Runtime.serveShared` qualification; not a consumer effect verb, and
+callers cannot supply qualification or obtain a direct `Conn` unchecked. -/
 def directViewPlan (c : Conn) (onThrow : IO.Error → IO Unit) : DirectViewPlan :=
   ⟨do
     let ci := c.toImpl
