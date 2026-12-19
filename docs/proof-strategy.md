@@ -154,6 +154,8 @@ contract over the emitted term do not change the TCB rows, the 12 trusted-base a
 obligations or the P8 open status: no assumption or obligation is discharged, and no native refinement, Lean/native
 ABI mapping, compiler/FFI correspondence, weak-memory or linearizability claim is added.
 
+**Machine-entry/native-driver spike (issue #188).** The time-boxed feasibility report documented in [`docs/design/16-machine-entry-spike.md`](design/16-machine-entry-spike.md) evaluates the executor's Lean-side substrate re-expressed as machine entries and a native machine-entry/driver boundary against C275's 64-connection attribution and recommends **NO-GO now** on a production cutover. Its scratch model and source analysis change no TCB row, trusted-base assumption, refinement obligation, discharge, proof claim, P8 or D30 status: all eight D38 obligations remain undischarged, and no native refinement, Lean/native ABI mapping, compiler/FFI correspondence, weak-memory or linearizability claim is added.
+
 **Formal-impact coverage map (issue #274).** The checked map in
 [`tests/formal-impact-contract.md`](../tests/formal-impact-contract.md) and the model in
 [`LeanIn/Model/RuntimeContract.lean`](../LeanIn/Model/RuntimeContract.lean) tie the native-seam

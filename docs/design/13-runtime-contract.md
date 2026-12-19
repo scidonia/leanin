@@ -37,6 +37,15 @@ toolchain commitment. It is scratch-only and changes none of the 12 trusted-base
 obligations, the TCB rows or their discharge status (all obligations remain open and undischarged); it adds no
 assumption, obligation, discharge or supported runtime/API route.
 
+**Status pointer (issue #188 spike).** The time-boxed executor-substrate and native-driver
+feasibility report documented in [`16-machine-entry-spike.md`](16-machine-entry-spike.md)
+evaluates the Lean-side substrate re-expressed as machine entries and a native machine-entry/
+driver boundary against the C275 64-connection attribution and recommends no-go now for a
+production cutover. It is scratch-only and changes none of the 12 trusted-base assumptions, the
+8 refinement obligations, the TCB rows or their discharge status (all obligations remain open
+and undischarged); it adds no assumption, obligation, discharge, supported route, runtime/API
+or libuv change.
+
 ## 1. Scope, orientation, and the Lean/native boundary
 
 The contract covers the seams a native layer implements beneath LeanIn's Lean code:
