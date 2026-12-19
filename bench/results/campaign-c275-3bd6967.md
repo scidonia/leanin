@@ -16,9 +16,12 @@ limits.
 - **Measured commit:** `3bd69674583395742d9953d97a94a9b7fa814949` (`3bd6967`, merge
   v0.26.1 patch into release/0.27.0; includes the v0.26.1 raw-registry slice A).
 - **Measured code revision:** `3bd6967` with only the documentation and measurement
-  record edits under `docs/PERFORMANCE.md` and `bench/results/` uncommitted. No runtime
-  source (`LeanIn/`, `c/`), `tests/`, `README.md`, `bench/run.sh`, `bench/PROTOCOL.md`
-  or existing `bench/results/` file changed.
+  record edits under `docs/PERFORMANCE.md` and `bench/results/` uncommitted. The
+  measurement changed no runtime source (`LeanIn/`, `c/`), `README.md`, `bench/run.sh`,
+  `bench/PROTOCOL.md` or existing `bench/results/` files; the follow-up PERFORMANCE
+  layout integration updates only the section-pin tests
+  `tests/echo-allocation-contract.md`/`.sh` and
+  `tests/machine-direct-connection-contract.md`/`.sh` (raw measurement records unchanged).
 - **Date and UTC windows:** 2026-12-19.
   - Paired echo sweep: 15:56:52Z–15:59:44Z (w1 15:56:52–15:57:26Z; w2
     15:57:26–15:58:08Z; w4 15:58:08–15:58:56Z; w8 15:58:56–15:59:44Z).
@@ -510,5 +513,7 @@ the priority. No throughput threshold or cross-run speedup is claimed.
   cross-run speedup is claimed. Ratios are same-invocation `pair|` ratios
   (peer/LeanIn) or same-cycle observations; worker-count medians are separate
   invocations in this campaign, not cross-commit or cross-campaign speedups. Existing
-  `bench/results/` files, `bench/run.sh`, `bench/PROTOCOL.md`, runtime source and tests
-  are unchanged.
+  `bench/results/` files, `bench/run.sh`, `bench/PROTOCOL.md` and runtime source are
+  unchanged; only the PERFORMANCE section-pin tests `tests/echo-allocation-contract.md`/`.sh`
+  and `tests/machine-direct-connection-contract.md`/`.sh` are updated by the follow-up
+  layout integration.
