@@ -1009,10 +1009,13 @@ backpressure/refusal/result vocabulary, callback/threading and no-allocation fas
 backend-neutral event-loop/I/O capability seam (readiness, cancellation/close, timers/clock,
 cross-thread wake, socket/stream connect/read/write/close) with no libuv types and no libuv
 replacement; libuv is recorded only as one adapter and future epoll/io_uring/kqueue backends
-remain possible. This is design documentation for the existing lower layer and a later cleanroom
-native implementation, not a new public API route or a change to the awaitability and refusal
-tables above; scheduler policy, cancellation claims, typed outcomes, route selection and
-lifecycle stay in Lean (D38).
+remain possible. The issue #264 concrete `sync_core` channel state machine (`CChanState`,
+`CChanInv`, `cChanProject`) extends the model with a pure-Lean concrete refinement and mutation
+proof under the explicit single-mutex serialization premise, restricted to the capacity-one
+abstract slice and not a C-source proof or weak-memory claim. This is design documentation for the
+existing lower layer and a later cleanroom native implementation, not a new public API route or a
+change to the awaitability and refusal tables above; scheduler policy, cancellation claims, typed
+outcomes, route selection and lifecycle stay in Lean (D38).
 
 **Worker and owner-lane observations.** Both declarations are task-op observations: `LeanIn.Task.Async.currentOwnerLane? : Task.Async (Option (Sched.Executor.OwnerToken × Nat))` and `LeanIn.Task.Async.worker? : Task.Async (Option Nat)`. Each is a step-local read at the step that runs, never at construction time; it is an observation, not a capability. `currentOwnerLane?` answers `none` on `Ctx.unbound`, a synthetic context with no recorded identity, and an identity naming another executor; `worker?` answers `none` on `Ctx.unbound` and a synthetic context with no recorded worker metadata (`workerKnown = false`), and returns `some c.worker` whenever `workerKnown = true`, so a metadata-only synthetic context reports metadata while owner-lane identity is `none`. `worker?` is writable scheduling metadata and must never be used for ownership or authorization; `currentOwnerLane?` is read-only identity. A non-pinned compiled machine runs under the ownerless operation context and answers `none`, while a `PinnedConn`-carried pinned body observes the bound owner-lane context and connection owner lane. Existing owner-lane and pinned-connection authorization rules are unchanged.
 

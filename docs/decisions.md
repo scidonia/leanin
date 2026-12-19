@@ -722,6 +722,35 @@ ______________________________________________________________________
 
 **C-source proof route spike (issue #273; D38 follow-up).** The time-boxed, scratch-only spike documented in [`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public revision `9d819f10411d02c2c7890bd1e1f6517597b5310e` as a C-source proof route for the native cores (including the source-pinned slice route and candidate sequential slices) and recommends **NO-GO on adopting Sealean-style C semantics as the #273 route now**, with no toolchain commitment and no LeanIn-to-Sealean refactor. It records observed frontend refusals for globals, struct definitions/layout, pointer depth, atomics/pthread/libuv/FFI and one translated sequential `sync_ring_next` slice with a source-level contract over its emitted term; it keeps pure Lean concrete models plus C differential/trace conformance (#264–#270) as the near-term evidence path and names another concurrency/C11-aware C verifier or C semantics as the preferred direction if a real C-source proof route is later pursued, with verified codegen a later alternative. The spike changes no production/runtime/C/Lean/test file and adds no assumption, obligation, TCB row, discharge, supported runtime/API route or native refinement, ABI, compiler or weak-memory claim; all eight refinement obligations remain open and undischarged, and the existing Sealean/zigolean non-goal wording is unchanged.
 
+**Concrete channel model (issue #264).** The D38 model now also contains a pure-Lean concrete
+state machine for the `sync_core` channel family (`CChanState`, `CNodeState`, `CWaitDesc`,
+`CWaiterList`, `CChanInv`, `CChanStep`, `CChanReachable`) with observation state `CChanGhost`,
+observation correspondence `CChanObservationAgrees` and projection `cChanProject` to the accepted
+`ChannelState`. It models creation (`cChanNew`, `cChanInitial1`), ring send and take
+(`cChanTrySend`, `cChanTryRecv`), park/attach/cancel (`cChanParkSend`, `cChanParkRecv`,
+`cChanAttach`, `cChanCancel`), wake finishing (`cChanFinishWake`), close, destroy and node
+destruction under an explicit single-mutex serialization premise (atomic critical-section
+transitions; no interleaved ready-check/park slow path; not an axiom). The capacity-one slice
+proves `cChanProject_inv`, `cChan_initial_project`, `cChan_step_refines`,
+`cChanDestroy_quiescent_refines` and `cChan_reachNoDestroy_refines`; reachable states satisfy
+`CChanInv` (`cChanReachable_inv`), with send/take ownership and credits
+(`cChanTrySend_ownership`, `cChanTryRecv_ownership`), descriptor/cancel/park/detach ownership
+(`cChanAttach_stores_only_preparing`, `cChanCancel_returns_or_marks`, `cChanPark_shell_reference`,
+`cChanDetachFinish_releases_once`), close buffered preservation (`cChanClose_preserves_buffered`),
+idempotent teardown (`cChanDestroy_idempotent_drains_once`) and node-destroy preservation
+(`cChanNodeDestroy_preserves`). Positive reachable witnesses (`cChanGoodTerminal_reachable`,
+`cChanMutantBaseStates_reachable`) and six mutants rejected by the same
+`CChanInv`/`CChanModelWellFormed` predicate (`cChanMutants_rejected`: wrong waiter wake, lost close,
+overwrite, premature credit release, double shell release and store after preparing) are
+kernel-checked and audited in LL4. Limits: the concrete model is not a proof of `c/sync_core.c`,
+adds no C trace harness (separate issue #265), no weak-memory or linearizability proof, no
+semaphore or mutex model, no Lean/native ABI or compiler/FFI correspondence; refinement is
+restricted to the capacity-one slice, `CChanStep .destroy` requires an empty wake chain and destroy
+is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only sender/receiver
+list nodes while unlinked nodes remain under cancel/node-destroy/finalizer lifecycle, owner-route
+stopping/per-entry strict cleanup stays outside native `ChanCore`, and all eight obligations remain
+undischarged (`obligationDischarged` remains false).
+
 ______________________________________________________________________
 
 ### D39 — Compiled machines gain a narrowed direct fast path: ready channel/mutex/semaphore, ready-first select cell scan, and immediate single-use spawn+join collapse.
