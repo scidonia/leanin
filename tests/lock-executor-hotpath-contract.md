@@ -475,7 +475,7 @@ working tree/index and untracked nonignored files.
     `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `899c2d0a5e84c5dc0c28baa4375d8e9e265dff999fd4d16b2dbd8254fb2b369f`
     (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
-    `ead220e6dfa91c59ab2276d99aa2087bab946c8af9d1b15e66823695bcbaeebf`; `c/netuv.c` `setDelivery`: 0 lines.
+    `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
   - `c/netuv.c` `direct_entry_t`: 12 lines,
     `a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44`.
   - `LeanIn/Runtime/Io.lean` `npCtxDirectPoll`: 2 lines,
@@ -512,7 +512,8 @@ working tree/index and untracked nonignored files.
     the leading attribute), `rawRegistrySelfTest` (`isDirectTicket` check), `readDone` and `opDone`
     (`isDirectTicket` dispatch to `directReadDone`/`directWriteDone`), `CarrierLoop.driveOnce` (the
     `npCtxDirectPoll` call and poll-result handoff), `connectPipePinnedAttempt`, `connectPinnedAttempt` and
-    `processSpawnPinned` (`setDelivery` callers), and `recvRaw`, `recvStallRaw`, `sendRaw`, `sendAllRaw`
+    `processSpawnPinned` (`setDelivery` callers; `ownerLegRoute` post-refusal owner-route leg), and
+    `recvRaw`, `recvStallRaw`, `sendRaw`, `sendAllRaw`
     (`directReadAttempt`/`directWriteAttempt` dispatch arms including `.taken`/`.fallback`). All added blocks are
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
@@ -542,19 +543,42 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 27 paths (the original 11 L256 paths, the exact 16 additional paths from merged
-  `release/0.26.0` and the authorized integration set): `LeanIn/Exe/Controls.lean`,
-  `LeanIn/Runtime/Io.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`,
-  `docs/PERFORMANCE.md`, `tests/lock-executor-hotpath-contract.md`,
-  `tests/lock-executor-hotpath-contract.sh`, `bench/results/campaign-lock-hotpath-14a0ea4.md`,
-  `bench/results/lock-hotpath-14a0ea4.txt`, `bench/results/lock-hotpath-harness-14a0ea4.sh`,
-  `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`, `ROADMAP.md`, `docs/async-guide.md`,
-  `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md`, `docs/interface.md`,
-  `docs/design/02-sharing.md`, `tests/direct-machine-fast-path-contract.md`,
-  `tests/direct-machine-fast-path-contract.sh`, `tests/dogfood-census-contract.md`,
-  `tests/dogfood-census-contract.sh`, `tests/echo-allocation-contract.md`,
-  `tests/echo-allocation-contract.sh`, `tests/machine-direct-connection-contract.md`,
-  `tests/machine-direct-connection-contract.sh`. Any path outside it fails the Then (`exit 1`).
+  exactly these 76 paths (the original 11 L256 paths, the exact 16 additional paths from merged
+  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, and forty-five baseline branch
+  paths already changed at base `eece636`): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
+  `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
+  `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
+  `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
+  `bench/results/lock-hotpath-harness-14a0ea4.sh`, `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`,
+  `ROADMAP.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md`,
+  `docs/design/12-machine-spec.md`, `docs/interface.md`, `docs/design/02-sharing.md`,
+  `tests/direct-machine-fast-path-contract.md`, `tests/direct-machine-fast-path-contract.sh`,
+  `tests/dogfood-census-contract.md`, `tests/dogfood-census-contract.sh`,
+  `tests/echo-allocation-contract.md`, `tests/echo-allocation-contract.sh`,
+  `tests/machine-direct-connection-contract.md`, `tests/machine-direct-connection-contract.sh`,
+  `tests/stop-drain-contract.md`, `tests/stop-drain-contract.sh`,
+  `docs/design/05-cancellation.md`, `docs/design/06-io-and-timers.md`,
+  `LeanIn/Model/RuntimeContract.lean`, `README.md`, `bench/results/c275-buckets.py`,
+  `bench/results/c275-cpu-probe.py`, `bench/results/c275-profile-harness-3bd6967.sh`,
+  `bench/results/callgrind-c275-3bd6967.txt`, `bench/results/campaign-c275-3bd6967.md`,
+  `bench/results/cpu-c275-3bd6967.txt`, `bench/results/echo-c275-3bd6967-w1.txt`,
+  `bench/results/echo-c275-3bd6967-w2.txt`, `bench/results/echo-c275-3bd6967-w4.txt`,
+  `bench/results/echo-c275-3bd6967-w8.txt`, `bench/results/profile-c275-async-w1.txt`,
+  `bench/results/profile-c275-async-w2.txt`, `bench/results/profile-c275-async-w4.txt`,
+  `bench/results/profile-c275-async-w8.txt`, `bench/results/profile-c275-ceiling-server.txt`,
+  `bench/results/profile-c275-client-async-w8.txt`, `bench/results/profile-c275-client-ceiling.txt`,
+  `bench/results/profile-c275-cps-w1.txt`, `bench/results/profile-c275-cps-w8.txt`,
+  `bench/results/profile-c275-vm-w1.txt`, `docs/decisions.md`, `docs/design/00-glossary.md`,
+  `docs/design/04-pinning.md`, `docs/design/13-runtime-contract.md`,
+  `docs/design/15-native-verification-spike.md`, `docs/notes/LeanIn_RawRegistry_Theory.md`,
+  `docs/pinned-conn.md`, `docs/primitive-theory.md`, `docs/proof-strategy.md`,
+  `docs/releases/0.26.0.md`, `docs/releases/0.26.1.md`, `lakefile.lean`,
+  `tests/compiled-item-guard-contract.md`, `tests/compiled-item-guard-contract.sh`,
+  `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
+  `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
+  `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
+  `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
+  `tests/pinned-caller-owned-serve-contract.sh`. Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
