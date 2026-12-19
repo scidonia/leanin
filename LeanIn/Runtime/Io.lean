@@ -1205,7 +1205,8 @@ private structure ConnImpl where
   owner : Option (Sched.Executor.OwnerToken × Nat) := none
   /-- Whether this connection is a direct single-owner view: its raw reads and writes on the owning loop thread
   use the owner-only native direct slot table instead of ticketed general registrations. Private to the view
-  `Runtime.serveSingleOwner` hands its body; `connOfRehomed` never copies it. -/
+  `Runtime.serveSingleOwner` hands its body and to `Runtime.serveShared`'s qualified ordinary body; `connOfRehomed`
+  never copies it. -/
   direct : Bool := false
   /-- The owning loop thread's id captured when the direct view was admitted; a raw operation re-checks this
   thread id (together with the loop's own owner tid) before taking the direct path. -/
@@ -1431,8 +1432,9 @@ private def connOfRehomed (source : ConnImpl) (id : UInt32) (loop : TableRef)
     false, none, none, none⟩
 
 /-- **Build a direct single-owner view of an accepted connection.** Private: the view shares the accepted
-connection's slot, identity, loop, context and (still empty) route cell, and adds the loop owner's thread id and
-the body's throw hook. Only `Runtime.serveSingleOwner` reaches this through `directViewPlan`. -/
+connection's slot, identity, loop, context and route cell, and adds the loop owner's thread id and the body's
+throw hook. Both `Runtime.serveSingleOwner` and `Runtime.serveShared`'s qualified ordinary body reach this
+through `directViewPlan`. -/
 private def connDirectView (source : ConnImpl) (ownerTid : Option Nat)
     (onThrow : IO.Error → IO Unit) (arm : BaseIO Unit) : Conn :=
   Conn.ofImpl { source with direct := true, directOwnerTid := ownerTid, directOnThrow := some onThrow, directArm := some arm }
@@ -1502,9 +1504,12 @@ A connection installs its route exactly once: a second call is an invariant fail
 rather than a replacement, because a route that changed under a parked delivery would deliver it to the wrong
 carrier.
 
-On a direct single-owner view (`Runtime.serveSingleOwner`'s connection) this call is refused before publishing:
-its completions run inline on the owning loop thread through the owner-only direct slot table and it has no
-installable delivery route. The refusal is the `userError`
+On a direct single-owner view (the view `Runtime.serveSingleOwner` hands its body, and the view
+`Runtime.serveShared`'s qualified ordinary body receives) this call is refused before publishing: its raw
+completions on the owning loop thread run inline through the owner-only direct slot table, and it has no
+installable delivery route (the direct view shares the accepted connection's route cell, whose serving-root route
+the ordinary `serveShared` launch publishes on the accepted connection before handing out the view). The refusal
+is the `userError`
 `Conn.setDelivery: this connection is a direct single-owner view; its completions run inline on its owning loop
 thread and it has no installable delivery route`.
 **Awaitability:** plumbing — runtime plumbing/registry substrate; not machine-awaitable. -/
@@ -1789,13 +1794,39 @@ will touch again. The move raises the count before it calls `ensurePump`, and th
 finish event, a refusal, a rollback, or teardown) lowers it. -/
 private initialize defaultMovesPending : Std.Mutex Nat ← Std.Mutex.new 0
 
-private def noteDefaultMove (delta : Int) : IO Unit :=
+/-- Lock-free occupancy mirrors for the default context's four work sources: the timer hand-off queue, the timing
+wheel, the stall registry and the pending-move count. Each mirror word is written with a release store under its
+authoritative mutex after the mutation and read with an acquire load; a zero word lets a reader skip that mutex,
+while a stale nonzero only takes the existing locked path conservatively. Held in an `Option` cell because
+`AtomicUInt64` has no `Inhabited` instance for an `initialize`-bound constant. -/
+private structure DefaultLoopMirrors where
+  timerPending        : LeanIn.Runtime.AtomicUInt64
+  wheelRef            : LeanIn.Runtime.AtomicUInt64
+  stallRef            : LeanIn.Runtime.AtomicUInt64
+  defaultMovesPending : LeanIn.Runtime.AtomicUInt64
+
+private initialize defaultLoopMirrorsCell : IO.Ref (Option DefaultLoopMirrors) ← do
+  let timerPending ← LeanIn.Runtime.AtomicUInt64.new 0
+  let wheelRef ← LeanIn.Runtime.AtomicUInt64.new 0
+  let stallRef ← LeanIn.Runtime.AtomicUInt64.new 0
+  let defaultMovesPending ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some { timerPending, wheelRef, stallRef, defaultMovesPending })
+
+private def defaultLoopMirrors : IO DefaultLoopMirrors := do
+  match ← defaultLoopMirrorsCell.get with
+  | some m => pure m
+  | none => throw (.userError "Io.defaultLoopMirrors: the default-loop mirror cell was not initialised")
+
+private def noteDefaultMove (delta : Int) : IO Unit := do
+  let mirrors ← defaultLoopMirrors
   defaultMovesPending.atomically do
     let n ← get
     let next :=
       if delta >= 0 then n + delta.toNat
       else n - (min n (-delta).toNat)
     set next
+    LeanIn.Runtime.AtomicUInt64.storeRelease mirrors.defaultMovesPending
+      (if next > 0 then (1 : UInt64) else 0)
 
 /-- The carrier loop a listener was bound on, when the bind ran inside a carrier program: its native context
 handle and the OS thread id that owns it. A connection's loop is driven by that owner, so `pumpTid?` reports it
@@ -1909,8 +1940,6 @@ variable's wake cannot fall between a predicate check and its wait when both are
 private structure DriverLease where
   /-- The thread that holds the lease, if any. -/
   ownerTid : Option Nat := none
-  /-- Acquisition depth for that thread. Nested acquisitions by the owner do not block. -/
-  depth    : Nat := 0
   /-- A single-carrier driver session owns the loop (`takeover` to `releaseDriver`). -/
   session  : Bool := false
   /-- No pump may take another iteration. -/
@@ -1922,6 +1951,37 @@ deriving Inhabited
 
 private initialize driverLease : Std.Mutex DriverLease ← Std.Mutex.new {}
 private initialize driverLeaseCv : Std.Condvar ← Std.Condvar.new
+
+/-- Lock-free mirror of the lease's owner and acquisition depth. The owner word is `tid + 1` while that thread
+holds the lease and `0` when it is free; the depth word is the authoritative acquisition depth for the owner, so
+a re-entrant acquisition or a release that leaves the lease held can skip `driverLease`. Both words are written
+with release stores under `driverLease` (depth first, then owner) and read with acquire loads; the fast depth
+updates are relaxed RMWs because the count carries no data. The owner word names an OS thread id, inheriting the
+lease's existing thread-id reuse limit. Held in an `Option` cell because `AtomicUInt64` has no `Inhabited`
+instance for an `initialize`-bound constant. -/
+private structure DriverLeaseMirror where
+  owner : LeanIn.Runtime.AtomicUInt64
+  depth : LeanIn.Runtime.AtomicUInt64
+
+private initialize driverLeaseMirrorCell : IO.Ref (Option DriverLeaseMirror) ← do
+  let owner ← LeanIn.Runtime.AtomicUInt64.new 0
+  let depth ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some { owner, depth })
+
+private def driverLeaseMirror : IO DriverLeaseMirror := do
+  match ← driverLeaseMirrorCell.get with
+  | some m => pure m
+  | none => throw (.userError "Io.driverLeaseMirror: the driver-lease mirror cell was not initialised")
+
+/-- The all-ones 64-bit word: the largest thread id, which has no `tid + 1` word, and the two's-complement
+decrement `-1`. -/
+private def maxUInt64 : UInt64 := 0xFFFFFFFFFFFFFFFF
+
+/-- The owner mirror's word for `rawTid`: `rawTid + 1`, or `0` when no nonzero successor exists. A thread id of
+`maxUInt64` would otherwise wrap onto the free word `0`; such a thread never matches the fast path and always
+takes the locked one. -/
+@[inline] private def driverOwnerWord (rawTid : UInt64) : UInt64 :=
+  if rawTid == maxUInt64 then 0 else rawTid + 1
 
 /-- Serializes the pump's registry: its start, its exit handoff and its own exit, and a takeover's wait, so two
 carriers cannot start two pumps, a takeover cannot clear a pump entry that another thread has just recorded, and
@@ -1939,17 +1999,29 @@ of the foreground driver. -/
 private def acquireDefaultLease : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
+  let mirror ← driverLeaseMirror
+  -- Fast re-entry: the acquire load names this thread as owner, so only the authoritative depth changes. A
+  -- thread id of `maxUInt64` has no `tid + 1` word and always takes the locked path.
+  if rawTid != maxUInt64 then
+    let owner ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.owner
+    if owner == rawTid + 1 then
+      let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed mirror.depth 1
+      return
   -- Take a free lease or re-enter the caller's own lease without becoming a waiter; only an acquisition
   -- blocked behind another owner's thread is counted, so the pump yields the next release to it.
   let waited ← driverLease.atomically do
     let st ← get
     match st.ownerTid with
     | none =>
-        set { st with ownerTid := some tid, depth := 1 }
+        set { st with ownerTid := some tid }
+        -- Publish depth before the owner word: a fast re-entry that observes the owner name then sees depth ≥ 1.
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 1
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner (driverOwnerWord rawTid)
         return false
     | some owner =>
         if owner == tid then
-          set { st with depth := st.depth + 1 }
+          let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+          LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth + 1)
           return false
         else
           set { st with foregroundWaiters := st.foregroundWaiters + 1 }
@@ -1962,8 +2034,14 @@ private def acquireDefaultLease : IO Unit := do
           let st ← get
           let st' := { st with foregroundWaiters := st.foregroundWaiters - 1 }
           match st'.ownerTid with
-          | none   => set { st' with ownerTid := some tid, depth := 1 }
-          | some _ => set { st' with depth := st'.depth + 1 })
+          | none =>
+              set { st' with ownerTid := some tid }
+              LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 1
+              LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner (driverOwnerWord rawTid)
+          | some _ =>
+              set st'
+              let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+              LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth + 1))
     catch e =>
       driverLease.atomically do
         let st ← get
@@ -1973,18 +2051,31 @@ private def acquireDefaultLease : IO Unit := do
       throw e
 
 /-- Drop one lease acquisition. The last one notifies every waiter on this lease: a pump waiting for its next
-iteration and the next driver session both wait here. -/
+iteration and the next driver session both wait here. A release that leaves the lease held and names this thread
+in the owner mirror only decrements the depth word, without taking the mutex. -/
 private def releaseDefaultLease : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
+  let mirror ← driverLeaseMirror
+  if rawTid != maxUInt64 then
+    let owner ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.owner
+    if owner == rawTid + 1 then
+      let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+      if depth > 1 then
+        let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed mirror.depth maxUInt64
+        return
   driverLease.atomically do
     let st ← get
     if st.ownerTid == some tid then
-      if st.depth ≤ 1 then
-        set { st with ownerTid := none, depth := 0 }
+      let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+      if depth ≤ 1 then
+        set { st with ownerTid := none }
+        -- Clear depth before the owner word so the mirror never looks owned with depth zero.
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 0
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner 0
         driverLeaseCv.notifyAll
       else
-        set { st with depth := st.depth - 1 }
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth - 1)
 
 /-- Run one operation on the default context under its driver lease, re-entering when the calling thread
 already holds it. -/
@@ -2741,8 +2832,8 @@ structure DirectViewPlan where
   run : IO (Option Conn)
 
 /-- Build the qualification-and-view thunk for the connection `c`. Internal plumbing for
-`Runtime.serveSingleOwner`; not a consumer effect verb, and callers cannot supply qualification or obtain a
-direct `Conn` unchecked. -/
+`Runtime.serveSingleOwner` and for `Runtime.serveShared` qualification; not a consumer effect verb, and
+callers cannot supply qualification or obtain a direct `Conn` unchecked. -/
 def directViewPlan (c : Conn) (onThrow : IO.Error → IO Unit) : DirectViewPlan :=
   ⟨do
     let ci := c.toImpl
@@ -5082,6 +5173,58 @@ private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : N
     else (wheel, acc)
   | none => (wheel, acc)
 
+/-- Publish whether the default wheel still holds a live timer. -/
+@[inline] private def defaultWheelPublish (m : DefaultLoopMirrors)
+    (w : Std.TreeMap Nat (Array WheelTimer)) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease m.wheelRef
+    (if w.size == 0 then (0 : UInt64) else 1)
+
+/-- Publish whether the default hand-off queue still holds a queued timer. -/
+@[inline] private def defaultTimerPublish (m : DefaultLoopMirrors) (ts : List WheelTimer) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease m.timerPending
+    (if ts.isEmpty then (0 : UInt64) else 1)
+
+/-- Move `fresh` timers into the default wheel and pop every due timer in the one wheel lock, also returning
+the earliest remaining deadline when nothing was due. -/
+private def defaultMoveAndPopDue (m : DefaultLoopMirrors) (now : Nat) (fresh : List WheelTimer) :
+    IO (Array WheelTimer × Option Nat) :=
+  wheelRef.atomically do
+    let w ← get
+    let w1 := fresh.foldl (fun acc t =>
+      match acc.get? t.deadline with
+      | some ts => acc.insert t.deadline (ts.push t)
+      | none    => acc.insert t.deadline #[t]) w
+    let (w2, due) := popDue w1 now #[]
+    set w2
+    defaultWheelPublish m w2
+    return (due, if due.isEmpty then w2.minKey? else none)
+
+/-- Hand the default `timerPending` into the wheel and pop due timers, skipping both locks when the mirrors
+report both halves empty; when only the wheel holds work, its due pop and earliest-deadline peek share one
+lock. The lock order is `timerPending` then `wheelRef`, the order retirement scans take. -/
+private def defaultPopWheelDue (m : DefaultLoopMirrors) (now : Nat) :
+    IO (Array WheelTimer × Option Nat) := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.timerPending) != 0 then
+    timerPending.atomically do
+      let ps ← get
+      if ps.isEmpty then
+        LeanIn.Runtime.AtomicUInt64.storeRelease m.timerPending 0
+        if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.wheelRef) == 0 then
+          return ((#[] : Array WheelTimer), (none : Option Nat))
+        else
+          let move : IO (Array WheelTimer × Option Nat) := defaultMoveAndPopDue m now []
+          liftM move
+      else
+        set ([] : List WheelTimer)
+        LeanIn.Runtime.AtomicUInt64.storeRelease m.timerPending 0
+        let fresh := ps.reverse
+        let move : IO (Array WheelTimer × Option Nat) := defaultMoveAndPopDue m now fresh
+        liftM move
+  else if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.wheelRef) == 0 then
+    return ((#[] : Array WheelTimer), (none : Option Nat))
+  else
+    defaultMoveAndPopDue m now []
+
 /-- **Is a listener bound?** Whether the loop has accepted connections whose final bytes it owes — the exit
 flush's condition.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
@@ -5089,21 +5232,45 @@ def hasListener : IO Bool := return (← loopRef.get).isSome
 
 private initialize stallRef : Std.Mutex StallRegistry ← Std.Mutex.new Std.TreeMap.empty
 
+/-- Publish whether the default stall registry still holds a live slot. -/
+@[inline] private def defaultStallPublish (m : DefaultLoopMirrors) (reg : StallRegistry) : BaseIO Unit :=
+  LeanIn.Runtime.AtomicUInt64.storeRelease m.stallRef
+    (if reg.size == 0 then (0 : UInt64) else 1)
+
+private def defaultStallInsert (m : DefaultLoopMirrors) (slot : StallSlot) : IO Unit :=
+  stallRef.atomically do
+    let reg' := stallInsertSlot (← get) slot
+    set reg'
+    defaultStallPublish m reg'
+
+private def defaultStallErase (m : DefaultLoopMirrors) (ticket : UInt64) : IO Unit :=
+  stallRef.atomically do
+    let reg' := stallEraseSlot (← get) ticket
+    set reg'
+    defaultStallPublish m reg'
+
 /-- The earliest slot deadline, if any: the driver folds it into its poll timeout. -/
-private def stallNext? : IO (Option Nat) :=
+private def stallNext? : IO (Option Nat) := do
+  let m ← defaultLoopMirrors
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return none
   stallRef.atomically do pure (stallNextDeadline? (← get))
 
 /-- Whether any raw operation is outstanding (temporary diagnostic). -/
-private def stallLive : IO Bool :=
+private def stallLive : IO Bool := do
+  let m ← defaultLoopMirrors
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return false
   stallRef.atomically do pure ((← get).size != 0)
 
 /-- Close the expired slots: take them out under the lock, then withdraw their reads and resume them outside it,
 so a late completion is dropped rather than resuming a machine that has moved on. -/
 private def sweepDue : IO Bool := do
+  let m ← defaultLoopMirrors
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return false
   let now ← IO.monoNanosNow
   let due ← stallRef.atomically do
     let (reg, due) := stallTakeDue (← get) now
     set reg
+    defaultStallPublish m reg
     pure due
   for slot in due do
     rawResume 0 slot.id .read slot.ticket (.ok .timedOut)
@@ -5140,23 +5307,11 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   -- A slot whose deadline has passed is closed here, on the driver: its resume enqueues work (or ends the
   -- connection), so the driver returns rather than parking with that work pending.
   if ← sweepDue then return .drove
+  let mirrors ← defaultLoopMirrors
   -- Same critical section and lock order as the carrier hand-off: the move into the wheel and a retirement
-  -- scan cannot observe a timer that sits in neither half.
-  timerPending.atomically do
-    let ps ← get
-    set ([] : List WheelTimer)
-    let fresh := ps.reverse
-    let move : IO Unit := wheelRef.atomically do
-      modify (fun w => fresh.foldl (fun acc t =>
-        match acc.get? t.deadline with
-        | some ts => acc.insert t.deadline (ts.push t)
-        | none    => acc.insert t.deadline #[t]) w)
-    liftM move
-  let due ← wheelRef.atomically do
-    let w ← get
-    let (w', due) := popDue w now #[]
-    set w'
-    return due
+  -- scan cannot observe a timer that sits in neither half. Both mirrors zero skips both locks, and the returned
+  -- wheel deadline is the earliest remaining one from the same lock.
+  let (due, wheelDue) ← defaultPopWheelDue mirrors now
   for t in due do
     if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
   -- Firing a timer enqueued its continuation on the executor's inject. If any fired, that work is ready now, so
@@ -5172,7 +5327,6 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
     | none => pure ()
     noteDefaultDispatchPass
     return (if active == 2 then .stopped else .drove)
-  let wheelDue ← wheelRef.atomically do return (← get).minKey?
   let stallDue ← stallNext?
   let nextDue := match wheelDue, stallDue with
     | none, x => x
@@ -5192,11 +5346,17 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   let nothingOne ← if ownedWorkOnly then
       match ← loopRef.get with
       | none => pure (!watchersArmed)
-      | some table => table.atomically do
-          pure ((← get).parked.isEmpty && !(← get).processLive && !watchersArmed)
+      | some table =>
+          if !(← table.isBusy) then
+            pure (!watchersArmed)
+          else table.atomically do
+              let t ← get
+              pure (t.parked.isEmpty && !t.processLive && !watchersArmed)
     else do
       let processLive ← match ← loopRef.get with
-        | some table => table.atomically do pure (← get).processLive
+        | some table =>
+            if !(← table.isBusy) then pure false
+            else table.atomically do pure (← get).processLive
         | none => pure false
       pure (!(← hasListener) && !processLive && !watchersArmed)
   -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
@@ -5631,6 +5791,7 @@ work done, nothing to drive, or the shim's stopped loop. -/
 private def pumpStepOnce : IO PumpStep := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
+  let mirror ← driverLeaseMirror
   let acquired ← driverLease.atomicallyOnce driverLeaseCv
     (pred := do
       let st ← get
@@ -5642,7 +5803,13 @@ private def pumpStepOnce : IO PumpStep := do
       let st ← get
       if st.pumpQuit || st.session then return false
       else
-        set { st with ownerTid := some tid, depth := st.depth + 1 }
+        if st.ownerTid == some tid then
+          let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+          LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth + 1)
+        else
+          set { st with ownerTid := some tid }
+          LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 1
+          LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner (driverOwnerWord rawTid)
         return true)
   if !acquired then return .relinquished
   let out ← try driveOnceDefaultOutcome false
@@ -5656,23 +5823,22 @@ private def pumpStepOnce : IO PumpStep := do
 stall slots, a raw completion, a native resolution, and a bound listener. These are the sources
 `driveOnceDefaultOutcome` tests before it parks, read here by the pump's exit handoff. -/
 private def defaultPendingWork : IO Bool := do
-  let moves : Bool ← defaultMovesPending.atomically do
-    let n ← get
-    pure (decide (n > 0))
-  if moves then return true
-  let queued ← timerPending.atomically do pure !(← get).isEmpty
-  if queued then return true
-  let wheeled ← wheelRef.atomically do pure !(← get).isEmpty
-  if wheeled then return true
-  let stalled ← stallRef.atomically do pure !(← get).isEmpty
-  if stalled then return true
+  -- Each mirror word is an acquire load published under its source's mutex: a stale nonzero only keeps the
+  -- pump alive conservatively, and a zero cannot miss work a producer already recorded.
+  let mirrors ← defaultLoopMirrors
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire mirrors.defaultMovesPending) != 0 then return true
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire mirrors.timerPending) != 0 then return true
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire mirrors.wheelRef) != 0 then return true
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire mirrors.stallRef) != 0 then return true
   let status ← npUvCtxPollStatus 0
   if ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0 ||
       (status &&& 0xFFFFFFFF) != 0 then
     return true
   if ← signalWatcherArmed 0 then return true
   let processLive ← match ← loopRef.get with
-    | some table => table.atomically do pure (← get).processLive
+    | some table =>
+        if !(← table.isBusy) then pure false
+        else table.atomically do pure (← get).processLive
     | none => pure false
   if processLive then return true
   return ← hasListener
@@ -5761,14 +5927,18 @@ can start a pump again, and a session waiting for the lease is woken. A nested s
 def releaseDriver : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
+  let mirror ← driverLeaseMirror
   driverLease.atomically do
     let st ← get
     if st.ownerTid == some tid && st.session then
-      if st.depth ≤ 1 then
-        set { st with ownerTid := none, depth := 0, session := false, pumpQuit := false }
+      let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+      if depth ≤ 1 then
+        set { st with ownerTid := none, session := false, pumpQuit := false }
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 0
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner 0
         driverLeaseCv.notifyAll
       else
-        set { st with depth := st.depth - 1 }
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth - 1)
 
 /-- **Take the loop over for a single-carrier driver.** The lease is acquired exclusively, so a second caller
 that reaches this path waits — its work is still on the shared executor, and the current driver runs it — rather
@@ -5780,6 +5950,7 @@ in a poll.
 def takeover : IO Unit := do
   let rawTid ← IO.getTID
   let tid := rawTid.toNat
+  let mirror ← driverLeaseMirror
   npUvWheelWake
   driverLease.atomicallyOnce driverLeaseCv
     (pred := do
@@ -5800,9 +5971,12 @@ def takeover : IO Unit := do
       let st ← get
       -- A nested `takeover` on the thread that already owns the session joins it; a fresh one presses it.
       if st.ownerTid == some tid && st.session then
-        set { st with depth := st.depth + 1 }
+        let depth ← LeanIn.Runtime.AtomicUInt64.loadAcquire mirror.depth
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth (depth + 1)
       else
-        set { st with ownerTid := some tid, depth := 1, session := true })
+        set { st with ownerTid := some tid, session := true }
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.depth 1
+        LeanIn.Runtime.AtomicUInt64.storeRelease mirror.owner (driverOwnerWord rawTid))
   -- A pump that ended on a failure is raised here, and the session is given back first: the caller has not
   -- reached its own `releaseDriver`, so leaving the lease held would wedge every later driver behind this one.
   try
@@ -5935,10 +6109,12 @@ therefore get exactly one of fire and onCancel. The scan holds `timerPending` ac
 lock order the driver's hand-off takes — and removes the entry before the continuation runs, so a throwing
 `onCancel` cannot leave a queued or wheeled timer behind. -/
 private def liveCancelTimerDefault (id : Nat) : IO Unit := do
+  let mirrors ← defaultLoopMirrors
   let (takenPending, takenWheel) ← timerPending.atomically do
     let ts ← get
     let (pending, rest) := ts.partition (·.id == id)
     set rest
+    defaultTimerPublish mirrors rest
     let scan : IO (Array WheelTimer) := wheelRef.atomically do
       let w ← get
       let mut hit : Array WheelTimer := #[]
@@ -5948,6 +6124,7 @@ private def liveCancelTimerDefault (id : Nat) : IO Unit := do
         hit := hit ++ mine
         unless rest.isEmpty do w' := w'.insert d rest
       set w'
+      defaultWheelPublish mirrors w'
       return hit
     let wheeled ← liftM scan
     return (pending, wheeled)
@@ -5955,8 +6132,11 @@ private def liveCancelTimerDefault (id : Nat) : IO Unit := do
 
 private def liveScheduleCancelDefault (deadline : Nat) (cancel : Task.Cancel) (fire onCancel : IO Unit) :
     IO (IO Unit) := do
+  let mirrors ← defaultLoopMirrors
   let id ← timerNextId.modifyGet fun n => (n, n + 1)
-  timerPending.atomically (modify ({ id, deadline, cancel, fire, onCancel } :: ·))
+  timerPending.atomically do
+    modify ({ id, deadline, cancel, fire, onCancel } :: ·)
+    LeanIn.Runtime.AtomicUInt64.storeRelease mirrors.timerPending 1
   unless ← driverActive? do ensurePump
   npUvWheelWake
   return (liveCancelTimerDefault id : IO Unit)
@@ -6209,13 +6389,18 @@ after the default loop's table has been guarded and published stopped. The loop 
 that follows, which is what a deadline needs: a body's close is an ordinary submission and must not be
 refused. -/
 private def abortAllAfterGuard (table? : Option (TableRef)) : IO Unit := do
+  let mirrors ← defaultLoopMirrors
   -- A timer retired here will never fire. Run its cancellation continuation so a sleeper parked
   -- on it is aborted rather than left for a deadline that cannot arrive. This holds even when no
   -- listener bound a loop table: timers are queued independently of one.
   let pending ← timerPending.atomically do
-    let ts ← get; set ([] : List WheelTimer); return ts.reverse
+    let ts ← get; set ([] : List WheelTimer)
+    LeanIn.Runtime.AtomicUInt64.storeRelease mirrors.timerPending 0
+    return ts.reverse
   let wheeled ← wheelRef.atomically do
-    let w ← get; set (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer)); return w.toList.flatMap (fun (_, ts) => ts.toList)
+    let w ← get; set (Std.TreeMap.empty : Std.TreeMap Nat (Array WheelTimer))
+    LeanIn.Runtime.AtomicUInt64.storeRelease mirrors.wheelRef 0
+    return w.toList.flatMap (fun (_, ts) => ts.toList)
   for t in pending ++ wheeled do
     t.onCancel
   match table? with
@@ -6337,7 +6522,10 @@ def stop : IO Unit := do
   -- the loop being retired. Settle every one before teardown discards the old epoch's state; a still-armed
   -- signal waiter gets the typed teardown result `.ok 0`.
   drainRawOn 0
-  stallRef.atomically do set (Std.TreeMap.empty : StallRegistry)
+  let stallMirrors ← defaultLoopMirrors
+  stallRef.atomically do
+    set (Std.TreeMap.empty : StallRegistry)
+    LeanIn.Runtime.AtomicUInt64.storeRelease stallMirrors.stallRef 0
   resolveSignalWaiterOf signalWaiterRef none .refused (.ok 0)
   match ← loopRef.get with
   | none => pure ()
@@ -8749,19 +8937,19 @@ def recvStallRaw (c : Conn) (d : Std.Time.Millisecond.Offset) (size : UInt64)
       | .ok () => pure ()
   | none =>
       if ci.ctx == 0 then
+        let stallMirrors ← defaultLoopMirrors
         let now ← IO.monoNanosNow
-        stallRef.atomically do
-          modify (fun reg => stallInsertSlot reg
-            { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket })
+        defaultStallInsert stallMirrors
+          { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket }
         unless (← npRawRegisterT ci.id (opIdx .read) ticket (fun r => c.deliver (do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           finish r))) != 0 do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           closeOnRefusal ci "a refused read registration"
           c.deliverForeign (resume (some (Except.error (.userError "Io.recvStallRaw: the raw registration was refused"))))
           return
         unless (← npUvReadT ci.id size ticket) != 0 do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           withdrawRawTicket ci.id .read ticket
           closeOnRefusal ci "a refused read submission"
           c.deliverForeign (resume (some (Except.error (.userError "Io.recvStallRaw: the loop refused a read submission"))))
@@ -8830,20 +9018,20 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
             withdrawRawCtx ci.ctx ci.id .read ticket)
   | none =>
       if ci.ctx == 0 then
+        let stallMirrors ← defaultLoopMirrors
         let now ← IO.monoNanosNow
-        stallRef.atomically do
-          modify (fun reg => stallInsertSlot reg
-            { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket })
+        defaultStallInsert stallMirrors
+          { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket }
         unless (← npRawRegisterT ci.id (opIdx .read) ticket (fun r => c.deliver (do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           finish r))) != 0 do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           closeOnRefusal ci "a refused read registration"
           c.deliverForeign (resume (some (Except.error
             (.userError "Io.recvStallWithdrawable: the raw registration was refused"))))
           return (do pure ())
         unless (← npUvReadT ci.id size ticket) != 0 do
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           withdrawRawTicket ci.id .read ticket
           closeOnRefusal ci "a refused read submission"
           c.deliverForeign (resume (some (Except.error
@@ -8851,7 +9039,7 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
           return (do pure ())
         return (do
           let _ ← claim
-          stallRef.atomically do modify (fun reg => stallEraseSlot reg ticket)
+          defaultStallErase stallMirrors ticket
           withdrawRawTicket ci.id .read ticket)
       else
         -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the

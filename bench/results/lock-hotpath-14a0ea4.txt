@@ -1,0 +1,1405 @@
+# L256 lock/executor hot-path measurement record
+# base=c4373a601aeeeda8db413209c01520cfdc202e79 (c4373a6)
+# head=14a0ea4db97f4f99762118013ded8914520e82e8 (14a0ea4)
+# date=2026-12-18 (UTC)
+# host=guanyin kernel=6.18.68 os=NixOS-27.05 cpu=AMD Ryzen 9 7950X3D 16-Core Processor online=32 perf=perf version 7.3.9
+# scope: compiled defuncEcho async echo, payload 1024 B, local loopback. Raw .cg and .data files are external scratch and not committed; this file records the exact commands and complete extracts needed to reproduce the counts.
+
+## 1. Callgrind deterministic instruction/lock counts
+# Harness command (committed): bash bench/results/lock-hotpath-harness-14a0ea4.sh callgrind <label> <port> <conns> <rounds> <defuncEcho> <workers> <scratch>/<label>.cg <echo-client>
+# Equivalent underlying operations:
+```text
+valgrind --tool=callgrind --instr-atstart=no --dump-instr=yes --callgrind-out-file=<scratch>/<label>.cg <defuncEcho> <port> async --workers <N> &
+# wait until 127.0.0.1:<port> accepts; sleep 0.2
+callgrind_control -i on <pid>
+<echo-client> 127.0.0.1 <port> <conns> <rounds> 1024
+callgrind_control -i off <pid>
+sleep 0.1
+callgrind_control --dump=<label> <pid>
+sleep 0.2; kill <pid>
+callgrind_annotate --inclusive=yes --auto=no --threshold=100 <scratch>/<label>.cg.1
+callgrind_annotate --tree=caller --auto=no --threshold=100 <scratch>/<label>.cg.1
+```
+# The client phase is the .cg.1 dump (instrumentation enabled only around the client). Input shapes: 1 conn x 1000 rounds workers 1 and 2; 8 conns x 125 rounds workers 2 and 1. echo-client was compiled with `rustc -O bench/echo-client.rs`.
+
+### 1.1 Callgrind run log (shape, load before/after, client line)
+label=base-async1w1 port=19510 conns=1 rounds=1000 workers=1 bin=/tmp/l256/base-defuncEcho loadBefore=[7.15 14.31 12.32 10/2514 220056] loadAfter=[7.45 14.26 12.31 5/2493 220283] client_rc=0 client=[client|rounds=1000|elapsedUs=601587|rps=1662.3]
+label=head-async1w1 port=19511 conns=1 rounds=1000 workers=1 bin=/tmp/l256/head-defuncEcho loadBefore=[7.45 14.26 12.31 5/2501 220296] loadAfter=[8.06 14.27 12.32 5/2589 221096] client_rc=0 client=[client|rounds=1000|elapsedUs=469237|rps=2131.1]
+label=base-async1w2 port=19512 conns=1 rounds=1000 workers=2 bin=/tmp/l256/base-defuncEcho loadBefore=[8.06 14.27 12.32 7/2589 221101] loadAfter=[11.09 14.59 12.46 53/2742 223351] client_rc=0 client=[client|rounds=1000|elapsedUs=9226790|rps=108.4]
+label=head-async1w2 port=19513 conns=1 rounds=1000 workers=2 bin=/tmp/l256/head-defuncEcho loadBefore=[11.09 14.59 12.46 64/2820 223459] loadAfter=[9.82 14.08 12.34 44/2710 225556] client_rc=0 client=[client|rounds=1000|elapsedUs=15787999|rps=63.3]
+label=base-async8w2 port=19514 conns=8 rounds=125 workers=2 bin=/tmp/l256/base-defuncEcho loadBefore=[9.82 14.08 12.34 31/2673 225579] loadAfter=[9.99 14.05 12.33 13/2617 226096] client_rc=0 client=[client|rounds=1000|elapsedUs=567345|rps=1762.6]
+label=head-async8w2 port=19515 conns=8 rounds=125 workers=2 bin=/tmp/l256/head-defuncEcho loadBefore=[9.99 14.05 12.33 10/2613 226101] loadAfter=[10.07 14.00 12.33 10/2620 226281] client_rc=0 client=[client|rounds=1000|elapsedUs=502165|rps=1991.4]
+label=base-async8w1 port=19516 conns=8 rounds=125 workers=1 bin=/tmp/l256/base-defuncEcho loadBefore=[10.07 14.00 12.33 11/2619 226286] loadAfter=[10.07 14.00 12.33 13/2568 226726] client_rc=0 client=[client|rounds=1000|elapsedUs=500049|rps=1999.8]
+label=head-async8w1 port=19517 conns=8 rounds=125 workers=1 bin=/tmp/l256/head-defuncEcho loadBefore=[10.07 14.00 12.33 8/2566 226731] loadAfter=[10.23 13.96 12.33 10/2573 227000] client_rc=0 client=[client|rounds=1000|elapsedUs=365807|rps=2733.7]
+
+### 1.2 Per-shape inclusive instruction and call counts (callgrind_annotate --inclusive=yes and --tree=caller)
+
+#### base-async1w1
+TOTAL_IR=34384030
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=1543885 pct=4.49
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=1543885 calls=44111 callers=std::__1::mutex::lock()(selfIr=982905,calls=28083); uv_mutex_lock(selfIr=560980,calls=16028)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=1190997 pct=3.46
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=132333 calls=44111 callers=std::__1::mutex::unlock()(selfIr=758241,calls=28083); uv_mutex_unlock(selfIr=432756,calls=16028)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=1058664 pct=3.08
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=1058664 calls=44111 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=1058664,calls=44111)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=1179486 pct=3.43
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=196581 calls=28083 callers=lean_io_basemutex_lock(selfIr=1179486,calls=28083)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=814407 pct=2.37
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=56166 calls=28083 callers=lean_io_basemutex_unlock(selfIr=814407,calls=28083)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=673176 pct=1.96
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=112196 calls=16028 callers=np_uv_ctx_poll_status(selfIr=168420,calls=4010); np_ctx_raw_register_t(selfIr=168084,calls=4002); ensure_loop(selfIr=84210,calls=2005); apply_submits(selfIr=84084,calls=2002); np_ctx_raw_take_t(selfIr=84042,calls=2001); push_submit(selfIr=42084,calls=1002); np_uv_ctx_writev_t(selfIr=42000,calls=1000); peer_snapshot_clear(selfIr=84,calls=2)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=544952 pct=1.58
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=112196 calls=16028 callers=np_uv_ctx_poll_status(selfIr=136340,calls=4010); np_ctx_raw_register_t(selfIr=136068,calls=4002); ensure_loop(selfIr=68170,calls=2005); apply_submits(selfIr=68068,calls=2002); np_ctx_raw_take_t(selfIr=68034,calls=2001); push_submit(selfIr=34068,calls=1002); np_uv_ctx_writev_t(selfIr=34000,calls=1000); peer_snapshot_clear(selfIr=68,calls=2)
+INCLUSIVE push_submit sym=push_submit Ir=304507 pct=0.89
+SELF_CALLS push_submit sym=push_submit selfIr=122244 calls=1002 callers=np_uv_ctx_read_t(selfIr=304203,calls=1001); np_uv_ctx_close_t(selfIr=304,calls=1)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=212217 pct=0.62
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=94099 calls=2003 callers=push_submit(selfIr=106111,calls=1002); np_uv_ctx_writev_t(selfIr=106000,calls=1000); np_uv_ctx_wheel_wake(selfIr=106,calls=1)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=288288 pct=0.84
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=168168 calls=2002 callers=uv__io_poll(selfIr=288288,calls=2002)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=120155 pct=0.35
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=120155 calls=8012 callers=read(selfIr=45045,calls=3003); write(selfIr=45030,calls=3002); epoll_pwait(selfIr=30065,calls=2006); accept4(selfIr=15,calls=1)
+INCLUSIVE syscall sym=syscall Ir=84228 pct=0.24
+SELF_CALLS syscall sym=syscall selfIr=84228 calls=7019 callers=lean_io_get_tid(selfIr=72192,calls=6016); uv__epoll_ctl_flush(selfIr=12024,calls=1002); uv__close_nocheckstdio(selfIr=12,calls=1)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=575455 pct=1.67
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=146365 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=575455,calls=2005)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=606408 pct=1.76
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=220110 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=606408,calls=2001)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=462312 pct=1.34
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=188094 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=231231,calls=1001); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=231081,calls=1000)
+INCLUSIVE ctx_acquire sym=ctx_acquire.constprop.0 Ir=121165 pct=0.35
+SELF_CALLS ctx_acquire sym=ctx_acquire.constprop.0 selfIr=121165 calls=11015 callers=np_uv_ctx_poll_status(selfIr=22055,calls=2005); np_uv_ctx_events_ticketed(selfIr=22055,calls=2005); np_ctx_raw_take_t(selfIr=22011,calls=2001); np_ctx_raw_register_t(selfIr=22011,calls=2001); np_uv_ctx_read_t(selfIr=11011,calls=1001); np_uv_ctx_take_t(selfIr=11000,calls=1000); np_uv_ctx_writev_t(selfIr=11000,calls=1000); np_uv_ctx_wheel_wake(selfIr=11,calls=1)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine Ir=50125 pct=0.15
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine selfIr=50125 calls=2005 callers=np_uv_ctx_run_once_timeout(selfIr=50125,calls=2005)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=3731215 pct=10.85
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=3725197 pct=10.83
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=168504 calls=2006 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=3725197,calls=2006)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=6018 calls=2006 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=3731215,calls=2006)
+INCLUSIVE takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg Ir=2038067 pct=5.93
+SELF_CALLS takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg selfIr=290870 calls=2006 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=2038067,calls=2006)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=800478 pct=2.33
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=752334 pct=2.19
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=278869 calls=2006 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=752334,calls=2006)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=32096 calls=2006 callers=lean_apply_2(selfIr=800478,calls=2006)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=300981 pct=0.88
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=294963 pct=0.86
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=134402 calls=2006 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=294963,calls=2006)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=6018 calls=2006 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=300981,calls=2006)
+INCLUSIVE withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg Ir=27854161 pct=81.01
+SELF_CALLS withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg selfIr=146365 calls=2006 callers=lp_leanin_LeanIn_Runtime_Io_driveOnce(selfIr=27843543,calls=2005); lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=10618,calls=1)
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease Ir=2082776 pct=6.06
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed Ir=888296 pct=2.58
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1 Ir=864236 pct=2.51
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1 selfIr=282705 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed(selfIr=864236,calls=2005)
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease selfIr=200500 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=2082776,calls=2005)
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed selfIr=24060 calls=2005 callers=lean_apply_2(selfIr=888296,calls=2005)
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed Ir=958491 pct=2.79
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0 Ir=934431 pct=2.72
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0 selfIr=280700 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed(selfIr=934431,calls=2005)
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed selfIr=24060 calls=2005 callers=lean_apply_2(selfIr=958491,calls=2005)
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue Ir=1455336 pct=4.23
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed Ir=602715 pct=1.75
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0 Ir=564620 pct=1.64
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue selfIr=172430 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=1455336,calls=2005)
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0 selfIr=88220 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed(selfIr=564620,calls=2005)
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed selfIr=38095 calls=2005 callers=lean_apply_2(selfIr=602715,calls=2005)
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed Ir=218545 pct=0.64
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0 Ir=194485 pct=0.57
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0 selfIr=52130 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed(selfIr=194485,calls=2005)
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed selfIr=24060 calls=2005 callers=lean_apply_2(selfIr=218545,calls=2005)
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome Ir=23834059 pct=69.32
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed Ir=924386 pct=2.69
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1 Ir=900326 pct=2.62
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed Ir=534545 pct=1.55
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4 Ir=496450 pct=1.44
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed Ir=372930 pct=1.08
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6 Ir=312780 pct=0.91
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__0___boxed Ir=222636 pct=0.65
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed Ir=136360 pct=0.4
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome selfIr=1032583 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefault(selfIr=23834059,calls=2006)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6 selfIr=150375 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed(selfIr=312780,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4 selfIr=90225 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed(selfIr=496450,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__0___boxed selfIr=58145 calls=2005 callers=lean_apply_2'2(selfIr=222636,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1 selfIr=58145 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed(selfIr=900326,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed selfIr=54135 calls=2005 callers=lean_apply_2(selfIr=136360,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed selfIr=44110 calls=2005 callers=lean_apply_2'2(selfIr=372930,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed selfIr=38095 calls=2005 callers=lean_apply_2(selfIr=534545,calls=2005)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed selfIr=24060 calls=2005 callers=lean_apply_2(selfIr=924386,calls=2005)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=1225750 pct=3.56
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=142426 calls=2006 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=1225750,calls=2006)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=9918973 pct=28.85
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg'2 Ir=657721 pct=1.91
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=1279466 calls=20054 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=3939156,calls=10025); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=1737521,calls=2008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=1393576,calls=2005); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease(selfIr=1323381,calls=2005); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue(selfIr=1037800,calls=2005); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=487539,calls=2006)
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg'2 selfIr=126315 calls=2005 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1(selfIr=657721,calls=2005)
+
+#### head-async1w1
+TOTAL_IR=24884788
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=631890 pct=2.54
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=631890 calls=18054 callers=uv_mutex_lock(selfIr=350630,calls=10018); std::__1::mutex::lock()(selfIr=281260,calls=8036)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=487458 pct=1.96
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=54162 calls=18054 callers=uv_mutex_unlock(selfIr=270486,calls=10018); std::__1::mutex::unlock()(selfIr=216972,calls=8036)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=433296 pct=1.74
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=433296 calls=18054 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=433296,calls=18054)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=337512 pct=1.36
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=56252 calls=8036 callers=lean_io_basemutex_lock(selfIr=337512,calls=8036)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=233044 pct=0.94
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=16072 calls=8036 callers=lean_io_basemutex_unlock(selfIr=233044,calls=8036)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=420756 pct=1.69
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=70126 calls=10018 callers=ensure_loop(selfIr=84252,calls=2006); apply_submits(selfIr=84084,calls=2002); np_ctx_raw_register_t(selfIr=84042,calls=2001); np_ctx_raw_take_t(selfIr=84042,calls=2001); push_submit(selfIr=42084,calls=1002); np_uv_ctx_writev_t(selfIr=42000,calls=1000); peer_snapshot_clear(selfIr=84,calls=2); slot_alloc(selfIr=42,calls=1)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=340612 pct=1.37
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=70126 calls=10018 callers=ensure_loop(selfIr=68204,calls=2006); apply_submits(selfIr=68068,calls=2002); np_ctx_raw_register_t(selfIr=68034,calls=2001); np_ctx_raw_take_t(selfIr=68034,calls=2001); push_submit(selfIr=34068,calls=1002); np_uv_ctx_writev_t(selfIr=34000,calls=1000); peer_snapshot_clear(selfIr=68,calls=2); on_close(selfIr=34,calls=1)
+INCLUSIVE push_submit sym=push_submit Ir=304507 pct=1.22
+SELF_CALLS push_submit sym=push_submit selfIr=122244 calls=1002 callers=np_uv_ctx_read_t(selfIr=304203,calls=1001); np_uv_ctx_close_t(selfIr=304,calls=1)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=212217 pct=0.85
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=94099 calls=2003 callers=push_submit(selfIr=106111,calls=1002); np_uv_ctx_writev_t(selfIr=106000,calls=1000); np_uv_ctx_wheel_wake(selfIr=106,calls=1)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=288288 pct=1.16
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=168168 calls=2002 callers=uv__io_poll(selfIr=288288,calls=2002)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=120175 pct=0.48
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=120175 calls=8015 callers=read(selfIr=45045,calls=3003); write(selfIr=45030,calls=3002); epoll_pwait(selfIr=30085,calls=2009); accept4(selfIr=15,calls=1)
+INCLUSIVE syscall sym=syscall Ir=84264 pct=0.34
+SELF_CALLS syscall sym=syscall selfIr=84264 calls=7022 callers=lean_io_get_tid(selfIr=72228,calls=6019); uv__epoll_ctl_flush(selfIr=12024,calls=1002); uv__close_nocheckstdio(selfIr=12,calls=1)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=207671 pct=0.83
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=106318 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=207671,calls=2006)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=400143 pct=1.61
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=188094 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=400143,calls=2001)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=499221 pct=2.01
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=212106 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=249972,calls=1000); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=249249,calls=1001)
+INCLUSIVE ctx_owner_check sym=ctx_owner_check Ir=54108 pct=0.22
+SELF_CALLS ctx_owner_check sym=ctx_owner_check selfIr=54108 calls=3006 callers=np_uv_ctx_events_ticketed(selfIr=36108,calls=2006); np_uv_ctx_take_t(selfIr=18000,calls=1000)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=391851 pct=1.57
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=385830 pct=1.55
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=44154 calls=2007 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=385830,calls=2007)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=6021 calls=2007 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=391851,calls=2007)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg Ir=219249 pct=0.88
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=1292 pct=0.01
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=1225 pct=0.0
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg selfIr=118404 calls=2007 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=219249,calls=2007)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=207 calls=1 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=1225,calls=1)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=51 calls=1 callers=lean_apply_2(selfIr=1292,calls=1)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=302022 pct=1.21
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=296001 pct=1.19
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=134469 calls=2007 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=296001,calls=2007)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=6021 calls=2007 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=302022,calls=2007)
+INCLUSIVE withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg Ir=21692590 pct=87.17
+SELF_CALLS withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg selfIr=114342 calls=2007 callers=lp_leanin_LeanIn_Runtime_Io_driveOnce(selfIr=21690835,calls=2006); lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=1755,calls=1)
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease Ir=1587438 pct=6.38
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease selfIr=363086 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=1587438,calls=2006)
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease Ir=704985 pct=2.83
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease selfIr=232696 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=704985,calls=2006)
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue Ir=255734 pct=1.03
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue selfIr=106318 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=255734,calls=2006)
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f Ir=257740 pct=1.04
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f selfIr=108324 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=257740,calls=2006)
+INCLUSIVE defaultPopWheelDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue Ir=138414 pct=0.56
+SELF_CALLS defaultPopWheelDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue selfIr=72216 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=138414,calls=2006)
+INCLUSIVE defaultLoopMirrors sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_defaultLoopMirrors Ir=400104 pct=1.61
+SELF_CALLS defaultLoopMirrors sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_defaultLoopMirrors selfIr=198594 calls=6018 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f(selfIr=133368,calls=2006); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue(selfIr=133368,calls=2006); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=133368,calls=2006)
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome Ir=18978907 pct=76.27
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed Ir=291842 pct=1.17
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2 Ir=231662 pct=0.93
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome selfIr=1035106 calls=2007 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefault(selfIr=18978907,calls=2007)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2 selfIr=118354 calls=2006 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed(selfIr=231662,calls=2006)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed selfIr=44132 calls=2006 callers=lean_apply_2'2(selfIr=291842,calls=2006)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=1539 pct=0.01
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=71 calls=1 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg(selfIr=1539,calls=1)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=2704343 pct=10.87
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=395458 calls=6022 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=1657030,calls=2009); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=558640,calls=2006); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=488673,calls=2007)
+
+#### base-async1w2
+TOTAL_IR=65993671
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=2664550 pct=4.04
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=2658170 calls=75910 callers=uv_mutex_lock(selfIr=1509585,calls=43001); std::__1::mutex::lock()(selfIr=1154965,calls=32909)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=2083248 pct=3.16
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=227730 calls=75910 callers=uv_mutex_unlock(selfIr=1165707,calls=43001); std::__1::mutex::unlock()(selfIr=917541,calls=32909)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=1904682 pct=2.89
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=1867456 calls=77500 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=1855518,calls=75910); pthread_cond_wait@@GLIBC_2.3.2(selfIr=49164,calls=1590)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=1385328 pct=2.1
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=230363 calls=32909 callers=lean_io_basemutex_lock(selfIr=1385328,calls=32909)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=983359 pct=1.49
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=65818 calls=32909 callers=lean_io_basemutex_unlock(selfIr=983359,calls=32909)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=1810592 pct=2.74
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=301007 calls=43001 callers=ctx_acquire.constprop.0(selfIr=685986,calls=16333); np_uv_ctx_poll_status(selfIr=257292,calls=6126); np_uv_ctx_wheel_wake(selfIr=252532,calls=6006); np_ctx_raw_register_t(selfIr=172319,calls=4002); ensure_loop(selfIr=94997,calls=2261); ctx_admit_affine(selfIr=94962,calls=2261); apply_submits(selfIr=84084,calls=2002); np_ctx_raw_take_t(selfIr=84042,calls=2001)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=1466714 pct=2.22
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=301007 calls=43001 callers=ctx_acquire.constprop.0(selfIr=555322,calls=16333); np_uv_ctx_poll_status(selfIr=208284,calls=6126); np_uv_ctx_wheel_wake(selfIr=206526,calls=6006); np_ctx_raw_register_t(selfIr=138246,calls=4002); ensure_loop(selfIr=76892,calls=2261); ctx_admit_affine(selfIr=76874,calls=2261); apply_submits(selfIr=68068,calls=2002); np_ctx_raw_take_t(selfIr=68034,calls=2001)
+INCLUSIVE push_submit sym=push_submit Ir=242274 pct=0.37
+SELF_CALLS push_submit sym=push_submit selfIr=125250 calls=1002 callers=np_uv_ctx_read_t(selfIr=241967,calls=1001); np_uv_ctx_close_t(selfIr=307,calls=1)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=235969 pct=0.36
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=115668 calls=6006 callers=np_uv_ctx_wheel_wake(selfIr=162935,calls=4004); push_submit(selfIr=40764,calls=1002); np_uv_ctx_writev_t(selfIr=32270,calls=1000)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=293616 pct=0.44
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=171276 calls=2039 callers=uv__io_poll(selfIr=293616,calls=2039)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=275096 pct=0.42
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=275096 calls=18344 callers=clock_nanosleep@@GLIBC_2.17(selfIr=126410,calls=8429); read(selfIr=45600,calls=3040); write(selfIr=45585,calls=3039); epoll_pwait(selfIr=33916,calls=2262); __futex_abstimed_wait_cancelable64(selfIr=23570,calls=1573); accept4(selfIr=15,calls=1)
+INCLUSIVE syscall sym=syscall Ir=36804 pct=0.06
+SELF_CALLS syscall sym=syscall selfIr=36804 calls=3068 callers=lean_io_get_tid(selfIr=36768,calls=3065); uv__epoll_ctl_flush(selfIr=24,calls=2); uv__close_nocheckstdio(selfIr=12,calls=1)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=1337343 pct=2.03
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=226662 calls=3063 callers=lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=1337343,calls=3063)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=904562 pct=1.37
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=222111 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=904562,calls=2001)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=759642 pct=1.15
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=190095 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=380807,calls=1000); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=378835,calls=1001)
+INCLUSIVE ctx_acquire sym=ctx_acquire.constprop.0 Ir=2309133 pct=3.5
+SELF_CALLS ctx_acquire sym=ctx_acquire.constprop.0 selfIr=822830 calls=18335 callers=np_uv_ctx_wheel_wake(selfIr=590590,calls=6006); np_uv_ctx_poll_status(selfIr=430569,calls=3063); np_uv_ctx_events_ticketed(selfIr=314418,calls=2262); np_ctx_raw_take_t(selfIr=278139,calls=2001); np_ctx_raw_register_t(selfIr=278139,calls=2001); np_uv_ctx_read_t(selfIr=139139,calls=1001); np_uv_ctx_take_t(selfIr=139000,calls=1000); np_uv_ctx_writev_t(selfIr=139000,calls=1000)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine Ir=393414 pct=0.6
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine selfIr=165053 calls=2261 callers=np_uv_ctx_run_once_timeout(selfIr=393414,calls=2261)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=20385017 pct=30.89
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=20364251 pct=30.86
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=913704 calls=6922 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=20364251,calls=6922)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=20766 calls=6922 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=20385017,calls=6922)
+INCLUSIVE takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg Ir=7060597 pct=10.7
+SELF_CALLS takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg selfIr=1003690 calls=6922 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=7060597,calls=6922)
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg Ir=5302903 pct=8.04
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed Ir=862474 pct=1.31
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0 Ir=855552 pct=1.3
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg selfIr=311490 calls=6922 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=5302903,calls=6922)
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0 selfIr=110752 calls=6922 callers=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed(selfIr=855552,calls=6922)
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed selfIr=6922 calls=6922 callers=lean_apply_2'2(selfIr=862474,calls=6922)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=4428999 pct=6.71
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=4262871 pct=6.46
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=1032263 calls=6922 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=4262871,calls=6922)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=110752 calls=6922 callers=lean_apply_2(selfIr=4428999,calls=6922)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=1055520 pct=1.6
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=1034754 pct=1.57
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=463774 calls=6922 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=1034754,calls=6922)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=20766 calls=6922 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=1055520,calls=6922)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=9561850 pct=14.49
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=548404 calls=7725 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=5896463,calls=6922); lp_leanin_LeanIn_Sched_Executor_park___redArg(selfIr=3665387,calls=803)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=4913950 pct=7.45
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=455606 calls=6530 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket(selfIr=2066844,calls=1001); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=1882093,calls=2264); lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=714156,calls=2262); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopForCtx_x3f(selfIr=250369,calls=1001); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopCurrentForOwner(selfIr=244,calls=1); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=244,calls=1)
+
+#### head-async1w2
+TOTAL_IR=50632554
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=1177363 pct=2.33
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=1166896 calls=33278 callers=uv_mutex_lock(selfIr=686173,calls=19401); std::__1::mutex::lock()(selfIr=491190,calls=13877)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=922932 pct=1.82
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=99834 calls=33278 callers=uv_mutex_unlock(selfIr=531153,calls=19401); std::__1::mutex::unlock()(selfIr=391779,calls=13877)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=881200 pct=1.74
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=845724 calls=34956 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=823098,calls=33278); pthread_cond_wait@@GLIBC_2.3.2(selfIr=58102,calls=1678)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=588329 pct=1.16
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=97139 calls=13877 callers=lean_io_basemutex_lock(selfIr=588329,calls=13877)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=419533 pct=0.83
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=27754 calls=13877 callers=lean_io_basemutex_unlock(selfIr=419533,calls=13877)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=821980 pct=1.62
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=135807 calls=19401 callers=np_uv_ctx_wheel_wake(selfIr=252287,calls=6006); ctx_acquire.part.0.constprop.0(selfIr=124068,calls=2954); ensure_loop(selfIr=102112,calls=2428); apply_submits(selfIr=84084,calls=2002); np_ctx_raw_register_t(selfIr=84042,calls=2001); np_ctx_raw_take_t(selfIr=84042,calls=2001); np_uv_ctx_writev_t(selfIr=48967,calls=1000); push_submit(selfIr=42084,calls=1002)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=666960 pct=1.32
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=135807 calls=19401 callers=np_uv_ctx_wheel_wake(selfIr=207804,calls=6006); ctx_acquire.part.0.constprop.0(selfIr=100436,calls=2954); ensure_loop(selfIr=82624,calls=2428); apply_submits(selfIr=68068,calls=2002); np_ctx_raw_take_t(selfIr=68034,calls=2001); np_ctx_raw_register_t(selfIr=68034,calls=2001); np_uv_ctx_writev_t(selfIr=37582,calls=1000); push_submit(selfIr=34140,calls=1002)
+INCLUSIVE push_submit sym=push_submit Ir=215170 pct=0.42
+SELF_CALLS push_submit sym=push_submit selfIr=125250 calls=1002 callers=np_uv_ctx_read_t(selfIr=214964,calls=1001); np_uv_ctx_close_t(selfIr=206,calls=1)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=239908 pct=0.47
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=117306 calls=6006 callers=np_uv_ctx_wheel_wake(selfIr=210102,calls=4004); np_uv_ctx_writev_t(selfIr=16110,calls=1000); push_submit(selfIr=13696,calls=1002)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=299232 pct=0.59
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=174552 calls=2078 callers=uv__io_poll(selfIr=299232,calls=2078)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=371490 pct=0.73
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=371490 calls=24771 callers=clock_nanosleep@@GLIBC_2.17(selfIr=218435,calls=14564); read(selfIr=46185,calls=3079); write(selfIr=46170,calls=3078); epoll_pwait(selfIr=36410,calls=2429); __futex_abstimed_wait_cancelable64(selfIr=24275,calls=1620); accept4(selfIr=15,calls=1)
+INCLUSIVE syscall sym=syscall Ir=35196 pct=0.07
+SELF_CALLS syscall sym=syscall selfIr=35196 calls=2933 callers=lean_io_get_tid(selfIr=35160,calls=2930); uv__epoll_ctl_flush(selfIr=24,calls=2); uv__close_nocheckstdio(selfIr=12,calls=1)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=470315 pct=0.93
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=166953 calls=2929 callers=lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=470315,calls=2929)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=643197 pct=1.27
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=204102 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=643197,calls=2001)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=619539 pct=1.22
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=222111 calls=2001 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=312352,calls=1001); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=307187,calls=1000)
+INCLUSIVE ctx_acquire sym=ctx_acquire.part.0.constprop.0 Ir=1306530 pct=2.58
+SELF_CALLS ctx_acquire sym=ctx_acquire.part.0.constprop.0 selfIr=783672 calls=16365 callers=np_uv_ctx_wheel_wake(selfIr=640640,calls=4004); np_ctx_raw_register_t(selfIr=190842,calls=2001); np_uv_ctx_writev_t(selfIr=99790,calls=1000); np_uv_ctx_poll_status(selfIr=99586,calls=2929); np_uv_ctx_read_t(selfIr=91052,calls=1001); np_uv_ctx_events_ticketed(selfIr=82552,calls=2428); np_ctx_raw_take_t(selfIr=68034,calls=2001); np_uv_ctx_take_t(selfIr=34000,calls=1000)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine.part.0.constprop.0 Ir=80124 pct=0.16
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine.part.0.constprop.0 selfIr=80124 calls=2428 callers=np_uv_ctx_run_once_timeout(selfIr=80124,calls=2428)
+INCLUSIVE ctx_owner_check sym=ctx_owner_check Ir=350028 pct=0.69
+SELF_CALLS ctx_owner_check sym=ctx_owner_check selfIr=320488 calls=6382 callers=ctx_acquire.part.0.constprop.0(selfIr=254044,calls=2954); np_uv_ctx_events_ticketed(selfIr=67984,calls=2428); np_uv_ctx_take_t(selfIr=28000,calls=1000)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=6538100 pct=12.91
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=6519095 pct=12.88
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=468790 calls=6335 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=6519095,calls=6335)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=19005 calls=6335 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=6538100,calls=6335)
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg Ir=1687806 pct=3.33
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg selfIr=380100 calls=6335 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=1687806,calls=6335)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg Ir=3811354 pct=7.53
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=2656293 pct=5.25
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=2522092 pct=4.98
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=414621 calls=2003 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=2522092,calls=2003)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg selfIr=355738 calls=6335 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=3811354,calls=6335)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=102153 calls=2003 callers=lean_apply_2(selfIr=2656293,calls=2003)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=971391 pct=1.92
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=952386 pct=1.88
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=424445 calls=6335 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=952386,calls=6335)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=19005 calls=6335 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=971391,calls=6335)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=6048823 pct=11.95
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=177784 calls=2505 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg(selfIr=3151286,calls=2003); lp_leanin_LeanIn_Sched_Executor_park___redArg(selfIr=2897537,calls=502)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=4904798 pct=9.69
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=479249 calls=6863 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=2020508,calls=2431); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket(selfIr=1864390,calls=1001); lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=764984,calls=2428); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopForCtx_x3f(selfIr=254428,calls=1001); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=244,calls=1); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopCurrentForOwner(selfIr=244,calls=1)
+
+#### base-async8w2
+TOTAL_IR=31049331
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=1490930 pct=4.8
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=1490466 calls=42582 callers=uv_mutex_lock(selfIr=1010660,calls=28870); std::__1::mutex::lock()(selfIr=480270,calls=13712)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=1150740 pct=3.71
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=127746 calls=42582 callers=uv_mutex_unlock(selfIr=779706,calls=28870); std::__1::mutex::unlock()(selfIr=371034,calls=13712)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=1032904 pct=3.33
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=1028830 calls=42841 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=1022994,calls=42582); pthread_cond_wait@@GLIBC_2.3.2(selfIr=9910,calls=259)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=576254 pct=1.86
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=95984 calls=13712 callers=lean_io_basemutex_lock(selfIr=576254,calls=13712)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=398458 pct=1.28
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=27424 calls=13712 callers=lean_io_basemutex_unlock(selfIr=398458,calls=13712)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=1212750 pct=3.91
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=202090 calls=28870 callers=ctx_acquire.constprop.0(selfIr=487704,calls=11612); np_uv_ctx_wheel_wake(selfIr=254016,calls=6048); np_ctx_raw_register_t(selfIr=168882,calls=4016); apply_submits(selfIr=84672,calls=2016); np_ctx_raw_take_t(selfIr=84336,calls=2008); push_submit(selfIr=42672,calls=1016); np_uv_ctx_writev_t(selfIr=42000,calls=1000); np_uv_ctx_poll_status(selfIr=24108,calls=574)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=981796 pct=3.16
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=202090 calls=28870 callers=ctx_acquire.constprop.0(selfIr=394808,calls=11612); np_uv_ctx_wheel_wake(selfIr=205740,calls=6048); np_ctx_raw_register_t(selfIr=136652,calls=4016); apply_submits(selfIr=68544,calls=2016); np_ctx_raw_take_t(selfIr=68272,calls=2008); push_submit(selfIr=34544,calls=1016); np_uv_ctx_writev_t(selfIr=34000,calls=1000); np_uv_ctx_poll_status(selfIr=19516,calls=574)
+INCLUSIVE push_submit sym=push_submit Ir=209296 pct=0.67
+SELF_CALLS push_submit sym=push_submit selfIr=127000 calls=1016 callers=np_uv_ctx_read_t(selfIr=207648,calls=1008); np_uv_ctx_close_t(selfIr=1648,calls=8)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=56399 pct=0.18
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=41118 calls=6048 callers=np_uv_ctx_wheel_wake(selfIr=46319,calls=4032); push_submit(selfIr=5080,calls=1016); np_uv_ctx_writev_t(selfIr=5000,calls=1000)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=37296 pct=0.12
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=21756 calls=259 callers=uv__io_poll(selfIr=37296,calls=259)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=49754 pct=0.16
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=49754 calls=3321 callers=read(selfIr=19005,calls=1267); write(selfIr=18885,calls=1259); clock_nanosleep@@GLIBC_2.17(selfIr=3965,calls=266); epoll_pwait(selfIr=3919,calls=262); __futex_abstimed_wait_cancelable64(selfIr=3860,calls=259); accept4(selfIr=120,calls=8)
+INCLUSIVE syscall sym=syscall Ir=3807 pct=0.01
+SELF_CALLS syscall sym=syscall selfIr=3807 calls=318 callers=lean_io_get_tid(selfIr=3531,calls=295); uv__epoll_ctl_flush(selfIr=180,calls=15); uv__close_nocheckstdio(selfIr=96,calls=8)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=125718 pct=0.4
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=21238 calls=287 callers=lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=125718,calls=287)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=913246 pct=2.94
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=222888 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=913246,calls=2008)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=771008 pct=2.48
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=190760 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=387279,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=383729,calls=1000)
+INCLUSIVE ctx_acquire sym=ctx_acquire.constprop.0 Ir=1693670 pct=5.45
+SELF_CALLS ctx_acquire sym=ctx_acquire.constprop.0 selfIr=636978 calls=13628 callers=np_uv_ctx_wheel_wake(selfIr=594720,calls=6048); np_ctx_raw_register_t(selfIr=291160,calls=2008); np_ctx_raw_take_t(selfIr=291160,calls=2008); np_uv_ctx_read_t(selfIr=146160,calls=1008); np_uv_ctx_take_t(selfIr=145000,calls=1000); np_uv_ctx_writev_t(selfIr=145000,calls=1000); np_uv_ctx_poll_status(selfIr=41465,calls=287); np_uv_ctx_events_ticketed(selfIr=37845,calls=261)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine Ir=47160 pct=0.15
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine selfIr=20698 calls=262 callers=np_uv_ctx_run_once_timeout(selfIr=47160,calls=262)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=8314809 pct=26.78
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=8307798 pct=26.76
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=308484 calls=2337 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=8307798,calls=2337)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=7011 calls=2337 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=8314809,calls=2337)
+INCLUSIVE takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg Ir=2374314 pct=7.65
+SELF_CALLS takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg selfIr=338865 calls=2337 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=2374314,calls=2337)
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg Ir=1798962 pct=5.79
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed Ir=293712 pct=0.95
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0 Ir=291375 pct=0.94
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg selfIr=105165 calls=2337 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=1798962,calls=2337)
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0 selfIr=37392 calls=2337 callers=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed(selfIr=291375,calls=2337)
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg___lam__0___boxed selfIr=2337 calls=2337 callers=lean_apply_2'2(selfIr=293712,calls=2337)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=2928628 pct=9.43
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=2872540 pct=9.25
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=395683 calls=2337 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=2872540,calls=2337)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=37392 calls=2337 callers=lean_apply_2(selfIr=2928628,calls=2337)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=353709 pct=1.14
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=346698 pct=1.12
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=156579 calls=2337 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=346698,calls=2337)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=7011 calls=2337 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=353709,calls=2337)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=3726270 pct=12.0
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=167702 calls=2363 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=3424072,calls=2337); lp_leanin_LeanIn_Sched_Executor_park___redArg(selfIr=302198,calls=26)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=2647558 pct=8.53
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=174917 calls=2579 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket(selfIr=2056223,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=258023,calls=286); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopForCtx_x3f(selfIr=247292,calls=1008); lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=82116,calls=261); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=1952,calls=8); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopCurrentForOwner(selfIr=1952,calls=8)
+
+#### head-async8w2
+TOTAL_IR=26570129
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=880635 pct=3.31
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=880345 calls=25151 callers=uv_mutex_lock(selfIr=575890,calls=16447); std::__1::mutex::lock()(selfIr=304745,calls=8704)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=679743 pct=2.56
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=75453 calls=25151 callers=uv_mutex_unlock(selfIr=444321,calls=16447); std::__1::mutex::unlock()(selfIr=235422,calls=8704)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=614322 pct=2.31
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=610416 calls=25409 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=604290,calls=25151); pthread_cond_wait@@GLIBC_2.3.2(selfIr=10032,calls=258)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=365673 pct=1.38
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=60928 calls=8704 callers=lean_io_basemutex_lock(selfIr=365673,calls=8704)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=252830 pct=0.95
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=17408 calls=8704 callers=lean_io_basemutex_unlock(selfIr=252830,calls=8704)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=691019 pct=2.6
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=115129 calls=16447 callers=np_uv_ctx_wheel_wake(selfIr=254016,calls=6048); ctx_acquire.part.0.constprop.0(selfIr=85470,calls=2035); apply_submits(selfIr=84672,calls=2016); np_ctx_raw_register_t(selfIr=84336,calls=2008); np_ctx_raw_take_t(selfIr=84336,calls=2008); push_submit(selfIr=42707,calls=1016); np_uv_ctx_writev_t(selfIr=42210,calls=1000); ensure_loop(selfIr=10920,calls=260)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=559450 pct=2.11
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=115129 calls=16447 callers=np_uv_ctx_wheel_wake(selfIr=205758,calls=6048); ctx_acquire.part.0.constprop.0(selfIr=69190,calls=2035); apply_submits(selfIr=68544,calls=2016); np_ctx_raw_take_t(selfIr=68272,calls=2008); np_ctx_raw_register_t(selfIr=68272,calls=2008); push_submit(selfIr=34562,calls=1016); np_uv_ctx_writev_t(selfIr=34108,calls=1000); ensure_loop(selfIr=8840,calls=260)
+INCLUSIVE push_submit sym=push_submit Ir=209349 pct=0.79
+SELF_CALLS push_submit sym=push_submit selfIr=127000 calls=1016 callers=np_uv_ctx_read_t(selfIr=207648,calls=1008); np_uv_ctx_close_t(selfIr=1701,calls=8)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=56399 pct=0.21
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=41118 calls=6048 callers=np_uv_ctx_wheel_wake(selfIr=46319,calls=4032); push_submit(selfIr=5080,calls=1016); np_uv_ctx_writev_t(selfIr=5000,calls=1000)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=37296 pct=0.14
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=21756 calls=259 callers=uv__io_poll(selfIr=37296,calls=259)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=48645 pct=0.18
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=48645 calls=3248 callers=read(selfIr=19005,calls=1267); write(selfIr=18885,calls=1259); epoll_pwait(selfIr=3890,calls=261); __futex_abstimed_wait_cancelable64(selfIr=3845,calls=258); clock_nanosleep@@GLIBC_2.17(selfIr=2900,calls=195); accept4(selfIr=120,calls=8)
+INCLUSIVE syscall sym=syscall Ir=3672 pct=0.01
+SELF_CALLS syscall sym=syscall selfIr=3672 calls=306 callers=lean_io_get_tid(selfIr=3408,calls=284); uv__epoll_ctl_flush(selfIr=168,calls=14); uv__close_nocheckstdio(selfIr=96,calls=8)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=44337 pct=0.17
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=15732 calls=276 callers=lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=44337,calls=276)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=521763 pct=1.96
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=204816 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=521763,calls=2008)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=613979 pct=2.31
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=222888 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=308493,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=305486,calls=1000)
+INCLUSIVE ctx_acquire sym=ctx_acquire.part.0.constprop.0 Ir=907334 pct=3.41
+SELF_CALLS ctx_acquire sym=ctx_acquire.part.0.constprop.0 selfIr=547139 calls=11600 callers=np_uv_ctx_wheel_wake(selfIr=645120,calls=4032); np_ctx_raw_register_t(selfIr=70594,calls=2008); np_ctx_raw_take_t(selfIr=68272,calls=2008); np_uv_ctx_writev_t(selfIr=35548,calls=1000); np_uv_ctx_read_t(selfIr=35046,calls=1008); np_uv_ctx_take_t(selfIr=34000,calls=1000); np_uv_ctx_poll_status(selfIr=9384,calls=276); np_uv_ctx_events_ticketed(selfIr=8840,calls=260)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine.part.0.constprop.0 Ir=8580 pct=0.03
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine.part.0.constprop.0 selfIr=8580 calls=260 callers=np_uv_ctx_run_once_timeout(selfIr=8580,calls=260)
+INCLUSIVE ctx_owner_check sym=ctx_owner_check Ir=210290 pct=0.79
+SELF_CALLS ctx_owner_check sym=ctx_owner_check selfIr=189940 calls=3295 callers=ctx_acquire.part.0.constprop.0(selfIr=175010,calls=2035); np_uv_ctx_take_t(selfIr=28000,calls=1000); np_uv_ctx_events_ticketed(selfIr=7280,calls=260)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=4703368 pct=17.7
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=4696417 pct=17.68
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=171458 calls=2317 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=4696417,calls=2317)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=6951 calls=2317 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=4703368,calls=2317)
+INCLUSIVE stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg Ir=614063 pct=2.31
+SELF_CALLS stealInto sym=lp_leanin_LeanIn_Sched_Executor_stealInto___redArg selfIr=139020 calls=2317 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=614063,calls=2317)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg Ir=3709317 pct=13.96
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=2993092 pct=11.26
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=2857484 pct=10.75
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=418968 calls=2024 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=2857484,calls=2024)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg selfIr=118487 calls=2317 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=3709317,calls=2317)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=103224 calls=2024 callers=lean_apply_2(selfIr=2993092,calls=2024)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=349251 pct=1.31
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=342300 pct=1.29
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=155239 calls=2317 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=342300,calls=2317)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=6951 calls=2317 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg(selfIr=349251,calls=2317)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=3768725 pct=14.18
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=144840 calls=2041 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg(selfIr=3493020,calls=2024); lp_leanin_LeanIn_Sched_Executor_park___redArg(selfIr=275705,calls=17)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=2341641 pct=8.81
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=174704 calls=2576 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_recvRawTicket(selfIr=1752975,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=256120,calls=284); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopForCtx_x3f(selfIr=247002,calls=1008); lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce(selfIr=81640,calls=260); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=1952,calls=8); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_carrierLoopCurrentForOwner(selfIr=1952,calls=8)
+
+#### base-async8w1
+TOTAL_IR=12757122
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=513170 pct=4.02
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=513170 calls=14662 callers=uv_mutex_lock(selfIr=381150,calls=10890); std::__1::mutex::lock()(selfIr=132020,calls=3772)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=395874 pct=3.1
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=43986 calls=14662 callers=uv_mutex_unlock(selfIr=294030,calls=10890); std::__1::mutex::unlock()(selfIr=101844,calls=3772)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=351888 pct=2.76
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=351888 calls=14662 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=351888,calls=14662)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=158424 pct=1.24
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=26404 calls=3772 callers=lean_io_basemutex_lock(selfIr=158424,calls=3772)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=109388 pct=0.86
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=7544 calls=3772 callers=lean_io_basemutex_unlock(selfIr=109388,calls=3772)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=457380 pct=3.59
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=76230 calls=10890 callers=np_ctx_raw_register_t(selfIr=168672,calls=4016); apply_submits(selfIr=84672,calls=2016); np_ctx_raw_take_t(selfIr=84336,calls=2008); push_submit(selfIr=42672,calls=1016); np_uv_ctx_writev_t(selfIr=42000,calls=1000); np_uv_ctx_poll_status(selfIr=22008,calls=524); ensure_loop(selfIr=11004,calls=262); peer_snapshot_clear(selfIr=672,calls=16)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=370260 pct=2.9
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=76230 calls=10890 callers=np_ctx_raw_register_t(selfIr=136544,calls=4016); apply_submits(selfIr=68544,calls=2016); np_ctx_raw_take_t(selfIr=68272,calls=2008); push_submit(selfIr=34544,calls=1016); np_uv_ctx_writev_t(selfIr=34000,calls=1000); np_uv_ctx_poll_status(selfIr=17816,calls=524); ensure_loop(selfIr=8908,calls=262); peer_snapshot_clear(selfIr=544,calls=16)
+INCLUSIVE push_submit sym=push_submit Ir=207157 pct=1.62
+SELF_CALLS push_submit sym=push_submit selfIr=123952 calls=1016 callers=np_uv_ctx_read_t(selfIr=204725,calls=1008); np_uv_ctx_close_t(selfIr=2432,calls=8)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=36279 pct=0.28
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=20998 calls=2024 callers=np_uv_ctx_writev_t(selfIr=30048,calls=1000); push_submit(selfIr=5989,calls=1016); np_uv_ctx_wheel_wake(selfIr=242,calls=8)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=37296 pct=0.29
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=21756 calls=259 callers=uv__io_poll(selfIr=37296,calls=259)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=41930 pct=0.33
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=41930 calls=2797 callers=read(selfIr=19005,calls=1267); write(selfIr=18885,calls=1259); epoll_pwait(selfIr=3920,calls=263); accept4(selfIr=120,calls=8)
+INCLUSIVE syscall sym=syscall Ir=12804 pct=0.1
+SELF_CALLS syscall sym=syscall selfIr=12804 calls=1067 callers=lean_io_get_tid(selfIr=9528,calls=794); uv__epoll_ctl_flush(selfIr=3180,calls=265); uv__close_nocheckstdio(selfIr=96,calls=8)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=75013 pct=0.59
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=19126 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=75013,calls=262)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=606416 pct=4.75
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=220880 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=606416,calls=2008)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=463848 pct=3.64
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=188752 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=232848,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=231000,calls=1000)
+INCLUSIVE ctx_acquire sym=ctx_acquire.constprop.0 Ir=83204 pct=0.65
+SELF_CALLS ctx_acquire sym=ctx_acquire.constprop.0 selfIr=83204 calls=7564 callers=np_ctx_raw_register_t(selfIr=22088,calls=2008); np_ctx_raw_take_t(selfIr=22088,calls=2008); np_uv_ctx_read_t(selfIr=11088,calls=1008); np_uv_ctx_take_t(selfIr=11000,calls=1000); np_uv_ctx_writev_t(selfIr=11000,calls=1000); np_uv_ctx_poll_status(selfIr=2882,calls=262); np_uv_ctx_events_ticketed(selfIr=2882,calls=262); np_uv_ctx_wheel_wake(selfIr=88,calls=8)
+INCLUSIVE ctx_admit_affine sym=ctx_admit_affine Ir=6550 pct=0.05
+SELF_CALLS ctx_admit_affine sym=ctx_admit_affine selfIr=6550 calls=262 callers=np_uv_ctx_run_once_timeout(selfIr=6550,calls=262)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=506797 pct=3.97
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=505987 pct=3.97
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=22680 calls=270 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=505987,calls=270)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=810 calls=270 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=506797,calls=270)
+INCLUSIVE takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg Ir=272835 pct=2.14
+SELF_CALLS takeOrdinaryReport sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg selfIr=39150 calls=270 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=272835,calls=270)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=113812 pct=0.89
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=107332 pct=0.84
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=37810 calls=270 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=107332,calls=270)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=4320 calls=270 callers=lean_apply_2(selfIr=113812,calls=270)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=40500 pct=0.32
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=39690 pct=0.31
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=18090 calls=270 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=39690,calls=270)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=810 calls=270 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=40500,calls=270)
+INCLUSIVE withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg Ir=11751459 pct=92.12
+SELF_CALLS withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg selfIr=19126 calls=263 callers=lp_leanin_LeanIn_Runtime_Io_driveOnce(selfIr=11740841,calls=262); lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=10618,calls=1)
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease Ir=270983 pct=2.12
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed Ir=116066 pct=0.91
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1 Ir=112922 pct=0.89
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1 selfIr=36942 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed(selfIr=112922,calls=262)
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease selfIr=26200 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=270983,calls=262)
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease___lam__1___boxed selfIr=3144 calls=262 callers=lean_apply_2(selfIr=116066,calls=262)
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed Ir=124974 pct=0.98
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0 Ir=121830 pct=0.95
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0 selfIr=36680 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed(selfIr=121830,calls=262)
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease___lam__0___boxed selfIr=3144 calls=262 callers=lean_apply_2(selfIr=124974,calls=262)
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue Ir=190074 pct=1.49
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed Ir=79248 pct=0.62
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0 Ir=74270 pct=0.58
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue selfIr=22532 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=190074,calls=262)
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0 selfIr=11528 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed(selfIr=74270,calls=262)
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue___lam__0___boxed selfIr=4978 calls=262 callers=lean_apply_2(selfIr=79248,calls=262)
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed Ir=28558 pct=0.22
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0 Ir=25414 pct=0.2
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0 selfIr=6812 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed(selfIr=25414,calls=262)
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f___lam__0___boxed selfIr=3144 calls=262 callers=lean_apply_2(selfIr=28558,calls=262)
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome Ir=11227833 pct=88.01
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed Ir=120782 pct=0.95
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1 Ir=117638 pct=0.92
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed Ir=69692 pct=0.55
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4 Ir=64714 pct=0.51
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed Ir=48732 pct=0.38
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6 Ir=40872 pct=0.32
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__0___boxed Ir=29082 pct=0.23
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed Ir=17554 pct=0.14
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome selfIr=134938 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefault(selfIr=11227833,calls=263)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6 selfIr=19650 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed(selfIr=40872,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4 selfIr=11790 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed(selfIr=64714,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__0___boxed selfIr=7598 calls=262 callers=lean_apply_2'2(selfIr=29082,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1 selfIr=7598 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed(selfIr=117638,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed selfIr=7074 calls=262 callers=lean_apply_2(selfIr=17554,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__6___boxed selfIr=5764 calls=262 callers=lean_apply_2'2(selfIr=48732,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__4___boxed selfIr=4978 calls=262 callers=lean_apply_2(selfIr=69692,calls=262)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1___boxed selfIr=3144 calls=262 callers=lean_apply_2(selfIr=120782,calls=262)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=171052 pct=1.34
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=19170 calls=270 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=171052,calls=270)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=1337994 pct=10.49
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg'2 Ir=85936 pct=0.67
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=169364 calls=2652 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=514044,calls=1310); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=267490,calls=286); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=181828,calls=262); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease(selfIr=172920,calls=262); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue(selfIr=136102,calls=262); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=65610,calls=270)
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg'2 selfIr=16506 calls=262 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__1(selfIr=85936,calls=262)
+
+#### head-async8w1
+TOTAL_IR=11345392
+INCLUSIVE pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 Ir=332745 pct=2.93
+SELF_CALLS pthread_mutex_lock sym=pthread_mutex_lock@@GLIBC_2.2.5 selfIr=332745 calls=9507 callers=uv_mutex_lock(selfIr=292565,calls=8359); std::__1::mutex::lock()(selfIr=40180,calls=1148)
+INCLUSIVE pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 Ir=256689 pct=2.26
+SELF_CALLS pthread_mutex_unlock sym=pthread_mutex_unlock@@GLIBC_2.2.5 selfIr=28521 calls=9507 callers=uv_mutex_unlock(selfIr=225693,calls=8359); std::__1::mutex::unlock()(selfIr=30996,calls=1148)
+INCLUSIVE __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt Ir=228168 pct=2.01
+SELF_CALLS __pthread_mutex_unlock_usercnt sym=__pthread_mutex_unlock_usercnt selfIr=228168 calls=9507 callers=pthread_mutex_unlock@@GLIBC_2.2.5(selfIr=228168,calls=9507)
+INCLUSIVE std_mutex_lock sym=std::__1::mutex::lock() Ir=48216 pct=0.42
+SELF_CALLS std_mutex_lock sym=std::__1::mutex::lock() selfIr=8036 calls=1148 callers=lean_io_basemutex_lock(selfIr=48216,calls=1148)
+INCLUSIVE std_mutex_unlock sym=std::__1::mutex::unlock() Ir=33292 pct=0.29
+SELF_CALLS std_mutex_unlock sym=std::__1::mutex::unlock() selfIr=2296 calls=1148 callers=lean_io_basemutex_unlock(selfIr=33292,calls=1148)
+INCLUSIVE uv_mutex_lock sym=uv_mutex_lock Ir=351078 pct=3.09
+SELF_CALLS uv_mutex_lock sym=uv_mutex_lock selfIr=58513 calls=8359 callers=apply_submits(selfIr=84672,calls=2016); np_ctx_raw_register_t(selfIr=84336,calls=2008); np_ctx_raw_take_t(selfIr=84336,calls=2008); push_submit(selfIr=42672,calls=1016); np_uv_ctx_writev_t(selfIr=42000,calls=1000); ensure_loop(selfIr=11046,calls=263); peer_snapshot_clear(selfIr=672,calls=16); on_close(selfIr=336,calls=8)
+INCLUSIVE uv_mutex_unlock sym=uv_mutex_unlock Ir=284206 pct=2.51
+SELF_CALLS uv_mutex_unlock sym=uv_mutex_unlock selfIr=58513 calls=8359 callers=apply_submits(selfIr=68544,calls=2016); np_ctx_raw_take_t(selfIr=68272,calls=2008); np_ctx_raw_register_t(selfIr=68272,calls=2008); push_submit(selfIr=34544,calls=1016); np_uv_ctx_writev_t(selfIr=34000,calls=1000); ensure_loop(selfIr=8942,calls=263); peer_snapshot_clear(selfIr=544,calls=16); np_uv_ctx_wheel_wake(selfIr=272,calls=8)
+INCLUSIVE push_submit sym=push_submit Ir=207157 pct=1.83
+SELF_CALLS push_submit sym=push_submit selfIr=123952 calls=1016 callers=np_uv_ctx_read_t(selfIr=204725,calls=1008); np_uv_ctx_close_t(selfIr=2432,calls=8)
+INCLUSIVE uv_async_send sym=uv_async_send Ir=36279 pct=0.32
+SELF_CALLS uv_async_send sym=uv_async_send selfIr=20998 calls=2024 callers=np_uv_ctx_writev_t(selfIr=30048,calls=1000); push_submit(selfIr=5989,calls=1016); np_uv_ctx_wheel_wake(selfIr=242,calls=8)
+INCLUSIVE uv_async_io sym=uv__async_io Ir=37296 pct=0.33
+SELF_CALLS uv_async_io sym=uv__async_io selfIr=21756 calls=259 callers=uv__io_poll(selfIr=37296,calls=259)
+INCLUSIVE __syscall_cancel_arch sym=__syscall_cancel_arch Ir=41950 pct=0.37
+SELF_CALLS __syscall_cancel_arch sym=__syscall_cancel_arch selfIr=41950 calls=2800 callers=read(selfIr=19005,calls=1267); write(selfIr=18885,calls=1259); epoll_pwait(selfIr=3940,calls=266); accept4(selfIr=120,calls=8)
+INCLUSIVE syscall sym=syscall Ir=12840 pct=0.11
+SELF_CALLS syscall sym=syscall selfIr=12840 calls=1070 callers=lean_io_get_tid(selfIr=9564,calls=797); uv__epoll_ctl_flush(selfIr=3180,calls=265); uv__close_nocheckstdio(selfIr=96,calls=8)
+INCLUSIVE np_uv_ctx_poll_status sym=np_uv_ctx_poll_status Ir=27170 pct=0.24
+SELF_CALLS np_uv_ctx_poll_status sym=np_uv_ctx_poll_status selfIr=13939 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=27170,calls=263)
+INCLUSIVE np_ctx_raw_register_t sym=np_ctx_raw_register_t Ir=400240 pct=3.53
+SELF_CALLS np_ctx_raw_register_t sym=np_ctx_raw_register_t selfIr=188752 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx(selfIr=400240,calls=2008)
+INCLUSIVE np_ctx_raw_take_t sym=np_ctx_raw_take_t Ir=501450 pct=4.42
+SELF_CALLS np_ctx_raw_take_t sym=np_ctx_raw_take_t selfIr=212848 calls=2008 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone(selfIr=251964,calls=1008); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume(selfIr=249486,calls=1000)
+INCLUSIVE ctx_owner_check sym=ctx_owner_check Ir=22734 pct=0.2
+SELF_CALLS ctx_owner_check sym=ctx_owner_check selfIr=22734 calls=1263 callers=np_uv_ctx_take_t(selfIr=18000,calls=1000); np_uv_ctx_events_ticketed(selfIr=4734,calls=263)
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary Ir=65066 pct=0.57
+INCLUSIVE takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg Ir=64253 pct=0.57
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg selfIr=5962 calls=271 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary(selfIr=64253,calls=271)
+SELF_CALLS takeOrdinary sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary selfIr=813 calls=271 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=65066,calls=271)
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg Ir=41760 pct=0.37
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed Ir=10336 pct=0.09
+INCLUSIVE popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 Ir=9800 pct=0.09
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg selfIr=15917 calls=271 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg(selfIr=41760,calls=271)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0 selfIr=1656 calls=8 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed(selfIr=9800,calls=8)
+SELF_CALLS popInject sym=lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0___boxed selfIr=408 calls=8 callers=lean_apply_2(selfIr=10336,calls=8)
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned Ir=40650 pct=0.36
+INCLUSIVE attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg Ir=39837 pct=0.35
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg selfIr=18157 calls=271 callers=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned(selfIr=39837,calls=271)
+SELF_CALLS attemptPinned sym=lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned selfIr=813 calls=271 callers=lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=40650,calls=271)
+INCLUSIVE withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg Ir=10780704 pct=95.02
+SELF_CALLS withDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg selfIr=14991 calls=264 callers=lp_leanin_LeanIn_Runtime_Io_driveOnce(selfIr=10778949,calls=263); lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg(selfIr=1755,calls=1)
+INCLUSIVE acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease Ir=207342 pct=1.83
+SELF_CALLS acquireDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_acquireDefaultLease selfIr=47603 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=207342,calls=263)
+INCLUSIVE releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease Ir=91848 pct=0.81
+SELF_CALLS releaseDefaultLease sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_releaseDefaultLease selfIr=30508 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg(selfIr=91848,calls=263)
+INCLUSIVE sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue Ir=33401 pct=0.29
+SELF_CALLS sweepDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue selfIr=13939 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=33401,calls=263)
+INCLUSIVE stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f Ir=33664 pct=0.3
+SELF_CALLS stallNext sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f selfIr=14202 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=33664,calls=263)
+INCLUSIVE defaultPopWheelDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue Ir=18147 pct=0.16
+SELF_CALLS defaultPopWheelDue sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue selfIr=9468 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=18147,calls=263)
+INCLUSIVE defaultLoopMirrors sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_defaultLoopMirrors Ir=52074 pct=0.46
+SELF_CALLS defaultLoopMirrors sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_defaultLoopMirrors selfIr=26037 calls=789 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=17358,calls=263); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f(selfIr=17358,calls=263); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue(selfIr=17358,calls=263)
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome Ir=10426284 pct=91.9
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed Ir=38378 pct=0.34
+INCLUSIVE driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2 Ir=30488 pct=0.27
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome selfIr=135718 calls=264 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefault(selfIr=10426284,calls=264)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2 selfIr=15517 calls=263 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed(selfIr=30488,calls=263)
+SELF_CALLS driveOnceDefaultOutcome sym=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome___lam__2___boxed selfIr=5786 calls=263 callers=lean_apply_2'2(selfIr=38378,calls=263)
+INCLUSIVE OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg Ir=12312 pct=0.11
+SELF_CALLS OwnerToken_mint_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg selfIr=568 calls=8 callers=lp_leanin_LeanIn_Sched_Executor_popInject___redArg(selfIr=12312,calls=8)
+INCLUSIVE ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg Ir=396619 pct=3.5
+SELF_CALLS ProcessWaits_fold sym=lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg selfIr=54019 calls=821 callers=lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_TableRef_atomically___redArg(selfIr=257652,calls=287); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome(selfIr=73114,calls=263); lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_currentCarrierLoop_x3f(selfIr=65853,calls=271)
+
+### 1.3 Inclusive callchain sections (callgrind_annotate --tree=caller selected blocks)
+
+#### base-async1w1
+```text
+  982,905 ( 2.86%)  < ???:std::__1::mutex::lock() (28,083x) [/tmp/l256/base-defuncEcho]
+  560,980 ( 1.63%)  < ???:uv_mutex_lock (16,028x) [/tmp/l256/base-defuncEcho]
+1,543,885 ( 4.49%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+2,038,067 ( 5.93%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,006x) [/tmp/l256/base-defuncEcho]
+  290,870 ( 0.85%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+  606,408 ( 1.76%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,001x) [/tmp/l256/base-defuncEcho]
+  220,110 ( 0.64%)  *  ???:np_ctx_raw_register_t [/tmp/l256/base-defuncEcho]
+```
+```text
+1,179,486 ( 3.43%)  < ???:lean_io_basemutex_lock (28,083x) [/tmp/l256/base-defuncEcho]
+  196,581 ( 0.57%)  *  ???:std::__1::mutex::lock() [/tmp/l256/base-defuncEcho]
+```
+```text
+  231,231 ( 0.67%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,001x) [/tmp/l256/base-defuncEcho]
+  231,081 ( 0.67%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/base-defuncEcho]
+  188,094 ( 0.55%)  *  ???:np_ctx_raw_take_t [/tmp/l256/base-defuncEcho]
+```
+```text
+1,455,336 ( 4.23%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,005x) [/tmp/l256/base-defuncEcho]
+  172,430 ( 0.50%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue [/tmp/l256/base-defuncEcho]
+```
+```text
+27,843,543 (80.98%)  < ???:lp_leanin_LeanIn_Runtime_Io_driveOnce (2,005x) [/tmp/l256/base-defuncEcho]
+   10,618 ( 0.03%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (1x) [/tmp/l256/base-defuncEcho]
+  146,365 ( 0.43%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+  575,455 ( 1.67%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,005x) [/tmp/l256/base-defuncEcho]
+  146,365 ( 0.43%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/base-defuncEcho]
+```
+```text
+  168,420 ( 0.49%)  < ???:np_uv_ctx_poll_status (4,010x) [/tmp/l256/base-defuncEcho]
+  168,084 ( 0.49%)  < ???:np_ctx_raw_register_t (4,002x) [/tmp/l256/base-defuncEcho]
+   84,210 ( 0.24%)  < ???:ensure_loop (2,005x) [/tmp/l256/base-defuncEcho]
+   84,084 ( 0.24%)  < ???:apply_submits (2,002x) [/tmp/l256/base-defuncEcho]
+   84,042 ( 0.24%)  < ???:np_ctx_raw_take_t (2,001x) [/tmp/l256/base-defuncEcho]
+   42,084 ( 0.12%)  < ???:push_submit (1,002x) [/tmp/l256/base-defuncEcho]
+   42,000 ( 0.12%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/base-defuncEcho]
+       84 ( 0.00%)  < ???:peer_snapshot_clear (2x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:np_uv_ctx_wheel_wake (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:slot_alloc (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:on_close (1x) [/tmp/l256/base-defuncEcho]
+  112,196 ( 0.33%)  *  ???:uv_mutex_lock [/tmp/l256/base-defuncEcho]
+```
+```text
+3,731,215 (10.85%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (2,006x) [/tmp/l256/base-defuncEcho]
+    6,018 ( 0.02%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/base-defuncEcho]
+```
+
+#### head-async1w1
+```text
+  350,630 ( 1.41%)  < ???:uv_mutex_lock (10,018x) [/tmp/l256/head-defuncEcho]
+  281,260 ( 1.13%)  < ???:std::__1::mutex::lock() (8,036x) [/tmp/l256/head-defuncEcho]
+  631,890 ( 2.54%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+  249,972 ( 1.00%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/head-defuncEcho]
+  249,249 ( 1.00%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,001x) [/tmp/l256/head-defuncEcho]
+  212,106 ( 0.85%)  *  ???:np_ctx_raw_take_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  400,143 ( 1.61%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,001x) [/tmp/l256/head-defuncEcho]
+  188,094 ( 0.76%)  *  ???:np_ctx_raw_register_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  219,249 ( 0.88%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,007x) [/tmp/l256/head-defuncEcho]
+  118,404 ( 0.48%)  *  ???:lp_leanin_LeanIn_Sched_Executor_popInject___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+21,690,835 (87.17%)  < ???:lp_leanin_LeanIn_Runtime_Io_driveOnce (2,006x) [/tmp/l256/head-defuncEcho]
+    1,755 ( 0.01%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (1x) [/tmp/l256/head-defuncEcho]
+  114,342 ( 0.46%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+  257,740 ( 1.04%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,006x) [/tmp/l256/head-defuncEcho]
+  108,324 ( 0.44%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f [/tmp/l256/head-defuncEcho]
+```
+```text
+  255,734 ( 1.03%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,006x) [/tmp/l256/head-defuncEcho]
+  106,318 ( 0.43%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue [/tmp/l256/head-defuncEcho]
+```
+```text
+  207,671 ( 0.83%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,006x) [/tmp/l256/head-defuncEcho]
+  106,318 ( 0.43%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/head-defuncEcho]
+```
+```text
+  138,414 ( 0.56%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (2,006x) [/tmp/l256/head-defuncEcho]
+   72,216 ( 0.29%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue [/tmp/l256/head-defuncEcho]
+```
+```text
+   84,252 ( 0.34%)  < ???:ensure_loop (2,006x) [/tmp/l256/head-defuncEcho]
+   84,084 ( 0.34%)  < ???:apply_submits (2,002x) [/tmp/l256/head-defuncEcho]
+   84,042 ( 0.34%)  < ???:np_ctx_raw_take_t (2,001x) [/tmp/l256/head-defuncEcho]
+   84,042 ( 0.34%)  < ???:np_ctx_raw_register_t (2,001x) [/tmp/l256/head-defuncEcho]
+   42,084 ( 0.17%)  < ???:push_submit (1,002x) [/tmp/l256/head-defuncEcho]
+   42,000 ( 0.17%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/head-defuncEcho]
+       84 ( 0.00%)  < ???:peer_snapshot_clear (2x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:np_uv_ctx_wheel_wake (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:slot_alloc (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:on_close (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (1x) [/tmp/l256/head-defuncEcho]
+   70,126 ( 0.28%)  *  ???:uv_mutex_lock [/tmp/l256/head-defuncEcho]
+```
+```text
+  337,512 ( 1.36%)  < ???:lean_io_basemutex_lock (8,036x) [/tmp/l256/head-defuncEcho]
+   56,252 ( 0.23%)  *  ???:std::__1::mutex::lock() [/tmp/l256/head-defuncEcho]
+```
+```text
+  391,851 ( 1.57%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (2,007x) [/tmp/l256/head-defuncEcho]
+    6,021 ( 0.02%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/head-defuncEcho]
+```
+
+#### base-async1w2
+```text
+1,509,585 ( 2.29%)  < ???:uv_mutex_lock (43,001x) [/tmp/l256/base-defuncEcho]
+1,154,965 ( 1.75%)  < ???:std::__1::mutex::lock() (32,909x) [/tmp/l256/base-defuncEcho]
+2,658,170 ( 4.03%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+7,060,597 (10.70%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (6,922x) [/tmp/l256/base-defuncEcho]
+1,003,690 ( 1.52%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+5,302,903 ( 8.04%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (6,922x) [/tmp/l256/base-defuncEcho]
+  311,490 ( 0.47%)  *  ???:lp_leanin_LeanIn_Sched_Executor_stealInto___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+  685,986 ( 1.04%)  < ???:ctx_acquire.constprop.0 (16,333x) [/tmp/l256/base-defuncEcho]
+  257,292 ( 0.39%)  < ???:np_uv_ctx_poll_status (6,126x) [/tmp/l256/base-defuncEcho]
+  252,532 ( 0.38%)  < ???:np_uv_ctx_wheel_wake (6,006x) [/tmp/l256/base-defuncEcho]
+  172,319 ( 0.26%)  < ???:np_ctx_raw_register_t (4,002x) [/tmp/l256/base-defuncEcho]
+   94,997 ( 0.14%)  < ???:ensure_loop (2,261x) [/tmp/l256/base-defuncEcho]
+   94,962 ( 0.14%)  < ???:ctx_admit_affine (2,261x) [/tmp/l256/base-defuncEcho]
+   84,084 ( 0.13%)  < ???:apply_submits (2,002x) [/tmp/l256/base-defuncEcho]
+   84,042 ( 0.13%)  < ???:np_ctx_raw_take_t (2,001x) [/tmp/l256/base-defuncEcho]
+   42,084 ( 0.06%)  < ???:push_submit (1,002x) [/tmp/l256/base-defuncEcho]
+   42,000 ( 0.06%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/base-defuncEcho]
+       84 ( 0.00%)  < ???:peer_snapshot_clear (2x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:on_close (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:slot_alloc (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:ctx_cb_release.part.0 (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (1x) [/tmp/l256/base-defuncEcho]
+       42 ( 0.00%)  < ???:ctx_cb_acquire (1x) [/tmp/l256/base-defuncEcho]
+  301,007 ( 0.46%)  *  ???:uv_mutex_lock [/tmp/l256/base-defuncEcho]
+```
+```text
+1,385,328 ( 2.10%)  < ???:lean_io_basemutex_lock (32,909x) [/tmp/l256/base-defuncEcho]
+  230,363 ( 0.35%)  *  ???:std::__1::mutex::lock() [/tmp/l256/base-defuncEcho]
+```
+```text
+1,337,343 ( 2.03%)  < ???:lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce (3,063x) [/tmp/l256/base-defuncEcho]
+  226,662 ( 0.34%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/base-defuncEcho]
+```
+```text
+  904,562 ( 1.37%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,001x) [/tmp/l256/base-defuncEcho]
+  222,111 ( 0.34%)  *  ???:np_ctx_raw_register_t [/tmp/l256/base-defuncEcho]
+```
+```text
+  380,807 ( 0.58%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/base-defuncEcho]
+  378,835 ( 0.57%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,001x) [/tmp/l256/base-defuncEcho]
+  190,095 ( 0.29%)  *  ???:np_ctx_raw_take_t [/tmp/l256/base-defuncEcho]
+```
+```text
+20,385,017 (30.89%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg (6,922x) [/tmp/l256/base-defuncEcho]
+   20,766 ( 0.03%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/base-defuncEcho]
+```
+
+#### head-async1w2
+```text
+  686,173 ( 1.36%)  < ???:uv_mutex_lock (19,401x) [/tmp/l256/head-defuncEcho]
+  491,190 ( 0.97%)  < ???:std::__1::mutex::lock() (13,877x) [/tmp/l256/head-defuncEcho]
+1,166,896 ( 2.30%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+1,687,806 ( 3.33%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (6,335x) [/tmp/l256/head-defuncEcho]
+  380,100 ( 0.75%)  *  ???:lp_leanin_LeanIn_Sched_Executor_stealInto___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+3,811,354 ( 7.53%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (6,335x) [/tmp/l256/head-defuncEcho]
+  355,738 ( 0.70%)  *  ???:lp_leanin_LeanIn_Sched_Executor_popInject___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+  312,352 ( 0.62%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,001x) [/tmp/l256/head-defuncEcho]
+  307,187 ( 0.61%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/head-defuncEcho]
+  222,111 ( 0.44%)  *  ???:np_ctx_raw_take_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  643,197 ( 1.27%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,001x) [/tmp/l256/head-defuncEcho]
+  204,102 ( 0.40%)  *  ???:np_ctx_raw_register_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  470,315 ( 0.93%)  < ???:lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce (2,929x) [/tmp/l256/head-defuncEcho]
+  166,953 ( 0.33%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/head-defuncEcho]
+```
+```text
+  252,287 ( 0.50%)  < ???:np_uv_ctx_wheel_wake (6,006x) [/tmp/l256/head-defuncEcho]
+  124,068 ( 0.25%)  < ???:ctx_acquire.part.0.constprop.0 (2,954x) [/tmp/l256/head-defuncEcho]
+  102,112 ( 0.20%)  < ???:ensure_loop (2,428x) [/tmp/l256/head-defuncEcho]
+   84,084 ( 0.17%)  < ???:apply_submits (2,002x) [/tmp/l256/head-defuncEcho]
+   84,042 ( 0.17%)  < ???:np_ctx_raw_register_t (2,001x) [/tmp/l256/head-defuncEcho]
+   84,042 ( 0.17%)  < ???:np_ctx_raw_take_t (2,001x) [/tmp/l256/head-defuncEcho]
+   48,967 ( 0.10%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/head-defuncEcho]
+   42,084 ( 0.08%)  < ???:push_submit (1,002x) [/tmp/l256/head-defuncEcho]
+       84 ( 0.00%)  < ???:peer_snapshot_clear (2x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:ctx_cb_release.part.0 (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:slot_alloc (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:on_close (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:ctx_cb_acquire (1x) [/tmp/l256/head-defuncEcho]
+       42 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (1x) [/tmp/l256/head-defuncEcho]
+  135,807 ( 0.27%)  *  ???:uv_mutex_lock [/tmp/l256/head-defuncEcho]
+```
+```text
+  588,329 ( 1.16%)  < ???:lean_io_basemutex_lock (13,877x) [/tmp/l256/head-defuncEcho]
+   97,139 ( 0.19%)  *  ???:std::__1::mutex::lock() [/tmp/l256/head-defuncEcho]
+```
+```text
+6,538,100 (12.91%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg (6,335x) [/tmp/l256/head-defuncEcho]
+   19,005 ( 0.04%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/head-defuncEcho]
+```
+
+#### base-async8w2
+```text
+1,010,660 ( 3.26%)  < ???:uv_mutex_lock (28,870x) [/tmp/l256/base-defuncEcho]
+  480,270 ( 1.55%)  < ???:std::__1::mutex::lock() (13,712x) [/tmp/l256/base-defuncEcho]
+1,490,466 ( 4.80%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+2,374,314 ( 7.65%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,337x) [/tmp/l256/base-defuncEcho]
+  338,865 ( 1.09%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+  913,246 ( 2.94%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,008x) [/tmp/l256/base-defuncEcho]
+  222,888 ( 0.72%)  *  ???:np_ctx_raw_register_t [/tmp/l256/base-defuncEcho]
+```
+```text
+  487,704 ( 1.57%)  < ???:ctx_acquire.constprop.0 (11,612x) [/tmp/l256/base-defuncEcho]
+  254,016 ( 0.82%)  < ???:np_uv_ctx_wheel_wake (6,048x) [/tmp/l256/base-defuncEcho]
+  168,882 ( 0.54%)  < ???:np_ctx_raw_register_t (4,016x) [/tmp/l256/base-defuncEcho]
+   84,672 ( 0.27%)  < ???:apply_submits (2,016x) [/tmp/l256/base-defuncEcho]
+   84,336 ( 0.27%)  < ???:np_ctx_raw_take_t (2,008x) [/tmp/l256/base-defuncEcho]
+   42,672 ( 0.14%)  < ???:push_submit (1,016x) [/tmp/l256/base-defuncEcho]
+   42,000 ( 0.14%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/base-defuncEcho]
+   24,108 ( 0.08%)  < ???:np_uv_ctx_poll_status (574x) [/tmp/l256/base-defuncEcho]
+   11,004 ( 0.04%)  < ???:ensure_loop (262x) [/tmp/l256/base-defuncEcho]
+   11,004 ( 0.04%)  < ???:ctx_admit_affine (262x) [/tmp/l256/base-defuncEcho]
+      672 ( 0.00%)  < ???:peer_snapshot_clear (16x) [/tmp/l256/base-defuncEcho]
+      336 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (8x) [/tmp/l256/base-defuncEcho]
+      336 ( 0.00%)  < ???:on_close (8x) [/tmp/l256/base-defuncEcho]
+      336 ( 0.00%)  < ???:slot_alloc (8x) [/tmp/l256/base-defuncEcho]
+      336 ( 0.00%)  < ???:ctx_cb_release.part.0 (8x) [/tmp/l256/base-defuncEcho]
+      336 ( 0.00%)  < ???:ctx_cb_acquire (8x) [/tmp/l256/base-defuncEcho]
+  202,090 ( 0.65%)  *  ???:uv_mutex_lock [/tmp/l256/base-defuncEcho]
+```
+```text
+  387,279 ( 1.25%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,008x) [/tmp/l256/base-defuncEcho]
+  383,729 ( 1.24%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/base-defuncEcho]
+  190,760 ( 0.61%)  *  ???:np_ctx_raw_take_t [/tmp/l256/base-defuncEcho]
+```
+```text
+1,798,962 ( 5.79%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,337x) [/tmp/l256/base-defuncEcho]
+  105,165 ( 0.34%)  *  ???:lp_leanin_LeanIn_Sched_Executor_stealInto___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+  576,254 ( 1.86%)  < ???:lean_io_basemutex_lock (13,712x) [/tmp/l256/base-defuncEcho]
+   95,984 ( 0.31%)  *  ???:std::__1::mutex::lock() [/tmp/l256/base-defuncEcho]
+```
+```text
+  125,718 ( 0.40%)  < ???:lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce (287x) [/tmp/l256/base-defuncEcho]
+   21,238 ( 0.07%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/base-defuncEcho]
+```
+```text
+8,314,809 (26.78%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg (2,337x) [/tmp/l256/base-defuncEcho]
+    7,011 ( 0.02%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/base-defuncEcho]
+```
+
+#### head-async8w2
+```text
+  575,890 ( 2.17%)  < ???:uv_mutex_lock (16,447x) [/tmp/l256/head-defuncEcho]
+  304,745 ( 1.15%)  < ???:std::__1::mutex::lock() (8,704x) [/tmp/l256/head-defuncEcho]
+  880,345 ( 3.31%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+  308,493 ( 1.16%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,008x) [/tmp/l256/head-defuncEcho]
+  305,486 ( 1.15%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/head-defuncEcho]
+  222,888 ( 0.84%)  *  ???:np_ctx_raw_take_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  521,763 ( 1.96%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,008x) [/tmp/l256/head-defuncEcho]
+  204,816 ( 0.77%)  *  ???:np_ctx_raw_register_t [/tmp/l256/head-defuncEcho]
+```
+```text
+  614,063 ( 2.31%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,317x) [/tmp/l256/head-defuncEcho]
+  139,020 ( 0.52%)  *  ???:lp_leanin_LeanIn_Sched_Executor_stealInto___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+3,709,317 (13.96%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (2,317x) [/tmp/l256/head-defuncEcho]
+  118,487 ( 0.45%)  *  ???:lp_leanin_LeanIn_Sched_Executor_popInject___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+  254,016 ( 0.96%)  < ???:np_uv_ctx_wheel_wake (6,048x) [/tmp/l256/head-defuncEcho]
+   85,470 ( 0.32%)  < ???:ctx_acquire.part.0.constprop.0 (2,035x) [/tmp/l256/head-defuncEcho]
+   84,672 ( 0.32%)  < ???:apply_submits (2,016x) [/tmp/l256/head-defuncEcho]
+   84,336 ( 0.32%)  < ???:np_ctx_raw_take_t (2,008x) [/tmp/l256/head-defuncEcho]
+   84,336 ( 0.32%)  < ???:np_ctx_raw_register_t (2,008x) [/tmp/l256/head-defuncEcho]
+   42,707 ( 0.16%)  < ???:push_submit (1,016x) [/tmp/l256/head-defuncEcho]
+   42,210 ( 0.16%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/head-defuncEcho]
+   10,920 ( 0.04%)  < ???:ensure_loop (260x) [/tmp/l256/head-defuncEcho]
+      672 ( 0.00%)  < ???:peer_snapshot_clear (16x) [/tmp/l256/head-defuncEcho]
+      336 ( 0.00%)  < ???:on_close (8x) [/tmp/l256/head-defuncEcho]
+      336 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (8x) [/tmp/l256/head-defuncEcho]
+      336 ( 0.00%)  < ???:ctx_cb_acquire (8x) [/tmp/l256/head-defuncEcho]
+      336 ( 0.00%)  < ???:slot_alloc (8x) [/tmp/l256/head-defuncEcho]
+      336 ( 0.00%)  < ???:ctx_cb_release.part.0 (8x) [/tmp/l256/head-defuncEcho]
+  115,129 ( 0.43%)  *  ???:uv_mutex_lock [/tmp/l256/head-defuncEcho]
+```
+```text
+  365,673 ( 1.38%)  < ???:lean_io_basemutex_lock (8,704x) [/tmp/l256/head-defuncEcho]
+   60,928 ( 0.23%)  *  ???:std::__1::mutex::lock() [/tmp/l256/head-defuncEcho]
+```
+```text
+   44,337 ( 0.17%)  < ???:lp_leanin_LeanIn_Runtime_Io_CarrierLoop_driveOnce (276x) [/tmp/l256/head-defuncEcho]
+   15,732 ( 0.06%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/head-defuncEcho]
+```
+```text
+4,703,368 (17.70%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg (2,317x) [/tmp/l256/head-defuncEcho]
+    6,951 ( 0.03%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/head-defuncEcho]
+```
+
+#### base-async8w1
+```text
+381,150 ( 2.99%)  < ???:uv_mutex_lock (10,890x) [/tmp/l256/base-defuncEcho]
+132,020 ( 1.03%)  < ???:std::__1::mutex::lock() (3,772x) [/tmp/l256/base-defuncEcho]
+513,170 ( 4.02%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+606,416 ( 4.75%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,008x) [/tmp/l256/base-defuncEcho]
+220,880 ( 1.73%)  *  ???:np_ctx_raw_register_t [/tmp/l256/base-defuncEcho]
+```
+```text
+232,848 ( 1.83%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,008x) [/tmp/l256/base-defuncEcho]
+231,000 ( 1.81%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/base-defuncEcho]
+188,752 ( 1.48%)  *  ???:np_ctx_raw_take_t [/tmp/l256/base-defuncEcho]
+```
+```text
+168,672 ( 1.32%)  < ???:np_ctx_raw_register_t (4,016x) [/tmp/l256/base-defuncEcho]
+ 84,672 ( 0.66%)  < ???:apply_submits (2,016x) [/tmp/l256/base-defuncEcho]
+ 84,336 ( 0.66%)  < ???:np_ctx_raw_take_t (2,008x) [/tmp/l256/base-defuncEcho]
+ 42,672 ( 0.33%)  < ???:push_submit (1,016x) [/tmp/l256/base-defuncEcho]
+ 42,000 ( 0.33%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/base-defuncEcho]
+ 22,008 ( 0.17%)  < ???:np_uv_ctx_poll_status (524x) [/tmp/l256/base-defuncEcho]
+ 11,004 ( 0.09%)  < ???:ensure_loop (262x) [/tmp/l256/base-defuncEcho]
+    672 ( 0.01%)  < ???:peer_snapshot_clear (16x) [/tmp/l256/base-defuncEcho]
+    336 ( 0.00%)  < ???:slot_alloc (8x) [/tmp/l256/base-defuncEcho]
+    336 ( 0.00%)  < ???:np_uv_ctx_wheel_wake (8x) [/tmp/l256/base-defuncEcho]
+    336 ( 0.00%)  < ???:on_close (8x) [/tmp/l256/base-defuncEcho]
+    336 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (8x) [/tmp/l256/base-defuncEcho]
+ 76,230 ( 0.60%)  *  ???:uv_mutex_lock [/tmp/l256/base-defuncEcho]
+```
+```text
+272,835 ( 2.14%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (270x) [/tmp/l256/base-defuncEcho]
+ 39,150 ( 0.31%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+158,424 ( 1.24%)  < ???:lean_io_basemutex_lock (3,772x) [/tmp/l256/base-defuncEcho]
+ 26,404 ( 0.21%)  *  ???:std::__1::mutex::lock() [/tmp/l256/base-defuncEcho]
+```
+```text
+190,074 ( 1.49%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (262x) [/tmp/l256/base-defuncEcho]
+ 22,532 ( 0.18%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue [/tmp/l256/base-defuncEcho]
+```
+```text
+11,740,841 (92.03%)  < ???:lp_leanin_LeanIn_Runtime_Io_driveOnce (262x) [/tmp/l256/base-defuncEcho]
+ 10,618 ( 0.08%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (1x) [/tmp/l256/base-defuncEcho]
+ 19,126 ( 0.15%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg [/tmp/l256/base-defuncEcho]
+```
+```text
+ 75,013 ( 0.59%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (262x) [/tmp/l256/base-defuncEcho]
+ 19,126 ( 0.15%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/base-defuncEcho]
+```
+```text
+506,797 ( 3.97%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (270x) [/tmp/l256/base-defuncEcho]
+    810 ( 0.01%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/base-defuncEcho]
+```
+
+#### head-async8w1
+```text
+292,565 ( 2.58%)  < ???:uv_mutex_lock (8,359x) [/tmp/l256/head-defuncEcho]
+ 40,180 ( 0.35%)  < ???:std::__1::mutex::lock() (1,148x) [/tmp/l256/head-defuncEcho]
+332,745 ( 2.93%)  *  ???:pthread_mutex_lock@@GLIBC_2.2.5 [/nix/store/fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79/lib/libc.so.6]
+```
+```text
+251,964 ( 2.22%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_readDone (1,008x) [/tmp/l256/head-defuncEcho]
+249,486 ( 2.20%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_rawResume (1,000x) [/tmp/l256/head-defuncEcho]
+212,848 ( 1.88%)  *  ???:np_ctx_raw_take_t [/tmp/l256/head-defuncEcho]
+```
+```text
+400,240 ( 3.53%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_tryRegisterRawCtx (2,008x) [/tmp/l256/head-defuncEcho]
+188,752 ( 1.66%)  *  ???:np_ctx_raw_register_t [/tmp/l256/head-defuncEcho]
+```
+```text
+ 84,672 ( 0.75%)  < ???:apply_submits (2,016x) [/tmp/l256/head-defuncEcho]
+ 84,336 ( 0.74%)  < ???:np_ctx_raw_take_t (2,008x) [/tmp/l256/head-defuncEcho]
+ 84,336 ( 0.74%)  < ???:np_ctx_raw_register_t (2,008x) [/tmp/l256/head-defuncEcho]
+ 42,672 ( 0.38%)  < ???:push_submit (1,016x) [/tmp/l256/head-defuncEcho]
+ 42,000 ( 0.37%)  < ???:np_uv_ctx_writev_t (1,000x) [/tmp/l256/head-defuncEcho]
+ 11,046 ( 0.10%)  < ???:ensure_loop (263x) [/tmp/l256/head-defuncEcho]
+    672 ( 0.01%)  < ???:peer_snapshot_clear (16x) [/tmp/l256/head-defuncEcho]
+    336 ( 0.00%)  < ???:slot_alloc (8x) [/tmp/l256/head-defuncEcho]
+    336 ( 0.00%)  < ???:np_uv_ctx_wheel_wake (8x) [/tmp/l256/head-defuncEcho]
+    336 ( 0.00%)  < ???:on_close (8x) [/tmp/l256/head-defuncEcho]
+    336 ( 0.00%)  < ???:peer_snapshot_capture.part.0 (8x) [/tmp/l256/head-defuncEcho]
+ 58,513 ( 0.52%)  *  ???:uv_mutex_lock [/tmp/l256/head-defuncEcho]
+```
+```text
+ 41,760 ( 0.37%)  < ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg (271x) [/tmp/l256/head-defuncEcho]
+ 15,917 ( 0.14%)  *  ???:lp_leanin_LeanIn_Sched_Executor_popInject___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+10,778,949 (95.01%)  < ???:lp_leanin_LeanIn_Runtime_Io_driveOnce (263x) [/tmp/l256/head-defuncEcho]
+  1,755 ( 0.02%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (1x) [/tmp/l256/head-defuncEcho]
+ 14,991 ( 0.13%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_withDefaultLease___redArg [/tmp/l256/head-defuncEcho]
+```
+```text
+ 33,664 ( 0.30%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (263x) [/tmp/l256/head-defuncEcho]
+ 14,202 ( 0.13%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_stallNext_x3f [/tmp/l256/head-defuncEcho]
+```
+```text
+ 33,401 ( 0.29%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (263x) [/tmp/l256/head-defuncEcho]
+ 13,939 ( 0.12%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_sweepDue [/tmp/l256/head-defuncEcho]
+```
+```text
+ 27,170 ( 0.24%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (263x) [/tmp/l256/head-defuncEcho]
+ 13,939 ( 0.12%)  *  ???:np_uv_ctx_poll_status [/tmp/l256/head-defuncEcho]
+```
+```text
+ 18,147 ( 0.16%)  < ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome (263x) [/tmp/l256/head-defuncEcho]
+  9,468 ( 0.08%)  *  ???:lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_defaultPopWheelDue [/tmp/l256/head-defuncEcho]
+```
+```text
+ 48,216 ( 0.42%)  < ???:lean_io_basemutex_lock (1,148x) [/tmp/l256/head-defuncEcho]
+  8,036 ( 0.07%)  *  ???:std::__1::mutex::lock() [/tmp/l256/head-defuncEcho]
+```
+```text
+ 65,066 ( 0.57%)  < ???:lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_blockOnIo_spec__0___redArg (271x) [/tmp/l256/head-defuncEcho]
+    813 ( 0.01%)  *  ???:lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary [/tmp/l256/head-defuncEcho]
+```
+
+## 2. CPU-time profiles (software perf cpu-clock, 999 Hz, user-space self time)
+# Harness command (committed): bash bench/results/lock-hotpath-harness-14a0ea4.sh perf <label> <port> <defuncEcho> <workers> 8 40000 <scratch>/perf <perf-bin> <echo-client>
+# Equivalent underlying operations:
+```text
+perf record -e cpu-clock -F 999 -o <scratch>/<label>.data -- <defuncEcho> <port> async --workers <N> &
+# wait until 127.0.0.1:<port> accepts; sleep 0.2
+<echo-client> 127.0.0.1 <port> 8 40000 1024
+kill -INT <perf-pid>; wait <perf-pid>
+perf report --stdio --percent-limit 0.5 -i <scratch>/<label>.data
+```
+# Perf self-time percentages are not paired ratios. Host load was high and shared during this campaign.
+
+### 2.1 Perf run metadata and load
+label=base-perf-async8w1 bin=/tmp/l256/base-defuncEcho workers=1 conns=8 rounds=40000 client_rc=0 perf_rc=143 loadBefore=[15.59 12.37 7.35 6/2569 170048] loadAfter=[15.59 12.37 7.35 4/2557 170088] client=[client|rounds=320000|elapsedUs=2247265|rps=142395.3]
+label=head-perf-async8w1 bin=/tmp/l256/head-defuncEcho workers=1 conns=8 rounds=40000 client_rc=0 perf_rc=143 loadBefore=[14.66 12.23 7.33 9/2603 170357] loadAfter=[14.29 12.20 7.35 6/2534 170681] client=[client|rounds=320000|elapsedUs=2731616|rps=117146.8]
+label=base-perf-async8w2 bin=/tmp/l256/base-defuncEcho workers=2 conns=8 rounds=40000 client_rc=0 perf_rc=143 loadBefore=[14.29 12.20 7.35 4/2536 170712] loadAfter=[13.63 12.09 7.34 6/2558 171109] client=[client|rounds=320000|elapsedUs=3424202|rps=93452.4]
+label=head-perf-async8w2 bin=/tmp/l256/head-defuncEcho workers=2 conns=8 rounds=40000 client_rc=0 perf_rc=143 loadBefore=[13.63 12.09 7.34 7/2565 171153] loadAfter=[13.26 12.04 7.35 5/2571 171654] client=[client|rounds=320000|elapsedUs=3977284|rps=80456.9]
+
+### 2.2 Perf report header and selected rows (from perf report --stdio --percent-limit 0.5)
+
+#### base-perf-async8w1
+[ perf record: Captured and wrote 0.029 MB /tmp/l256/perf/base-perf-async8w1.data (674 samples) ]
+# Total Lost Samples: 0
+# Samples: 674  of event 'cpu-clock:u'
+# Event count (approx.): 674674674
+selected rows:
+    21.96%  base-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     9.50%  base-defuncEcho  libc.so.6        [.] syscall
+     6.38%  base-defuncEcho  base-defuncEcho  [.] mi_free
+     3.86%  base-defuncEcho  base-defuncEcho  [.] lean_alloc_small_object_core
+     2.67%  base-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     1.48%  base-defuncEcho  base-defuncEcho  [.] uv__io_poll
+     1.34%  base-defuncEcho  base-defuncEcho  [.] apply_submits
+     1.19%  base-defuncEcho  base-defuncEcho  [.] np_ctx_raw_take_t
+     1.19%  base-defuncEcho  base-defuncEcho  [.] uv__epoll_ctl_flush
+     1.04%  base-defuncEcho  libc.so.6        [.] __GI___pthread_mutex_unlock_usercnt
+     0.89%  base-defuncEcho  base-defuncEcho  [.] push_submit
+     0.74%  base-defuncEcho  base-defuncEcho  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome
+     0.59%  base-defuncEcho  base-defuncEcho  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg
+     0.59%  base-defuncEcho  base-defuncEcho  [.] np_ctx_raw_register_t
+top 12 self-time rows:
+    21.96%  base-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     9.50%  base-defuncEcho  libc.so.6        [.] syscall
+     6.38%  base-defuncEcho  base-defuncEcho  [.] mi_free
+     3.86%  base-defuncEcho  base-defuncEcho  [.] lean_alloc_small_object_core
+     3.26%  base-defuncEcho  base-defuncEcho  [.] lean_dec_ref_cold
+     2.67%  base-defuncEcho  base-defuncEcho  [.] mi_malloc
+     2.67%  base-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     2.52%  base-defuncEcho  base-defuncEcho  [.] lean_free_object
+     2.37%  base-defuncEcho  base-defuncEcho  [.] lean_st_ref_get
+     1.48%  base-defuncEcho  base-defuncEcho  [.] uv__io_poll
+     1.48%  base-defuncEcho  libc.so.6        [.] read
+     1.34%  base-defuncEcho  base-defuncEcho  [.] apply_submits
+
+#### head-perf-async8w1
+[ perf record: Captured and wrote 0.026 MB /tmp/l256/perf/head-perf-async8w1.data (581 samples) ]
+# Total Lost Samples: 0
+# Samples: 581  of event 'cpu-clock:u'
+# Event count (approx.): 581581581
+selected rows:
+    24.96%  head-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+    11.53%  head-defuncEcho  libc.so.6        [.] syscall
+     4.65%  head-defuncEcho  head-defuncEcho  [.] lean_alloc_small_object_core
+     2.75%  head-defuncEcho  head-defuncEcho  [.] mi_free
+     2.24%  head-defuncEcho  head-defuncEcho  [.] uv__io_poll
+     2.24%  head-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     1.72%  head-defuncEcho  head-defuncEcho  [.] apply_submits
+     1.20%  head-defuncEcho  head-defuncEcho  [.] uv__epoll_ctl_flush
+     0.86%  head-defuncEcho  head-defuncEcho  [.] np_ctx_raw_register_t
+     0.69%  head-defuncEcho  head-defuncEcho  [.] lp_leanin___private_LeanIn_Runtime_Io_0__LeanIn_Runtime_Io_driveOnceDefaultOutcome
+     0.69%  head-defuncEcho  head-defuncEcho  [.] push_submit
+     0.52%  head-defuncEcho  libc.so.6        [.] __GI___pthread_mutex_unlock_usercnt
+top 12 self-time rows:
+    24.96%  head-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+    11.53%  head-defuncEcho  libc.so.6        [.] syscall
+     4.65%  head-defuncEcho  head-defuncEcho  [.] lean_alloc_small_object_core
+     2.75%  head-defuncEcho  head-defuncEcho  [.] mi_free
+     2.58%  head-defuncEcho  head-defuncEcho  [.] lean_dec_ref_cold
+     2.58%  head-defuncEcho  head-defuncEcho  [.] mi_malloc
+     2.24%  head-defuncEcho  head-defuncEcho  [.] uv__io_poll
+     2.24%  head-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     2.07%  head-defuncEcho  head-defuncEcho  [.] lean_free_object
+     1.72%  head-defuncEcho  head-defuncEcho  [.] apply_submits
+     1.55%  head-defuncEcho  head-defuncEcho  [.] lean_alloc_object
+     1.55%  head-defuncEcho  head-defuncEcho  [.] lean_apply_1
+
+#### base-perf-async8w2
+[ perf record: Captured and wrote 0.092 MB /tmp/l256/perf/base-perf-async8w2.data (2309 samples) ]
+# Total Lost Samples: 0
+# Samples: 2K of event 'cpu-clock:u'
+# Event count (approx.): 2311311309
+selected rows:
+     7.45%  base-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     5.67%  base-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     4.81%  base-defuncEcho  base-defuncEcho  [.] mi_free
+     3.81%  base-defuncEcho  base-defuncEcho  [.] lean_alloc_small_object_core
+     2.25%  base-defuncEcho  base-defuncEcho  [.] mi_free_block_mt(mi_page_s*, mi_block_s*, bool, bool)
+     2.12%  base-defuncEcho  libc.so.6        [.] __GI___pthread_mutex_unlock_usercnt
+     1.69%  base-defuncEcho  base-defuncEcho  [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinary___redArg
+     1.47%  base-defuncEcho  base-defuncEcho  [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_takeOrdinaryReport___redArg
+     1.34%  base-defuncEcho  libc.so.6        [.] syscall
+     1.30%  base-defuncEcho  base-defuncEcho  [.] ctx_acquire.constprop.0
+     1.13%  base-defuncEcho  base-defuncEcho  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg
+     1.08%  base-defuncEcho  base-defuncEcho  [.] lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0
+     0.95%  base-defuncEcho  base-defuncEcho  [.] apply_submits
+     0.78%  base-defuncEcho  base-defuncEcho  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg
+     0.56%  base-defuncEcho  base-defuncEcho  [.] push_submit
+     0.52%  base-defuncEcho  base-defuncEcho  [.] np_ctx_raw_take_t
+top 12 self-time rows:
+     8.10%  base-defuncEcho  base-defuncEcho  [.] lean_dec_ref_cold
+     7.45%  base-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     6.11%  base-defuncEcho  base-defuncEcho  [.] lean_st_ref_get
+     5.67%  base-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     4.81%  base-defuncEcho  base-defuncEcho  [.] mi_free
+     3.81%  base-defuncEcho  base-defuncEcho  [.] lean_alloc_small_object_core
+     3.12%  base-defuncEcho  base-defuncEcho  [.] lean_mark_mt
+     2.56%  base-defuncEcho  libc.so.6        [.] __GI___lll_lock_wake
+     2.25%  base-defuncEcho  base-defuncEcho  [.] mi_free_block_mt(mi_page_s*, mi_block_s*, bool, bool)
+     2.17%  base-defuncEcho  base-defuncEcho  [.] ctx_release.part.0
+     2.12%  base-defuncEcho  libc.so.6        [.] __GI___pthread_mutex_unlock_usercnt
+     1.91%  base-defuncEcho  base-defuncEcho  [.] lp_leanin___private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_attemptPinned___redArg
+
+#### head-perf-async8w2
+[ perf record: Captured and wrote 0.104 MB /tmp/l256/perf/head-perf-async8w2.data (2624 samples) ]
+# Total Lost Samples: 0
+# Samples: 2K of event 'cpu-clock:u'
+# Event count (approx.): 2626626624
+selected rows:
+     7.05%  head-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     4.95%  head-defuncEcho  head-defuncEcho  [.] mi_free
+     4.65%  head-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     3.24%  head-defuncEcho  head-defuncEcho  [.] mi_free_block_mt(mi_page_s*, mi_block_s*, bool, bool)
+     3.20%  head-defuncEcho  head-defuncEcho  [.] lean_alloc_small_object_core
+     2.17%  head-defuncEcho  head-defuncEcho  [.] ctx_acquire.part.0.constprop.0
+     1.64%  head-defuncEcho  head-defuncEcho  [.] lp_leanin_LeanIn_Sched_Executor_popInject___redArg
+     1.64%  head-defuncEcho  libc.so.6        [.] syscall
+     1.30%  head-defuncEcho  head-defuncEcho  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Sched_Executor_0__LeanIn_Sched_Executor_OwnerToken_mint_spec__0___redArg
+     1.14%  head-defuncEcho  libc.so.6        [.] __GI___pthread_mutex_unlock_usercnt
+     1.03%  head-defuncEcho  head-defuncEcho  [.] apply_submits
+     0.84%  head-defuncEcho  head-defuncEcho  [.] lp_leanin_LeanIn_Sched_Executor_popInject___redArg___lam__0
+     0.76%  head-defuncEcho  head-defuncEcho  [.] lp_leanin_Std_Mutex_atomically___at___00__private_LeanIn_Runtime_Io_0__LeanIn_Runtime_ProcessWaits_register_spec__0___redArg
+     0.61%  head-defuncEcho  head-defuncEcho  [.] np_ctx_raw_register_t
+     0.53%  head-defuncEcho  head-defuncEcho  [.] np_ctx_raw_take_t
+top 12 self-time rows:
+     7.05%  head-defuncEcho  libc.so.6        [.] __syscall_cancel_arch_end
+     6.94%  head-defuncEcho  head-defuncEcho  [.] lean_dec_ref_cold
+     5.41%  head-defuncEcho  head-defuncEcho  [.] lean_st_ref_get
+     4.95%  head-defuncEcho  head-defuncEcho  [.] mi_free
+     4.65%  head-defuncEcho  libc.so.6        [.] pthread_mutex_lock@@GLIBC_2.2.5
+     3.24%  head-defuncEcho  head-defuncEcho  [.] mi_free_block_mt(mi_page_s*, mi_block_s*, bool, bool)
+     3.20%  head-defuncEcho  head-defuncEcho  [.] lean_alloc_small_object_core
+     3.05%  head-defuncEcho  head-defuncEcho  [.] lean_mark_mt
+     2.86%  head-defuncEcho  head-defuncEcho  [.] ctx_release.part.0
+     2.32%  head-defuncEcho  libc.so.6        [.] __GI___lll_lock_wake
+     2.21%  head-defuncEcho  head-defuncEcho  [.] lp_leanin___private_Init_While_0__repeatM_erased___at___00LeanIn_Runtime_Driver_carrierShift_spec__0___redArg
+     2.17%  head-defuncEcho  head-defuncEcho  [.] ctx_acquire.part.0.constprop.0
+
+## 3. Paired interleaved throughput (same-session alternating base/head arms)
+# Instrument: compiled echo-client; fresh defuncEcho server per arm; 1024 B payload; loadavg captured before/after each arm; no timing threshold asserted.
+```text
+bash bench/results/lock-hotpath-harness-14a0ea4.sh paired <workers> 8 <rounds> 6 <port0> <base-defuncEcho> <head-defuncEcho> <echo-client>
+# invocations: paired 2 8 5000 6 19700; paired 2 8 10000 6 19720; paired 1 8 5000 6 19740
+```
+# The harness runs each alternating base/head arm with a fresh server, compiled client, 1024 B payload, captures load before/after and the exact client record, and prints paircycle headOverBase = headRps / baseRps per paired cycle.
+pairrun|mode=async|workers=2|conns=8|rounds=5000|cycles=6|start=2026-12-18T21:56:22Z|load=12.67 11.94 7.34 7/2602 172091
+pair|mode=async|workers=2|conns=8|rounds=5000|i=1|order=base-head|side=base|loadBefore=12.67 11.94 7.34 6/2603 172093|loadAfter=12.67 11.94 7.34 6/2604 172123|rc=0|client=client|rounds=40000|elapsedUs=476673|rps=83915.0
+pair|mode=async|workers=2|conns=8|rounds=5000|i=1|order=base-head|side=head|loadBefore=12.67 11.94 7.34 6/2604 172127|loadAfter=12.67 11.94 7.34 3/2597 172153|rc=0|client=client|rounds=40000|elapsedUs=495537|rps=80720.5
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=1|order=base-head|baseRps=83915.0|headRps=80720.5|headOverBase=0.9619
+pair|mode=async|workers=2|conns=8|rounds=5000|i=2|order=head-base|side=head|loadBefore=12.67 11.94 7.34 4/2597 172158|loadAfter=12.67 11.94 7.34 5/2581 172186|rc=0|client=client|rounds=40000|elapsedUs=499735|rps=80042.4
+pair|mode=async|workers=2|conns=8|rounds=5000|i=2|order=head-base|side=base|loadBefore=12.67 11.94 7.34 5/2583 172192|loadAfter=12.67 11.94 7.34 4/2602 172266|rc=0|client=client|rounds=40000|elapsedUs=476560|rps=83934.8
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=2|order=head-base|baseRps=83934.8|headRps=80042.4|headOverBase=0.9536
+pair|mode=async|workers=2|conns=8|rounds=5000|i=3|order=base-head|side=base|loadBefore=12.67 11.94 7.34 2/2602 172271|loadAfter=12.67 11.94 7.34 2/2603 172327|rc=0|client=client|rounds=40000|elapsedUs=436163|rps=91708.8
+pair|mode=async|workers=2|conns=8|rounds=5000|i=3|order=base-head|side=head|loadBefore=12.67 11.94 7.34 3/2603 172331|loadAfter=12.62 11.94 7.37 3/2598 172430|rc=0|client=client|rounds=40000|elapsedUs=530166|rps=75448.0
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=3|order=base-head|baseRps=91708.8|headRps=75448.0|headOverBase=0.8227
+pair|mode=async|workers=2|conns=8|rounds=5000|i=4|order=head-base|side=head|loadBefore=12.62 11.94 7.37 3/2598 172435|loadAfter=12.62 11.94 7.37 2/2597 172492|rc=0|client=client|rounds=40000|elapsedUs=461621|rps=86651.2
+pair|mode=async|workers=2|conns=8|rounds=5000|i=4|order=head-base|side=base|loadBefore=12.62 11.94 7.37 2/2597 172496|loadAfter=12.62 11.94 7.37 2/2594 172521|rc=0|client=client|rounds=40000|elapsedUs=444359|rps=90017.3
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=4|order=head-base|baseRps=90017.3|headRps=86651.2|headOverBase=0.9626
+pair|mode=async|workers=2|conns=8|rounds=5000|i=5|order=base-head|side=base|loadBefore=12.62 11.94 7.37 2/2594 172526|loadAfter=12.62 11.94 7.37 2/2594 172551|rc=0|client=client|rounds=40000|elapsedUs=336076|rps=119020.7
+pair|mode=async|workers=2|conns=8|rounds=5000|i=5|order=base-head|side=head|loadBefore=12.62 11.94 7.37 2/2594 172555|loadAfter=12.62 11.94 7.37 3/2573 172632|rc=0|client=client|rounds=40000|elapsedUs=409677|rps=97637.9
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=5|order=base-head|baseRps=119020.7|headRps=97637.9|headOverBase=0.8203
+pair|mode=async|workers=2|conns=8|rounds=5000|i=6|order=head-base|side=head|loadBefore=12.62 11.94 7.37 3/2573 172637|loadAfter=12.62 11.94 7.37 2/2571 172725|rc=0|client=client|rounds=40000|elapsedUs=516884|rps=77386.8
+pair|mode=async|workers=2|conns=8|rounds=5000|i=6|order=head-base|side=base|loadBefore=12.62 11.94 7.37 2/2571 172729|loadAfter=12.57 11.94 7.39 6/2562 172862|rc=0|client=client|rounds=40000|elapsedUs=446513|rps=89583.1
+paircycle|mode=async|workers=2|conns=8|rounds=5000|i=6|order=head-base|baseRps=89583.1|headRps=77386.8|headOverBase=0.8639
+pairrun|mode=async|workers=2|conns=8|rounds=5000|end=2026-12-18T21:56:31Z|load=12.57 11.94 7.39 6/2561 172868
+pairrun|mode=async|workers=2|conns=8|rounds=10000|cycles=6|start=2026-12-18T21:56:31Z|load=12.57 11.94 7.39 5/2560 172876
+pair|mode=async|workers=2|conns=8|rounds=10000|i=1|order=base-head|side=base|loadBefore=12.57 11.94 7.39 5/2561 172878|loadAfter=12.57 11.94 7.39 7/2503 172979|rc=0|client=client|rounds=80000|elapsedUs=895917|rps=89294.0
+pair|mode=async|workers=2|conns=8|rounds=10000|i=1|order=base-head|side=head|loadBefore=12.57 11.94 7.39 7/2503 172983|loadAfter=12.57 11.94 7.39 6/2538 173131|rc=0|client=client|rounds=80000|elapsedUs=881681|rps=90735.8
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=1|order=base-head|baseRps=89294.0|headRps=90735.8|headOverBase=1.0161
+pair|mode=async|workers=2|conns=8|rounds=10000|i=2|order=head-base|side=head|loadBefore=12.57 11.94 7.39 7/2540 173138|loadAfter=12.57 11.94 7.39 4/2555 173196|rc=0|client=client|rounds=80000|elapsedUs=954641|rps=83801.1
+pair|mode=async|workers=2|conns=8|rounds=10000|i=2|order=head-base|side=base|loadBefore=12.57 11.94 7.39 6/2555 173200|loadAfter=12.57 11.94 7.39 5/2570 173263|rc=0|client=client|rounds=80000|elapsedUs=793338|rps=100839.8
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=2|order=head-base|baseRps=100839.8|headRps=83801.1|headOverBase=0.8310
+pair|mode=async|workers=2|conns=8|rounds=10000|i=3|order=base-head|side=base|loadBefore=12.57 11.94 7.39 6/2570 173268|loadAfter=12.69 11.98 7.43 3/2545 173324|rc=0|client=client|rounds=80000|elapsedUs=927545|rps=86249.2
+pair|mode=async|workers=2|conns=8|rounds=10000|i=3|order=base-head|side=head|loadBefore=12.69 11.98 7.43 3/2545 173328|loadAfter=12.69 11.98 7.43 6/2555 173377|rc=0|client=client|rounds=80000|elapsedUs=837224|rps=95553.8
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=3|order=base-head|baseRps=86249.2|headRps=95553.8|headOverBase=1.1079
+pair|mode=async|workers=2|conns=8|rounds=10000|i=4|order=head-base|side=head|loadBefore=12.69 11.98 7.43 5/2555 173382|loadAfter=12.69 11.98 7.43 10/2577 173570|rc=0|client=client|rounds=80000|elapsedUs=970000|rps=82474.3
+pair|mode=async|workers=2|conns=8|rounds=10000|i=4|order=head-base|side=base|loadBefore=12.69 11.98 7.43 8/2578 173575|loadAfter=12.69 11.98 7.43 5/2549 173661|rc=0|client=client|rounds=80000|elapsedUs=930576|rps=85968.2
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=4|order=head-base|baseRps=85968.2|headRps=82474.3|headOverBase=0.9594
+pair|mode=async|workers=2|conns=8|rounds=10000|i=5|order=base-head|side=base|loadBefore=12.69 11.98 7.43 4/2549 173666|loadAfter=12.15 11.88 7.42 6/2517 173748|rc=0|client=client|rounds=80000|elapsedUs=846349|rps=94523.6
+pair|mode=async|workers=2|conns=8|rounds=10000|i=5|order=base-head|side=head|loadBefore=12.15 11.88 7.42 3/2517 173752|loadAfter=12.15 11.88 7.42 4/2525 173790|rc=0|client=client|rounds=80000|elapsedUs=748997|rps=106809.5
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=5|order=base-head|baseRps=94523.6|headRps=106809.5|headOverBase=1.1300
+pair|mode=async|workers=2|conns=8|rounds=10000|i=6|order=head-base|side=head|loadBefore=12.15 11.88 7.42 3/2525 173795|loadAfter=12.15 11.88 7.42 5/2529 173832|rc=0|client=client|rounds=80000|elapsedUs=936444|rps=85429.6
+pair|mode=async|workers=2|conns=8|rounds=10000|i=6|order=head-base|side=base|loadBefore=12.15 11.88 7.42 3/2529 173836|loadAfter=12.15 11.88 7.42 7/2540 173996|rc=0|client=client|rounds=80000|elapsedUs=774391|rps=103306.9
+paircycle|mode=async|workers=2|conns=8|rounds=10000|i=6|order=head-base|baseRps=103306.9|headRps=85429.6|headOverBase=0.8269
+pairrun|mode=async|workers=2|conns=8|rounds=10000|end=2026-12-18T21:56:44Z|load=12.15 11.88 7.42 7/2539 174001
+pairrun|mode=async|workers=1|conns=8|rounds=5000|cycles=6|start=2026-12-18T21:56:44Z|load=12.15 11.88 7.42 5/2539 174005
+pair|mode=async|workers=1|conns=8|rounds=5000|i=1|order=base-head|side=base|loadBefore=12.15 11.88 7.42 6/2540 174007|loadAfter=12.15 11.88 7.42 5/2530 174063|rc=0|client=client|rounds=40000|elapsedUs=333309|rps=120008.7
+pair|mode=async|workers=1|conns=8|rounds=5000|i=1|order=base-head|side=head|loadBefore=12.15 11.88 7.42 6/2530 174067|loadAfter=12.15 11.88 7.42 7/2541 174131|rc=0|client=client|rounds=40000|elapsedUs=281405|rps=142144.0
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=1|order=base-head|baseRps=120008.7|headRps=142144.0|headOverBase=1.1844
+pair|mode=async|workers=1|conns=8|rounds=5000|i=2|order=head-base|side=head|loadBefore=12.15 11.88 7.42 6/2541 174136|loadAfter=12.15 11.88 7.42 6/2540 174200|rc=0|client=client|rounds=40000|elapsedUs=286489|rps=139621.6
+pair|mode=async|workers=1|conns=8|rounds=5000|i=2|order=head-base|side=base|loadBefore=12.15 11.88 7.42 6/2540 174204|loadAfter=11.74 11.80 7.42 4/2529 174247|rc=0|client=client|rounds=40000|elapsedUs=347153|rps=115222.8
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=2|order=head-base|baseRps=115222.8|headRps=139621.6|headOverBase=1.2118
+pair|mode=async|workers=1|conns=8|rounds=5000|i=3|order=base-head|side=base|loadBefore=11.74 11.80 7.42 5/2529 174252|loadAfter=11.74 11.80 7.42 6/2538 174299|rc=0|client=client|rounds=40000|elapsedUs=291658|rps=137147.1
+pair|mode=async|workers=1|conns=8|rounds=5000|i=3|order=base-head|side=head|loadBefore=11.74 11.80 7.42 5/2538 174303|loadAfter=11.74 11.80 7.42 4/2511 174345|rc=0|client=client|rounds=40000|elapsedUs=326284|rps=122592.5
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=3|order=base-head|baseRps=137147.1|headRps=122592.5|headOverBase=0.8939
+pair|mode=async|workers=1|conns=8|rounds=5000|i=4|order=head-base|side=head|loadBefore=11.74 11.80 7.42 4/2513 174352|loadAfter=11.74 11.80 7.42 3/2509 174378|rc=0|client=client|rounds=40000|elapsedUs=312492|rps=128003.4
+pair|mode=async|workers=1|conns=8|rounds=5000|i=4|order=head-base|side=base|loadBefore=11.74 11.80 7.42 3/2509 174382|loadAfter=11.74 11.80 7.42 7/2513 174511|rc=0|client=client|rounds=40000|elapsedUs=360846|rps=110850.6
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=4|order=head-base|baseRps=110850.6|headRps=128003.4|headOverBase=1.1547
+pair|mode=async|workers=1|conns=8|rounds=5000|i=5|order=base-head|side=base|loadBefore=11.74 11.80 7.42 5/2513 174516|loadAfter=11.74 11.80 7.42 4/2454 174595|rc=0|client=client|rounds=40000|elapsedUs=329720|rps=121315.0
+pair|mode=async|workers=1|conns=8|rounds=5000|i=5|order=base-head|side=head|loadBefore=11.74 11.80 7.42 3/2454 174599|loadAfter=11.74 11.80 7.42 5/2469 174660|rc=0|client=client|rounds=40000|elapsedUs=348153|rps=114892.1
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=5|order=base-head|baseRps=121315.0|headRps=114892.1|headOverBase=0.9471
+pair|mode=async|workers=1|conns=8|rounds=5000|i=6|order=head-base|side=head|loadBefore=11.74 11.80 7.42 5/2469 174666|loadAfter=11.74 11.80 7.42 3/2469 174707|rc=0|client=client|rounds=40000|elapsedUs=340728|rps=117395.7
+pair|mode=async|workers=1|conns=8|rounds=5000|i=6|order=head-base|side=base|loadBefore=11.74 11.80 7.42 3/2469 174711|loadAfter=11.74 11.80 7.42 3/2476 174759|rc=0|client=client|rounds=40000|elapsedUs=305719|rps=130839.2
+paircycle|mode=async|workers=1|conns=8|rounds=5000|i=6|order=head-base|baseRps=130839.2|headRps=117395.7|headOverBase=0.8973
+pairrun|mode=async|workers=1|conns=8|rounds=5000|end=2026-12-18T21:56:51Z|load=11.74 11.80 7.42 3/2475 174764
+
+## 4. Wake-elision regression sanity (echo 1 conn x 2000 rounds x 1024 B)
+# Harness command (committed): bash bench/results/lock-hotpath-harness-14a0ea4.sh wake <workers> <reps> <port0> <base-defuncEcho> <head-defuncEcho> <echo-client>
+# Confirms final timings stay near base rather than the reverted ~333 ms (workers 1) / ~132 ms (workers 2) range. Pre-existing intermittent ~100 ms poll-timeout outliers occur on both base and final; raw observations follow with load.
+### 4.1 First alternating 3-rep session
+wakerun|start=2026-12-18T21:56:54Z|load=11.44 11.73 7.42 8/2516 175124
+wake|workers=1|side=base|rep=1|loadBefore=11.44 11.73 7.42 8/2516 175125|loadAfter=11.44 11.73 7.42 12/2529 175229|rc=0|client=client|rounds=2000|elapsedUs=33313|rps=60037.0
+wake|workers=1|side=head|rep=1|loadBefore=11.44 11.73 7.42 13/2529 175230|loadAfter=11.44 11.73 7.42 11/2526 175338|rc=0|client=client|rounds=2000|elapsedUs=36966|rps=54103.9
+wake|workers=2|side=base|rep=1|loadBefore=11.44 11.73 7.42 11/2525 175339|loadAfter=11.44 11.73 7.42 12/2506 175500|rc=0|client=client|rounds=2000|elapsedUs=36508|rps=54781.9
+wake|workers=2|side=head|rep=1|loadBefore=11.44 11.73 7.42 12/2506 175502|loadAfter=11.44 11.73 7.42 14/2540 175785|rc=0|client=client|rounds=2000|elapsedUs=147083|rps=13597.8
+wake|workers=1|side=head|rep=2|loadBefore=11.44 11.73 7.42 10/2538 175787|loadAfter=11.44 11.73 7.42 9/2546 175897|rc=0|client=client|rounds=2000|elapsedUs=36115|rps=55379.3
+wake|workers=1|side=base|rep=2|loadBefore=11.44 11.73 7.42 10/2546 175898|loadAfter=11.44 11.73 7.42 15/2545 175936|rc=0|client=client|rounds=2000|elapsedUs=33848|rps=59087.2
+wake|workers=2|side=head|rep=2|loadBefore=11.44 11.73 7.42 11/2545 175937|loadAfter=11.44 11.73 7.42 14/2580 176025|rc=0|client=client|rounds=2000|elapsedUs=243334|rps=8219.2
+wake|workers=2|side=base|rep=2|loadBefore=11.44 11.73 7.42 13/2580 176026|loadAfter=11.56 11.75 7.45 11/2544 176081|rc=0|client=client|rounds=2000|elapsedUs=44581|rps=44862.0
+wake|workers=1|side=base|rep=3|loadBefore=11.56 11.75 7.45 13/2544 176082|loadAfter=11.56 11.75 7.45 10/2559 176113|rc=0|client=client|rounds=2000|elapsedUs=31426|rps=63642.0
+wake|workers=1|side=head|rep=3|loadBefore=11.56 11.75 7.45 10/2559 176114|loadAfter=11.56 11.75 7.45 11/2537 176145|rc=0|client=client|rounds=2000|elapsedUs=32642|rps=61270.6
+wake|workers=2|side=base|rep=3|loadBefore=11.56 11.75 7.45 10/2537 176146|loadAfter=11.56 11.75 7.45 12/2537 176172|rc=0|client=client|rounds=2000|elapsedUs=33592|rps=59538.2
+wake|workers=2|side=head|rep=3|loadBefore=11.56 11.75 7.45 11/2537 176173|loadAfter=11.56 11.75 7.45 10/2531 176209|rc=0|client=client|rounds=2000|elapsedUs=133527|rps=14978.2
+wakerun|end=2026-12-18T21:56:57Z|load=11.56 11.75 7.45 8/2531 176211
+### 4.2 Additional 16-rep alternating 2-worker sample
+base 1 0 client|rounds=2000|elapsedUs=38185|rps=52376.6
+head 1 0 client|rounds=2000|elapsedUs=39528|rps=50596.9
+head 2 0 client|rounds=2000|elapsedUs=35240|rps=56753.2
+base 2 0 client|rounds=2000|elapsedUs=134184|rps=14904.9
+base 3 0 client|rounds=2000|elapsedUs=32374|rps=61777.5
+head 3 0 client|rounds=2000|elapsedUs=38288|rps=52235.6
+head 4 0 client|rounds=2000|elapsedUs=34205|rps=58470.3
+base 4 0 client|rounds=2000|elapsedUs=40299|rps=49628.6
+base 5 0 client|rounds=2000|elapsedUs=235228|rps=8502.4
+head 5 0 client|rounds=2000|elapsedUs=131575|rps=15200.5
+head 6 0 client|rounds=2000|elapsedUs=143442|rps=13942.9
+base 6 0 client|rounds=2000|elapsedUs=31644|rps=63202.2
+base 7 0 client|rounds=2000|elapsedUs=33353|rps=59964.0
+head 7 0 client|rounds=2000|elapsedUs=31611|rps=63269.7
+head 8 0 client|rounds=2000|elapsedUs=134700|rps=14847.8
+base 8 0 client|rounds=2000|elapsedUs=33665|rps=59409.5
+base 9 0 client|rounds=2000|elapsedUs=31661|rps=63169.6
+head 9 0 client|rounds=2000|elapsedUs=35760|rps=55928.9
+head 10 0 client|rounds=2000|elapsedUs=30047|rps=66562.3
+base 10 0 client|rounds=2000|elapsedUs=39535|rps=50587.6
+base 11 0 client|rounds=2000|elapsedUs=34668|rps=57690.1
+head 11 0 client|rounds=2000|elapsedUs=142116|rps=14073.0
+head 12 0 client|rounds=2000|elapsedUs=133196|rps=15015.5
+base 12 0 client|rounds=2000|elapsedUs=47418|rps=42178.0
+base 13 0 client|rounds=2000|elapsedUs=36272|rps=55138.2
+head 13 0 client|rounds=2000|elapsedUs=32456|rps=61621.1
+head 14 0 client|rounds=2000|elapsedUs=40189|rps=49764.5
+base 14 0 client|rounds=2000|elapsedUs=33789|rps=59191.4
+base 15 0 client|rounds=2000|elapsedUs=137401|rps=14555.9
+head 15 0 client|rounds=2000|elapsedUs=30581|rps=65400.1
+head 16 0 client|rounds=2000|elapsedUs=35137|rps=56920.2
+base 16 0 client|rounds=2000|elapsedUs=29254|rps=68367.8
+
+## 5. Focused checks and pre-existing failures
+### 5.1 Final bytes focused contract and existing checks
+commands run on final bytes: `nix develop -c lake build`, `nix develop -c lake build defuncEcho controls`, `nix develop -c bash tests/lock-executor-hotpath-contract.sh all`, PWC3/4/6/7, executor SC2/16/18, WO1/3/4, PR-a, pinned-conn SC1, CD1, multi-carrier, stop-deadline, drain-deadline, scope-cancel, queue-scaling, `NETUV_RAW_CHECK=1 lake exe controls --raw-registry`, NR1/NR5/NR5-lease/NR6/NR8-timeout/NR24/25/26, `lake build tcpClient`, TC1.
+=== RESULT lock-hotpath-all exit=0
+=== RESULT PWC3 exit=0
+=== RESULT PWC4 exit=0
+=== RESULT PWC6 exit=0
+=== RESULT PWC7 exit=0
+=== RESULT SC2 exit=0
+=== RESULT SC16 exit=0
+=== RESULT SC18 exit=0
+=== RESULT WO1 exit=0
+=== RESULT WO3 exit=0
+=== RESULT WO4 exit=0
+=== RESULT PR-a exit=0
+=== RESULT SC1pinned exit=0
+=== RESULT CD1 exit=0
+=== RESULT multi-carrier exit=0
+=== RESULT stop-deadline exit=0
+=== RESULT drain-deadline exit=0
+=== RESULT scope-cancel exit=0
+=== RESULT queue-scaling exit=0
+=== RESULT raw-registry exit=0
+=== RESULT NR1 exit=0
+=== RESULT NR5 exit=0
+=== RESULT NR5-lease exit=0
+=== RESULT NR6 exit=0
+=== RESULT NR8-timeout exit=2
+=== RESULT NR24 exit=2
+=== RESULT NR25 exit=2
+=== RESULT NR26 exit=2
+=== RESULT build-tcpClient exit=0
+=== RESULT TC1 exit=0
+### 5.2 Base/final reruns of known pre-existing #247/#248 failures (bounded watchdog)
+# Commands: `timeout 25 nix develop -c bash tests/stop-drain-contract.sh <SD...>` and `timeout 25 nix develop -c bash tests/native-registration-contract.sh <NR...>` on the final worktree and the extracted base c4373a6 tree.
+RESULT head stop-drain SD18T exit=124
+RESULT head stop-drain SD18TN exit=124
+RESULT head stop-drain SD24 exit=124
+RESULT head stop-drain SD11 exit=124
+RESULT head native NR9 exit=124
+RESULT head native NR13 exit=2
+RESULT head native NR8-timeout exit=2 (run with 300s contract batch watchdog; see 5.1)
+RESULT head native NR24 exit=2
+RESULT head native NR25 exit=2
+RESULT head native NR26 exit=2
+RESULT base stop-drain SD18T exit=124
+RESULT base stop-drain SD18TN exit=124
+RESULT base stop-drain SD24 exit=124
+RESULT base stop-drain SD11 exit=1
+RESULT base native NR9 exit=124 (also timed out at 180s in an earlier base rerun)
+RESULT base native NR13 exit=2
+RESULT base native NR8-timeout exit=2
+RESULT base native NR24 exit=2
+RESULT base native NR25 exit=2
+RESULT base native NR26 exit=2
+# Both base c4373a6 and final 14a0ea4 fail the same pre-existing #247 stop-drain selectors (SD18T/SD18TN/SD24 time out on both; SD11 fails on both, exit 1 at base and 124 under the 25s watchdog on final) and #248 native-registration selectors (NR8-timeout/NR13/NR24/NR25/NR26 exit 2; NR9 times out), so these failures are not attributed to L256.

@@ -24,7 +24,9 @@ or compiled-only case,
 driver, `--machine-inlining capture` runs the capture-lifetime controls, `--refusal-message <RM1|RM2|RM3|RM4|RM5|RM6|table>`
 runs the refusal-message observation mode (with `RM4` taking the `plain`, `carrier`, `nested` or `drive` leg),
 and every other invocation is the bridge-axiom controls, unchanged. `--public-wake <case>` runs one
-test-only public-wake contract control case (`PWC1`–`PWC8`; records `record:publicwake|case=<case>|...`). -/
+test-only public-wake contract control case (`PWC1`–`PWC8`; records `record:publicwake|case=<case>|...`), and
+`--lock-hotpath <case>` runs one test-only lock/executor hot-path contract control case (`LH1`–`LH4`; records
+`record:lockhotpath|case=<case>|...`). -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | "--pinned-lane-bench" :: rest => LeanIn.Exe.PinnedLaneBench.run rest

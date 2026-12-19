@@ -22524,6 +22524,306 @@ def publicWakeControl (args : List String) : IO UInt32 := do
     IO.eprintln s!"controls --public-wake setup error: {e}"
     return 2
 
+/-! ### Lock/executor hot-path contract controls
+
+The test-only `--lock-hotpath <case>` surface for `tests/lock-executor-hotpath-contract.md`. Each case prints
+one `record:lockhotpath|case=<LHn>|...` line in the contract's exact field order; the shell fixture parses the
+fields and checks the relations. The controls drive only public `LeanIn` operations, in-process gates and
+dedicated non-carrier OS threads, and assert no timing relation: a watchdog bounds a hang as setup. -/
+
+private def lhEscape (s : String) : String :=
+  (s.replace "|" "/").replace "\n" " "
+
+private def lhpAdmissionText : Sched.Executor.PinnedAdmission → String
+  | .accepted => "accepted"
+  | .refused => "refused"
+
+private def lhRecvNatText : LeanIn.Task.Sync.RecvResult Nat → String
+  | .value v => toString v
+  | .empty => "empty"
+  | .closed => "closed"
+
+private structure LhpEvent where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def lhpEventNew : IO LhpEvent := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def lhpEventSignal (ev : LhpEvent) : IO Unit :=
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def lhpEventWait (ev : LhpEvent) : IO Unit :=
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def lhCounterInc (c : Std.Mutex Nat) : IO Unit :=
+  c.atomically do modify (· + 1)
+
+private def lhCounterGet (c : Std.Mutex Nat) : IO Nat :=
+  c.atomically do return (← get)
+
+private def lhPhaseSet (phase : Std.Mutex Nat) (n : Nat) : IO Unit :=
+  phase.atomically do set n
+
+private def lhWaitExcept {α : Type} (t : _root_.Task (Except IO.Error α)) : IO α := do
+  match ← IO.wait t with
+  | .ok v => pure v
+  | .error e => throw e
+
+private partial def lhWaitPhaseParkedFuel {α : Type} [Inhabited α] {cap : Nat}
+    (e : Sched.Executor α cap) (phase : Std.Mutex Nat) (want fuel : Nat) : IO Unit := do
+  let p ← phase.atomically do return (← get)
+  let snap ← e.snapshot
+  if p == want && snap.parked > 0 then
+    pure ()
+  else if fuel == 0 then
+    throw (IO.userError s!"controls --lock-hotpath: setup stall waiting for parked phase {want}")
+  else do
+    IO.sleep 0
+    lhWaitPhaseParkedFuel e phase want (fuel - 1)
+
+private def lhWaitPhaseParked {α : Type} [Inhabited α] {cap : Nat}
+    (e : Sched.Executor α cap) (phase : Std.Mutex Nat) (want : Nat) : IO Unit :=
+  lhWaitPhaseParkedFuel e phase want 200000
+
+/-- **LH1 — owner-thread direct queue cycles and drained completion.** A single-carrier run performs
+owner-local `.high` and `.normal` spawns, a `Task.Async.spawn`, and a channel send/recv round-trip per cycle,
+binding every awaited value to its cycle's expected value; a two-carrier `Runtime.runCarriers` part spawns and
+awaits a batch of handles, and the post-run snapshots show no held or parked residue on either executor. -/
+private def lhLH1 : IO UInt32 := do
+  let ownerRequested := 32
+  let twoCarrierRequested := 16
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let program : LeanIn.Task.Async (Nat × Nat × Bool × Nat × Bool) := do
+    let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+    let mut ownerCycles := 0
+    let mut completed := 0
+    let mut valuesMatch := true
+    let mut channelRounds := 0
+    let mut channelValuesMatch := true
+    for i in List.range ownerRequested do
+      let expectedHigh := i * 3 + 1
+      let expectedNormal := i * 5 + 2
+      let expectedLocal := i * 7 + 3
+      let hi ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.high
+        (pure expectedHigh : LeanIn.Task.Async Nat))
+      let lo ← monadLift (Runtime.Spawn.spawn e Runtime.Priority.normal
+        (pure expectedNormal : LeanIn.Task.Async Nat))
+      let loc ← LeanIn.Task.Async.spawn (pure expectedLocal : LeanIn.Task.Async Nat)
+      let hiV ← LeanIn.Task.Async.await hi
+      let loV ← LeanIn.Task.Async.await lo
+      let locV ← LeanIn.Task.Async.await loc
+      if hiV == expectedHigh then completed := completed + 1 else valuesMatch := false
+      if loV == expectedNormal then completed := completed + 1 else valuesMatch := false
+      if locV == expectedLocal then completed := completed + 1 else valuesMatch := false
+      ownerCycles := ownerCycles + 1
+      let sentinel := i + 1
+      let sentRes ← LeanIn.Task.Sync.Channel.send ch sentinel
+      let received ← LeanIn.Task.Sync.Channel.recv ch
+      let roundOk :=
+        match sentRes, received with
+        | .sent, .value v => v == sentinel
+        | _, _ => false
+      if roundOk then
+        channelRounds := channelRounds + 1
+      else
+        channelValuesMatch := false
+    LeanIn.Task.Sync.Channel.close ch
+    return (ownerCycles, completed, valuesMatch, channelRounds, channelValuesMatch)
+  let (ownerCycles, completed, valuesMatch, channelRounds, channelValuesMatch) ←
+    Runtime.run e program
+  let e2 ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let program2 : LeanIn.Task.Async Nat := do
+    let mut pending : List (Nat × LeanIn.Task.Task Nat) := []
+    for i in List.range twoCarrierRequested do
+      let expected := i * 11 + 5
+      let h ← LeanIn.Task.Async.spawn (pure expected : LeanIn.Task.Async Nat)
+      pending := (expected, h) :: pending
+    let mut matched := 0
+    for (expected, h) in pending do
+      let v ← LeanIn.Task.Async.await h
+      if v == expected then matched := matched + 1
+    return matched
+  let (_carriers, twoCarrierCompleted) ← Runtime.runCarriers e2 2 program2
+  let s1 ← e.snapshot
+  let s2 ← e2.snapshot
+  let heldAfter := s1.held + s2.held
+  let parkedAfter := s1.parked + s2.parked
+  let stopping := if s1.stopping then "yes" else "no"
+  IO.println s!"record:lockhotpath|case=LH1|ownerCycles={ownerCycles}|completed={completed}|valuesMatch={if valuesMatch then "yes" else "no"}|channelRounds={channelRounds}|channelValuesMatch={if channelValuesMatch then "yes" else "no"}|twoCarrierCompleted={twoCarrierCompleted}|heldAfter={heldAfter}|parkedAfter={parkedAfter}|stopping={stopping}"
+  return 0
+
+/-- **LH2 — foreign local/shared completion wakes a parked owner (no lost wake).** One dedicated foreign
+thread waits for the driver's parked snapshot in each phase, then resolves an awaited Join cell: phase one
+through a foreign `Runtime.Spawn.spawn` `.high` child on worker 0's local queue, phase two through
+`Runtime.sharedPush` on the shared route. -/
+private def lhLH2 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let gateLocal ← LeanIn.Task.Join.new (α := Nat)
+  let gateShared ← LeanIn.Task.Join.new (α := Nat)
+  let phase ← Std.Mutex.new (0 : Nat)
+  let localParked ← Std.Mutex.new false
+  let sharedParked ← Std.Mutex.new false
+  let cycles ← Std.Mutex.new (0 : Nat)
+  let foreign ← IO.asTask (do
+    lhWaitPhaseParked e phase 1
+    localParked.atomically do set true
+    let child : LeanIn.Task.Async Unit := do
+      let push ← LeanIn.Task.Async.push
+      LeanIn.Task.Join.resolve gateLocal push 41
+    let _ ← Runtime.Spawn.spawn e Runtime.Priority.high child
+    lhCounterInc cycles
+    lhWaitPhaseParked e phase 2
+    sharedParked.atomically do set true
+    LeanIn.Task.Join.resolve gateShared (Runtime.sharedPush e) 42
+    lhCounterInc cycles) _root_.Task.Priority.dedicated
+  let program : LeanIn.Task.Async (Nat × Nat) := do
+    monadLift (lhPhaseSet phase 1)
+    let localToken ← LeanIn.Task.Cancel.new
+    let localTask : LeanIn.Task.Task Nat := ⟨gateLocal, localToken⟩
+    let localValue ← LeanIn.Task.Async.await localTask
+    monadLift (lhPhaseSet phase 2)
+    let sharedToken ← LeanIn.Task.Cancel.new
+    let sharedTask : LeanIn.Task.Task Nat := ⟨gateShared, sharedToken⟩
+    let sharedValue ← LeanIn.Task.Async.await sharedTask
+    return (localValue, sharedValue)
+  let (localValue, sharedValue) ← Runtime.run e program
+  lhWaitExcept foreign
+  let s ← e.snapshot
+  let localParkedYes ← localParked.atomically do return (← get)
+  let sharedParkedYes ← sharedParked.atomically do return (← get)
+  let cycleCount ← lhCounterGet cycles
+  IO.println s!"record:lockhotpath|case=LH2|localParkedBeforePush={if localParkedYes then "yes" else "no"}|localValue={localValue}|sharedParkedBeforePush={if sharedParkedYes then "yes" else "no"}|sharedValue={sharedValue}|cycles={cycleCount}|heldAfter={s.held}|parkedAfter={s.parked}"
+  return 0
+
+/-- **LH3 — stop/close/control fallback preserves drain, refusal and typed close settlement.** A pre-stop
+shared-admission probe is accepted and observed taken before the receiver parks on a channel; a foreign thread
+observes the park, closes the channel, waits for the receiver's admitted continuation to settle `.closed`, then
+calls `stop`. The stop places a pre-registered admitted item on the owner's lane and the driver drains it after
+the close; the foreign thread then probes the same shared-admission operation and sees it refused. -/
+private def lhLH3 : IO UInt32 := do
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let preGate ← LeanIn.Task.Join.new (α := Unit)
+  let stopGate ← LeanIn.Task.Join.new (α := Unit)
+  let phase ← Std.Mutex.new (0 : Nat)
+  let preTaken ← Std.Mutex.new (0 : Nat)
+  let admittedAfter ← Std.Mutex.new (0 : Nat)
+  let parkedBeforeClose ← Std.Mutex.new false
+  let closeWoke ← Std.Mutex.new false
+  let postAdmissionRef ← Std.Mutex.new (Sched.Executor.PinnedAdmission.refused)
+  let recvSettled ← lhpEventNew
+  let receiverResultRef ← IO.mkRef ""
+  let admittedObservedRef ← IO.mkRef false
+  let preItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+    lhCounterInc preTaken
+    LeanIn.Task.Join.resolve preGate (Runtime.sharedPush e) ()
+  let preAdmission ← e.tryPushInjectRaw preItem
+  let stopCap := Sched.Executor.ownerStop e (Sched.Executor.workerId e 0)
+  let stopItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+    lhCounterInc admittedAfter
+    LeanIn.Task.Join.resolve stopGate (Runtime.sharedPush e) ()
+  let stopReg ← stopCap.register stopItem
+  unless stopReg.isSome do
+    throw (IO.userError "controls --lock-hotpath LH3: pre-stop stop registration was refused")
+  let foreign ← IO.asTask (do
+    lhWaitPhaseParked e phase 2
+    parkedBeforeClose.atomically do set true
+    LeanIn.Task.Sync.Channel.close ch
+    lhpEventWait recvSettled
+    closeWoke.atomically do set true
+    e.stop
+    let postItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (pure ())
+    let postAdmission ← e.tryPushInjectRaw postItem
+    postAdmissionRef.atomically do set postAdmission) _root_.Task.Priority.dedicated
+  let program : LeanIn.Task.Async Unit := do
+    let preToken ← LeanIn.Task.Cancel.new
+    let preTask : LeanIn.Task.Task Unit := ⟨preGate, preToken⟩
+    let _ ← LeanIn.Task.Async.await preTask
+    monadLift (lhPhaseSet phase 2)
+    let recvResult ← LeanIn.Task.Sync.Channel.recv ch
+    receiverResultRef.set (lhRecvNatText recvResult)
+    lhpEventSignal recvSettled
+    let stopToken ← LeanIn.Task.Cancel.new
+    let stopTask : LeanIn.Task.Task Unit := ⟨stopGate, stopToken⟩
+    let _ ← LeanIn.Task.Async.await stopTask
+    let ran ← lhCounterGet admittedAfter
+    admittedObservedRef.set (ran == 1)
+    pure ()
+  Runtime.run e program
+  lhWaitExcept foreign
+  let s ← e.snapshot
+  let preTakenN ← lhCounterGet preTaken
+  let preText :=
+    match preAdmission with
+    | .accepted => if preTakenN == 1 then "accepted" else "untaken"
+    | .refused => "refused"
+  let parkedYes ← parkedBeforeClose.atomically do return (← get)
+  let closeWokeYes ← closeWoke.atomically do return (← get)
+  let postAdmission ← postAdmissionRef.atomically do return (← get)
+  let admittedObserved ← admittedObservedRef.get
+  let receiverResult ← receiverResultRef.get
+  IO.println s!"record:lockhotpath|case=LH3|parkedBeforeClose={if parkedYes then "yes" else "no"}|receiverResult={receiverResult}|closeWokeReceiver={if closeWokeYes then "yes" else "no"}|preStopAdmission={preText}|admittedAfterStopRan={if admittedObserved then "yes" else "no"}|postStopAdmission={lhpAdmissionText postAdmission}|heldAfter={s.held}|stopping={if s.stopping then "yes" else "no"}"
+  return 0
+
+/-- **LH4 — default-context driver lease owner reentrancy and foreign serialization.** The owner thread takes
+the default-context session, starts a foreign dedicated thread that signals it is about to call
+`Runtime.Io.driveOnce`, performs a nested owner drive, releases the session, joins the foreign drive and
+performs one more drive after release. -/
+private def lhLH4 : IO UInt32 := do
+  let started ← lhpEventNew
+  let nestedOkRef ← IO.mkRef false
+  let postOkRef ← IO.mkRef false
+  let foreignStartedRef ← IO.mkRef false
+  Runtime.Io.takeover
+  let mut released := false
+  try
+    let foreign ← IO.asTask (do
+      lhpEventSignal started
+      let _ ← Runtime.Io.driveOnce true
+      pure ()) _root_.Task.Priority.dedicated
+    lhpEventWait started
+    foreignStartedRef.set true
+    let _ ← Runtime.Io.driveOnce true
+    nestedOkRef.set true
+    Runtime.Io.releaseDriver
+    released := true
+    lhWaitExcept foreign
+    let _ ← Runtime.Io.driveOnce true
+    postOkRef.set true
+    let nestedOk ← nestedOkRef.get
+    let postOk ← postOkRef.get
+    let foreignStarted ← foreignStartedRef.get
+    IO.println s!"record:lockhotpath|case=LH4|nestedOwnerDrive={if nestedOk then "ok" else "error"}|foreignStartedBeforeRelease={if foreignStarted then "yes" else "no"}|foreignDrive=ok|sessionReleased={if released then "yes" else "no"}|postReleaseDrive={if postOk then "ok" else "error"}|errors=none"
+    return 0
+  catch e =>
+    if !released then
+      try Runtime.Io.releaseDriver catch _ => pure ()
+    throw e
+
+/-- Run one test-only lock/executor hot-path contract case (LH1-LH4). The shell fixture owns the parsed
+relational assertions and the record-detector control; a setup failure is reported with exit 2. -/
+def lockHotpathControl (args : List String) : IO UInt32 := do
+  let caseName := args.head?.getD ""
+  try
+    match caseName with
+    | "LH1" => lhLH1
+    | "LH2" => lhLH2
+    | "LH3" => lhLH3
+    | "LH4" => lhLH4
+    | _ =>
+        IO.eprintln "controls --lock-hotpath takes LH1, LH2, LH3 or LH4"
+        return 2
+  catch e =>
+    let msg := lhEscape (toString e)
+    IO.println s!"lockhotpath|case={caseName}|setupError={msg}"
+    (← IO.getStdout).flush
+    IO.eprintln s!"lockhotpath|case={caseName}|setupError={msg}"
+    (← IO.getStderr).flush
+    return 2
+
 /-- Run every control that can be run, or one executor scenario when named. -/
 def runMode (args : List String) : IO UInt32 := do
   -- The affirmative baseline header, in every mode, before any observation: a check reads it to tell
@@ -22669,6 +22969,7 @@ def runMode (args : List String) : IO UInt32 := do
     return ← refusalMessageMode rest
   | "--lane-handoff" :: rest => return ← laneHandoffMode rest
   | "--public-wake" :: rest => return ← publicWakeControl rest
+  | "--lock-hotpath" :: rest => return ← lockHotpathControl rest
   | "--parked-lane" :: rest =>
     match rest with
     | [] | "PK1" :: _ => return ← parkedLanePK1

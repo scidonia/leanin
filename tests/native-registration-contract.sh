@@ -187,6 +187,9 @@ private def liftIO {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
 @[extern "nr_nr9_arm"] opaque nrNr9Arm (resume : Except IO.Error (Option ByteArray) → IO Unit) : IO UInt32
 @[extern "nr_nr9_wait_staged"] opaque nrNr9WaitStaged : IO UInt32
 @[extern "nr_nr9_release"] opaque nrNr9Release : IO UInt32
+@[extern "np_ctx_raw_register_t"] opaque nrRawCtxRegisterT (ctx : UInt64) (conn : UInt32) (op : UInt32) (ticket : UInt64) (k : Except IO.Error Result → IO Unit) : IO UInt32
+@[extern "np_ctx_raw_take_t"] opaque nrRawCtxTakeT (ctx : UInt64) (conn : UInt32) (op : UInt32) (ticket : UInt64) : IO (Option (Except IO.Error Result → IO Unit))
+@[extern "np_ctx_raw_live_t"] opaque nrRawCtxLiveT (ctx : UInt64) : IO Bool
 @[extern "nr_sig_arm_control"] opaque nrSigArmControl : IO UInt32
 @[extern "nr_sig_arm_target"] opaque nrSigArmTarget : IO UInt32
 @[extern "nr_sig_state"] opaque nrSigState : IO UInt32
@@ -428,9 +431,9 @@ private def nr8Timeout : IO UInt32 := do
           if capOk == 0 then
             liftIO (IO.println "NR|NR8-timeout|setup|b-capture=0")
           else
-            -- Given: the default context still holds a live registration after B's record is held.
+            -- Given: the default context still holds a live ticketed registration after B's record is held.
             let liveIO : IO (Except IO.Error Bool) :=
-              try pure (.ok (← Runtime.Io.npRawCtxLive 0)) catch e => pure (.error e)
+              try pure (.ok (← nrRawCtxLiveT 0)) catch e => pure (.error e)
             let live ← liftIO liveIO
             match live with
             | .ok true =>
@@ -444,7 +447,7 @@ private def nr8Timeout : IO UInt32 := do
                   let _ ← liftIO (Runtime.Io.driveOnce false)
                   pure ()
                 let hits ← liftIO aHits.get
-                let liveNow ← liftIO (Runtime.Io.npRawCtxLive 0)
+                let liveNow ← liftIO (nrRawCtxLiveT 0)
                 let b ← liftIO bRef.get
                 let ctl ← liftIO ctlRef.get
                 liftIO (IO.println s!"NR|NR8-timeout|timeouts={hits}|b-live={liveNow}|b-delivery={b}|control={ctl}")
@@ -600,10 +603,10 @@ private def nr9 : IO UInt32 := do
     let e ← Sched.Executor.new LeanIn.Task.Item 256 1
     let prog : LeanIn.Task.EAsync IO.Error Unit := do
       let _ ← liftIO (npUvCtxRunNowait 0)  -- create the default loop and its raw registry
-      -- Given: a one-registration live-state control proves the detector reads true.
-      let _ ← liftIO (Runtime.Io.npRawCtxRegister 0 3000 1 (fun _ => pure ()))
-      let ctlLive ← liftIO (Runtime.Io.npRawCtxLive 0)
-      let _ ← liftIO (Runtime.Io.npRawCtxTake 0 3000 1)
+      -- Given: a one-registration live-state ticketed control proves the detector reads true.
+      let _ ← liftIO (nrRawCtxRegisterT 0 3000 1 0x51A7 (fun _ => pure ()))
+      let ctlLive ← liftIO (nrRawCtxLiveT 0)
+      let _ ← liftIO (nrRawCtxTakeT 0 3000 1 0x51A7)
       -- Given: the scenario connection; A's submission is refused and B is the sole replacement.
       let c ← Runtime.Io.connect (Runtime.loopback port) 5000
       let _ ← liftIO (nrNr9Arm (fun r =>
@@ -618,7 +621,7 @@ private def nr9 : IO UInt32 := do
       let _ ← liftIO nrNr9Release
       let _ ← liftIO (IO.wait aTask)
       let aRefused ← liftIO aRef.get
-      let live ← liftIO (Runtime.Io.npRawCtxLive 0)
+      let live ← liftIO (nrRawCtxLiveT 0)
       liftIO (IO.println s!"NR|NR9|event=result|a-refused={if aRefused then "1" else "0"}|b-live={if live then "true" else "false"}|control-live={if ctlLive then "true" else "false"}")
       pure ()
     let _ ← Runtime.run e prog
@@ -1293,7 +1296,7 @@ LEAN
     -Wl,--wrap=uv_async_init -Wl,--wrap=uv_async_send -Wl,--wrap=uv_loop_init \
     -Wl,--wrap=uv_signal_init -Wl,--wrap=uv_signal_start \
     -Wl,--wrap=uv_accept -Wl,--wrap=uv_run -Wl,--wrap=uv_getaddrinfo -Wl,--wrap=uv_cancel \
-    -Wl,--wrap=uv_freeaddrinfo -Wl,--wrap=np_uv_ctx_events -Wl,--wrap=np_uv_read \
+    -Wl,--wrap=uv_freeaddrinfo -Wl,--wrap=np_uv_ctx_events -Wl,--wrap=np_uv_read_t \
     -Wl,--wrap=np_uv_ctx_events_ticketed -Wl,--wrap=np_uv_ctx_take_t \
     -Wl,--wrap=np_uv_ctx_take -Wl,--wrap=np_uv_events -Wl,--wrap=np_uv_take -Wl,--wrap=dup \
     -Wl,--wrap=pthread_cond_wait -Wl,--wrap=uv_cond_wait \
@@ -2099,6 +2102,14 @@ assert_lean() {
       ;;
     NR9)
       then_text='NR9 Then: a refused-submission rollback preserves B live registration'
+      rec="$(only 'event=nr9-b-admitted|' 'B admission')"
+      need w admitted "$rec" 'B admission'
+      setup_eq 'the ticketed B registration was not admitted' "$w" "1"
+      need v a-ticket "$rec" 'A ticket'
+      setup_positive 'A ticket' "$v"
+      need x b-ticket "$rec" 'B ticket'
+      setup_positive 'B ticket' "$x"
+      setup_neq 'A and B share a ticket' "$x" "$v"
       v="$(only 'event=result|' 'live result')"
       need w a-refused "$v" 'A refusal'
       eq 'the refused read did not resume with an error' "$w" "1"

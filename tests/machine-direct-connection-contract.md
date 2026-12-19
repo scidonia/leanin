@@ -1,8 +1,9 @@
 # Single-owner machine-direct connection contract
 
-This page pins the observable behavior of `Runtime.serveSingleOwner`, the direct-view `Conn` raw fast
-path, its limits and general-path fallback, and the VM integration over that route, plus the
-non-asserting measurement mode for `docs/PERFORMANCE.md` §17. The executable checks live in
+This page pins the observable behavior of `Runtime.serveSingleOwner`, the ordinary `Runtime.serveShared`
+qualified single-owner direct selection and fallback, the direct-view `Conn` raw fast path, its limits
+and general-path fallback, and the VM integration over that route, plus the non-asserting measurement
+mode for `docs/PERFORMANCE.md` §17, §18 and §19. The executable checks live in
 `tests/machine-direct-connection-contract.sh`.
 
 Run one scenario from the repository root through the pinned dev shell:
@@ -15,32 +16,39 @@ nix develop -c bash tests/machine-direct-connection-contract.sh MD4
 nix develop -c bash tests/machine-direct-connection-contract.sh MD5
 nix develop -c bash tests/machine-direct-connection-contract.sh MD6
 nix develop -c bash tests/machine-direct-connection-contract.sh MD7
+nix develop -c bash tests/machine-direct-connection-contract.sh MD8
+nix develop -c bash tests/machine-direct-connection-contract.sh MD9
 nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --help
+nix develop -c bash tests/machine-direct-connection-contract.sh SOURCE --help
 ```
 
-Exit status: `0` every assertion of the selected scenario holds or `MEASURE` printed its record;
-`1` the selected scenario's own `Then` failed; `2` a setup failure before or around the assertion
+Exit status: `0` every assertion of the selected scenario holds, `MEASURE` printed its record or
+`SOURCE` wrote its source; `1` the selected scenario's own `Then` failed; `2` a setup failure before
+or around the assertion
 (build, compile or link failure, missing executable, unknown selector, missing or malformed record,
 absent expected record, missing measurement tool, or watchdog expiry). A watchdog expiry is a setup
 error and never a pass or a `Then`.
 
-MD1-MD6 each compile a temporary public LeanIn caller from an embedded heredoc into `mktemp`
-scratch and link it against the checkout's objects through the `controls` link response (minus its
-controls export); no tracked Lean source is created. MD7 is a pure file-text pin over the tracked
-documentation and `docs/PERFORMANCE.md` §17: it builds and executes nothing and reads only those
-files. The only peer for MD1-MD6 is a deterministic Python loopback client on `127.0.0.1` port 0;
+MD1-MD6, MD8 and MD9 each compile a temporary public LeanIn caller from an embedded heredoc into
+`mktemp` scratch and link it against the checkout's objects through the `controls` link response
+(minus its controls export); no tracked Lean source is created. MD7 is a pure file-text pin over the
+tracked documentation and `docs/PERFORMANCE.md` §17, §18 and §19: it builds and executes nothing and
+reads only those files. The only peer for MD1-MD6, MD8 and MD9 is a deterministic Python loopback client on
+`127.0.0.1` port 0;
 ordering is by marker files and promises; bounded polling waits only detect markers/setup and never
 decide an outcome. No scenario reads the live clock for a decision, reaches an external service or model, or
 asserts a timing/throughput threshold. The fixture writes only its temporary directory and stdout/stderr;
-the `MEASURE` mode writes only to the caller's `--out` directory outside the repository.
+the `MEASURE` mode writes only to the caller's `--out` directory outside the repository, and the
+`SOURCE` mode writes only to its `--out` file outside the repository.
 
 ## Public boundary and common limits
 
-**Boundary.** `Runtime.serveSingleOwner`, the direct-view `Conn` handed to its body, the public raw
-leaves `Io.recvRaw`/`Io.recvStallRaw`/`Io.sendAllRaw`/`Io.sendRaw`/`Io.recvWithdrawable`/`Io.closeRaw`,
-public awaited `Conn.recv`/`Conn.sendAll`, `Conn.setDelivery`, `Io.CarrierLoop.directOpCounts`,
-`Runtime.serveShared` for the base-validity controls, and the VM public effects. No scenario reads a
-private field, registry, listener field or internal helper; `Io.directViewPlan` is not called.
+**Boundary.** `Runtime.serveSingleOwner`, the ordinary `Runtime.serveShared` single-owner route and its
+body `Conn`, the direct-view `Conn` handed to its body, the public raw leaves
+`Io.recvRaw`/`Io.recvStallRaw`/`Io.sendAllRaw`/`Io.sendRaw`/`Io.recvWithdrawable`/`Io.closeRaw`, public
+awaited `Conn.recv`/`Conn.sendAll`, `Conn.setDelivery`, `Io.CarrierLoop.directOpCounts`, and the VM
+public effects. No scenario reads a private field, registry, listener field or internal helper;
+`Io.directViewPlan` is not called.
 
 **Counters.** `directOpCounts lp` returns `(directHits, fallbacks)` per loop: `directHits` counts raw
 leaves on a direct-view `Conn` that registered in the owner-only direct slot table; `fallbacks`
@@ -50,8 +58,10 @@ counter. Each arm uses a fresh loop/process so counters start at zero.
 
 **Common limits.**
 
-- The direct route is opt-in; `serveShared`, group routes, pinned connections and the default context
-  keep their existing behavior.
+- The direct route covers `Runtime.serveSingleOwner` and the qualified ordinary `Runtime.serveShared`
+  single-owner body (loop-owned, unpinned, no owner lane, free route cell, calling thread the loop
+  owner); unqualified `serveShared` shapes, group routes, pinned connections and the default context
+  keep their existing fallback behavior.
 - Limits are: default context, group/pinned/owner-lane connections, non-owner-thread calls, an
   already-occupied same-direction slot, withdrawable/timeout/control forms, unswept harness reads,
   awaited `Conn.*`, and `Conn.setDelivery` on a direct view (refused with the typed message). The
@@ -389,6 +399,129 @@ timing threshold.
 outcomes and request-scope cleanup, keep cross-thread first-wins and resolver-thread resumption, and
 retain the guarded scoped path and the pure-attempt inline result.
 
+## MD8 — ordinary `serveShared` single-owner raw echo selects the direct path
+
+**Actor.** A standalone compiled LeanIn application serving one connection through
+`Runtime.serveShared` inside `Runtime.withCarrierLoop`/`Runtime.runOn`, and the fixture's deterministic
+loopback client.
+
+**Boundary.** `Runtime.serveShared`, the body `Conn`, `Io.recvStallRaw`, `Io.sendAllRaw`, `Io.closeRaw`,
+`Io.CarrierLoop.directOpCounts`, the announced address, and client-observed bytes/EOF.
+
+**Given.** One listener on loopback port 0 announced to the fixture; a fresh loop and one-worker
+executor; a `HarnessClock` whose 60 s timer is armed on the loop from the body so its wheel reads
+virtual 0; the body is `Shared.ofEAsync` over a compiled `async def` echo handler.
+
+**When.** The client connects after the announcement and sends the fixed request `md8-request\n`; the
+body reads it with `await Io.recvStallRaw c 60s 1024`, derives the reply
+`md8-request\nmd8-reply\n`, sends it with `await Io.sendAllRaw c #[reply]`, records `Io.closeRaw c`,
+and returns.
+
+**Then.**
+
+- The client receives exactly the derived reply bytes and then EOF.
+- The body, the read resume and the write resume all ran on the loop owner thread recorded before the
+  route; the request/response hex values are the derived values and `closeRaw` returned `true`.
+- `directOpCounts` satisfies `afterHits = beforeHits + 2` (one direct swept read and one direct
+  `sendAll`; `closeRaw` is uncounted) and `afterFallbacks = beforeFallbacks`.
+- The route returns `.ok ()`.
+- After one no-op `Runtime.runOn` on the loop, binding the exact announced address succeeds (the
+  affirmative listener-close control), and the rebound listener is closed.
+
+**Reachability / Base observation — `red` (base `c4373a601aeeeda8db413209c01520cfdc202e79`).** At
+`c4373a6` the ordinary `serveShared` body receives the general `Conn`; its raw leaves take the general
+ticketed path and never touch the direct table, so the observed run fails at its own `Then`:
+
+```
+MD8 Then failed: directOpCounts delta is hits=0 fallbacks=0, expected hits=2 fallbacks=0
+```
+
+with the same run's record showing the general-route control outcomes green
+(`serve=ok|rebind=ok|closeOk=1|requestHex=6d64382d726571756573740a|responseHex=6d64382d726571756573740a6d64382d7265706c790a`,
+all three tids equal to `loopOwnerTid`), which establishes that the harness reaches the assertion
+through the loopback/close/rebind detector. The boundary exists at base and the behavior is new
+only in path selection/counters.
+
+**Explicit limits.** One connection, one request/response; no deadline expiry (the harness instant is
+not advanced); no timing or H1 codec claim; counts assume no other raw leaves on that fresh loop.
+
+**Why.** The normal ordinary single-owner echo route must select the owner-only direct slot table on
+its qualified shape, move bytes on the loop owner thread, close once and leave the listener rebindable,
+without a new serving entry point or a public API change.
+
+## MD9 — ordinary `serveShared` fallback cross-thread/control, close/stop/no-loss, raw-throw precedence
+
+**Actor.** A standalone compiled LeanIn application serving one connection per fresh arm through
+`Runtime.serveShared` inside `Runtime.withCarrierLoop`/`Runtime.runOn`, a deterministic loopback
+client, a dedicated non-owner OS thread (arm a), a steward thread using `Sched.Executor.stop` (arm c),
+and the fixture's affirmative bind-close-rebind control (arms d1/d2).
+
+**Boundary.** `Runtime.serveShared`, the body `Conn`, raw leaves `Io.recvRaw`/`Io.sendRaw`/
+`Io.sendAllRaw`/`Io.recvWithdrawable`/`Io.closeRaw`, `Io.CarrierLoop.directOpCounts`, callback thread
+ids, loopback bytes/EOF, `Sched.Executor.stop`, and the route return `Except IO.Error Unit`.
+
+**Given / When / Then (separate caller process and fresh loop per arm).**
+
+- **MD9a cross-thread raw leaf.** The body registers a direct `recvRaw c 1` (bridged through a
+  `RawCell`), writes the `md9a-read-ordered` marker and releases a gate to a dedicated non-owner OS
+  thread. The client waits for the marker, sends `R`, and reads to EOF; the foreign thread waits for
+  the gate and calls `sendRaw c #[md9a-foreign]`. Both callbacks run on the loop-owner tid, the foreign
+  caller tid differs from it, the read hex is `R`, the foreign write hex is `md9a-foreign`, `closeRaw`
+  returned `true`, and the client receives exactly `md9a-foreign` then EOF. Counters are
+  `directHits=1, fallbacks=1`.
+- **MD9b control/withdrawable fallback.** The body calls `recvWithdrawable c 1 resume` (fallback),
+  invokes the returned withdrawal action before the client sends, then registers a direct
+  `recvRaw c 1` after writing the `md9b-read-ordered` marker. The withdrawable resume count is `0`;
+  the client sends `C` and receives no bytes then EOF; the direct read returns exactly `C` on the
+  loop-owner tid; `closeRaw` returned `true`; counters are `directHits=1, fallbacks=1`.
+- **MD9c stop no-loss.** The body registers a direct `recvRaw c 1`, writes `bodyReadArmed`; the steward
+  waits for that marker, calls `Executor.stop`, then writes `stopped`. The client waits for `stopped`
+  before sending `Q`. The body receives `Q`, replies `Q-md9c-reply` with direct `sendAllRaw`, closes
+  and reaches its terminal once. The route returns `.ok ()` after the drain (not early, not hung), the
+  client receives exactly the reply then EOF, the steward reports no error, and counters are
+  `directHits=2, fallbacks=0`.
+- **MD9d1 raw callback throw / close-on-exit precedence.** The body registers a direct
+  `recvRaw c 1` whose callback throws `IO.userError "md9d-raw-throw"` before any terminal, then parks
+  on an unresolved `RawCell`. The client sends `X` and observes EOF with no bytes; the route returns
+  `.error` with `userError` `md9d-raw-throw`; the body never reaches its own terminal marker; counters
+  are `directHits=1, fallbacks=0`; after one no-op `runOn` the announced address binds again, and the
+  affirmative bind-close-rebind control (`rebindControl=ok`) holds in the same invocation. No second
+  terminal or close is reported (the serve text is the first user error, not the settled-twice
+  refusal).
+- **MD9d2 normal body error control.** A separate arm whose body throws `IO.userError "md9d-body-error"`
+  on its first step after recording its entry tid: the route returns `.error` with
+  `userError` `md9d-body-error`, the client observes EOF with no bytes, the same-run bind-close-rebind
+  control holds, the announced address binds again after one no-op `runOn`, and counters are
+  `directHits=0, fallbacks=0`.
+
+**Reachability / Base observation — `red` (base `c4373a601aeeeda8db413209c01520cfdc202e79`).** At
+`c4373a6` the ordinary `serveShared` body receives the general `Conn`; `recvRaw`/`sendRaw`/
+`recvWithdrawable` never touch the direct table, so `directHits` (and `fallbacks`) deltas are `0`. The
+observed run fails at MD9a's own counter `Then`:
+
+```
+MD9 Then failed: MD9a directOpCounts delta hits=0 fallbacks=0, expected hits=1 fallbacks=1
+```
+
+with the same run's record showing the data/thread/close detector green
+(`serve=ok|closeOk=1|readHex=52|writeHex=6d6439612d666f726569676e`, read/write/body tids equal to
+`loopOwnerTid`, foreign tid distinct). The base run records the same general-path result
+for arms (a)-(c) (data/order/stop hold; their counter assertions fail) and arm (d)'s listener
+close/rebind and error return already hold at base as the detector control. A failure in build,
+marker wait, watchdog or a failed affirmative control is a setup error (`2`), not a scenario `Then`
+failure.
+
+**Explicit limits.** Local loopback only; counts are per fresh loop; the cross-thread callback-on-loop
+claim is for this empty-route fallback shape; arm (b) follows the existing withdrawable semantics (late
+completion after withdrawal is ignored); arm (d1) leaves the parked `RawCell` unresolved after the
+first-wins terminal, deliberately not exercising a second callback; arm (d2) has no raw leaf so its
+expected counters are 0/0; no timer, deadline expiry or timing/throughput claim.
+
+**Why.** The ordinary route must keep deterministic general-path fallback for cross-thread and
+control/withdrawable raw leaves with unchanged bytes, ordering, callback placement and result
+semantics, preserve stop/drain no-loss, and close once with first-wins error precedence when a direct
+raw callback throws before any terminal.
+
 ## MD7 — documentation and measurement-record pin
 
 **Actor.** A documentation reader or verifier invoking the fixture from the repository root.
@@ -396,83 +529,152 @@ retain the guarded scoped path and the pure-attempt inline result.
 **Boundary.** Tracked files `docs/interface.md`, `docs/async-guide.md`,
 `docs/design/12-machine-spec.md`, `docs/design/07-compiled-machines.md`,
 `docs/design/05-cancellation.md` (the two scoped/no-scope wording corrections only),
-`docs/PERFORMANCE.md` (new §17), and any optional committed `bench/results` sidecar, read as files.
-No build, executable, network service, model or live clock is involved.
+`docs/PERFORMANCE.md` (§17, §18 and §19), `tests/machine-direct-connection-contract.md` (the `SOURCE`
+mode sentence only), and any optional committed `bench/results` sidecar, read as files. No build,
+executable, network service, model or live clock is involved.
 
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` has the two F246 `io` rows `LeanIn.Runtime.serveSingleOwner` and
-  `LeanIn.Runtime.Io.CarrierLoop.directOpCounts` in its awaitability table; the direct-serve passage
-  names the `serveSingleOwner` signature and body shape, the direct raw leaves
-  `recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw`/`closeRaw`, inline owner-thread direct slots,
-  `recvStallRaw` wheel deadlines, unchanged opaque `Conn` and `Op.Interface`/`Op.leanIn`, every
-  fallback shape (default context, `serveShared`/group/pinned, cross-thread, occupied same-direction
-  slot, withdrawable/timeout/control, awaited `Conn.*`, `sleepRaw`/`acceptRaw`, unresolvable wheel
-  deadline), overlapping-write fallback and unsupported overlapping reads, the exact
-  `Conn.setDelivery` direct-view refusal text, general-path per-connection accounting, no
-  timing/throughput promise, and separate local H1-shaped fixture cost (`sc-http-lean`
-  `#141/#142/#143`, `docs/PERFORMANCE.md` §17). The `directOpCounts` passage pins `(directHits,
-  fallbacks)` semantics, raw-leaf-only counting, uncounted `closeRaw`, and uncounted awaited
-  `Conn.*` general-path calls.
-- `docs/async-guide.md` has the `### Serving one caller-owned loop directly` section with the
+- `docs/interface.md` keeps its awaitability table region byte-identical (591 table rows, 10 class
+  headings, sha256 `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`, the 21
+  machine-direct rows unchanged) and its 82-row MT refusal table unchanged (sha256
+  `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
+  rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The
+  caller-owned `serveShared` passage pins automatic direct-view delivery on the qualified
+  single-owner shape (`ctx != 0`, not pinned, no owner lane, empty delivery route, accepting loop the
+  calling thread's current loop and not stopping), with no separate entry point; the raw leaves
+  `recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw` taking the owner-only direct slot table with no
+  per-operation ticket/raw-registry/`Task`/`Cancel`/route/`OwnerStop` registration and `recvStallRaw`
+  wheel deadlines; internal publication of the serving root's delivery route on the direct view for
+  awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations; unqualified shapes
+  delegated unchanged to the general path; the exact `Conn.setDelivery` refusal text unchanged;
+  unchanged public signatures and `Conn`/`Op.Interface` contracts; and no timing or throughput
+  promise. The direct-serve passage names the `serveSingleOwner` signature and body shape, the
+  direct raw leaves `recvRaw`/`recvStallRaw`/`sendRaw`/`sendAllRaw`/`closeRaw`, inline owner-thread
+  direct slots, `recvStallRaw` wheel deadlines, unchanged opaque `Conn` and
+  `Op.Interface`/`Op.leanIn`, every fallback shape (default context, non-qualifying `serveShared`
+  shapes, group/pinned, cross-thread, occupied same-direction slot, withdrawable/timeout/control,
+  awaited `Conn.*`, `sleepRaw`/`acceptRaw`, unresolvable wheel deadline), overlapping-write fallback
+  and unsupported overlapping reads, the exact `Conn.setDelivery` direct-view refusal text,
+  general-path per-connection accounting, no timing/throughput promise, and separate local H1-shaped
+  fixture cost (`sc-http-lean` `#141/#142/#143`, `docs/PERFORMANCE.md` §17). The `directOpCounts`
+  passage pins `(directHits, fallbacks)` semantics, raw-leaf-only counting, uncounted `closeRaw`,
+  and uncounted awaited `Conn.*` general-path calls.
+- `docs/async-guide.md` has the `### Serving one caller-owned loop directly` section with ordinary
+  `Runtime.serveShared` automatic direct delivery on the qualified single-owner shape and no
+  separate entry point, the `Shared.ofEAsync` example, the retained opt-in
   `serveSingleOwner`/`CompletionOf` body shape, `Op.Interface`/`Op.leanIn` code form and no new
-  classifier builder, the direct/fallback/refusal limits and counter rules, no timing/throughput
-  promise, and separate H1 codec cost; its VM runner fast-path passage states the no-scope `runK`
-  fast path (raw leaves, no per-leaf mutex gate/withdrawable wrapper, unguarded `ioLeaf`), the retained
-  guarded scoped path, pure-body `runAsync` inline normalization including `VM.attempt (pure v)`, the
+  classifier builder, the direct/fallback/route-publication/refusal limits and counter rules, no
+  timing/throughput promise, and the separate H1 codec cost with the `docs/PERFORMANCE.md` §18
+  measurement reference; its VM runner fast-path passage states the no-scope `runK` fast path (raw
+  leaves, no per-leaf mutex gate/withdrawable wrapper, unguarded `ioLeaf`), the retained guarded
+  scoped path, pure-body `runAsync` inline normalization including `VM.attempt (pure v)`, the
   private lock-free single-shot cell with `Std.Mutex` absent, inline/cross-carrier once-only resume,
   and unchanged public `RawCell`/`runToCell`/`runAsyncScoped`/scoped semantics.
-- `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` each state that direct
-  single-owner connections and VM no-scope/pure-body/lock-free `runAsync` paths add no compiler
-  form, awaitability row, generated declaration or rewrite; they preserve `Conn`/`Op.Interface`/
-  `Op.leanIn` lowering, the direct/fallback/refusal limits, guarded scoped path and separate H1 codec
-  cost. `docs/design/05-cancellation.md` states the scoped (`scope = some`) delivery-vs-cancellation
+- `docs/design/12-machine-spec.md` and `docs/design/07-compiled-machines.md` state that ordinary
+  `Runtime.serveShared` selects direct delivery automatically on the qualified single-owner shape
+  with no separate entry point, alongside the retained opt-in `Runtime.serveSingleOwner` entry and
+  its caller-owned-loop `IO` body shape; both state that on an ordinary `Runtime.serveShared` body's
+  qualified direct view the serving root's delivery route is published internally on the accepted
+  connection before the body runs (the direct view shares the accepted connection's route cell), so
+  awaited `Conn.*`/`Op.Interface` general fallbacks and owner-lane continuations on that direct view
+  keep the existing routing, while the `Runtime.serveSingleOwner` direct view publishes no route; both
+  state the owner-thread direct
+  raw leaves, the exact fallback list (default context, non-qualifying `serveShared` shapes,
+  group/pinned connections, cross-thread calls, occupied same-direction slots,
+  withdrawable/timeout/control forms, awaited `Conn.*` and unswept deadlined reads), unsupported
+  overlapping reads, refusal of `Conn.setDelivery` on a direct view, unchanged
+  `Conn`/`Op.Interface`/`Op.leanIn` lowering, and that direct single-owner connections and VM
+  no-scope/pure-body/lock-free `runAsync` paths add no compiler form, awaitability row, generated
+  declaration or rewrite while preserving the guarded scoped path and separate H1 codec cost; both
+  carry the `docs/PERFORMANCE.md` §17 and §18 measurement references, and
+  `docs/design/07-compiled-machines.md` additionally pins unchanged `closeRaw` and wheel-swept
+  `recvStallRaw` deadlines and the general-path per-connection accounting. `docs/design/05-cancellation.md` states the
+  scoped (`scope = some`) delivery-vs-cancellation
   guard/scope-wait path and that the no-scope/single-owner path bypasses per-leaf guards while
   retaining the guarded general path, with these two anchored paragraphs and no other line on that
   page carrying `single-owner`/`no-scope` wording.
-- `docs/PERFORMANCE.md` keeps §1-§17 headings in order (§15/§16 headings before §17) and adds
+- `docs/PERFORMANCE.md` keeps §1-§19 headings in order (§15, §16, §17, §18 then §19) and retains
   `## 17. Single-owner machine-direct connections and VM no-scope/`runAsync` cost (measured on
-  `ec36dfc`)` with §17.1-§17.5. §17.1 pins measured date/times, host `guanyin`, kernel `6.18.67`,
-  CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online CPUs, head `ec36dfc` and base `86ff04b`
-  commits, isolated base archive, local-loopback echo workloads using the loop's normal wheel reading
+  `ec36dfc`)` with §17.1-§17.5 all pinned byte-for-byte: §17.1 measured date/times, host `guanyin`,
+  kernel `6.18.67`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 online CPUs, head `ec36dfc` and
+  base `86ff04b` commits, isolated base archive, local-loopback echo workloads on the normal wheel
   with a 60,000 ms `recvStallRaw` deadline and no `HarnessClock`, H1 workloads with matching
-  deterministic `HarnessClock` (`swept = true`) and a loop-armed timer, 1,000-iteration whole-process
-  VM workloads, callgrind exchange protocol, exact primary and
-  repeat load snapshots, and no cloud worker. §17.2, §17.3 and §17.4 table cells are compared by
-  exact identity with the recorded echo/H1, VM (`runK`, `runAsync`, `pure-attempt`, `scoped`) and
-  six-cycle paired rows; no numeric cell is bounded or compared against a timing threshold or ratio.
-  §17.4 pins the paired order/load note, the `inconclusive; no throughput claim` decision, the
-  prior-cycle bug note and `measure_paired` reset note, the keep decision, and all residuals/limits
-  (H1 codec separate, raw leaves-only counts, overlapping-read exclusion, unexercised direct deadline
-  expiry, whole-process VM counts, one native cell per non-pure machine, external scratch records).
-  §17.5 pins the 11 exact `MEASURE` command lines (primary echo/H1/VM/paired and repeat echo/H1).
-  Existing required doc snippets are left to the separate gate re-runs (MA17/MI6/LB8/DM2/PR-g/PR-i/
-  EN1/EN2).
+  deterministic `HarnessClock` (`swept = true`) and a loop-armed timer, 1,000-iteration
+  whole-process VM workloads, callgrind exchange protocol, exact primary/repeat load snapshots, no
+  cloud worker; §17.2, §17.3 and §17.4 table cells compared by exact identity with the recorded
+  echo/H1, VM (`runK`, `runAsync`, `pure-attempt`, `scoped`) and six-cycle paired rows with no
+  numeric cell bounded or compared against a timing threshold or ratio; §17.4 paired order/load
+  note, `inconclusive; no throughput claim` decision, prior-cycle bug and `measure_paired` reset
+  note, keep decision, and all residuals/limits; §17.5 the 11 exact `MEASURE` command lines (primary
+  echo/H1/VM/paired and repeat echo/H1). It adds
+  `## 18. Ordinary serveShared single-owner direct delivery and pinned-body-await S2 profile (measured on 8b87d04)`
+  with §18.1-§18.5: §18.1 provenance (`b79cb0d` isolated base archive outside the repository with
+  its archive-creation command, head `8b87d04` measured on that clean commit, head rows labeled
+  `--commit 8b87d0446c545754fee124801a657053519d0288`, head commands run from a clean checkout at
+  `8b87d04`, `--commit` as an unvalidated metadata label against `--tree`, the post-`8b87d04`
+  doc-comment-only change to `Io.directViewPlan` leaving `8b87d04` the measured runtime commit,
+  no cloud worker), workloads/method and exact
+  load snapshots (echo base `10.58,12.88,12.14` / `11.02,12.93,12.16` and head
+  `11.02,12.93,12.16` / `10.62,12.82,12.13`; h1 base `10.25,12.71,12.10` / `10.55,12.73,12.11`
+  and head `10.55,12.73,12.11` / `9.94,12.57,12.06`); §18.2 exact callgrind tables
+  (`ordinary-echo` base 54,131,056/4,158,154 and head 40,920,003/2,051,235; `ordinary-h1` base
+  62,781,067/4,592,526 and head 50,472,238/2,549,998) and key-count tables (222,111/190,000/n-a and
+  n/a/n/a/702,004 for echo; 222,111/190,000/n-a and n/a/n/a/702,004 for h1), deltas (echo Ir
+  −13,211,053/−24.4% and locks −2,106,919/−50.7%; h1 Ir −12,308,829/−19.6% and locks
+  −2,042,528/−44.5%), key-count note and decision; §18.3 the six paired rows exact
+  (44,865.18/48,839.57/1.0886, 46,645.27/48,803.82/1.0463, 46,467.11/42,217.96/0.9086,
+  47,544.34/46,792.38/0.9842, 46,967.32/47,629.03/1.0141, 47,165.81/48,516.84/1.0286), median
+  `~1.021`, range `0.9086–1.0886`, `inconclusive; no throughput claim`, paired load note (started
+  and held at `10.19,12.57,12.06` through cycle 5, moving to `9.69,12.43,12.02` at cycle 6), and
+  limits/residuals; §18.4 exact perf command block (local scratch perf binary copy from the Nix perf
+  7.3.8 wrapper store path and CPU-profile output directories), perf 7.3.8 path/GC rationale,
+  `perf_event_paranoid=2`, the literal `SOURCE` materialization and four server executables'
+  compile/link commands (`lake build controls`, filtered `controls.rsp`, `lake env lean --stdin -c`,
+  `lake env leanc -o` with `@rsp`), source note,
+  perf table values/sample counts/event counts/loads (echo base 1,016 (header 1K)/1,017,017,016;
+  echo head 953/953,953,953; h1 base 556/556,556,556; h1 head 518/518,518,518) and symbol-change
+  note with deltas `ordinary-echo` −63,063,063 ns (−6.2%) and `ordinary-h1` −38,038,038 ns (−6.8%);
+  §18.5 pinned-await rounds 100/200 rows (21,724,455/782,440 and 43,431,344/1,574,800), deltas
+  (21,706,889/792,360 = 217,068.89 Ir/round, 108,534.44 Ir/await, 7,923.6 lock-sum/round), symbol
+  self-Ir table (38,400/13,400/18,400/14,800/14,600, sum 99,600 = 996/round = 498/await ~0.46%),
+  non-material disposition (#232 S2 deferred/closed, no second fast path, `Async.lean`/
+  `DefuncEcho.lean` unchanged), limits, and the 7 exact `MEASURE` command lines with scratch out
+  directories outside the repository and head
+  `--commit 8b87d0446c545754fee124801a657053519d0288`. It also keeps the exact L256
+  `## 19. Lock/executor hot-path owner-direct and fallback fast paths (measured on 14a0ea4)`
+  heading after §18 with its seven ordered subsections `### 19.1`–`### 19.7` and their measured
+  base `c4373a601aeeeda8db413209c01520cfdc202e79`/final
+  `14a0ea4db97f4f99762118013ded8914520e82e8` provenance lines. Existing required doc snippets are left to
+  the separate existing checks
+  (MA17/MI6/LB8/DM2/PR-g/PR-i/EN1/EN2).
 
-**Reachability / Base observation — `new surface`.** In an isolated base archive of
-`86ff04b280e12ec58fec810054a1bd214aacf4ec`, the absence search over the six owned docs:
+**Reachability / Base observation — `red` (base `c4373a601aeeeda8db413209c01520cfdc202e79`).**
+At base `c4373a6` the existing §17 pins hold (the unchanged MD7 run exited `0` with `MD7 Then
+holds - ... PERFORMANCE §17 metadata/tables/invocations/decision/limits pinned by text identity`),
+while the updated `docs/interface.md` serveShared direct-delivery wording, the updated
+`docs/async-guide.md` automatic-selection/route-publication wording, and `docs/PERFORMANCE.md` §18
+are absent. With the updated test files copied over the isolated base scratch tree,
+the same focused command exited `1` at MD7's own assertion:
 
-```bash
-LC_ALL=C grep -R -nE '^## 17\.|serveSingleOwner|directOpCounts|Direct single-owner connections and VM no-scope|The single-owner direct serve route|VM runner fast paths keep the guarded scoped path|pure-body normalization|lock-free single-shot' \
-  docs/interface.md docs/async-guide.md docs/design/12-machine-spec.md \
-  docs/design/07-compiled-machines.md docs/design/05-cancellation.md docs/PERFORMANCE.md
+```
+MD7 Then failed: MD7 Then: interface serveShared direct-delivery passage required statement is absent
+  statement: On the qualified single-owner shape — the connection is accepted on a carrier-owned context `ctx != 0`, is not pinned, has no owner lane and an empty delivery route, and the accepting loop is the calling thread's current loop and is not stopping — an ordinary `Runtime.serveShared` body receives a direct-view `Conn` automatically, with no separate entry point
 ```
 
-exited `1` with zero lines (`absence_exit=1 absence_lines=0`), and `grep -nE '^## 17\.'
-docs/PERFORMANCE.md` exited `1` (no §17). The same text detector on the same base files is
-sensitive: it finds the existing `## 15.` and `## 16.` headings at lines 3546 and 3752 and existing
-pinned phrases `serveShared` (9 lines), `VM.runAsync` (11), `RawCell` (67) and `connects` (2). These
-documentation/measurement statements are `new surface` at `86ff04b`; no reconstructed cut was made.
+The same base tree still matches the §17 heading and exact tables (they are untouched), but has no
+`## 18.` heading or §18 subsections and no `## 19.` heading or §19 subsections. The boundary exists and the documentation statements are new.
 
 **Explicit limits.** MD7 is a pure documentation/record identity pin: it builds/runs nothing, asserts
 no timing magnitude, percentile, ratio or speedup, and calls no internal Lean entry point. Exact
-measured numbers are checked only for identity against the recorded §17 rows, never as a threshold;
-existing doc-snippet gates remain separate.
+measured numbers are checked only for identity against the recorded §17 and §18 rows, never as a
+threshold; existing doc-snippet checks remain separate.
 
-**Why.** The supported direct/VM shape, its fallback and scope limits, and the measured evidence
-must be documented and pinned so a reader can verify the claims and the §17 numbers by identity
-without turning measurements into timing assertions.
+**Why.** The supported direct/VM shape, the ordinary `serveShared` automatic direct selection, its
+fallback and scope limits, and the measured §17/§18 and documented §19 evidence must be documented and pinned so a
+reader can verify the claims and the recorded numbers by identity without turning measurements into
+timing assertions.
 
 ## Measurement mode (`MEASURE`) — non-asserting
 
@@ -484,13 +686,20 @@ measured row with fixed field order:
 `loadBefore`, `loadAfter`, `command`, `conns`/`rounds`/`payload`/`iterations`/`cycles` as applicable,
 `out`, `ir`, `locks`, `keyCounts`, `decision`, `limits`.
 
-Options: `--workload echo|h1|vm|paired`, `--side base|head` (single-side), `--tree <repo-root>`,
-`--out <scratch-dir-outside-repo>`, `--commit <sha>` (for paired, the base commit when the base tree
-archive has no `.git`; the head commit is read from the head tree), `--conns`, `--rounds`, `--payload`,
-`--iterations`, `--cycles`, plus `--base-tree <base-tree>` for paired when `--tree` is the head
-tree. Missing required options, its required tools (`valgrind`, `callgrind_control`,
+Options: `--workload echo|h1|ordinary-echo|ordinary-h1|pinned-await|vm|paired|paired-ordinary`,
+`--side base|head` (single-side), `--tree <repo-root>`,
+`--out <scratch-dir-outside-repo>`, `--commit <sha>` (for paired or paired-ordinary, the base commit
+when the base tree archive has no `.git`; the head commit is read from the head tree), `--conns`,
+`--rounds`, `--payload`, `--iterations`, `--cycles`, plus `--base-tree <base-tree>` for paired or
+paired-ordinary when `--tree` is the head tree. Missing required options, its required tools
+(`valgrind`, `callgrind_control`,
 `callgrind_annotate`, `python3`, `lake`), a setup timeout, a missing commit, an output directory
 inside the repository, or a missing expected record exits `2`.
+
+`SOURCE` is a non-asserting helper: `--workload ordinary-echo|ordinary-h1 --side base|head --out
+<path-outside-repo>` writes the same embedded ordinary `MEASURE` caller source to the output path
+without building, compiling or running it and exits `0`; missing selector arguments or an output
+path inside the repository exits `2`.
 
 - `echo`: base `serveShared` general raw body (`recvStallRaw`/`sendAllRaw`/`closeRaw`) and head
   `serveSingleOwner` direct raw body, same compiled async handler and deterministic client
@@ -501,6 +710,19 @@ inside the repository, or a missing expected record exits `2`.
   `HarnessClock` with `swept = true` and a long timer armed on the loop owner thread before serving,
   so both read against the same virtual wheel reading (0) and only the route/data-path differs;
   same callgrind protocol. Local H1-shaped fixture only; H1 codec cost remains in sc-http-lean.
+- `ordinary-echo`: base and head both compile the ordinary `Runtime.serveShared` raw echo caller
+  (`Shared.ofEAsync` over `recvStallRaw`/`sendAllRaw`/`closeRaw`), so a base v0.25 tree and the head
+  tree run the identical ordinary caller; same deterministic client and callgrind protocol.
+- `ordinary-h1`: base and head both compile the ordinary `Runtime.serveShared` caller over the
+  `async def` `Op.Interface` handler (`Op.read`/`Op.sendAll`/`Op.close`) with the same deterministic
+  `HarnessClock` `swept = true` setup on both sides; local H1-shaped fixture only, H1 codec cost
+  remains in sc-http-lean.
+- `pinned-await`: temporary caller with a compiled pinned-body echo handler over `PinnedConn`
+  (`awaitOp` over `recvAsync`/`sendAsync`) served through `Runtime.serveGroupCarriers` on a
+  one-worker executor with one carrier; the existing echo client protocol drives it and `keyCounts`
+  reports `pinnedAwaitOp`, `commitCallerItem`, `OwnerStop_register`, `OwnerStop_commit`,
+  `OwnerStop_identifies`, `recvAsync`, `sendAsyncCore`; runs with different `--rounds` values (for
+  example 100 and 200 at payload 16) yield per-await count deltas.
 - `vm`: standalone temporary executable with arms `runK` (no-scope pipe-pair `recv`/`send` leaves),
   `runAsync` (per-call leaf machine), `pure-attempt`
   (`VM.runAsync (VM.attempt (pure (1 : Nat)))` in a bounded loop, with the no-cell pure return
@@ -515,9 +737,13 @@ inside the repository, or a missing expected record exits `2`.
   `baseRps`, `headRps`, `ratio` (`headRps / baseRps`), order, host/load/commit/command;
   `decision=inconclusive; no throughput claim` and no ratio/duration bound is asserted. Raw logs go
   only to `--out`.
+- `paired-ordinary`: the same alternating base/head paired loop as `paired`, with the ordinary
+  `Runtime.serveShared` echo caller compiled for both the base tree and the head tree; records carry
+  `workload=paired-ordinary`, `decision=inconclusive; no throughput claim`, and no ratio/duration
+  bound is asserted. Raw logs go only to `--out`.
 
 `ir` is read from the annotate `PROGRAM TOTALS` row; `locks` from the mutex rows; `keyCounts` from
 function rows matching the named wrapper/registry/direct symbols with `n/a` for absent/folded ones.
 The raw annotate file is the source of truth; timing/count fields are diagnostic evidence only.
-MD7 pins the documentation and the recorded §17 measurement identity separately in the pure
-file-text scenario above; it asserts no measured magnitude or timing bound.
+MD7 pins the documentation and the recorded §17 and §18 measurement identity plus the §19 structure and
+heading/order separately in the pure file-text scenario above; it asserts no measured magnitude or timing bound.

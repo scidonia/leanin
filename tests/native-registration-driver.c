@@ -105,10 +105,11 @@ extern lean_object *np_uv_ctx_resolve_started(uint64_t handle);
 extern lean_object *np_uv_ctx_resolve_live(uint64_t handle);
 extern lean_object *np_uv_ctx_resolve_late(uint64_t handle);
 extern lean_object *np_ctx_raw_register(uint64_t handle, uint32_t idx, uint32_t op, lean_object *k);
+extern lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, uint32_t op, uint64_t ticket,
+                                          lean_object *k);
 extern lean_object *np_ctx_raw_count(uint64_t handle);
 extern lean_object *np_ctx_raw_take(uint64_t handle, uint32_t idx, uint32_t op);
 extern lean_object *np_ctx_raw_live(uint64_t handle);
-extern lean_object *np_uv_read(uint32_t idx, uint64_t size);
 extern int __real_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
 extern void __real_uv_cond_wait(void *cond, void *mutex);
 
@@ -377,6 +378,13 @@ static uint32_t free_ctx(const char *label, uint64_t h) {
   return v;
 }
 
+/* Bind a nonzero context's owner to the calling thread; loop-affine calls require ok 1 first. */
+static int bind_owner_ctx(const char *what, uint64_t h) {
+  u32_result r = read_u32(np_uv_ctx_bind_owner(h));
+  if (!r.ok || r.value != 1) return setup_fail(what, "np_uv_ctx_bind_owner did not return ok 1");
+  return 0;
+}
+
 /* Create A in the retained slot, release it, create B there. Prints A's and B's slot. */
 static int slot_ab(uint64_t *a, uint64_t *b) {
   uint32_t freed;
@@ -468,7 +476,11 @@ static int accept_bounded(int lfd, int ms) {
 }
 
 static int probe_read(int fd, unsigned char *buf, int max) {
-  ssize_t n = recv(fd, buf, (size_t)max, MSG_DONTWAIT);
+  ssize_t n;
+  do {
+    n = recv(fd, buf, (size_t)max, MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
   return (int)n;
 }
 
@@ -1201,12 +1213,14 @@ static int sel_nr13(void) {
   uint16_t client_port;
   int cfd1, cfd2, lfd = -1;
   (void)lfd;
+  if (bind_owner_ctx("nr13 acceptor bind", acc) != 0) return 2;
   port = ok_u32(np_uv_ctx_start_group(acc, 0, 1));
   if (port == 0) return setup_fail("nr13 acceptor", "start_group returned 0");
   client_port = (uint16_t)port;
   b = new_armed("B");
   if (b == 0) return setup_fail("nr13 target B", "creation failed");
   uint64_t b_slot = (uint64_t)(uintptr_t)g_slot;
+  if (bind_owner_ctx("nr13 target B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   add = ok_u32(np_uv_ctx_add_accept_target(acc, b));
   arm = ok_u32(np_uv_ctx_arm_accept(acc));
@@ -1222,6 +1236,7 @@ static int sel_nr13(void) {
   c = new_armed("C");
   if (c == 0) return setup_fail("nr13 successor C", "creation failed");
   uint64_t c_slot = (uint64_t)(uintptr_t)g_slot;
+  if (bind_owner_ctx("nr13 successor C bind", c) != 0) return 2;
   (void)np_uv_ctx_run_nowait(c);
   rec("event=successor|b-slot=%llu|c-slot=%llu|free=%u",
       (unsigned long long)b_slot, (unsigned long long)c_slot, freed);
@@ -1268,8 +1283,10 @@ static int sel_nr14a(void) {
   uint32_t idx = 0, ctrl_idx = 0, ctrl_events, stale_events, run;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14a B bind", b) != 0) return 2;
   if (prepare_sentinel_read(b, &idx, NULL) != 1) return setup_fail("nr14a B sentinel", "read setup failed");
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14a control bind", ctl) != 0) return 2;
   if (prepare_sentinel_read(ctl, &ctrl_idx, NULL) != 1)
     return setup_fail("nr14a control sentinel", "read setup failed");
   (void)np_uv_ctx_run_once_timeout(ctl, 0);
@@ -1289,8 +1306,10 @@ static int sel_nr14b(void) {
   uint32_t idx = 0, ctrl_idx = 0, ctrl_events, stale_events, run;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14b B bind", b) != 0) return 2;
   if (prepare_sentinel_read(b, &idx, NULL) != 1) return setup_fail("nr14b B sentinel", "read setup failed");
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14b control bind", ctl) != 0) return 2;
   if (prepare_sentinel_read(ctl, &ctrl_idx, NULL) != 1)
     return setup_fail("nr14b control sentinel", "read setup failed");
   (void)np_uv_ctx_run_nowait(ctl);
@@ -1311,10 +1330,12 @@ static int sel_nr14c(void) {
   uint64_t stale_target;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14c B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   if (!g_b_async_seen) return setup_fail("nr14c B async", "no async registration observed");
   rec("event=b-async|handle=%llu", (unsigned long long)g_b_async);
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14c control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   g_send_count = 0;
   g_win_on = 1; strcpy(g_window, "ctrl");
@@ -1342,8 +1363,10 @@ static int sel_nr14d(void) {
   int ctrl_signum = 0, stale_signum = 0;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14d B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14d control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   g_signal_count = 0;
   g_win_on = 1; strcpy(g_window, "ctrl");
@@ -1393,6 +1416,7 @@ static int sel_nr14e(void) {
   evt es[64];
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14e B bind", b) != 0) return 2;
   lfd_b = posix_listen(AF_INET, &portb);
   if (lfd_b < 0) return setup_fail("nr14e listener", "bind failed");
   idx = connect_ctx(b, 4, portb, lfd_b, &peer, 0x11u);
@@ -1401,6 +1425,7 @@ static int sel_nr14e(void) {
   lfd_c = posix_listen(AF_INET, &portc);
   if (lfd_c < 0) return setup_fail("nr14e control listener", "bind failed");
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14e control bind", ctl) != 0) return 2;
   if (connect_ctx(ctl, 4, portc, lfd_c, NULL, 0x21u) < 0) return setup_fail("nr14e control connect", "failed");
   if (!queue_connect_event(ctl, portc, 0x22u)) return setup_fail("nr14e control event", "second connect refused");
   ctl_found = first_event_of_kind(ctl, EV_CONNECT, "control");
@@ -1420,8 +1445,10 @@ static int sel_nr14f(void) {
   uint32_t idx = 0, ctrl_idx = 0, ctrl_stop, b_run, b_reads;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr14f B bind", b) != 0) return 2;
   if (prepare_sentinel_read(b, &idx, NULL) != 1) return setup_fail("nr14f B sentinel", "read setup failed");
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr14f control bind", ctl) != 0) return 2;
   if (prepare_sentinel_read(ctl, &ctrl_idx, NULL) != 1)
     return setup_fail("nr14f control sentinel", "read setup failed");
   (void)np_uv_ctx_stop(ctl);
@@ -1458,7 +1485,9 @@ static int sel_nr15a(void) {
   uint32_t ctrl_port, stale_port, b_probe;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15a B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr15a control bind", ctl) != 0) return 2;
   ctrl_port = ok_u32(np_uv_ctx_start(ctl, 0));
   rec("event=control|port=%u", ctrl_port);
   /* The sole When. */
@@ -1479,7 +1508,9 @@ static int sel_nr15b(void) {
   unsigned char loop[4] = {127, 0, 0, 1};
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15b B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr15b control bind", ctl) != 0) return 2;
   ctrl_len = take_bytes(np_uv_ctx_start_addr(ctl, 4, sarray(loop, 4), 0, 0), packed, 16);
   rec("event=control|packed-len=%d", ctrl_len);
   /* The sole When. */
@@ -1497,7 +1528,9 @@ static int sel_nr15c(void) {
   uint32_t ctrl_port, stale_port, b_probe;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15c B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr15c control bind", ctl) != 0) return 2;
   ctrl_port = ok_u32(np_uv_ctx_start_group(ctl, 0, 1));
   rec("event=control|port=%u", ctrl_port);
   /* The sole When. */
@@ -1515,9 +1548,11 @@ static int sel_nr15d(void) {
   uint32_t b_port, ctrl_port, ctrl_mode, b_mode, stale_mode;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15d B bind", b) != 0) return 2;
   b_port = ok_u32(np_uv_ctx_start_group(b, 0, 1));
   b_mode = ok_u32(np_uv_ctx_listener_mode(b));
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr15d control bind", ctl) != 0) return 2;
   ctrl_port = ok_u32(np_uv_ctx_start_group(ctl, 0, 1));
   ctrl_mode = ok_u32(np_uv_ctx_listener_mode(ctl));
   rec("event=control|port=%u|mode=%u", ctrl_port, ctrl_mode);
@@ -1534,11 +1569,15 @@ static int sel_nr15e(void) {
   uint32_t b_port, ctl_add, ctl_arm, stale_result, b_arm;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15e B bind", b) != 0) return 2;
   b_port = ok_u32(np_uv_ctx_start_group(b, 0, 1));
   if (b_port == 0) return setup_fail("nr15e B acceptor", "start_group failed");
   t = new_plain("T");
+  if (bind_owner_ctx("nr15e T bind", t) != 0) return 2;
   ca = new_plain("control-acceptor");
   ct = new_plain("control-target");
+  if (bind_owner_ctx("nr15e control-acceptor bind", ca) != 0) return 2;
+  if (bind_owner_ctx("nr15e control-target bind", ct) != 0) return 2;
   (void)np_uv_ctx_start_group(ca, 0, 1);
   ctl_add = ok_u32(np_uv_ctx_add_accept_target(ca, ct));
   ctl_arm = ok_u32(np_uv_ctx_arm_accept(ca));
@@ -1559,12 +1598,16 @@ static int sel_nr15f(void) {
   uint32_t x_port, ctl_add, ctl_arm, stale_result, x_arm;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15f B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   x = new_plain("X");
+  if (bind_owner_ctx("nr15f X bind", x) != 0) return 2;
   x_port = ok_u32(np_uv_ctx_start_group(x, 0, 1));
   if (x_port == 0) return setup_fail("nr15f X acceptor", "start_group failed");
   ca = new_plain("control-acceptor");
   ct = new_plain("control-target");
+  if (bind_owner_ctx("nr15f control-acceptor bind", ca) != 0) return 2;
+  if (bind_owner_ctx("nr15f control-target bind", ct) != 0) return 2;
   (void)np_uv_ctx_start_group(ca, 0, 1);
   ctl_add = ok_u32(np_uv_ctx_add_accept_target(ca, ct));
   ctl_arm = ok_u32(np_uv_ctx_arm_accept(ca));
@@ -1586,12 +1629,16 @@ static int sel_nr15g(void) {
   uint32_t b_port, b_add, ctl_add, ctl_arm, stale_result, b_arm_after;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15g B bind", b) != 0) return 2;
   b_port = ok_u32(np_uv_ctx_start_group(b, 0, 1));
   tb = new_plain("B-target");
+  if (bind_owner_ctx("nr15g B-target bind", tb) != 0) return 2;
   b_add = ok_u32(np_uv_ctx_add_accept_target(b, tb));
   if (b_port == 0 || b_add != 1) return setup_fail("nr15g B acceptor", "registration failed");
   ca = new_plain("control-acceptor");
   ct = new_plain("control-target");
+  if (bind_owner_ctx("nr15g control-acceptor bind", ca) != 0) return 2;
+  if (bind_owner_ctx("nr15g control-target bind", ct) != 0) return 2;
   (void)np_uv_ctx_start_group(ca, 0, 1);
   ctl_add = ok_u32(np_uv_ctx_add_accept_target(ca, ct));
   ctl_arm = ok_u32(np_uv_ctx_arm_accept(ca));
@@ -1648,11 +1695,31 @@ static void *nr15h_owner_thread(void *p) {
   evt e;
   o->rc = slot_ab(&o->a, &o->b);
   if (o->rc != 0) { nr15h_mark_failed(o); return NULL; }
+  if (bind_owner_ctx("nr15h B bind", o->b) != 0) {
+    o->rc = 2;
+    nr15h_mark_failed(o);
+    return NULL;
+  }
   o->x = new_plain("X");
+  if (bind_owner_ctx("nr15h X bind", o->x) != 0) {
+    o->rc = 2;
+    nr15h_mark_failed(o);
+    return NULL;
+  }
   o->x_port = setup_handoff_pair(o->x, o->b);
   if (o->x_port == 0) { nr15h_fail(o, "nr15h X pair", "acceptor registration failed"); return NULL; }
   o->dx = new_plain("control-acceptor");
   o->dt = new_plain("control-target");
+  if (bind_owner_ctx("nr15h control-acceptor bind", o->dx) != 0) {
+    o->rc = 2;
+    nr15h_mark_failed(o);
+    return NULL;
+  }
+  if (bind_owner_ctx("nr15h control-target bind", o->dt) != 0) {
+    o->rc = 2;
+    nr15h_mark_failed(o);
+    return NULL;
+  }
   o->dport = setup_handoff_pair(o->dx, o->dt);
   if (o->dport == 0) { nr15h_fail(o, "nr15h control pair", "registration failed"); return NULL; }
   /* The disposable stop control, on the owner TID. */
@@ -1728,6 +1795,7 @@ static int sel_nr15i(void) {
   evt e;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr15i B bind", b) != 0) return 2;
   {
     uint32_t bp = ok_u32(np_uv_ctx_start(b, 0));
     if (bp == 0) return setup_fail("nr15i B listener", "bind failed");
@@ -1735,6 +1803,7 @@ static int sel_nr15i(void) {
   }
   /* Control: the same export stops a listener, so a later pending client is not accepted. */
   l = new_plain("control-listener");
+  if (bind_owner_ctx("nr15i control-listener bind", l) != 0) return 2;
   {
     uint32_t cp = ok_u32(np_uv_ctx_start(l, 0));
     if (cp == 0) return setup_fail("nr15i control listener", "bind failed");
@@ -1797,9 +1866,11 @@ static int sel_nr16a_family(int family) {
   uint32_t stale_return;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16 B bind", b) != 0) return 2;
   lfd = posix_listen(family == 4 ? AF_INET : AF_INET6, &port);
   if (lfd < 0) return setup_fail("nr16 connect listener", "bind failed");
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16 control bind", ctl) != 0) return 2;
   ctl_idx = connect_ctx(ctl, family, port, lfd, &ctl_peer, 0x51u);
   rec("event=control|connected=%d|idx=%d", ctl_idx >= 0 && ctl_peer >= 0, ctl_idx);
   (void)np_uv_ctx_run_nowait(b);
@@ -1833,7 +1904,9 @@ static int sel_nr16c(void) {
   unsigned char buf[64];
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16c B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16c control bind", ctl) != 0) return 2;
   if (!make_conn(b, 4, 0x61u, &cb)) return setup_fail("nr16c B connection", "setup failed");
   if (!make_conn(ctl, 4, 0x62u, &cc)) return setup_fail("nr16c control connection", "setup failed");
   /* Queue the sentinel bytes in B's own connection buffer. */
@@ -1868,7 +1941,9 @@ static int sel_nr16d(void) {
   char stale_txt[64] = "", later_txt[64] = "";
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16d B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16d control bind", ctl) != 0) return 2;
   if (!make_conn(b, 4, 0x71u, &cb)) return setup_fail("nr16d B connection", "setup failed");
   if (!make_conn(ctl, 4, 0x72u, &cc)) return setup_fail("nr16d control connection", "setup failed");
   peer_write(cb.peer, "SENTINEL-D", 10);
@@ -1912,7 +1987,9 @@ static int nr16_write_case(int vectored) {
   char ctl_txt[64] = "", stale_txt[64] = "";
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16 B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16 control bind", ctl) != 0) return 2;
   if (!make_conn(b, 4, 0x81u, &cb)) return setup_fail("nr16 write B connection", "setup failed");
   if (!make_conn(ctl, 4, 0x82u, &cc)) return setup_fail("nr16 write control connection", "setup failed");
   if (vectored) {
@@ -1955,7 +2032,9 @@ static int sel_nr16g(void) {
   int ctl_eof, stale_eof;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16g B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16g control bind", ctl) != 0) return 2;
   if (!make_conn(b, 4, 0x91u, &cb)) return setup_fail("nr16g B connection", "setup failed");
   if (!make_conn(ctl, 4, 0x92u, &cc)) return setup_fail("nr16g control connection", "setup failed");
   (void)np_uv_ctx_shutdown(ctl, (uint32_t)cc.idx);
@@ -1981,7 +2060,9 @@ static int sel_nr16h(void) {
   char b_txt[32] = "";
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16h B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16h control bind", ctl) != 0) return 2;
   if (!make_conn(b, 4, 0xA1u, &cb)) return setup_fail("nr16h B connection", "setup failed");
   if (!make_conn(ctl, 4, 0xA2u, &cc)) return setup_fail("nr16h control connection", "setup failed");
   (void)np_uv_ctx_close(ctl, (uint32_t)cc.idx);
@@ -2016,7 +2097,9 @@ static int sel_nr16_meta(int which) {
   char b_hex[64] = "", stale_hex[64] = "";
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr16 meta B bind", b) != 0) return 2;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr16 meta control bind", ctl) != 0) return 2;
   if (!make_conn(b, family, 0xB0u + (uint32_t)which, &cb))
     return setup_fail("nr16 meta B connection", "setup failed");
   if (!make_conn(ctl, family, 0xC0u + (uint32_t)which, &cc))
@@ -2085,8 +2168,10 @@ static int sel_nr17a(void) {
   uint32_t stale_return;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17a B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17a control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   g_win_on = 1; strcpy(g_window, "ctrl");
   (void)resolve_ctx(ctl, "n1.control.invalid", 0xE1u);
@@ -2112,8 +2197,10 @@ static int sel_nr17b(void) {
   uint32_t token_b = 0xE12u, token_c = 0xE13u;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17b B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17b control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   /* The control runs first, so its delivery cannot complete B's pending request. */
   (void)resolve_ctx(ctl, "n1.c.invalid", token_c);
@@ -2157,11 +2244,13 @@ static int sel_nr17c(void) {
   unsigned char buf[64];
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17c B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   (void)resolve_ctx(b, "n1.c.b.invalid", token_b);
   (void)np_uv_ctx_run_nowait(b);
   g_fake_deliver = 1; (void)np_uv_ctx_run_nowait(b); g_fake_deliver = 0;
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17c control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   (void)resolve_ctx(ctl, "n1.c.ctl.invalid", token_c);
   (void)np_uv_ctx_run_nowait(ctl);
@@ -2183,11 +2272,13 @@ static int sel_nr17d(void) {
   uint32_t b_started, ctl_started, stale_started;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17d B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   (void)resolve_ctx(b, "n1.d.b.invalid", 0xE32u);
   (void)np_uv_ctx_run_nowait(b);
   b_started = ok_u32(np_uv_ctx_resolve_started(b));
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17d control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   (void)resolve_ctx(ctl, "n1.d.ctl.invalid", 0xE33u);
   (void)np_uv_ctx_run_nowait(ctl);
@@ -2206,11 +2297,13 @@ static int sel_nr17e(void) {
   uint32_t b_live, ctl_live, stale_live;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17e B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   (void)resolve_ctx(b, "n1.e.b.invalid", 0xE42u);
   (void)np_uv_ctx_run_nowait(b);
   b_live = ok_u32(np_uv_ctx_resolve_live(b));
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17e control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   (void)resolve_ctx(ctl, "n1.e.ctl.invalid", 0xE43u);
   (void)np_uv_ctx_run_nowait(ctl);
@@ -2229,8 +2322,10 @@ static int sel_nr17f(void) {
   uint32_t b_status, ctl_status, b_late, ctl_late, stale_late;
   int rc = slot_ab(&a, &b);
   if (rc != 0) return rc;
+  if (bind_owner_ctx("nr17f B bind", b) != 0) return 2;
   (void)np_uv_ctx_run_nowait(b);
   ctl = new_plain("control");
+  if (bind_owner_ctx("nr17f control bind", ctl) != 0) return 2;
   (void)np_uv_ctx_run_nowait(ctl);
   (void)resolve_ctx(ctl, "n1.f.ctl.invalid", 0xE53u);
   (void)np_uv_ctx_run_nowait(ctl);
@@ -2257,7 +2352,8 @@ static int sel_nr24(void) {
   uint64_t h = new_plain("A");
   u32_result run, control, stop, stale;
   if (h == 0) return setup_fail("nr24 context", "np_uv_ctx_new returned 0");
-  run = read_u32(np_uv_ctx_run_nowait(h)); /* unbound: the owner check refuses; only np_uv_ctx_bind_owner publishes an owner, so nothing is created or bound */
+  if (bind_owner_ctx("nr24 A bind", h) != 0) return 2;
+  run = read_u32(np_uv_ctx_run_nowait(h)); /* bound owner drives its initialized loop */
   if (!run.ok || run.value != 0) {
     rec("event=given|phase=run|ctx=%llu|kind=%s|result=%u",
         (unsigned long long)h, run.ok ? "ok" : "error", run.value);
@@ -2295,6 +2391,7 @@ static int sel_nr25(void) {
   int lfd;
   u32_result run, control, stop, stale;
   if (h == 0) return setup_fail("nr25 context", "np_uv_ctx_new returned 0");
+  if (bind_owner_ctx("nr25 A bind", h) != 0) return 2;
   lfd = posix_listen(AF_INET, &port);
   if (lfd < 0) return setup_fail("nr25 listener", "bind failed");
   run = read_u32(np_uv_ctx_run_nowait(h));
@@ -2340,6 +2437,7 @@ static int sel_nr26(void) {
   unsigned char addr[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
   u32_result run, control, stop, stale;
   if (h == 0) return setup_fail("nr26 context", "np_uv_ctx_new returned 0");
+  if (bind_owner_ctx("nr26 A bind", h) != 0) return 2;
   lfd = posix_listen(AF_INET6, &port);
   if (lfd < 0) return setup_fail("nr26 listener", "bind failed");
   run = read_u32(np_uv_ctx_run_nowait(h));
@@ -2383,13 +2481,16 @@ static int sel_nr26(void) {
 struct nr27_owner {
   uint64_t h;
   long tid;
+  u32_result bind;
   u32_result run;
 };
 
 static void *nr27_owner_thread(void *p) {
   struct nr27_owner *o = (struct nr27_owner *)p;
   o->tid = (long)syscall(SYS_gettid);
-  o->run = read_u32(np_uv_ctx_run_nowait(o->h));
+  o->bind = read_u32(np_uv_ctx_bind_owner(o->h));
+  if (o->bind.ok && o->bind.value == 1)
+    o->run = read_u32(np_uv_ctx_run_nowait(o->h));
   return NULL;
 }
 
@@ -2406,13 +2507,17 @@ static int sel_nr27(void) {
     return setup_fail("nr27 contexts", "a context creation failed");
   if (a == b || a == c || b == c)
     return setup_fail("nr27 contexts", "context handles are not distinct");
-  /* T owns A and C; U owns B by driving it on its own thread first. */
+  /* T owns A and C; U owns B by binding and driving it on its own thread first. */
+  if (bind_owner_ctx("nr27 A bind", a) != 0) return 2;
+  if (bind_owner_ctx("nr27 C bind", c) != 0) return 2;
   a_run = read_u32(np_uv_ctx_run_nowait(a));
   c_run = read_u32(np_uv_ctx_run_nowait(c));
   u.h = b;
   if (pthread_create(&th, NULL, nr27_owner_thread, &u) != 0)
     return setup_fail("nr27 owner thread", "pthread_create failed");
   pthread_join(th, NULL);
+  if (!u.bind.ok || u.bind.value != 1)
+    return setup_fail("nr27 B bind", "np_uv_ctx_bind_owner did not return ok 1 on the target owner thread");
   rec("event=given|a=%llu|b=%llu|c=%llu|tid-t=%ld|tid-u=%ld|a-run=%s|a-value=%u|c-run=%s|"
       "c-value=%u|b-run=%s|b-value=%u",
       (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, main_tid, u.tid,
@@ -2456,6 +2561,10 @@ static int sel_nr28(void) {
     return setup_fail("nr28 contexts", "a context creation failed");
   if (a == b || a == actl || a == c || b == actl || b == c || actl == c)
     return setup_fail("nr28 contexts", "context handles are not distinct");
+  if (bind_owner_ctx("nr28 A bind", a) != 0) return 2;
+  if (bind_owner_ctx("nr28 B bind", b) != 0) return 2;
+  if (bind_owner_ctx("nr28 Actl bind", actl) != 0) return 2;
+  if (bind_owner_ctx("nr28 C bind", c) != 0) return 2;
   aport = ok_u32(np_uv_ctx_start_group(a, 0, 1));
   if (aport == 0) return setup_fail("nr28 A listener", "start_group returned 0");
   b_run = read_u32(np_uv_ctx_run_nowait(b));
@@ -2590,7 +2699,7 @@ extern lean_object *__real_np_uv_ctx_events(uint64_t handle);
 extern lean_object *__real_np_uv_ctx_events_ticketed(uint64_t handle) __attribute__((weak));
 extern lean_object *__real_np_uv_ctx_take_t(uint64_t handle, uint32_t full_id, uint64_t count,
                                              uint64_t ticket) __attribute__((weak));
-extern lean_object *__real_np_uv_read(uint32_t idx, uint64_t size);
+extern lean_object *__real_np_uv_read_t(uint32_t idx, uint64_t size, uint64_t ticket);
 
 #define GATE_WORDS (3 * 256)
 #define GATE_PAYLOAD 256
@@ -2905,21 +3014,26 @@ static int g_nr9_release;
 static pthread_mutex_t g_nr9_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_nr9_cv = PTHREAD_COND_INITIALIZER;
 
-lean_object *__wrap_np_uv_read(uint32_t idx, uint64_t size) {
+lean_object *__wrap_np_uv_read_t(uint32_t conn, uint64_t size, uint64_t ticket) {
   if (g_nr9_armed) {
     g_nr9_armed = 0;
-    (void)np_ctx_raw_register(0, idx, OP_READ, g_nr9_resume);
+    uint64_t b_ticket = ticket ^ 0x51A7ULL;
+    if (b_ticket == 0 || b_ticket == ticket) b_ticket = ticket + 1;
+    u32_result admitted =
+        read_u32(np_ctx_raw_register_t(0, conn, OP_READ, b_ticket, g_nr9_resume));
     g_nr9_resume = NULL;
-    rec("event=nr9-b-admitted|idx=%u", idx);
+    rec("event=nr9-b-admitted|idx=%u|a-ticket=%llu|b-ticket=%llu|admitted=%u", conn,
+        (unsigned long long)ticket, (unsigned long long)b_ticket,
+        admitted.ok && admitted.value == 1 ? 1u : 0u);
     pthread_mutex_lock(&g_nr9_mu);
     g_nr9_staged = 1;
     pthread_cond_broadcast(&g_nr9_cv);
     while (!g_nr9_release) pthread_cond_wait(&g_nr9_cv, &g_nr9_mu);
     pthread_mutex_unlock(&g_nr9_mu);
-    rec("event=nr9-refused|idx=%u", idx);
+    rec("event=nr9-refused|idx=%u", conn);
     return lean_io_result_mk_ok(lean_box_uint32(0));
   }
-  return __real_np_uv_read(idx, size);
+  return __real_np_uv_read_t(conn, size, ticket);
 }
 
 LEAN_EXPORT lean_object *nr_nr9_wait_staged(void) {

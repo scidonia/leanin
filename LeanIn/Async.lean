@@ -323,27 +323,21 @@ public `LeanIn.Async.awaitOp`; the pinned `PinnedConnRoute.awaitOp`; and hand-wr
 `Async.finallyWith` and `Process.withSpawn` bodies.
 
 **Operation-context observation.** A non-pinned compiled machine's awaited computation runs under an
-ownerless operation context (`Ctx.unbound` derived: empty `Local`, no owner wake, no executor token and no
-recorded worker), so the task-op worker and owner-lane observations (`Task.Async.currentOwnerLane?`,
-`Task.Async.worker?`) answer `none` when awaited through this instance. A `PinnedConn`-carried pinned body
-does not use this instance: its op-route awaits lower through `(PinnedConn.route c).awaitOp` with the bound
-connection owner-lane context and observe that lane. -/
+ownerless operation context built directly (the same fields as `Ctx.unbound`: empty `Local`, no owner wake,
+no executor token and no recorded worker), so the task-op worker and owner-lane observations
+(`Task.Async.currentOwnerLane?`, `Task.Async.worker?`) answer `none` when awaited through this instance. A
+`PinnedConn`-carried pinned body does not use this instance: its op-route awaits lower through
+`(PinnedConn.route c).awaitOp` with the bound connection owner-lane context and observe that lane. -/
 instance {α : Type} :
     Machine.Awaitable (LeanIn.Task.Item → BaseIO Unit) (LeanIn.Task.Async α) α where
   await := fun push op resume fail => do
-    -- The delivery state: `none` pending, `some true` resumed, `some false` raw failure delivered. The first
-    -- terminal outcome wins between the result, the token's step-failure handler, the route-item guard and the
-    -- synchronous catch.
-    let delivery ← Std.Mutex.new (none : Option Bool)
-    let claim (outcome : Bool) : IO Bool :=
-      delivery.atomically do
-        match ← get with
-        | none => set (some outcome); return true
-        | some _ => return false
-    let claimResume := claim true
-    let claimFailure := claim false
+    -- The delivery state: one atomic word, `0` pending and nonzero once a terminal outcome is claimed.
+    -- `fetchAddRelaxed` returns the prior value, so exactly one caller — the first terminal outcome among the
+    -- result, the token's step-failure handler, the route-item guard and the synchronous catch — observes `0`
+    -- and wins; the word carries no data, only the winner.
+    let delivery ← LeanIn.Runtime.AtomicUInt64.new 0
     let onFailure : IO.Error → IO Unit := fun e => do
-      if ← claimFailure then fail e
+      if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed delivery 1) == 0 then fail e
       else throw e
     let cancel ← LeanIn.Task.Cancel.freshCleanup onFailure
     -- Wrap every item pushed through the awaited context's routes, keeping the item's own `cancel` field so
@@ -355,23 +349,28 @@ instance {α : Type} :
           try
             it.act i
           catch e =>
-            if ← claimFailure then
+            if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed delivery 1) == 0 then
               LeanIn.Task.Cancel.set cancel
               fail e
             else
               throw e }
     let route : LeanIn.Task.Item → BaseIO Unit := fun it => push (wrapItem it)
+    -- The ownerless operation context, built as one literal: the awaited routes wrap every pushed item, and no
+    -- owner lane, executor token, worker or ambient local is recorded.
     let ctx : LeanIn.Task.Ctx :=
-      { (LeanIn.Task.Ctx.unbound cancel push) with
+      { cancel := cancel
         resume := route
-        routeAt := fun _ it => route it
-        resumeShared := route }
-    let resumeOnce : α → IO Unit := fun v => do
-      if ← claimResume then resume v
+        routeAt := fun _ => route
+        resumeShared := route
+        ownerWake := none
+        executorToken := none
+        «local» := {}
+        workerKnown := false }
     try
-      op.step (fun v _ => resumeOnce v) ctx
+      op.step (fun v _ => do
+        if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed delivery 1) == 0 then resume v) ctx
     catch e =>
-      if ← claimFailure then
+      if (← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed delivery 1) == 0 then
         LeanIn.Task.Cancel.set cancel
         fail e
       else
@@ -975,6 +974,7 @@ private structure Ctx where
   inlineRet : Option InlineRet := none  -- call-site return context while compiling an inlined callback
   loops : List LoopCtx := []    -- the enclosing `while` loops, innermost first
   failTo : Option CatchRoute := none  -- the enclosing `try` extent's handler, when inside one
+  rawSpecialize : Bool := false -- emit private state helpers and call them directly at transitions
 
 /-- The explicit parameter types of a function type, in order: implicit and instance-implicit binders are
 synthesized at the call site and are not written there, so they are not counted as arguments. -/
@@ -2009,6 +2009,10 @@ private meta def stIdent (name : Name) (i : Nat) : Ident :=
 private meta def stLocalName (i : Nat) : Ident :=
   mkIdent ((Name.mkSimple s!"s{i}").eraseMacroScopes)
 
+/-- The *reference* name for specialized state helper `i` (`name.__stateStep_s{i}`). -/
+private meta def stateStepIdent (name : Name) (i : Nat) : Ident :=
+  mkIdent ((Name.mkStr name s!"__stateStep_s{i}").eraseMacroScopes)
+
 /-- Whether a pure-bound variable is used as a `sendAllRaw`/`sendRaw` data argument in the items. -/
 private meta partial def usesSendArg (ctx : Ctx) (f : Name) (items : List Item) : MacroM Bool :=
   items.anyM go
@@ -2137,13 +2141,74 @@ private meta def fieldTypeFor (ctx : Ctx) (f : Name) (b : Bind) (rest : List Ite
           (a `sendAllRaw`/`sendRaw` argument, an `if`-condition, or the argument of a parameter's arrow). \
           Ascribe it: `let {f} : T := …`"
 
-/-- A jump `name.step c (name.St.s{idx} args…)`, passing the state's live fields `args`. -/
+/-- Whether a body item tree contains a `try` handler anywhere. -/
+private meta partial def hasTryItems (items : List Item) : Bool :=
+  items.any fun
+    | .doTry .. => true
+    | .if_ _ t e => hasTryItems t || hasTryItems e
+    | .match_ _ arms => arms.any (fun (_, b) => hasTryItems b)
+    | .while_ _ b => hasTryItems b
+    | .for_ _ _ b => hasTryItems b
+    | .callback _ _ b => hasTryItems b
+    | .finally b => hasTryItems b
+    | _ => false
+
+/-- Whether an effect is a raw connection effect whose state transitions are eligible for private state-helper
+emission: `recv`, `recvTimeout`, `stallRead`, `send`, `sendAll`, or `close`. -/
+private meta def isRawConnEffect : Eff → Bool
+  | .recv .. | .recvTimeout .. | .stallRead .. | .sendAll .. | .send .. | .close .. => true
+  | _ => false
+
+/-- Whether every `await` transitively in these items classifies to a raw connection effect. -/
+private meta partial def rawEffectsOnly (ctx : Ctx) (items : List Item) : MacroM Bool := do
+  match items with
+  | [] => pure true
+  | it :: rest => do
+    let here ← match it with
+      | .await _ _ e => pure (isRawConnEffect (← classify ctx e))
+      | .if_ _ t e => do
+        if ← rawEffectsOnly ctx t then rawEffectsOnly ctx e else pure false
+      | .match_ _ arms => do
+        let mut ok := true
+        for (_, b) in arms do
+          if ok then
+            ok ← rawEffectsOnly ctx b
+        pure ok
+      | .while_ _ b => rawEffectsOnly ctx b
+      | .for_ _ _ b => rawEffectsOnly ctx b
+      | .doTry b _ h => do
+        if ← rawEffectsOnly ctx b then rawEffectsOnly ctx h else pure false
+      | .callback _ _ b => rawEffectsOnly ctx b
+      | .finally b => rawEffectsOnly ctx b
+      | _ => pure true
+    if here then rawEffectsOnly ctx rest else pure false
+
+/-- Whether a top-level `async def` machine is eligible for the private raw-effect state-helper emission:
+non-direct, non-pinned, no callbacks, no finalizer, no `try` handler, and every transitive `await` a raw
+connection effect. -/
+private meta def rawSpecializable (ctx : Ctx) (hasCallbacks : Bool) (hasFinalizer : Bool)
+    (items : List Item) : MacroM Bool := do
+  if ctx.direct || ctx.pinnedBody || hasCallbacks || hasFinalizer then
+    return false
+  if hasTryItems items then
+    return false
+  if !hasAwait items then
+    return false
+  rawEffectsOnly ctx items
+
+/-- A jump `name.step c (name.St.s{idx} args…)`, passing the state's live fields `args`. For an eligible
+raw-effect machine with specialized helpers, the jump calls the target state's private helper directly with
+the connection and field values, constructing no `St`. -/
 private meta def jumpTerm (ctx : Ctx) (idx : Nat) (args : List Name) : MacroM Term := do
-  let step := mkIdent (ctx.name ++ `step)
-  let cn := stIdent ctx.name idx
   let c := mkIdent ctx.conn
   let argTs := args.toArray.map (fun a => (mkIdent a : Term))
-  if argTs.isEmpty then `($step $c $cn) else `($step $c ($cn $argTs*))
+  if ctx.rawSpecialize then
+    let helper := stateStepIdent ctx.name idx
+    `($helper $c $argTs*)
+  else
+    let step := mkIdent (ctx.name ++ `step)
+    let cn := stIdent ctx.name idx
+    if argTs.isEmpty then `($step $c $cn) else `($step $c ($cn $argTs*))
 
 /-- The `recurse` jump: back to state 0 with the threaded parameters' current values. -/
 private meta def recurseTerm (ctx : Ctx) : MacroM Term :=
@@ -2158,12 +2223,16 @@ private meta def freshFailArg (route : CatchRoute) : Name :=
 
 /-- Jump to the active catch handler, passing the caught error expression and the handler's live fields. -/
 private meta def jumpToCatch (ctx : Ctx) (route : CatchRoute) (err : Term) : MacroM Term := do
-  let step := mkIdent (ctx.name ++ `step)
-  let cn := stIdent ctx.name route.idx
   let c := mkIdent ctx.conn
   let args : List Term := err :: route.fields.map (fun n => (mkIdent n : Term))
   let argTs := args.toArray
-  `($step $c ($cn $argTs*))
+  if ctx.rawSpecialize then
+    let helper := stateStepIdent ctx.name route.idx
+    `($helper $c $argTs*)
+  else
+    let step := mkIdent (ctx.name ++ `step)
+    let cn := stIdent ctx.name route.idx
+    `($step $c ($cn $argTs*))
 
 /-- The binding a join's result variable gets: a `RawCell.await h` whose operand is the in-scope cell of a
 typed spawn inherits `Except ε R` from that spawn; any other join keeps use-inference. -/
@@ -3560,11 +3629,14 @@ elab_rules : command
       let ((), (_finN, finStatesRev, _finK)) ← Lean.Elab.liftMacroM (act.run (1, [], 0))
       pure (some finStatesRev.reverse)
   let parentReach := inlineReachable inlineDecided cbBodies parentItems
+  let rawSpecializeOn ←
+    Lean.Elab.liftMacroM (rawSpecializable ctx (!cbDecls.isEmpty) (finBody?.isSome) parentItems)
   let parentCtx : Ctx := { ctx with
     paramTys := threadedInfo ++ aliasParamEntries paramAliases authoredInfo
     inlineCallbacks := parentReach
     wrapParams := !parentReach.isEmpty
-    paramFields := authoredInfo }
+    paramFields := authoredInfo
+    rawSpecialize := rawSpecializeOn }
   let compileAct : CompileM Unit := do
     let bodyT ← compileBody parentCtx parentItems initScope
     let bodyT' ← wrapStateBody parentCtx s0fields bodyT
@@ -3658,11 +3730,27 @@ elab_rules : command
   let indCmd ← `($[$vis?:visibility]? inductive $sn:ident where
     $[$ctors]*)
   Lean.Elab.Command.elabCommand indCmd
+  if rawSpecializeOn then
+    let helperCmds ← allStates.toArray.mapM (fun st => do
+      let binders ← st.fields.toArray.mapM (fun (f, ty) => `(bracketedBinder| ($(mkIdent f) : $ty)))
+      let helper := stateStepIdent ctx.name st.idx
+      `(private partial def $helper:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
+          ($(mkIdent c.getId) : $cty) $binders* : IO Unit :=
+        $(st.body)))
+    let helpersCmd ← `(mutual
+      $helperCmds:command*
+      end)
+    Lean.Elab.Command.elabCommand helpersCmd
   let matchAlts ← allStates.toArray.mapM (fun st => do
     let pats := st.fields.toArray.map (fun (f, _) => (mkIdent f : Term))
     let cn := stLocalName st.idx
     let patTerm ← if pats.isEmpty then `(.$cn) else `(.$cn $pats*)
-    `(matchAltExpr| | $patTerm => $(st.body)))
+    let body ← if rawSpecializeOn then
+        let helper := stateStepIdent ctx.name st.idx
+        let cId := mkIdent c.getId
+        if pats.isEmpty then `($helper $cId) else `($helper $cId $pats*)
+      else pure st.body
+    `(matchAltExpr| | $patTerm => $body))
   let stepCmd ← `($[$vis?:visibility]? partial def $stepn:ident [LeanIn.Runtime.IntoRaise $raiseTy] [LeanIn.Runtime.OutOfRaise $raiseTy]
       ($(mkIdent c.getId) : $cty) : $sn → IO Unit :=
     fun st => match st with
