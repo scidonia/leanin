@@ -156,6 +156,56 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "E276 census re-pin: LH5/contract marker lines changed DC1 M3a/M3b",
+      "changes": [
+        {
+          "item": "E276",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.27",
@@ -292,7 +342,9 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "bench/results",
         "docs/PERFORMANCE.md",
         "docs/design/02-sharing.md",
-        "docs/decisions.md"
+        "docs/decisions.md",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh"
       ],
       "overlap": "advisory",
       "order": 5,
