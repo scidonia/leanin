@@ -21374,11 +21374,15 @@ created credits. -/
     waiterGenerations := ops.filterMap ChannelOp.waiterGen? }
 
 /-- One recorded observation shared across the applicable domains: a common concrete history,
-optional read-history and channel-operation observations, plus the shared identity payload. -/
+optional read-history and channel-operation observations, the recorded common visibility-time
+cut for a present channel view, plus the shared identity payload. -/
 structure SharedObservation where
   common : ConcreteHistory
   read : Option ReadHistory := none
   channel : Option (List ChannelOp) := none
+  /-- Recorded common-history time cut at which a present channel view is taken: every common
+  channel call is visible at or before the cut or invoked strictly after it. -/
+  channelCut : Option Nat := none
   shared : DomainIdentity := {}
 deriving DecidableEq, Repr
 
@@ -34346,6 +34350,96 @@ not affect ordered projection agreement. -/
     | .close, .closed => some (.close c.args)
     | _, _ => none
 
+/-- One common call's channel occurrence, if the call is an accepted send or take, or a closed
+close. -/
+@[expose] def ConcreteCall.channelOccurrence? (c : ConcreteCall) : Option ChannelOccurrence :=
+  match c.op, c.result with
+  | .send p cr _, .accepted =>
+      some (.send { payload := p, credit := cr, receiver := none, args := c.args })
+  | .take p cr r, .accepted =>
+      some (.take { payload := p, credit := cr, receiver := some r,
+                    actor := some c.actor, args := c.args })
+  | .close, .closed => some (.close c.args)
+  | _, _ => none
+
+/-- Common calls that carry a channel occurrence, in canonical `(visibleTime, callId)` order. -/
+@[expose] def commonChannelCalls (h : ConcreteHistory) : List ConcreteCall :=
+  (canonicalCommonCalls h).filter fun c =>
+    match c.op, c.result with
+    | .send _ _ _, .accepted => true
+    | .take _ _ _, .accepted => true
+    | .close, .closed => true
+    | _, _ => false
+
+/-- Common channel calls visible at or before the recorded cut. -/
+@[expose] def commonChannelCallsVisibleThrough (h : ConcreteHistory) (cut : Nat) :
+    List ConcreteCall :=
+  (commonChannelCalls h).filter fun c =>
+    match c.visibleTime? with
+    | some t => decide (t ≤ cut)
+    | none => false
+
+/-- Common channel occurrences visible at or before the recorded cut, in canonical order. -/
+@[expose] def commonChannelOccurrencesVisibleThrough (h : ConcreteHistory) (cut : Nat) :
+    List ChannelOccurrence :=
+  (commonChannelCallsVisibleThrough h cut).filterMap ConcreteCall.channelOccurrence?
+
+/-- The recorded cut is a boundary: every common channel call is either visible through it, or
+not yet invoked, so no invocation straddles the cut. -/
+@[expose] def channelCutBoundaryOK (h : ConcreteHistory) (cut : Nat) : Bool :=
+  (commonChannelCalls h).all fun c =>
+    match c.visibleTime? with
+    | some t => decide (t ≤ cut) || decide (cut < c.invokedAt)
+    | none => decide (cut < c.invokedAt)
+
+/-- Pending payloads derived from an ordered occurrence sequence: a send adds its payload and a
+take consumes the matching payload; close leaves the pending set unchanged. -/
+@[expose] def channelOccurrencePendingPayloads (occs : List ChannelOccurrence) : List PayloadId :=
+  occs.foldl (fun acc o =>
+    match o with
+    | .send m => acc ++ [m.payload]
+    | .take m => acc.filter (fun p => decide (p ≠ m.payload))
+    | .close _ => acc) []
+
+/-- Pending credits derived from an ordered occurrence sequence: a send adds its credit and a
+take consumes the matching credit; close leaves the pending set unchanged. -/
+@[expose] def channelOccurrencePendingCredits (occs : List ChannelOccurrence) : List CreditId :=
+  occs.foldl (fun acc o =>
+    match o with
+    | .send m => acc ++ [m.credit]
+    | .take m => acc.filter (fun c => decide (c ≠ m.credit))
+    | .close _ => acc) []
+
+/-- The channel state's buffered payloads and pending credits agree with the payloads and credits
+derived from the visible occurrence sequence. -/
+@[expose] def ChannelState.bufferedOccurrencesAgree (s : ChannelState)
+    (occs : List ChannelOccurrence) : Bool :=
+  decide (s.buffer = channelOccurrencePendingPayloads occs) &&
+    decide (s.pendingCredits = channelOccurrencePendingCredits occs)
+
+private theorem commonChannelOccurrence_filterMap_eq (l : List ConcreteCall) :
+    l.filterMap ConcreteCall.channelOccurrence? =
+      (l.filter fun c =>
+        match c.op, c.result with
+        | .send _ _ _, .accepted => true
+        | .take _ _ _, .accepted => true
+        | .close, .closed => true
+        | _, _ => false).filterMap ConcreteCall.channelOccurrence? := by
+  induction l with
+  | nil => rfl
+  | cons c cs ih =>
+      rcases c with ⟨id, op, actor, recipient, args, invokedAt, returnedAt, result,
+        effects, transfers, committedAt, committedEffects, committedTransfers, returned,
+        validInput⟩
+      cases op <;> cases result <;>
+        simp [ConcreteCall.channelOccurrence?, List.filterMap_cons, List.filter_cons, ih]
+
+theorem commonChannelOccurrences_eq_calls_filterMap (h : ConcreteHistory) :
+    commonChannelOccurrences h =
+      (commonChannelCalls h).filterMap ConcreteCall.channelOccurrence? := by
+  unfold commonChannelOccurrences commonChannelCalls
+  exact commonChannelOccurrence_filterMap_eq (canonicalCommonCalls h)
+
 @[expose] def channelProjectionOccurrences (p : ChannelProjection) : List ChannelOccurrence :=
   p.occurrences
 
@@ -34364,17 +34458,32 @@ order, preserving the sequence of `xs`. -/
   | some s => decide (s.phase = .closed)
   | none => false
 
-@[expose] def channelCommonAgreementCoreB (h : ConcreteHistory)
-    (ops : List ChannelOp) : Bool :=
-  match channelProjection ops with
-  | none => false
-  | some p =>
+/-- Cut-bound channel/common agreement. A closed terminal trace requires exact ordered equality
+between the common channel occurrence sequence and the projected occurrence sequence, a valid
+cut boundary covering every common channel occurrence, and no common channel occurrence past the
+cut. An ongoing non-closed trace requires the projection to equal exactly the common channel
+occurrences visible through the recorded cut, a valid cut boundary, and, when the state is
+closing, buffered payloads and pending credits derived from that visible prefix. -/
+@[expose] def channelCommonAgreementCoreB (h : ConcreteHistory) (ops : List ChannelOp)
+    (cut : Nat) : Bool :=
+  match channelProjection ops, channelRun? channelInitial ops with
+  | some p, some s =>
       if channelRunClosedB ops then
-        listMultisetEqB (commonChannelOccurrences h) (channelProjectionOccurrences p)
+        decide (commonChannelOccurrences h = channelProjectionOccurrences p) &&
+          channelCutBoundaryOK h cut &&
+          decide (commonChannelOccurrencesVisibleThrough h cut = commonChannelOccurrences h)
       else
-        listInjectionB (channelProjectionOccurrences p) (commonChannelOccurrences h)
+        decide (channelProjectionOccurrences p =
+            commonChannelOccurrencesVisibleThrough h cut) &&
+          channelCutBoundaryOK h cut &&
+          (if s.phase = .closing then
+             s.bufferedOccurrencesAgree (commonChannelOccurrencesVisibleThrough h cut)
+           else true)
+  | _, _ => false
 
-/-- Ongoing trace-prefix predicate: any legal linear trace from the initial channel state. -/
+/-- Ongoing trace-prefix predicate: any legal linear trace from the initial channel state with
+no phase guard. A closing trace with buffered work is ongoing; an attempted illegal settlement
+has no legal trace prefix. -/
 def ChannelTracePrefix (ops : List ChannelOp) : Prop :=
   ∃ s : ChannelState, ChannelTrace channelInitial ops s
 
@@ -34384,15 +34493,16 @@ def ChannelObservationAccepted (ops : List ChannelOp) : Prop :=
   (∃ s : ChannelState, ChannelTrace channelInitial ops s ∧ s.phase ≠ .closed) ∨
     ChannelSliceAccepted ops
 
-/-- Channel/common agreement: the projection is valid, the projected operations are an accepted
-channel observation, and send/take/close occurrences match by payload, credit and exact
-attribution args (sends by producer, notice and target identity; takes by consumer owner route
-and waiter/generation; closes by notice and captured identity), with unified cross-kind
-occurrence order. A closed terminal trace requires full multiset correspondence; an
-ongoing non-closed prefix requires an ordered injection of its projected unified occurrence
-sequence into the common accepted occurrences in canonical visible order. -/
-def ChannelCommonAgreement (h : ConcreteHistory) (ops : List ChannelOp) : Prop :=
-  channelCommonAgreementCoreB h ops = true ∧ ChannelObservationAccepted ops
+/-- Channel/common agreement: the cut-bound relation holds at the recorded visibility-time cut,
+the projected operations are an accepted channel observation, and send/take/close occurrences
+match by payload, credit and exact attribution args (sends by producer, notice and target
+identity; takes by consumer owner route and waiter/generation; closes by notice and captured
+identity), with unified cross-kind occurrence order. A closed terminal trace requires exact
+ordered occurrence equality with all occurrences visible through the cut; an ongoing non-closed
+prefix requires the projected occurrence sequence to equal exactly the common occurrences
+visible through the cut. -/
+def ChannelCommonAgreement (h : ConcreteHistory) (ops : List ChannelOp) (cut : Nat) : Prop :=
+  channelCommonAgreementCoreB h ops cut = true ∧ ChannelObservationAccepted ops
 
 def SharedDomainsActivityOK (obs : SharedObservation) : Prop :=
   (commonRequiresRead obs.common = true → obs.read.isSome = true) ∧
@@ -34400,7 +34510,8 @@ def SharedDomainsActivityOK (obs : SharedObservation) : Prop :=
   (∀ r : ReadHistory, obs.read = some r →
     ReadHistoryAccepted r ∧ ReadCommonAgreement obs.common r) ∧
   (∀ ops : List ChannelOp, obs.channel = some ops →
-    ChannelObservationAccepted ops ∧ ChannelCommonAgreement obs.common ops)
+    ∃ cut : Nat, obs.channelCut = some cut ∧ ChannelObservationAccepted ops ∧
+      ChannelCommonAgreement obs.common ops cut)
 
 /-- Shared domains agree: required views from common activity are present, present read/channel
 views are accepted and in event agreement with the common history, and the metadata summary
@@ -34431,7 +34542,7 @@ theorem obligationSpecs_share_history_relation (o : ObligationId) (impl : Implem
 
 /-- Applicable-domain replay enforcement: an admitted shared observation carries common-history
 acceptance, required-view checks from common activity, applicable read and channel replay and
-event agreement, and the shared identity summary check. -/
+event agreement at the recorded channel cut, and the shared identity summary check. -/
 theorem implementation_refines_applicable_domains {impl : Implementation}
     (h : ImplementationRefines impl) {obs : SharedObservation} (hadm : impl.admits obs)
     {r : ReadHistory} (hr : obs.read = some r) {ops : List ChannelOp}
@@ -34440,12 +34551,13 @@ theorem implementation_refines_applicable_domains {impl : Implementation}
       (commonRequiresRead obs.common = true → obs.read.isSome = true) ∧
       (commonRequiresChannel obs.common = true → obs.channel.isSome = true) ∧
       ReadHistoryAccepted r ∧ ReadCommonAgreement obs.common r ∧
-      ChannelObservationAccepted ops ∧ ChannelCommonAgreement obs.common ops ∧
+      (∃ cut : Nat, obs.channelCut = some cut ∧ ChannelObservationAccepted ops ∧
+        ChannelCommonAgreement obs.common ops cut) ∧
       SharedIdentityMatches obs := by
   rcases h obs hadm with ⟨hcommon, hdom⟩
   rcases hdom with ⟨⟨hreqR, hreqC, hread, hchan⟩, hid⟩
   exact ⟨hcommon, hreqR, hreqC, (hread r hr).1, (hread r hr).2,
-    (hchan ops ho).1, (hchan ops ho).2, hid⟩
+    hchan ops ho, hid⟩
 
 /-- Every obligation id has a specification record in the register. -/
 theorem obligationSpecs_complete (o : ObligationId) :
@@ -38106,22 +38218,38 @@ private theorem not_activity_read_agreement_false {obs : SharedObservation}
   cases hag
 
 private theorem not_activity_channel_core_false {obs : SharedObservation}
-    {ops : List ChannelOp} (hchan : obs.channel = some ops)
-    (hbad : channelCommonAgreementCoreB obs.common ops = false) :
+    {ops : List ChannelOp} {cut : Nat} (hchan : obs.channel = some ops)
+    (hcut : obs.channelCut = some cut)
+    (hbad : channelCommonAgreementCoreB obs.common ops cut = false) :
     ¬ SharedDomainsActivityOK obs := by
   intro h
-  have hag := (h.2.2.2 ops hchan).2
-  unfold ChannelCommonAgreement at hag
-  have hcore := hag.1
+  rcases h.2.2.2 ops hchan with ⟨cut', hcut', _, hag⟩
+  have hcutEq : cut = cut' := by
+    rw [hcut] at hcut'
+    exact Option.some.inj hcut'
+  have hcore : channelCommonAgreementCoreB obs.common ops cut = true := by
+    rw [hcutEq]
+    unfold ChannelCommonAgreement at hag
+    exact hag.1
   rw [hbad] at hcore
   cases hcore
+
+private theorem not_activity_channel_missing_cut {obs : SharedObservation}
+    {ops : List ChannelOp} (hchan : obs.channel = some ops)
+    (hcut : obs.channelCut = none) :
+    ¬ SharedDomainsActivityOK obs := by
+  intro h
+  rcases h.2.2.2 ops hchan with ⟨cut, hcutSome, _, _⟩
+  rw [hcut] at hcutSome
+  cases hcutSome
 
 private theorem not_activity_channel_not_accepted {obs : SharedObservation}
     {ops : List ChannelOp} (hchan : obs.channel = some ops)
     (hbad : ¬ ChannelObservationAccepted ops) :
     ¬ SharedDomainsActivityOK obs := by
   intro h
-  exact hbad (h.2.2.2 ops hchan).1
+  rcases h.2.2.2 ops hchan with ⟨_, _, hacc, _⟩
+  exact hbad hacc
 
 private theorem refines_singleton_of_components {obs : SharedObservation}
     {abs : AbstractExecution} (hcommon : HistoryAccepted obs.common abs)
@@ -38385,6 +38513,7 @@ private theorem read_joined_common_accepted :
   { common := readJoinedCommonHistory,
     read := some readJoinedReadHistory,
     channel := none,
+    channelCut := none,
     shared :=
       { requestIds := [RequestId.mk 1, RequestId.mk 1],
         creditOwners :=
@@ -38614,6 +38743,7 @@ theorem read_joined_permuted_impl_refines :
   { common := historyCompletionTransferAccepted,
     read := some readCancelWinHistory,
     channel := some channelSliceGoodOps,
+    channelCut := some 1,
     shared := {} }
 
 theorem splice_read_agreement_false :
@@ -38869,6 +38999,7 @@ private theorem read_renamed_common_accepted :
   { common := readRenamedJoinedCommonHistory,
     read := some readRenamedJoinedReadHistory,
     channel := none,
+    channelCut := none,
     shared :=
       { requestIds := [RequestId.mk 4, RequestId.mk 4],
         creditOwners :=
@@ -39374,6 +39505,21 @@ identity plus the channel slice's notice and waiter-generation projections. -/
     notices := chanIds.notices,
     waiterGenerations := chanIds.waiterGenerations }
 
+private theorem channel_endpoint_cut_cases5 (cut : Nat) :
+    cut = 0 ∨ cut = 1 ∨ cut = 2 ∨ cut = 3 ∨ cut = 4 ∨ 5 ≤ cut := by
+  omega
+
+private theorem channel_endpoint_visible_through_ge_five (cut : Nat) (h : 5 ≤ cut) :
+    commonChannelOccurrencesVisibleThrough channelJoinedCommonEndpointHistory cut =
+      commonChannelOccurrences channelJoinedCommonEndpointHistory := by
+  have h1 : 1 ≤ cut := by omega
+  have h3 : 3 ≤ cut := by omega
+  simp [commonChannelOccurrencesVisibleThrough, commonChannelCallsVisibleThrough,
+    commonChannelCalls, commonChannelOccurrences, canonicalCommonCalls,
+    channelJoinedCommonEndpointHistory, ConcreteCall.channelOccurrence?,
+    ConcreteCall.visibleTime?, concreteCallVisibleOrderKey, concreteCallVisibleOrderLT,
+    insertCanonicalCommonCall, h1, h3, h]
+
 theorem channel_closing_drain_prefix_trace :
     ChannelTracePrefix channelSliceClosingDrainPrefixOps := by
   let s : ChannelState :=
@@ -39426,6 +39572,7 @@ theorem channel_closing_drain_no_take_not_observation_accepted :
   { common := channelJoinedCommonOpenHistory,
     read := none,
     channel := some channelSliceClosingDrainPrefixOps,
+    channelCut := some 3,
     shared := channelSharedIdentity channelJoinedCommonOpenHistory
       channelSliceClosingDrainPrefixOps }
 
@@ -39442,7 +39589,7 @@ theorem channel_joined_open_shared_domains :
     have hoEq : ops = channelSliceClosingDrainPrefixOps := by
       simpa [sharedChannelJoinedOpenGood] using ho.symm
     subst hoEq
-    exact ⟨channel_closing_drain_prefix_observation_accepted,
+    exact ⟨3, rfl, channel_closing_drain_prefix_observation_accepted,
       ⟨by decide, channel_closing_drain_prefix_observation_accepted⟩⟩
 
 @[expose] def channelJoinedOpenImpl : Implementation :=
@@ -39460,6 +39607,7 @@ theorem channel_joined_open_impl_refines :
   { common := channelJoinedCommonEndpointHistory,
     read := none,
     channel := some channelSliceClosingDrainOps,
+    channelCut := some 5,
     shared := channelSharedIdentity channelJoinedCommonEndpointHistory
       channelSliceClosingDrainOps }
 
@@ -39476,7 +39624,7 @@ theorem channel_joined_endpoint_shared_domains :
     have hoEq : ops = channelSliceClosingDrainOps := by
       simpa [sharedChannelJoinedGood] using ho.symm
     subst hoEq
-    exact ⟨channel_closing_drain_terminal_observation_accepted,
+    exact ⟨5, rfl, channel_closing_drain_terminal_observation_accepted,
       ⟨by decide, channel_closing_drain_terminal_observation_accepted⟩⟩
 
 @[expose] def channelJoinedImpl : Implementation :=
@@ -39494,12 +39642,13 @@ theorem channel_joined_impl_refines :
   { common := channelJoinedCommonEndpointHistory,
     read := none,
     channel := some channelSliceClosingDrainPrefixOps,
+    channelCut := some 3,
     shared := channelSharedIdentity channelJoinedCommonEndpointHistory
       channelSliceClosingDrainPrefixOps }
 
 theorem channel_prefix_against_endpoint_agreement :
     ChannelCommonAgreement channelJoinedCommonEndpointHistory
-      channelSliceClosingDrainPrefixOps :=
+      channelSliceClosingDrainPrefixOps 3 :=
   ⟨by decide, channel_closing_drain_prefix_observation_accepted⟩
 
 theorem channel_prefix_against_endpoint_shared_identity :
@@ -39515,7 +39664,7 @@ theorem channel_prefix_against_endpoint_shared_domains :
     have hoEq : ops = channelSliceClosingDrainPrefixOps := by
       simpa [sharedChannelPrefixAgainstEndpoint] using ho.symm
     subst hoEq
-    exact ⟨channel_closing_drain_prefix_observation_accepted,
+    exact ⟨3, rfl, channel_closing_drain_prefix_observation_accepted,
       channel_prefix_against_endpoint_agreement⟩
 
 @[expose] def channelPrefixEndpointImpl : Implementation :=
@@ -39533,7 +39682,7 @@ theorem channel_joined_common_requires_channel :
     commonRequiresChannel channelJoinedCommonEndpointHistory = true := by decide
 
 @[expose] def sharedChannelMissingView : SharedObservation :=
-  { sharedChannelJoinedGood with channel := none }
+  { sharedChannelJoinedGood with channel := none, channelCut := none }
 
 theorem channel_joined_missing_channel_not_refines :
     ∀ s : DomainIdentity,
@@ -39566,12 +39715,17 @@ theorem channel_joined_missing_channel_not_refines :
   { common := channelJoinedCommonEndpointWrongCreditHistory,
     read := none,
     channel := some channelSliceClosingDrainOps,
+    channelCut := some 5,
     shared := channelSharedIdentity channelJoinedCommonEndpointWrongCreditHistory
       channelSliceClosingDrainOps }
 
 theorem channel_joined_wrong_credit_core_false :
-    channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory
-      channelSliceClosingDrainOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory
+        channelSliceClosingDrainOps cut = false := by
+  intro cut
+  unfold channelCommonAgreementCoreB
+  rfl
 
 theorem channel_joined_wrong_credit_not_refines :
     ∀ s : DomainIdentity,
@@ -39581,8 +39735,10 @@ theorem channel_joined_wrong_credit_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelWrongCredit)
     (ops := channelSliceClosingDrainOps)
+    (cut := 5)
   · rfl
-  · exact channel_joined_wrong_credit_core_false
+  · rfl
+  · exact channel_joined_wrong_credit_core_false 5
 
 @[expose] def channelSliceClosingDrainConsumerSubstitutedOps : List ChannelOp :=
   [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
@@ -39596,12 +39752,17 @@ theorem channel_joined_wrong_credit_not_refines :
   { common := channelJoinedCommonEndpointHistory,
     read := none,
     channel := some channelSliceClosingDrainConsumerSubstitutedOps,
+    channelCut := some 5,
     shared := channelSharedIdentity channelJoinedCommonEndpointHistory
       channelSliceClosingDrainConsumerSubstitutedOps }
 
 theorem channel_joined_consumer_substituted_core_false :
-    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
-      channelSliceClosingDrainConsumerSubstitutedOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceClosingDrainConsumerSubstitutedOps cut = false := by
+  intro cut
+  unfold channelCommonAgreementCoreB
+  rfl
 
 theorem channel_joined_consumer_substituted_not_refines :
     ∀ s : DomainIdentity,
@@ -39611,8 +39772,10 @@ theorem channel_joined_consumer_substituted_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelConsumerSubstituted)
     (ops := channelSliceClosingDrainConsumerSubstitutedOps)
+    (cut := 5)
   · rfl
-  · exact channel_joined_consumer_substituted_core_false
+  · rfl
+  · exact channel_joined_consumer_substituted_core_false 5
 
 @[expose] def channelSliceClosingDrainGenerationSubstitutedOps : List ChannelOp :=
   [ .enterLock, .commitSendNoParked (WaiterId.mk 5) (PayloadId.mk 1) (CreditId.mk 1),
@@ -39626,12 +39789,17 @@ theorem channel_joined_consumer_substituted_not_refines :
   { common := channelJoinedCommonEndpointHistory,
     read := none,
     channel := some channelSliceClosingDrainGenerationSubstitutedOps,
+    channelCut := some 5,
     shared := channelSharedIdentity channelJoinedCommonEndpointHistory
       channelSliceClosingDrainGenerationSubstitutedOps }
 
 theorem channel_joined_generation_substituted_core_false :
-    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
-      channelSliceClosingDrainGenerationSubstitutedOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceClosingDrainGenerationSubstitutedOps cut = false := by
+  intro cut
+  unfold channelCommonAgreementCoreB
+  rfl
 
 theorem channel_joined_generation_substituted_not_refines :
     ∀ s : DomainIdentity,
@@ -39641,8 +39809,10 @@ theorem channel_joined_generation_substituted_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelGenerationSubstituted)
     (ops := channelSliceClosingDrainGenerationSubstitutedOps)
+    (cut := 5)
   · rfl
-  · exact channel_joined_generation_substituted_core_false
+  · rfl
+  · exact channel_joined_generation_substituted_core_false 5
 
 @[expose] def channelCloseOnlyConcreteCall (args : List Nat) : ConcreteCall :=
   { id := CallId.mk 0, op := .close, actor := OwnerId.mk 7,
@@ -40016,13 +40186,25 @@ theorem channel_endpoint_common_occurrence_order :
       ChannelOccurrence.kind = [.send, .close, .take] := by decide
 
 theorem channel_cross_kind_reordered_core_false :
-    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
-      channelSliceCrossKindReorderedOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceCrossKindReorderedOps cut = false := by
+  intro cut
+  rcases channel_endpoint_cut_cases5 cut with h0 | h1 | h2 | h3 | h4 | h5
+  · rw [h0]; decide
+  · rw [h1]; decide
+  · rw [h2]; decide
+  · rw [h3]; decide
+  · rw [h4]; decide
+  · unfold channelCommonAgreementCoreB
+    simp only [channel_endpoint_visible_through_ge_five cut h5]
+    rfl
 
 @[expose] def sharedChannelCrossKindReordered : SharedObservation :=
   { common := channelJoinedCommonEndpointHistory,
     read := none,
     channel := some channelSliceCrossKindReorderedOps,
+    channelCut := some 5,
     shared := channelSharedIdentity channelJoinedCommonEndpointHistory
       channelSliceCrossKindReorderedOps }
 
@@ -40034,8 +40216,52 @@ theorem channel_cross_kind_reordered_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelCrossKindReordered)
     (ops := channelSliceCrossKindReorderedOps)
+    (cut := 5)
   · rfl
-  · exact channel_cross_kind_reordered_core_false
+  · rfl
+  · exact channel_cross_kind_reordered_core_false 5
+
+@[expose] def channelSliceCrossKindReorderedSettledOps : List ChannelOp :=
+  channelSliceCrossKindReorderedOps ++ [.settleClose]
+
+theorem channel_cross_kind_reordered_settled_observation_accepted :
+    ChannelObservationAccepted channelSliceCrossKindReorderedSettledOps := by
+  let s : ChannelState :=
+    (channelRun? channelInitial channelSliceCrossKindReorderedSettledOps).getD channelInitial
+  have hrun : channelRun? channelInitial channelSliceCrossKindReorderedSettledOps = some s := by
+    decide
+  have htr : ChannelTrace channelInitial channelSliceCrossKindReorderedSettledOps s :=
+    channelRun_sound hrun
+  refine Or.inr ⟨s, htr, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+theorem channel_cross_kind_reordered_settled_core_false :
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceCrossKindReorderedSettledOps cut = false := by
+  intro cut
+  unfold channelCommonAgreementCoreB
+  rfl
+
+@[expose] def sharedChannelCrossKindReorderedSettled : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceCrossKindReorderedSettledOps,
+    channelCut := some 5,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceCrossKindReorderedSettledOps }
+
+theorem channel_cross_kind_reordered_settled_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelCrossKindReorderedSettled with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := sharedChannelCrossKindReorderedSettled)
+    (ops := channelSliceCrossKindReorderedSettledOps)
+    (cut := 5)
+  · rfl
+  · rfl
+  · exact channel_cross_kind_reordered_settled_core_false 5
 
 @[expose] def channelSliceCloseCaptureOps : List ChannelOp :=
   [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
@@ -40072,16 +40298,18 @@ theorem channel_close_capture_common_history_accepted :
 
 theorem channel_close_capture_core_true :
     channelCommonAgreementCoreB channelCloseCaptureCommonHistory
-      channelSliceCloseCaptureOps = true := by decide
+      channelSliceCloseCaptureOps 1 = true := by decide
 
 theorem channel_close_capture_agreement :
-    ChannelCommonAgreement channelCloseCaptureCommonHistory channelSliceCloseCaptureOps :=
+    ChannelCommonAgreement channelCloseCaptureCommonHistory
+      channelSliceCloseCaptureOps 1 :=
   ⟨channel_close_capture_core_true, channel_close_capture_observation_accepted⟩
 
 @[expose] def sharedChannelCloseCaptureGood : SharedObservation :=
   { common := channelCloseCaptureCommonHistory,
     read := none,
     channel := some channelSliceCloseCaptureOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelCloseCaptureCommonHistory
       channelSliceCloseCaptureOps }
 
@@ -40098,7 +40326,7 @@ theorem channel_close_capture_shared_domains :
     have hoEq : ops = channelSliceCloseCaptureOps := by
       simpa [sharedChannelCloseCaptureGood] using ho.symm
     subst hoEq
-    exact ⟨channel_close_capture_observation_accepted,
+    exact ⟨1, rfl, channel_close_capture_observation_accepted,
       channel_close_capture_agreement⟩
 
 @[expose] def channelCloseCaptureImpl : Implementation :=
@@ -40116,7 +40344,7 @@ theorem channel_close_capture_requires_channel :
     commonRequiresChannel channelCloseCaptureCommonHistory = true := by decide
 
 @[expose] def sharedChannelCloseOnlyMissingView : SharedObservation :=
-  { sharedChannelCloseCaptureGood with channel := none }
+  { sharedChannelCloseCaptureGood with channel := none, channelCut := none }
 
 theorem channel_close_only_missing_channel_not_refines :
     ∀ s : DomainIdentity,
@@ -40163,16 +40391,18 @@ theorem channel_close_no_capture_common_history_accepted :
 
 theorem channel_close_no_capture_core_true :
     channelCommonAgreementCoreB channelCloseNoCaptureCommonHistory
-      channelSliceCloseNoCaptureOps = true := by decide
+      channelSliceCloseNoCaptureOps 1 = true := by decide
 
 theorem channel_close_no_capture_agreement :
-    ChannelCommonAgreement channelCloseNoCaptureCommonHistory channelSliceCloseNoCaptureOps :=
+    ChannelCommonAgreement channelCloseNoCaptureCommonHistory
+      channelSliceCloseNoCaptureOps 1 :=
   ⟨channel_close_no_capture_core_true, channel_close_no_capture_observation_accepted⟩
 
 @[expose] def sharedChannelCloseNoCaptureGood : SharedObservation :=
   { common := channelCloseNoCaptureCommonHistory,
     read := none,
     channel := some channelSliceCloseNoCaptureOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelCloseNoCaptureCommonHistory
       channelSliceCloseNoCaptureOps }
 
@@ -40189,7 +40419,7 @@ theorem channel_close_no_capture_shared_domains :
     have hoEq : ops = channelSliceCloseNoCaptureOps := by
       simpa [sharedChannelCloseNoCaptureGood] using ho.symm
     subst hoEq
-    exact ⟨channel_close_no_capture_observation_accepted,
+    exact ⟨1, rfl, channel_close_no_capture_observation_accepted,
       channel_close_no_capture_agreement⟩
 
 @[expose] def channelCloseNoCaptureImpl : Implementation :=
@@ -40210,12 +40440,17 @@ theorem channel_close_no_capture_impl_refines :
   { common := channelCloseCaptureSubstitutedHistory,
     read := none,
     channel := some channelSliceCloseCaptureOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelCloseCaptureSubstitutedHistory
       channelSliceCloseCaptureOps }
 
 theorem channel_close_capture_substituted_core_false :
-    channelCommonAgreementCoreB channelCloseCaptureSubstitutedHistory
-      channelSliceCloseCaptureOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelCloseCaptureSubstitutedHistory
+        channelSliceCloseCaptureOps cut = false := by
+  intro cut
+  unfold channelCommonAgreementCoreB
+  rfl
 
 theorem channel_close_capture_substituted_not_refines :
     ∀ s : DomainIdentity,
@@ -40225,8 +40460,10 @@ theorem channel_close_capture_substituted_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelCloseCaptureSubstituted)
     (ops := channelSliceCloseCaptureOps)
+    (cut := 1)
   · rfl
-  · exact channel_close_capture_substituted_core_false
+  · rfl
+  · exact channel_close_capture_substituted_core_false 1
 
 @[expose] def channelSendTargetPrefixOps : List ChannelOp :=
   [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
@@ -40263,22 +40500,34 @@ theorem channel_send_target_projection_send_args :
 @[expose] def channelSendTargetCommonAbstract : AbstractExecution :=
   channelSendOnlyAbstract [5, 1, 10, 1, 0, 0, 1, 7]
 
+private theorem channel_send_only_visible_through_ge_one (args : List Nat) (cut : Nat)
+    (h1 : 1 ≤ cut) :
+    commonChannelOccurrencesVisibleThrough (channelSendOnlyHistory args) cut =
+      commonChannelOccurrences (channelSendOnlyHistory args) := by
+  simp [commonChannelOccurrencesVisibleThrough, commonChannelCallsVisibleThrough,
+    commonChannelCalls, commonChannelOccurrences, canonicalCommonCalls,
+    channelSendOnlyHistory, channelSendOnlyConcreteCall, ConcreteCall.channelOccurrence?,
+    ConcreteCall.visibleTime?, concreteCallVisibleOrderKey, concreteCallVisibleOrderLT,
+    insertCanonicalCommonCall, h1]
+
 theorem channel_send_target_common_history_accepted :
     ∃ abs : AbstractExecution, HistoryAccepted channelSendTargetCommonHistory abs :=
   ⟨channelSendTargetCommonAbstract, channel_send_only_common_accepted [5, 1, 10, 1, 0, 0, 1, 7]⟩
 
 theorem channel_send_target_core_true :
     channelCommonAgreementCoreB channelSendTargetCommonHistory
-      channelSendTargetPrefixOps = true := by decide
+      channelSendTargetPrefixOps 1 = true := by decide
 
 theorem channel_send_target_agreement :
-    ChannelCommonAgreement channelSendTargetCommonHistory channelSendTargetPrefixOps :=
+    ChannelCommonAgreement channelSendTargetCommonHistory
+      channelSendTargetPrefixOps 1 :=
   ⟨channel_send_target_core_true, channel_send_target_observation_accepted⟩
 
 @[expose] def sharedChannelSendTargetGood : SharedObservation :=
   { common := channelSendTargetCommonHistory,
     read := none,
     channel := some channelSendTargetPrefixOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelSendTargetCommonHistory
       channelSendTargetPrefixOps }
 
@@ -40295,7 +40544,8 @@ theorem channel_send_target_shared_domains :
     have hoEq : ops = channelSendTargetPrefixOps := by
       simpa [sharedChannelSendTargetGood] using ho.symm
     subst hoEq
-    exact ⟨channel_send_target_observation_accepted, channel_send_target_agreement⟩
+    exact ⟨1, rfl, channel_send_target_observation_accepted,
+      channel_send_target_agreement⟩
 
 @[expose] def channelSendTargetImpl : Implementation :=
   { admits := fun o => o = sharedChannelSendTargetGood }
@@ -40315,12 +40565,26 @@ theorem channel_send_target_impl_refines :
   { common := channelSendTargetCommonSubstitutedHistory,
     read := none,
     channel := some channelSendTargetPrefixOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelSendTargetCommonSubstitutedHistory
       channelSendTargetPrefixOps }
 
 theorem channel_send_target_common_substituted_core_false :
-    channelCommonAgreementCoreB channelSendTargetCommonSubstitutedHistory
-      channelSendTargetPrefixOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelSendTargetCommonSubstitutedHistory
+        channelSendTargetPrefixOps cut = false := by
+  intro cut
+  rcases Nat.eq_zero_or_pos cut with h0 | hpos
+  · rw [h0]; decide
+  · have h1 : 1 ≤ cut := by omega
+    have hvis : commonChannelOccurrencesVisibleThrough
+          channelSendTargetCommonSubstitutedHistory cut =
+        commonChannelOccurrences channelSendTargetCommonSubstitutedHistory := by
+      simpa [channelSendTargetCommonSubstitutedHistory] using
+        channel_send_only_visible_through_ge_one [5, 1, 10, 1, 1, 0, 1, 7] cut h1
+    unfold channelCommonAgreementCoreB
+    simp only [hvis]
+    rfl
 
 theorem channel_send_target_common_substituted_not_refines :
     ∀ s : DomainIdentity,
@@ -40330,8 +40594,10 @@ theorem channel_send_target_common_substituted_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelSendTargetCommonSubstituted)
     (ops := channelSendTargetPrefixOps)
+    (cut := 1)
   · rfl
-  · exact channel_send_target_common_substituted_core_false
+  · rfl
+  · exact channel_send_target_common_substituted_core_false 1
 
 @[expose] def channelSendTargetTraceSubstitutedOps : List ChannelOp :=
   [ .registerReceiver (WaiterId.mk 0) (some (OwnerId.mk 7)) (Generation.mk 0),
@@ -40345,12 +40611,25 @@ theorem channel_send_target_common_substituted_not_refines :
   { common := channelSendTargetCommonHistory,
     read := none,
     channel := some channelSendTargetTraceSubstitutedOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelSendTargetCommonHistory
       channelSendTargetTraceSubstitutedOps }
 
 theorem channel_send_target_trace_substituted_core_false :
-    channelCommonAgreementCoreB channelSendTargetCommonHistory
-      channelSendTargetTraceSubstitutedOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelSendTargetCommonHistory
+        channelSendTargetTraceSubstitutedOps cut = false := by
+  intro cut
+  rcases Nat.eq_zero_or_pos cut with h0 | hpos
+  · rw [h0]; decide
+  · have h1 : 1 ≤ cut := by omega
+    have hvis : commonChannelOccurrencesVisibleThrough channelSendTargetCommonHistory cut =
+        commonChannelOccurrences channelSendTargetCommonHistory := by
+      simpa [channelSendTargetCommonHistory] using
+        channel_send_only_visible_through_ge_one [5, 1, 10, 1, 0, 0, 1, 7] cut h1
+    unfold channelCommonAgreementCoreB
+    simp only [hvis]
+    rfl
 
 theorem channel_send_target_trace_substituted_not_refines :
     ∀ s : DomainIdentity,
@@ -40360,8 +40639,10 @@ theorem channel_send_target_trace_substituted_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelSendTargetTraceSubstituted)
     (ops := channelSendTargetTraceSubstitutedOps)
+    (cut := 1)
   · rfl
-  · exact channel_send_target_trace_substituted_core_false
+  · rfl
+  · exact channel_send_target_trace_substituted_core_false 1
 
 @[expose] def channelZeroTargetPresentOps : List ChannelOp :=
   [ .registerReceiver (WaiterId.mk 0) none (Generation.mk 0),
@@ -40450,31 +40731,62 @@ theorem channel_zero_target_absent_common_history_accepted :
   channelSendOnlyHistory [5, 0, 0, 1, 1, 0, 1, 7]
 
 theorem channel_zero_target_fresh_consumer_route_not_matched :
-    channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
-        channelZeroTargetAbsentOps = false ∧
-      channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
-        channelZeroTargetPresentOps = false := by decide
+    ∀ cut : Nat,
+      (channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+          channelZeroTargetAbsentOps cut = false ∧
+        channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+          channelZeroTargetPresentOps cut = false) := by
+  intro cut
+  rcases Nat.eq_zero_or_pos cut with h0 | hpos
+  · rw [h0]; decide
+  · have h1 : 1 ≤ cut := by omega
+    have hvis : commonChannelOccurrencesVisibleThrough
+          channelZeroTargetFreshConsumerRouteCommonHistory cut =
+        commonChannelOccurrences channelZeroTargetFreshConsumerRouteCommonHistory := by
+      simpa [channelZeroTargetFreshConsumerRouteCommonHistory] using
+        channel_send_only_visible_through_ge_one [5, 0, 0, 1, 1, 0, 1, 7] cut h1
+    constructor
+    · unfold channelCommonAgreementCoreB
+      simp only [hvis]
+      rfl
+    · unfold channelCommonAgreementCoreB
+      simp only [hvis]
+      rfl
 
 theorem channel_zero_target_absent_core_true :
     channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
-      channelZeroTargetAbsentOps = true := by decide
+      channelZeroTargetAbsentOps 1 = true := by decide
 
 theorem channel_zero_target_mismatch_core_false :
-    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
-      channelZeroTargetPresentOps = false := by decide
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+        channelZeroTargetPresentOps cut = false := by
+  intro cut
+  rcases Nat.eq_zero_or_pos cut with h0 | hpos
+  · rw [h0]; decide
+  · have h1 : 1 ≤ cut := by omega
+    have hvis : commonChannelOccurrencesVisibleThrough
+          channelZeroTargetAbsentCommonHistory cut =
+        commonChannelOccurrences channelZeroTargetAbsentCommonHistory := by
+      simpa [channelZeroTargetAbsentCommonHistory] using
+        channel_send_only_visible_through_ge_one [5, 0, 0, 0, 0, 0, 0, 0] cut h1
+    unfold channelCommonAgreementCoreB
+    simp only [hvis]
+    rfl
 
 theorem channel_zero_target_common_send_agrees_only_absent :
     channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
-        channelZeroTargetAbsentOps = true ∧
+        channelZeroTargetAbsentOps 1 = true ∧
       channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
-        channelZeroTargetPresentOps = false :=
+        channelZeroTargetPresentOps 1 = false :=
   ⟨channel_zero_target_absent_core_true,
-    channel_zero_target_mismatch_core_false⟩
+    channel_zero_target_mismatch_core_false 1⟩
 
 @[expose] def sharedChannelZeroTargetMismatch : SharedObservation :=
   { common := channelZeroTargetAbsentCommonHistory,
     read := none,
     channel := some channelZeroTargetPresentOps,
+    channelCut := some 1,
     shared := channelSharedIdentity channelZeroTargetAbsentCommonHistory
       channelZeroTargetPresentOps }
 
@@ -40486,8 +40798,496 @@ theorem channel_zero_target_mismatch_not_refines :
   apply not_activity_channel_core_false
     (obs := sharedChannelZeroTargetMismatch)
     (ops := channelZeroTargetPresentOps)
+    (cut := 1)
   · rfl
-  · exact channel_zero_target_mismatch_core_false
+  · rfl
+  · exact channel_zero_target_mismatch_core_false 1
+
+private theorem channelRun?_append {s t : ChannelState} {ops : List ChannelOp}
+    (h : channelRun? s ops = some t) (rest : List ChannelOp) :
+    channelRun? s (ops ++ rest) = channelRun? t rest := by
+  induction ops generalizing s with
+  | nil =>
+      simp only [List.nil_append, channelRun?] at h ⊢
+      have hst : t = s := (Option.some.inj h).symm
+      rw [hst]
+  | cons op restOps ih =>
+      simp only [List.cons_append]
+      change (match channelApply? op s with
+        | some s1 => channelRun? s1 (restOps ++ rest)
+        | none => none) = channelRun? t rest
+      cases hstep : channelApply? op s with
+      | none =>
+          simp only [channelRun?, hstep] at h
+          cases h
+      | some s1 =>
+          simp only [channelRun?, hstep] at h
+          simp only [hstep]
+          exact ih h
+
+private theorem channelProjectionWalk_append_settleClose (st : ChannelProjectionState)
+    (ops : List ChannelOp) :
+    channelProjectionWalk st (ops ++ [.settleClose]) =
+      channelProjectionWalk st ops := by
+  induction ops generalizing st with
+  | nil => rfl
+  | cons op rest ih =>
+      simp only [List.cons_append]
+      change (match channelProjectionStep st op with
+        | some st' => channelProjectionWalk st' (rest ++ [.settleClose])
+        | none => none) =
+        (match channelProjectionStep st op with
+        | some st' => channelProjectionWalk st' rest
+        | none => none)
+      cases channelProjectionStep st op with
+      | none => rfl
+      | some st' => simp only [ih st']
+
+private theorem channelProjection_settleClose_eq {ops : List ChannelOp}
+    {s t : ChannelState} (hrun : channelRun? channelInitial ops = some s)
+    (hstep : ChannelStep .settleClose s t) :
+    channelProjection (ops ++ [.settleClose]) = channelProjection ops := by
+  have hrun' : channelRun? channelInitial (ops ++ [.settleClose]) = some t := by
+    rw [channelRun?_append hrun [.settleClose]]
+    simp only [channelRun?, channelApply?_complete hstep]
+  unfold channelProjection
+  rw [hrun, hrun']
+  simp only [Option.isNone_some, if_false]
+  rw [channelProjectionWalk_append_settleClose {} ops]
+
+theorem channelProjection_settleClose_occurrences {ops : List ChannelOp}
+    {s t : ChannelState} (hrun : channelRun? channelInitial ops = some s)
+    (hstep : ChannelStep .settleClose s t) :
+    (channelProjection (ops ++ [.settleClose])).map ChannelProjection.occurrences =
+      (channelProjection ops).map ChannelProjection.occurrences := by
+  rw [channelProjection_settleClose_eq hrun hstep]
+
+theorem channel_terminal_join_implies_pre_settlement_order {h : ConcreteHistory}
+    {ops : List ChannelOp} {s t : ChannelState} {cut : Nat}
+    (hrun : channelRun? channelInitial ops = some s) (hstep : ChannelStep .settleClose s t)
+    (hjoin : channelCommonAgreementCoreB h (ops ++ [.settleClose]) cut = true) :
+    ∃ p : ChannelProjection, channelProjection ops = some p ∧
+      commonChannelOccurrences h = channelProjectionOccurrences p := by
+  have hrun' : channelRun? channelInitial (ops ++ [.settleClose]) = some t := by
+    rw [channelRun?_append hrun [.settleClose]]
+    simp only [channelRun?, channelApply?_complete hstep]
+  have hprojEq := channelProjection_settleClose_eq hrun hstep
+  have htphase : t.phase = .closed := by
+    cases hstep
+    rfl
+  have hclosed : channelRunClosedB (ops ++ [.settleClose]) = true := by
+    unfold channelRunClosedB
+    rw [hrun']
+    simp only [htphase, decide_true]
+  unfold channelCommonAgreementCoreB at hjoin
+  rw [hprojEq, hrun'] at hjoin
+  simp only [hclosed, if_true] at hjoin
+  cases hp : channelProjection ops with
+  | none =>
+      simp only [hp] at hjoin
+      cases hjoin
+  | some p =>
+      refine ⟨p, rfl, ?_⟩
+      simp only [hp] at hjoin
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hjoin
+      exact hjoin.1.1
+
+@[expose] def channelJoinedCommonEndpointPermuted : ConcreteHistory :=
+  { channelJoinedCommonEndpointHistory with
+    calls := channelJoinedCommonEndpointHistory.calls.reverse }
+
+theorem channel_endpoint_permuted_occurrences_eq :
+    commonChannelOccurrences channelJoinedCommonEndpointPermuted =
+      commonChannelOccurrences channelJoinedCommonEndpointHistory := by
+  decide
+
+theorem channel_endpoint_permuted_accepts_cuts :
+    channelCommonAgreementCoreB channelJoinedCommonEndpointPermuted
+        channelSliceClosingDrainPrefixOps 3 = true ∧
+      channelCommonAgreementCoreB channelJoinedCommonEndpointPermuted
+        channelSliceClosingDrainOps 5 = true := by
+  decide
+
+theorem channel_closing_drain_prefix_buffer_matches :
+    let s := (channelRun? channelInitial channelSliceClosingDrainPrefixOps).getD channelInitial
+    s.phase = .closing ∧
+      s.buffer = channelOccurrencePendingPayloads
+        (commonChannelOccurrencesVisibleThrough channelJoinedCommonEndpointHistory 3) ∧
+      s.pendingCredits = channelOccurrencePendingCredits
+        (commonChannelOccurrencesVisibleThrough channelJoinedCommonEndpointHistory 3) := by
+  decide
+
+@[expose] def channelSliceCloseOnlyAgainstEndpointOps : List ChannelOp :=
+  [ .closeChannel (NoticeId.mk 11) ]
+
+theorem channel_close_only_against_endpoint_core_false :
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceCloseOnlyAgainstEndpointOps cut = false := by
+  intro cut
+  rcases channel_endpoint_cut_cases5 cut with h0 | h1 | h2 | h3 | h4 | h5
+  · rw [h0]; decide
+  · rw [h1]; decide
+  · rw [h2]; decide
+  · rw [h3]; decide
+  · rw [h4]; decide
+  · unfold channelCommonAgreementCoreB
+    simp only [channel_endpoint_visible_through_ge_five cut h5]
+    rfl
+
+theorem channel_empty_endpoint_core_false_all_cuts :
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointHistory [] cut = false := by
+  intro cut
+  rcases channel_endpoint_cut_cases5 cut with h0 | h1 | h2 | h3 | h4 | h5
+  · rw [h0]; decide
+  · rw [h1]; decide
+  · rw [h2]; decide
+  · rw [h3]; decide
+  · rw [h4]; decide
+  · unfold channelCommonAgreementCoreB
+    simp only [channel_endpoint_visible_through_ge_five cut h5]
+    rfl
+
+private theorem channel_wrong_credit_visible_through_ge_five (cut : Nat) (h : 5 ≤ cut) :
+    commonChannelOccurrencesVisibleThrough channelJoinedCommonEndpointWrongCreditHistory cut =
+      commonChannelOccurrences channelJoinedCommonEndpointWrongCreditHistory := by
+  have h1 : 1 ≤ cut := by omega
+  have h3 : 3 ≤ cut := by omega
+  simp [commonChannelOccurrencesVisibleThrough, commonChannelCallsVisibleThrough,
+    commonChannelCalls, commonChannelOccurrences, canonicalCommonCalls,
+    channelJoinedCommonEndpointWrongCreditHistory, ConcreteCall.channelOccurrence?,
+    ConcreteCall.visibleTime?, concreteCallVisibleOrderKey, concreteCallVisibleOrderLT,
+    insertCanonicalCommonCall, h1, h3, h]
+
+theorem channel_empty_wrong_credit_core_false_all_cuts :
+    ∀ cut : Nat,
+      channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory [] cut = false := by
+  intro cut
+  rcases channel_endpoint_cut_cases5 cut with h0 | h1 | h2 | h3 | h4 | h5
+  · rw [h0]; decide
+  · rw [h1]; decide
+  · rw [h2]; decide
+  · rw [h3]; decide
+  · rw [h4]; decide
+  · unfold channelCommonAgreementCoreB
+    simp only [channel_wrong_credit_visible_through_ge_five cut h5]
+    rfl
+
+@[expose] def sharedChannelPresentEmptyEndpoint : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some [],
+    channelCut := some 0,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory [] }
+
+@[expose] def sharedChannelPresentEmptyNoCut : SharedObservation :=
+  { sharedChannelPresentEmptyEndpoint with channelCut := none }
+
+@[expose] def sharedChannelPresentEmptyThroughClose : SharedObservation :=
+  { sharedChannelPresentEmptyEndpoint with channelCut := some 3 }
+
+@[expose] def sharedChannelPresentEmptyWrongCredit : SharedObservation :=
+  { common := channelJoinedCommonEndpointWrongCreditHistory,
+    read := none,
+    channel := some [],
+    channelCut := some 0,
+    shared := channelSharedIdentity channelJoinedCommonEndpointWrongCreditHistory [] }
+
+@[expose] def sharedChannelPresentUnrelated : SharedObservation :=
+  { common := channelJoinedCommonEndpointHistory,
+    read := none,
+    channel := some channelSliceCloseOnlyAgainstEndpointOps,
+    channelCut := some 5,
+    shared := channelSharedIdentity channelJoinedCommonEndpointHistory
+      channelSliceCloseOnlyAgainstEndpointOps }
+
+theorem channel_present_empty_no_cut_activity_false :
+    ¬ SharedDomainsActivityOK sharedChannelPresentEmptyNoCut := by
+  apply not_activity_channel_missing_cut (obs := sharedChannelPresentEmptyNoCut) (ops := [])
+  · rfl
+  · rfl
+
+theorem channel_present_empty_no_cut_activity_false_all :
+    ∀ s : DomainIdentity,
+      ¬ SharedDomainsActivityOK { sharedChannelPresentEmptyNoCut with shared := s } := by
+  intro s
+  apply not_activity_channel_missing_cut
+    (obs := { sharedChannelPresentEmptyNoCut with shared := s }) (ops := [])
+  · rfl
+  · rfl
+
+theorem channel_joined_present_empty_cuts_not_refines :
+    ∀ (s : DomainIdentity) (cut : Nat),
+      ¬ ImplementationRefines
+        { admits := fun o =>
+            o = { sharedChannelPresentEmptyEndpoint with channelCut := some cut, shared := s } } := by
+  intro s cut
+  let obs : SharedObservation :=
+    { sharedChannelPresentEmptyEndpoint with channelCut := some cut }
+  have hbad : ¬ SharedDomainsActivityOK obs := by
+    apply not_activity_channel_core_false (obs := obs) (ops := []) (cut := cut)
+    · rfl
+    · rfl
+    · exact channel_empty_endpoint_core_false_all_cuts cut
+  exact not_refines_singleton_of_activity_false (obs := obs) hbad s
+
+theorem channel_joined_present_empty_wrong_credit_not_refines :
+    ∀ (s : DomainIdentity) (cut : Nat),
+      ¬ ImplementationRefines
+        { admits := fun o => o =
+            { sharedChannelPresentEmptyWrongCredit with channelCut := some cut, shared := s } } := by
+  intro s cut
+  let obs : SharedObservation :=
+    { sharedChannelPresentEmptyWrongCredit with channelCut := some cut }
+  have hbad : ¬ SharedDomainsActivityOK obs := by
+    apply not_activity_channel_core_false (obs := obs) (ops := []) (cut := cut)
+    · rfl
+    · rfl
+    · exact channel_empty_wrong_credit_core_false_all_cuts cut
+  exact not_refines_singleton_of_activity_false (obs := obs) hbad s
+
+theorem channel_joined_present_empty_no_cut_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelPresentEmptyNoCut with shared := s } } := by
+  intro s
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_missing_cut
+    (obs := { sharedChannelPresentEmptyNoCut with shared := s }) (ops := [])
+  · rfl
+  · rfl
+
+theorem channel_joined_present_unrelated_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedChannelPresentUnrelated with shared := s } } := by
+  intro s
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_channel_core_false
+    (obs := { sharedChannelPresentUnrelated with shared := s })
+    (ops := channelSliceCloseOnlyAgainstEndpointOps)
+    (cut := 5)
+  · rfl
+  · rfl
+  · exact channel_close_only_against_endpoint_core_false 5
+
+@[expose] def channelPreSendConcreteCall (args : List Nat) : ConcreteCall :=
+  { channelSendOnlyConcreteCall args with invokedAt := 2, returnedAt := 3 }
+
+@[expose] def channelPreSendAbstractCall (args : List Nat) : AbstractCall :=
+  { channelSendOnlyAbstractCall args with linAt := 3 }
+
+@[expose] def channelPreSendCommonHistory : ConcreteHistory :=
+  { calls := [channelPreSendConcreteCall []] }
+
+@[expose] def channelPreSendCommonAbstract : AbstractExecution :=
+  { calls := [channelPreSendAbstractCall []] }
+
+private theorem channel_pre_send_transfer_unique :
+    TransferConsumptionUnique channelPreSendCommonAbstract := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c
+    simp [transferOccurrences, channelPreSendCommonAbstract, channelPreSendAbstractCall,
+      channelSendOnlyAbstractCall, List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      simp [transferOccurrences, channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, List.flatMap_cons, List.flatMap_nil,
+        List.countP_cons, hf]
+  · intro p
+    by_cases hp : p = PayloadId.mk 1
+    · subst hp
+      simp [transferOccurrences, channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, List.flatMap_cons, List.flatMap_nil, List.countP_cons]
+    · have hp' : ¬ (PayloadId.mk 1 = p) := fun h => hp h.symm
+      have hf : decide (PayloadId.mk 1 = p) = false := by simp [hp']
+      simp [transferOccurrences, channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, List.flatMap_cons, List.flatMap_nil,
+        List.countP_cons, hf]
+
+private theorem channel_pre_send_legal :
+    AbstractLegal channelPreSendCommonAbstract := by
+  let s1 : HistoryState :=
+    { committed := [PayloadId.mk 1], owners := [(PayloadId.mk 1, OwnerId.mk 7)],
+      pendingCredits := [CreditId.mk 1], consumedCredits := [], submittedKeys := [],
+      completedKeys := [], closed := false,
+      queues := [(OwnerId.mk 7, [PayloadId.mk 1])],
+      creditBindings := [(PayloadId.mk 1, CreditId.mk 1, OwnerId.mk 7)] }
+  have hSend : HistoryStep (channelPreSendAbstractCall []) historyInitial s1 := by
+    refine HistoryStep.send (s := historyInitial) (p := PayloadId.mk 1)
+      (c := CreditId.mk 1) ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · rfl
+    · rfl
+    · decide
+    · decide
+    · rfl
+    · rfl
+  have hEv : canonicalAbstractEvents channelPreSendCommonAbstract.calls
+      channelPreSendCommonAbstract.completions =
+      [AbstractEvent.call (channelPreSendAbstractCall [])] := by
+    simp [channelPreSendCommonAbstract, channelPreSendAbstractCall,
+      channelSendOnlyAbstractCall, canonicalAbstractEvents, sortEvents, insertEvent]
+  have hReplay : AbstractReplay historyInitial
+      (canonicalAbstractEvents channelPreSendCommonAbstract.calls
+        channelPreSendCommonAbstract.completions) s1 := by
+    rw [hEv]
+    exact AbstractReplay.consCall hSend (AbstractReplay.nil s1)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨s1, hReplay⟩
+  · simp [channelPreSendCommonAbstract, channelPreSendAbstractCall,
+      channelSendOnlyAbstractCall]
+  · simp [channelPreSendCommonAbstract, channelPreSendAbstractCall,
+      channelSendOnlyAbstractCall]
+  · simp [channelPreSendCommonAbstract]
+  · simp [channelPreSendCommonAbstract]
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+  · simp [channelPreSendCommonAbstract]
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+  · exact channel_pre_send_transfer_unique
+
+private theorem channel_pre_send_matches :
+    HistoryMatches channelPreSendCommonHistory channelPreSendCommonAbstract := by
+  let aSend : AbstractCall := channelPreSendAbstractCall []
+  let cSend : ConcreteCall := channelPreSendConcreteCall []
+  have habsMem : ∀ a' ∈ channelPreSendCommonAbstract.calls, a' = aSend := by
+    intro a' ha'
+    simp [channelPreSendCommonAbstract, aSend, channelPreSendAbstractCall,
+      channelSendOnlyAbstractCall] at ha'
+    exact ha'
+  have hconMem : ∀ c' ∈ channelPreSendCommonHistory.calls, c' = cSend := by
+    intro c' hc'
+    simp [channelPreSendCommonHistory, cSend, channelPreSendConcreteCall,
+      channelSendOnlyConcreteCall] at hc'
+    exact hc'
+  have hsig : ConcreteCall.signature cSend = AbstractCall.signature aSend := by
+    simp [cSend, aSend, channelPreSendConcreteCall, channelPreSendAbstractCall,
+      channelSendOnlyConcreteCall, channelSendOnlyAbstractCall,
+      ConcreteCall.signature, AbstractCall.signature]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have hmapC : channelPreSendCommonHistory.calls.map ConcreteCall.signature =
+        [ConcreteCall.signature cSend] := by
+      simp [channelPreSendCommonHistory, cSend, channelPreSendConcreteCall,
+        channelSendOnlyConcreteCall]
+    have hmapA : channelPreSendCommonAbstract.calls.map AbstractCall.signature =
+        [AbstractCall.signature aSend] := by
+      simp [channelPreSendCommonAbstract, aSend, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall]
+    rw [hmapC, hmapA, hsig]
+  · intro c hc
+    have hcEq : c = cSend := hconMem c hc
+    subst hcEq
+    refine ⟨aSend, ?_, hsig.symm, ?_⟩
+    · simp [channelPreSendCommonAbstract, aSend, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall]
+    · intro a' ha' hs'
+      exact habsMem a' ha'
+  · intro a ha
+    have haEq : a = aSend := habsMem a ha
+    subst haEq
+    refine ⟨cSend, ?_, hsig, ?_⟩
+    · simp [channelPreSendCommonHistory, cSend, channelPreSendConcreteCall,
+        channelSendOnlyConcreteCall]
+    · intro c' hc' hs'
+      exact hconMem c' hc'
+  · simp [channelPreSendCommonHistory, channelPreSendCommonAbstract]
+  · intro a ha
+    have haEq : a = aSend := habsMem a ha
+    subst haEq
+    refine ⟨cSend, ?_, hsig, ?_⟩
+    · simp [channelPreSendCommonHistory, cSend, channelPreSendConcreteCall,
+        channelSendOnlyConcreteCall]
+    · simp [ConcreteCall.keyAuthority, ConcreteCall.visibilityTime, cSend,
+        channelPreSendConcreteCall, channelSendOnlyConcreteCall, aSend,
+        channelPreSendAbstractCall, channelSendOnlyAbstractCall]
+  · intro c1 hc1 c2 hc2 hret hlt a1 ha1 a2 ha2 hs1 hs2
+    have h1 : c1 = cSend := hconMem c1 hc1
+    have h2 : c2 = cSend := hconMem c2 hc2
+    subst h1
+    subst h2
+    have hbad : ¬ cSend.returnedAt < cSend.invokedAt := by
+      simp [cSend, channelPreSendConcreteCall, channelSendOnlyConcreteCall]
+    exact absurd hlt hbad
+  · have hkeyC : concreteKeyEntries channelPreSendCommonHistory = [] := by rfl
+    have hkeyA : abstractKeyEntries channelPreSendCommonAbstract = [] := by rfl
+    refine orderedPrefixes_of_entries_eq (h := channelPreSendCommonHistory)
+      (abs := channelPreSendCommonAbstract) ?_ ?_ ?_ ?_ ?_ ?_
+      channel_pre_send_legal.replay
+    · simp [channelPreSendCommonHistory, channelPreSendCommonAbstract,
+        channelPreSendConcreteCall, channelPreSendAbstractCall,
+        channelSendOnlyConcreteCall, channelSendOnlyAbstractCall,
+        concreteOrderedEntries, ConcreteCall.visibleEntries,
+        ConcreteCompletion.visibleEntry, AbstractEvent.visibleEntry,
+        AbstractCall.visibleEntry, canonicalAbstractEvents, sortEvents,
+        insertEvent, sortTimed, insertTimed]
+    · simp [channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, canonicalAbstractEvents, sortEvents, insertEvent,
+        AbstractEvent.visibleEntry, AbstractCall.visibleEntry]
+    · simp [channelPreSendCommonAbstract, channelPreSendAbstractCall,
+        channelSendOnlyAbstractCall, canonicalAbstractEvents, sortEvents, insertEvent,
+        AbstractEvent.visibleEntry, AbstractCall.visibleEntry]
+    · simp [hkeyC, hkeyA]
+    · simp [hkeyA]
+    · simp [hkeyA]
+  · intro comp hc
+    simp [channelPreSendCommonAbstract] at hc
+
+theorem channel_pre_send_common_accepted :
+    ∃ abs : AbstractExecution, HistoryAccepted channelPreSendCommonHistory abs :=
+  ⟨channelPreSendCommonAbstract,
+    ⟨by
+      simp [concreteHistoryOK, concreteCallIdsOK, concreteCompletionChecks,
+        concreteTakesBacked, concreteTakes, concreteSends, concreteFifoOK,
+        concreteCloseOK, concreteSubmitAfterCloseOK, submitAfterCloseInner,
+        concreteRefusalEffectFree, concreteCommittedConsistentOK,
+        concreteSuccessfulFieldsOKAll, concreteSuccessfulFieldsOK, concreteCallTimingOK,
+        concretePendingRecordOK, concreteCompleteNoOutstandingCredit,
+        concreteSettlementAuthorityOK, concreteConsumptionUnique,
+        concreteCreditConsumptions, concretePayloadTakens, concreteCommittedPayloads,
+        concreteKeyEntries, concreteRawKeyEntries, ConcreteCall.visibleKeyEntries,
+        ConcreteCall.keyAction?, sortKeyEntries, insertKeyEntry, settlementAuthorityWalk,
+        channelPreSendCommonHistory, channelPreSendConcreteCall,
+        channelSendOnlyConcreteCall],
+      channel_pre_send_legal, channel_pre_send_matches⟩⟩
+
+theorem channel_pre_send_empty_cut_zero_accepted :
+    channelCommonAgreementCoreB channelPreSendCommonHistory [] 0 = true := by
+  decide
+
+@[expose] def sharedChannelPreSendEmpty : SharedObservation :=
+  { common := channelPreSendCommonHistory,
+    read := none,
+    channel := some [],
+    channelCut := some 0,
+    shared := channelSharedIdentity channelPreSendCommonHistory [] }
+
+theorem channel_pre_send_empty_shared_domains :
+    SharedDomainsAgree sharedChannelPreSendEmpty := by
+  refine ⟨?_, by decide⟩
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · intro r hr
+    simp [sharedChannelPreSendEmpty] at hr
+  · intro ops ho
+    have hoEq : ops = [] := by
+      simpa [sharedChannelPreSendEmpty] using ho.symm
+    subst hoEq
+    have hacc : ChannelObservationAccepted [] :=
+      Or.inl ⟨channelInitial, ChannelTrace.nil channelInitial, by decide⟩
+    exact ⟨0, rfl, hacc, ⟨channel_pre_send_empty_cut_zero_accepted, hacc⟩⟩
 
 /-- The shared implementation relation is falsifiable in both directions: the joined read and
 channel witnesses refine, a splice mismatch is rejected for every shared identity, and a
