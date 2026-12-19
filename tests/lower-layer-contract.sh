@@ -2489,6 +2489,18 @@ run_ll4() {
     sharedChannelPresentEmptyEndpoint sharedChannelPresentEmptyNoCut
     sharedChannelPresentEmptyThroughClose sharedChannelPresentEmptyWrongCredit
     sharedChannelPresentUnrelated
+    CNodeState NodeId CListKind CWaitDesc CNode CWaiterList CChanWakeKind CChanGhost
+    CChanState CChanInv CChanReachable CChanReachNoDestroy CChanOp CChanStep
+    CChanObservationAgrees CChanDestroyQuiescent CChanModelWellFormed
+    cMaxU64 cRingOccupied cBufferPayloads cChainDescs cFull cChanCapacityOne
+    cChanInitial1 cChanNew cChanTrySend cChanTryRecv cChanClose cChanDestroy
+    cChanNodeNew cChanNodeDestroy cChanParkSend cChanParkRecv cChanAttach
+    cChanCancel cChanFinishWake "cChanApplyOp?" "cChanRun?" cChanProject
+    cChanProject_inv cChan_initial_project desc0 cChanGoodOps cChanGoodTerminal
+    cChanGoodFullState cChanGoodParkedReceiverState cChanGoodSendWakeState
+    cChanGoodCloseNoticeState cChanGoodNodeDoneState cChanMutWrongWake
+    cChanMutLostClose cChanMutOverwrite cChanMutPrematureCredit
+    cChanMutDoubleShellRelease cChanMutStoreAfterPreparing
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -2953,6 +2965,16 @@ run_ll4() {
     common_uncredited_submit_not_read_covered
     read_uncredited_submit_not_read_covered
     read_common_coverage_exact_once
+    cChanNew_refuses_zero cChanNew_ok cChanInitial1_eq_new cChanInitial1_inv
+    cChanInitial1_capacityOne cChanReachable_inv cChanTrySend_ownership
+    cChanTryRecv_ownership cChanAttach_stores_only_preparing
+    cChanCancel_returns_or_marks cChanDetachFinish_releases_once
+    cChanPark_shell_reference cChanNodeDestroy_preserves
+    cChanClose_preserves_buffered cChanDestroy_idempotent_drains_once
+    cChanProject_inv cChan_initial_project cChan_step_refines
+    cChanDestroy_quiescent_refines cChan_reachNoDestroy_refines
+    cChanGoodTerminal_reachable cChanMutantBaseStates_reachable
+    cChanMutants_rejected
   )
   local -a private_theorems=(
     commonChannelOccurrence_filterMap_eq not_activity_channel_missing_cut
@@ -2982,6 +3004,81 @@ run_ll4() {
     channel_wrong_credit_visible_through_ge_five
     channel_pre_send_transfer_unique channel_pre_send_legal
     channel_pre_send_matches
+    cGhostSettled_delivered cGhostSettled_pending cGhostSettled_consumed
+    cGhostSettled_closeSettled cFilterMap_congr "cGetElem?_isSome_eq"
+    "cGetElem?_set_self" "cGetElem?_set_ne" cListSet_cons_zero cListSet_cons_succ
+    cListSet_nil cCountP_isSome_set_none_to_some cCountP_isSome_set_some_to_none
+    cModIndexInjective cNextIndex_eq_mod cModIndexStep cWaitPush_mem_self
+    cWaitPush_mem_of_mem cWaitPush_mem_iff cWaitUnlink_mem_iff cWaitUnlink_not_mem
+    cWaitEmpty_nodes cLength_filterMap_eq_of_all_some cSlotOption_isSome
+    cBufferPayloads_nil_of_ringCap_zero cBufferPayloads_nil_of_size_zero
+    cBufferPayloads_length cBufferPayloads_head cNodeFind_map_update_same
+    "cNode?_update_same" "cNode?_update_self" cFilterMap_append_singleton
+    "cGetElem?_eq_some_of_lt" cFilterMap_map "cRangeMapGet?"
+    "cRangeFilterMap_getElem?" cRangeMapCountP_isSome cNextRingCap_props
+    cBufferPayloads_eq_filterMap_slot cSlot_isSome_eq_join cTailShape cTailSlot_none
+    cRingPush_fields cRingPush_len_bound cRingPush_tail_shape cRingPush_canonical
+    cRingPush_occupied cRingPush_buffer cRingPop_fields cRingPop_head_lt
+    cRingPop_head_slot cRingPop_canonical cRingPop_len_occupied cRingPop_tail_shape
+    cRingPop_buffer cRingOccupied_replicate_none "cReplicate_getElem?_lt"
+    cChanNew_inv_state cRing_head_join_some cRingPop_size cRingPop_ringCap
+    cTryRecvPopState_ring cTryRecvPopState_buffer cTryRecvPopState_delivered
+    cTryRecvPopState_pending cTryRecvPopState_consumed "cFind?_some_mem_id"
+    "cNode?_mem" "cNode?_id" "cNode?_unique" cNodup_map_id_eq "cNode?_of_nodes_map_const"
+    "cNode?_of_nodeUpdate" "cNode?_of_nodes_eq" "cNode?_of_cancel_parked"
+    cHeldDescriptors_eq_sum cSum_map_congr cHeldLoad_detach_of_none
+    cParkSendState_nodes cParkRecvState_nodes cParkRecvState_receivers
+    cParkSendState_receivers cMap_congr_mem cParkRecvState_ring cParkSendState_ring
+    "cFindNode?_map_update_other" "cNode?_of_nodes_eq_other" "cFind?_none_iff"
+    "cNode?_of_nodes_eq_other_eq" cHeldLoad_detach_inlists
+    cNode_not_in_lists_of_not_parked cChanInv_nodeOnly cChainDescs_map_waiter
+    cLength_filterMap_eq_filter_isSome cSum_map_bool_indicator cSum_map_add
+    cNodup_filter cNodup_map_filter cSplit_of_mem cNodup_append_remove
+    cLength_eq_of_nodup_mem_iff "cFind?_of_mem" cBufferPayloads_congr_state
+    "cNode?_of_mem" cHeldLoad_finishWake_eq cHeldDescriptors_finishWake_diff
+    cIte_state_nodes cIte_state_wakeChain cIte_state_wakeKind cChanFinishWake_nodes
+    cChanFinishWake_wakeChain cChanFinishWake_wakeKind cChanFinishWake_wakes
+    cChanFinishWake_cleared cChanProject_eq_of cNodeGhostCancelTarget_some
+    cChanStep_newNode_project cChanStep_nodeDestroyInternal_project
+    cChanStep_parkSend_project cChanStep_attach_project
+    cChanStep_cancelNodeInternal_project cNodeGhostCancelTarget_node
+    cChanStep_trySendRefused_project cChanStep_tryRecvEmpty_project
+    cChanStep_tryRecvClosed_project cChanStep_closeRefused_project
+    cChanStep_nodeDestroyReceiver_refines cChanStep_parkRecvUnregistered_project
+    cChanParkRecv_parked_form cChanStep_parkRecvRegistered_refines
+    cChanStep_cancelNodeReceiver_refines cChanStep_finishWakeSender_project
+    cChanStep_finishWakeDestroy_project cChanTrySend_noParked_state
+    cChanStep_trySendNoParked_refines cChanStep_trySendWake_refines
+    cBufferPayloads_ne_nil_iff cChanStep_closeOpen_refines
+    cChanStep_finishWakeSend_refines cBool_eq_true_of_ne_false
+    cList_eq_singleton_of_length_one cTryRecvPopState_eq cBufferPayloads_ghost_update
+    cGhostSettled_preserve cSettleConditions_parts cTryRecvPopCore_fields
+    cChanStep_tryRecvValue_refines cChanStep_tryRecvValueSettle_refines
+    cChanFinishWake_close_form cChanProject_cFinishCloseState
+    cChanProject_ghost_closeSettled_true cChanProject_ghost_settle_closed
+    cChanStep_finishWakeClose_refines cNodeUpdate_capacityOne
+    cParkSendState_capacityOne cParkRecvState_capacityOne cChanNodeDestroy_capacityOne
+    cRingPop_capacityOne cRingPush_capacityOne cTryRecvPopState_capacityOne
+    cChanClose_capacityOne cFinishCloseState_capacityOne cChanFinishWake_capacityOne
+    cChanParkSend_parked_form cChanCancel_capacityOne cChanAttach_capacityOne
+    cChanTrySend_success_state_capacityOne cChanTrySend_refused_state
+    cChanStep_capacityOne cNodeUpdate_nodes_eq_of_nodup cChanAttach_inv
+    "cFind?_append_singleton_ne" "cFind?_append_singleton_same" cNodeNew_append_same
+    cNodeNew_append_ne cChanNodeNew_inv cChanInv_parkNode cGhost_waiters_self
+    cChanParkSend_parked_closed cChanParkSend_inv cChanParkRecvUnregistered_inv
+    cChanParkRecvRegistered_inv cChanCancel_preparing_inv cChanCancel_stutter_inv
+    cChanInv_cancelParked cChanCancel_parked_inv cChanCancel_inv
+    cChanTrySendRefused_inv cChanTryRecvZero_inv cChanCloseRefused_inv
+    cChanTrySendNoParked_inv cCapturedDw_mem cChanCloseOpen_inv
+    cChanInv_closeSettled cChanTryRecvPopCore_inv cChanTryRecvPop_inv
+    cChanTrySendWake_inv cChanInv_finishWakeCore cResolveEntries_mem
+    cRetireEntries_mem cNoticeAllDisposed cFinishWake_plain_inv
+    cChanFinishWake_sendInv cWaitMap_id cWaitMap_gen cChanFinishWake_closeInv
+    cChanFinishWake_inv cChanDestroy_inv cChanReachNoDestroy_to_reachable
+    cChanReachNoDestroy_capacityOne cChanReachNoDestroy_proj_reachable
+    cChanGoodFullState_reachable cChanGoodCloseNoticeState_reachable
+    cChanGoodTerminal_reachable_aux cChanGoodParkedReceiverState_reachable
+    cChanGoodNodeDoneState_reachable cChanGoodSendWakeState_reachable
   )
 
   {
@@ -5284,6 +5381,155 @@ example :
     (∃ h : ConcreteHistory, ∀ abs : AbstractExecution, ¬ HistoryAccepted h abs) :=
   implementation_relation_falsifiable
 
+-- Issue #264: concrete channel state machine, refinement and mutation controls.
+example : cChanNew 0 = none := cChanNew_refuses_zero
+example := @cChanNew_ok
+example : cChanNew 1 = some cChanInitial1 := cChanInitial1_eq_new
+example : CChanInv cChanInitial1 := cChanInitial1_inv
+example : cChanCapacityOne cChanInitial1 := cChanInitial1_capacityOne
+example : cChanProject cChanInitial1 = channelInitial := cChan_initial_project
+example : CChanReachable cChanGoodTerminal := cChanGoodTerminal_reachable.1
+example : CChanInv cChanGoodTerminal := cChanGoodTerminal_reachable.2.1
+example : cChanCapacityOne cChanGoodTerminal := cChanGoodTerminal_reachable.2.2.1
+example : CChanModelWellFormed cChanGoodTerminal :=
+  cChanReachable_inv cChanGoodTerminal_reachable.1
+
+example : (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).outcome = .sent := by decide
+example : (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).state.bufferPayloads = [PayloadId.mk 1] := by decide
+example : (cChanTryRecv (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).state (WaiterId.mk 1)).outcome = .value (PayloadId.mk 1) := by decide
+example : (cChanTryRecv cChanInitial1 (WaiterId.mk 0)).outcome = .empty := by decide
+example : (cChanTrySend cChanGoodFullState (PayloadId.mk 2) (CreditId.mk 2)
+    (NoticeId.mk 2)).outcome = .full := by decide
+example := @cChanTrySend_ownership
+example := @cChanTryRecv_ownership
+
+example : (cChanAttach cChanGoodParkedReceiverState (NodeId.mk 0) desc0).stored = false := by
+  decide
+example : (cNode? cChanGoodParkedReceiverState (NodeId.mk 0)).map CNode.waiter =
+    some (some desc0) := by decide
+example : (cChanCancel cChanGoodParkedReceiverState (NodeId.mk 0)).returned =
+    some desc0 := by decide
+example : CChanReachable cChanGoodParkedReceiverState :=
+  cChanMutantBaseStates_reachable.2.1
+example : CChanReachable cChanGoodSendWakeState :=
+  cChanMutantBaseStates_reachable.2.2.1
+example : CChanReachable cChanGoodNodeDoneState :=
+  cChanMutantBaseStates_reachable.2.2.2.2.1
+example := @cChanAttach_stores_only_preparing
+example := @cChanCancel_returns_or_marks
+example := @cChanDetachFinish_releases_once
+example := @cChanPark_shell_reference
+example := @cChanNodeDestroy_preserves
+
+example : (cChanClose cChanGoodFullState (NoticeId.mk 2)).state.bufferPayloads =
+    [PayloadId.mk 1] := by decide
+example : (cChanClose cChanGoodFullState (NoticeId.mk 2)).state.closed = true := by decide
+example : cChanDestroy (cChanDestroy cChanGoodFullState) =
+    cChanDestroy cChanGoodFullState := by decide
+example := @cChanClose_preserves_buffered
+example := @cChanDestroy_idempotent_drains_once
+
+example : (cChanProject cChanGoodTerminal).phase = .closed := by decide
+example := @cChanProject_inv
+example := @cChan_step_refines
+example := @cChanDestroy_quiescent_refines
+example := @cChan_reachNoDestroy_refines
+example := @CChanReachNoDestroy.init
+
+example : ¬ CChanInv (cChanMutWrongWake cChanGoodSendWakeState) :=
+  cChanMutants_rejected.1
+example : ¬ CChanInv (cChanMutLostClose cChanGoodCloseNoticeState) :=
+  cChanMutants_rejected.2.1
+example : ¬ CChanInv (cChanMutOverwrite cChanGoodFullState) :=
+  cChanMutants_rejected.2.2.1
+example : ¬ CChanInv (cChanMutPrematureCredit cChanGoodFullState) :=
+  cChanMutants_rejected.2.2.2.1
+example : ¬ CChanInv (cChanMutDoubleShellRelease cChanGoodParkedReceiverState) :=
+  cChanMutants_rejected.2.2.2.2.1
+example : ¬ CChanInv (cChanMutStoreAfterPreparing cChanGoodNodeDoneState) :=
+  cChanMutants_rejected.2.2.2.2.2.1
+example : CChanInv cChanGoodTerminal := cChanMutants_rejected.2.2.2.2.2.2
+example := @cChanGoodTerminal_reachable
+example := @cChanMutantBaseStates_reachable
+example := @cChanMutants_rejected
+
+def rcConcreteChannelRecord : String :=
+  let initCap := cChanInitial1.capacity
+  let pid := PayloadId.mk 1
+  let cred := CreditId.mk 1
+  let nid := NoticeId.mk 1
+  let wid := WaiterId.mk 1
+  let sendRes := cChanTrySend cChanInitial1 pid cred nid
+  let sendAccepted := decide (sendRes.outcome = .sent)
+  let sendRetained := cRingOccupied sendRes.state.ring
+  let recvRes := cChanTryRecv sendRes.state wid
+  let recvValue := match recvRes.outcome with
+    | .value p => p.val
+    | _ => 0
+  let recvDelivered := recvRes.state.ghost.deliveredPayloads.any
+    (fun pair => decide (pair.1 = pid ∧ pair.2 = wid))
+  let closeRes := cChanClose cChanGoodFullState (NoticeId.mk 2)
+  let closeBuffered := (closeRes.state.bufferPayloads).length
+  let closeAgain := cChanClose closeRes.state (NoticeId.mk 3)
+  let closeSticky := decide (closeAgain.state = closeRes.state ∧ closeAgain.wakes = [])
+  let destroyOnce := cChanDestroy cChanGoodFullState
+  let destroyTwice := cChanDestroy destroyOnce
+  let destroyIdempotent := decide (destroyTwice = destroyOnce)
+  let newNode? := cChanNodeNew cChanInitial1 (NodeId.mk 0)
+  let attachFirst := match newNode? with
+    | some c => some (cChanAttach c (NodeId.mk 0) desc0)
+    | none => none
+  let waiterStored := match attachFirst with
+    | some r => r.stored
+    | none => false
+  let waiterDropped := match attachFirst with
+    | some r1 => cNodeDrops (cChanAttach r1.state (NodeId.mk 0) desc0).state
+        (NodeId.mk 0)
+    | none => 0
+  let wrongWakeState := cChanMutWrongWake cChanGoodSendWakeState
+  let wakeNoticeMatches := match wrongWakeState.ghost.notices.find?
+      (fun n => decide (n.kind = .wake ∧ n.status = .detached)) with
+    | some n => decide ((cChainDescs wrongWakeState).map CWaitDesc.waiter =
+        n.captured.map DetachedWaiter.waiterId)
+    | none => false
+  let wrongWakeRejected := !wakeNoticeMatches
+  let lostCloseState := cChanMutLostClose cChanGoodCloseNoticeState
+  let lostCloseRejected :=
+    lostCloseState.ghost.notices.any (fun n => decide (n.kind = .close)) &&
+      decide (lostCloseState.closed = false)
+  let overwriteState := cChanMutOverwrite cChanGoodFullState
+  let overwriteRejected := decide
+    (overwriteState.size > overwriteState.ringCap ∨
+      overwriteState.size ≠ cRingOccupied overwriteState.ring)
+  let prematureState := cChanMutPrematureCredit cChanGoodFullState
+  let prematureCreditRejected := decide
+    (prematureState.ghost.pendingCredits.length +
+        prematureState.ghost.consumedCredits.length ≠
+      prematureState.ghost.committedPayloads.length ∨
+      prematureState.ghost.pendingCredits.length ≠ prematureState.size)
+  let shellState := cChanMutDoubleShellRelease cChanGoodParkedReceiverState
+  let doubleShellRejected := match cNode? shellState (NodeId.mk 0) with
+    | some n => decide
+        (n.shellRefs ≠ 1 + (if n.linked then 1 else 0) +
+          (if n.id ∈ shellState.wakeChain then 1 else 0))
+    | none => false
+  let storeState := cChanMutStoreAfterPreparing cChanGoodNodeDoneState
+  let storeAfterPreparingRejected :=
+    storeState.nodes.any (fun n => decide (n.waiter.isSome = true ∧ n.state = .done))
+  let projectedTerminal := cChanProject cChanGoodTerminal
+  let refinesGood :=
+    decide (cChanProject cChanInitial1 = channelInitial) &&
+      decide (projectedTerminal.phase = .closed) &&
+      projectedTerminal.closed &&
+      projectedTerminal.buffer.isEmpty &&
+      decide (projectedTerminal.deliveredPayloads = [(pid, wid)])
+  s!"rc|role=model-behavior|case=concrete-channel|capacity={initCap}|sendAccepted={sendAccepted}|sendRetained={sendRetained}|recvValue={recvValue}|recvDelivered={recvDelivered}|closeBuffered={closeBuffered}|closeSticky={closeSticky}|destroyIdempotent={destroyIdempotent}|waiterStored={waiterStored}|waiterDropped={waiterDropped}|wrongWakeRejected={wrongWakeRejected}|lostCloseRejected={lostCloseRejected}|overwriteRejected={overwriteRejected}|prematureCreditRejected={prematureCreditRejected}|doubleShellRejected={doubleShellRejected}|storeAfterPreparingRejected={storeAfterPreparingRejected}|refinesGood={refinesGood}|done=1"
+
+#eval IO.println rcConcreteChannelRecord
+
 LEAN
     for name in "${theorems[@]}"; do
       printf '#print axioms %s\n' "$name"
@@ -5329,7 +5575,7 @@ LEAN
   # Model behavior records from #eval.
   local sem_rec mailbox_rec breaking_rec handoff_rec
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
-  local credit_rec effect_rec channel_rec io_seam_rec
+  local credit_rec effect_rec channel_rec concrete_channel_rec io_seam_rec
   local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
   local read_replay_rec issue253_rec issue258_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
@@ -5344,6 +5590,7 @@ LEAN
   credit_rec="$(grep -F 'rc|role=model-behavior|case=credit-teardown|' "$work/checker.log" || true)"
   effect_rec="$(grep -F 'rc|role=model-behavior|case=effects-fastpath|' "$work/checker.log" || true)"
   channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
+  concrete_channel_rec="$(grep -F 'rc|role=model-behavior|case=concrete-channel|' "$work/checker.log" || true)"
   io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
   read_replay_rec="$(grep -F 'rc|role=model-behavior|case=read-replay|' "$work/checker.log" || true)"
   issue253_rec="$(grep -F 'rc|role=model-behavior|case=issue-253|' "$work/checker.log" || true)"
@@ -5358,7 +5605,7 @@ LEAN
   for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
-    "channel:$channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
+    "channel:$channel_rec" "concrete-channel:$concrete_channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
     "issue-253:$issue253_rec" \
     "issue-258:$issue258_rec" \
     "mailbox-public:$mailbox_public_rec" \
@@ -5564,6 +5811,25 @@ LEAN
   assert_field "$channel_rec" swappedDelivered 0
   printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|entriesDisposed=true|mixedBulkOps=12|mixedCancelRetireOps=14|freshReceiveOps=8|closingDrainOps=8|closingDrainNoTakeOps=7|staleCancelRetireOps=14|closingDrainOk=true|closingDrainNoTakeRejected=true|staleCancelRetireRejected=true|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
 
+  assert_field "$concrete_channel_rec" capacity 1
+  assert_field "$concrete_channel_rec" sendAccepted true
+  assert_field "$concrete_channel_rec" sendRetained 1
+  assert_field "$concrete_channel_rec" recvValue 1
+  assert_field "$concrete_channel_rec" recvDelivered true
+  assert_field "$concrete_channel_rec" closeBuffered 1
+  assert_field "$concrete_channel_rec" closeSticky true
+  assert_field "$concrete_channel_rec" destroyIdempotent true
+  assert_field "$concrete_channel_rec" waiterStored true
+  assert_field "$concrete_channel_rec" waiterDropped 1
+  assert_field "$concrete_channel_rec" wrongWakeRejected true
+  assert_field "$concrete_channel_rec" lostCloseRejected true
+  assert_field "$concrete_channel_rec" overwriteRejected true
+  assert_field "$concrete_channel_rec" prematureCreditRejected true
+  assert_field "$concrete_channel_rec" doubleShellRejected true
+  assert_field "$concrete_channel_rec" storeAfterPreparingRejected true
+  assert_field "$concrete_channel_rec" refinesGood true
+  assert_field "$concrete_channel_rec" done 1
+  printf 'll4|role=model-behavior|case=concrete-channel|capacity=1|sendAccepted=true|sendRetained=1|recvValue=1|recvDelivered=true|closeBuffered=1|closeSticky=true|destroyIdempotent=true|waiterStored=true|waiterDropped=1|wrongWakeRejected=true|lostCloseRejected=true|overwriteRejected=true|prematureCreditRejected=true|doubleShellRejected=true|storeAfterPreparingRejected=true|refinesGood=true|done=1\n'
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
   assert_field "$io_seam_rec" cancelRequested 0

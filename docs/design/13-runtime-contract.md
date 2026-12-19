@@ -24,8 +24,11 @@ issues [#125](https://github.com/scidonia/leanin/issues/125),
 [#215](https://github.com/scidonia/leanin/issues/215),
 [#216](https://github.com/scidonia/leanin/issues/216),
 [#241](https://github.com/scidonia/leanin/issues/241),
-[#250](https://github.com/scidonia/leanin/issues/250) and
-[#253](https://github.com/scidonia/leanin/issues/253).
+[#250](https://github.com/scidonia/leanin/issues/250),
+[#253](https://github.com/scidonia/leanin/issues/253),
+[#258](https://github.com/scidonia/leanin/issues/258),
+[#260](https://github.com/scidonia/leanin/issues/260) and
+[#264](https://github.com/scidonia/leanin/issues/264).
 
 **Status pointer (issue #273 spike).** The time-boxed C-source proof-route spike documented in
 [`15-native-verification-spike.md`](15-native-verification-spike.md) evaluates Sealean as a possible C-source proof
@@ -1856,9 +1859,46 @@ capacity-one channel slice's translation to native code are explicitly undischar
 capacity-one slice is an abstract model acceptance only. Progress premises apply only to liveness
 claims and never to safety. Related design history and follow-ups are in `docs/primitive-theory.md` (native
 sync core, lane-handoff cores), `docs/proof-strategy.md` §2 and §4 (TCB and P8 refinement), and
-issues #125, #188, #214, #215, #216, #241, #250 and #253. The linked-doc updates are additive:
-[`docs/interface.md`](../interface.md), [`docs/primitive-theory.md`](../primitive-theory.md),
+issues #125, #188, #214, #215, #216, #241, #250, #253, #258, #260 and #264. The linked-doc updates
+are additive: [`docs/interface.md`](../interface.md), [`docs/primitive-theory.md`](../primitive-theory.md),
 [`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
+
+**Concrete channel model (issue #264).** The pure Lean model now includes a concrete state machine
+for the `sync_core` channel family in `LeanIn/Model/RuntimeContract.lean` (`CNodeState`, `NodeId`,
+`CListKind`, `CWaitDesc`, `CNode`, `CWaiterList`, `CChanWakeKind`, `CChanState`, `CChanInv`),
+covering creation (`cChanNew`, `cChanInitial1`), ring send and take (`cChanTrySend`,
+`cChanTryRecv`), park/attach/cancel (`cChanParkSend`, `cChanParkRecv`, `cChanAttach`,
+`cChanCancel`), wake finishing (`cChanFinishWake`), close, destroy and node destruction
+(`cChanClose`, `cChanDestroy`, `cChanNodeDestroy`) with detached wake-chain construction; the
+ghost observation state `CChanGhost` is projected to the accepted `ChannelState` through
+`cChanProject` (`cChanProject_inv`, `cChan_initial_project`), and `CChanObservationAgrees` records
+the abstract-operation correspondence. The model assumes single-mutex serialization: each
+operation is an atomic critical-section transition with no interleaved ready-check/park slow path,
+a documented modeling premise rather than an axiom, and no linearizability or weak-memory claim.
+The capacity-one slice (`cChanCapacityOne`) proves step refinement `cChan_step_refines`, quiescent
+destroy projection stutter `cChanDestroy_quiescent_refines` and no-destroy reachability refinement
+`cChan_reachNoDestroy_refines`; reachable states satisfy `CChanInv` (`cChanReachable_inv`),
+send/take ownership and credit conservation (`cChanTrySend_ownership`, `cChanTryRecv_ownership`),
+descriptor storage/drop and cancel return (`cChanAttach_stores_only_preparing`,
+`cChanCancel_returns_or_marks`), park shell reference and detach release
+(`cChanPark_shell_reference`, `cChanDetachFinish_releases_once`), buffered close preservation
+(`cChanClose_preserves_buffered`), idempotent teardown (`cChanDestroy_idempotent_drains_once`)
+and node-destroy preservation (`cChanNodeDestroy_preserves`, matching `np_sync_node_destroy`
+without sweeping unlinked nodes). Positive reachable witnesses (`cChanGoodTerminal_reachable`,
+`cChanMutantBaseStates_reachable`) and six mutants rejected by the same `CChanInv`/
+`CChanModelWellFormed` predicate (`cChanMutants_rejected`: wrong waiter wake, lost close,
+overwrite, premature credit release, double shell release and store after preparing) are
+kernel-checked and compiled in the LL4 checker, which also asserts the computed concrete-channel
+behavior record. Limits: the ghost state is the observation state projected by `cChanProject`, not
+native `ChanCore` storage; `CChanStep .destroy` requires an empty wake chain and destroy is outside
+the accepted abstract transition vocabulary; `cChanDestroy` drains only sender/receiver list nodes
+while unlinked preparing/cancelled/terminal nodes remain owned by cancel/node-destroy/finalizer
+lifecycle; owner-route stopping, per-entry strict cleanup and ownerless/live wake-hint resolution
+stay outside native `ChanCore`; non-quiescent destroy does not reset the ghost state and is not a
+refinement step; and there is no C-source proof, no C trace harness (separate issue #265), no
+semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI correspondence,
+no weak-memory or linearizability proof and no discharge of the eight obligations, whose
+`obligationDischarged` markers remain false.
 
 ## 10. Non-goals and boundary
 
