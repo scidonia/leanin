@@ -4460,570 +4460,6 @@ bench/results/campaign-lock-hotpath-14a0ea4.md
 bench/results/lock-hotpath-harness-14a0ea4.sh
 ```
 
-## A261: raw-registry overflow fast-out and settled-withdrawal skip (measured on `6f0499f`)
-
-### A261.1 Provenance and method
-
-These rows were measured on 2026-12-19 in the UTC window 14:28:13Z–14:31:00Z
-on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core
-Processor, 32 online logical CPUs, in the nix dev shell with Lean `4.35.0`.
-Both sides are isolated archives: the base was base commit
-`8e75510b78165c89c7d1f1207c4e1de42dc093f8` (`8e75510`) at
-`/tmp/r261a-final2-base`; the head was commit
-`6f0499f8d2e4801a15ccf531b66223f741053acd` (`6f0499f`) at
-`/tmp/r261a-final2-head`. Both sides are deterministic callgrind instruction
-counts from the same workload shape.
-
-The runtime change removes redundant work on the raw ticketed registry path.
-The registry tracks overflow occupancy under `raw_lock`, and
-`np_ctx_raw_take_t` skips the `raw_extra` scan when the primary slot misses
-and overflow is empty. Withdrawable raw operations set a synchronous settled
-marker before queued delivery (`beforeDeliver` hook on `recvRawTicket`) and
-their returned withdrawal action skips the exact-ticket native lookup when
-that marker is set; stall and timeout withdrawals preserve claim ordering:
-take the claim first, then erase the stall slot or cancel and retire the
-timer, with only native withdrawal gated on the claim winning and `settled==0`.
-
-Workload shape: compiled pinned-body echo over `PinnedConn` through
-`serveGroupCarriers` on a one-worker executor and one carrier over local
-loopback, with `conns=1`, `rounds=200` and `payload=16` (200 echo requests
-over one connection). Commands, with base commit `8e75510` and head commit
-`6f0499f`:
-
-```text
-rm -rf /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
-mkdir -p /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
-git archive 8e75510b78165c89c7d1f1207c4e1de42dc093f8 | tar -x -C /tmp/r261a-final2-base
-git archive 6f0499f8d2e4801a15ccf531b66223f741053acd | tar -x -C /tmp/r261a-final2-head
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side base --tree /tmp/r261a-final2-base --out /tmp/r261a-final2-measure --commit 8e75510b78165c89c7d1f1207c4e1de42dc093f8 --conns 1 --rounds 200 --payload 16
-nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree /tmp/r261a-final2-head --out /tmp/r261a-final2-measure --commit 6f0499f8d2e4801a15ccf531b66223f741053acd --conns 1 --rounds 200 --payload 16
-```
-
-Shared-host load averages (1/5/15-minute), before and after: base `8e75510`
-`21.16,16.01,10.75` before and `21.16,16.01,10.75` after; head `6f0499f`
-`15.99,16.09,11.65` before and `15.35,15.96,11.63` after. Lock symbol for the
-lock-count row: `pthread_mutex_lock+pthread_mutex_unlock`. Counts were read from
-the raw callgrind dumps at `/tmp/r261a-final2-measure/pinned-await-base.cg.base`
-and `/tmp/r261a-final2-measure/pinned-await-head.cg.head`, and self instruction
-counts from `callgrind_annotate --inclusive=no` on those dumps.
-
-### A261.2 Observed results
-
-All rows carry their commit; deltas are head `6f0499f` against base `8e75510`.
-
-| quantity (callgrind client phase) | base `8e75510` | head `6f0499f` | delta |
-| --- | --- | --- | --- |
-| total Ir (callgrind client phase) | 40683145 | 29329567 | -11353578 (-27.91% change vs base total client-phase Ir) |
-| locks (`pthread_mutex_lock+pthread_mutex_unlock`) | 1070616 | 1039120 | -31496 |
-| `np_ctx_raw_take_t` self Ir (callgrind_annotate --inclusive=no; share of total client-phase Ir) | 11548400 (28.39% share) | 46000 (0.16% share) | -11502400 |
-| `np_ctx_raw_take_t` calls | 800 | 400 | -400 |
-| `withdrawRawCtx` calls | 400 | 0 | -400 |
-
-`np_ctx_raw_take_t` call breakdown: base `8e75510` 800 = `withdrawRawCtx` 400
-+ `rawResume` 200 + `readDone` 200; head `6f0499f` 400 = `withdrawRawCtx` 0 +
-`rawResume` 200 + `readDone` 200. The `keyCounts` fields were unchanged on the
-measured workload except two: at base `8e75510` `pinnedAwaitOp=86793`,
-`commitCallerItem=26800`, `OwnerStop_register=29637`, `OwnerStop_commit=36846`
-and `OwnerStop_identifies=29565`, against the same values at head `6f0499f`;
-`recvAsync` read 852195 at base `8e75510` and 858795 at head `6f0499f`, and
-`sendAsyncCore` read 761200 at base `8e75510` and 774800 at head `6f0499f`.
-That small `recvAsync`/`sendAsyncCore` rise comes from the per-operation
-settlement flag wrapper; total Ir is still lower.
-
-### A261.3 Decision and limits
-
-Decision: keep. The raw-registry path stops scanning an empty `raw_extra`
-overflow list and skips the exact-ticket native lookup for a settled
-withdrawal, so the deterministic `total Ir (callgrind client phase)` row at
-`docs/PERFORMANCE.md:4516` (40683145 at base `8e75510` vs 29329567 at head
-`6f0499f`), the `locks (pthread_mutex_lock+pthread_mutex_unlock)` row at
-`docs/PERFORMANCE.md:4517` (1070616 vs 1039120), the `np_ctx_raw_take_t`
-self Ir row at `docs/PERFORMANCE.md:4518` (11548400 vs 46000, measured by
-`callgrind_annotate --inclusive=no`), the `np_ctx_raw_take_t` calls row at
-`docs/PERFORMANCE.md:4519` (800 vs 400), and the `withdrawRawCtx` calls row
-at `docs/PERFORMANCE.md:4520` (400 vs 0) are lower at head `6f0499f`.
-
-Remeasurement trigger: re-measure the headline rows using the A261.1
-`MEASURE --workload pinned-await` commands on a fresh clean base/head archive
-pair whenever raw-registry occupancy accounting (`raw_extra_count` in
-`c/netuv.c`, `np_ctx_raw_register_t`, or the `np_ctx_raw_take_t` fast-out),
-the `recvRawTicket` delivery/settlement path (`beforeDeliver` and the
-withdrawable completion markers in `LeanIn/Runtime/Io.lean`), or the
-withdrawable raw-operation settlement/claim guards (`recvWithdrawable`,
-`sendWithdrawable`, `sendAllWithdrawable`, `recvStallWithdrawable`,
-`recvTimeoutWithdrawable`) change; these rows describe only measured revision
-`6f0499f`.
-
-The settled marker is set synchronously when the raw callback enters Lean
-before queued delivery; a concurrent withdrawal in the residual interval
-between native take returning a registration and Lean executing that marker
-can still observe 0 and perform one exact-ticket take that misses (safe under
-exact-ticket validation and the fast-out). The interval is not eliminated;
-closing it needs C-side state.
-
-Limits: local loopback, one-worker executor and one carrier, compiled
-pinned-body echo under callgrind's client phase; the evidence is deterministic
-instruction attribution only. No timing or throughput threshold is set and no
-timing or throughput claim is made. Raw callgrind dumps, annotation files and
-logs (`/tmp/r261a-final2-measure/pinned-await-base.cg.base`,
-`/tmp/r261a-final2-measure/pinned-await-head.cg.head`,
-`/tmp/r261a-final2-measure/pinned-await-base.annotate.txt`,
-`/tmp/r261a-final2-measure/pinned-await-head.annotate.txt`,
-`/tmp/r261a-final2-base.log`, `/tmp/r261a-final2-head.log`) are external scratch
-outside the repository and are not committed.
-
-## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
-
-### A255.1 Provenance and method
-
-These rows were measured on 2026-12-18 in the UTC window 22:30:58Z–22:38:07Z (main
-records 22:30:58–22:37:05Z; repeat records 22:37:19–22:38:07Z) on shared host `guanyin`,
-kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs. The base
-tree was a freshly extracted isolated archive of base commit `c4373a601aeeeda8db413209c01520cfdc202e79`
-(`c4373a6`) at `/tmp/a255-base` with no `.lake` directory before its clean build; the
-measured head was the `wi/a255` worktree after removing `.lake` (dirty worktree based on
-`c4373a6`; no future commit hash is invented). Both trees were built clean, not warmed:
-the base archive ran `nix develop -c lake build defuncEcho controls` (149 jobs, exit 0),
-and the head tree ran a build-directory-free `nix develop -c lake build` (70 jobs,
-exit 0). All measurements and gate re-checks in this record were retaken on those
-clean-built trees; earlier warm scratch outputs were not used (they were moved aside to
-`/tmp/a255-measure-warm` and `/tmp/a255-measure-rep-warm`). The implementation changes
-are confined to `LeanIn/Async.lean` (Slices 1 and 2:
-state-specialized raw-effect helpers and the lock-free guarded await). The Task.Basic and
-DefuncEcho audit disposition is no change: `LeanIn/Task/Basic.lean`,
-`LeanIn/Exe/DefuncEcho.lean` and `LeanIn/Async/Machine.lean` are byte-identical to
-`c4373a6`. `DefuncEcho`'s measured workload and native writev path are unchanged: `amEcho`
-still awaits `recvRaw c 65536`, `sendAllRaw c #[req]` and `recurse`
-(`LeanIn/Exe/DefuncEcho.lean:23-26`), with mode dispatch `:176-197` and CLI/main `:288-327`
-untouched, and `sendAllRaw` still takes the native writev path
-(`LeanIn/Runtime/Io.lean:9162-9187`, `c/netuv.c:2407`, `c/netuv.c:6189`).
-
-Shared-host load averages (1/5/15-minute) across the async, awaitOp and paired records
-ranged from `11.23,15.69,18.38` to `37.63,29.95,24.43`; per-arm load snapshots before and
-after each run are carried in the tables below. Host load was very high and shared, so the
-deterministic callgrind counts are the primary evidence.
-
-Method: `defuncEcho async` under Valgrind callgrind with instrumentation enabled only for
-the client phase (`valgrind --tool=callgrind --instr-atstart=no
---callgrind-out-file=<scratch>/<name>.cg <tree>/.lake/build/bin/defuncEcho <port> async
---workers <n>`, `callgrind_control -i on <pid>`, `python3 bench/echo-client.py 127.0.0.1
-<port> <conns> <rounds> <payload>`, off and dump), annotated with `callgrind_annotate
---inclusive=yes --tree=both --threshold=100 --auto=no`. Shapes: 1 connection × 1,000
-rounds × 1,024 bytes with `--workers 2` (primary); 8 connections × 125 rounds × 1,024 bytes
-with `--workers 2` (1,000 rounds total); 1 connection × 1,000 rounds × 1,024 bytes with
-`--workers 1` (control). Main and repeat runs wrote to separate external `--out` directories
-(`/tmp/a255-measure` and `/tmp/a255-measure-rep`). The guarded `awaitOp` workload is the
-in-process compiled driver with fixed N=1000 awaits (A255.3). Paired same-host throughput
-is 8 connections × 5,000 rounds × 1,024 bytes with `--workers 2`, 6 alternating cycles
-(A255.4). Row tables carry `side` and `commit` (`c4373a6` for base; `wi/a255 (c4373a6+dirty)`
-for head). All raw callgrind and paired files were kept as external scratch evidence and
-are not committed under `bench/results/`.
-
-Record metadata
-
-```text
-baseCommit=c4373a601aeeeda8db413209c01520cfdc202e79
-baseShort=c4373a6
-measuredHead=wi/a255 worktree
-measuredDate=2026-12-18T22:38:07Z
-host=guanyin
-kernel=6.18.68
-cpu=AMD Ryzen 9 7950X3D 16-Core Processor
-cpus=32
-asyncSha256=8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7
-machineSha256=1abb4dc41046a1e96f3dbeb070ab0138b99dfed7880e92831312d606fa4aa5c7
-taskBasicSha256=b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388
-defuncEchoSha256=d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc
-```
-
-### A255.2 Callgrind: compiled defuncEcho async allocation and callgraph
-
-`memory/refcount/GC self Ir` and `memory/refcount/GC inclusive Ir` are the sums over the
-eight symbols `lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`,
-`lean_alloc_small_object_core`, `lean_free_object`, `lean_dec_ref_known`, `mi_malloc` and
-`lean_alloc_object` (self Ir and inclusive Ir respectively). `alloc_small selected` and
-`alloc_object selected` count call arcs from the selected `amEcho` state/continuation
-callers only. The row table covers all three shapes on both main and repeat runs
-(primary, 8×125 and workers-1):
-
-| run | shape | workers | side | commit | date (UTC) | load before (1/5/15) | load after (1/5/15) | total Ir | memory/refcount/GC self Ir | memory/refcount/GC inclusive Ir | alloc_small total | alloc_small selected | alloc_object total | alloc_object selected |
-| --- | --- | ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| main | 1x1000 | 2 | base | c4373a6 | 2026-12-18T22:30:58Z | 11.23,15.88,18.48 | 11.37,15.69,18.38 | 60324881 | 19558042 | 27304108 | 168139 | 2000 | 48022 | 3001 |
-| main | 1x1000 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:31:43Z | 19.51,17.33,18.84 | 24.50,18.54,19.21 | 60875657 | 19671074 | 27545375 | 168338 | 0 | 48850 | 3001 |
-| main | 8x125 | 2 | base | c4373a6 | 2026-12-18T22:33:25Z | 37.63,25.16,21.54 | 35.26,24.87,21.46 | 31108540 | 10801871 | 14685832 | 83940 | 2000 | 24359 | 3008 |
-| main | 8x125 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:33:29Z | 35.26,24.87,21.46 | 33.39,24.66,21.41 | 30540074 | 10573537 | 14334320 | 80938 | 0 | 24147 | 3008 |
-| main | 1x1000 | 1 | base | c4373a6 | 2026-12-18T22:33:34Z | 33.39,24.66,21.41 | 34.64,25.06,21.56 | 34406149 | 9513524 | 14115091 | 98340 | 2000 | 34108 | 3001 |
-| main | 1x1000 | 1 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:33:38Z | 34.64,25.06,21.56 | 35.31,25.36,21.68 | 34190286 | 9420970 | 13984118 | 96280 | 0 | 34087 | 3001 |
-| repeat | 1x1000 | 2 | base | c4373a6 | 2026-12-18T22:37:19Z | 24.92,29.16,24.23 | 21.05,28.09,23.96 | 58818013 | 19018914 | 26724137 | 163766 | 2000 | 45875 | 3001 |
-| repeat | 1x1000 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:34Z | 21.05,28.09,23.96 | 17.91,27.05,23.69 | 60384039 | 19594752 | 27354814 | 167927 | 0 | 47133 | 3001 |
-| repeat | 8x125 | 2 | base | c4373a6 | 2026-12-18T22:37:41Z | 17.91,27.05,23.69 | 17.68,26.85,23.64 | 30964605 | 10732749 | 14643302 | 83343 | 2000 | 24238 | 3008 |
-| repeat | 8x125 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:45Z | 17.68,26.85,23.64 | 17.30,26.62,23.59 | 30990239 | 10719520 | 14594037 | 82190 | 0 | 24387 | 3008 |
-| repeat | 1x1000 | 1 | base | c4373a6 | 2026-12-18T22:37:51Z | 17.30,26.62,23.59 | 16.80,26.36,23.52 | 34627838 | 9583576 | 14215495 | 99023 | 2000 | 34308 | 3001 |
-| repeat | 1x1000 | 1 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:55Z | 16.80,26.36,23.52 | 15.93,26.03,23.42 | 34189811 | 9420472 | 13989845 | 96280 | 0 | 34087 | 3001 |
-
-**Per-symbol instructions and calls, primary shape (1 connection × 1,000 rounds, workers 2).**
-
-| symbol | base calls | base self Ir | base incl Ir | head calls | head self Ir | head incl Ir |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lean_dec_ref_cold` | 330576 | 5921855 | 8717234 | 327501 | 5937718 | 8773966 |
-| `lean_mark_mt` | 22178 | 3593925 | 3594962 | 22570 | 3629725 | 3630762 |
-| `mi_free` | 216169 | 4321266 | 4380083 | 217196 | 4342151 | 4415557 |
-| `lean_alloc_small_object_core` | 168139 | 2869047 | 3101069 | 168338 | 2873934 | 3134354 |
-| `lean_free_object` | 126533 | 977927 | 3547660 | 126552 | 983018 | 3554128 |
-| `lean_dec_ref_known` | 37841 | 731680 | 1729154 | 38460 | 742464 | 1755944 |
-| `mi_malloc` | 48030 | 710144 | 900934 | 48858 | 722414 | 920567 |
-| `lean_alloc_object` | 48022 | 432198 | 1333012 | 48850 | 439650 | 1360097 |
-
-**Per-symbol instructions and calls, repeat primary shape (1 connection × 1,000 rounds, workers 2).**
-
-| symbol | base calls | base self Ir | base incl Ir | head calls | head self Ir | head incl Ir |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lean_dec_ref_cold` | 321219 | 5764879 | 8507954 | 331715 | 5968454 | 8795098 |
-| `lean_mark_mt` | 21377 | 3519948 | 3520985 | 22517 | 3640376 | 3641413 |
-| `mi_free` | 209649 | 4191339 | 4248991 | 215068 | 4299247 | 4361747 |
-| `lean_alloc_small_object_core` | 163766 | 2802974 | 3193638 | 167927 | 2866523 | 3124398 |
-| `lean_free_object` | 122038 | 937524 | 3414502 | 124565 | 958867 | 3487788 |
-| `lean_dec_ref_known` | 36665 | 711634 | 1678820 | 38360 | 740215 | 1751311 |
-| `mi_malloc` | 45883 | 677741 | 873246 | 47141 | 696873 | 884491 |
-| `lean_alloc_object` | 45875 | 412875 | 1286001 | 47133 | 424197 | 1308568 |
-
-**Per-symbol call counts on the other shapes (main and repeat 8×125 workers 2, and workers-1 control on both runs).**
-
-| symbol | main 8x125 w2 base | main 8x125 w2 head | repeat 8x125 w2 base | repeat 8x125 w2 head | main 1x1000 w1 base | main 1x1000 w1 head | repeat 1x1000 w1 base | repeat 1x1000 w1 head |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lean_dec_ref_cold` | 150331 | 145059 | 148953 | 147488 | 115553 | 115473 | 116535 | 115473 |
-| `lean_mark_mt` | 9545 | 9345 | 9423 | 9587 | 18076 | 18062 | 18242 | 18062 |
-| `mi_free` | 108363 | 105149 | 107645 | 106641 | 132451 | 130373 | 133335 | 130373 |
-| `lean_alloc_small_object_core` | 83940 | 80938 | 83343 | 82190 | 98340 | 96280 | 99023 | 96280 |
-| `lean_free_object` | 53291 | 50555 | 52853 | 51434 | 90279 | 88226 | 90868 | 88226 |
-| `lean_dec_ref_known` | 5096 | 4821 | 4932 | 5156 | 19066 | 19049 | 19232 | 19049 |
-| `mi_malloc` | 24423 | 24211 | 24302 | 24451 | 34111 | 34090 | 34311 | 34090 |
-| `lean_alloc_object` | 24359 | 24147 | 24238 | 24387 | 34108 | 34087 | 34308 | 34087 |
-
-**Inclusive callgraph and allocation-site evidence.** The selected `amEcho` state and
-continuation callers are the `amEcho_step` public step family and the generated private
-state-helper family `__stateStep_s{i}` (for example `__stateStep_s1`, whose generated
-symbol is `...amEcho_____stateStep__s1___...`). On all three shapes the selected `amEcho`
-state/continuation caller arcs into `lean_alloc_small_object_core` fall from 2000 to 0:
-primary base 2000 (callers `amEcho_step...lam__0___boxed` 1000 plus
-`amEcho_step...lam__1` 1000), head 0 (none selected); 8×125 base 2000, head 0; workers-1
-base 2000, head 0. The connection-entry wrapper arcs
-(`amEcho...serveConnection...lam__2`, 2 for 1 connection and 16 for 8 connections) are
-excluded from the selected subset and remain as setup controls. Selected `amEcho` arcs into
-`lean_alloc_object` remain nonzero and unchanged: 3001 base / 3001 head on primary and
-workers-1 and 3008 both on 8×125. On primary and workers-1 the base caller is
-`amEcho_step...` 3001 and the head callers are
-`lp_leanin___private_LeanIn_Exe_DefuncEcho_0__amEcho_____stateStep__s1___at___00amEcho_step___at___00amEcho_run___at___00acceptLoop_spec__7_spec__14_spec__34`
-2000 plus its `...___lam__0___boxed` 1000 plus `amEcho_step...` 1; on 8×125 the base caller is
-`amEcho_step...` 3008 and the head callers are the helper 2000 plus its
-`...___lam__0___boxed` 1000 plus `amEcho_step...` 8. These remaining objects are
-continuation closures and the `#[req]` array, not state constructors. The eliminated arcs
-are the transient `St` state constructors avoided by the private state-specialized helpers;
-the public `St`/`step`/`run`/spawn shapes remain unchanged.
-
-**Object-count reduction versus allocator effects.** The deterministic object-count
-reduction is the 2,000 selected state-constructor arcs removed per 1,000 rounds (2000 → 0),
-while continuation closures and the `#[req]` array objects remain (3001 / 3008 selected
-`lean_alloc_object` arcs). No allocator tuning was made: `mi_malloc`, `mi_free`,
-`lean_dec_ref_cold`, `lean_dec_ref_known`, `lean_mark_mt`, `lean_free_object`,
-`lean_alloc_small_object_core` and `lean_alloc_object` totals include event-loop and carrier
-work, so their instruction and count deltas follow the fewer objects and changed
-event-loop work rather than an allocator change. On the noisy primary 2-worker shape total
-Ir and memory/refcount/GC counts rose in both main and repeat runs because of
-nondeterministic carrier/event-loop work, so no total-Ir reduction claim is made for that
-shape: main total Ir 60324881 → 60875657 (+0.91%), repeat 58818013 → 60384039 (+2.66%);
-main memory/refcount/GC self Ir 19558042 → 19671074 (+0.58%), repeat 19018914 → 19594752
-(+3.03%); main alloc_small total 168139 → 168338 (+199, +0.12%), repeat 163766 → 167927
-(+4161, +2.54%), while alloc_small selected falls 2000 → 0 on every shape and run and
-alloc_object selected stays 3001 on primary/workers-1 and 3008 on 8×125. On the controls
-total Ir and alloc_small fell on 8×125 main and both workers-1 runs: 8×125 main 31108540 →
-30540074 (-1.83%), alloc_small 83940 → 80938 (-3002, -3.58%); 8×125 repeat 30964605 →
-30990239 (+0.08%), alloc_small 83343 → 82190 (-1153, -1.38%); workers-1 main 34406149 →
-34190286 (-0.63%), alloc_small 98340 → 96280 (-2060, -2.09%); workers-1 repeat 34627838 →
-34189811 (-1.26%), alloc_small 99023 → 96280 (-2743, -2.77%).
-
-**Residual unowned refcount and marking cost (all shapes and runs).**
-
-| workload | side | `lean_st_ref_swap` calls / self / incl | `lean_st_ref_get` calls / self / incl | `lean_mark_mt` calls / self / incl |
-| --- | --- | --- | --- | --- |
-| main 1x1000 w2 | base | 20474 / 427274 / 3980946 | 42985 / 696245 / 696245 | 22178 / 3593925 / 3594962 |
-| main 1x1000 w2 | head | 20878 / 435598 / 4024594 | 43630 / 706743 / 706743 | 22570 / 3629725 / 3630762 |
-| main 8x125 w2 | base | 9307 / 195159 / 3030091 | 17337 / 283077 / 283077 | 9545 / 2840447 / 2847658 |
-| main 8x125 w2 | head | 9057 / 190109 / 3001588 | 17014 / 277875 / 277875 | 9345 / 2816919 / 2824205 |
-| main 1x1000 w1 | base | 14059 / 295239 / 1304953 | 38144 / 570166 / 570166 | 18076 / 1078043 / 1078405 |
-| main 1x1000 w1 | head | 14048 / 295008 / 1304046 | 38112 / 569692 / 569692 | 18062 / 1077316 / 1077678 |
-| repeat 1x1000 w2 | base | 19640 / 410096 / 3890658 | 41718 / 675547 / 675547 | 21377 / 3519948 / 3520985 |
-| repeat 1x1000 w2 | head | 20918 / 436190 / 4036364 | 43603 / 705944 / 705944 | 22517 / 3640376 / 3641413 |
-| repeat 8x125 w2 | base | 9152 / 192032 / 3013722 | 17140 / 279918 / 279918 | 9423 / 2826747 / 2834437 |
-| repeat 8x125 w2 | head | 9359 / 196211 / 3039155 | 17410 / 284256 / 284256 | 9587 / 2847984 / 2855674 |
-| repeat 1x1000 w1 | base | 14188 / 297948 / 1317006 | 38472 / 575052 / 575052 | 18242 / 1088016 / 1088378 |
-| repeat 1x1000 w1 | head | 14048 / 295008 / 1304046 | 38112 / 569692 / 569692 | 18062 / 1077316 / 1077678 |
-
-In the repeat primary 2-worker run these residuals likewise rose (`lean_st_ref_swap` calls
-19640 → 20918, `lean_mark_mt` 21377 → 22517, `lean_st_ref_get` 41718 → 43603), tracking the
-extra carrier/event-loop work of that noisy shape; in the workers-1 control they stayed flat
-(main ref_swap 14059 → 14048, mark_mt 18076 → 18062, ref_get 38144 → 38112; repeat
-14188 → 14048, 18242 → 18062, 38472 → 38112). The 8×125 controls moved modestly
-(main ref_swap 9307 → 9057, mark_mt 9545 → 9345, ref_get 17337 → 17014; repeat 9152 → 9359,
-9423 → 9587, 17140 → 17410). These costs live in Executor/OwnerCell/Runtime paths outside
-A255 ownership and are recorded as residual, not changed here.
-
-### A255.3 Callgrind: guarded awaitOp driver
-
-The driver is a scratch compiled Lean program built from the public LeanIn API: `async def
-waitLoop (u : Unit) (push : Item → BaseIO Unit) (n : Nat) (acc : Nat) : Nat` with `if n ==
-0 then return acc`, `let x : Nat := await (LeanIn.Async.Machine.awaitOp push
-(LeanIn.Task.Async.ofIO (pure 1)))`, `let n := n - 1`, `let acc := acc + x`, `recurse`;
-`main` invokes `waitLoop.run () (fun _ => pure ()) 1000 0` and prints `awaitop|value=<v>`.
-The driver prints `awaitop|ready` and blocks on one byte from stdin; the fixture toggles
-callgrind on, writes the release byte, runs the fixed N=1000 awaits and observes the exit
-status and `awaitop|value=1000`. The driver source lives only in external scratch. The two
-invocation lines are in A255.6 and repeated here:
-
-```text
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure --iterations 1000
-```
-
-Base and head provenance and load snapshots (main and repeat):
-
-| run | side | date (UTC) | load before (1/5/15) | load after (1/5/15) |
-| --- | --- | --- | --- | --- |
-| main | base | 2026-12-18T22:33:44Z | 35.31,25.36,21.68 | 35.93,25.65,21.79 |
-| main | head | 2026-12-18T22:36:55Z | 28.37,29.95,24.43 | 28.37,29.95,24.43 |
-| repeat | base | 2026-12-18T22:38:01Z | 15.22,25.71,23.33 | 15.22,25.71,23.33 |
-| repeat | head | 2026-12-18T22:38:07Z | 14.48,25.38,23.24 | 13.64,25.03,23.14 |
-
-Base → head for the main run; the repeat run produced the same call counts, per-await
-fields and head values, with base total Ir 20413583 (vs 20415528 main) and base
-`lean_alloc_small_object_core` inclusive Ir 529664 (vs 531609 main):
-
-| metric | base | head |
-| --- | ---: | ---: |
-| total Ir | 20415528 | 17419715 |
-| `Std_Mutex_atomically` total calls | 1000 | 0 |
-| `Std_Mutex_atomically` selected calls | 1000 | 0 |
-| `Std_Mutex_atomically` self Ir | 74000 | 0 |
-| `Std_Mutex_atomically` inclusive Ir | 2073611 | 0 |
-| `Std_Mutex_atomically` matching blocks | 1 | 0 |
-
-Total Ir fell from 20415528 to 17419715 (-14.67%) in the main run and from 20413583 to
-17419715 (-14.67%) in the repeat run.
-
-| symbol | base calls | head calls | base self Ir | head self Ir | base incl Ir | head incl Ir |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `np_atomic_u64_fetch_add_relaxed` | 0 | 1000 | 0 | 15000 | 0 | 15000 |
-| `np_atomic_u64_new` | 1000 | 2000 | 42000 | 84000 | 461394 | 909981 |
-| `lean_alloc_closure` | 8001 | 6001 | 416052 | 312052 | 1211616 | 928328 |
-| `lean_alloc_object` | 9001 | 6001 | 81009 | 54009 | 273709 | 196206 |
-| `lean_alloc_small_object_core` | 21009 | 18009 | 358837 | 307573 | 531609 | 438833 |
-| `mi_malloc` | 10003 | 8003 | 149503 | 119599 | 218124 | 193240 |
-| `mi_free` | 31012 | 26012 | 620289 | 520287 | 629966 | 529208 |
-| `lean_dec_ref_cold` | 6005 | 8005 | 878190 | 796190 | 2761955 | 2511741 |
-| `pthread_mutex_lock` | 1008 | 8 | 35286 | 286 | 35286 | 286 |
-| `lean_io_basemutex_new` | 3000 | 2000 | 63000 | 42000 | 741428 | 488602 |
-
-Selected guarded-await caller arcs: `Std_Mutex_atomically` selected calls base 1000 from
-caller `...LeanIn_Async_Machine_awaitOp...spec__6___lam__1` → head 0.
-`lean_alloc_closure` selected calls base 6000 (callers `...spec__6` 5, `...spec__6'2` 4995,
-`...spec__6___lam__1` 1000) → head 4000 (callers `...spec__6` 4, `...spec__6'2` 3996;
-`...___lam__1` 1000 → 0). `lean_alloc_object` selected 0 → 0;
-`lean_alloc_small_object_core` selected 0 → 0.
-
-Per-await fields (exact recorded values):
-
-| per-await field | base | head |
-| --- | ---: | ---: |
-| `fetchAddRelaxedPerAwait` | 0.0000 | 1.0000 |
-| `atomicNewPerAwait` | 1.0000 | 2.0000 |
-| `mutexTotalPerAwait` | 1.0000 | 0.0000 |
-| `mutexSelectedPerAwait` | 1.0000 | 0.0000 |
-| `allocClosureCallsPerAwait` | 8.0010 | 6.0010 |
-| `allocObjectCallsPerAwait` | 9.0010 | 6.0010 |
-| `allocSmallCallsPerAwait` | 21.0090 | 18.0090 |
-| `miMallocCallsPerAwait` | 10.0030 | 8.0030 |
-| `miFreeCallsPerAwait` | 31.0120 | 26.0120 |
-| `decRefColdCallsPerAwait` | 6.0050 | 8.0050 |
-| `baseMutexNewPerAwait` | 3.0000 | 2.0000 |
-| `pthreadMutexLockPerAwait` | 1.0080 | 0.0080 |
-
-The raw `perAwait` summary field records `n/a` at base and `1` at head (the fetch-add count
-per await); the individual per-await fields above are the recorded values.
-
-### A255.4 Paired same-host throughput
-
-Paired runs used 8 connections × 5,000 rounds × 1,024-byte payload with `--workers 2`,
-fresh server per side per cycle, alternating cycle order starting `base head`; each ratio
-is computed from that cycle's own base and head rps. Host load (1/5/15) was
-`26.74,29.58,24.34` at the start and `24.92,29.16,24.23` at the end of the invocation; the
-host was busy and shared. `head/base` is the dimensionless multiplier computed from the
-same cycle's two recorded rps rows as `head rps / base rps` (1.0000 = equal throughput).
-Raw cycles:
-
-| cycle | order | base rps | head rps | head/base ratio (head rps / base rps, dimensionless) |
-| ---: | --- | ---: | ---: | ---: |
-| 1 | base head | 70183.9 | 64322.9 | 0.9165 |
-| 2 | head base | 72715.6 | 70831.7 | 0.9741 |
-| 3 | base head | 71956.2 | 79075.2 | 1.0989 |
-| 4 | head base | 97014.4 | 83196.7 | 0.8576 |
-| 5 | base head | 98226.7 | 73364.8 | 0.7469 |
-| 6 | head base | 89622.4 | 89147.0 | 0.9947 |
-
-Per-cycle load snapshots (1/5/15-minute):
-
-| cycle | base load before | base load after | head load before | head load after |
-| ---: | --- | --- | --- | --- |
-| 1 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
-| 2 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
-| 3 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
-| 4 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 26.74,29.58,24.34 | 24.92,29.16,24.23 |
-| 5 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 |
-| 6 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 |
-
-Base rps median 81169.00 (range 70183.9–98226.7); head rps median 76220.00 (range
-64322.9–89147.0); head/base ratio median 0.9453 (range 0.7469–1.0989). The paired reading
-is noisy (ratios across 1 on both sides, host load high and shared); decision:
-`inconclusive; no throughput claim`. Every `head/base` value is the same-cycle
-`head rps / base rps` rounded to 4 decimals, and no timing threshold is asserted.
-
-### A255.5 Decision, residual and limits
-
-**Decision:** keep the state-specialized raw-effect helpers (Slice 1) and the lock-free
-guarded await (Slice 2). The deterministic selected-arc guard shows the `amEcho`
-state/continuation callers into `lean_alloc_small_object_core` reduced from 2000 to 0 on
-all three shapes while continuation/request objects remain 3001/3008 selected
-`lean_alloc_object` arcs; the guarded `awaitOp` driver removes the 1000
-`Std_Mutex_atomically` calls, reduces total Ir by 14.67% and removes 2000
-`lean_alloc_closure` calls, with per-await closure/object/small allocation calls reduced.
-Paired throughput is `inconclusive; no throughput claim` on the loaded shared host, and no
-total-Ir reduction is claimed for the noisy 2-worker primary async shape (total Ir rose in
-both main and repeat runs due to carrier/event-loop work: main 60324881 → 60875657,
-+0.91%; repeat 58818013 → 60384039, +2.66%). On the 8×125 and workers-1 controls total Ir
-was lower on 8×125 main (-1.83%) and both workers-1 runs (-0.63% main; -1.26% repeat), while
-8×125 repeat was +0.08% (within noise). The Task.Basic and DefuncEcho audit disposition is
-no change; both files remain byte-identical to the base commit.
-
-**Residual and unowned costs.** Unowned `lean_mark_mt`, `lean_st_ref_swap` and
-`lean_st_ref_get` costs remain in Executor/OwnerCell/Runtime paths (main primary
-`lean_st_ref_swap` calls 20474 → 20878, `lean_mark_mt` 22178 → 22570, `lean_st_ref_get`
-42985 → 43630; workers-1 control essentially flat at 14059 → 14048, 18076 → 18062, 38144
-→ 38112; repeat primary rose 19640 → 20918, 21377 → 22517, 41718 → 43603). The
-`Item.ofAction` wrapper closure and `Item` record in unowned
-`Conn.deliverOn` remain (2,001 `Item.ofAction` calls and 4,002 allocation arcs — 2,001
-`lean_alloc_object` plus 2,001 `lean_alloc_small_object_core` — per 1,000-round primary
-run on both sides), together with the `Join`/`Ctx.unbound` costs audited in Slice 3. These
-are reported as residual, not changed locally.
-
-**Limits.** Measurements ran on shared host `guanyin` under high, variable load (1-minute
-load average about 11.23–37.63 across the records), using local loopback only (no external
-network, live clock, or LLM). All measurements were taken on the clean-built trees described
-in A255.1 (base fresh archive with no `.lake`; head after `.lake` removal), not warmed
-builds. Callgrind instrumentation is client-phase only, not whole-process; the `async`
-profile window includes nondeterministic carrier/event-loop work, and the 2-worker primary
-shape's total-Ir and memory/refcount/GC counts are noisy (both main and repeat total Ir
-higher). Raw callgrind and paired files are kept as external scratch and are not committed
-under `bench/results/`. Throughput is noisy and no throughput claim is made. **No timing
-threshold or guaranteed speedup ratio is asserted.**
-
-### A255.6 Exact invocations and raw records
-
-Commands ran from the worktree `/home/maren/.omp/wt/dag-0.26-5e824a3-run/worktrees/A255`
-with the pinned dev shell. The base tree was created fresh from
-`c4373a601aeeeda8db413209c01520cfdc202e79` and clean-built before any measurement
-(`base_extract_rc=0`, `base_has_lake_before=no`):
-
-```text
-rm -rf /tmp/a255-base
-mkdir -p /tmp/a255-base
-git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C /tmp/a255-base
-sha256sum /tmp/a255-base/LeanIn/Async.lean
-```
-
-The preflight hash output was
-`b56ea2721ee7215dc75a3172b833f585b54b35708e068d6641c0cd62f70798ca  /tmp/a255-base/LeanIn/Async.lean`,
-and no `.lake` directory existed before the clean build. The clean builds were:
-
-```text
-nix develop -c lake build defuncEcho controls
-rm -rf .lake
-nix develop -c lake build
-```
-
-The base clean build (`nix develop -c lake build defuncEcho controls` in `/tmp/a255-base`)
-completed 149 jobs, exit 0 (`base_build_rc=0`); the head clean build (`rm -rf .lake` then
-`nix develop -c lake build` in the worktree) completed 70 jobs, exit 0 (`head_build_rc=0`).
-Earlier warm scratch outputs were moved aside to `/tmp/a255-measure-warm` and
-`/tmp/a255-measure-rep-warm` and were not used. MEASURE builds `defuncEcho`/the awaitOp
-driver in each tree and records its own `bash tests/echo-allocation-contract.sh MEASURE ...`
-command line in `records.txt`. Main records (nine commands):
-
-```text
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 1 --rounds 1000 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 125 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 8 --rounds 125 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 1
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 1 --rounds 1000 --payload 1024 --workers 1
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure --iterations 1000
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload paired --tree . --base-tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 5000 --payload 1024 --cycles 6
-```
-
-Repeat records (eight commands to `/tmp/a255-measure-rep`):
-
-```text
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 1 --rounds 1000 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 125 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 8 --rounds 125 --payload 1024 --workers 2
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 1
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 1 --rounds 1000 --payload 1024 --workers 1
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
-nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure-rep --iterations 1000
-```
-
-Raw records and profiles (external scratch, not committed under `bench/results/`):
-
-```text
-/tmp/a255-clean-build-record.log
-/tmp/a255-base-clean-build.log
-/tmp/a255-head-clean-build.log
-/tmp/a255-measure-clean-run.log
-/tmp/a255-measure/records.txt
-/tmp/a255-measure/paired.records.txt
-/tmp/a255-measure/async-base.cg
-/tmp/a255-measure/async-base.annotate.txt
-/tmp/a255-measure/async-base.self.annotate.txt
-/tmp/a255-measure/async-head.cg
-/tmp/a255-measure/async-head.annotate.txt
-/tmp/a255-measure/async-head.self.annotate.txt
-/tmp/a255-measure/awaitop-base.cg
-/tmp/a255-measure/awaitop-base.annotate.txt
-/tmp/a255-measure/awaitop-base.self.annotate.txt
-/tmp/a255-measure/awaitop-head.cg
-/tmp/a255-measure/awaitop-head.annotate.txt
-/tmp/a255-measure/awaitop-head.self.annotate.txt
-/tmp/a255-measure-rep/records.txt
-/tmp/a255-measure-rep/async-base.cg
-/tmp/a255-measure-rep/async-base.annotate.txt
-/tmp/a255-measure-rep/async-base.self.annotate.txt
-/tmp/a255-measure-rep/async-head.cg
-/tmp/a255-measure-rep/async-head.annotate.txt
-/tmp/a255-measure-rep/async-head.self.annotate.txt
-/tmp/a255-measure-rep/awaitop-base.cg
-/tmp/a255-measure-rep/awaitop-base.annotate.txt
-/tmp/a255-measure-rep/awaitop-base.self.annotate.txt
-/tmp/a255-measure-rep/awaitop-head.cg
-/tmp/a255-measure-rep/awaitop-head.annotate.txt
-/tmp/a255-measure-rep/awaitop-head.self.annotate.txt
-```
-
-The `async-<side>.cg` and annotation filenames hold the last async shape measured into
-each output directory (the workers-1 control on both sides, since each async MEASURE
-command overwrites `async-<side>.cg` in its `--out` directory); `records.txt` holds the
-parsed records for every shape, including the 8×125 and primary shapes. All scratch files
-remain outside the repository.
-
 ## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
 
 ### 20.1 Provenance, host shape and measured revision
@@ -5035,8 +4471,11 @@ The measured code revision is commit
 `3bd69674583395742d9953d97a94a9b7fa814949` (`3bd6967`, merge of the v0.26.1 patch into
 release/0.27.0; includes the v0.26.1 raw-registry slice A) with only the documentation
 and measurement records under `docs/PERFORMANCE.md` and `bench/results/` uncommitted.
-No runtime source (`LeanIn/`, `c/`), `tests/`, `README.md`, `bench/run.sh`,
-`bench/PROTOCOL.md` or existing `bench/results/` file changed. No cloud worker was
+The measurement changed no runtime source (`LeanIn/`, `c/`), `README.md`, `bench/run.sh`,
+`bench/PROTOCOL.md` or existing `bench/results/` files; the follow-up PERFORMANCE layout
+integration updates only the section-pin tests `tests/echo-allocation-contract.md`/`.sh`
+and `tests/machine-direct-connection-contract.md`/`.sh` (raw measurement records unchanged).
+No cloud worker was
 created, reused or deleted; no separate host was used.
 
 Record metadata
@@ -5617,6 +5056,572 @@ speedup claim is made. The full decision note is repeated in
 - **No thresholds or cross-run ratios.** Every timing value and ratio above is a
   printed record from these raw streams/profiles, not an asserted threshold. Ratios
   are same-invocation `pair|` ratios (peer/LeanIn) or same-cycle observations; no
-  cross-run speedup is claimed. `bench/run.sh`, `bench/PROTOCOL.md`, runtime source,
-  tests and existing `bench/results/` files are unchanged; the historical sections
-  above are untouched.
+  cross-run speedup is claimed. Runtime source, `bench/run.sh`, `bench/PROTOCOL.md` and
+  existing `bench/results/` files are unchanged; only the PERFORMANCE section-pin tests
+  `tests/echo-allocation-contract.md`/`.sh` and
+  `tests/machine-direct-connection-contract.md`/`.sh` are updated by the follow-up layout
+  integration, and historical record sections retain their content.
+
+## A261: raw-registry overflow fast-out and settled-withdrawal skip (measured on `6f0499f`)
+
+### A261.1 Provenance and method
+
+These rows were measured on 2026-12-19 in the UTC window 14:28:13Z–14:31:00Z
+on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core
+Processor, 32 online logical CPUs, in the nix dev shell with Lean `4.35.0`.
+Both sides are isolated archives: the base was base commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8` (`8e75510`) at
+`/tmp/r261a-final2-base`; the head was commit
+`6f0499f8d2e4801a15ccf531b66223f741053acd` (`6f0499f`) at
+`/tmp/r261a-final2-head`. Both sides are deterministic callgrind instruction
+counts from the same workload shape.
+
+The runtime change removes redundant work on the raw ticketed registry path.
+The registry tracks overflow occupancy under `raw_lock`, and
+`np_ctx_raw_take_t` skips the `raw_extra` scan when the primary slot misses
+and overflow is empty. Withdrawable raw operations set a synchronous settled
+marker before queued delivery (`beforeDeliver` hook on `recvRawTicket`) and
+their returned withdrawal action skips the exact-ticket native lookup when
+that marker is set; stall and timeout withdrawals preserve claim ordering:
+take the claim first, then erase the stall slot or cancel and retire the
+timer, with only native withdrawal gated on the claim winning and `settled==0`.
+
+Workload shape: compiled pinned-body echo over `PinnedConn` through
+`serveGroupCarriers` on a one-worker executor and one carrier over local
+loopback, with `conns=1`, `rounds=200` and `payload=16` (200 echo requests
+over one connection). Commands, with base commit `8e75510` and head commit
+`6f0499f`:
+
+```text
+rm -rf /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
+mkdir -p /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
+git archive 8e75510b78165c89c7d1f1207c4e1de42dc093f8 | tar -x -C /tmp/r261a-final2-base
+git archive 6f0499f8d2e4801a15ccf531b66223f741053acd | tar -x -C /tmp/r261a-final2-head
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side base --tree /tmp/r261a-final2-base --out /tmp/r261a-final2-measure --commit 8e75510b78165c89c7d1f1207c4e1de42dc093f8 --conns 1 --rounds 200 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree /tmp/r261a-final2-head --out /tmp/r261a-final2-measure --commit 6f0499f8d2e4801a15ccf531b66223f741053acd --conns 1 --rounds 200 --payload 16
+```
+
+Shared-host load averages (1/5/15-minute), before and after: base `8e75510`
+`21.16,16.01,10.75` before and `21.16,16.01,10.75` after; head `6f0499f`
+`15.99,16.09,11.65` before and `15.35,15.96,11.63` after. Lock symbol for the
+lock-count row: `pthread_mutex_lock+pthread_mutex_unlock`. Counts were read from
+the raw callgrind dumps at `/tmp/r261a-final2-measure/pinned-await-base.cg.base`
+and `/tmp/r261a-final2-measure/pinned-await-head.cg.head`, and self instruction
+counts from `callgrind_annotate --inclusive=no` on those dumps.
+
+### A261.2 Observed results
+
+All rows carry their commit; deltas are head `6f0499f` against base `8e75510`.
+
+| quantity (callgrind client phase) | base `8e75510` | head `6f0499f` | delta |
+| --- | --- | --- | --- |
+| total Ir (callgrind client phase) | 40683145 | 29329567 | -11353578 (-27.91% change vs base total client-phase Ir) |
+| locks (`pthread_mutex_lock+pthread_mutex_unlock`) | 1070616 | 1039120 | -31496 |
+| `np_ctx_raw_take_t` self Ir (callgrind_annotate --inclusive=no; share of total client-phase Ir) | 11548400 (28.39% share) | 46000 (0.16% share) | -11502400 |
+| `np_ctx_raw_take_t` calls | 800 | 400 | -400 |
+| `withdrawRawCtx` calls | 400 | 0 | -400 |
+
+`np_ctx_raw_take_t` call breakdown: base `8e75510` 800 = `withdrawRawCtx` 400
++ `rawResume` 200 + `readDone` 200; head `6f0499f` 400 = `withdrawRawCtx` 0 +
+`rawResume` 200 + `readDone` 200. The `keyCounts` fields were unchanged on the
+measured workload except two: at base `8e75510` `pinnedAwaitOp=86793`,
+`commitCallerItem=26800`, `OwnerStop_register=29637`, `OwnerStop_commit=36846`
+and `OwnerStop_identifies=29565`, against the same values at head `6f0499f`;
+`recvAsync` read 852195 at base `8e75510` and 858795 at head `6f0499f`, and
+`sendAsyncCore` read 761200 at base `8e75510` and 774800 at head `6f0499f`.
+That small `recvAsync`/`sendAsyncCore` rise comes from the per-operation
+settlement flag wrapper; total Ir is still lower.
+
+### A261.3 Decision and limits
+
+Decision: keep. The raw-registry path stops scanning an empty `raw_extra`
+overflow list and skips the exact-ticket native lookup for a settled
+withdrawal, so the deterministic `total Ir (callgrind client phase)` row at
+`docs/PERFORMANCE.md:4516` (40683145 at base `8e75510` vs 29329567 at head
+`6f0499f`), the `locks (pthread_mutex_lock+pthread_mutex_unlock)` row at
+`docs/PERFORMANCE.md:4517` (1070616 vs 1039120), the `np_ctx_raw_take_t`
+self Ir row at `docs/PERFORMANCE.md:4518` (11548400 vs 46000, measured by
+`callgrind_annotate --inclusive=no`), the `np_ctx_raw_take_t` calls row at
+`docs/PERFORMANCE.md:4519` (800 vs 400), and the `withdrawRawCtx` calls row
+at `docs/PERFORMANCE.md:4520` (400 vs 0) are lower at head `6f0499f`.
+
+Remeasurement trigger: re-measure the headline rows using the A261.1
+`MEASURE --workload pinned-await` commands on a fresh clean base/head archive
+pair whenever raw-registry occupancy accounting (`raw_extra_count` in
+`c/netuv.c`, `np_ctx_raw_register_t`, or the `np_ctx_raw_take_t` fast-out),
+the `recvRawTicket` delivery/settlement path (`beforeDeliver` and the
+withdrawable completion markers in `LeanIn/Runtime/Io.lean`), or the
+withdrawable raw-operation settlement/claim guards (`recvWithdrawable`,
+`sendWithdrawable`, `sendAllWithdrawable`, `recvStallWithdrawable`,
+`recvTimeoutWithdrawable`) change; these rows describe only measured revision
+`6f0499f`.
+
+The settled marker is set synchronously when the raw callback enters Lean
+before queued delivery; a concurrent withdrawal in the residual interval
+between native take returning a registration and Lean executing that marker
+can still observe 0 and perform one exact-ticket take that misses (safe under
+exact-ticket validation and the fast-out). The interval is not eliminated;
+closing it needs C-side state.
+
+Limits: local loopback, one-worker executor and one carrier, compiled
+pinned-body echo under callgrind's client phase; the evidence is deterministic
+instruction attribution only. No timing or throughput threshold is set and no
+timing or throughput claim is made. Raw callgrind dumps, annotation files and
+logs (`/tmp/r261a-final2-measure/pinned-await-base.cg.base`,
+`/tmp/r261a-final2-measure/pinned-await-head.cg.head`,
+`/tmp/r261a-final2-measure/pinned-await-base.annotate.txt`,
+`/tmp/r261a-final2-measure/pinned-await-head.annotate.txt`,
+`/tmp/r261a-final2-base.log`, `/tmp/r261a-final2-head.log`) are external scratch
+outside the repository and are not committed.
+
+## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
+
+### A255.1 Provenance and method
+
+These rows were measured on 2026-12-18 in the UTC window 22:30:58Z–22:38:07Z (main
+records 22:30:58–22:37:05Z; repeat records 22:37:19–22:38:07Z) on shared host `guanyin`,
+kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs. The base
+tree was a freshly extracted isolated archive of base commit `c4373a601aeeeda8db413209c01520cfdc202e79`
+(`c4373a6`) at `/tmp/a255-base` with no `.lake` directory before its clean build; the
+measured head was the `wi/a255` worktree after removing `.lake` (dirty worktree based on
+`c4373a6`; no future commit hash is invented). Both trees were built clean, not warmed:
+the base archive ran `nix develop -c lake build defuncEcho controls` (149 jobs, exit 0),
+and the head tree ran a build-directory-free `nix develop -c lake build` (70 jobs,
+exit 0). All measurements and gate re-checks in this record were retaken on those
+clean-built trees; earlier warm scratch outputs were not used (they were moved aside to
+`/tmp/a255-measure-warm` and `/tmp/a255-measure-rep-warm`). The implementation changes
+are confined to `LeanIn/Async.lean` (Slices 1 and 2:
+state-specialized raw-effect helpers and the lock-free guarded await). The Task.Basic and
+DefuncEcho audit disposition is no change: `LeanIn/Task/Basic.lean`,
+`LeanIn/Exe/DefuncEcho.lean` and `LeanIn/Async/Machine.lean` are byte-identical to
+`c4373a6`. `DefuncEcho`'s measured workload and native writev path are unchanged: `amEcho`
+still awaits `recvRaw c 65536`, `sendAllRaw c #[req]` and `recurse`
+(`LeanIn/Exe/DefuncEcho.lean:23-26`), with mode dispatch `:176-197` and CLI/main `:288-327`
+untouched, and `sendAllRaw` still takes the native writev path
+(`LeanIn/Runtime/Io.lean:9162-9187`, `c/netuv.c:2407`, `c/netuv.c:6189`).
+
+Shared-host load averages (1/5/15-minute) across the async, awaitOp and paired records
+ranged from `11.23,15.69,18.38` to `37.63,29.95,24.43`; per-arm load snapshots before and
+after each run are carried in the tables below. Host load was very high and shared, so the
+deterministic callgrind counts are the primary evidence.
+
+Method: `defuncEcho async` under Valgrind callgrind with instrumentation enabled only for
+the client phase (`valgrind --tool=callgrind --instr-atstart=no
+--callgrind-out-file=<scratch>/<name>.cg <tree>/.lake/build/bin/defuncEcho <port> async
+--workers <n>`, `callgrind_control -i on <pid>`, `python3 bench/echo-client.py 127.0.0.1
+<port> <conns> <rounds> <payload>`, off and dump), annotated with `callgrind_annotate
+--inclusive=yes --tree=both --threshold=100 --auto=no`. Shapes: 1 connection × 1,000
+rounds × 1,024 bytes with `--workers 2` (primary); 8 connections × 125 rounds × 1,024 bytes
+with `--workers 2` (1,000 rounds total); 1 connection × 1,000 rounds × 1,024 bytes with
+`--workers 1` (control). Main and repeat runs wrote to separate external `--out` directories
+(`/tmp/a255-measure` and `/tmp/a255-measure-rep`). The guarded `awaitOp` workload is the
+in-process compiled driver with fixed N=1000 awaits (A255.3). Paired same-host throughput
+is 8 connections × 5,000 rounds × 1,024 bytes with `--workers 2`, 6 alternating cycles
+(A255.4). Row tables carry `side` and `commit` (`c4373a6` for base; `wi/a255 (c4373a6+dirty)`
+for head). All raw callgrind and paired files were kept as external scratch evidence and
+are not committed under `bench/results/`.
+
+Record metadata
+
+```text
+baseCommit=c4373a601aeeeda8db413209c01520cfdc202e79
+baseShort=c4373a6
+measuredHead=wi/a255 worktree
+measuredDate=2026-12-18T22:38:07Z
+host=guanyin
+kernel=6.18.68
+cpu=AMD Ryzen 9 7950X3D 16-Core Processor
+cpus=32
+asyncSha256=8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7
+machineSha256=1abb4dc41046a1e96f3dbeb070ab0138b99dfed7880e92831312d606fa4aa5c7
+taskBasicSha256=b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388
+defuncEchoSha256=d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc
+```
+
+### A255.2 Callgrind: compiled defuncEcho async allocation and callgraph
+
+`memory/refcount/GC self Ir` and `memory/refcount/GC inclusive Ir` are the sums over the
+eight symbols `lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`,
+`lean_alloc_small_object_core`, `lean_free_object`, `lean_dec_ref_known`, `mi_malloc` and
+`lean_alloc_object` (self Ir and inclusive Ir respectively). `alloc_small selected` and
+`alloc_object selected` count call arcs from the selected `amEcho` state/continuation
+callers only. The row table covers all three shapes on both main and repeat runs
+(primary, 8×125 and workers-1):
+
+| run | shape | workers | side | commit | date (UTC) | load before (1/5/15) | load after (1/5/15) | total Ir | memory/refcount/GC self Ir | memory/refcount/GC inclusive Ir | alloc_small total | alloc_small selected | alloc_object total | alloc_object selected |
+| --- | --- | ---: | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| main | 1x1000 | 2 | base | c4373a6 | 2026-12-18T22:30:58Z | 11.23,15.88,18.48 | 11.37,15.69,18.38 | 60324881 | 19558042 | 27304108 | 168139 | 2000 | 48022 | 3001 |
+| main | 1x1000 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:31:43Z | 19.51,17.33,18.84 | 24.50,18.54,19.21 | 60875657 | 19671074 | 27545375 | 168338 | 0 | 48850 | 3001 |
+| main | 8x125 | 2 | base | c4373a6 | 2026-12-18T22:33:25Z | 37.63,25.16,21.54 | 35.26,24.87,21.46 | 31108540 | 10801871 | 14685832 | 83940 | 2000 | 24359 | 3008 |
+| main | 8x125 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:33:29Z | 35.26,24.87,21.46 | 33.39,24.66,21.41 | 30540074 | 10573537 | 14334320 | 80938 | 0 | 24147 | 3008 |
+| main | 1x1000 | 1 | base | c4373a6 | 2026-12-18T22:33:34Z | 33.39,24.66,21.41 | 34.64,25.06,21.56 | 34406149 | 9513524 | 14115091 | 98340 | 2000 | 34108 | 3001 |
+| main | 1x1000 | 1 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:33:38Z | 34.64,25.06,21.56 | 35.31,25.36,21.68 | 34190286 | 9420970 | 13984118 | 96280 | 0 | 34087 | 3001 |
+| repeat | 1x1000 | 2 | base | c4373a6 | 2026-12-18T22:37:19Z | 24.92,29.16,24.23 | 21.05,28.09,23.96 | 58818013 | 19018914 | 26724137 | 163766 | 2000 | 45875 | 3001 |
+| repeat | 1x1000 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:34Z | 21.05,28.09,23.96 | 17.91,27.05,23.69 | 60384039 | 19594752 | 27354814 | 167927 | 0 | 47133 | 3001 |
+| repeat | 8x125 | 2 | base | c4373a6 | 2026-12-18T22:37:41Z | 17.91,27.05,23.69 | 17.68,26.85,23.64 | 30964605 | 10732749 | 14643302 | 83343 | 2000 | 24238 | 3008 |
+| repeat | 8x125 | 2 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:45Z | 17.68,26.85,23.64 | 17.30,26.62,23.59 | 30990239 | 10719520 | 14594037 | 82190 | 0 | 24387 | 3008 |
+| repeat | 1x1000 | 1 | base | c4373a6 | 2026-12-18T22:37:51Z | 17.30,26.62,23.59 | 16.80,26.36,23.52 | 34627838 | 9583576 | 14215495 | 99023 | 2000 | 34308 | 3001 |
+| repeat | 1x1000 | 1 | head | wi/a255 (c4373a6+dirty) | 2026-12-18T22:37:55Z | 16.80,26.36,23.52 | 15.93,26.03,23.42 | 34189811 | 9420472 | 13989845 | 96280 | 0 | 34087 | 3001 |
+
+**Per-symbol instructions and calls, primary shape (1 connection × 1,000 rounds, workers 2).**
+
+| symbol | base calls | base self Ir | base incl Ir | head calls | head self Ir | head incl Ir |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lean_dec_ref_cold` | 330576 | 5921855 | 8717234 | 327501 | 5937718 | 8773966 |
+| `lean_mark_mt` | 22178 | 3593925 | 3594962 | 22570 | 3629725 | 3630762 |
+| `mi_free` | 216169 | 4321266 | 4380083 | 217196 | 4342151 | 4415557 |
+| `lean_alloc_small_object_core` | 168139 | 2869047 | 3101069 | 168338 | 2873934 | 3134354 |
+| `lean_free_object` | 126533 | 977927 | 3547660 | 126552 | 983018 | 3554128 |
+| `lean_dec_ref_known` | 37841 | 731680 | 1729154 | 38460 | 742464 | 1755944 |
+| `mi_malloc` | 48030 | 710144 | 900934 | 48858 | 722414 | 920567 |
+| `lean_alloc_object` | 48022 | 432198 | 1333012 | 48850 | 439650 | 1360097 |
+
+**Per-symbol instructions and calls, repeat primary shape (1 connection × 1,000 rounds, workers 2).**
+
+| symbol | base calls | base self Ir | base incl Ir | head calls | head self Ir | head incl Ir |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lean_dec_ref_cold` | 321219 | 5764879 | 8507954 | 331715 | 5968454 | 8795098 |
+| `lean_mark_mt` | 21377 | 3519948 | 3520985 | 22517 | 3640376 | 3641413 |
+| `mi_free` | 209649 | 4191339 | 4248991 | 215068 | 4299247 | 4361747 |
+| `lean_alloc_small_object_core` | 163766 | 2802974 | 3193638 | 167927 | 2866523 | 3124398 |
+| `lean_free_object` | 122038 | 937524 | 3414502 | 124565 | 958867 | 3487788 |
+| `lean_dec_ref_known` | 36665 | 711634 | 1678820 | 38360 | 740215 | 1751311 |
+| `mi_malloc` | 45883 | 677741 | 873246 | 47141 | 696873 | 884491 |
+| `lean_alloc_object` | 45875 | 412875 | 1286001 | 47133 | 424197 | 1308568 |
+
+**Per-symbol call counts on the other shapes (main and repeat 8×125 workers 2, and workers-1 control on both runs).**
+
+| symbol | main 8x125 w2 base | main 8x125 w2 head | repeat 8x125 w2 base | repeat 8x125 w2 head | main 1x1000 w1 base | main 1x1000 w1 head | repeat 1x1000 w1 base | repeat 1x1000 w1 head |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lean_dec_ref_cold` | 150331 | 145059 | 148953 | 147488 | 115553 | 115473 | 116535 | 115473 |
+| `lean_mark_mt` | 9545 | 9345 | 9423 | 9587 | 18076 | 18062 | 18242 | 18062 |
+| `mi_free` | 108363 | 105149 | 107645 | 106641 | 132451 | 130373 | 133335 | 130373 |
+| `lean_alloc_small_object_core` | 83940 | 80938 | 83343 | 82190 | 98340 | 96280 | 99023 | 96280 |
+| `lean_free_object` | 53291 | 50555 | 52853 | 51434 | 90279 | 88226 | 90868 | 88226 |
+| `lean_dec_ref_known` | 5096 | 4821 | 4932 | 5156 | 19066 | 19049 | 19232 | 19049 |
+| `mi_malloc` | 24423 | 24211 | 24302 | 24451 | 34111 | 34090 | 34311 | 34090 |
+| `lean_alloc_object` | 24359 | 24147 | 24238 | 24387 | 34108 | 34087 | 34308 | 34087 |
+
+**Inclusive callgraph and allocation-site evidence.** The selected `amEcho` state and
+continuation callers are the `amEcho_step` public step family and the generated private
+state-helper family `__stateStep_s{i}` (for example `__stateStep_s1`, whose generated
+symbol is `...amEcho_____stateStep__s1___...`). On all three shapes the selected `amEcho`
+state/continuation caller arcs into `lean_alloc_small_object_core` fall from 2000 to 0:
+primary base 2000 (callers `amEcho_step...lam__0___boxed` 1000 plus
+`amEcho_step...lam__1` 1000), head 0 (none selected); 8×125 base 2000, head 0; workers-1
+base 2000, head 0. The connection-entry wrapper arcs
+(`amEcho...serveConnection...lam__2`, 2 for 1 connection and 16 for 8 connections) are
+excluded from the selected subset and remain as setup controls. Selected `amEcho` arcs into
+`lean_alloc_object` remain nonzero and unchanged: 3001 base / 3001 head on primary and
+workers-1 and 3008 both on 8×125. On primary and workers-1 the base caller is
+`amEcho_step...` 3001 and the head callers are
+`lp_leanin___private_LeanIn_Exe_DefuncEcho_0__amEcho_____stateStep__s1___at___00amEcho_step___at___00amEcho_run___at___00acceptLoop_spec__7_spec__14_spec__34`
+2000 plus its `...___lam__0___boxed` 1000 plus `amEcho_step...` 1; on 8×125 the base caller is
+`amEcho_step...` 3008 and the head callers are the helper 2000 plus its
+`...___lam__0___boxed` 1000 plus `amEcho_step...` 8. These remaining objects are
+continuation closures and the `#[req]` array, not state constructors. The eliminated arcs
+are the transient `St` state constructors avoided by the private state-specialized helpers;
+the public `St`/`step`/`run`/spawn shapes remain unchanged.
+
+**Object-count reduction versus allocator effects.** The deterministic object-count
+reduction is the 2,000 selected state-constructor arcs removed per 1,000 rounds (2000 → 0),
+while continuation closures and the `#[req]` array objects remain (3001 / 3008 selected
+`lean_alloc_object` arcs). No allocator tuning was made: `mi_malloc`, `mi_free`,
+`lean_dec_ref_cold`, `lean_dec_ref_known`, `lean_mark_mt`, `lean_free_object`,
+`lean_alloc_small_object_core` and `lean_alloc_object` totals include event-loop and carrier
+work, so their instruction and count deltas follow the fewer objects and changed
+event-loop work rather than an allocator change. On the noisy primary 2-worker shape total
+Ir and memory/refcount/GC counts rose in both main and repeat runs because of
+nondeterministic carrier/event-loop work, so no total-Ir reduction claim is made for that
+shape: main total Ir 60324881 → 60875657 (+0.91%), repeat 58818013 → 60384039 (+2.66%);
+main memory/refcount/GC self Ir 19558042 → 19671074 (+0.58%), repeat 19018914 → 19594752
+(+3.03%); main alloc_small total 168139 → 168338 (+199, +0.12%), repeat 163766 → 167927
+(+4161, +2.54%), while alloc_small selected falls 2000 → 0 on every shape and run and
+alloc_object selected stays 3001 on primary/workers-1 and 3008 on 8×125. On the controls
+total Ir and alloc_small fell on 8×125 main and both workers-1 runs: 8×125 main 31108540 →
+30540074 (-1.83%), alloc_small 83940 → 80938 (-3002, -3.58%); 8×125 repeat 30964605 →
+30990239 (+0.08%), alloc_small 83343 → 82190 (-1153, -1.38%); workers-1 main 34406149 →
+34190286 (-0.63%), alloc_small 98340 → 96280 (-2060, -2.09%); workers-1 repeat 34627838 →
+34189811 (-1.26%), alloc_small 99023 → 96280 (-2743, -2.77%).
+
+**Residual unowned refcount and marking cost (all shapes and runs).**
+
+| workload | side | `lean_st_ref_swap` calls / self / incl | `lean_st_ref_get` calls / self / incl | `lean_mark_mt` calls / self / incl |
+| --- | --- | --- | --- | --- |
+| main 1x1000 w2 | base | 20474 / 427274 / 3980946 | 42985 / 696245 / 696245 | 22178 / 3593925 / 3594962 |
+| main 1x1000 w2 | head | 20878 / 435598 / 4024594 | 43630 / 706743 / 706743 | 22570 / 3629725 / 3630762 |
+| main 8x125 w2 | base | 9307 / 195159 / 3030091 | 17337 / 283077 / 283077 | 9545 / 2840447 / 2847658 |
+| main 8x125 w2 | head | 9057 / 190109 / 3001588 | 17014 / 277875 / 277875 | 9345 / 2816919 / 2824205 |
+| main 1x1000 w1 | base | 14059 / 295239 / 1304953 | 38144 / 570166 / 570166 | 18076 / 1078043 / 1078405 |
+| main 1x1000 w1 | head | 14048 / 295008 / 1304046 | 38112 / 569692 / 569692 | 18062 / 1077316 / 1077678 |
+| repeat 1x1000 w2 | base | 19640 / 410096 / 3890658 | 41718 / 675547 / 675547 | 21377 / 3519948 / 3520985 |
+| repeat 1x1000 w2 | head | 20918 / 436190 / 4036364 | 43603 / 705944 / 705944 | 22517 / 3640376 / 3641413 |
+| repeat 8x125 w2 | base | 9152 / 192032 / 3013722 | 17140 / 279918 / 279918 | 9423 / 2826747 / 2834437 |
+| repeat 8x125 w2 | head | 9359 / 196211 / 3039155 | 17410 / 284256 / 284256 | 9587 / 2847984 / 2855674 |
+| repeat 1x1000 w1 | base | 14188 / 297948 / 1317006 | 38472 / 575052 / 575052 | 18242 / 1088016 / 1088378 |
+| repeat 1x1000 w1 | head | 14048 / 295008 / 1304046 | 38112 / 569692 / 569692 | 18062 / 1077316 / 1077678 |
+
+In the repeat primary 2-worker run these residuals likewise rose (`lean_st_ref_swap` calls
+19640 → 20918, `lean_mark_mt` 21377 → 22517, `lean_st_ref_get` 41718 → 43603), tracking the
+extra carrier/event-loop work of that noisy shape; in the workers-1 control they stayed flat
+(main ref_swap 14059 → 14048, mark_mt 18076 → 18062, ref_get 38144 → 38112; repeat
+14188 → 14048, 18242 → 18062, 38472 → 38112). The 8×125 controls moved modestly
+(main ref_swap 9307 → 9057, mark_mt 9545 → 9345, ref_get 17337 → 17014; repeat 9152 → 9359,
+9423 → 9587, 17140 → 17410). These costs live in Executor/OwnerCell/Runtime paths outside
+A255 ownership and are recorded as residual, not changed here.
+
+### A255.3 Callgrind: guarded awaitOp driver
+
+The driver is a scratch compiled Lean program built from the public LeanIn API: `async def
+waitLoop (u : Unit) (push : Item → BaseIO Unit) (n : Nat) (acc : Nat) : Nat` with `if n ==
+0 then return acc`, `let x : Nat := await (LeanIn.Async.Machine.awaitOp push
+(LeanIn.Task.Async.ofIO (pure 1)))`, `let n := n - 1`, `let acc := acc + x`, `recurse`;
+`main` invokes `waitLoop.run () (fun _ => pure ()) 1000 0` and prints `awaitop|value=<v>`.
+The driver prints `awaitop|ready` and blocks on one byte from stdin; the fixture toggles
+callgrind on, writes the release byte, runs the fixed N=1000 awaits and observes the exit
+status and `awaitop|value=1000`. The driver source lives only in external scratch. The two
+invocation lines are in A255.6 and repeated here:
+
+```text
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure --iterations 1000
+```
+
+Base and head provenance and load snapshots (main and repeat):
+
+| run | side | date (UTC) | load before (1/5/15) | load after (1/5/15) |
+| --- | --- | --- | --- | --- |
+| main | base | 2026-12-18T22:33:44Z | 35.31,25.36,21.68 | 35.93,25.65,21.79 |
+| main | head | 2026-12-18T22:36:55Z | 28.37,29.95,24.43 | 28.37,29.95,24.43 |
+| repeat | base | 2026-12-18T22:38:01Z | 15.22,25.71,23.33 | 15.22,25.71,23.33 |
+| repeat | head | 2026-12-18T22:38:07Z | 14.48,25.38,23.24 | 13.64,25.03,23.14 |
+
+Base → head for the main run; the repeat run produced the same call counts, per-await
+fields and head values, with base total Ir 20413583 (vs 20415528 main) and base
+`lean_alloc_small_object_core` inclusive Ir 529664 (vs 531609 main):
+
+| metric | base | head |
+| --- | ---: | ---: |
+| total Ir | 20415528 | 17419715 |
+| `Std_Mutex_atomically` total calls | 1000 | 0 |
+| `Std_Mutex_atomically` selected calls | 1000 | 0 |
+| `Std_Mutex_atomically` self Ir | 74000 | 0 |
+| `Std_Mutex_atomically` inclusive Ir | 2073611 | 0 |
+| `Std_Mutex_atomically` matching blocks | 1 | 0 |
+
+Total Ir fell from 20415528 to 17419715 (-14.67%) in the main run and from 20413583 to
+17419715 (-14.67%) in the repeat run.
+
+| symbol | base calls | head calls | base self Ir | head self Ir | base incl Ir | head incl Ir |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `np_atomic_u64_fetch_add_relaxed` | 0 | 1000 | 0 | 15000 | 0 | 15000 |
+| `np_atomic_u64_new` | 1000 | 2000 | 42000 | 84000 | 461394 | 909981 |
+| `lean_alloc_closure` | 8001 | 6001 | 416052 | 312052 | 1211616 | 928328 |
+| `lean_alloc_object` | 9001 | 6001 | 81009 | 54009 | 273709 | 196206 |
+| `lean_alloc_small_object_core` | 21009 | 18009 | 358837 | 307573 | 531609 | 438833 |
+| `mi_malloc` | 10003 | 8003 | 149503 | 119599 | 218124 | 193240 |
+| `mi_free` | 31012 | 26012 | 620289 | 520287 | 629966 | 529208 |
+| `lean_dec_ref_cold` | 6005 | 8005 | 878190 | 796190 | 2761955 | 2511741 |
+| `pthread_mutex_lock` | 1008 | 8 | 35286 | 286 | 35286 | 286 |
+| `lean_io_basemutex_new` | 3000 | 2000 | 63000 | 42000 | 741428 | 488602 |
+
+Selected guarded-await caller arcs: `Std_Mutex_atomically` selected calls base 1000 from
+caller `...LeanIn_Async_Machine_awaitOp...spec__6___lam__1` → head 0.
+`lean_alloc_closure` selected calls base 6000 (callers `...spec__6` 5, `...spec__6'2` 4995,
+`...spec__6___lam__1` 1000) → head 4000 (callers `...spec__6` 4, `...spec__6'2` 3996;
+`...___lam__1` 1000 → 0). `lean_alloc_object` selected 0 → 0;
+`lean_alloc_small_object_core` selected 0 → 0.
+
+Per-await fields (exact recorded values):
+
+| per-await field | base | head |
+| --- | ---: | ---: |
+| `fetchAddRelaxedPerAwait` | 0.0000 | 1.0000 |
+| `atomicNewPerAwait` | 1.0000 | 2.0000 |
+| `mutexTotalPerAwait` | 1.0000 | 0.0000 |
+| `mutexSelectedPerAwait` | 1.0000 | 0.0000 |
+| `allocClosureCallsPerAwait` | 8.0010 | 6.0010 |
+| `allocObjectCallsPerAwait` | 9.0010 | 6.0010 |
+| `allocSmallCallsPerAwait` | 21.0090 | 18.0090 |
+| `miMallocCallsPerAwait` | 10.0030 | 8.0030 |
+| `miFreeCallsPerAwait` | 31.0120 | 26.0120 |
+| `decRefColdCallsPerAwait` | 6.0050 | 8.0050 |
+| `baseMutexNewPerAwait` | 3.0000 | 2.0000 |
+| `pthreadMutexLockPerAwait` | 1.0080 | 0.0080 |
+
+The raw `perAwait` summary field records `n/a` at base and `1` at head (the fetch-add count
+per await); the individual per-await fields above are the recorded values.
+
+### A255.4 Paired same-host throughput
+
+Paired runs used 8 connections × 5,000 rounds × 1,024-byte payload with `--workers 2`,
+fresh server per side per cycle, alternating cycle order starting `base head`; each ratio
+is computed from that cycle's own base and head rps. Host load (1/5/15) was
+`26.74,29.58,24.34` at the start and `24.92,29.16,24.23` at the end of the invocation; the
+host was busy and shared. `head/base` is the dimensionless multiplier computed from the
+same cycle's two recorded rps rows as `head rps / base rps` (1.0000 = equal throughput).
+Raw cycles:
+
+| cycle | order | base rps | head rps | head/base ratio (head rps / base rps, dimensionless) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | base head | 70183.9 | 64322.9 | 0.9165 |
+| 2 | head base | 72715.6 | 70831.7 | 0.9741 |
+| 3 | base head | 71956.2 | 79075.2 | 1.0989 |
+| 4 | head base | 97014.4 | 83196.7 | 0.8576 |
+| 5 | base head | 98226.7 | 73364.8 | 0.7469 |
+| 6 | head base | 89622.4 | 89147.0 | 0.9947 |
+
+Per-cycle load snapshots (1/5/15-minute):
+
+| cycle | base load before | base load after | head load before | head load after |
+| ---: | --- | --- | --- | --- |
+| 1 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
+| 2 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
+| 3 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 | 26.74,29.58,24.34 |
+| 4 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 26.74,29.58,24.34 | 24.92,29.16,24.23 |
+| 5 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 |
+| 6 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 | 24.92,29.16,24.23 |
+
+Base rps median 81169.00 (range 70183.9–98226.7); head rps median 76220.00 (range
+64322.9–89147.0); head/base ratio median 0.9453 (range 0.7469–1.0989). The paired reading
+is noisy (ratios across 1 on both sides, host load high and shared); decision:
+`inconclusive; no throughput claim`. Every `head/base` value is the same-cycle
+`head rps / base rps` rounded to 4 decimals, and no timing threshold is asserted.
+
+### A255.5 Decision, residual and limits
+
+**Decision:** keep the state-specialized raw-effect helpers (Slice 1) and the lock-free
+guarded await (Slice 2). The deterministic selected-arc guard shows the `amEcho`
+state/continuation callers into `lean_alloc_small_object_core` reduced from 2000 to 0 on
+all three shapes while continuation/request objects remain 3001/3008 selected
+`lean_alloc_object` arcs; the guarded `awaitOp` driver removes the 1000
+`Std_Mutex_atomically` calls, reduces total Ir by 14.67% and removes 2000
+`lean_alloc_closure` calls, with per-await closure/object/small allocation calls reduced.
+Paired throughput is `inconclusive; no throughput claim` on the loaded shared host, and no
+total-Ir reduction is claimed for the noisy 2-worker primary async shape (total Ir rose in
+both main and repeat runs due to carrier/event-loop work: main 60324881 → 60875657,
++0.91%; repeat 58818013 → 60384039, +2.66%). On the 8×125 and workers-1 controls total Ir
+was lower on 8×125 main (-1.83%) and both workers-1 runs (-0.63% main; -1.26% repeat), while
+8×125 repeat was +0.08% (within noise). The Task.Basic and DefuncEcho audit disposition is
+no change; both files remain byte-identical to the base commit.
+
+**Residual and unowned costs.** Unowned `lean_mark_mt`, `lean_st_ref_swap` and
+`lean_st_ref_get` costs remain in Executor/OwnerCell/Runtime paths (main primary
+`lean_st_ref_swap` calls 20474 → 20878, `lean_mark_mt` 22178 → 22570, `lean_st_ref_get`
+42985 → 43630; workers-1 control essentially flat at 14059 → 14048, 18076 → 18062, 38144
+→ 38112; repeat primary rose 19640 → 20918, 21377 → 22517, 41718 → 43603). The
+`Item.ofAction` wrapper closure and `Item` record in unowned
+`Conn.deliverOn` remain (2,001 `Item.ofAction` calls and 4,002 allocation arcs — 2,001
+`lean_alloc_object` plus 2,001 `lean_alloc_small_object_core` — per 1,000-round primary
+run on both sides), together with the `Join`/`Ctx.unbound` costs audited in Slice 3. These
+are reported as residual, not changed locally.
+
+**Limits.** Measurements ran on shared host `guanyin` under high, variable load (1-minute
+load average about 11.23–37.63 across the records), using local loopback only (no external
+network, live clock, or LLM). All measurements were taken on the clean-built trees described
+in A255.1 (base fresh archive with no `.lake`; head after `.lake` removal), not warmed
+builds. Callgrind instrumentation is client-phase only, not whole-process; the `async`
+profile window includes nondeterministic carrier/event-loop work, and the 2-worker primary
+shape's total-Ir and memory/refcount/GC counts are noisy (both main and repeat total Ir
+higher). Raw callgrind and paired files are kept as external scratch and are not committed
+under `bench/results/`. Throughput is noisy and no throughput claim is made. **No timing
+threshold or guaranteed speedup ratio is asserted.**
+
+### A255.6 Exact invocations and raw records
+
+Commands ran from the worktree `/home/maren/.omp/wt/dag-0.26-5e824a3-run/worktrees/A255`
+with the pinned dev shell. The base tree was created fresh from
+`c4373a601aeeeda8db413209c01520cfdc202e79` and clean-built before any measurement
+(`base_extract_rc=0`, `base_has_lake_before=no`):
+
+```text
+rm -rf /tmp/a255-base
+mkdir -p /tmp/a255-base
+git archive c4373a601aeeeda8db413209c01520cfdc202e79 | tar -x -C /tmp/a255-base
+sha256sum /tmp/a255-base/LeanIn/Async.lean
+```
+
+The preflight hash output was
+`b56ea2721ee7215dc75a3172b833f585b54b35708e068d6641c0cd62f70798ca  /tmp/a255-base/LeanIn/Async.lean`,
+and no `.lake` directory existed before the clean build. The clean builds were:
+
+```text
+nix develop -c lake build defuncEcho controls
+rm -rf .lake
+nix develop -c lake build
+```
+
+The base clean build (`nix develop -c lake build defuncEcho controls` in `/tmp/a255-base`)
+completed 149 jobs, exit 0 (`base_build_rc=0`); the head clean build (`rm -rf .lake` then
+`nix develop -c lake build` in the worktree) completed 70 jobs, exit 0 (`head_build_rc=0`).
+Earlier warm scratch outputs were moved aside to `/tmp/a255-measure-warm` and
+`/tmp/a255-measure-rep-warm` and were not used. MEASURE builds `defuncEcho`/the awaitOp
+driver in each tree and records its own `bash tests/echo-allocation-contract.sh MEASURE ...`
+command line in `records.txt`. Main records (nine commands):
+
+```text
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 1 --rounds 1000 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 125 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 8 --rounds 125 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 1
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure --conns 1 --rounds 1000 --payload 1024 --workers 1
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure --iterations 1000
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload paired --tree . --base-tree /tmp/a255-base --out /tmp/a255-measure --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 5000 --payload 1024 --cycles 6
+```
+
+Repeat records (eight commands to `/tmp/a255-measure-rep`):
+
+```text
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 1 --rounds 1000 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 8 --rounds 125 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 8 --rounds 125 --payload 1024 --workers 2
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --conns 1 --rounds 1000 --payload 1024 --workers 1
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload async --side head --tree . --out /tmp/a255-measure-rep --conns 1 --rounds 1000 --payload 1024 --workers 1
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side base --tree /tmp/a255-base --out /tmp/a255-measure-rep --commit c4373a601aeeeda8db413209c01520cfdc202e79 --iterations 1000
+nix develop -c bash tests/echo-allocation-contract.sh MEASURE --workload awaitOp --side head --tree . --out /tmp/a255-measure-rep --iterations 1000
+```
+
+Raw records and profiles (external scratch, not committed under `bench/results/`):
+
+```text
+/tmp/a255-clean-build-record.log
+/tmp/a255-base-clean-build.log
+/tmp/a255-head-clean-build.log
+/tmp/a255-measure-clean-run.log
+/tmp/a255-measure/records.txt
+/tmp/a255-measure/paired.records.txt
+/tmp/a255-measure/async-base.cg
+/tmp/a255-measure/async-base.annotate.txt
+/tmp/a255-measure/async-base.self.annotate.txt
+/tmp/a255-measure/async-head.cg
+/tmp/a255-measure/async-head.annotate.txt
+/tmp/a255-measure/async-head.self.annotate.txt
+/tmp/a255-measure/awaitop-base.cg
+/tmp/a255-measure/awaitop-base.annotate.txt
+/tmp/a255-measure/awaitop-base.self.annotate.txt
+/tmp/a255-measure/awaitop-head.cg
+/tmp/a255-measure/awaitop-head.annotate.txt
+/tmp/a255-measure/awaitop-head.self.annotate.txt
+/tmp/a255-measure-rep/records.txt
+/tmp/a255-measure-rep/async-base.cg
+/tmp/a255-measure-rep/async-base.annotate.txt
+/tmp/a255-measure-rep/async-base.self.annotate.txt
+/tmp/a255-measure-rep/async-head.cg
+/tmp/a255-measure-rep/async-head.annotate.txt
+/tmp/a255-measure-rep/async-head.self.annotate.txt
+/tmp/a255-measure-rep/awaitop-base.cg
+/tmp/a255-measure-rep/awaitop-base.annotate.txt
+/tmp/a255-measure-rep/awaitop-base.self.annotate.txt
+/tmp/a255-measure-rep/awaitop-head.cg
+/tmp/a255-measure-rep/awaitop-head.annotate.txt
+/tmp/a255-measure-rep/awaitop-head.self.annotate.txt
+```
+
+The `async-<side>.cg` and annotation filenames hold the last async shape measured into
+each output directory (the workers-1 control on both sides, since each async MEASURE
+command overwrites `async-<side>.cg` in its `--out` directory); `records.txt` holds the
+parsed records for every shape, including the 8×125 and primary shapes. All scratch files
+remain outside the repository.
