@@ -109,6 +109,53 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "E276 wiki doc-gap: update stale sharedPush wake claim in design/02-sharing and drifted Basic.lean line citation in decisions.md",
+      "changes": [
+        {
+          "item": "E276",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.27",
@@ -242,8 +289,10 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "tests/lock-executor-hotpath-contract.md",
         "tests/lock-executor-hotpath-contract.sh",
         "tests/multi-carrier.sh",
-        "bench/results/",
-        "docs/PERFORMANCE.md"
+        "bench/results",
+        "docs/PERFORMANCE.md",
+        "docs/design/02-sharing.md",
+        "docs/decisions.md"
       ],
       "overlap": "advisory",
       "order": 5,
