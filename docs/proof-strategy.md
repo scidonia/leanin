@@ -138,12 +138,20 @@ requires an empty wake chain and destroy is outside the accepted abstract transi
 with non-quiescent destroy leaving the ghost state unchanged; `cChanDestroy` drains only
 sender/receiver list nodes and leaves unlinked nodes to cancel/node-destroy/finalizer lifecycle;
 node destroy matches `np_sync_node_destroy` and does not sweep unlinked nodes; owner-route stopping,
-per-entry strict cleanup and ownerless/live wake-hint resolution are outside native `ChanCore`; the
-concrete model is not a proof of `c/sync_core.c`, adds no C trace harness (separate issue #265), no
-semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI correspondence, no
-weak-memory or linearizability proof and no obligation discharge; all eight obligations remain
-undischarged and P8 remains open. Related issues: #125, #188, #214, #215, #216, #241, #250, #253,
-#258, #260 and #264.
+per-entry strict cleanup and ownerless/live wake-hint resolution are outside native `ChanCore`. The
+issue #265 test-only C trace driver and temporary Lean differential harness
+(`tests/sync-core-channel-trace-contract.md`) now provide empirical C-to-concrete-model conformance
+evidence on bounded scripted and deterministic generated traces under single-threaded, serialized
+`pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI
+claim), with scalar Lean Nat payload/waiter values and a `-DNATIVE_SYNC_TEST` probe-only build.
+That empirical trace conformance is not a C-source proof,
+not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof and not semaphore or mutex model coverage. The concrete model is not a
+proof of `c/sync_core.c`; beyond the bounded empirical #265 trace conformance evidence, it adds no
+C-source proof, no semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI
+correspondence, no weak-memory or linearizability proof and no obligation discharge; all eight
+obligations remain undischarged and P8 remains open. Related issues: #125, #188, #214, #215, #216,
+#241, #250, #253, #258, #260, #264 and #265.
 
 **C-source proof-route spike (issue #273).** The time-boxed spike documented in
 [`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public

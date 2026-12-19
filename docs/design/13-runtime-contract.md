@@ -1895,10 +1895,20 @@ the accepted abstract transition vocabulary; `cChanDestroy` drains only sender/r
 while unlinked preparing/cancelled/terminal nodes remain owned by cancel/node-destroy/finalizer
 lifecycle; owner-route stopping, per-entry strict cleanup and ownerless/live wake-hint resolution
 stay outside native `ChanCore`; non-quiescent destroy does not reset the ghost state and is not a
-refinement step; and there is no C-source proof, no C trace harness (separate issue #265), no
-semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI correspondence,
-no weak-memory or linearizability proof and no discharge of the eight obligations, whose
-`obligationDischarged` markers remain false.
+refinement step. The issue #265 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-channel-trace-contract.md`](../../tests/sync-core-channel-trace-contract.md))
+now supply empirical C-to-concrete-model conformance evidence on bounded scripted and
+deterministic generated traces under the documented single-threaded, serialized `pthread_mutex_t`
+and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI claim), with scalar Lean
+Nat payloads and waiter descriptors and a `-DNATIVE_SYNC_TEST` probe-only build; wake batches are
+normalized as a sorted multiset, park
+result `1` collapses the observable refusal and model ghost/shell fields are excluded. That
+evidence is empirical trace conformance only: it is not a C-source proof, not a refinement, not a
+weak-memory proof, not a linearizability or progress/fairness proof, not a concurrent-schedule
+proof and not semaphore or mutex model coverage; there remains no C-source proof, no native
+refinement, Lean/native ABI or compiler/FFI correspondence, no weak-memory or linearizability proof
+and no discharge of the eight obligations, whose `obligationDischarged` markers remain false; all
+eight obligations remain undischarged.
 
 **Formal-impact coverage map (issue #274).** The checked formal-impact coverage map in
 [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) links the

@@ -742,9 +742,18 @@ idempotent teardown (`cChanDestroy_idempotent_drains_once`) and node-destroy pre
 `cChanMutantBaseStates_reachable`) and six mutants rejected by the same
 `CChanInv`/`CChanModelWellFormed` predicate (`cChanMutants_rejected`: wrong waiter wake, lost close,
 overwrite, premature credit release, double shell release and store after preparing) are
-kernel-checked and audited in LL4. Limits: the concrete model is not a proof of `c/sync_core.c`,
-adds no C trace harness (separate issue #265), no weak-memory or linearizability proof, no
-semaphore or mutex model, no Lean/native ABI or compiler/FFI correspondence; refinement is
+kernel-checked and audited in LL4. Limits: the concrete model is not a proof of `c/sync_core.c`;
+the issue #265 test-only C trace driver and temporary Lean differential harness
+(`tests/sync-core-channel-trace-contract.md`) supply empirical C-to-concrete-model conformance
+evidence only on bounded scripted and deterministic generated traces under single-threaded,
+serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no
+other-platform/ABI claim; scalar Lean Nat payloads and waiter descriptors,
+`-DNATIVE_SYNC_TEST` probe-only build), which is not a C-source proof, not a refinement, not a
+weak-memory proof, not a linearizability or progress/fairness proof, not a concurrent-schedule
+proof, not a Lean/native ABI or compiler/FFI proof and not semaphore or mutex model coverage, and
+discharges none of the eight obligations. Beyond that bounded empirical evidence the model adds
+no C-source proof, no weak-memory or linearizability proof, no semaphore or mutex model and no
+Lean/native ABI or compiler/FFI correspondence; refinement is
 restricted to the capacity-one slice, `CChanStep .destroy` requires an empty wake chain and destroy
 is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only sender/receiver
 list nodes while unlinked nodes remain under cancel/node-destroy/finalizer lifecycle, owner-route
