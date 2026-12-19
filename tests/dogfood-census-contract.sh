@@ -1077,10 +1077,10 @@ if [ "${#needle_failures[@]}" -ne 0 ]; then
 fi
 
 # --- Pinned totals -----------------------------------------------------------------------------------------
-check_equal "total M1" "$total_m1" 208
-check_equal "total M2" "$total_m2" 190
-check_equal "total M3a" "$total_m3a" 672
-check_equal "total M3b" "$total_m3b" 423
+check_equal "total M1" "$total_m1" 209
+check_equal "total M2" "$total_m2" 199
+check_equal "total M3a" "$total_m3a" 675
+check_equal "total M3b" "$total_m3b" 426
 
 # --- Ported-file arms --------------------------------------------------------------------------------------
 arm() { # <file> <marker-class> <expected>
