@@ -65,6 +65,50 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#user",
+      "reason": "C265 wiki found unowned stale claims and contract index omissions; authorize docs updates",
+      "changes": [
+        {
+          "item": "C265",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "tests/sync-core-channel-trace-contract.md",
+            "tests/sync-core-channel-trace-contract.sh",
+            "tests/sync-core-channel-trace-driver.c",
+            "c/sync_core.c",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md"
+          ],
+          "to": [
+            "tests/sync-core-channel-trace-contract.md",
+            "tests/sync-core-channel-trace-contract.sh",
+            "tests/sync-core-channel-trace-driver.c",
+            "c/sync_core.c",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md",
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/design/03-synchronization.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.27",
@@ -285,7 +329,12 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "docs/design/13-runtime-contract.md",
         "docs/proof-strategy.md",
         "docs/design/00-glossary.md",
-        "docs/interface.md"
+        "docs/interface.md",
+        "docs/decisions.md",
+        "docs/primitive-theory.md",
+        "README.md",
+        "AGENTS.md",
+        "docs/design/03-synchronization.md"
       ],
       "overlap": "advisory",
       "order": 8,
