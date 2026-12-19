@@ -261,6 +261,55 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "P259 new public servePinned io row and accepted-pinned root-verb docs require doc/pin/census updates",
+      "changes": [
+        {
+          "item": "P259",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-caller-owned-serve-contract.md",
+            "tests/pinned-caller-owned-serve-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md"
+          ],
+          "to": [
+            "LeanIn/Runtime/Net.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Exe/Controls.lean",
+            "LeanIn/Test/Control.lean",
+            "tests/pinned-caller-owned-serve-contract.md",
+            "tests/pinned-caller-owned-serve-contract.sh",
+            "docs/interface.md",
+            "docs/async-guide.md",
+            "docs/design/07-compiled-machines.md",
+            "docs/design/12-machine-spec.md",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh",
+            "tests/compiled-item-guard-contract.md",
+            "tests/compiled-item-guard-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "docs/design/04-pinning.md",
+            "docs/pinned-conn.md",
+            "docs/decisions.md",
+            "docs/design/06-io-and-timers.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.26",
@@ -419,7 +468,19 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
         "docs/interface.md",
         "docs/async-guide.md",
         "docs/design/07-compiled-machines.md",
-        "docs/design/12-machine-spec.md"
+        "docs/design/12-machine-spec.md",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh",
+        "tests/compiled-item-guard-contract.md",
+        "tests/compiled-item-guard-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh",
+        "docs/design/04-pinning.md",
+        "docs/pinned-conn.md",
+        "docs/decisions.md",
+        "docs/design/06-io-and-timers.md"
       ],
       "overlap": "advisory",
       "order": 5,
