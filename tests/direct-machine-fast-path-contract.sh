@@ -6859,31 +6859,37 @@ EOF
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"
   dm6_require_file "DM6 census page" "$census_md"
-  grep -Fxq 'check_equal "total M1" "$total_m1" 208' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M1=208"
-  grep -Fxq 'check_equal "total M2" "$total_m2" 190' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M2=190"
-  grep -Fxq 'check_equal "total M3a" "$total_m3a" 672' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3a=672"
-  grep -Fxq 'check_equal "total M3b" "$total_m3b" 423' "$census_sh" ||
-    then_failed "DM6 census pin Then: census script does not pin M3b=423"
+  grep -Fxq 'check_equal "total M1" "$total_m1" 209' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M1=209"
+  grep -Fxq 'check_equal "total M2" "$total_m2" 199' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M2=199"
+  grep -Fxq 'check_equal "total M3a" "$total_m3a" 675' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3a=675"
+  grep -Fxq 'check_equal "total M3b" "$total_m3b" 426' "$census_sh" ||
+    then_failed "DM6 census pin Then: census script does not pin M3b=426"
   for needle in \
-    '| M1 | 208 |' \
-    '| M2 | 190 |' \
-    '| M3a | 672 |' \
-    '| M3b | 423 |' \
-    'Sum of the four marker-line counts: 1493.' \
-    'M1 = 208`, `M2 = 190`, `M3a = 672`, `M3b = 423' \
+    '| M1 | 209 |' \
+    '| M2 | 199 |' \
+    '| M3a | 675 |' \
+    '| M3b | 426 |' \
+    'Sum of the four marker-line counts: 1509.' \
+    'M1 = 209`, `M2 = 199`, `M3a = 675`, `M3b = 426' \
+    '194 scope files' \
     'tests/direct-machine-fast-path-contract.sh' \
     'base `0/0/0/0` → current `1/0/0/0`' \
     'slice 1 `1/0/0/0` → current `2/0/0/4`' \
     'slice 2 `2/0/0/4` → current `5/0/2/8`' \
     'tests/machine-direct-connection-contract.sh' \
     'to `0/0/0/8`' \
-    'M3b `402 → 410`'; do
+    'M3b `402 → 410`' \
+    '`tests/stop-drain-contract.sh`' \
+    '`tests/sync-core-channel-trace-contract.sh`' \
+    '`LeanIn/Test/Control.lean` adds M3b +2' \
+    '`208/190/672/423` -> `209/199/675/426`' \
+    'sum `1493` -> `1509`'; do
     dm6_need_phrase "DM6 census pin consistency" "$census_md" "$needle" "$census_md"
   done
-  printf 'dm6|census|m1=208|m2=190|m3a=672|m3b=423|sum=1493|script-page=agree|provenance=retained|status=ok\n'
+  printf 'dm6|census|m1=209|m2=199|m3a=675|m3b=426|sum=1509|script-page=agree|provenance=retained|status=ok\n'
 
   dm6_require_file "DM6 module docstring" "$asyncfile"
   awk 'BEGIN { on = 0 } /^\/-!$/ { on = 1 } on { print } on && /^-\/$/ { exit }' \
