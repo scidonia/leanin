@@ -123,8 +123,19 @@ failure (exit `2`).
   required views (`commonRequiresRead`/`commonRequiresChannel`), `ReadCommonAgreement`,
   `ChannelTracePrefix`/`ChannelObservationAccepted`/`ChannelCommonAgreement` and keeps
   `SharedIdentityMatches` only as the metadata-summary check; `implementation_relation_falsifiable`
-  carries two refining implementations, a failed singleton for every recomputed `DomainIdentity`
-  and the rejected common history. H9b full ordered `DomainReplay`, common-history keyed
+  carries distinct read and channel witnesses, a failed singleton for every recomputed
+  `DomainIdentity` and the rejected common history. The issue #260 repairs add no new claim beyond
+  these: a present channel view records `channelCut : Option Nat` as a common visibility-time
+  boundary (`channelCutBoundaryOK`) whose ongoing non-closed trace matches the visible-through
+  initial segment with closing buffered payload and pending credit and whose closed terminal trace
+  matches the exact ordered occurrence sequence, rejecting the settled twin, close-only and
+  present-empty views, missing cuts and unrelated views for every cut and recomputed summary while
+  accepting pre-send cut 0 and storage-permuted controls; read submit matching is over credited
+  visible submits under two-sided total read coverage with completion settlement identity
+  `(key, completedAt, result)` and paired call/event deduplication; `ChannelTracePrefix` is pure
+  reachability with no phase guard while `ChannelObservationAccepted` supplies the non-closed guard
+  or clean terminal branch; and `implementation_relation_falsifiable` carries distinct read and
+  channel witnesses. H9b full ordered `DomainReplay`, common-history keyed
   cancellation, invocation-order concrete FIFO/backing, specific backing-credit
   identity/storage generation, numerical refcount correspondence, capability reservation limit,
   read call-only restriction and native refinement/ABI/compiler/weak-memory/linearizability/
@@ -305,11 +316,17 @@ wording. §9 requires required read/channel views (`commonRequiresRead`,
 `commonRequiresChannel`, `required read/channel views`), event agreement (`ReadCommonAgreement`,
 `ChannelCommonAgreement`, `event agreement`) distinct from the `SharedIdentityMatches`
 `metadata-summary` check, the channel acceptance split (`ChannelTracePrefix`,
-`ChannelObservationAccepted`, `ChannelSliceAccepted`, `ongoing/open prefix`,
-`closed-but-not-drained`, `no-take closing-drain`), full bijection for terminal traces and ordered
-injection for ongoing traces, the `SharedDomainsAgree` gate, and the
+`ChannelObservationAccepted`, `ChannelSliceAccepted`), the `SharedDomainsAgree` gate, and the
 `historyEarlyCommitPendingPrefix` wording withholds the submit return at 5 while retaining a later
-take and a literal time cut before return 5 also omits that later take, plus `issue #258`. §10
+take and a literal time cut before return 5 also omits that later take, plus `issue #258`.
+The issue #260 repair extends the same §9/§10 relations with the recorded-cut and coverage wording:
+credited visible submits, two-sided total read coverage, `channelCut`, `channelCutBoundaryOK`,
+the recorded visibility-time cut, the occurrence sequence visible through that recorded cut, the
+visible-through initial segment, no call straddles the cut, buffered payload and pending credit,
+the exact ordered occurrence sequence, the settled twin, completion settlement identity, distinct
+read and channel witnesses, `ChannelTracePrefix` pure reachability with the non-closed guard,
+ongoing non-closed traces and closed/drained traces (with closed-but-not-drained and no-take
+closing-drain traces still rejected). §10
 requires the Blocker A payload-occurrence terms (`TransferConsumptionUnique`,
 `concreteConsumptionUnique`, `concreteCommittedPayloads`, `historyRepeatedPayloadAfterDrain`,
 `history_repeated_payload_after_drain_rejected`, `historyFreshPayloadAfterDrain`,
@@ -327,7 +344,16 @@ joined read/channel terms (`commonRequiresRead`, `commonRequiresChannel`,
 `ChannelCommonAgreement`, `ChannelSliceAccepted`, `SharedDomainsAgree`, `metadata summary`,
 `metadata-summary`, `event agreement`, `read_joined_cut_1`, `read_joined_cut_2`,
 `read_joined_cut_8`, `read_joined_cut_9`, `release 9`, `logical read terminal at 8`,
-`storage debt until release 9`, `cut agreement at 1, 2, 8 and 9`), the refining and negative
+`storage debt until release 9`, `cut agreement at 1, 2, 8 and 9`, credited visible submits,
+two-sided total read coverage, `channelCut`, `channelCutBoundaryOK`, visible through the recorded
+cut, visible-through initial segment, no call straddles the cut, buffered payload and pending
+credit, exact ordered occurrence sequence, settled twin, completion settlement identity,
+`channelSliceCrossKindReorderedSettledOps`, `channel_cross_kind_reordered_settled_core_false`,
+`channel_cross_kind_reordered_settled_not_refines`, `channelPreSendCommonHistory`,
+`channel_pre_send_empty_cut_zero_accepted`, `read_common_coverage_exact_once`,
+`CompletionSettlementKey`, `common_completion_paired_one_settlement`,
+`read_joined_uncredited_call_agreement_false`, pure reachability, non-closed guard, mismatched
+completion-event call ID, reversed tie), the refining and negative
 witness names (`sharedReadJoinedGood`, `readJoinedImpl`, `read_joined_impl_refines`,
 `sharedChannelJoinedGood`, `channelJoinedImpl`, `channel_joined_impl_refines`,
 `sharedChannelJoinedOpenGood`, `channelJoinedOpenImpl`, `channel_joined_open_impl_refines`,
@@ -339,15 +365,17 @@ witness names (`sharedReadJoinedGood`, `readJoinedImpl`, `read_joined_impl_refin
 `channel_joined_generation_substituted_not_refines`), storage permutation and globally consistent
 renaming acceptance (`storage permutation`, `globally consistent renaming`,
 `read_joined_permuted_impl_refines`, `read_renamed_impl_refines`), the four-conjunct
-`implementation_relation_falsifiable` (`four conjuncts`, `two refining implementations`,
+`implementation_relation_falsifiable` (`four conjuncts`, distinct read and channel witnesses,
 `failed singleton for every`, `sharedSpliceBad`, `historyWrongRecipient`), the pending-prefix cut
-wording and `issue #258`. New same-run near-miss controls remove `ReadCommonAgreement` from a copy
-and change the `#258` marker, and both are rejected while the real document is accepted; the
-existing controls remain. The issue #258 projection refinements stay inside the same section-scoped
-joined-observation relations: cross-kind ordered agreement across send/take/close occurrences,
-state-faithful close capture with parked/cancelled/substituted controls, send-target presence
-encoding and the zero-target collision control, and explicit-presence encoding for optional
-owner/notice/waiter fields are model and LL4 controls within the `ChannelCommonAgreement` scope.
+wording and `issue #258`/`#258` plus `issue #260`/`#260`. New same-run near-miss controls remove
+`ReadCommonAgreement` from a copy, move credited visible submits or the visible-through-cut term
+out of §9, and change the `#258` or `#260` marker; all are rejected while the real document is
+accepted and the existing controls remain. The issue #258 projection refinements stay inside the
+same section-scoped joined-observation relations: cross-kind ordered agreement across
+send/take/close occurrences, state-faithful close capture with parked/cancelled/substituted
+controls, send-target presence encoding and the zero-target collision control, and
+explicit-presence encoding for optional owner/notice/waiter fields are model and LL4 controls
+within the `ChannelCommonAgreement` scope.
 The corrected channel attribution matches sends by payload, credit and the eight-slot
 producer/notice/target-identity argument encoding with the send receiver `none`, while takes match
 the consumer owner route and waiter/generation; fresh-consumer registration does not attach a
@@ -586,15 +614,24 @@ names and scope wording: `TransferConsumptionUnique`, `concreteConsumptionUnique
 `abstractReplay_key_projection`, `commonRequiresRead`, `commonRequiresChannel`,
 `ReadCommonAgreement`, `ChannelTracePrefix`, `ChannelObservationAccepted`,
 `ChannelSliceAccepted`, `ChannelCommonAgreement`, `SharedDomainsAgree`, `metadata-summary` or
-`metadata summary`, `event agreement`, `full bijection`, `ordered injection`, `release 9`,
+`metadata summary`, `event agreement`, `release 9`,
 `terminal at 8`, `storage debt`, `cut agreement at 1, 2, 8 and 9`, `cuts at 1, 2, 8 and 9`,
-`two refining implementations`, `failed singleton`, `sharedSpliceBad`, `historyWrongRecipient`,
+distinct read and channel witnesses, `failed singleton`, `sharedSpliceBad`, `historyWrongRecipient`,
 `historyEarlyCommitPendingPrefix`, the literal time cut before return 5 wording, and `issue #258`
-plus `#258` in the issue-reference loops. D0–D39 order, historical D38 paragraphs, fallback
-wording, anchors, issue links including `#258` and all existing same-run controls remain; new
-same-run controls remove `historyRepeatedPayloadAfterDrain`, `ReadCommonAgreement` or the `#258`
-marker from temporary decisions copies and confirm the same matcher rejects them while accepting
-the real files. The issue #258 projection controls (cross-kind ordered agreement, state-faithful
+plus `#258` and `issue #260` plus `#260` in the issue-reference loops. The issue #260 repair adds
+the recorded-cut and coverage terms to the same deterministic checks: credited visible submits,
+two-sided total read coverage, `channelCut`, `channelCutBoundaryOK`, recorded visibility-time cut,
+visible-through initial segment, no call straddles the cut, buffered payload and pending credit,
+exact ordered occurrence sequence, settled twin, completion settlement identity, pure reachability,
+non-closed guard, mismatched completion-event call ID, reversed tie, the settled-twin/pre-send/
+read-coverage fixture and theorem names, `CompletionSettlementKey`, `read_common_coverage_exact_once`,
+`common_completion_paired_one_settlement`, and `read_joined_uncredited_call_agreement_false`.
+D0–D39 order, historical D38 paragraphs, fallback
+wording, anchors, issue links including `#258`/`#260` and all existing same-run controls remain;
+new same-run controls remove `historyRepeatedPayloadAfterDrain` or `channelCut` from temporary
+decisions copies and `credited visible submits` from a temporary glossary copy, confirm the same
+matcher rejects them while accepting the real files, and keep the issue-reference loops at
+`#258` and `#260`. The issue #258 projection controls (cross-kind ordered agreement, state-faithful
 close capture with parked/cancelled/substituted controls, send-target presence encoding and the
 zero-target collision control, explicit-presence encoding, and the close-only required-view
 control rejecting a close-only common history with no channel view through
@@ -813,8 +850,12 @@ vs mutations `[2, 1]` and `[1, 1]` with equal totals and false history detector)
 (net-count old counterexample versus matched refusal/exclusion), and `refusal-sticky` (closed
 offer/take/retry outcomes, same-generation preservation, new-generation success and all recovery
 classes). The quantified checks are compiled examples rather than self-reported `checked` marker
-fields. The axiom audit confirms every theorem/witness in the `theorems` array depends only on a subset of
-`{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Same-run controls: a
+fields. The axiom audit confirms every theorem/witness in the `theorems` array and every private helper
+theorem in the `private_theorems` array depends only on a subset of
+`{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Private helpers are resolved
+through the Lean environment under their internal names
+(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`) and their axioms
+are collected per declaration; a missing private declaration fails checker compilation. Same-run controls: a
 synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
 `sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
 declarations, build/compile failure, malformed checker records or failed controls are setup
@@ -1220,7 +1261,7 @@ read/channel observation definitions and fixtures (`commonRequiresRead`,
 `commonRequiresChannel`, `ReadSubmitOccurrence`, `CommonSubmitOccurrence`, `ReadCommonAgreement`,
 `ChannelWaiterIdentity`, `ChannelSendOccurrence`, `ChannelCloseOccurrence`,
 `ChannelTakeOccurrence`, `ChannelProjection`, `channelProjection`, `ChannelTracePrefix`,
-`ChannelObservationAccepted`, `ChannelCommonAgreement`, `listInjectionB`,
+`ChannelObservationAccepted`, `ChannelCommonAgreement`,
 `canonicalCommonCalls`, `commonChannelOccurrences`, `channelProjectionOccurrences`,
 `ReadSubmitOccurrence.matchKey`, `CommonSubmitOccurrence.matchKey`, `SubmitMatchKey`,
 `readFullKeyBindingOK`, `ChannelEvent`, `ChannelOccurrence`, `ChannelOccurrenceKind`,
@@ -1259,7 +1300,8 @@ send-target/close-capture projection fixtures (`channelCloseOnlyConcreteCall`,
 `channel_zero_target_fresh_consumer_not_attached`,
 `channel_zero_target_fresh_consumer_route_not_matched`) and all
 missing-view/early-release/rename/splice/wrong-credit/consumer/generation negatives), and
-`implementation_relation_falsifiable` with its four conjuncts. Compiled examples additionally
+`implementation_relation_falsifiable` with distinct read and channel witness conjuncts. Compiled
+examples additionally
 check cross-kind ordered agreement by rejecting reordered send/take/close traces while accepting
 the common canonical order, state-faithful close capture with parked/cancelled/substituted
 controls (parked close captures `[11, 0, 0, 1, 7]`, cancelled-consumer close captures only
@@ -1308,6 +1350,52 @@ used. The superseded fresh-registration consumer-attribution helpers and fields 
 the vocab/record references and replaced by the take-derived consumer controls above.
 Missing/failed declarations, build/compile failure, malformed checker records or failed controls
 remain setup failures (exit `2`).
+
+Issue #260 extends the same compiled checker, record and axiom audit. The LL4 `vocab` and
+`theorems` arrays and compiled examples cover the cut-bound channel and two-sided read-coverage
+names: `SharedObservation.channelCut`, `channelCutBoundaryOK`, `commonChannelCalls`,
+`commonChannelCallsVisibleThrough`, `commonChannelOccurrencesVisibleThrough`,
+`ConcreteCall.channelOccurrence?`, `channelOccurrencePendingPayloads`,
+`channelOccurrencePendingCredits`, `ChannelState.bufferedOccurrencesAgree`, `SubmitCoverageKey`,
+`CompletionSettlementKey`, `commonSuccessfulSubmitCoverages`, `readSuccessfulSubmitKeys`,
+`readSubmitCoverages`, `readSubmitCoverageB`, `concreteCallCompletionSettlement`,
+`commonCompletionSettlements`, `readCompletionSettlements`, `readCompletionCoverageB`,
+`channelSliceCrossKindReorderedSettledOps`, `channelJoinedCommonEndpointPermuted`,
+`channelSliceCloseOnlyAgainstEndpointOps`, `channelPreSendCommonHistory`,
+`sharedChannelPreSendEmpty`, `sharedChannelPresentEmptyEndpoint`,
+`sharedChannelPresentEmptyNoCut`, `sharedChannelPresentEmptyThroughClose`,
+`sharedChannelPresentEmptyWrongCredit`, `sharedChannelPresentUnrelated`,
+`sharedReadUncreditedCallInvocation`, `sharedReadUncreditedEventInvocation`,
+`sharedReadUncreditedPairedInvocation`, `sharedReadUncreditedCallUnrelated`,
+`sharedReadPendingAgainstCredited`, `sharedReadHiddenSubmit`,
+`sharedReadJoinedPresentEmpty`, `sharedReadJoinedPresentUnrelated`, and all new theorem names,
+including the 53 private helper theorems audited under their environment-resolved internal names,
+the universal summaries over `DomainIdentity`, exact-once and paired-settlement proofs,
+and the four-conjunct `implementation_relation_falsifiable` with distinct read and channel
+witnesses. Compiled examples assert the settled twin is rejected for every cut while projection
+occurrences are preserved; prefix cut 3 and terminal cut 5 are accepted, wrong cuts 2 and 4 are
+rejected; close-only, empty endpoint, empty wrong-credit, missing-cut and present-unrelated views
+are rejected over the tested cut range; pre-send cut 0 and storage permutation are accepted;
+closing prefix buffer and pending credit agree with the visible-through occurrence fold; and the
+read coverage fields reject uncredited call/event/paired activity, unrelated reads, pending and
+hidden read-side submits, and present-empty/present-unrelated pairings while preserving credited
+cuts 1/2/8/9, paired call/event settlement deduplication and legacy storage-permutation/renaming
+acceptance. The computed `issue-258` record adds computed `crossKindSettledCoreFalse`,
+`crossKindSettledOrder`, `settleCloseProjectionPreserves`,
+`crossKindSettledObservationAccepted`, `channelPrefixCutAccepted`,
+`channelPrefixWrongCutRejected`, `channelCloseOnlyCutsRejected`,
+`channelEmptyEndpointCutsRejected`, `channelEmptyWrongCreditCutsRejected`,
+`channelPreSendEmptyAccepted`, `channelEmptyMissingCutSignal`, present-empty/through-close/
+wrong-credit/no-cut/unrelated rejection booleans, `preSendEmptyActivityOK`,
+`closingPrefixBufferMatches`, `permutedCommonOrderEq`, `permutedPrefixAccepted`,
+`permutedTerminalAccepted`, `uncreditedCallAgreement`, `uncreditedEventAgreement`,
+`uncreditedPairedAgreement`, `uncreditedUnrelatedAgreement`, `pendingReadAgreement`,
+`hiddenReadAgreement`, `creditedReadAgreement`, `readSubmitCoverageComplete`,
+`readCompletionCoverageComplete`, `pairedSettlementExactOnce`, `pairedSettlementForms`,
+`falsifiableReadOnly`, `falsifiableChannelOnly` and `falsifiableDistinctWitnesses`, every one
+computed from model definitions and asserted in shell with expected values; no literal
+self-fulfilling field is introduced, and the existing absent/duplicate/malformed-record setup
+failures and custom-axiom, synthetic-`sorryAx` and nonexistent-theorem controls remain.
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
@@ -1423,11 +1511,21 @@ visibility through `ConcreteCall.keyAuthority` and `concreteSettlementAuthorityO
 `commonRequiresRead`/`commonRequiresChannel`, `ReadCommonAgreement`,
 `ChannelTracePrefix`/`ChannelObservationAccepted`/`ChannelCommonAgreement` and
 `SharedIdentityMatches` as the metadata-summary check only; the literal pending-prefix cut wording
-for `historyEarlyCommitPendingPrefix`; the two refining implementations and failed-singleton
+for `historyEarlyCommitPendingPrefix`; distinct read and channel witnesses and failed-singleton
 conjuncts of `implementation_relation_falsifiable`; and `issue #258`/`#258` alongside the earlier
-issues. Every existing removed-row, class-mismatch, model-class-mismatch, discharged-marker,
-missing-residual-term and missing-issue control remains, and new controls reject copies missing the
-payload term, the agreement term or the `#258` reference while accepting the real files. The
+issues. The issue #260 repair extends the same §9/§10 scope checks with the recorded-cut and
+two-sided read-coverage terms (`channelCut`, `channelCutBoundaryOK`, the recorded visibility-time
+cut, visible through that recorded cut, visible-through initial segment, no call straddles the
+cut, buffered payload and pending credit, exact ordered occurrence sequence, settled twin,
+completion settlement identity, credited visible submits, two-sided total read coverage, pure
+reachability, non-closed guard, mismatched completion-event call ID, reversed tie, the settled
+twin/pre-send/read-coverage fixture and theorem names, `CompletionSettlementKey`,
+`read_common_coverage_exact_once`, `common_completion_paired_one_settlement`, and
+`read_joined_uncredited_call_agreement_false`) plus `issue #260`/`#260`. Every existing
+removed-row, class-mismatch, model-class-mismatch, discharged-marker,
+missing-residual-term and missing-issue control remains, and new controls reject copies missing
+the payload term, the agreement term, `channelCut`, credited visible submits, or the `#258`/`#260`
+references while accepting the real files. The
 issue #258 projection refinements (cross-kind ordered agreement, state-faithful close capture with
 parked/cancelled/substituted controls, the close-only required-view control rejecting a close-only
 common history with no channel view through `channel_close_capture_requires_channel` and

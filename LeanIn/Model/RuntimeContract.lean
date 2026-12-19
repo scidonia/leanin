@@ -29999,7 +29999,7 @@ def historyTiedReversedSettlement : ConcreteHistory :=
           recipient := OwnerId.mk 1, invokedAt := 2, returnedAt := 3, returned := true,
           result := .completed (RequestId.mk 1), effects := [], transfers := [] } ] }
 
-/-- Reversed tied completion-event settlement with the lower completion call id. -/
+/-- Completion-event settlement with a mismatched completion-event call ID: the completion event uses call ID 0 while the only submit call has call ID 1. -/
 def historyTiedReversedSettlementEvent : ConcreteHistory :=
   { calls :=
       [ { id := CallId.mk 1, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
@@ -34546,15 +34546,6 @@ theorem commonChannelOccurrences_eq_calls_filterMap (h : ConcreteHistory) :
 
 @[expose] def channelProjectionOccurrences (p : ChannelProjection) : List ChannelOccurrence :=
   p.occurrences
-
-/-- Order-preserving injection: every element of `xs` matches a distinct element of `ys` in
-order, preserving the sequence of `xs`. -/
-@[expose] def listInjectionB {α : Type} [DecidableEq α] : List α → List α → Bool
-  | [], _ => true
-  | _ :: _, [] => false
-  | x :: xs, y :: ys =>
-      if decide (x = y) then listInjectionB xs ys
-      else listInjectionB (x :: xs) ys
 
 /-- Whether the channel operation run ends in the closed phase (the terminal branch). -/
 @[expose] def channelRunClosedB (ops : List ChannelOp) : Bool :=

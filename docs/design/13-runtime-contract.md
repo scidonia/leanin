@@ -1264,38 +1264,73 @@ refinement is discharged.
 registered propositions no longer stand alone as unparameterized abstract invariants. The open
 obligation is over an `Implementation`, its admissible shared observations and an abstraction
 relation: `Implementation.admits : SharedObservation → Prop`, where `SharedObservation` carries a
-common `ConcreteHistory`, an optional `ReadHistory`, an optional list of `ChannelOp`s and a shared
-`DomainIdentity`; `ImplementationRefines impl` requires every admissible observation to admit an
+common `ConcreteHistory`, an optional `ReadHistory`, an optional list of `ChannelOp`s with an
+optional recorded visibility-time cut `channelCut : Option Nat`, and a shared `DomainIdentity`;
+`ImplementationRefines impl` requires every admissible observation to admit an
 abstract execution for the common history (`∃ abs, HistoryAccepted obs.common abs`) and to satisfy
 `SharedDomainsAgree obs` (`implementation_refines_applicable_domains`). Required views are derived
 from accepted common activity: `commonRequiresRead` demands a read view when the common history has
 accepted submit/complete calls or completion events, and `commonRequiresChannel` demands a channel
 view when it has accepted send/take calls or a successful close. A present read view must satisfy
-`ReadHistoryAccepted r` and `ReadCommonAgreement obs.common r` (an order-insensitive bijection of
-submit occurrences matching call ID, `RequestId`, credit, holder, actor and visible/commit/return
-times, with full `RequestKey` event binding checked separately by the read-side
-`readFullKeyBindingOK`, expected common completions at read buffer release, and pending
-credit/holder agreement at every cut); a present channel view must satisfy
-`ChannelObservationAccepted ops` and `ChannelCommonAgreement obs.common ops` (projected
+`ReadHistoryAccepted r` and `ReadCommonAgreement obs.common r`: submit matching is over credited
+visible submits (`readSubmitOccurrences` keeps successful read submit calls with a visible time and
+exactly one created credit) matching call ID, `RequestId`, credit, holder, actor and
+visible/commit/return times, with full `RequestKey` event binding checked separately by the
+read-side `readFullKeyBindingOK`, expected common completions at read buffer release, and pending
+credit/holder agreement at every cut. Total read coverage is two-sided (`readSubmitCoverageB`,
+`readCompletionCoverageB`, `read_common_coverage_exact_once`): every successful common submit is
+represented exactly once by `readSubmitOccurrences`, every successful read submit call (including
+uncredited or invisible read-side submits) is represented exactly once by `readSubmitOccurrences`,
+and every common completion settlement is represented exactly once by read release evidence, with
+call-form and event-form paired evidence counted as one `(key, completedAt, result)` completion
+settlement identity (`CompletionSettlementKey`), with completion-event call-ID authority on
+`concreteCompletionAuthority` because `expectedCommonCompletions` uses the matched submit call ID
+while call-form/paired completion evidence carries the completion call ID; an uncredited common
+submit or uncredited/invisible read-side submit is rejected until
+represented. A present channel view requires `channelCut := some cut` and must satisfy
+`ChannelObservationAccepted ops` and `ChannelCommonAgreement obs.common ops cut` (projected
 send/close/take occurrences matched to common accepted occurrences by payload, credit and exact
-attribution args, with takes matched by consumer owner route, full bijection and terminality for
-terminal traces and ordered injection for ongoing traces). The channel acceptance
-split is explicit: `ChannelTracePrefix ops` accepts an ongoing/open prefix whose trace state is
-non-closed, `ChannelObservationAccepted ops` accepts that non-closed trace or a closed/drained
-terminal trace via `ChannelSliceAccepted ops`, and a closed-but-not-drained terminal trace
-(including the no-take closing-drain trace) is rejected by both branches. `SharedIdentityMatches`
+attribution args, with takes matched by consumer owner route). The cut is a common visibility-time
+boundary: `channelCutBoundaryOK h cut` requires every common channel call to be visible at or
+before the recorded cut or invoked strictly after it, so no call straddles the cut; an ongoing
+non-closed trace must project exactly the common channel occurrences visible through that recorded
+cut (`commonChannelOccurrencesVisibleThrough`), the visible-through initial segment, and a closing
+trace must match buffered payload and pending credits derived from that visible prefix
+(`channelOccurrencePendingPayloads`, `channelOccurrencePendingCredits`,
+`ChannelState.bufferedOccurrencesAgree`); a closed/drained terminal trace requires exact equality
+of the unified ordered occurrence sequences (`commonChannelOccurrences h =
+channelProjectionOccurrences p`), a valid cut boundary covering all occurrences, and
+`ChannelSliceAccepted` for empty residuals. A present empty view (`some []`) is rejected for every
+cut against the endpoint or wrong-credit histories (`channel_empty_endpoint_core_false_all_cuts`,
+`channel_empty_wrong_credit_core_false_all_cuts`), while a pre-send fixture whose first invocation
+is at 2 accepts an empty view at cut 0 (`channelPreSendCommonHistory`,
+`sharedChannelPreSendEmpty`). The channel acceptance split is explicit: `ChannelTracePrefix ops` is
+pure reachability from `channelInitial` with no phase guard (a closing trace with buffered work is
+ongoing, and an attempted illegal settlement has no legal trace prefix), while
+`ChannelObservationAccepted ops` supplies the non-closed guard on its first branch (`∃ s,
+ChannelTrace channelInitial ops s ∧ s.phase ≠ .closed`) or delegates closed/drained terminal
+traces to `ChannelSliceAccepted ops`; a closed-but-not-drained terminal trace (including the
+no-take closing-drain trace) is rejected by both branches. `SharedIdentityMatches`
 remains the metadata-summary check only — it concatenates the common and read `requestIds` and
 `creditOwners` and requires `DomainIdentity.notices`/`waiterGenerations` to match
 `channelSliceIdentities` of the channel operations (`DomainIdentity`) — and is not event
 agreement: removing a required view and recomputing the summary cannot pass
 `commonRequiresRead`/`commonRequiresChannel`, and supplying a bad view with a recomputed summary
-cannot pass `ReadCommonAgreement`/`ChannelCommonAgreement`. The eight obligations remain
-parameterized by the same `ImplementationRefines` relation
+cannot pass `ReadCommonAgreement`/`ChannelCommonAgreement`; missing-view, present-empty and
+present-unrelated pairings are rejected for every recomputed `DomainIdentity` summary
+(`channel_joined_present_empty_cuts_not_refines`,
+`channel_joined_present_empty_wrong_credit_not_refines`,
+`channel_joined_present_empty_no_cut_not_refines`, `channel_joined_present_unrelated_not_refines`,
+`read_joined_present_empty_not_refines`, `read_joined_present_unrelated_not_refines`). The eight
+obligations remain parameterized by the same `ImplementationRefines` relation
 (`obligationSpecs_share_history_relation`), and H9b full ordered `DomainReplay` for shared waiter
 generations, notice IDs and prefix `HistoryState` snapshots remains deferred and unclaimed. The
-four-conjunct `implementation_relation_falsifiable` witnesses one read-refining implementation,
-one channel-refining implementation, a singleton observation that admits no `ImplementationRefines`
-for any recomputed `DomainIdentity`, and the rejected `historyWrongRecipient` common history. A
+four-conjunct `implementation_relation_falsifiable` witnesses distinct read and channel witnesses:
+the first conjunct has a present read view and no channel view (`readJoinedImpl` /
+`sharedReadJoinedGood`), the second has a present channel view and no read view
+(`channelJoinedImpl` / `sharedChannelJoinedGood`), the third is a singleton observation
+(`sharedSpliceBad`) that admits no `ImplementationRefines` for any recomputed `DomainIdentity`,
+and the fourth is the rejected `historyWrongRecipient` common history. A
 `ConcreteHistory` records keyed `ConcreteCall` entries (invocation id, obligation op, actor,
 recipient, arguments, invocation time, optional `committedAt` with committed effects and transfers,
 return time, result, effects and identity transfers) plus separate `ConcreteCompletion` events.
@@ -1475,9 +1510,12 @@ the common ordered call/completion replay at commit/return boundaries is now pre
 (`HistoryCompletionStep`, `AbstractEvent`, `AbstractReplay`, `canonicalAbstractEvents`); H9b full
 ordered `DomainReplay` remains not implemented for shared waiter generations, notice IDs and
 prefix `HistoryState` snapshots and remains an explicit residual, while the shared-observation
-`Implementation` gate (extended by issue #258) enforces required read/channel views derived from
-common activity, the applicable `ReadHistoryAccepted`/`ReadCommonAgreement` and
-`ChannelObservationAccepted`/`ChannelCommonAgreement` relations on the same observation, and
+`Implementation` gate (extended by issue #258 and repaired by issue #260) enforces required
+read/channel views derived from common activity, the applicable
+`ReadHistoryAccepted`/`ReadCommonAgreement` and
+`ChannelObservationAccepted`/`ChannelCommonAgreement` relations on the same observation (with the
+recorded time cut `channelCut`, `channelCutBoundaryOK`, visible-through initial segment, terminal
+exact ordered occurrence sequence and two-sided total read coverage), and
 `SharedIdentityMatches` as the metadata-summary check only
 (`implementation_refines_applicable_domains`). The smallest proof slice over the existing three
 calls and one completion proves both count directions of the amended credit-binding invariant
@@ -1754,13 +1792,19 @@ applicable `ReadHistoryAccepted` and `ChannelSliceAccepted` supplied-view checks
 `waiterGenerations` (`DomainIdentity`, `implementation_refines_applicable_domains`). Issue #258
 extends that gate so it enforces required read/channel views derived from accepted common activity
 (`commonRequiresRead`/`commonRequiresChannel`), event agreement (`ReadCommonAgreement` and
-`ChannelObservationAccepted`/`ChannelCommonAgreement`, with `ChannelTracePrefix` accepting an
-ongoing non-closed trace), and `SharedIdentityMatches` only as the metadata-summary check;
-`obligationSpecs_share_history_relation` keeps the same parameterization. H9b full ordered `DomainReplay`, common-history keyed cancellation,
+`ChannelObservationAccepted`/`ChannelCommonAgreement`, with `ChannelTracePrefix` pure reachability
+and `ChannelObservationAccepted` supplying the non-closed guard on its first branch or
+`ChannelSliceAccepted` for closed/drained terminal traces), and `SharedIdentityMatches` only as the
+metadata-summary check; `obligationSpecs_share_history_relation` keeps the same parameterization,
+and the issue #260 repair below adds the recorded time cut `channelCut` with
+`channelCutBoundaryOK`, the visible-through initial segment, buffered payload and pending credit
+agreement for closing traces, the terminal exact ordered occurrence sequence and settled twin
+rejection, and two-sided total read coverage over credited visible submits and completion
+settlement identities. H9b full ordered `DomainReplay`, common-history keyed cancellation,
 invocation-order concrete FIFO/backing, specific backing-credit identity/storage generation,
 numerical refcount correspondence and native refinement/ABI/compiler/weak-memory/linearizability/
 progress remain deferred, and all eight obligations remain undischarged. Related issues are #125,
-#188, #214, #215, #216, #241, #250 and #253.
+#188, #214, #215, #216, #241, #250, #253, #258 and #260.
 
 1. `objectOwnership` (`nativeCore`) — a native implementation refines the ownership/mark/refcount/
    destroy and finalizer residual-release protocol, including borrowed/owned handoff and
@@ -1895,10 +1939,13 @@ issues #125, #188, #214, #215, #216, #241, #250 and #253. The linked-doc updates
   and places call-only evidence outside the profile (`read_call_only_terminal_rejected`);
   separately, same-length credit-ID substitution is rejected (`read_substituted_credit_id_rejected`);
   the
-  `SharedObservation` gate (extended by issue #258) enforces required read/channel views derived
-  from accepted common activity (`commonRequiresRead`/`commonRequiresChannel`), event agreement
-  (`ReadCommonAgreement` and `ChannelObservationAccepted`/`ChannelCommonAgreement` on the same
-  observation), and `SharedIdentityMatches` only as the metadata-summary check
+  `SharedObservation` gate (extended by issue #258 and repaired by issue #260) enforces required
+  read/channel views derived from accepted common activity
+  (`commonRequiresRead`/`commonRequiresChannel`), event agreement (`ReadCommonAgreement` and
+  `ChannelObservationAccepted`/`ChannelCommonAgreement` on the same observation, with recorded
+  `channelCut` boundary, visible-through initial segment, terminal exact ordered occurrence
+  sequence and two-sided total read coverage), and `SharedIdentityMatches` only as the
+  metadata-summary check
   (`implementation_refines_applicable_domains`) without claiming full H9b ordered `DomainReplay`.
   H9b full ordered `DomainReplay` for shared waiter generations, notice IDs and prefix `HistoryState`
   snapshots, common-history keyed cancellation, invocation-order concrete FIFO/backing, specific
@@ -1931,34 +1978,56 @@ Call-only, event-only and paired settlement at 3 under a submit returning at 5 w
 commit are rejected (`history_settlement_call_no_commit_rejected`,
 `history_settlement_event_no_commit_rejected`, `history_settlement_paired_no_commit_rejected`),
 the explicit commit at 1 remains positive (`historySettlementCallEarlyCommit`,
-`history_settlement_call_early_commit_accepted` and event/paired counterparts), tied returns with
-reversed call IDs are rejected (`history_tied_reversed_settlement_rejected`) and the legal tie is
-accepted (`history_tied_legal_settlement_accepted`). Blocker C replaces supplied-view validation
-with joined agreement from one observation: `SharedObservation` and `SharedIdentityMatches` keep
-their shape, with `SharedIdentityMatches` documented only as the metadata summary, while
-`SharedDomainsAgree` requires views demanded by `commonRequiresRead`/`commonRequiresChannel`,
-`ReadCommonAgreement` (submit-occurrence matching on call ID, `RequestId`, credit, holder, actor
-and times, with full `RequestKey` binding checked separately by `readFullKeyBindingOK`),
-`ChannelObservationAccepted` and `ChannelCommonAgreement`, and
-`ChannelTracePrefix` accepts ongoing non-closed channel prefixes while `ChannelObservationAccepted`
-reserves closed/drained terminal traces for `ChannelSliceAccepted`; the joined read uses common
+`history_settlement_call_early_commit_accepted` and event/paired counterparts), the call-form
+reversed tied settlement is rejected (`historyTiedReversedSettlement`,
+`history_tied_reversed_settlement_rejected`), the paired reversed-ID tie is rejected
+(`historyTiedReversedSettlementPaired`, `history_tied_reversed_settlement_paired_rejected`), the
+completion-event fixture `historyTiedReversedSettlementEvent` rejects a mismatched completion-event
+call ID (event call ID 0 against submit call ID 1) rather than a reversed tie
+(`history_tied_reversed_settlement_event_rejected`), and the legal tie is accepted
+(`history_tied_legal_settlement_accepted`). Blocker C replaces supplied-view validation
+with joined agreement from one observation: `SharedObservation` carries the recorded visibility-time
+cut `channelCut : Option Nat` and `SharedIdentityMatches` keeps its shape, documented only as the
+metadata summary, while `SharedDomainsAgree` requires views demanded by
+`commonRequiresRead`/`commonRequiresChannel`; a present channel view requires
+`channelCut := some cut` with `channelCutBoundaryOK` (no call straddles the cut), and
+`ChannelCommonAgreement` compares the projection with the exact visible-through initial segment at
+that recorded cut (including buffered payload and pending credit agreement when closing) and, for
+closed terminal traces, the exact ordered occurrence sequence plus `ChannelSliceAccepted`;
+`ReadCommonAgreement` matches credited visible submits (`readSubmitOccurrences`: visible time plus
+exactly one created credit) on call ID, `RequestId`, credit, holder, actor and times under
+two-sided total read coverage (`readSubmitCoverageB`, `readCompletionCoverageB`) with completion
+settlement identity `(key, completedAt, result)` and full `RequestKey` binding checked separately
+by `readFullKeyBindingOK`; `ChannelTracePrefix` is pure reachability from `channelInitial` with no
+phase guard while `ChannelObservationAccepted` supplies the non-closed guard on its first branch
+or closed/drained terminal traces via `ChannelSliceAccepted`. The joined read uses common
 completion at release 9 with logical read terminal at 8 and storage debt until release 9, with cut
 agreement at 1, 2, 8 and 9 (`read_joined_cut_1`, `read_joined_cut_2`, `read_joined_cut_8`,
 `read_joined_cut_9`), and `sharedReadJoinedGood`/`readJoinedImpl` (`read_joined_impl_refines`) and
 `sharedChannelJoinedGood`/`channelJoinedImpl` (`channel_joined_impl_refines`) plus the ongoing
 channel prefix implementation (`sharedChannelJoinedOpenGood`, `channelJoinedOpenImpl`,
-`channel_joined_open_impl_refines`) refine. Missing required views, early common release, one-sided
+`channel_joined_open_impl_refines`) refine. Missing required views, present-empty or
+present-unrelated pairings, early common release, uncredited common/read submit activity, one-sided
 owner or credit renaming, splice combinations, wrong channel credit and substituted consumer or
 generation are rejected for every recomputed `shared` summary
 (`read_joined_missing_read_not_refines`, `channel_joined_missing_channel_not_refines`,
 `read_joined_early_completion_not_refines`, `read_joined_owner_renamed_not_refines`,
 `read_joined_credit_renamed_not_refines`, `shared_splice_bad_not_refines`,
 `channel_joined_wrong_credit_not_refines`, `channel_joined_consumer_substituted_not_refines`,
-`channel_joined_generation_substituted_not_refines`), while storage permutation and globally
+`channel_joined_generation_substituted_not_refines`,
+`channel_joined_present_empty_cuts_not_refines`,
+`channel_joined_present_empty_no_cut_not_refines`,
+`channel_joined_present_unrelated_not_refines`, `read_joined_present_empty_not_refines`,
+`read_joined_present_unrelated_not_refines`, `read_uncredited_call_invocation_not_refines`,
+`read_uncredited_event_invocation_not_refines`,
+`read_uncredited_paired_invocation_not_refines`), while storage permutation and globally
 consistent renaming remain accepted (`read_joined_permuted_impl_refines`,
-`read_renamed_impl_refines`). `implementation_relation_falsifiable` has four conjuncts: the two
-refining implementations, a failed singleton for every `DomainIdentity` summary
-(`sharedSpliceBad`) and the rejected common history (`historyWrongRecipient`). The contract
+`read_renamed_impl_refines`). `implementation_relation_falsifiable` has four conjuncts with
+distinct read and channel witnesses: the first has a present read view and no channel view
+(`readJoinedImpl`/`sharedReadJoinedGood`), the second has a present channel view and no read view
+(`channelJoinedImpl`/`sharedChannelJoinedGood`), the third is a failed singleton for every
+`DomainIdentity` summary (`sharedSpliceBad`) and the fourth is the rejected common history
+(`historyWrongRecipient`). The contract
 fixture's LL4 checker record and axiom audit cover the new definitions and witnesses, with only
 `propext`, `Classical.choice` and `Quot.sound` allowed and no `sorryAx`;
 `historyEarlyCommitPendingPrefix` withholds the submit return at 5 while retaining a later take,
@@ -1969,3 +2038,99 @@ ordered `DomainReplay`, common-history keyed cancellation, specific backing-cred
 identity/storage generation, numerical refcount correspondence and native
 refinement/ABI/compiler/weak-memory/linearizability/progress remain deferred, and all eight
 obligations remain undischarged.
+
+**Post-review repair (issue #260).** The issue #260 repair addresses the remaining
+acceptance-boundary findings in the channel correspondence, read coverage, reversed-event label and
+falsifiability witnesses while the issue #235, #236, #241, #250, #253 and #258 paragraphs above
+remain as history (with the channel and read coverage statements in the issue #258 paragraph
+repaired as described here). A present channel view records `channelCut : Option Nat` as a common
+visibility-time boundary: `channelCutBoundaryOK` requires every common channel call to be visible
+at or before the recorded cut or invoked strictly after it, so no call straddles the cut, and a
+present view without `channelCut := some cut` is rejected (`sharedChannelPresentEmptyNoCut`,
+`channel_present_empty_no_cut_activity_false`, `channel_joined_present_empty_no_cut_not_refines`).
+An ongoing non-closed `ChannelCommonAgreement` requires the projection occurrence sequence to
+equal exactly the common channel occurrences visible through the recorded cut
+(`commonChannelOccurrencesVisibleThrough`) — the visible-through initial segment — and a closing
+trace to match buffered payload and pending credits derived from that prefix
+(`channelOccurrencePendingPayloads`, `channelOccurrencePendingCredits`,
+`ChannelState.bufferedOccurrencesAgree`; `channel_closing_drain_prefix_buffer_matches`,
+`channelSliceClosingDrainPrefixOps` at cut 3 followed by `channelSliceClosingDrainOps` at cut 5).
+A present empty view (`some []`) is rejected for every cut against the endpoint and wrong-credit
+histories (`channel_empty_endpoint_core_false_all_cuts`,
+`channel_empty_wrong_credit_core_false_all_cuts`, `channel_joined_present_empty_cuts_not_refines`,
+`channel_joined_present_empty_wrong_credit_not_refines`), close-alone is rejected for every cut
+(`channel_close_only_against_endpoint_core_false`), and an unrelated view is rejected
+(`channel_joined_present_unrelated_not_refines`), while a genuine pre-send fixture whose first
+channel call is invoked at 2 accepts an empty view at cut 0 (`channelPreSendCommonHistory`,
+`sharedChannelPreSendEmpty`, `channel_pre_send_common_accepted`,
+`channel_pre_send_empty_cut_zero_accepted`, `channel_pre_send_empty_shared_domains`). A
+closed/drained terminal trace requires exact equality of the unified ordered occurrence sequence
+(`commonChannelOccurrences h = channelProjectionOccurrences p`), a valid cut covering all
+occurrences (`commonChannelOccurrencesVisibleThrough h cut = commonChannelOccurrences h`), and
+`ChannelSliceAccepted` with empty residuals; `.settleClose` leaves projection occurrences unchanged
+(`channelProjection_settleClose_occurrences`), so any successful terminal join implies the same
+ordered comparison immediately before settlement (`channel_terminal_join_implies_pre_settlement_order`),
+the settled twin `channelSliceCrossKindReorderedSettledOps`
+(`channelSliceCrossKindReorderedOps ++ [.settleClose]`) is observation-accepted but rejected for
+every cut and every recomputed `DomainIdentity`
+(`channel_cross_kind_reordered_settled_observation_accepted`,
+`channel_cross_kind_reordered_settled_core_false`,
+`channel_cross_kind_reordered_settled_not_refines`), and storage permutation preserves the
+canonical order and the accepted cuts (`channelJoinedCommonEndpointPermuted`,
+`channel_endpoint_permuted_occurrences_eq`, `channel_endpoint_permuted_accepts_cuts`).
+`ChannelTracePrefix` is pure reachability from `channelInitial` with no phase guard;
+`ChannelObservationAccepted` supplies the non-closed guard on its first branch (`∃ s, ChannelTrace
+channelInitial ops s ∧ s.phase ≠ .closed`) and delegates closed/drained terminal traces to
+`ChannelSliceAccepted`; a closing trace with buffered work is ongoing, and an attempted illegal
+settlement has no legal trace prefix (distinct from a legal closing trace that has not settled;
+`channel_closing_drain_no_take_not_observation_accepted`). Read submit matching is over credited
+visible submits (`readSubmitOccurrences`: visible time plus exactly one created credit) matching
+call ID, `RequestId`, credit, holder, actor and visible/commit/return times, with full `RequestKey`
+event binding checked separately by `readFullKeyBindingOK`; total read coverage is two-sided
+(`readSubmitCoverageB`, `readCompletionCoverageB`, `read_common_coverage_exact_once`): every
+successful common submit is represented exactly once by `readSubmitOccurrences`, every successful
+read submit call including uncredited or invisible read-side submits is represented exactly once
+by `readSubmitOccurrences` (`commonSuccessfulSubmitCoverages`, `readSuccessfulSubmitKeys`,
+`readSubmitCoverages`), and every common completion settlement is represented exactly once by read
+release evidence, with call-form and event-form paired evidence counted as one `(key, completedAt,
+result)` completion settlement identity (`CompletionSettlementKey`, `commonCompletionSettlements`,
+`readCompletionSettlements`, `common_completion_paired_one_settlement`); completion-event call-ID
+authority remains on `concreteCompletionAuthority` because `expectedCommonCompletions` uses the
+matched submit call ID while call-form/paired completion evidence carries the completion call ID.
+Uncredited common call/event/paired early-commit fixtures and unrelated accepted read
+views are rejected for every recomputed `DomainIdentity`
+(`read_joined_uncredited_call_agreement_false`,
+`read_joined_uncredited_event_agreement_false`,
+`read_joined_uncredited_paired_agreement_false`,
+`read_joined_uncredited_unrelated_agreement_false`,
+`read_uncredited_call_invocation_not_refines`,
+`read_uncredited_event_invocation_not_refines`,
+`read_uncredited_paired_invocation_not_refines`), pending and hidden read-side submits are rejected
+(`read_joined_pending_read_side_agreement_false`, `read_hidden_read_submit_agreement_false`,
+`read_joined_pending_read_side_not_refines`, `read_hidden_read_submit_not_refines`),
+present-empty and present-unrelated read pairings reject
+(`read_joined_present_empty_agreement_false`, `read_joined_present_unrelated_agreement_false`,
+`read_joined_present_empty_not_refines`, `read_joined_present_unrelated_not_refines`), and
+credited read cuts 1/2/8/9, storage permutation and consistent renaming remain accepted
+(`read_joined_cut_1`, `read_joined_cut_2`, `read_joined_cut_8`, `read_joined_cut_9`,
+`read_joined_impl_refines`, `read_joined_permuted_impl_refines`, `read_renamed_impl_refines`). The
+call-form reversed-ID tie is rejected (`historyTiedReversedSettlement`,
+`history_tied_reversed_settlement_rejected`) and the paired reversed-ID tie is rejected
+(`historyTiedReversedSettlementPaired`, `history_tied_reversed_settlement_paired_rejected`), while
+`historyTiedReversedSettlementEvent` rejects a mismatched completion-event call ID (event call ID
+0 against submit call ID 1) rather than a reversed tie
+(`history_tied_reversed_settlement_event_rejected`); the legal tie remains accepted
+(`history_tied_legal_settlement_accepted`). `implementation_relation_falsifiable` retains four
+conjuncts with distinct read and channel witnesses: the first has a present read view and no
+channel view (`readJoinedImpl`/`sharedReadJoinedGood`), the second has a present channel view and
+no read view (`channelJoinedImpl`/`sharedChannelJoinedGood`), followed by the failed singleton for
+every `DomainIdentity` summary (`sharedSpliceBad`) and the rejected `historyWrongRecipient` common
+history. The contract fixture's LL4 checker record and axiom audit cover the new definitions and
+witnesses, with only `propext`, `Classical.choice` and `Quot.sound` allowed and no `sorryAx`. H9b
+full ordered `DomainReplay`, common-history keyed cancellation, specific backing-credit
+identity/storage generation, numerical refcount correspondence, capability reservation limit, read
+call-only restriction and all native refinement, Lean/native ABI mapping, compiler/FFI
+correspondence, weak-memory proof, linearizability proof and progress/fairness claims remain open,
+all eight obligations remain undischarged, and fixture wording checks LL1–LL3 and LL5 enforce
+literal, fragment, link and register consistency only and cannot establish semantic coverage.
+Related issues: #125, #188, #214, #215, #216, #241, #250, #253, #258 and #260.
