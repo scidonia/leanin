@@ -1188,6 +1188,24 @@ private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) 
   else
     return none
 
+/-- **Strict post-close registration for an entry that must not outlive the stop section.** The stopping read
+and the registration append are one shared-cell section, so the answer is linearized with `stop`'s close: a
+registration that arrives after the close is answered `none` regardless of the caller's lane admission, because
+no stop section remains to drain a retained hook. An older admitted-lane chain that needs delivery retention
+keeps `Executor.onStopItem`. -/
+private def Executor.onStopItemStrict (e : Executor α cap) (who : Executor.WorkerId)
+    (x : α) : BaseIO (Option Nat) := do
+  if e.identifies who who.index then
+    e.inject.atomically do
+      let st ← get
+      if st.stopping then
+        return none
+      let id := st.stopHookNext
+      set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
+      return some id
+  else
+    return none
+
 /-- **Find and remove one stop-time registration in a single pass.** A registration matches only when its
 number and full owner identity (`WorkerId` token and index) both match. The returned list keeps the surviving
 entries in their original append order; an absent or mismatched id answers `none` and returns nothing rebuilt,
@@ -1678,25 +1696,31 @@ def Executor.recordCarrierTid (e : Executor α cap) : IO Unit := do
           set (countersAt index (fun c => { c with tid := tid }) (← get))
 
 /-- **One worker's owner-keyed close-hook capability.** Its representation is private and the only value is the
-one `Executor.ownerStop` mints for a worker of this executor, so the register/cancel/`same`/commit/commitOwner
-operations are the whole surface: a delivery that must settle on its owner's carrier after the close registers
-an item before it parks, a settlement that arrives another way retires the registration, and a committed
-transition retires and queues the item in one step. The commit's origin is checked rather than trusted:
-`commitOwner` makes the private owner append only when the calling thread is the runtime's registered owner lane,
-and any other caller takes the foreign `commit`, which appends under the cell's submission mutex, makes the lane
-ready and wakes a parked carrier. `same` compares
-two capabilities as full worker identities, so the lane this one acts on is the loop owner's only when the two
-were minted for the same executor and worker.
+one `Executor.ownerStop` mints for a worker of this executor, so the capability is reached through its
+register/registerStrict/cancel/`same`/commit/commitOwner operations: a delivery that must settle on its owner's
+carrier after the close registers an item before it parks, a settlement that arrives another way retires the
+registration, and a committed transition retires and queues the item in one step. Ordinary `register` retains an
+admitted-lane post-stop registration for a chain already in flight, while `registerStrict` answers `none` once
+the close is published regardless of lane admission, so an entry that cannot outlive the stop section settles
+closed inline. The commit's origin is checked rather than trusted: `commitOwner` makes the private owner append
+only when the calling thread is the runtime's registered owner lane, and any other caller takes the foreign
+`commit`, which appends under the cell's submission mutex, makes the lane ready and wakes a parked carrier. `same`
+compares two capabilities as full worker identities, so the lane this one acts on is the loop owner's only when
+the two were minted for the same executor and worker.
 
-The four operations take the worker identity they act on rather than capturing one, and `atWorker` re-points the
-capability at another worker of the same executor. A context that travels to a different firing lane then carries
-that lane's capability instead of one minted for the worker that created it, while the operations and the identity
-`same` compares stay in step: a re-pointed capability cannot name one lane and act on another. -/
+The registration, retirement and commit operations take the worker identity they act on rather than capturing
+one, and `atWorker` re-points the capability at another worker of the same executor. A context that travels to a
+different firing lane then carries that lane's capability instead of one minted for the worker that created it,
+while the operations and the identity `same` compares stay in step: a re-pointed capability cannot name one lane
+and act on another. -/
 structure Executor.OwnerStop (α : Type) where
   private mk ::
   /-- Register an item for `who`'s pinned lane, answering its retirement number or `none` once the close has
   taken its registrations. -/
   private registerImpl : Executor.WorkerId → α → BaseIO (Option Nat)
+  /-- Strict post-close registration: answers `none` once the close is published, even from an admitted lane,
+  because no stop section remains to drain a retained hook. -/
+  private registerStrictImpl : Executor.WorkerId → α → BaseIO (Option Nat)
   /-- Retire a registration for `who` whose settlement arrived another way. -/
   private cancelImpl   : Executor.WorkerId → Nat → IO Unit
   /-- Retire a registration for `who` and place the item on its lane in one committed transition. -/
@@ -1720,6 +1744,10 @@ namespace OwnerStop
 
 /-- Register an item with this worker's owner-keyed close hook. -/
 def register (c : Executor.OwnerStop α) (x : α) : BaseIO (Option Nat) := c.registerImpl c.who x
+
+/-- Register an item strictly: answers `none` whenever the close is already published, regardless of lane
+admission, so a post-stop entry settles closed inline instead of retaining a hook no stop section will drain. -/
+def registerStrict (c : Executor.OwnerStop α) (x : α) : BaseIO (Option Nat) := c.registerStrictImpl c.who x
 
 /-- Retire a registration whose settlement arrived another way. -/
 def cancel (c : Executor.OwnerStop α) (id : Nat) : IO Unit := c.cancelImpl c.who id
@@ -1754,7 +1782,7 @@ def atWorker (c : Executor.OwnerStop α) (token : Executor.OwnerToken) (i : Nat)
   | true =>
       let index := i % c.workerCount
       if index == c.who.index then some c
-      else some ⟨c.registerImpl, c.cancelImpl, c.commitImpl, c.commitOwnerImpl,
+      else some ⟨c.registerImpl, c.registerStrictImpl, c.cancelImpl, c.commitImpl, c.commitOwnerImpl,
                  ⟨c.who.token, index⟩, c.workerCount, c.instanceId⟩
 
 /-- **Whether this capability names the worker identity `who`.** The comparison is the full `WorkerId` — the
@@ -1790,14 +1818,14 @@ end OwnerStop
 end Executor
 
 /-- **The owner-keyed close-hook capability for one worker of this executor.** The identity is checked by the
-operations that use it; this value only names the lane they act on. The four operations take the worker identity
-rather than capturing it, so `OwnerStop.atWorker` can hand the same executor's capability to another firing
-worker without minting anything new; `workerCount` is what makes that derivation normalize an index exactly as
-`Executor.workerId` does. -/
+operations that use it; this value only names the lane they act on. The registration, retirement and commit
+operations take the worker identity rather than capturing it, so `OwnerStop.atWorker` can hand the same
+executor's capability to another firing worker without minting anything new; `workerCount` is what makes that
+derivation normalize an index exactly as `Executor.workerId` does. -/
 def Executor.ownerStop (e : Executor α cap) (who : Executor.WorkerId) : Executor.OwnerStop α :=
-  ⟨(fun w it => e.onStopItem w it), (fun w id => e.cancelStop w id),
-   (fun w id it => e.commitStopItem w id it), (fun w id it => e.commitStopItemOwner w id it), who,
-   e.workerCount, e.instanceId⟩
+  ⟨(fun w it => e.onStopItem w it), (fun w it => e.onStopItemStrict w it),
+   (fun w id => e.cancelStop w id), (fun w id it => e.commitStopItem w id it),
+   (fun w id it => e.commitStopItemOwner w id it), who, e.workerCount, e.instanceId⟩
 
 /-- **The owner's final drain on the stop path.**
 

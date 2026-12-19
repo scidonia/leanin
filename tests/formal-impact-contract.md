@@ -1,0 +1,570 @@
+# Formal-impact coverage map and primitive registry
+
+This page pins a machine-checked coverage map and native primitive registry for the
+in-scope native-seam and runtime subsystems. The map links six required surface ids to
+C and Lean source paths, C218 refinement obligations declared in
+`LeanIn/Model/RuntimeContract.lean`, existing model declarations and relations, and
+existing behavior-contract scenarios. The registry enumerates every production native
+primitive exported from the six C seam files and every Lean `@[extern "..."]` name in
+the production Lean seam files, including a closure scan of non-`Test` and non-`Exe`
+`LeanIn` extern files so a new extern file cannot escape the registry.
+
+The check is structural: it validates that the map, paths, declarations, obligation
+coverage, contract anchors and primitive registry agree with the tracked sources. It
+does not prove semantic coverage, discharge any obligation, change trusted-base or
+proof claims, or observe runtime behavior.
+
+## Commands
+
+From the repository root, through the development shell:
+
+```bash
+nix develop -c bash tests/formal-impact-contract.sh FI1
+nix develop -c bash tests/formal-impact-contract.sh FI2
+nix develop -c bash tests/formal-impact-contract.sh dispose --changed <repo-relative path> [--changed <repo-relative path> ...] [--changed-list <file>] [--disposition <file>]
+nix develop -c bash tests/formal-impact-contract.sh base
+nix develop -c bash tests/formal-impact-contract.sh base --base-root /absolute/path/to/isolated/base/archive
+```
+
+The base selector either creates an isolated archive with
+`git archive f381966217d3c62fa86855e107cc12007a1401f6 | tar -x -C <mktemp -d outside repository>`
+or reads the absolute directory supplied by `--base-root`. It never mutates the
+repository and stages no cut.
+
+## Exit status
+
+| status | meaning |
+| --- | --- |
+| `0` | every relation of the selected scenario holds |
+| `1` | the selected scenario's own `Then` relation failed |
+| `2` | a setup failure before the `Then`: a required path or table is missing or malformed; a disposition invocation has a malformed argument or missing file; or the fixture's own affirmative or negative detector control did not behave as required |
+| `3` | the base absence observation ran on an isolated archive whose candidate fixture paths and surface ids are absent: the three separately named role records are printed and no scenario assertion is reported |
+
+Exit `2` is never a check result. Exit `3` is the base absence observation, not a
+scenario red and not a setup failure.
+
+## Records and parsing
+
+The fixture prints one `fi1|...`, `fi2|...` or `dispose|...` record per control or
+relation group, each ending `|done=1`, and one `formal-impact-contract|role=...` line
+per base role. Records are `|`-separated `key=value` fields.
+
+The coverage map is the table under the `## Coverage map` heading. Its rows are split
+by `|` into six cells: surface, scope and operations, source and Lean paths,
+obligations, model declarations and relations, and behavior contracts. Tokens inside a
+cell are backtick-quoted and comma-separated. The surface cell names one of the six
+required surface ids exactly: `raw-registry-withdraw`, `wake-waiter`,
+`owner-stop-close-drain`, `ownership`, `handoff`, `loop-ffi`. Paths resolve to files in
+the repository. Obligation tokens resolve against the constructors of `ObligationId`
+and agree with `obligationRegister`, and every declared constructor appears at least
+once. Model declaration tokens resolve against top-level declarations in
+`LeanIn/Model/RuntimeContract.lean`. Behavior-contract tokens use the form
+`tests/<file>.md#<anchor>`, where the file exists and the anchor equals the GitHub-style
+heading slug of an ATX heading in that page: lowercase ASCII letters, digits, hyphens
+and underscores, with spaces converted to hyphens and other punctuation removed.
+Relative Markdown links in this page resolve from this page's directory.
+
+The primitive registry is the table under the `## Primitive registry` heading with
+columns `Primitive`, `C source`, `Lean source` and `Surface`. Each row names one
+primitive exactly once and maps it to exactly one surface id. A source cell holds either
+`none` or comma-separated backtick-quoted paths. The fixture extracts production
+`LEAN_EXPORT` symbols from `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_common.c`,
+`c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c` and `c/pinned_cell.c` with a
+guard-aware preprocessor pass that joins backslash-continued logical lines and evaluates
+`#ifdef`, `#ifndef`, `#if`, `#elif`, `#else` and `#endif` with `defined(X)`, tracked
+numeric `#define` constants, `!`, `&&`, `||`, comparisons and parentheses.
+The production macros `NATIVE_SYNC_TEST`, `PINNED_CELL_TEST` and
+`PINNED_CELL_BENCH_ONLY` evaluate as undefined, so guarded test and benchmark exports
+such as `np_sync_test_*`, `np_pinned_probe_*` and the benchmark `NP_CELL(is_destroyed)`
+are not production primitives; active function-like `#define`s are tracked and
+`NP_CELL(name)` resolves from the active production `NP_CELL_NAME_` definition with
+argument substitution and `##` concatenation, verified against `np_[A-Za-z0-9_]+`.
+Only the known target platform guard `defined(__linux__)` (defined, value 1) is modeled
+alongside the undefined test/benchmark macros and numeric `#define` constants tracked
+from the active file; unmodeled predefined platform/compiler macros such as `__GNUC__`
+or `__clang__` are not accepted around an export. A `LEAN_EXPORT` declaration enclosed
+by a guard with an unrecognized condition identifier is an `unknown preprocessor guard`
+setup failure.
+The unguarded test-driver export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c`
+is explicitly registered under `loop-ffi`; the platform-guarded
+`np_uv_affinity_set` and `np_uv_affinity_get` are extracted from their active branch,
+and the fixture pins that `np_pinned_cell_is_destroyed`, `np_sync_test_*` and
+`np_pinned_probe_*` are not extracted. The fixture extracts `@[extern "..."]` names
+from every `.lean` file under `LeanIn` outside `Test` and `Exe` after stripping Lean
+comments, so an unregistered extern in a new file is detected. Set equality is required
+for the C-sourced primitives against extracted C exports, for the Lean-sourced
+primitives against extracted Lean externs, for the union against all registry rows, and
+for each primitive's source-file sets; duplicate rows, unregistered exports or externs,
+vanished primitives and wrong source files are all rejected.
+
+The disposition table is the table under the `## Disposition table` heading with
+columns `Changed path`, `Surface`, `Disposition` and `Evidence`. The fixture reads its
+rows from this page by default or from the file named by `--disposition <file>` (same
+heading and table format); a missing or malformed file or table is a setup failure.
+Each row holds one backticked repository-relative changed path, one backticked surface
+id, one backticked disposition token exactly equal to
+`semantics preserved + matching controls`, `model updated` or `new seam operation`, and
+comma-separated backticked evidence tokens. Evidence tokens have the forms
+`scenario:tests/<file>.md#<anchor>` (resolving to a contract ref mapped to that
+surface), `model:<decl>` (a top-level model declaration mapped to that surface),
+`obligation:<id>` (an `ObligationId` constructor mapped to that surface) and
+`primitive:<name>` (a registered primitive assigned to that surface). A row must name
+a mapped path/surface pair, duplicates are rejected, and the disposition requires at
+least one mapped scenario (`semantics preserved + matching controls`), a mapped model
+declaration and scenario (`model updated`), or a registered primitive assigned to the
+surface, a mapped obligation and a mapped scenario (`new seam operation`). The same
+detector parses the map, model, contracts, C exports, Lean externs and registry for
+both `FI1` and `dispose`, so an unregistered C export or Lean extern cannot be excused
+by any disposition. `dispose` accepts each changed path with no mapped surface as
+`unrelated`, requires one valid disposition row per mapped (path, surface) pair, prints
+one accepted `dispose|...|done=1` record per accepted path or pair and a summary record,
+and treats malformed arguments, a missing or unreadable changed-list file, and a missing
+disposition file as setup failures.
+
+Related pages include the [lower-layer runtime contract](lower-layer-contract.md), the
+[native sync contract](native-sync-contract.md), the [lane-handoff core
+contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinned-recv-contract.md).
+
+## Coverage map
+
+| Surface | Scope and operations | Source and Lean paths | Obligations | Model declarations and relations | Behavior contracts |
+| --- | --- | --- | --- | --- | --- |
+| `raw-registry-withdraw` | raw registration, withdrawal, live-count, take and direct slot sweep operations on the native loop context | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Task/Basic.lean` | `atomicPublication`, `closeDrainVocabulary`, `ioCapabilitySeam` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `SlotCreditBound`, `HandoffStep` | `tests/native-registration-contract.md#nr2--distinct-raw-keys-remain-distinct`, `tests/native-registration-contract.md#nr3--context-identities-are-nonzero-monotone-and-never-reused`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers` |
+| `wake-waiter` | waiter park and unpark, targeted owner wake, no-lost-wake arm projection and cross-thread wake delivery | `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Task/Sync.lean` | `waiterProtocol`, `atomicPublication` | `WaiterPhase`, `WakeState`, `WakeOp`, `WakeStep`, `WakeInv`, `WakeReachable`, `WakeState.NoLostWake`, `WakeState.StrictNoFallback`, `WakeProtoState`, `WakeProtoOp`, `WakeProtoStep`, `WakeProtoInv`, `WakeProtoReachable`, `SpscArmState`, `SpscArmState.WakeProjection` | `tests/lane-handoff-core-contract.md#c1--wake-target-routes-to-the-recorded-owner-and-falls-back-exactly-once-on-refusal`, `tests/spsc-handoff-contract.md#h5--wake-target-owner-routing-without-shared-fallback`, `tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement`, `tests/channel-owner-route-contract.md#co2--close-wakes-both-waiter-kinds-on-their-owner-an-ownerless-waiter-keeps-the-shared-route` |
+| `owner-stop-close-drain` | owner stop, close, cancel, shutdown, teardown, drain settlement and post-close refusal | `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Task/Sync.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/PinnedCell.lean` | `closeDrainVocabulary`, `boundedPrimitives`, `leanPolicyBoundary`, `objectOwnership` | `ClosePhase`, `MailboxState`, `MailboxOp`, `MailboxStep`, `MailboxInv`, `MailboxReachable`, `ResourceState`, `ResourceReachable`, `RefusalClass`, `Outcome`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration`, `tests/stop-drain-contract.md#sd9--the-drain-owned-sink-stays-open-after-the-close`, `tests/lane-handoff-core-contract.md#c4--close-and-destroy-tombstones-refuse-publication-drain-ready-slots-and-drop-residual-references-once-at-quiescence`, `tests/mpsc-control-contract.md#mc3--drain-settled-predicate-and-control-priority-shutdown-arbitration` |
+| `ownership` | reference ownership, marking, retain and release, cell publication, atomic counters and owner binding | `c/netuv.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/PinnedCell.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Task/Basic.lean` | `objectOwnership`, `callbackBoundary` | `ObjState`, `ObjOp`, `ObjStep`, `ObjInv`, `ObjReachable`, `HandoffOutcome`, `HandoffResult`, `HandoffStep`, `HandoffInv`, `ComposedOwnership`, `ComposedOp`, `ComposedStep`, `ComposedInv`, `ComposedReachable`, `CreditLedger`, `CreditLedgerInv`, `SlotCreditBound` | `tests/lane-handoff-core-contract.md#c3--native-slot-publication-retains-and-marks-before-publication-moves-on-take-and-hands-back-owned-refusals`, `tests/mpsc-handoff-contract.md#mh5--native-ownership-mt-marking-refusal-take-tombstone-and-finalizer`, `tests/native-sync-contract.md#ns1--native-channel-abi-ownership-marking-capacity-growth-and-teardown`, `tests/pinned-recv-contract.md#pr-a--swept-stall-read-withdrawal-and-refusal-on-an-owner-carrier-loop`, `tests/spsc-handoff-contract.md#h3--borrowed-publication-marking-reference-ownership-take-movement-and-capacity-one-reuse` |
+| `handoff` | lane handoff slot publication and take, bounded SPSC and MPSC FIFO queues, bounded channel, semaphore and mutex accounting | `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/sync_core.c`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, `LeanIn/Task/Sync.lean` | `boundedPrimitives`, `atomicPublication`, `waiterProtocol`, `objectOwnership` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `QueueState`, `QueueInv`, `QueueReachable`, `SemState`, `SemInv`, `MutexState`, `MutexInv`, `SpscArmState`, `ChannelState`, `ChannelOp`, `ChannelStep`, `ChannelInv`, `ChannelReachable` | `tests/spsc-handoff-contract.md#h1--endpoint-ownership-and-misuse-refusal-on-every-endpoint-operation`, `tests/spsc-handoff-contract.md#h2--capacity-validation-bounded-fullness-and-refill-preservation`, `tests/mpsc-handoff-contract.md#mh1--multi-producer-per-producer-fifo-and-ticketless-hot-path`, `tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated`, `tests/mpsc-control-contract.md#mc1--independent-capacities-bounded-control-prefix-before-data-fifo-and-flood-resistance` |
+| `loop-ffi` | event-loop context lifecycle, sockets, listeners, resolver, processes, UDP, pipes, signals, timers and FFI completion cells | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Task/Basic.lean` | `ioCapabilitySeam`, `callbackBoundary`, `leanPolicyBoundary`, `closeDrainVocabulary` | `IoSeamState`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `CapabilityKind`, `CapabilitySeam`, `CapabilityLaw`, `IoHandleState`, `IoOp`, `IoStep`, `IoInv`, `IoReachable`, `ThreadingState`, `ThreadOp`, `ThreadStep`, `ThreadingInv`, `ThreadReachable`, `HistoryState`, `HistoryStep`, `HistoryMatches`, `HistoryAccepted`, `Implementation`, `ImplementationRefines`, `RefusalCauseValid`, `OutcomeAgrees`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/awaitable-contract.md#aa1--a-foreign-threads-serve-completes-a-parked-awaited-receive-on-the-carrier-thread`, `tests/resolver-contract.md#r1--an-injected-resolver-replaces-the-native-lookup-and-supplies-the-connected-address`, `tests/signal-contract.md#sg1--a-delivery-resolves-a-parked-watcher-exactly-once`, `tests/udp-contract.md#ud1--a-datagram-submitted-by-a-bound-client-arrives-at-its-loopback-peer-intact-and-with-the-senders-endpoint`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers`, `tests/caller-loop-serve-contract.md#cl4--an-accepted-foreign-pinned-push-runs-the-installed-carrier-wake` |
+
+## Primitive registry
+
+Every production `LEAN_EXPORT` primitive extracted from the six C seam files and every
+Lean extern in the production seam files has exactly one row and one surface. The
+production extraction has 241 C primitives and 233 Lean externs in 241 registry rows.
+Guarded test and benchmark probe exports do not appear. The unguarded test-driver
+export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
+`loop-ffi` with no Lean production source; the other C-only primitives
+`np_ctx_raw_count`, `np_ctx_raw_live_t`, `np_raw_count_t`, `np_raw_live_t`,
+`np_uv_ctx_free`, `np_uv_peer_family` and `np_uv_peer_ipv6` also carry `none`.
+`np_atomic_u64_increment_checked` is externed from both `LeanIn/Runtime/Io.lean` and
+`LeanIn/Task/Basic.lean`.
+
+| Primitive | C source | Lean source | Surface |
+| --- | --- | --- | --- |
+| `np_atomic_u64_fetch_add_relaxed` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
+| `np_atomic_u64_increment_checked` | `c/netuv.c` | `LeanIn/Runtime/Io.lean`, `LeanIn/Task/Basic.lean` | `ownership` |
+| `np_atomic_u64_load_acquire` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
+| `np_atomic_u64_new` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
+| `np_atomic_u64_store_release` | `c/netuv.c` | `LeanIn/Runtime/AtomicUInt64.lean` | `ownership` |
+| `np_ctx_direct_clear` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_counts` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_next_deadline` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_note_fallback` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_poll` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_read` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_register` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_stamp` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_sweep` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_take_all` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_direct_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_count` | `c/netuv.c` | none | `raw-registry-withdraw` |
+| `np_ctx_raw_count_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_live_t` | `c/netuv.c` | none | `raw-registry-withdraw` |
+| `np_ctx_raw_register` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_register_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_take0` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_take_all` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_ctx_raw_take_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_join_value_acquire` | `c/netuv.c` | `LeanIn/Task/Basic.lean` | `ownership` |
+| `np_join_value_cell_new` | `c/netuv.c` | `LeanIn/Task/Basic.lean` | `ownership` |
+| `np_join_value_publish` | `c/netuv.c` | `LeanIn/Task/Basic.lean` | `ownership` |
+| `np_lane_mpsc_arm` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `wake-waiter` |
+| `np_lane_mpsc_armed` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `wake-waiter` |
+| `np_lane_mpsc_control_count` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_control_offer_probe` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_data_count` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_data_offer_probe` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_destroy` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `owner-stop-close-drain` |
+| `np_lane_mpsc_destroyed` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_disarm` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `wake-waiter` |
+| `np_lane_mpsc_drain_settled` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `owner-stop-close-drain` |
+| `np_lane_mpsc_finish` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `owner-stop-close-drain` |
+| `np_lane_mpsc_in_flight` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_new` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_offer_control` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_offer_data` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_phase` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_seal_control` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `owner-stop-close-drain` |
+| `np_lane_mpsc_seal_data` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `owner-stop-close-drain` |
+| `np_lane_mpsc_settle_in_flight` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_take_control` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_mpsc_take_data_batch` | `c/lane_handoff_mpsc.c` | `LeanIn/Runtime/LaneHandoff/Mpsc.lean` | `handoff` |
+| `np_lane_slot_capacity` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_clear` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_close` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `owner-stop-close-drain` |
+| `np_lane_slot_closed` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_destroy` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `owner-stop-close-drain` |
+| `np_lane_slot_destroyed` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_empty` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_new` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_publish` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_publish_owned` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_ready` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_lane_slot_take` | `c/lane_handoff_common.c` | `LeanIn/Runtime/LaneHandoff/Core.lean` | `handoff` |
+| `np_pinned_cell_close` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_pinned_cell_depth` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_destroy` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_pinned_cell_new` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_prefer` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_push_after_close` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `owner-stop-close-drain` |
+| `np_pinned_cell_push_owner` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_ready` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_set_prefer` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_take` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_taken` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_pinned_cell_try_push_foreign` | `c/pinned_cell.c` | `LeanIn/Runtime/PinnedCell.lean` | `ownership` |
+| `np_raw_count` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_raw_count_t` | `c/netuv.c` | none | `raw-registry-withdraw` |
+| `np_raw_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_raw_live_t` | `c/netuv.c` | none | `raw-registry-withdraw` |
+| `np_raw_register` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_raw_register_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_raw_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_raw_take_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `raw-registry-withdraw` |
+| `np_route_cell_acquire` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
+| `np_route_cell_new` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
+| `np_route_cell_publish` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
+| `np_spsc_arm` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `wake-waiter` |
+| `np_spsc_attach_consumer` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_attach_producer` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_cancel` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `owner-stop-close-drain` |
+| `np_spsc_cancelled` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_close` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `owner-stop-close-drain` |
+| `np_spsc_new` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_phase` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_queued` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_try_drain_wake` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `wake-waiter` |
+| `np_spsc_try_offer` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_try_take` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
+| `np_spsc_wake_failed` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `wake-waiter` |
+| `np_sync_chan_attach_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_cancel_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_close` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
+| `np_sync_chan_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
+| `np_sync_chan_lock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_chan_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_chan_park_recv_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_park_send_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_recv_ready_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_send_ready_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_chan_try_recv` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_chan_try_send` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_chan_unlock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_node_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_node_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_sem_attach_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_sem_cancel_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_sem_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
+| `np_sync_sem_lock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_sem_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_sem_park_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
+| `np_sync_sem_release` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_sem_try_acquire` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_sem_try_acquire_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_sem_unlock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_uv_affinity_get` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_affinity_set` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_close_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_conn_context_owner` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
+| `np_uv_connect` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_connect6` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_connect6_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_connect_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_add_accept_target` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_arm_accept` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_bind_owner` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `ownership` |
+| `np_uv_ctx_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_close_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_connect` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_connect6` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_connect6_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_connect_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_events` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_events_ticketed` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_free` | `c/netuv.c` | none | `owner-stop-close-drain` |
+| `np_uv_ctx_free_counted` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_listener_mode` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_new` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_peer_family` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_peer_ipv4` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_peer_ipv6` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_peer_port` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_peer_snapshot` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_pipe_connect` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_pipe_open` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_poll_status` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_process_kill_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_process_result` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_process_spawn_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_read` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_read_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_rehome` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_rehome_release` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolve` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolve_cancel` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_resolve_late` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolve_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolve_started` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolve_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_resolved` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_run_nowait` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_run_once_timeout` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_shutdown` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_shutdown_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_signal_watch` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_signal_watcher_free` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_signal_watcher_new` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_signal_watcher_start` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_signal_watcher_stop` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_start` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_start_addr` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_start_group` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_start_pipe` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_stop` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_stop_accepts` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_stop_listener` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_ctx_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_take_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_wheel_wake` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `wake-waiter` |
+| `np_uv_ctx_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_write_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_ctx_writev_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_err_name` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_events` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_peer_family` | `c/netuv.c` | none | `loop-ffi` |
+| `np_uv_peer_ipv4` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_peer_ipv6` | `c/netuv.c` | none | `loop-ffi` |
+| `np_uv_peer_port` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_pipe_fd_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_pipe_pair` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_pipe_test_configure_next_pair` | `c/netuv.c` | none | `loop-ffi` |
+| `np_uv_raise` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_read` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_read_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolve` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolve_cancel` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_resolve_late` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolve_live` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolve_started` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolve_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_resolved` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_run_nowait` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_run_once_timeout` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_shutdown` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_shutdown_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_signal_watch` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_start` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_stdio_dup` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_stop` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_take` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_bind` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_bind_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_bound` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_udp_close_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
+| `np_uv_udp_recv` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_recv_result` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_recv_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_send` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_udp_send_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_wheel_wake` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `wake-waiter` |
+| `np_uv_write` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_write_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_writev` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_uv_writev_t` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
+| `np_vm_cell_await` | `c/netuv.c` | `LeanIn/Runtime/VM.lean` | `ownership` |
+| `np_vm_cell_new` | `c/netuv.c` | `LeanIn/Runtime/VM.lean` | `ownership` |
+| `np_vm_cell_resolve` | `c/netuv.c` | `LeanIn/Runtime/VM.lean` | `ownership` |
+
+## Disposition table
+
+Each row records one changed repository-relative path, one surface id from the coverage map,
+one disposition token, and comma-separated backticked evidence tokens. A disposition row is
+valid only when its path/surface pair is mapped by the coverage map, no duplicate
+(path, surface) row appears, and every evidence token resolves and is mapped to that
+surface:
+
+- `scenario:tests/<file>.md#<anchor>` names a behavior-contract anchor mapped to the surface.
+- `model:<decl>` names a top-level model declaration mapped to the surface.
+- `obligation:<id>` names an `ObligationId` constructor mapped to the surface.
+- `primitive:<name>` names a registered primitive assigned to the surface.
+
+The disposition token is exactly one of `semantics preserved + matching controls`
+(requires at least one mapped scenario), `model updated` (requires at least one mapped
+model declaration and scenario), or `new seam operation` (requires at least one registered
+primitive assigned to the surface, a mapped obligation and a mapped scenario). The fixture
+reads rows from this table by default or from the file named by `--disposition <file>`,
+which uses the same heading and table format.
+
+| Changed path | Surface | Disposition | Evidence |
+| --- | --- | --- | --- |
+
+## FI1 — coverage map, contracts and primitive registry closure
+
+**Actor.** A LeanIn maintainer or tooling invocation of
+`tests/formal-impact-contract.sh FI1` reading the tracked Markdown, Lean, C and
+behavior-contract files.
+
+**Boundary.** The tracked files on disk: `tests/formal-impact-contract.md`,
+`LeanIn/Model/RuntimeContract.lean`, the six C seam files, the production Lean seam
+files, and the referenced behavior-contract pages. No network service, model call or
+live clock is reached.
+
+**Given.** The six surface ids and primitive registry are present; the fixture parses
+the `## Coverage map`, `## Primitive registry` and `## Disposition table` tables, the
+`ObligationId` constructors and `obligationRegister`, top-level declarations in the
+model file, heading slugs of contract pages, guard-aware production C `LEAN_EXPORT`
+symbols, and Lean externs from the closure scan.
+
+**When.** The fixture executes `FI1`: it evaluates the coverage-map, obligation,
+declaration, path, link, contract-anchor and primitive-registry closure relations;
+executes an affirmative control on the real tree that finds byte-pinned existing
+primitives (`np_uv_read`, `np_ctx_raw_register`, `np_pinned_cell_new`), the
+platform-guarded `np_uv_affinity_set` and `np_uv_affinity_get`, the unguarded
+`np_uv_pipe_test_configure_next_pair`, pins that the test and benchmark exports
+(`np_pinned_cell_is_destroyed`, `np_sync_test_*`, `np_pinned_probe_*`) are not
+extracted, and checks model declarations and scenario headings; executes a same-detector
+acceptance control on an isolated copy injecting a test-guarded export under
+`#ifdef NATIVE_SYNC_TEST` into copied `c/sync_core.c` (accepted, not registered); and
+executes same-detector negative self-controls on isolated copies under `mktemp -d`: an
+unregistered synthetic C export injected into copied `c/netuv.c`, an unregistered
+synthetic Lean extern injected into a copied production Lean file, an obligation removed
+from the copied map, a mapped model declaration removed from the copied model, a
+referenced contract scenario heading removed from its copied page, an export under
+`#ifdef F274_UNKNOWN_GUARD` injected into copied `c/netuv.c`, and an export under the
+unmodeled platform/compiler guard `#if defined(__GNUC__)` injected into copied
+`c/netuv.c` (both setup failures exit 2 with an unknown-preprocessor-guard message).
+
+**Then.** The six required surfaces appear exactly once in the coverage map; every row
+has a nonempty scope, resolving paths, one or more declared obligations, resolving model
+declarations and one or more resolving contract anchors; the union of mapped obligations
+equals the eight declared `ObligationId` constructors and agrees with
+`obligationRegister`; every relative link resolves from this page; the registry has one
+row per primitive with exactly one surface id and its C source (or `none`), Lean source
+(or `none`) matching the extracted source sets; the guard-aware extraction yields 241
+production C primitives, 233 Lean externs and 241 registry rows and agrees exactly side
+by side and as a union; the closure scan finds no extern outside the production seam
+files; the affirmative control holds; the test-guarded acceptance control is accepted
+without registering its export; each negative self-control is rejected by the same
+detector with its intended relation failure while the real tree is accepted; and both
+unknown-guard setup controls fail closed with exit 2 and the unknown-preprocessor-guard
+record.
+
+## FI2 — disposition checker and change-surface controls
+
+**Actor.** A LeanIn maintainer or tooling invocation of
+`tests/formal-impact-contract.sh FI2` or
+`tests/formal-impact-contract.sh dispose` reading the tracked map, model,
+behavior-contract, C and Lean files.
+
+**Boundary.** The tracked files on disk and isolated `mktemp -d` copies of them, plus
+temporary disposition and changed-list files supplied through `--disposition` and
+`--changed-list`. No network service, model call or live clock is reached.
+
+**Given.** The coverage map maps each surface to source and Lean paths, obligations,
+model declarations and behavior-contract anchors; the primitive registry assigns every
+production primitive to one surface; the `## Disposition table` has the required header
+and separator; and the changed path list names repository-relative paths.
+
+**When.** The fixture executes `FI2`: it runs the same detector and disposition parser
+on the real tree and on isolated copies, issuing affirmative controls for an unrelated
+changed path (`docs/proof-strategy.md`), each of the three disposition tokens with mapped
+evidence on `LeanIn/Runtime/LaneHandoff/MpscControl.lean` on surface `handoff`, and a
+synthetic mapped path in a copied tree; invokes the public `dispose` CLI on the mapped
+path `LeanIn/Runtime/LaneHandoff/MpscControl.lean` on surface `handoff` for valid-row
+acceptance and for rejection of an empty disposition table, an invalid disposition token,
+and a `new seam operation` naming an unregistered primitive; and issues negative controls
+for a missing disposition, an invalid disposition token, missing required scenario
+evidence, unmapped and unknown scenario/model/obligation/primitive evidence tokens, a
+`new seam operation` naming an unregistered primitive, an unmapped path/surface pair,
+duplicate rows, a missing synthetic disposition row, an injected unguarded C export with
+complete dispositions (rejected by the shared closure check), a missing disposition file
+and a malformed disposition table.
+
+**Then.** The public `dispose` CLI accepts an unrelated path with `surfaces=none`; on the
+mapped path `LeanIn/Runtime/LaneHandoff/MpscControl.lean` it accepts a valid
+`semantics preserved + matching controls` row (exit 0) with a
+`dispose|role=disposition|...|surface=handoff|disposition=semantics preserved + matching controls|status=accepted|done=1`
+record and a summary record with `mappedPairs=1`, and rejects an empty disposition table,
+an invalid disposition token and a `new seam operation` naming an unregistered primitive
+at its own assertion (exit 1) with `missing disposition for ... on surface handoff`,
+`invalid disposition token` and `unregistered primitive evidence` on standard error;
+`dispose` accepts every valid mapped disposition table with one accepted record per
+`(path, surface)` pair and a summary record; rejects missing, malformed, duplicate,
+unmapped or evidence-incomplete dispositions at its own assertion (exit 1) with the
+identifying relation; rejects a changed path whose dispositions are supplied but whose
+seam sources carry an unregistered C export at the same closure assertion; treats
+missing disposition files and malformed tables as setup failures (exit 2); and prints
+`fi2|role=cli-control|...|done=1` and `fi2|...|done=1` records for each control group.
+The real tree and isolated copies are never mutated.
+
+## Base-observation roles
+
+At the nominated base revision `f381966217d3c62fa86855e107cc12007a1401f6`, read from an
+isolated archive outside the repository, the formal-impact coverage map and primitive
+registry surface is absent:
+
+- **Absence evidence (`role=absence-evidence`).** The file-presence detector finds no
+  `tests/formal-impact-contract.md` and no `tests/formal-impact-contract.sh`, so no
+  registry parser or `FI1`/`FI2`/`dispose`/`base` mode exists. The string and heading
+  detectors find no `raw-registry-withdraw`, `wake-waiter`, `owner-stop-close-drain` or
+  `loop-ffi` token, no `Coverage map`, `Primitive registry` or `Disposition table`
+  heading, no `FI1` or `FI2` mode token, no `dispose --changed` command and no
+  `formal-impact-contract` name in the docs, Lean, C, tests and lakefile surfaces. The
+  roadmap and spike notes mention the planned issue name only as roadmap metadata; both
+  counts are reported separately. No formal-impact coverage map, disposition table or
+  disposition checker exists under any name.
+- **Detector-validity control (`role=detector-validity-control`).** The same
+  file-presence detector resolves base `tests/lower-layer-contract.md` and
+  `tests/lower-layer-contract.sh`. The same export and extern detectors resolve
+  `LEAN_EXPORT` in base `c/netuv.c` (160 occurrences) and `@[extern` in base
+  `LeanIn/Task/Sync.lean` (25 occurrences). The same obligation parser resolves the
+  eight `ObligationId` constructors in base `LeanIn/Model/RuntimeContract.lean`. The
+  same heading detector resolves `### C1` in base
+  `tests/lane-handoff-core-contract.md`. This establishes that the detectors distinguish
+  absent formal-impact paths from present contract, model and implementation surfaces.
+- **Equivalent exposure (`role=equivalent-exposure`).** The base surfaces that mention
+  adjacent concepts are inspected with the same detectors: base
+  `tests/lower-layer-contract.md` names `ObligationId` and `obligationRegister` and
+  checks the contract model; base `tests/native-sync-contract.md` and
+  `tests/lane-handoff-core-contract.md` exercise current native operations; and the base
+  model register enumerates eight obligations. None enumerates the native primitives or
+  maps operations to obligations and behavior contracts; the surface ids, coverage-map
+  heading, primitive-registry table, disposition table and disposition checker are
+  absent, and no equivalent map exists under another name.
+
+The base selector prints the three records and exits `3`; it does not stage a cut or
+assert a scenario failure. The same contract bytes pass on the final worktree files.
+
+## Limits
+
+- FI1, FI2 and `dispose` are deterministic text and structure checks over tracked
+  files. They show that the required surface map, obligation coverage, linked
+  declarations, paths, contract anchors, guard-aware primitive registry and per-change
+  dispositions agree with the extracted C exports, Lean externs and changed-path list;
+  they cannot establish semantic coverage, prove the prose sufficient, discharge an
+  obligation, change trusted-base or proof claims, or observe runtime behavior.
+- No scenario reaches a network service, a language model or a live clock. All temporary
+  copies live under a `mktemp -d` directory outside the repository and are removed on
+  exit; no tracked file is written outside this fixture and its Markdown page.
+- The base observation reads an isolated archive of
+  `f381966217d3c62fa86855e107cc12007a1401f6`; it does not build or execute base code.
+  The roadmap and spike mentions of the issue name are metadata, not a map, and are
+  reported separately from the absence counts.

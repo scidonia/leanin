@@ -916,7 +916,7 @@ run_scope_pin() {
   scope_expect_lineset "$scope_io" "direct" 212 \
     "899c2d0a5e84c5dc0c28baa4375d8e9e265dff999fd4d16b2dbd8254fb2b369f" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
-    "ead220e6dfa91c59ab2276d99aa2087bab946c8af9d1b15e66823695bcbaeebf" "D254 setDelivery token"
+    "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
     "a914c2d8a9fdb95430f66d17828603b73d7b3a50bdcf30abf18064a226166e44" "D254 direct_entry_t token"
   scope_expect_lineset "$scope_io" "npCtxDirectPoll" 2 \
@@ -1026,13 +1026,13 @@ rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c
 readDone|c35a6ad99f4ca3a07d1ee4986cdd20d77a555c665a7dc5a1027d6ea3ef15456a
 opDone|f830fbc74bf20799bd1014d4739af1e84243991906ea702562479aa157725e68
 CarrierLoop.driveOnce|703a0c53a21d354f983a23182ec30027604877b36aefd4c28d2582d675e34eee
-connectPipePinnedAttempt|4a42c8c3866289f9419ecc6cb1ba2dc32284ccd7e830075da1f82f034d87507c
-connectPinnedAttempt|6403cdaf9b2e9eed2fa7fb9f0d444b8a5881dd6bd7e077be64c3c544ba48185f
+connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
+connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
 recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
 recvStallRaw|1175cb798bbc66a0f19c319438765354357f59bd1dda5fbf66b56cf37c8d9695
 sendRaw|374b454ac76544528f25349ab5073dc9c448f818dcc7e3d7d320b29327260586
 sendAllRaw|7546cd2e06892ed9093cce2acded12788544d3beeb13dc9a7eb07e6b99042629
-processSpawnPinned|da22e5cfb9227127985d9344636aa0aa5619cd8359a10344977f90f993250fc3
+processSpawnPinned|190c6a002fce4297eb6df800b7f220dce5d3702cdaf1ac24dcaaadef8c2b954c
 IODIRECTCALLERS
   git_checked="no"
   if [ -e "$repo_root/.git" ]; then
@@ -1094,6 +1094,56 @@ IODIRECTCALLERS
     scope_allow[tests/echo-allocation-contract.sh]=1
     scope_allow[tests/machine-direct-connection-contract.md]=1
     scope_allow[tests/machine-direct-connection-contract.sh]=1
+    scope_allow[tests/stop-drain-contract.md]=1
+    scope_allow[tests/stop-drain-contract.sh]=1
+    scope_allow[docs/design/05-cancellation.md]=1
+    scope_allow[docs/design/06-io-and-timers.md]=1
+    # Baseline branch paths already present at base eece636 (changed since c4373a6 by commits before this change).
+    scope_allow[LeanIn/Model/RuntimeContract.lean]=1
+    scope_allow[README.md]=1
+    scope_allow[bench/results/c275-buckets.py]=1
+    scope_allow[bench/results/c275-cpu-probe.py]=1
+    scope_allow[bench/results/c275-profile-harness-3bd6967.sh]=1
+    scope_allow[bench/results/callgrind-c275-3bd6967.txt]=1
+    scope_allow[bench/results/campaign-c275-3bd6967.md]=1
+    scope_allow[bench/results/cpu-c275-3bd6967.txt]=1
+    scope_allow[bench/results/echo-c275-3bd6967-w1.txt]=1
+    scope_allow[bench/results/echo-c275-3bd6967-w2.txt]=1
+    scope_allow[bench/results/echo-c275-3bd6967-w4.txt]=1
+    scope_allow[bench/results/echo-c275-3bd6967-w8.txt]=1
+    scope_allow[bench/results/profile-c275-async-w1.txt]=1
+    scope_allow[bench/results/profile-c275-async-w2.txt]=1
+    scope_allow[bench/results/profile-c275-async-w4.txt]=1
+    scope_allow[bench/results/profile-c275-async-w8.txt]=1
+    scope_allow[bench/results/profile-c275-ceiling-server.txt]=1
+    scope_allow[bench/results/profile-c275-client-async-w8.txt]=1
+    scope_allow[bench/results/profile-c275-client-ceiling.txt]=1
+    scope_allow[bench/results/profile-c275-cps-w1.txt]=1
+    scope_allow[bench/results/profile-c275-cps-w8.txt]=1
+    scope_allow[bench/results/profile-c275-vm-w1.txt]=1
+    scope_allow[docs/decisions.md]=1
+    scope_allow[docs/design/00-glossary.md]=1
+    scope_allow[docs/design/04-pinning.md]=1
+    scope_allow[docs/design/13-runtime-contract.md]=1
+    scope_allow[docs/design/15-native-verification-spike.md]=1
+    scope_allow[docs/notes/LeanIn_RawRegistry_Theory.md]=1
+    scope_allow[docs/pinned-conn.md]=1
+    scope_allow[docs/primitive-theory.md]=1
+    scope_allow[docs/proof-strategy.md]=1
+    scope_allow[docs/releases/0.26.0.md]=1
+    scope_allow[docs/releases/0.26.1.md]=1
+    scope_allow[lakefile.lean]=1
+    scope_allow[tests/compiled-item-guard-contract.md]=1
+    scope_allow[tests/compiled-item-guard-contract.sh]=1
+    scope_allow[tests/formal-impact-contract.md]=1
+    scope_allow[tests/formal-impact-contract.sh]=1
+    scope_allow[tests/lower-layer-contract.md]=1
+    scope_allow[tests/lower-layer-contract.sh]=1
+    scope_allow[tests/native-registration-contract.md]=1
+    scope_allow[tests/native-registration-contract.sh]=1
+    scope_allow[tests/native-registration-driver.c]=1
+    scope_allow[tests/pinned-caller-owned-serve-contract.md]=1
+    scope_allow[tests/pinned-caller-owned-serve-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
