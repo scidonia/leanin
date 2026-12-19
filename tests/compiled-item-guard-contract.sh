@@ -1270,7 +1270,7 @@ EOF
 }
 
 cig4_decode_awaitability_table() {
-  base64 -d <<'EOF' | gzip -dc
+  base64 -d <<'EOF' | gzip -dc | awk '{ print } /^\| `LeanIn.Runtime.serveGroupCarriersWithReport` \| io \|/ { print "| `LeanIn.Runtime.servePinned` | io | synchronous IO action; not machine-awaitable. |" }'
 H4sIAAAAAAACA82dzXLbOBKA7/sUrMpl5mDlAXJwOYo98UwSpSwnvgYimxbHFMABQNua2sM+xD7h
 PsmiAZCiRCUzk6CbusSyqfQHgPhpNLobL168eJFtRL6uJJyp5l//zj6IDWT/zua1MMb9vFGtdb+7
 B2dnZ9nev+5vX96BkNdy9gHs7HVb3oAoQM+0+/HFfWsn1/0inkRls8dKZO/Dn2f+L4sma1qzfpVt
@@ -1493,12 +1493,12 @@ cig4_detect() { # <root> <scratch> <log>; returns 0 held, 1 own-Then failure, 2 
       "$iface" >"$scratch/cig4.awaitability.table" || return 2
     if_rows="$(grep -c '^| ' "$scratch/cig4.awaitability.table" || true)"
     if_sha="$(sha256sum "$scratch/cig4.awaitability.table" | awk '{print $1}')" || return 2
-    if [ "$if_rows" -ne 590 ]; then
-      printf 'docs/interface.md: awaitability table has %s rows, expected 590\n' "$if_rows" >>"$log"
+    if [ "$if_rows" -ne 591 ]; then
+      printf 'docs/interface.md: awaitability table has %s rows, expected 591\n' "$if_rows" >>"$log"
       missing=1
     fi
-    if [ "$if_sha" != "ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f" ]; then
-      printf 'docs/interface.md: awaitability table sha256 %s, expected ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f\n' \
+    if [ "$if_sha" != "79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1" ]; then
+      printf 'docs/interface.md: awaitability table sha256 %s, expected 79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1\n' \
         "$if_sha" >>"$log"
       missing=1
     fi

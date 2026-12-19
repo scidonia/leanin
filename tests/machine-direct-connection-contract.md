@@ -536,8 +536,8 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region byte-identical (590 table rows, 10 class
-  headings, sha256 `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f`, the 21
+- `docs/interface.md` keeps its awaitability table region byte-identical (591 table rows, 10 class
+  headings, sha256 `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`, the 21
   machine-direct rows unchanged) and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The
