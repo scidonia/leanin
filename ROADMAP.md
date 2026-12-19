@@ -5,7 +5,68 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
 ```json
 {
   "version": 2,
-  "amendments": [],
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "C275 adds §20 to PERFORMANCE; authorize EA1/MD7 doc-pin updates",
+      "changes": [
+        {
+          "item": "C275",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "docs/PERFORMANCE.md",
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results"
+          ],
+          "to": [
+            "docs/PERFORMANCE.md",
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "P264 wiki identified summary/history omissions in decisions/glossary/interface; authorize doc updates",
+      "changes": [
+        {
+          "item": "P264",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md"
+          ],
+          "to": [
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md",
+            "docs/decisions.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.27",
   "base": "8e75510b78165c89c7d1f1207c4e1de42dc093f8",
   "merge": "merge",
@@ -25,7 +86,10 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "tests/lower-layer-contract.sh",
         "docs/design/13-runtime-contract.md",
         "docs/proof-strategy.md",
-        "docs/primitive-theory.md"
+        "docs/primitive-theory.md",
+        "docs/decisions.md",
+        "docs/design/00-glossary.md",
+        "docs/interface.md"
       ],
       "overlap": "advisory",
       "order": 1,
@@ -71,7 +135,11 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "docs/PERFORMANCE.md",
         "bench/run.sh",
         "bench/PROTOCOL.md",
-        "bench/results/"
+        "bench/results",
+        "tests/echo-allocation-contract.md",
+        "tests/echo-allocation-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 3,

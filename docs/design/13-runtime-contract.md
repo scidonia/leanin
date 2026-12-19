@@ -30,6 +30,13 @@ issues [#125](https://github.com/scidonia/leanin/issues/125),
 [#260](https://github.com/scidonia/leanin/issues/260) and
 [#264](https://github.com/scidonia/leanin/issues/264).
 
+**Status pointer (issue #273 spike).** The time-boxed C-source proof-route spike documented in
+[`15-native-verification-spike.md`](15-native-verification-spike.md) evaluates Sealean as a possible C-source proof
+route for the native cores and recommends no-go on adopting Sealean-style C semantics as the #273 route now, with no
+toolchain commitment. It is scratch-only and changes none of the 12 trusted-base assumptions, the 8 refinement
+obligations, the TCB rows or their discharge status (all obligations remain open and undischarged); it adds no
+assumption, obligation, discharge or supported runtime/API route.
+
 ## 1. Scope, orientation, and the Lean/native boundary
 
 The contract covers the seams a native layer implements beneath LeanIn's Lean code:

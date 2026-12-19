@@ -1023,6 +1023,7 @@ struct loop_ctx {
      registrations on the same key, all taken only by their exact identity and ticket. */
   raw_entry_t raw[MAX_RAW];
   raw_extra_t raw_extra[MAX_RAW_EXTRA];
+  size_t raw_extra_count;
   size_t raw_live_count;
   uv_mutex_t raw_lock;
   int raw_up;
@@ -1608,6 +1609,23 @@ static void raw_publish_locked(loop_ctx *ctx) {
   __atomic_store_n(&ctx->raw_legacy_mirror, ctx->raw_legacy_count != 0, __ATOMIC_RELEASE);
 }
 
+/* Validate the ticketed registry's occupancy accounting under `raw_lock` when `NETUV_RAW_CHECK` is set. The
+   overflow count must equal the number of occupied overflow slots, and the occupied primary plus overflow
+   count must equal `raw_live_count`. */
+static void raw_occupancy_check(loop_ctx *ctx) {
+  if (!ctx->raw_check) return;
+  size_t primary = 0;
+  size_t extra = 0;
+  for (size_t i = 0; i < MAX_RAW; i++) if (ctx->raw[i].k != NULL) primary++;
+  for (size_t i = 0; i < MAX_RAW_EXTRA; i++) if (ctx->raw_extra[i].k != NULL) extra++;
+  if (extra != ctx->raw_extra_count || primary + extra != ctx->raw_live_count) {
+    fprintf(stderr,
+            "raw registry occupancy mismatch: extra_count=%zu extra_slots=%zu primary=%zu live=%zu\n",
+            ctx->raw_extra_count, extra, primary, ctx->raw_live_count);
+    abort();
+  }
+}
+
 /* Contract: `k` is an owned Lean reference (extern arguments are owned; the compiler inserts an increment when a
    value is used again), so this function either stores it or decrements it -- never both, never neither. A
    refusal is reported as 0 so the Lean caller fails loudly rather than leaving the operation stranded.
@@ -1657,13 +1675,14 @@ LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, u
           extra->id = conn;
           extra->idx = idx;
           extra->op = op;
+          ctx->raw_extra_count++;
           placed = 1;
           break;
         }
       }
     }
   }
-  if (placed) { ctx->raw_live_count++; raw_publish_locked(ctx); }
+  if (placed) { ctx->raw_live_count++; raw_occupancy_check(ctx); raw_publish_locked(ctx); }
   uv_mutex_unlock(&ctx->raw_lock);
   if (!placed) {
     /* A duplicate key/ticket or a full registry is a loud refusal; no live continuation is dropped. */
@@ -1789,7 +1808,9 @@ static void raw_drain(loop_ctx *ctx) {
       ctx->raw_extra[i].op = 0;
     }
   }
+  ctx->raw_extra_count = 0;
   ctx->raw_live_count = 0;
+  raw_occupancy_check(ctx);
   raw_publish_locked(ctx);
   uv_mutex_unlock(&ctx->raw_lock);
 }
@@ -1813,7 +1834,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_t(uint64_t handle, uint32_t conn, uint3
       entry->ticket = 0;
       entry->id = 0;
       ctx->raw_live_count--;
-    } else {
+    } else if (ctx->raw_extra_count != 0) {
       for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
         raw_extra_t *extra = &ctx->raw_extra[j];
         if (extra->k != NULL && extra->ticket == ticket && extra->id == conn &&
@@ -1824,12 +1845,13 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_t(uint64_t handle, uint32_t conn, uint3
           extra->id = 0;
           extra->idx = 0;
           extra->op = 0;
+          ctx->raw_extra_count--;
           ctx->raw_live_count--;
           break;
         }
       }
     }
-    if (k != NULL) raw_publish_locked(ctx);
+    if (k != NULL) { raw_occupancy_check(ctx); raw_publish_locked(ctx); }
     uv_mutex_unlock(&ctx->raw_lock);
   }
   lean_object *r;
@@ -1871,7 +1893,9 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_all(uint64_t handle) {
         ctx->raw_extra[i].op = 0;
       }
     }
+    ctx->raw_extra_count = 0;
     ctx->raw_live_count = 0;
+    raw_occupancy_check(ctx);
     raw_publish_locked(ctx);
     uv_mutex_unlock(&ctx->raw_lock);
   }

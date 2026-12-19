@@ -145,6 +145,15 @@ weak-memory or linearizability proof and no obligation discharge; all eight obli
 undischarged and P8 remains open. Related issues: #125, #188, #214, #215, #216, #241, #250, #253,
 #258, #260 and #264.
 
+**C-source proof-route spike (issue #273).** The time-boxed spike documented in
+[`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public
+revision `9d819f10411d02c2c7890bd1e1f6517597b5310e` for the native C cores (whole-unit adapter versus source-pinned
+slice reader, with candidate sequential slices) and recommends no-go on Sealean-style C semantics as the #273 route
+now, with no toolchain commitment. Its observed frontend probes and one sequential `sync_ring_next` source-level
+contract over the emitted term do not change the TCB rows, the 12 trusted-base assumptions, the 8 refinement
+obligations or the P8 open status: no assumption or obligation is discharged, and no native refinement, Lean/native
+ABI mapping, compiler/FFI correspondence, weak-memory or linearizability claim is added.
+
 ## 3. The property ladder
 
 Stated so that each rung is independently meaningful and independently provable.

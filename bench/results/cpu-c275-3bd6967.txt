@@ -1,0 +1,29 @@
+# CPU-time probe raw stream for the 64-connection and multi-worker profile
+# measured on: 3bd69674583395742d9953d97a94a9b7fa814949 (3bd6967; includes v0.26.1 raw-registry slice A)
+# date: 2026-12-19 UTC; host guanyin (shared host); kernel 6.18.68; NixOS 27.05 (Axolotl);
+#   AMD Ryzen 9 7950X3D 16-Core Processor; 32 online logical CPUs (0-31); 124 GiB RAM;
+#   no CPU pinning (Cpus_allowed_list 0-31); loopback 127.0.0.1; no cloud worker created, reused or deleted.
+# workload: 64 connections x 2000 rounds per connection = 128000 requests x 1024 bytes, compiled client.
+# probe: server CPU from /proc/<pid>/task/*/stat before and after the client phase; client CPU from
+#   resource.getrusage(RUSAGE_CHILDREN) delta; one CPU| row per shape with wall, server/client CPU,
+#   client record, load before/after and rc. The ceiling server CPU is reported as 0.000 because its
+#   per-connection Rust threads exit before sampling; that value is not a measured server cost.
+# exact commands (shipped parameterized probe; recorded host ran the same arguments through its
+# scratch copy outside the repository):
+#   python3 bench/results/c275-cpu-probe.py async-w1 19921 64 2000 1024 1 async .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py async-w2 19922 64 2000 1024 2 async .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py async-w4 19924 64 2000 1024 4 async .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py async-w8 19928 64 2000 1024 8 async .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py cps-w1   19931 64 2000 1024 1 cps   .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py cps-w8   19938 64 2000 1024 8 cps   .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py vm-w1    19932 64 2000 1024 1 vm    .lake/build/bin/defuncEcho bench/echo-client
+#   python3 bench/results/c275-cpu-probe.py ceiling  19933 64 2000 1024 0 server bench/echo-client bench/echo-client
+# raw rows exactly as captured:
+CPU|label=async-w1|port=19921|conns=64|rounds=2000|payload=1024|workers=1|mode=async|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.57 15.23 13.88|loadAfter=14.57 15.23 13.88|wall_s=1.066|server_cpu_s=0.680|client_cpu_s=0.864|client_rc=0|client=client|rounds=128000|elapsedUs=1065024|rps=120185.0
+CPU|label=async-w2|port=19922|conns=64|rounds=2000|payload=1024|workers=2|mode=async|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.57 15.23 13.88|loadAfter=14.28 15.16 13.86|wall_s=1.648|server_cpu_s=1.820|client_cpu_s=0.850|client_rc=0|client=client|rounds=128000|elapsedUs=1646536|rps=77739.0
+CPU|label=async-w4|port=19924|conns=64|rounds=2000|payload=1024|workers=4|mode=async|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.28 15.16 13.86|loadAfter=14.28 15.16 13.86|wall_s=1.868|server_cpu_s=3.020|client_cpu_s=0.830|client_rc=0|client=client|rounds=128000|elapsedUs=1866965|rps=68560.5
+CPU|label=async-w8|port=19928|conns=64|rounds=2000|payload=1024|workers=8|mode=async|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.28 15.16 13.86|loadAfter=14.18 15.13 13.85|wall_s=2.428|server_cpu_s=5.670|client_cpu_s=0.855|client_rc=0|client=client|rounds=128000|elapsedUs=2427139|rps=52737.0
+CPU|label=cps-w1|port=19931|conns=64|rounds=2000|payload=1024|workers=1|mode=cps|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.18 15.13 13.85|loadAfter=14.18 15.13 13.85|wall_s=2.321|server_cpu_s=1.910|client_cpu_s=0.904|client_rc=0|client=client|rounds=128000|elapsedUs=2319855|rps=55175.9
+CPU|label=cps-w8|port=19938|conns=64|rounds=2000|payload=1024|workers=8|mode=cps|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.18 15.13 13.85|loadAfter=14.43 15.15 13.88|wall_s=5.777|server_cpu_s=14.080|client_cpu_s=1.001|client_rc=0|client=client|rounds=128000|elapsedUs=5776062|rps=22160.4
+CPU|label=vm-w1|port=19932|conns=64|rounds=2000|payload=1024|workers=1|mode=vm|server=.lake/build/bin/defuncEcho|client=bench/echo-client|loadBefore=14.43 15.15 13.88|loadAfter=14.43 15.15 13.88|wall_s=1.951|server_cpu_s=1.050|client_cpu_s=1.097|client_rc=0|client=client|rounds=128000|elapsedUs=1946925|rps=65744.7
+CPU|label=ceiling|port=19933|conns=64|rounds=2000|payload=1024|workers=0|mode=server|server=bench/echo-client|client=bench/echo-client|loadBefore=14.43 15.15 13.88|loadAfter=14.43 15.15 13.88|wall_s=0.186|server_cpu_s=0.000|client_cpu_s=0.745|client_rc=0|client=client|rounds=128000|elapsedUs=184298|rps=694526.3
