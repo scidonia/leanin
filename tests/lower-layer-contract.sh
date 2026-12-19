@@ -3205,7 +3205,10 @@ example : RingReachable ringABEnd := by
   have hB : RingStep (.offer (PayloadId.mk 2) none .delivered) sA ringABEnd
       (RingState.observe ringABEnd (some (.refusedBeforeCommit .faulted)) none) :=
     RingStep.offerFaulted (by decide) (by decide)
-  exact RingReachable.step (RingReachable.step (RingReachable.step RingReachable.init hArm) hA) hB
+  exact (RingReachable.step
+    (RingReachable.step
+      (RingReachable.step
+        RingReachable.init hArm) hA) hB)
 example := @ring_ab_acceptance_witness
 example := @ring_ab_swap_rejected
 example := @ring_owner_set_reachable
