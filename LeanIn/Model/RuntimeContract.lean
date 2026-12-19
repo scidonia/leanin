@@ -33830,6 +33830,70 @@ the call's return-time transfers. -/
         else none
     | _, _, _ => none
 
+/-- One comparable submit occurrence under total read coverage. Uncredited common submits carry
+`credit := none` and `holder := none`, so no visible credited read submit can match them until a
+representation exists. -/
+structure SubmitCoverageKey where
+  callId : CallId
+  requestId : RequestId
+  actor : OwnerId
+  credit : Option CreditId
+  holder : Option OwnerId
+  invokedAt : Nat
+  committedAt : Option Nat
+  returnedAt : Nat
+  returned : Bool
+  visibleTime : Option Nat
+deriving DecidableEq, Repr
+
+/-- Every successful common submit call, including uncredited ones, with its created credit (if
+any) and visible-time projection. -/
+@[expose] def commonSuccessfulSubmitCoverages (h : ConcreteHistory) :
+    List SubmitCoverageKey :=
+  h.calls.filterMap fun c =>
+    match c.op, c.result with
+    | .submit k, .submitted k' =>
+        if k = k' then
+          let cr := concreteCallCreditCreated? c
+          some { callId := c.id, requestId := k, actor := c.actor,
+                 credit := cr.map (fun p => p.1), holder := cr.map (fun p => p.2),
+                 invokedAt := c.invokedAt, committedAt := c.committedAt,
+                 returnedAt := c.returnedAt, returned := c.returned,
+                 visibleTime := c.visibleTime? }
+        else none
+    | _, _ => none
+
+/-- Every successful read-side submit call (matching `submitRead`/`submittedRead` key and bound),
+whether or not it is visible or carries a created credit; the two-sided coverage check requires it
+to be represented exactly once by `readSubmitCoverages`. -/
+@[expose] def readSuccessfulSubmitKeys (r : ReadHistory) : List SubmitCoverageKey :=
+  r.calls.filterMap fun c =>
+    match c.op, c.result with
+    | .submitRead k bound, .submittedRead k' bound' =>
+        if k = k' ∧ bound = bound' then
+          let cr := c.submitCredit?
+          some { callId := c.id, requestId := k.requestId, actor := c.actor,
+                 credit := cr.map (fun p => p.1), holder := cr.map (fun p => p.2),
+                 invokedAt := c.invokedAt, committedAt := c.committedAt,
+                 returnedAt := c.returnedAt, returned := c.returned,
+                 visibleTime := c.visibleTime? }
+        else none
+    | _, _ => none
+
+/-- Visible credited read submit occurrences mapped to the unified coverage key. -/
+@[expose] def readSubmitCoverages (r : ReadHistory) : List SubmitCoverageKey :=
+  (readSubmitOccurrences r).map fun o =>
+    { callId := o.callId, requestId := o.key.requestId, actor := o.actor,
+      credit := some o.credit, holder := some o.holder, invokedAt := o.invokedAt,
+      committedAt := o.committedAt, returnedAt := o.returnedAt,
+      returned := o.returned, visibleTime := o.visibleTime }
+
+/-- Two-sided total read coverage: every successful common submit and every successful read submit
+call is represented exactly once by the visible credited read occurrences. -/
+@[expose] def readSubmitCoverageB (h : ConcreteHistory) (r : ReadHistory) : Bool :=
+  listMultisetEqB (commonSuccessfulSubmitCoverages h) (readSubmitCoverages r) &&
+    listMultisetEqB (readSuccessfulSubmitKeys r) (readSubmitCoverages r)
+
 /-- Read buffer-release events with their times. -/
 @[expose] def readReleaseEvents (r : ReadHistory) : List (RequestKey × Nat) :=
   r.events.filterMap fun e =>
@@ -33892,6 +33956,47 @@ matched submit's call id and credit consumption. -/
     List ConcreteCompletion :=
   (readReleaseEvents r).filterMap fun rel => expectedCommonCompletion h r rel
 
+/-- One completion settlement identity. Call-form and event-form paired evidence share the same
+key/time/result and are counted once; call ID correctness stays on the authority/event checks,
+because `expectedCommonCompletions` uses the matched submit call ID while call-form/paired
+completion evidence carries the completion call ID. -/
+structure CompletionSettlementKey where
+  key : RequestId
+  completedAt : Nat
+  result : CallResult
+deriving DecidableEq, Repr
+
+/-- Call-form completion settlement at the call's visibility time. -/
+@[expose] def concreteCallCompletionSettlement (c : ConcreteCall) :
+    Option CompletionSettlementKey :=
+  match c.op, c.result with
+  | .complete k, .completed k' =>
+      if k = k' then
+        some { key := k, completedAt := c.visibilityTime,
+               result := .completed k }
+      else none
+  | _, _ => none
+
+/-- Common completion settlements: completion events plus call-form settlements not already present
+as an event settlement with the same key, completion time and result. -/
+@[expose] def commonCompletionSettlements (h : ConcreteHistory) :
+    List CompletionSettlementKey :=
+  let events := h.completions.map fun c =>
+    { key := c.key, completedAt := c.completedAt, result := c.result }
+  events ++ (h.calls.filterMap concreteCallCompletionSettlement).filter
+    (fun k => !events.contains k)
+
+/-- Completion settlements expected on the common side from read release evidence. -/
+@[expose] def readCompletionSettlements (h : ConcreteHistory) (r : ReadHistory) :
+    List CompletionSettlementKey :=
+  (expectedCommonCompletions h r).map fun c =>
+    { key := c.key, completedAt := c.completedAt, result := c.result }
+
+/-- Completion settlement coverage: common and expected-read settlement lists have the same
+multiset. -/
+@[expose] def readCompletionCoverageB (h : ConcreteHistory) (r : ReadHistory) : Bool :=
+  listMultisetEqB (commonCompletionSettlements h) (readCompletionSettlements h r)
+
 @[expose] def readCompletionAgreementOK (h : ConcreteHistory) (r : ReadHistory) : Bool :=
   let expected := expectedCommonCompletions h r
   let allReleasesExpected := (readReleaseEvents r).all fun rel =>
@@ -33948,15 +34053,14 @@ equals the read snapshot's buffer credit and holder symbols. -/
   (List.range (readCommonMaxTime h r + 1)).all fun t =>
     readSnapshotCutMatches h r t
 
-/-- Read/common agreement: order-insensitive submit occurrence matching on call id, `RequestId`,
-credit, holder, actor and visible/commit/return times; full `RequestKey` event binding is the
-separate read-side `readFullKeyBindingOK` check; expected common completions at the read release
-events; and pending credit/holder agreement at every cut through the maximum action and
-visibility time plus two. -/
+/-- Read/common agreement: two-sided total read coverage of successful common and read submits
+(`readSubmitCoverageB`), completion settlement coverage (`readCompletionCoverageB`), full
+`RequestKey` event binding as the separate read-side `readFullKeyBindingOK` check, expected common
+completions at the read release events, and pending credit/holder agreement at every cut through
+the maximum action and visibility time plus two. -/
 @[expose] def readCommonAgreementB (h : ConcreteHistory) (r : ReadHistory) : Bool :=
-  let commonKeys := (commonSubmitOccurrences h).map CommonSubmitOccurrence.matchKey
-  let readKeys := (readSubmitOccurrences r).map ReadSubmitOccurrence.matchKey
-  listMultisetEqB commonKeys readKeys &&
+  readSubmitCoverageB h r &&
+    readCompletionCoverageB h r &&
     readFullKeyBindingOK r &&
     readCompletionAgreementOK h r &&
     readCommonCutsOK h r
@@ -34878,6 +34982,16 @@ theorem read_fully_retired_history_no_residual_debt {h : ReadHistory}
         { time := 11, event := .handleClosed readHandle readGen } ] }
 
 @[expose] def readPendingSubmitInvocationHistory : ReadHistory :=
+  { calls :=
+      [ { id := CallId.mk 0, op := .submitRead readKey 4, actor := readActor,
+          invokedAt := 1, committedAt := none, returnedAt := 4, returned := false,
+          result := .submittedRead readKey 4 } ],
+    events := [ readHandleRegistered ] }
+
+/-- A read view whose successful submit call carries no created credit and has no visible time:
+it is an accepted pending invocation, so the read-side coverage check must reject it until a
+visible credited submit represents it. -/
+@[expose] def readHiddenSubmitHistory : ReadHistory :=
   { calls :=
       [ { id := CallId.mk 0, op := .submitRead readKey 4, actor := readActor,
           invokedAt := 1, committedAt := none, returnedAt := 4, returned := false,
@@ -38675,6 +38789,1090 @@ theorem read_joined_credit_renamed_not_refines :
   · rfl
   · exact read_joined_credit_renamed_agreement_false
 
+@[expose] def sharedReadUncreditedCallInvocation : SharedObservation :=
+  { common := historySettlementCallEarlyCommit,
+    read := some readPendingSubmitInvocationHistory,
+    channel := none }
+
+@[expose] def sharedReadUncreditedEventInvocation : SharedObservation :=
+  { common := historySettlementEventEarlyCommit,
+    read := some readPendingSubmitInvocationHistory,
+    channel := none }
+
+@[expose] def sharedReadUncreditedPairedInvocation : SharedObservation :=
+  { common := historySettlementPairedEarlyCommit,
+    read := some readPendingSubmitInvocationHistory,
+    channel := none }
+
+@[expose] def sharedReadUncreditedCallUnrelated : SharedObservation :=
+  { common := historySettlementCallEarlyCommit,
+    read := some readCompletionWinHistory,
+    channel := none }
+
+@[expose] def sharedReadPendingAgainstCredited : SharedObservation :=
+  { common := readJoinedCommonHistory,
+    read := some readPendingSubmitInvocationHistory,
+    channel := none }
+
+@[expose] def sharedReadHiddenSubmit : SharedObservation :=
+  { common := historyGood,
+    read := some readHiddenSubmitHistory,
+    channel := none }
+
+@[expose] def sharedReadJoinedPresentEmpty : SharedObservation :=
+  { sharedReadJoinedGood with read := some {} }
+
+@[expose] def sharedReadJoinedPresentUnrelated : SharedObservation :=
+  { sharedReadJoinedGood with read := some readPendingSubmitInvocationHistory }
+
+theorem read_joined_uncredited_call_agreement_false :
+    readCommonAgreementB historySettlementCallEarlyCommit
+      readPendingSubmitInvocationHistory = false := by
+  decide
+
+theorem read_joined_uncredited_event_agreement_false :
+    readCommonAgreementB historySettlementEventEarlyCommit
+      readPendingSubmitInvocationHistory = false := by
+  decide
+
+theorem read_joined_uncredited_paired_agreement_false :
+    readCommonAgreementB historySettlementPairedEarlyCommit
+      readPendingSubmitInvocationHistory = false := by
+  decide
+
+theorem read_joined_uncredited_unrelated_agreement_false :
+    readCommonAgreementB historySettlementCallEarlyCommit
+      readCompletionWinHistory = false := by
+  decide
+
+theorem read_joined_pending_read_side_agreement_false :
+    readCommonAgreementB readJoinedCommonHistory
+      readPendingSubmitInvocationHistory = false := by
+  decide
+
+theorem read_hidden_read_submit_agreement_false :
+    readCommonAgreementB historyGood readHiddenSubmitHistory = false := by
+  decide
+
+theorem read_joined_present_empty_agreement_false :
+    readCommonAgreementB readJoinedCommonHistory {} = false := by
+  decide
+
+theorem read_joined_present_unrelated_agreement_false :
+    readCommonAgreementB readJoinedCommonHistory
+      readPendingSubmitInvocationHistory = false := by
+  decide
+
+theorem read_hidden_submit_history_accepted :
+    ReadHistoryAccepted readHiddenSubmitHistory := by
+  decide
+
+theorem read_uncredited_call_invocation_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadUncreditedCallInvocation with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadUncreditedCallInvocation) (r := readPendingSubmitInvocationHistory)
+  · rfl
+  · exact read_joined_uncredited_call_agreement_false
+
+theorem read_uncredited_event_invocation_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadUncreditedEventInvocation with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadUncreditedEventInvocation) (r := readPendingSubmitInvocationHistory)
+  · rfl
+  · exact read_joined_uncredited_event_agreement_false
+
+theorem read_uncredited_paired_invocation_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadUncreditedPairedInvocation with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadUncreditedPairedInvocation) (r := readPendingSubmitInvocationHistory)
+  · rfl
+  · exact read_joined_uncredited_paired_agreement_false
+
+theorem read_uncredited_unrelated_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadUncreditedCallUnrelated with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadUncreditedCallUnrelated) (r := readCompletionWinHistory)
+  · rfl
+  · exact read_joined_uncredited_unrelated_agreement_false
+
+theorem read_joined_pending_read_side_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadPendingAgainstCredited with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadPendingAgainstCredited) (r := readPendingSubmitInvocationHistory)
+  · rfl
+  · exact read_joined_pending_read_side_agreement_false
+
+theorem read_hidden_read_submit_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadHiddenSubmit with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadHiddenSubmit) (r := readHiddenSubmitHistory)
+  · rfl
+  · exact read_hidden_read_submit_agreement_false
+
+theorem read_joined_present_empty_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedPresentEmpty with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadJoinedPresentEmpty) (r := {})
+  · rfl
+  · exact read_joined_present_empty_agreement_false
+
+theorem read_joined_present_unrelated_not_refines :
+    ∀ s : DomainIdentity,
+      ¬ ImplementationRefines
+        { admits := fun o => o = { sharedReadJoinedPresentUnrelated with shared := s } } := by
+  apply not_refines_singleton_of_activity_false
+  apply not_activity_read_agreement_false
+    (obs := sharedReadJoinedPresentUnrelated)
+    (r := readPendingSubmitInvocationHistory)
+  · rfl
+  · exact read_joined_present_unrelated_agreement_false
+
+private theorem listCount_append {α : Type} [DecidableEq α] (xs ys : List α) (x : α) :
+    listCount (xs ++ ys) x = listCount xs x + listCount ys x := by
+  unfold listCount
+  rw [List.countP_append]
+
+private theorem listCount_cons_self {α : Type} [DecidableEq α] (xs : List α) (x : α) :
+    listCount (x :: xs) x = listCount xs x + 1 := by
+  unfold listCount
+  rw [List.countP_cons]
+  simp
+
+private theorem listCount_cons_of_ne {α : Type} [DecidableEq α] {x y : α}
+    (xs : List α) (h : y ≠ x) :
+    listCount (y :: xs) x = listCount xs x := by
+  unfold listCount
+  rw [List.countP_cons]
+  have hb : decide (y = x) = false := by simp [h]
+  simp [hb]
+
+private theorem listCount_eq_zero_of_not_mem {α : Type} [DecidableEq α] :
+    ∀ {xs : List α} {x : α}, x ∉ xs → listCount xs x = 0 := by
+  intro xs
+  induction xs with
+  | nil => intro x _; rfl
+  | cons a as ih =>
+      intro x h
+      have hax : a ≠ x := fun h' => h (by simp [h'])
+      have hxas : x ∉ as := fun h' => h (by simp [h'])
+      rw [listCount_cons_of_ne as hax]
+      exact ih hxas
+
+private theorem listCount_pos_of_mem {α : Type} [DecidableEq α] :
+    ∀ {xs : List α} {x : α}, x ∈ xs → 0 < listCount xs x := by
+  intro xs
+  induction xs with
+  | nil => intro x h; cases h
+  | cons a as ih =>
+      intro x h
+      rw [List.mem_cons] at h
+      rcases h with rfl | hx
+      · rw [listCount_cons_self]
+        omega
+      · by_cases hax : a = x
+        · subst hax
+          rw [listCount_cons_self]
+          omega
+        · rw [listCount_cons_of_ne as hax]
+          exact ih hx
+
+private theorem mem_of_listCount_pos {α : Type} [DecidableEq α] :
+    ∀ {xs : List α} {x : α}, 0 < listCount xs x → x ∈ xs := by
+  intro xs x h
+  by_cases hx : x ∈ xs
+  · exact hx
+  · have h0 := listCount_eq_zero_of_not_mem hx
+    omega
+
+private theorem listCount_eq_one_of_nodup_mem {α : Type} [DecidableEq α] :
+    ∀ {xs : List α} {x : α}, xs.Nodup → x ∈ xs → listCount xs x = 1 := by
+  intro xs
+  induction xs with
+  | nil => intro x _ h; cases h
+  | cons a as ih =>
+      intro x hnd hx
+      rw [List.nodup_cons] at hnd
+      rw [List.mem_cons] at hx
+      rcases hx with rfl | hxas
+      · rw [listCount_cons_self]
+        have h0 := listCount_eq_zero_of_not_mem hnd.1
+        rw [h0]
+      · have hne : a ≠ x := fun h' => hnd.1 (h' ▸ hxas)
+        rw [listCount_cons_of_ne as hne]
+        exact ih hnd.2 hxas
+
+private theorem listMultisetEqB_count_eq {α : Type} [DecidableEq α] :
+    ∀ {xs ys : List α}, listMultisetEqB xs ys = true →
+      ∀ x : α, listCount xs x = listCount ys x := by
+  intro xs ys h x
+  unfold listMultisetEqB at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨⟨_, hxs⟩, hys⟩
+  by_cases hx : x ∈ xs
+  · have hall := List.all_eq_true.mp hxs x hx
+    exact of_decide_eq_true hall
+  · have hcx : listCount xs x = 0 := listCount_eq_zero_of_not_mem hx
+    by_cases hy : x ∈ ys
+    · have hall := List.all_eq_true.mp hys x hy
+      have hcyx : listCount ys x = listCount xs x := of_decide_eq_true hall
+      have hpos : 0 < listCount ys x := listCount_pos_of_mem hy
+      rw [hcx] at hcyx
+      omega
+    · rw [hcx, listCount_eq_zero_of_not_mem hy]
+
+
+private theorem nodup_map_of_forall {α β γ : Type} [DecidableEq β]
+    (f : α → β) (g : α → γ) :
+    ∀ {l : List α}, (l.map g).Nodup →
+      (∀ {x y}, x ∈ l → y ∈ l → f x = f y → g x = g y) →
+      (l.map f).Nodup := by
+  intro l
+  induction l with
+  | nil => intro _ _; simp
+  | cons a as ih =>
+      intro hnd hcond
+      rw [List.map_cons, List.nodup_cons] at hnd
+      rw [List.map_cons, List.nodup_cons]
+      refine ⟨?_, ?_⟩
+      · intro hmem
+        rw [List.mem_map] at hmem
+        rcases hmem with ⟨y, hy, hfy⟩
+        have hga : g a = g y :=
+          hcond (x := a) (y := y) (List.mem_cons.mpr (Or.inl rfl))
+            (List.mem_cons.mpr (Or.inr hy)) hfy.symm
+        exact hnd.1 (List.mem_map.mpr ⟨y, hy, hga.symm⟩)
+      · exact ih hnd.2 (fun hx hy hfeq =>
+          hcond (List.mem_cons.mpr (Or.inr hx)) (List.mem_cons.mpr (Or.inr hy)) hfeq)
+
+private theorem nodup_of_map_nodup {α β : Type} (f : α → β) :
+    ∀ {l : List α}, (l.map f).Nodup → l.Nodup := by
+  intro l
+  induction l with
+  | nil => intro _; simp
+  | cons a as ih =>
+      intro hnd
+      rw [List.map_cons, List.nodup_cons] at hnd
+      rw [List.nodup_cons]
+      refine ⟨?_, ih hnd.2⟩
+      intro ha
+      exact hnd.1 (List.mem_map.mpr ⟨a, ha, rfl⟩)
+
+private theorem nodup_map_of_filterMap {α β γ : Type}
+    (f : α → Option β) (i : β → γ) (g : α → γ) :
+    ∀ {l : List α}, (∀ x y, f x = some y → i y = g x) → (l.map g).Nodup →
+      ((l.filterMap f).map i).Nodup := by
+  intro l
+  induction l with
+  | nil => intro _ _; simp
+  | cons a as ih =>
+      intro hkey hnd
+      rw [List.map_cons, List.nodup_cons] at hnd
+      cases hfa : f a with
+      | none =>
+          simp only [List.filterMap_cons, hfa]
+          exact ih hkey hnd.2
+      | some y =>
+          have hiy : i y = g a := hkey a y hfa
+          rw [List.filterMap_cons, hfa, List.map_cons, List.nodup_cons]
+          refine ⟨?_, ih hkey hnd.2⟩
+          intro hmem
+          rw [List.mem_map] at hmem
+          rcases hmem with ⟨z, hz, hzy⟩
+          rw [List.mem_filterMap] at hz
+          rcases hz with ⟨x, hx, hfx⟩
+          have hiz : i z = g x := hkey x z hfx
+          have hga : g a = g x := by rw [← hiy, ← hzy, hiz]
+          exact hnd.1 (List.mem_map.mpr ⟨x, hx, hga.symm⟩)
+
+private theorem memB_true_iff {α : Type} [DecidableEq α] (xs : List α) (x : α) :
+    memB xs x = true ↔ x ∈ xs := by
+  unfold memB
+  rw [List.any_eq_true]
+  constructor
+  · rintro ⟨y, hy, hd⟩
+    have : y = x := of_decide_eq_true hd
+    exact this ▸ hy
+  · intro hx
+    exact ⟨x, hx, by simp⟩
+
+private theorem eq_of_mem_of_length_le_one {α : Type} {l : List α} (hlen : l.length ≤ 1) :
+    ∀ {x y}, x ∈ l → y ∈ l → x = y := by
+  cases l with
+  | nil => intro x y hx; cases hx
+  | cons a as =>
+      cases as with
+      | nil =>
+          intro x y hx hy
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hx hy
+          rw [hx, hy]
+      | cons b bs =>
+          simp at hlen
+
+private theorem readCallStructure_profile {r : ReadHistory}
+    (hstruct : readCallStructureOK r = true) : readCallProfileOK r = true := by
+  unfold readCallStructureOK at hstruct
+  simp only [Bool.and_eq_true] at hstruct
+  rcases hstruct with ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, _⟩, hp⟩
+  exact hp
+
+private theorem readCallProfile_submit_le_one {r : ReadHistory}
+    (hp : readCallProfileOK r = true) :
+    (r.calls.filter isSubmitReadCall).length ≤ 1 := by
+  unfold readCallProfileOK at hp
+  exact (of_decide_eq_true hp).1
+
+private theorem readHistoryAccepted_structure {r : ReadHistory}
+    (rok : readHistoryAcceptedB r = true) : readCallStructureOK r = true := by
+  have h := rok
+  unfold readHistoryAcceptedB at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hs, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  exact hs
+
+private theorem readHistoryAccepted_events {r : ReadHistory}
+    (rok : readHistoryAcceptedB r = true) :
+    readEventsMatchedB r (readSortedActions r) = true := by
+  have h := rok
+  unfold readHistoryAcceptedB at h
+  simp only [Bool.and_eq_true] at h
+  exact h.1.1.1.2
+
+private theorem readSubmitOccurrence_isSubmitRead {c : ReadCall} {o : ReadSubmitOccurrence}
+    (hf : (match c.op, c.result with
+      | .submitRead key bound, .submittedRead key' bound' =>
+          if key = key' ∧ bound = bound' then
+            match c.submitCredit?, c.visibleTime? with
+            | some (credit, holder), some visibleTime =>
+                some { callId := c.id, key := key, credit := credit, holder := holder,
+                       actor := c.actor, invokedAt := c.invokedAt,
+                       committedAt := c.committedAt, returnedAt := c.returnedAt,
+                       returned := c.returned, visibleTime := visibleTime }
+            | _, _ => none
+          else none
+      | _, _ => none) = some o) :
+    isSubmitReadCall c = true := by
+  unfold isSubmitReadCall
+  cases c with
+  | mk cid cop cactor cinv ccomm cret creturned cres ceff ctr cceff cctr cvalid =>
+    cases cop <;> cases cres <;> simp_all
+
+private theorem readSubmitKeys_unique {r : ReadHistory}
+    (hstruct : readCallStructureOK r = true) :
+    ∀ {k1 k2 : RequestKey},
+      k1 ∈ (readSubmitOccurrences r).map (fun o => o.key) →
+      k2 ∈ (readSubmitOccurrences r).map (fun o => o.key) → k1 = k2 := by
+  intro k1 k2 hk1 hk2
+  rw [List.mem_map] at hk1 hk2
+  rcases hk1 with ⟨o1, ho1, rfl⟩
+  rcases hk2 with ⟨o2, ho2, rfl⟩
+  unfold readSubmitOccurrences at ho1 ho2
+  rw [List.mem_filterMap] at ho1 ho2
+  rcases ho1 with ⟨c1, hc1, hf1⟩
+  rcases ho2 with ⟨c2, hc2, hf2⟩
+  have hsub1 := readSubmitOccurrence_isSubmitRead hf1
+  have hsub2 := readSubmitOccurrence_isSubmitRead hf2
+  have hprof := readCallProfile_submit_le_one (readCallStructure_profile hstruct)
+  have hc1f : c1 ∈ r.calls.filter isSubmitReadCall := List.mem_filter.mpr ⟨hc1, hsub1⟩
+  have hc2f : c2 ∈ r.calls.filter isSubmitReadCall := List.mem_filter.mpr ⟨hc2, hsub2⟩
+  have hcEq : c1 = c2 := eq_of_mem_of_length_le_one hprof hc1f hc2f
+  subst hcEq
+  have hoEq : o1 = o2 := Option.some.inj (hf1.symm.trans hf2)
+  rw [hoEq]
+
+
+private theorem listCount_releasePairs (es : List ReadExternalEvent)
+    (k : RequestKey) (t : Nat) :
+    listCount (es.filterMap fun e =>
+      match e.event with
+      | .bufferReleased key => some (key, e.time)
+      | _ => none) (k, t) =
+      listCount es ({ time := t, event := .bufferReleased k } : ReadExternalEvent) := by
+  induction es with
+  | nil => simp [listCount]
+  | cons e rest ih =>
+    cases e with
+    | mk te ev =>
+      by_cases hbuf : ∃ key, ev = SeamEvent.bufferReleased key
+      · rcases hbuf with ⟨key, rfl⟩
+        by_cases hcond : key = k ∧ te = t
+        · rcases hcond with ⟨rfl, rfl⟩
+          simp only [List.filterMap_cons]
+          rw [listCount_cons_self, listCount_cons_self, ih]
+        · have hnePair : ((key, te) : RequestKey × Nat) ≠ (k, t) := by
+            intro h
+            have pf : (key, te).1 = (k, t).1 := congrArg Prod.fst h
+            have ps : (key, te).2 = (k, t).2 := congrArg Prod.snd h
+            exact hcond ⟨pf, ps⟩
+          have hneEv : ({ time := te, event := SeamEvent.bufferReleased key } :
+                ReadExternalEvent) ≠
+              { time := t, event := SeamEvent.bufferReleased k } := by
+            intro h
+            have ht : te = t := congrArg ReadExternalEvent.time h
+            have hev : SeamEvent.bufferReleased key = SeamEvent.bufferReleased k :=
+              congrArg ReadExternalEvent.event h
+            have hk : key = k := by injection hev
+            exact hcond ⟨hk, ht⟩
+          simp only [List.filterMap_cons]
+          rw [listCount_cons_of_ne
+            (rest.filterMap fun e =>
+              match e.event with
+              | SeamEvent.bufferReleased key => some (key, e.time)
+              | _ => none) hnePair]
+          rw [listCount_cons_of_ne rest hneEv, ih]
+      · have hnot : ∀ key, ev ≠ SeamEvent.bufferReleased key :=
+          fun key h => hbuf ⟨key, h⟩
+        have hmap : List.filterMap (fun e : ReadExternalEvent =>
+            match e.event with
+            | SeamEvent.bufferReleased key => some (key, e.time)
+            | _ => none) ({ time := te, event := ev } :: rest) =
+            List.filterMap (fun e : ReadExternalEvent =>
+              match e.event with
+              | SeamEvent.bufferReleased key => some (key, e.time)
+              | _ => none) rest := by
+          simp only [List.filterMap_cons]
+        have hneEv : ({ time := te, event := ev } : ReadExternalEvent) ≠
+            { time := t, event := SeamEvent.bufferReleased k } := by
+          intro h
+          exact hbuf ⟨k, congrArg ReadExternalEvent.event h⟩
+        rw [hmap, listCount_cons_of_ne rest hneEv, ih]
+
+private theorem filter_external_count (es : List ReadExternalEvent) (e : ReadExternalEvent) :
+    ((es.map ReadReplayAction.external).filter
+      (fun a => match a with | .external e' => decide (e' = e) | _ => false)).length =
+    (es.filter fun e' => decide (e' = e)).length := by
+  induction es with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.map_cons, List.filter_cons]
+    by_cases h : a = e
+    · subst h
+      simp [ih]
+    · have hdec : decide (a = e) = false := by simp [h]
+      simp [hdec, ih]
+
+private theorem readCallListActions_filter_false (c : ReadCall) (e : ReadExternalEvent) :
+    (readCallListActions c).filter
+      (fun a => match a with | .external e' => decide (e' = e) | _ => false) = [] := by
+  unfold readCallListActions
+  dsimp only
+  cases hcomm : c.committedAt <;> cases hret : c.returned <;>
+    simp [hcomm, hret]
+
+private theorem readCallActions_filter_false (cs : List ReadCall)
+    (e : ReadExternalEvent) :
+    (cs.flatMap readCallListActions).filter
+      (fun a => match a with | .external e' => decide (e' = e) | _ => false) = [] := by
+  induction cs with
+  | nil => rfl
+  | cons c rest ih =>
+    simp only [List.flatMap_cons, List.filter_append]
+    have hc := readCallListActions_filter_false c e
+    simp [hc, ih]
+
+private theorem countActions_external_readActions (r : ReadHistory)
+    (e : ReadExternalEvent) :
+    countActions (fun a => match a with | .external e' => decide (e' = e) | _ => false)
+      (readActions r) = listCount (readEffectiveEvents r) e := by
+  unfold countActions readActions
+  rw [List.filter_append, readCallActions_filter_false]
+  simp only [List.nil_append]
+  rw [filter_external_count]
+  unfold listCount
+  rw [List.countP_eq_length_filter]
+
+private theorem countActions_eq_of_perm {l1 l2 : List ReadReplayAction}
+    (hp : l1.Perm l2) (p : ReadReplayAction → Bool) :
+    countActions p l1 = countActions p l2 := by
+  unfold countActions
+  exact (hp.filter p).length_eq
+
+private theorem eventMatchedTerminalCall_release (r : ReadHistory) (k : RequestKey) :
+    r.eventMatchedTerminalCall { time := 0, event := .bufferReleased k } = false := by
+  simp [ReadHistory.eventMatchedTerminalCall, ReadExternalEvent.terminalObservation?]
+
+private theorem readEventsMatched_external_count {r : ReadHistory}
+    (hev : readEventsMatchedB r (readSortedActions r) = true)
+    {e : ReadExternalEvent} (hmem : e ∈ r.events)
+    (hfalse : r.eventMatchedTerminalCall e = false) :
+    countActions (fun a => match a with | .external e' => decide (e' = e) | _ => false)
+      (readSortedActions r) = 1 := by
+  unfold readEventsMatchedB at hev
+  have hall := List.all_eq_true.mp hev e hmem
+  unfold readEventMatchedEntryB at hall
+  simp [hfalse] at hall
+  exact hall
+
+private theorem listCount_filter_of_true {α : Type} [DecidableEq α] (p : α → Bool) :
+    ∀ {l : List α} {x : α}, p x = true → listCount (l.filter p) x = listCount l x := by
+  intro l
+  induction l with
+  | nil => intro x _; simp [listCount]
+  | cons a as ih =>
+      intro x hx
+      unfold listCount at *
+      by_cases hax : a = x
+      · subst hax
+        have hppa : p a = true := hx
+        simp [hppa, ih hx]
+      · have hadec : decide (a = x) = false := by simp [hax]
+        rw [List.filter_cons]
+        by_cases hpa : p a = true
+        · simp [hpa, hadec, ih hx]
+        · have hpaf : p a = false := by cases hv : p a <;> simp_all
+          simp [hpaf, hadec, ih hx]
+
+private theorem readReleaseEvents_nodup {r : ReadHistory}
+    (hev : readEventsMatchedB r (readSortedActions r) = true) :
+    (readReleaseEvents r).Nodup := by
+  by_cases hnd : (readReleaseEvents r).Nodup
+  · exact hnd
+  · exfalso
+    obtain ⟨p, hp2⟩ := exists_filter_length_ge_two_of_not_nodup hnd
+    rcases p with ⟨k, t⟩
+    have hcount2 : 2 ≤ listCount (readReleaseEvents r) (k, t) := by
+      unfold listCount
+      rw [List.countP_eq_length_filter]
+      exact hp2
+    let e : ReadExternalEvent := { time := t, event := .bufferReleased k }
+    have hcount2e : 2 ≤ listCount r.events e := by
+      have hrel := listCount_releasePairs r.events k t
+      have heq : listCount r.events e = listCount (readReleaseEvents r) (k, t) := by
+        unfold readReleaseEvents
+        exact hrel.symm
+      rw [heq]
+      exact hcount2
+    have hmem : e ∈ r.events :=
+      mem_of_listCount_pos (by omega : 0 < listCount r.events e)
+    have hevFalse : r.eventMatchedTerminalCall e = false := by
+      unfold e
+      simp [ReadHistory.eventMatchedTerminalCall, ReadExternalEvent.terminalObservation?]
+    have heffCount : listCount (readEffectiveEvents r) e = listCount r.events e := by
+      unfold readEffectiveEvents
+      apply listCount_filter_of_true
+      simp [hevFalse]
+    have hActionsGe :
+        2 ≤ countActions (fun a => match a with | .external e' => decide (e' = e) | _ => false)
+          (readActions r) := by
+      rw [countActions_external_readActions]
+      omega
+    have hSortedGe :
+        2 ≤ countActions (fun a => match a with | .external e' => decide (e' = e) | _ => false)
+          (readSortedActions r) := by
+      unfold readSortedActions
+      rw [countActions_eq_of_perm (sortActions_perm (readActions r))]
+      exact hActionsGe
+    have hSortedOne :
+        countActions (fun a => match a with | .external e' => decide (e' = e) | _ => false)
+          (readSortedActions r) = 1 :=
+      readEventsMatched_external_count hev hmem hevFalse
+    omega
+
+private theorem nodup_map_of_inj_on {α β : Type} [DecidableEq β] (f : α → β) :
+    ∀ {l : List α}, l.Nodup →
+      (∀ {x y}, x ∈ l → y ∈ l → f x = f y → x = y) →
+      (l.map f).Nodup := by
+  intro l
+  induction l with
+  | nil => intro _ _; simp
+  | cons a as ih =>
+      intro hnd hinj
+      rw [List.nodup_cons] at hnd
+      rw [List.map_cons, List.nodup_cons]
+      refine ⟨?_, ih hnd.2 (fun hx hy heq =>
+        hinj (List.mem_cons.mpr (Or.inr hx)) (List.mem_cons.mpr (Or.inr hy)) heq)⟩
+      intro hmem
+      rw [List.mem_map] at hmem
+      rcases hmem with ⟨y, hy, hfy⟩
+      have hay : a = y :=
+        hinj (List.mem_cons.mpr (Or.inl rfl)) (List.mem_cons.mpr (Or.inr hy)) hfy.symm
+      exact hnd.1 (hay ▸ hy)
+
+private theorem filterMap_option_map_eq {α β γ : Type} (f : α → Option β) (g : β → γ) :
+    ∀ (l : List α),
+      l.filterMap (fun x => (f x).map g) = (l.filterMap f).map g := by
+  intro l
+  induction l with
+  | nil => rfl
+  | cons a as ih =>
+      cases h : f a with
+      | none => simp [h, ih]
+      | some b => simp [h, ih]
+
+private theorem expectedCompletion_settlement_shape {h : ConcreteHistory}
+    {r : ReadHistory} {rel : RequestKey × Nat} {c : ConcreteCompletion}
+    (hc : expectedCommonCompletion h r rel = some c) :
+    ({ key := c.key, completedAt := c.completedAt, result := c.result } :
+        CompletionSettlementKey) =
+      { key := rel.1.requestId, completedAt := rel.2,
+        result := .completed rel.1.requestId } := by
+  unfold expectedCommonCompletion at hc
+  cases hfind : findReadSubmitForKey r rel.1 with
+  | none => simp [hfind] at hc
+  | some ro =>
+      cases hfind2 : findCommonSubmitForRead h ro with
+      | none => simp [hfind, hfind2] at hc
+      | some co =>
+          simp [hfind, hfind2] at hc
+          subst hc
+          rfl
+
+private theorem readCompletionCoverage_extract {h : ConcreteHistory} {r : ReadHistory}
+    (hagree : readCommonAgreementB h r = true) :
+    readCompletionCoverageB h r = true ∧ readFullKeyBindingOK r = true ∧
+      readCompletionAgreementOK h r = true ∧ readCommonCutsOK h r = true := by
+  unfold readCommonAgreementB readSubmitCoverageB at hagree
+  simp only [Bool.and_eq_true] at hagree
+  exact ⟨hagree.1.1.1.2, hagree.1.1.2, hagree.1.2, hagree.2⟩
+
+private theorem readFullKeyBinding_releases_mapped {r : ReadHistory}
+    (hfull : readFullKeyBindingOK r = true) :
+    (readReleaseEvents r).all (fun rel =>
+      memB ((readSubmitOccurrences r).map fun o => o.key) rel.1) = true := by
+  unfold readFullKeyBindingOK at hfull
+  simp only [Bool.and_eq_true] at hfull
+  exact hfull.1.2
+
+private theorem readCompletionSettlements_nodup {h : ConcreteHistory} {r : ReadHistory}
+    (hagree : readCommonAgreementB h r = true)
+    (rok : readHistoryAcceptedB r = true) :
+    (readCompletionSettlements h r).Nodup := by
+  have hc := readCompletionCoverage_extract hagree
+  have hfull := hc.2.1
+  have hstruct := readHistoryAccepted_structure rok
+  have hev := readHistoryAccepted_events rok
+  have hlNodup : (readReleaseEvents r).Nodup := readReleaseEvents_nodup hev
+  have hreleases := readFullKeyBinding_releases_mapped hfull
+  let mapF : ConcreteCompletion → CompletionSettlementKey := fun c =>
+    { key := c.key, completedAt := c.completedAt, result := c.result }
+  let f : RequestKey × Nat → Option CompletionSettlementKey := fun rel =>
+    (expectedCommonCompletion h r rel).map mapF
+  let g : RequestKey × Nat → CompletionSettlementKey := fun rel =>
+    { key := rel.1.requestId, completedAt := rel.2,
+      result := .completed rel.1.requestId }
+  have hrelMem : ∀ {rel}, rel ∈ readReleaseEvents r →
+      rel.1 ∈ (readSubmitOccurrences r).map (fun o => o.key) := by
+    intro rel hrel
+    have hall := List.all_eq_true.mp hreleases rel hrel
+    exact (memB_true_iff _ rel.1).mp hall
+  have hgInj : ∀ {x y}, x ∈ readReleaseEvents r → y ∈ readReleaseEvents r →
+      g x = g y → x = y := by
+    intro x y hx hy heq
+    have hkreq : x.1.requestId = y.1.requestId :=
+      congrArg CompletionSettlementKey.key heq
+    have ht : x.2 = y.2 := congrArg CompletionSettlementKey.completedAt heq
+    have hxmem := hrelMem hx
+    have hymem := hrelMem hy
+    have hkeyeq : x.1 = y.1 := readSubmitKeys_unique hstruct hxmem hymem
+    exact Prod.ext hkeyeq ht
+  have hmapNodup : ((readReleaseEvents r).map g).Nodup :=
+    nodup_map_of_inj_on g hlNodup hgInj
+  have hshape : ∀ x y, f x = some y → id y = g x := by
+    intro x y hxy
+    dsimp [f] at hxy
+    cases hc' : expectedCommonCompletion h r x with
+    | none => simp [hc'] at hxy
+    | some c =>
+        simp [hc'] at hxy
+        subst hxy
+        exact expectedCompletion_settlement_shape hc'
+  have hfilterNodup : (((readReleaseEvents r).filterMap f).map id).Nodup :=
+    nodup_map_of_filterMap f id g hshape hmapNodup
+  have hreadSettEq : readCompletionSettlements h r =
+      (readReleaseEvents r).filterMap f := by
+    unfold readCompletionSettlements expectedCommonCompletions
+    change ((readReleaseEvents r).filterMap fun rel =>
+      expectedCommonCompletion h r rel).map mapF =
+      (readReleaseEvents r).filterMap (fun rel => (expectedCommonCompletion h r rel).map mapF)
+    exact (filterMap_option_map_eq (expectedCommonCompletion h r) mapF
+      (readReleaseEvents r)).symm
+  rw [hreadSettEq]
+  simpa using hfilterNodup
+
+private theorem readSubmitOccurrences_callId_nodup (r : ReadHistory)
+    (hids : (r.calls.map ReadCall.id).Nodup) :
+    ((readSubmitOccurrences r).map fun o => o.callId).Nodup := by
+  unfold readSubmitOccurrences
+  apply nodup_map_of_filterMap (g := ReadCall.id)
+  · intro x y hxy
+    cases x with
+    | mk xid xop xactor xinv xcomm xret xreturned xres xeff xtr xceff xctr xvalid =>
+      cases xop with
+      | submitRead key bound =>
+        cases xres with
+        | submittedRead key' bound' =>
+          simp only [ReadCall.submitCredit?, ReadCall.visibleTime?, ReadCall.effectiveTransfers] at hxy
+          repeat' first
+            | split at hxy
+            | cases hxy
+            | rfl
+        | accepted => cases hxy
+        | cancelRequested _ => cases hxy
+        | closingHandle _ _ => cases hxy
+        | closedHandle _ _ => cases hxy
+        | terminalRead _ _ => cases hxy
+        | refused _ => cases hxy
+      | cancelRequest _ => cases hxy
+      | closeHandle _ _ => cases hxy
+      | completeRead _ _ => cases hxy
+      | refuse _ _ => cases hxy
+  · exact hids
+
+private theorem readSubmitCoverages_nodup (r : ReadHistory)
+    (hids : (r.calls.map ReadCall.id).Nodup) :
+    (readSubmitCoverages r).Nodup := by
+  apply nodup_of_map_nodup SubmitCoverageKey.callId
+  have hmap : ((readSubmitCoverages r).map SubmitCoverageKey.callId) =
+      ((readSubmitOccurrences r).map fun o => o.callId) := by
+    simp [readSubmitCoverages, List.map_map, Function.comp_def]
+  rw [hmap]
+  exact readSubmitOccurrences_callId_nodup r hids
+
+private theorem readCommonAgreement_submits {h : ConcreteHistory} {r : ReadHistory}
+    (hagree : readCommonAgreementB h r = true) :
+    listMultisetEqB (commonSuccessfulSubmitCoverages h) (readSubmitCoverages r) = true ∧
+    listMultisetEqB (readSuccessfulSubmitKeys r) (readSubmitCoverages r) = true ∧
+    readFullKeyBindingOK r = true ∧
+    readCompletionAgreementOK h r = true ∧
+    readCommonCutsOK h r = true := by
+  unfold readCommonAgreementB readSubmitCoverageB at hagree
+  simp only [Bool.and_eq_true] at hagree
+  exact ⟨hagree.1.1.1.1.1, hagree.1.1.1.1.2, hagree.1.1.2, hagree.1.2, hagree.2⟩
+
+private theorem readCallStructure_ids_nodup {r : ReadHistory}
+    (hstruct : readCallStructureOK r = true) :
+    (r.calls.map ReadCall.id).Nodup := by
+  unfold readCallStructureOK at hstruct
+  simp only [Bool.and_eq_true] at hstruct
+  rcases hstruct with ⟨⟨⟨⟨⟨⟨hnodup, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  exact (readNodupB_eq_true_iff (l := r.calls.map ReadCall.id)).mp hnodup
+
+
+/-- Paired call-form and event-form completion evidence for one settlement key counts once in the
+common settlement list: event-form evidence contributes the key, and matching call-form evidence
+is filtered out because the event settlement is already present. -/
+theorem common_completion_paired_one_settlement {h : ConcreteHistory}
+    {c : ConcreteCall} {comp : ConcreteCompletion}
+    (hok : concreteCompletionChecks h.calls h.completions = true)
+    (hmemCall : c ∈ h.calls) (hmemComp : comp ∈ h.completions)
+    (hmatch : concreteCallCompletionSettlement c = some
+      { key := comp.key, completedAt := comp.completedAt, result := comp.result }) :
+    listCount (commonCompletionSettlements h)
+      { key := comp.key, completedAt := comp.completedAt, result := comp.result } = 1 := by
+  let events : List CompletionSettlementKey :=
+    h.completions.map fun c' =>
+      { key := c'.key, completedAt := c'.completedAt, result := c'.result }
+  let callSettlements : List CompletionSettlementKey :=
+    h.calls.filterMap concreteCallCompletionSettlement
+  have hok1 := hok
+  unfold concreteCompletionChecks at hok1
+  simp only [Bool.and_eq_true] at hok1
+  have hkeyB : decide ((h.completions.map fun c' => c'.key).Nodup) = true := by
+    exact hok1.1.1.1.1
+  have hkeyNodup : (h.completions.map fun c' => c'.key).Nodup :=
+    of_decide_eq_true hkeyB
+  have heventsNodup : events.Nodup := by
+    apply nodup_map_of_forall (f := fun c' : ConcreteCompletion =>
+      ({ key := c'.key, completedAt := c'.completedAt, result := c'.result } :
+        CompletionSettlementKey))
+      (g := fun c' : ConcreteCompletion => c'.key)
+    · simpa [events] using hkeyNodup
+    · intro x y _ _ heq
+      simp only [CompletionSettlementKey.mk.injEq] at heq
+      exact heq.1
+  let s : CompletionSettlementKey :=
+    { key := comp.key, completedAt := comp.completedAt, result := comp.result }
+  have hsmem : s ∈ events := by
+    dsimp [events]
+    rw [List.mem_map]
+    exact ⟨comp, hmemComp, rfl⟩
+  have hcallMem : s ∈ callSettlements := by
+    dsimp [callSettlements]
+    rw [List.mem_filterMap]
+    exact ⟨c, hmemCall, hmatch⟩
+  have hcountEvents : listCount events s = 1 :=
+    listCount_eq_one_of_nodup_mem heventsNodup hsmem
+  have hcont : events.contains s = true := by
+    rw [List.contains_iff_mem]
+    exact hsmem
+  have hnot : s ∉ callSettlements.filter (fun k => !events.contains k) := by
+    intro hmem
+    rw [List.mem_filter] at hmem
+    have hp : (!events.contains s) = true := hmem.2
+    simp at hp
+    exact hp (List.contains_iff_mem.mp hcont)
+  have hzero : listCount (callSettlements.filter (fun k => !events.contains k)) s = 0 :=
+    listCount_eq_zero_of_not_mem hnot
+  change listCount (events ++ callSettlements.filter (fun k => !events.contains k)) s = 1
+  rw [listCount_append, hcountEvents, hzero]
+
+/-- Every visible credited read submit coverage carries a created credit and holder. -/
+theorem readSubmitCoverages_credit_some {r : ReadHistory} {s : SubmitCoverageKey}
+    (hs : s ∈ readSubmitCoverages r) :
+    ∃ (c : CreditId) (o : OwnerId), s.credit = some c ∧ s.holder = some o := by
+  rw [readSubmitCoverages, List.mem_map] at hs
+  rcases hs with ⟨occ, _, rfl⟩
+  exact ⟨occ.credit, occ.holder, rfl, rfl⟩
+
+/-- A submit coverage with no created credit cannot equal any visible credited read submit
+coverage. -/
+theorem uncredited_submit_not_equal_visible_credited_read {r : ReadHistory}
+    {s t : SubmitCoverageKey} (hcredit : s.credit = none)
+    (ht : t ∈ readSubmitCoverages r) : s ≠ t := by
+  intro hEq
+  rw [hEq] at hcredit
+  rcases readSubmitCoverages_credit_some ht with ⟨c, _, hc, _⟩
+  simp [hcredit] at hc
+
+/-- A successful common submit call with no created credit produces a coverage key with no
+credit, which has zero multiplicity in the visible credited read submit list. -/
+theorem common_uncredited_submit_not_read_covered {h : ConcreteHistory}
+    {r : ReadHistory} {c : ConcreteCall} {k k' : RequestId}
+    (hc : c ∈ h.calls) (hop : c.op = .submit k) (hres : c.result = .submitted k')
+    (hkk : k = k') (hcredit : concreteCallCreditCreated? c = none) :
+    ∃ s ∈ commonSuccessfulSubmitCoverages h, s.credit = none ∧
+      listCount (readSubmitCoverages r) s = 0 := by
+  let s : SubmitCoverageKey :=
+    { callId := c.id, requestId := k, actor := c.actor,
+      credit := (concreteCallCreditCreated? c).map (fun p => p.1),
+      holder := (concreteCallCreditCreated? c).map (fun p => p.2),
+      invokedAt := c.invokedAt, committedAt := c.committedAt,
+      returnedAt := c.returnedAt, returned := c.returned,
+      visibleTime := c.visibleTime? }
+  have hsmem : s ∈ commonSuccessfulSubmitCoverages h := by
+    rw [commonSuccessfulSubmitCoverages, List.mem_filterMap]
+    refine ⟨c, hc, ?_⟩
+    simp [s, hop, hres, hkk]
+  have hcreditS : s.credit = none := by simp [s, hcredit]
+  have hnot : s ∉ readSubmitCoverages r := by
+    intro hmem
+    exact uncredited_submit_not_equal_visible_credited_read hcreditS hmem rfl
+  exact ⟨s, hsmem, hcreditS, listCount_eq_zero_of_not_mem hnot⟩
+
+/-- A successful read-side submit call with no created credit produces a read submit key with no
+credit, which has zero multiplicity in the visible credited read submit list. -/
+theorem read_uncredited_submit_not_read_covered {r : ReadHistory}
+    {c : ReadCall} {k k' : RequestKey} {bound bound' : Nat}
+    (hc : c ∈ r.calls) (hop : c.op = .submitRead k bound)
+    (hres : c.result = .submittedRead k' bound')
+    (hkey : k = k') (hbound : bound = bound')
+    (hcredit : c.submitCredit? = none) :
+    ∃ s ∈ readSuccessfulSubmitKeys r, s.credit = none ∧
+      listCount (readSubmitCoverages r) s = 0 := by
+  let s : SubmitCoverageKey :=
+    { callId := c.id, requestId := k.requestId, actor := c.actor,
+      credit := c.submitCredit?.map (fun p => p.1),
+      holder := c.submitCredit?.map (fun p => p.2),
+      invokedAt := c.invokedAt, committedAt := c.committedAt,
+      returnedAt := c.returnedAt, returned := c.returned,
+      visibleTime := c.visibleTime? }
+  have hsmem : s ∈ readSuccessfulSubmitKeys r := by
+    rw [readSuccessfulSubmitKeys, List.mem_filterMap]
+    refine ⟨c, hc, ?_⟩
+    simp [s, hop, hres, hkey, hbound]
+  have hcreditS : s.credit = none := by simp [s, hcredit]
+  have hnot : s ∉ readSubmitCoverages r := by
+    intro hmem
+    exact uncredited_submit_not_equal_visible_credited_read hcreditS hmem rfl
+  exact ⟨s, hsmem, hcreditS, listCount_eq_zero_of_not_mem hnot⟩
+
+private theorem commonSuccessfulSubmitCoverages_callId_nodup (h : ConcreteHistory)
+    (hnd : (h.calls.map ConcreteCall.id).Nodup) :
+    ((commonSuccessfulSubmitCoverages h).map SubmitCoverageKey.callId).Nodup := by
+  unfold commonSuccessfulSubmitCoverages
+  apply nodup_map_of_filterMap (g := ConcreteCall.id)
+  · intro x y hxy
+    cases x with
+    | mk xid xop xactor xrecip xargs xinv xretAt xres xeff xtr xcomm xceff xctr xreturned xvalid =>
+      cases xop with
+      | submit k =>
+        cases xres with
+        | submitted k' =>
+          dsimp only at hxy
+          split at hxy
+          · simp only [Option.some.injEq] at hxy
+            rw [← hxy]
+          · cases hxy
+        | accepted => cases hxy
+        | refused _ => cases hxy
+        | completed _ => cases hxy
+        | cancelled => cases hxy
+        | closed => cases hxy
+      | complete _ => cases hxy
+      | send _ _ _ => cases hxy
+      | take _ _ _ => cases hxy
+      | wake _ _ => cases hxy
+      | close => cases hxy
+      | effect _ => cases hxy
+  · exact hnd
+
+private theorem commonSuccessfulSubmitCoverages_nodup {h : ConcreteHistory}
+    (hok : concreteHistoryOK h = true) :
+    (commonSuccessfulSubmitCoverages h).Nodup := by
+  have hck : concreteCallIdsOK h.calls = true := by
+    cases hcb : concreteCallIdsOK h.calls with
+    | true => rfl
+    | false => simp [concreteHistoryOK, hcb] at hok
+  have hnd : (h.calls.map ConcreteCall.id).Nodup := by
+    have hck' := hck
+    simp only [concreteCallIdsOK] at hck'
+    exact of_decide_eq_true hck'
+  apply nodup_of_map_nodup SubmitCoverageKey.callId
+  exact commonSuccessfulSubmitCoverages_callId_nodup h hnd
+
+/-- Two-sided total read coverage exact-once: every successful common submit and every successful read submit call is represented once by the visible credited read submit coverages; every common completion settlement and every expected-read completion settlement is represented exactly once in both directions. -/
+theorem read_common_coverage_exact_once {h : ConcreteHistory} {r : ReadHistory}
+    (hagree : readCommonAgreementB h r = true) (hok : concreteHistoryOK h = true)
+    (rok : readHistoryAcceptedB r = true) :
+    (∀ c ∈ h.calls,
+      match c.op, c.result with
+      | .submit k, .submitted k' => k = k' →
+          ∃ s ∈ commonSuccessfulSubmitCoverages h,
+            s.callId = c.id ∧
+              listCount (commonSuccessfulSubmitCoverages h) s = 1 ∧
+              listCount (readSubmitCoverages r) s = 1
+      | _, _ => True) ∧
+    (∀ c ∈ r.calls,
+      match c.op, c.result with
+      | .submitRead k bound, .submittedRead k' bound' => k = k' ∧ bound = bound' →
+          ∃ s ∈ readSuccessfulSubmitKeys r,
+            s.callId = c.id ∧
+              listCount (readSuccessfulSubmitKeys r) s = 1 ∧
+              listCount (readSubmitCoverages r) s = 1
+      | _, _ => True) ∧
+    (∀ k ∈ commonCompletionSettlements h,
+      listCount (commonCompletionSettlements h) k = 1 ∧
+      listCount (readCompletionSettlements h r) k = 1) ∧
+    (∀ k ∈ readCompletionSettlements h r,
+      listCount (readCompletionSettlements h r) k = 1 ∧
+      listCount (commonCompletionSettlements h) k = 1) := by
+  have heq := readCommonAgreement_submits hagree
+  have hfull := readCompletionCoverage_extract hagree
+  have hcompCov := hfull.1
+  have hcompEq : listMultisetEqB (commonCompletionSettlements h)
+      (readCompletionSettlements h r) = true := by
+    unfold readCompletionCoverageB at hcompCov
+    exact hcompCov
+  have hstruct := readHistoryAccepted_structure rok
+  have hids := readCallStructure_ids_nodup hstruct
+  have hcovNodup := readSubmitCoverages_nodup r hids
+  have hsettNodup := readCompletionSettlements_nodup hagree rok
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro c hc
+    cases hcop : c.op with
+    | submit k =>
+      cases hcres : c.result with
+      | submitted k' =>
+        intro hkk
+        let cr := concreteCallCreditCreated? c
+        let s : SubmitCoverageKey :=
+          { callId := c.id, requestId := k, actor := c.actor,
+            credit := cr.map (fun p => p.1), holder := cr.map (fun p => p.2),
+            invokedAt := c.invokedAt, committedAt := c.committedAt,
+            returnedAt := c.returnedAt, returned := c.returned,
+            visibleTime := c.visibleTime? }
+        have hsmem : s ∈ commonSuccessfulSubmitCoverages h := by
+          rw [commonSuccessfulSubmitCoverages, List.mem_filterMap]
+          refine ⟨c, hc, ?_⟩
+          dsimp only
+          rw [hcop, hcres]
+          simp [hkk, s, cr]
+        have hcountEq := listMultisetEqB_count_eq heq.1 s
+        have hcommonNodup := commonSuccessfulSubmitCoverages_nodup hok
+        have hcommonCount := listCount_eq_one_of_nodup_mem hcommonNodup hsmem
+        have hreadCount : listCount (readSubmitCoverages r) s = 1 := by
+          rw [← hcountEq, hcommonCount]
+        exact ⟨s, hsmem, rfl, hcommonCount, hreadCount⟩
+      | accepted => trivial
+      | refused _ => trivial
+      | completed _ => trivial
+      | cancelled => trivial
+      | closed => trivial
+    | complete _ => trivial
+    | send _ _ _ => trivial
+    | take _ _ _ => trivial
+    | wake _ _ => trivial
+    | close => trivial
+    | effect _ => trivial
+  · intro c hc
+    cases hcop : c.op with
+    | submitRead k bound =>
+      cases hcres : c.result with
+      | submittedRead k' bound' =>
+        intro hcond
+        let cr := c.submitCredit?
+        let s : SubmitCoverageKey :=
+          { callId := c.id, requestId := k.requestId, actor := c.actor,
+            credit := cr.map (fun p => p.1), holder := cr.map (fun p => p.2),
+            invokedAt := c.invokedAt, committedAt := c.committedAt,
+            returnedAt := c.returnedAt, returned := c.returned,
+            visibleTime := c.visibleTime? }
+        have hsmem : s ∈ readSuccessfulSubmitKeys r := by
+          rw [readSuccessfulSubmitKeys, List.mem_filterMap]
+          refine ⟨c, hc, ?_⟩
+          dsimp only
+          rw [hcop, hcres]
+          simp [hcond, s, cr]
+        have hcountEq := listMultisetEqB_count_eq heq.2.1 s
+        have hkeysPos : 0 < listCount (readSuccessfulSubmitKeys r) s :=
+          listCount_pos_of_mem hsmem
+        have hreadPos : 0 < listCount (readSubmitCoverages r) s := by
+          rw [← hcountEq]
+          exact hkeysPos
+        have hreadMem := mem_of_listCount_pos hreadPos
+        have hreadCount := listCount_eq_one_of_nodup_mem hcovNodup hreadMem
+        have hkeysCount : listCount (readSuccessfulSubmitKeys r) s = 1 := by
+          rw [hcountEq, hreadCount]
+        exact ⟨s, hsmem, rfl, hkeysCount, hreadCount⟩
+      | accepted => trivial
+      | cancelRequested _ => trivial
+      | closingHandle _ _ => trivial
+      | closedHandle _ _ => trivial
+      | terminalRead _ _ => trivial
+      | refused _ => trivial
+    | cancelRequest _ => trivial
+    | closeHandle _ _ => trivial
+    | completeRead _ _ => trivial
+    | refuse _ _ => trivial
+  · intro k hk
+    have hcountEq := listMultisetEqB_count_eq hcompEq k
+    have hpos : 0 < listCount (commonCompletionSettlements h) k :=
+      listCount_pos_of_mem hk
+    have hreadPos : 0 < listCount (readCompletionSettlements h r) k := by
+      rw [← hcountEq]
+      exact hpos
+    have hreadMem := mem_of_listCount_pos hreadPos
+    have hreadCount := listCount_eq_one_of_nodup_mem hsettNodup hreadMem
+    have hcommonCount : listCount (commonCompletionSettlements h) k = 1 := by
+      rw [hcountEq, hreadCount]
+    exact ⟨hcommonCount, hreadCount⟩
+  · intro k hk
+    have hreadCount := listCount_eq_one_of_nodup_mem hsettNodup hk
+    have hcountEq := listMultisetEqB_count_eq hcompEq k
+    have hcommonCount : listCount (commonCompletionSettlements h) k = 1 := by
+      rw [hcountEq, hreadCount]
+    exact ⟨hreadCount, hcommonCount⟩
+
 @[expose] def readJoinedCommonPermuted : ConcreteHistory :=
   { readJoinedCommonHistory with calls := readJoinedCommonHistory.calls.reverse }
 
@@ -41289,21 +42487,26 @@ theorem channel_pre_send_empty_shared_domains :
       Or.inl ⟨channelInitial, ChannelTrace.nil channelInitial, by decide⟩
     exact ⟨0, rfl, hacc, ⟨channel_pre_send_empty_cut_zero_accepted, hacc⟩⟩
 
-/-- The shared implementation relation is falsifiable in both directions: the joined read and
-channel witnesses refine, a splice mismatch is rejected for every shared identity, and a
-wrong-recipient common history is rejected for every abstract execution. -/
+/-- The shared implementation relation is falsifiable with distinct read-only and channel-only
+positive witnesses: the first has a present read view and no channel view, the second has a
+present channel view and no read view; a splice mismatch is rejected for every shared identity,
+and a wrong-recipient common history is rejected for every abstract execution. -/
 theorem implementation_relation_falsifiable :
     (∃ (impl : Implementation) (obs : SharedObservation),
-      impl.admits obs ∧ ImplementationRefines impl) ∧
+      impl.admits obs ∧ ImplementationRefines impl ∧
+        (∃ r : ReadHistory, obs.read = some r) ∧ obs.channel = none) ∧
     (∃ (impl : Implementation) (obs : SharedObservation),
-      impl.admits obs ∧ ImplementationRefines impl) ∧
+      impl.admits obs ∧ ImplementationRefines impl ∧
+        (∃ ops : List ChannelOp, obs.channel = some ops) ∧ obs.read = none) ∧
     (∃ obsBase : SharedObservation,
       ∀ s : DomainIdentity,
         ¬ ImplementationRefines { admits := fun o => o = { obsBase with shared := s } }) ∧
     (∃ h : ConcreteHistory, ∀ abs : AbstractExecution, ¬ HistoryAccepted h abs) := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · exact ⟨readJoinedImpl, sharedReadJoinedGood, rfl, read_joined_impl_refines⟩
-  · exact ⟨channelJoinedImpl, sharedChannelJoinedGood, rfl, channel_joined_impl_refines⟩
+  · exact ⟨readJoinedImpl, sharedReadJoinedGood, rfl, read_joined_impl_refines,
+      ⟨readJoinedReadHistory, rfl⟩, rfl⟩
+  · exact ⟨channelJoinedImpl, sharedChannelJoinedGood, rfl, channel_joined_impl_refines,
+      ⟨channelSliceClosingDrainOps, rfl⟩, rfl⟩
   · exact ⟨sharedSpliceBad, shared_splice_bad_not_refines⟩
   · exact ⟨historyWrongRecipient, history_rejects_wrong_recipient⟩
 
