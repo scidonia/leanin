@@ -5,7 +5,36 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
 ```json
 {
   "version": 2,
-  "amendments": [],
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "C275 adds §20 to PERFORMANCE; authorize EA1/MD7 doc-pin updates",
+      "changes": [
+        {
+          "item": "C275",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "docs/PERFORMANCE.md",
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results"
+          ],
+          "to": [
+            "docs/PERFORMANCE.md",
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.27",
   "base": "8e75510b78165c89c7d1f1207c4e1de42dc093f8",
   "merge": "merge",
@@ -71,7 +100,11 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "docs/PERFORMANCE.md",
         "bench/run.sh",
         "bench/PROTOCOL.md",
-        "bench/results/"
+        "bench/results",
+        "tests/echo-allocation-contract.md",
+        "tests/echo-allocation-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
       ],
       "overlap": "advisory",
       "order": 3,
