@@ -1,0 +1,41 @@
+# target: compiled bench/echo-client against ceiling peer bench/echo-client --serve (64 connections x 8000 rounds x 1024 bytes)
+# measured on: 3bd69674583395742d9953d97a94a9b7fa814949 (3bd6967); date 2026-12-19 UTC; host guanyin
+# command: perf record -e cpu-clock -F 999 -o /tmp/c275/perf-final/client-ceiling.data -- bench/echo-client 127.0.0.1 19944 64 8000 1024 (server: bench/echo-client --serve 127.0.0.1 19944)
+# harness: bench/results/c275-profile-harness-3bd6967.sh perfclient client-ceiling 19944 64 8000 0 server "bench/echo-client --serve" bench/echo-client /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf /tmp/c275/perf-final
+# ready: 1 client-rc: 0
+# start: 2026-12-19T16:08:12Z end: 2026-12-19T16:08:13Z
+# loadBefore: 14.15 15.54 14.28 loadAfter: 14.15 15.54 14.28
+# event: cpu-clock:u -F 999; Samples: 645  of event 'cpu-clock:u'; Event count (approx.): 645645645
+# client: client|rounds=512000|elapsedUs=386887|rps=1323384.5
+# scope: perf_event_paranoid=2, software cpu-clock user-space self-time symbols only, no callgraph, no kernel; raw perf report below is the full symbol table (perf report --stdio --no-children --percent-limit 0 --sort symbol)
+[ perf record: Woken up 2 times to write data ]
+[ perf record: Captured and wrote 0.033 MB /tmp/c275/perf-final/client-ceiling.data (645 samples) ]
+client|rounds=512000|elapsedUs=386887|rps=1323384.5
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 645  of event 'cpu-clock:u'
+# Event count (approx.): 645645645
+#
+# Overhead  Symbol                                                                                                                                                                                                                            IPC   [IPC Coverage]
+# ........  ................................................................................................................................................................................................................................  ....................
+#
+    82.48%  [.] __syscall_cancel_arch_end                                                                                                                                                                                                     -      -            
+     4.65%  [.] recv                                                                                                                                                                                                                          -      -            
+     3.26%  [.] echo_client::run_connection                                                                                                                                                                                                   -      -            
+     2.95%  [.] __memcmp_evex_movbe                                                                                                                                                                                                           -      -            
+     2.48%  [.] send                                                                                                                                                                                                                          -      -            
+     1.24%  [.] <std::net::tcp::TcpStream as core::io::write::Write>::write_all                                                                                                                                                               -      -            
+     1.09%  [.] <std::net::tcp::TcpStream as alloc::io::read::Read>::read                                                                                                                                                                     -      -            
+     1.09%  [.] <std::net::tcp::TcpStream as core::io::write::Write>::write                                                                                                                                                                   -      -            
+     0.31%  [.] <std::thread::lifecycle::spawn_unchecked<echo_client::run_client::{closure#1}::{closure#0}, core::result::Result<usize, alloc::string::String>>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}  -      -            
+     0.16%  [.] <std::sys::pal::unix::stack_overflow::Handler as core::ops::drop::Drop>::drop                                                                                                                                                 -      -            
+     0.16%  [.] __syscall_cancel_arch_start                                                                                                                                                                                                   -      -            
+     0.16%  [.] cfree@GLIBC_2.2.5                                                                                                                                                                                                             -      -            
+
+
+#
+# (Tip: To only collect call graph on one event use perf record -e cpu/cpu-cycles,callgraph=1/,branches ; perf report --show-ref-call-graph)
+#

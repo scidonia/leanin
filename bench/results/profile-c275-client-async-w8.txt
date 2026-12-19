@@ -1,0 +1,38 @@
+# target: compiled bench/echo-client against defuncEcho async --workers 8 (64 connections x 8000 rounds x 1024 bytes)
+# measured on: 3bd69674583395742d9953d97a94a9b7fa814949 (3bd6967); date 2026-12-19 UTC; host guanyin
+# command: perf record -e cpu-clock -F 999 -o /tmp/c275/perf-final/client-async-w8.data -- bench/echo-client 127.0.0.1 19941 64 8000 1024 (server: .lake/build/bin/defuncEcho 19941 async --workers 8)
+# harness: bench/results/c275-profile-harness-3bd6967.sh perfclient client-async-w8 19941 64 8000 8 async .lake/build/bin/defuncEcho bench/echo-client /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf /tmp/c275/perf-final
+# ready: 1 client-rc: 0
+# start: 2026-12-19T16:05:48Z end: 2026-12-19T16:05:59Z
+# loadBefore: 17.09 15.71 14.07 loadAfter: 17.04 15.77 14.12
+# event: cpu-clock:u -F 999; Samples: 418  of event 'cpu-clock:u'; Event count (approx.): 418418418
+# client: client|rounds=512000|elapsedUs=10621655|rps=48203.4
+# scope: perf_event_paranoid=2, software cpu-clock user-space self-time symbols only, no callgraph, no kernel; raw perf report below is the full symbol table (perf report --stdio --no-children --percent-limit 0 --sort symbol)
+[ perf record: Woken up 2 times to write data ]
+[ perf record: Captured and wrote 0.024 MB /tmp/c275/perf-final/client-async-w8.data (418 samples) ]
+client|rounds=512000|elapsedUs=10621655|rps=48203.4
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 418  of event 'cpu-clock:u'
+# Event count (approx.): 418418418
+#
+# Overhead  Symbol                                                               IPC   [IPC Coverage]
+# ........  ...................................................................  ....................
+#
+    73.21%  [.] __syscall_cancel_arch_end                                        -      -            
+     7.89%  [.] send                                                             -      -            
+     5.50%  [.] <std::net::tcp::TcpStream as core::io::write::Write>::write_all  -      -            
+     4.78%  [.] echo_client::run_connection                                      -      -            
+     4.55%  [.] recv                                                             -      -            
+     2.39%  [.] <std::net::tcp::TcpStream as core::io::write::Write>::write      -      -            
+     0.72%  [.] <std::net::tcp::TcpStream as alloc::io::read::Read>::read        -      -            
+     0.48%  [.] __memcmp_evex_movbe                                              -      -            
+     0.48%  [.] __syscall_cancel_arch_start                                      -      -            
+
+
+#
+# (Tip: To only collect call graph on one event use perf record -e cpu/cpu-cycles,callgraph=1/,branches ; perf report --show-ref-call-graph)
+#

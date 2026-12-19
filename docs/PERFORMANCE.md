@@ -5023,3 +5023,600 @@ each output directory (the workers-1 control on both sides, since each async MEA
 command overwrites `async-<side>.cg` in its `--out` directory); `records.txt` holds the
 parsed records for every shape, including the 8×125 and primary shapes. All scratch files
 remain outside the repository.
+
+## 20. 64-connection and multi-worker saturation profile (measured on 3bd6967)
+
+### 20.1 Provenance, host shape and measured revision
+
+These rows were measured on 2026-12-19 UTC on shared host `guanyin`, kernel `6.18.68`,
+NixOS 27.05 (Axolotl), AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs
+(`0-31`), 124 GiB RAM, no CPU pinning (`Cpus_allowed_list 0-31`), loopback `127.0.0.1`.
+The measured code revision is commit
+`3bd69674583395742d9953d97a94a9b7fa814949` (`3bd6967`, merge of the v0.26.1 patch into
+release/0.27.0; includes the v0.26.1 raw-registry slice A) with only the documentation
+and measurement records under `docs/PERFORMANCE.md` and `bench/results/` uncommitted.
+No runtime source (`LeanIn/`, `c/`), `tests/`, `README.md`, `bench/run.sh`,
+`bench/PROTOCOL.md` or existing `bench/results/` file changed. No cloud worker was
+created, reused or deleted; no separate host was used.
+
+Record metadata
+
+```text
+measuredCommit=3bd69674583395742d9953d97a94a9b7fa814949
+measuredShort=3bd6967
+date=2026-12-19
+host=guanyin (shared)
+kernel=6.18.68
+os=NixOS 27.05 (Axolotl)
+cpu=AMD Ryzen 9 7950X3D 16-Core Processor
+onlineLogicalCpus=0-31 (32)
+ram=124 GiB
+pinning=none (Cpus_allowed_list 0-31)
+network=loopback 127.0.0.1
+cloudWorker=none created, reused or deleted
+measuredCodeRevision=3bd6967 with only docs/PERFORMANCE.md and bench/results/ edits uncommitted
+echoWindow=2026-12-19T15:56:52Z..15:59:44Z
+callgrindWindow=2026-12-19T16:02:15Z..16:03:30Z
+perfWindow=2026-12-19T16:03:51Z..16:08:13Z
+cpuProbeWindow=between the perf and client-ceiling profile measurements (no separate UTC timestamp recorded)
+perf=7.3.9 /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf
+valgrind=3.27.1
+perf_event_paranoid=2
+node=v24.22.3
+tokio=1.54.2
+```
+
+The window breakdown is: echo w1 15:56:52–15:57:26Z, w2 15:57:26–15:58:08Z, w4
+15:58:08–15:58:56Z, w8 15:58:56–15:59:44Z; callgrind main async w1/w2/w4/w8, cps-w1 and
+vm-w1 16:02:15–16:02:52Z, async repeat w1/w2/w4/w8 16:03:07–16:03:30Z; perf server
+profiles async-w1/w2/w4/w8, cps-w1, cps-w8 and vm-w1 16:03:51–16:04:49Z,
+client-async-w8 16:05:48–16:05:59Z, ceiling-server 16:07:47Z and client-ceiling
+16:08:12–16:08:13Z. The CPU-time probe ran between the perf and client-ceiling profile
+measurements; its raw stream is committed as
+[`cpu-c275-3bd6967.txt`](../bench/results/cpu-c275-3bd6967.txt) and its load snapshots
+are listed below.
+
+Build state: before the sweep, `nix develop -c lake build defuncEcho perfBench`
+completed 129 jobs with exit 0, `rustc -O bench/echo-client.rs -o bench/echo-client`
+built the compiled client, and `cargo build --release --manifest-path
+bench/echo-tokio/Cargo.toml` built the Tokio peer (release profile, 2.84 s in the
+external scratch build log); the worktree `.lake/` was retained and warmed across the
+subsequent measurements (no build-directory removal occurred between profiles) and was
+removed afterward; the prebuilt artifacts `bench/echo-client` and
+`bench/echo-tokio/target/` stayed untracked during the measurements and were removed
+afterward.
+The shared host ran other jobs throughout; load averages (1/5/15-minute) were:
+
+| measurement | load 1/5/15-minute |
+| --- | --- |
+| echo w1 (raw `session\|` before/after) | 7.95–15.99 / 9.85–11.58 / 11.39–11.92 |
+| echo w2 | 14.72–20.20 / 11.58–12.94 / 11.92–12.35 |
+| echo w4 | 20.20–27.64 / 12.94–15.97 / 12.35–13.41 |
+| echo w8 | 20.14–26.55 / 15.75–16.00 / 13.40–13.51 |
+| echo sweep (all four) | 7.95–27.64 / 9.85–16.00 / 11.39–13.51 |
+| callgrind (main and repeat) | 11.71–21.00 / 13.91–16.24 / 13.15–14.01 |
+| perf cpu-clock (all profiles) | 14.15–17.09 / 15.18–15.89 / 13.78–14.36 |
+| CPU-time probe | 14.18–14.57 / 15.13–15.23 / 13.85–13.88 |
+
+### 20.2 Exact commands and raw file index
+
+Recorded commands, run from the repository worktree on `3bd6967` (the scratch runner and
+raw scratch outputs live in external scratch outside the repository; the committed
+`bench/results/c275-profile-harness-3bd6967.sh` is the parameterized copy of the runner
+with the same `cg`, `perf` and `perfclient` arguments):
+
+```bash
+export LD_LIBRARY_PATH="$PWD/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# builds (performed before the measurements)
+nix develop -c lake build defuncEcho perfBench
+nix shell nixpkgs#rustc nixpkgs#cargo -c bash -c '
+  rustc -O bench/echo-client.rs -o bench/echo-client
+  cargo build --release --manifest-path bench/echo-tokio/Cargo.toml
+'
+
+# 64-connection paired echo sweep (one invocation per worker count; ROUNDS=9 -> 3 paired cycles per mode)
+nix shell nixpkgs#nodejs_24 nixpkgs#python3 -c bash -c '
+  export LD_LIBRARY_PATH="$PWD/.lake/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  ROUNDS=9 CONNS=64 REQS=2000 PAYLOAD=1024 bash bench/run.sh --client compiled --lean-workers 1 --tokio-workers 1
+  ROUNDS=9 CONNS=64 REQS=2000 PAYLOAD=1024 bash bench/run.sh --client compiled --lean-workers 2 --tokio-workers 2
+  ROUNDS=9 CONNS=64 REQS=2000 PAYLOAD=1024 bash bench/run.sh --client compiled --lean-workers 4 --tokio-workers 4
+  ROUNDS=9 CONNS=64 REQS=2000 PAYLOAD=1024 bash bench/run.sh --client compiled --lean-workers 8 --tokio-workers 8
+'
+
+# callgrind server profiles (main + repeat; 64 conns x 32 rounds x 1024 B = 2048 requests)
+mkdir -p /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w1     19801 64 32 1 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w2     19802 64 32 2 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w4     19804 64 32 4 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w8     19808 64 32 8 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg cps-w1       19811 64 32 1 cps   .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg vm-w1        19812 64 32 1 vm    .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w1-rep 19821 64 32 1 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w2-rep 19822 64 32 2 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w4-rep 19824 64 32 4 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+nix develop -c bash bench/results/c275-profile-harness-3bd6967.sh cg async-w8-rep 19828 64 32 8 async .lake/build/bin/defuncEcho bench/echo-client /tmp/c275-repro-cg
+
+# perf cpu-clock server profiles (999 Hz, user-space self-time, no callgraph; full report per label)
+PERF="$(nix shell nixpkgs#perf -c sh -c 'command -v perf')"
+mkdir -p /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf async-w1 19901 64 8000 1 async .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf async-w2 19902 64 8000 2 async .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf async-w4 19904 64 8000 4 async .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf async-w8 19908 64 8000 8 async .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf cps-w1   19911 64 4000 1 cps   .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf cps-w8   19918 64 4000 8 cps   .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf vm-w1    19912 64 8000 1 vm    .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+
+# perf client and ceiling profiles (server arguments match the recorded runs)
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perfclient client-async-w8 19941 64 8000 8 async .lake/build/bin/defuncEcho bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perf       ceiling-server  19943 64 8000 0 server "bench/echo-client --serve" bench/echo-client "$PERF" /tmp/c275-repro-perf
+nix shell nixpkgs#python3 -c bash bench/results/c275-profile-harness-3bd6967.sh perfclient client-ceiling   19944 64 8000 0 server "bench/echo-client --serve" bench/echo-client "$PERF" /tmp/c275-repro-perf
+
+# CPU-time probe (64 conns x 2000 rounds per connection = 128000 requests x 1024 B)
+nix shell nixpkgs#python3 -c bash -c '
+  python3 bench/results/c275-cpu-probe.py async-w1 19921 64 2000 1024 1 async .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py async-w2 19922 64 2000 1024 2 async .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py async-w4 19924 64 2000 1024 4 async .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py async-w8 19928 64 2000 1024 8 async .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py cps-w1   19931 64 2000 1024 1 cps   .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py cps-w8   19938 64 2000 1024 8 cps   .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py vm-w1    19932 64 2000 1024 1 vm    .lake/build/bin/defuncEcho bench/echo-client
+  python3 bench/results/c275-cpu-probe.py ceiling  19933 64 2000 1024 0 server bench/echo-client bench/echo-client
+'
+```
+
+The recorded scratch runner used the same arguments as
+`bench/results/c275-profile-harness-3bd6967.sh`; the shipped harness writes the same
+`CG|`, `PERF|` and `PERFCLIENT|` records, writes the full perf report to
+`<outdir>/<label>.report.txt`, checks every instrumentation, dump, data-file and
+report step, and fails with `PROFILE-ERROR|label=...|stage=...` context on any
+failure. Measured host versions were perf 7.3.9, valgrind 3.27.1, Node v24.22.3 and
+Tokio 1.54.2; the displayed commands resolve tools through Nix rather than pinning a
+store path. The callgrind annotation and bucket commands were:
+
+Recorded scratch annotation commands (the raw `.cg.1` dumps are external scratch and not
+shipped; the committed bucket parser regenerates the ten bucket files with
+`UNACCOUNTED_IR=0` on every label):
+
+```text
+nix develop -c callgrind_annotate --inclusive=no --auto=no --threshold=100 <outdir>/<label>.cg.1 > <outdir>/<label>.self.txt
+nix develop -c callgrind_annotate --inclusive=yes --tree=both --auto=no --threshold=100 <outdir>/<label>.cg.1 > <outdir>/<label>.tree.txt
+nix shell nixpkgs#python3 -c python3 bench/results/c275-buckets.py cg <outdir>/<label>.self.txt <outdir>/<label>.tree.txt > <outdir>/<label>.buckets.txt
+```
+
+```bash
+nix shell nixpkgs#python3 -c python3 bench/results/c275-buckets.py perf bench/results/profile-c275-async-w1.txt
+```
+
+The perf report command for each label is `perf report --stdio --no-children
+--percent-limit 0 --sort symbol -i <outdir>/<label>.data >
+<outdir>/<label>.report.txt`; the shipped profile files contain that full symbol
+report, and no separate 0.05% summary is used. The committed `c275-buckets.py perf`
+reproduces the shipped profile bucket rows, and its `cg` mode regenerated all ten
+bucket files from the raw `self`/`tree` annotations with `UNACCOUNTED_IR=0` on every
+label.
+
+Raw file index (all under `bench/results/`; links are relative to this document):
+
+| file | contents |
+| --- | --- |
+| [`echo-c275-3bd6967-w1.txt`](../bench/results/echo-c275-3bd6967-w1.txt) | 75 lines: 1 `order\|`, 36 `session\|`, 27 `pair\|`, 11 `summary\|`; commit `3bd6967`; 64 conns × 2000 rounds × 1024 B; workers 1; 3 paired cycles per mode; no blank or error lines; stderr empty, rc=0 |
+| [`echo-c275-3bd6967-w2.txt`](../bench/results/echo-c275-3bd6967-w2.txt) | same at workers 2 (75 lines; commit `3bd6967`; stderr empty, rc=0) |
+| [`echo-c275-3bd6967-w4.txt`](../bench/results/echo-c275-3bd6967-w4.txt) | same at workers 4 (75 lines; commit `3bd6967`; stderr empty, rc=0) |
+| [`echo-c275-3bd6967-w8.txt`](../bench/results/echo-c275-3bd6967-w8.txt) | same at workers 8 (75 lines; commit `3bd6967`; stderr empty, rc=0) |
+| [`cpu-c275-3bd6967.txt`](../bench/results/cpu-c275-3bd6967.txt) | 29 lines: measured commit/full/short, date, host shape, exact probe commands and 64-connection × 2000-round × 1024 B note, followed by the eight raw `CPU\|` rows exactly as captured (async w1/w2/w4/w8, cps w1/w8, vm w1, ceiling) |
+| [`callgrind-c275-3bd6967.txt`](../bench/results/callgrind-c275-3bd6967.txt) | 3761 lines: metadata, commands, load snapshots, bucket classification rules, run records, main+repeat totals, full per-bucket tables with `UNACCOUNTED_IR=0` completeness, top self/by-bucket symbols and caller extracts for async w1/w2/w4/w8, cps-w1, vm-w1 (2048 requests each) |
+| [`profile-c275-async-w1.txt`](../bench/results/profile-c275-async-w1.txt), [`-w2`](../bench/results/profile-c275-async-w2.txt), [`-w4`](../bench/results/profile-c275-async-w4.txt), [`-w8`](../bench/results/profile-c275-async-w8.txt) | server `perf record -e cpu-clock -F 999` summaries for `defuncEcho async --workers 1/2/4/8`, 64×8000×1024 (512000 requests), full symbol report |
+| [`profile-c275-cps-w1.txt`](../bench/results/profile-c275-cps-w1.txt), [`profile-c275-cps-w8.txt`](../bench/results/profile-c275-cps-w8.txt) | server profiles for `defuncEcho cps --workers 1/8`, 64×4000×1024 (256000 requests), full symbol report |
+| [`profile-c275-vm-w1.txt`](../bench/results/profile-c275-vm-w1.txt) | server profile for `defuncEcho vm --workers 1`, 64×8000×1024 (512000 requests), full symbol report |
+| [`profile-c275-client-async-w8.txt`](../bench/results/profile-c275-client-async-w8.txt) | compiled `bench/echo-client` profiled against async workers 8, 64×8000×1024, full symbol report |
+| [`profile-c275-client-ceiling.txt`](../bench/results/profile-c275-client-ceiling.txt), [`profile-c275-ceiling-server.txt`](../bench/results/profile-c275-ceiling-server.txt) | compiled client and Rust ceiling peer (`bench/echo-client --serve`) profiles, 64×8000×1024, full symbol report |
+| [`campaign-c275-3bd6967.md`](../bench/results/campaign-c275-3bd6967.md) | campaign metadata sidecar: provenance, load ranges, setup notes, commands, coverage/file index, observed results summary, decision note, limits |
+| [`c275-profile-harness-3bd6967.sh`](../bench/results/c275-profile-harness-3bd6967.sh) | parameterized `cg`/`perf`/`perfclient` measurement harness |
+| [`c275-cpu-probe.py`](../bench/results/c275-cpu-probe.py) | parameterized server/client CPU-time probe |
+| [`c275-buckets.py`](../bench/results/c275-buckets.py) | combined callgrind (`cg`) and perf (`perf`) bucket classifier |
+
+External scratch outside the repository (not committed) holds the raw callgrind dumps
+and annotations, perf data files, the echo metadata/stderr captures and the scratch
+harness/helper scripts (the CPU probe raw stream is committed as
+[`cpu-c275-3bd6967.txt`](../bench/results/cpu-c275-3bd6967.txt)):
+
+```text
+/tmp/c275/cg-final/<label>.{cg.1,self.txt,tree.txt,buckets.txt,run.txt,server.log}
+/tmp/c275/perf-final/<label>.{data,report.txt,full.txt,run.txt,buckets.txt,server.log,client.log}
+/tmp/c275-repro-cg/<label>.{cg,cg.1,self.txt,tree.txt,buckets.txt,run.txt,server.log}
+/tmp/c275-repro-perf/<label>.{data,report.txt,server.log} (full symbol report in report.txt)
+/tmp/c275-echo-w{1,2,4,8}.{meta,err}
+external scratch helper scripts (not committed; committed copies in bench/results/)
+```
+
+### 20.3 Paired 64-connection echo saturation
+
+Each echo invocation ran 64 connections × 2000 rounds per connection (`rounds=128000`
+per session) × 1024 bytes with the compiled Rust client on loopback `127.0.0.1`, in
+the A/B/C/D order LeanIn (`async`/`cps`/`vm`) / Node / Tokio / ceiling. `ROUNDS=9`
+produced 3 paired cycles per mode (`pairs=3`). LeanIn ran `leanWorkers=N` with
+`leanCarriers=N`; Node ran single-threaded (`nodeWorkers=1`); Tokio ran
+`multi_thread` with `tokioWorkers=N`; the ceiling arm ran the compiled Rust echo
+client as the server (`bench/echo-client --serve`) driven by the same compiled
+client. Table 20.3a gives medians of the 3 paired cycles with the LeanIn 3-cycle
+range; Table 20.3b gives the same-cycle `pair|` ratio ranges (peer rps ÷ LeanIn rps
+from the same invocation; above 1 means the peer is faster). No cross-run ratio is
+used.
+
+**Table 20.3a — paired echo medians (rps; LeanIn median with 3-cycle min–max range).**
+
+| workers | mode | pairs | LeanIn median (range) | Node median | Tokio median | ceiling median |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | async | 3 | 122419.7 (121753.1–135452.5) | 114265.4 | 164403.1 | 1261601.7 |
+| 1 | cps | 3 | 57612.6 (56576.6–58182.2) | 109648.0 | 170046.3 | 1244660.0 |
+| 1 | vm | 3 | 135636.4 (115904.4–140822.1) | 111856.5 | 145007.6 | 1122220.6 |
+| 2 | async | 3 | 76571.8 (76130.5–79858.2) | 114734.1 | 272550.2 | 1287070.1 |
+| 2 | cps | 3 | 34055.7 (32733.9–34539.8) | 112253.9 | 277032.3 | 1317424.9 |
+| 2 | vm | 3 | 73974.6 (67514.3–83170.1) | 112247.8 | 252328.3 | 1140490.4 |
+| 4 | async | 3 | 52325.8 (49642.9–57672.2) | 99073.1 | 333224.0 | 888046.7 |
+| 4 | cps | 3 | 26290.5 (24316.0–26575.3) | 100686.1 | 423534.1 | 1119941.9 |
+| 4 | vm | 3 | 57735.1 (53226.3–70101.7) | 87857.4 | 321991.8 | 1015442.8 |
+| 8 | async | 3 | 50315.3 (48997.2–53056.1) | 114096.5 | 574110.7 | 1326574.6 |
+| 8 | cps | 3 | 23772.1 (22995.3–25322.2) | 120478.9 | 576130.8 | 1408929.0 |
+| 8 | vm | 3 | 50369.0 (48064.1–55484.6) | 117989.9 | 586251.8 | 1407984.7 |
+
+**Table 20.3b — same-cycle `pair|` ratio ranges (peer/LeanIn rps; never a cross-run ratio).**
+
+| workers | mode | Node/LeanIn | Tokio/LeanIn | ceiling/LeanIn | ceiling control reading |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | async | 0.874–0.935 | 1.316–1.343 | 9.597–10.362 | ceiling 9.6–10.4× LeanIn; not client/ceiling-limited |
+| 1 | cps | 1.203–2.092 | 2.226–3.006 | 20.385–22.765 | ceiling 20.4–22.8× LeanIn; not client/ceiling-limited |
+| 1 | vm | 0.747–0.965 | 1.048–1.251 | 7.969–9.411 | ceiling 8.0–9.4× LeanIn; not client/ceiling-limited |
+| 2 | async | 1.437–1.591 | 3.109–3.568 | 14.702–18.937 | ceiling 14.7–18.9× LeanIn |
+| 2 | cps | 3.296–3.373 | 8.021–8.660 | 34.946–38.684 | ceiling 34.9–38.7× LeanIn |
+| 2 | vm | 0.699–1.617 | 2.655–3.589 | 9.236–16.151 | ceiling 9.2–16.2× LeanIn |
+| 4 | async | 1.506–1.996 | 3.554–7.087 | 13.258–19.370 | ceiling 13.3–19.4× LeanIn |
+| 4 | cps | 3.830–4.293 | 15.937–16.678 | 39.372–50.346 | ceiling 39.4–50.3× LeanIn |
+| 4 | vm | 1.522–1.632 | 4.343–6.394 | 15.610–17.588 | ceiling 15.6–17.6× LeanIn |
+| 8 | async | 2.172–2.319 | 7.055–11.410 | 22.835–26.620 | ceiling 22.8–26.6× LeanIn |
+| 8 | cps | 4.727–5.068 | 23.936–24.236 | 56.801–59.268 | ceiling 56.8–59.3× LeanIn |
+| 8 | vm | 2.127–2.420 | 10.799–12.197 | 27.304–28.268 | ceiling 27.3–28.3× LeanIn |
+
+Across the sweep, LeanIn `async` median rps is 122.4k at 1 carrier and 50.3k at 8
+carriers; the same-cycle ceiling control is 0.89–1.41M rps and its ratio to LeanIn
+rises from 9.60–10.36 at w1 to 22.84–26.62 at w8. Node stays roughly 99–120k rps
+across the sweep; Tokio `multi_thread` moves from 164.4k rps at w1 to 574.1k at w8.
+Those numbers are medians of separate worker-count invocations on the shared host and
+same-cycle pair ratios; they are not a speedup claim, and the ceiling row is recorded
+beside every LeanIn row so no LeanIn-vs-Node ratio is read as server capacity without
+the ceiling control. Limits for this table: shared host load 8–27 with other jobs
+active, loopback colocation, Node single-threaded vs LeanIn/Tokio N workers, and the
+ceiling arm is the Rust echo instrument rather than LeanIn.
+
+### 20.4 Server capacity vs client/ceiling separation
+
+**Table 20.4a — process CPU-time probe (64 conns × 2000 rounds per connection =
+128000 requests × 1024 B; raw stream [`cpu-c275-3bd6967.txt`](../bench/results/cpu-c275-3bd6967.txt);
+server CPU from `/proc/<pid>/task/*/stat`, client CPU from `RUSAGE_CHILDREN` delta;
+µs/request divides CPU seconds by 128000).**
+
+| label | mode | workers | wall s | server CPU s | client CPU s | server µs/req | client µs/req | rps | load before → after (1/5/15) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| async-w1 | async | 1 | 1.066 | 0.680 | 0.864 | 5.31 | 6.75 | 120185.0 | 14.57 15.23 13.88 → 14.57 15.23 13.88 |
+| async-w2 | async | 2 | 1.648 | 1.820 | 0.850 | 14.22 | 6.64 | 77739.0 | 14.57 15.23 13.88 → 14.28 15.16 13.86 |
+| async-w4 | async | 4 | 1.868 | 3.020 | 0.830 | 23.59 | 6.48 | 68560.5 | 14.28 15.16 13.86 → 14.28 15.16 13.86 |
+| async-w8 | async | 8 | 2.428 | 5.670 | 0.855 | 44.30 | 6.68 | 52737.0 | 14.28 15.16 13.86 → 14.18 15.13 13.85 |
+| cps-w1 | cps | 1 | 2.321 | 1.910 | 0.904 | 14.92 | 7.06 | 55175.9 | 14.18 15.13 13.85 → 14.18 15.13 13.85 |
+| cps-w8 | cps | 8 | 5.777 | 14.080 | 1.001 | 110.00 | 7.82 | 22160.4 | 14.18 15.13 13.85 → 14.43 15.15 13.88 |
+| vm-w1 | vm | 1 | 1.951 | 1.050 | 1.097 | 8.20 | 8.57 | 65744.7 | 14.43 15.15 13.88 → 14.43 15.15 13.88 |
+| ceiling | server (Rust echo) | 0 | 0.186 | 0.000 (not sampled) | 0.745 | — | 5.82 | 694526.3 | 14.43 15.15 13.88 → 14.43 15.15 13.88 |
+
+Async server CPU per request grows from 5.31 µs at w1 to 44.30 µs at w8 (server CPU
+0.680 s → 5.670 s) while client CPU stays 0.830–0.864 s across all four async worker
+counts. The ceiling row runs at 0.186 s wall (0.745 s client CPU across 64 client
+threads) with `rps=694526.3`; its per-connection Rust threads exit before the
+`/proc` sampling point, so `server_cpu_s=0.000` is not a measured server cost and is
+carried as a limit. The ceiling control in the paired echo (0.89–1.41M rps;
+ceiling/LeanIn 9.60–10.36 at w1, 14.70–18.94 at w2, 13.26–19.37 at w4 and 22.84–26.62
+at w8 for async) sits far above LeanIn at every shape, and the `client-async-w8` and
+`client-ceiling` perf profiles are syscall-bound (locks/syscalls 86.13% and 89.77%,
+`__syscall_cancel_arch_end` 73.21% and 82.48%) with flat client CPU. The 64-connection
+multi-worker degradation is therefore separated to the LeanIn server side at these
+shapes, not the client or ceiling side; the ceiling arm is the Rust echo instrument
+and its server profile (`ceiling-server`: `__syscall_cancel_arch_end` 87.50%,
+locks/syscalls 94.32%) is a control, not a target measurement.
+
+### 20.5 Callgrind deterministic bucket and symbol counts
+
+Method: server-only `valgrind --tool=callgrind --instr-atstart=no --dump-instr=yes
+--callgrind-out-file=<label>.cg .lake/build/bin/defuncEcho <port> <mode> --workers <n>`
+with instrumentation enabled only for the client phase (`callgrind_control -i on`
+before `bench/echo-client 127.0.0.1 <port> 64 32 1024`, 2048 requests, `-i off` and
+`--dump` after). Shapes: async workers 1, 2, 4, 8 main and repeat; cps workers 1; vm
+workers 1. Full per-label outputs (self Ir, share, calls, top symbols, top by bucket
+and caller extracts) are in [`callgrind-c275-3bd6967.txt`](../bench/results/callgrind-c275-3bd6967.txt).
+The parser captures full symbol names including spaces (for example
+`lean::lean_del_core_other(...)`, `_mi_malloc_generic(...)`, `operator new(...)`) and
+strips the file prefix once in both self and tree rows; every label prints
+`SELF_IR`, `UNACCOUNTED_IR` and `COMPLETENESS`, and all ten main/repeat labels have
+`UNACCOUNTED_IR=0` (`COMPLETENESS=ok`) with self sum equal to `TOTAL_IR`. Bucket
+rules are: **heap/refcount/GC** (`lean_dec_ref*`, `lean_mark*`, `lean_alloc*`,
+`lean_free*`, `lean_st_ref*`, `mi_*`, `_mi_*`, `lean::lean_del_core*`, malloc/free
+family and space-containing allocator/refcount symbols);
+**locks/syscalls** (`pthread_mutex*`, `pthread_cond*`, `lll_lock*`, `futex*`, libc
+syscall/read/write/epoll names, `__syscall_cancel_arch*`, names containing `mutex` or
+`np_atomic_`); **scheduler/executor** (LeanIn `Sched`/`Task`/`Async`,
+`Runtime.Driver`/`Runtime.Basic`, `OwnerCell`, `Wake`/`wake`); **loop/libuv/FFI**
+(`uv_*`, `uv__*`, `np_uv_*`, `np_ctx_*`, `LeanIn_Runtime_Io`/`Net`, `netuv`, `np_*`,
+`ctx_*`, `apply_submits`, `push_submit`, `drain_events`, `ensure_loop`,
+`peer_snapshot`, `run_once`); **other** is the residual (`lean_apply*`, memory
+intrinsics, `operator new(...)`, `lean::fix_args(...)`, application symbols).
+
+**Table 20.5a — main and repeat totals (2048 requests per label).**
+
+| label | workers | mode | total Ir main | Ir/request main | repeat total Ir | repeat Ir/request |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| async-w1 | 1 | async | 21910508 | 10698.5 | 21889587 | 10688.3 |
+| async-w2 | 2 | async | 54281242 | 26504.5 | 55375309 | 27038.7 |
+| async-w4 | 4 | async | 58894569 | 28757.1 | 58905905 | 28762.6 |
+| async-w8 | 8 | async | 69350330 | 33862.5 | 69213298 | 33795.6 |
+| cps-w1 | 1 | cps | 212380177 | 103701.3 | — | — |
+| vm-w1 | 1 | vm | 23738156 | 11590.9 | — | — |
+
+**Table 20.5b — main bucket self Ir (share of total, caller-arc calls).**
+
+| shape | heap/refcount/GC | locks/syscalls | scheduler/executor | loop/libuv/FFI | other |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| async-w1 | 6,887,421 (31.43%, 367,761) | 1,945,170 (8.88%, 118,431) | 309,712 (1.41%, 6,150) | 9,060,069 (41.35%, 149,679) | 3,708,136 (16.92%, 108,998) |
+| async-w2 | 22,797,676 (42.00%, 955,445) | 6,169,131 (11.37%, 364,316) | 5,780,964 (10.65%, 96,760) | 12,864,931 (23.70%, 247,180) | 6,668,540 (12.29%, 178,791) |
+| async-w4 | 23,019,385 (39.09%, 966,511) | 7,550,426 (12.82%, 453,022) | 5,934,347 (10.08%, 98,778) | 15,575,514 (26.45%, 315,603) | 6,814,897 (11.57%, 198,356) |
+| async-w8 | 23,745,678 (34.24%, 1,006,399) | 10,558,744 (15.23%, 641,860) | 6,420,167 (9.26%, 105,717) | 21,489,725 (30.99%, 459,279) | 7,136,016 (10.29%, 238,332) |
+| cps-w1 | 113,797,484 (53.58%, 3,662,262) | 11,186,839 (5.27%, 666,054) | 34,686,762 (16.33%, 569,551) | 21,406,008 (10.08%, 356,342) | 31,303,084 (14.74%, 588,016) |
+| vm-w1 | 7,405,378 (31.20%, 409,324) | 1,945,130 (8.19%, 118,428) | 309,712 (1.30%, 6,150) | 9,070,344 (38.21%, 151,659) | 5,007,592 (21.10%, 142,680) |
+
+**Table 20.5c — repeat bucket shares for async w1/w2/w4/w8.**
+
+| shape | repeat total Ir | Ir/req | heap/refcount/GC | locks/syscalls | scheduler/executor | loop/libuv/FFI | other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| async-w1-rep | 21889587 | 10688.3 | 31.43% (6,879,701) | 8.87% (1,942,581) | 1.41% (308,224) | 41.35% (9,052,265) | 16.93% (3,706,816) |
+| async-w2-rep | 55375309 | 27038.7 | 42.21% (23,374,056) | 11.27% (6,240,141) | 10.81% (5,986,993) | 23.55% (13,039,745) | 12.16% (6,734,374) |
+| async-w4-rep | 58905905 | 28762.6 | 39.07% (23,013,180) | 12.81% (7,548,764) | 10.13% (5,965,944) | 26.42% (15,564,299) | 11.57% (6,813,718) |
+| async-w8-rep | 69213298 | 33795.6 | 34.26% (23,711,469) | 15.24% (10,548,200) | 9.24% (6,395,480) | 30.96% (21,427,904) | 10.30% (7,130,245) |
+
+Async per-request instructions rise from 10,698.5 at w1 to 33,862.5 at w8 (repeat
+10,688.3 to 33,795.6), with scheduler/executor share 1.41% → 9.26%, locks/syscalls
+8.88% → 15.23%, heap/refcount/GC 31.43% → 34.24% and loop/libuv/FFI 41.35% → 30.99%
+(absolute self Ir 9.06M → 21.49M, repeat 9.05M → 21.43M). cps-w1 is dominated by
+heap/refcount/GC (53.58%) and scheduler/executor (16.33%); vm-w1 stays close to
+async-w1 (11,590.9 Ir/req, heap 31.20%, locks 8.19%, loop 38.21%).
+The space-containing heap/refcount/GC symbols now captured are led by
+`lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)` (802,175 self
+Ir / 3.66% / 14,243 calls at async-w1; 1,813,445 / 3.34% / 30,743 at w2; 1,820,814 /
+3.09% / 30,895 at w4; 1,853,923 / 2.67% / 31,585 at w8; 4,431,680 / 2.09% / 87,341 at
+cps-w1; 714,495 / 3.01% / 12,259 at vm-w1) and
+`_mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)`
+(190,689 / 0.87% at async-w1 rising to 417,126 / 0.60% at w8), while
+`lean::fix_args(...)` adds 443,072–449,152 self Ir in `other`. These rows account for
+the difference from a parser that drops symbols containing spaces; the self sum now
+equals `TOTAL_IR` on every label (`UNACCOUNTED_IR=0`).
+
+**Table 20.5d — key symbol self Ir (calls), main runs.**
+
+| symbol | async-w1 | async-w2 | async-w4 | async-w8 | cps-w1 | vm-w1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lean_dec_ref_cold` | 754,860 (34,549) | 5,382,632 (251,150) | 5,417,142 (254,432) | 5,569,432 (266,150) | 35,551,473 (1,287,056) | 727,724 (34,613) |
+| `lean_mark_mt` | 265,783 (903) | 5,296,412 (9,563) | 5,309,550 (9,628) | 5,409,975 (10,100) | 36,040,745 (58,260) | 265,783 (903) |
+| `mi_free` | 1,676,886 (83,637) | 3,906,513 (195,325) | 3,931,271 (196,590) | 4,032,668 (201,930) | 14,897,164 (744,828) | 1,897,686 (94,261) |
+| `lean_alloc_small_object_core` | 948,629 (55,741) | 2,396,360 (140,460) | 2,416,991 (141,455) | 2,489,824 (145,900) | 10,326,117 (606,293) | 1,056,681 (62,077) |
+| `lean::lean_del_core_other(lean_object*, unsigned char, lean_object*)` | 802,175 (14,243) | 1,813,445 (30,743) | 1,820,814 (30,895) | 1,853,923 (31,585) | 4,431,680 (87,341) | 714,495 (12,259) |
+| `_mi_malloc_generic(mi_theap_s*, unsigned long, unsigned long, mi_page_s**)` | 190,689 (2,882) | 361,346 (5,403) | 432,662 (6,435) | 417,126 (6,209) | 661,545 (9,754) | 204,795 (3,086) |
+| `pthread_mutex_lock@@GLIBC_2.2.5` | 650,825 (18,595) | 1,827,433 (52,211) | 2,422,321 (69,203) | 3,678,358 (105,086) | 2,808,750 (80,250) | 650,825 (18,595) |
+| `__pthread_mutex_unlock_usercnt` | 446,280 (18,595) | 1,256,508 (52,341) | 1,672,062 (69,610) | 2,548,520 (106,052) | 1,926,000 (80,250) | 446,280 (18,595) |
+| `uv_mutex_lock` / `uv_mutex_unlock` (each) | 121,009 (17,287) | 240,254 (34,322) | 358,743 (51,249) | 606,186 (86,598) | 121,933 (17,419) | 121,009 (17,287) |
+| `np_ctx_raw_take_t` | 457,600 (4,160) | 478,400 (4,160) | 478,400 (4,160) | 478,400 (4,160) | — | 457,600 (4,160) |
+| `np_ctx_raw_register_t` | 416,000 (4,160) | 445,120 (4,160) | 445,120 (4,160) | 445,120 (4,160) | — | 416,000 (4,160) |
+| `ctx_acquire.part.0.constprop.0` | — | 1,115,802 (23,319) | 2,166,715 (31,792) | 4,615,433 (49,358) | — | — |
+| `ctx_owner_check` | — | 387,924 (6,483) | 1,032,300 (14,961) | 2,377,320 (32,658) | — | — |
+| `ctx_release.part.0` | — | 398,718 (23,454) | 542,742 (31,926) | 841,347 (49,491) | — | — |
+| `np_uv_ctx_wheel_wake` | — | 722,304 (12,672) | 1,296,768 (21,120) | 2,486,457 (38,646) | — | — |
+| `lean_st_ref_get` | 111,088 (6,939) | 373,322 (23,080) | 382,687 (23,830) | 412,069 (26,004) | 1,292,619 (81,216) | 111,088 (6,939) |
+| `lean_st_ref_swap` | 12,096 (576) | 190,264 (9,064) | 192,534 (9,182) | 204,714 (9,802) | 946,407 (45,067) | 12,096 (576) |
+| `popInject` lam | 13,248 (64) | 887,616 (4,288) | 889,674 (4,302) | 891,291 (4,313) | — | 13,248 (64) |
+| `tryPushInjectRaw` lam | 11,648 (64) | 788,532 (4,288) | 788,992 (4,288) | 788,992 (4,288) | — | 11,648 (64) |
+| `stealInto` | — | 267,000 (4,450) | 269,940 (4,499) | 282,480 (4,708) | — | — |
+| `carrierShift` repeat loop | — | 833,714 (0*) | 841,865 (0*) | 884,839 (0*) | — | — |
+| `LeanIn_Sched_Executor.removeStopHook` | — | — | — | — | 8,288,828 (42,215) | — |
+
+\* The `carrierShift` repeat-loop symbol has nonzero self Ir and `calls=0` in the
+extracted caller-arc table because its loop body has no distinct incoming caller arc
+in the annotation; its self Ir is included in the scheduler/executor bucket. In the
+caller-arc table below, `—` means the arc is absent from that shape's recorded top-15
+caller extract (the full caller lists, including arcs beyond the top 15, are in
+[`callgrind-c275-3bd6967.txt`](../bench/results/callgrind-c275-3bd6967.txt)).
+
+**Caller arcs and allocation-site attribution (main runs).** The multi-carrier shapes
+add per-item executor and Deque allocation/free work that is absent or tiny at one
+carrier:
+
+| target <- caller arc | async-w1 | async-w2 | async-w4 | async-w8 | cps-w1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lean_dec_ref_cold` <- `popInject` (w1 redArg; w2+ lam) | 469 | 17,152 | 17,180 | 17,202 | — |
+| `lean_dec_ref_cold` <- `tryPushInjectRaw` lam boxed | — | 17,152 | 17,152 | 17,152 | — |
+| `lean_dec_ref_cold` <- `tryPushInjectRaw` lam | — | 12,864 | 12,864 | 12,864 | — |
+| `lean_dec_ref_cold` <- `Conn_deliverOn` | 4,160 | 12,480 | 12,480 | 12,480 | — |
+| `lean_dec_ref_cold` <- `Conn_specImpl` lam boxed | — | 10,560 | 10,560 | 10,560 | — |
+| `lean_dec_ref_cold` <- `stealInto` | — | 8,900 | 8,998 | 9,416 | — |
+| `lean_alloc_small_object_core` <- `recvRawTicket` | — | 14,784 | 14,784 | 14,784 | — |
+| `lean_alloc_small_object_core` <- `freshTicket` | 12,672 | 12,672 | 12,672 | 12,672 | 12,864 |
+| `lean_alloc_small_object_core` <- `Deque.pop` | — | 12,663 | 12,651 | 12,569 | — |
+| `lean_alloc_small_object_core` <- `attemptPinned` | 398 | 8,900 | 8,998 | 9,479 | 13,202 |
+| `lean_alloc_small_object_core` <- `popInject` lam | — | 8,576 | 8,590 | 8,601 | — |
+| `lean_alloc_small_object_core` <- `Deque.push` | — | 8,576 | 8,576 | 8,576 | — |
+| `lean_alloc_small_object_core` <- `np_route_cell_acquire` | 4,288 | 8,448 | 8,448 | 8,448 | 8,576 |
+| `lean_alloc_object` <- `recvRawTicket` | 2,112 | 10,560 | 10,560 | 10,560 | — |
+| `lean_alloc_object` <- `stealInto` | — | 4,450 | 4,499 | 4,708 | — |
+| `lean_alloc_object` <- `popInject` | — | 4,288 | 4,302 | 4,313 | — |
+| `lean_alloc_object` <- `tryPushInjectRaw` | — | 4,288 | 4,288 | 4,288 | — |
+| `lean_alloc_object` <- `Task.Item_ofAction` | — | 4,160 | 4,160 | 4,160 | — |
+| `lean_mark_mt` <- `lean_st_ref_swap` | 576 | 9,044 | 9,110 | 9,520 | 45,067 |
+| `mi_free` <- `lean::lean_del_core_other(...)` | 14,243 | 30,743 | 30,895 | 31,585 | 87,341 |
+| `pthread_mutex_lock` <- `uv_mutex_lock` | 17,287 | 34,322 | 51,249 | 86,598 | 17,419 |
+| `pthread_mutex_lock` <- `std::__1::mutex::lock()` | 1,308 | 17,889 | 17,954 | 18,488 | 62,831 |
+| `np_ctx_raw_take_t` <- `readDone` / `rawResume` | 2,112 / 2,048 | 2,112 / 2,048 | 2,112 / 2,048 | 2,112 / 2,048 | — |
+| `np_ctx_raw_register_t` <- `tryRegisterRawCtx` | 4,160 | 4,160 | 4,160 | 4,160 | — |
+| `read` <- `pthread_mutex_unlock` | 18,595 | 52,211 | 69,203 | 105,086 | 80,250 |
+| `read` <- `ctx_owner_check` | — | 8,600 | 25,558 | 60,954 | — |
+| `write` <- `uv__stream_io` / `uv__write` (w1, cps); `uv_try_write2` (w2–w8) | 4,096 / 4,096 | 4,096 | 4,096 | 4,096 | 4,224 / 4,096 |
+
+The raw take/register chain is constant at 4,160 calls each from w1 through w8. At
+w8 the new executor/context costs (`ctx_acquire` 4,615,433 self Ir / 49,358 calls,
+`ctx_owner_check` 2,377,320 / 32,658, `ctx_release` 841,347 / 49,491,
+`np_uv_ctx_wheel_wake` 2,486,457 / 38,646, `popInject` lam 891,291 / 4,313,
+`tryPushInjectRaw` lam 788,992 / 4,288, `stealInto` 282,480 / 4,708) and the
+`popInject`/`tryPushInjectRaw`/`stealInto`/`Deque` allocation and `lean_dec_ref_cold`
+caller arcs appear; `mi_free` receives 14,243 caller arcs from
+`lean::lean_del_core_other(...)` at w1, 30,743 at w2, 30,895 at w4, 31,585 at w8 and
+87,341 at cps-w1, and `lean_mark_mt` is called from `lean_st_ref_swap` 9,520 times at
+w8 (576 at w1). cps-w1's `removeStopHook` has 173,084 `lean_dec_ref_cold` caller arcs and
+46,439 `lean_alloc_small_object_core` caller arcs, and `l_List_reverseAux___redArg`
+has 184,107 `lean_dec_ref_cold` and 184,107 `lean_alloc_small_object_core` caller
+arcs; its main stop/cancel symbols total about 6.6% of self Ir (removeStopHook alone
+3.90%). Async stop/cancel symbols are each below 0.1% of total self Ir (combined
+0.13–0.32% across w1–w8).
+
+### 20.6 Perf cpu-clock profiles
+
+Software `cpu-clock` at 999 Hz with `perf_event_paranoid=2`, user-space self-time
+symbols only, no callgraph and no kernel stacks (`perf record -e cpu-clock -F 999`;
+perf 7.3.9). Server profiles use 64 connections × 8000 rounds per connection
+(512000 requests) × 1024 bytes for async w1/w2/w4/w8 and vm w1; cps w1/w8 use 64 ×
+4000 rounds per connection (256000 requests). Client and ceiling profiles use 64 ×
+8000 rounds per connection. Each profile file carries the measured commit, exact
+command, load before/after, client record, event/sample header and the full symbol
+report (`perf report --stdio --no-children --percent-limit 0 --sort symbol`).
+`perf-record-rc=130` on server profiles is the SIGINT stop after the client completed
+(`client-rc=0`). The table below gives the bucket shares of the listed symbol rows
+(each profile's `buckets` extract; the listed total is 99.66–100.14% of the sampled
+event count).
+
+**Table 20.6a — profile summary and bucket shares (self-time %).**
+
+| target (file) | samples | client rps | heap/refcount/GC | locks/syscalls | scheduler/executor | loop/libuv/FFI | other | load before → after (1/5/15) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| async w1 ([`profile-c275-async-w1.txt`](../bench/results/profile-c275-async-w1.txt)) | 757 | 124940.5 | 25.77% | 31.16% | 1.04% | 30.38% | 11.59% | 16.03 15.59 13.85 → 15.54 15.50 13.83 |
+| async w2 ([`-w2`](../bench/results/profile-c275-async-w2.txt)) | 4828 | 78314.5 | 39.48% | 22.64% | 8.93% | 17.77% | 11.01% | 15.54 15.50 13.83 → 15.26 15.44 13.82 |
+| async w4 ([`-w4`](../bench/results/profile-c275-async-w4.txt)) | 8803 | 65074.3 | 34.36% | 25.91% | 13.23% | 18.06% | 8.38% | 15.16 15.42 13.82 → 14.98 15.38 13.82 |
+| async w8 ([`-w8`](../bench/results/profile-c275-async-w8.txt)) | 15747 | 51737.2 | 31.27% | 27.77% | 16.27% | 17.31% | 7.47% | 14.98 15.38 13.82 → 14.17 15.18 13.78 |
+| cps w1 ([`profile-c275-cps-w1.txt`](../bench/results/profile-c275-cps-w1.txt)) | 2905 | 52996.8 | 49.56% | 11.77% | 13.66% | 10.69% | 13.98% | 14.17 15.18 13.78 → 14.80 15.29 13.82 |
+| cps w8 ([`profile-c275-cps-w8.txt`](../bench/results/profile-c275-cps-w8.txt)) | 23597 | 20804.8 | 40.87% | 12.03% | 17.14% | 11.68% | 18.12% | 14.80 15.29 13.82 → 15.35 15.41 13.88 |
+| vm w1 ([`profile-c275-vm-w1.txt`](../bench/results/profile-c275-vm-w1.txt)) | 848 | 123831.0 | 24.07% | 33.04% | 0.24% | 29.51% | 13.28% | 15.35 15.41 13.88 → 15.32 15.40 13.89 |
+| client async-w8 ([`profile-c275-client-async-w8.txt`](../bench/results/profile-c275-client-async-w8.txt)) | 418 | 48203.4 | 0.00% | 86.13% | 0.00% | 0.00% | 13.87% | 17.09 15.71 14.07 → 17.04 15.77 14.12 |
+| client-ceiling ([`profile-c275-client-ceiling.txt`](../bench/results/profile-c275-client-ceiling.txt)) | 645 | 1323384.5 | 0.00% | 89.77% | 0.00% | 0.00% | 10.26% | 14.15 15.54 14.28 → 14.15 15.54 14.28 |
+| ceiling-server ([`profile-c275-ceiling-server.txt`](../bench/results/profile-c275-ceiling-server.txt)) | 616 | 1415587.1 | 0.00% | 94.32% | 0.00% | 0.00% | 5.69% | 15.46 15.89 14.36 → 15.46 15.89 14.36 |
+
+**Table 20.6b — top self-time symbols per profile (as printed in the profile files).**
+
+| profile | top self-time symbols |
+| --- | --- |
+| async w1 | `__syscall_cancel_arch_end` 23.12%; `mi_free` 3.83%; `apply_submits` 3.70%; `__memmove_avx512_unaligned_erms` 3.57%; `lean_alloc_small_object_core` 3.43%; `mi_malloc` 3.17%; `lean_free_object` 2.91%; `np_uv_ctx_writev_t` 2.91%; `pthread_mutex_lock` 2.51% |
+| async w2 | `lean_dec_ref_cold` 7.39%; `pthread_mutex_lock` 5.34%; `mi_free` 5.03%; `lean_st_ref_get` 4.54%; `__syscall_cancel_arch_end` 4.41%; `mi_free_block_mt` 4.33%; `mi_page_thread_collect_to_local` 3.89%; `ctx_release.part.0` 3.58%; `lean_mark_mt` 3.48% |
+| async w4 | `lean_dec_ref_cold` 7.40%; `__GI___lll_lock_wake` 5.36%; `lean_st_ref_get` 4.50%; `mi_free` 4.42%; `pthread_mutex_lock` 4.13%; `lean_alloc_small_object_core` 3.25%; `__syscall_cancel_arch_end` 2.77%; `carrierShift` repeat loop 2.77%; `mi_free_block_mt` 2.74% |
+| async w8 | `lean_dec_ref_cold` 7.06%; `__GI___lll_lock_wake` 5.51%; `lean_st_ref_get` 4.55%; `pthread_mutex_lock` 4.25%; `mi_free` 3.85%; `carrierShift` repeat loop 3.65%; `popInject` 3.18%; `lean_alloc_small_object_core` 2.94%; `mi_free_block_mt` 2.81% |
+| cps w1 | `lean_dec_ref_cold` 18.83%; `lean_mark_mt` 9.09%; `l_List_reverseAux___redArg` 7.13%; `lean_alloc_small_object_core` 6.09%; `mi_free` 6.09%; `syscall` 4.10%; `__syscall_cancel_arch_end` 3.58%; `LeanIn_Sched_Executor.removeStopHook` 3.51% |
+| cps w8 | `lean_dec_ref_cold` 12.25%; `l_List_reverseAux___redArg` 11.06%; `lean_alloc_small_object_core` 5.41%; `lean_mark_mt` 5.24%; `mi_free` 3.61%; `mi_page_thread_collect_to_local` 3.08%; `lean_st_ref_get` 2.81%; `LeanIn_Task.Ctx.rebind` 1.97%; `syscall` 1.92% |
+| vm w1 | `__syscall_cancel_arch_end` 24.88%; `apply_submits` 3.54%; `lean_alloc_small_object_core` 3.54%; `__memmove_avx512_unaligned_erms` 3.42%; `mi_free` 3.18%; `lean_free_object` 3.07%; `lean_apply_1` 2.83%; `mi_malloc` 2.83%; `push_submit` 2.71% |
+| client async-w8 | `__syscall_cancel_arch_end` 73.21%; `send` 7.89%; `TcpStream::write_all` 5.50%; `echo_client::run_connection` 4.78%; `recv` 4.55%; `TcpStream::write` 2.39% |
+| client-ceiling | `__syscall_cancel_arch_end` 82.48%; `recv` 4.65%; `echo_client::run_connection` 3.26%; `__memcmp_evex_movbe` 2.95%; `send` 2.48%; `TcpStream::write_all` 1.24% |
+| ceiling-server | `__syscall_cancel_arch_end` 87.50%; `recv` 3.90%; `send` 2.76%; `TcpStream::read` 1.79%; `TcpStream::write_all` 1.79%; `echo_client::echo_connection` 1.14% |
+
+The space-containing heap/refcount/GC symbols appear in the perf profiles as well:
+`async w1` lists `_mi_malloc_generic(...)` 1.85%, `lean::fix_args(...)` 0.66% and
+`lean::lean_del_core_other(...)` 0.53%; `async w8` lists
+`lean::lean_del_core_other(...)` 1.47% and `_mi_malloc_generic(...)` 0.37%; `cps w1`
+lists `lean::lean_del_core_other(...)` 1.45% and `_mi_malloc_generic(...)` 0.52%.
+The perf self-time shares are not paired ratios. Async profiles show heap/refcount/GC
+rising from 25.77% at w1 to 39.48% at w2, 34.36% at w4 and 31.27% at w8, scheduler/executor
+rising from 1.04% to 16.27%, and locks/syscalls moving from 31.16% at w1 (dominated
+by `__syscall_cancel_arch_end` 23.12%) to 27.77% at w8 with `__GI___lll_lock_wake`
+5.51% and `pthread_mutex_lock` 4.25% plus `lean_dec_ref_cold` 7.06% and `ctx_*`/loop
+symbols; cps profiles are heap/refcount/GC-dominated (49.56% at w1, 40.87% at w8) with
+scheduler/executor 13.66% at w1 and 17.14% at w8. The client and ceiling profiles are
+syscall-bound (locks/syscalls 86.13–94.32%) and include no LeanIn target symbols;
+`ceiling-server` is the Rust echo instrument used as the ceiling control, not LeanIn.
+
+### 20.7 Decision note
+
+Choose **another bounded optimization** before #261 slice B or #188: target the
+multi-carrier shared-executor dispatch/wake path — `Executor.popInject` /
+`tryPushInjectRaw` / `stealInto` per-item ST-ref/mark_mt and allocation/Deque churn,
+and cross-carrier loop-context handoff (`ctx_acquire` / `ctx_owner_check` /
+`np_uv_ctx_wheel_wake` / `ctx_release`), with owner-affinity / batching / lower
+per-item state where feasible; bound the scope and preserve existing contracts.
+
+Rationale from the recorded evidence (all on `3bd6967`): at 64 connections LeanIn
+`async` is 122.4k rps at 1 carrier and 50.3k rps at 8 carriers (medians of the paired
+sweeps), while the same-cycle ceiling control is 0.89–1.41M rps and Tokio
+`multi_thread` moves from 164.4k to 574.1k rps across the sweep; server CPU per
+request grows 5.31 → 44.30 µs while client CPU stays flat at 0.830–0.864 s; callgrind
+per-request Ir grows 10,698 → 33,862 with scheduler/executor 1.41% → 9.26%,
+locks/syscalls 8.88% → 15.23%, heap/refcount/GC 31.43% → 34.24% (including
+`lean::lean_del_core_other(...)` 802,175 → 1,853,923 self Ir) and loop/libuv/FFI
+41.35% → 30.99% (absolute 9.06M → 21.49M self Ir) with `ctx_acquire` 4,615,433 self
+Ir / 49,358 calls, `ctx_owner_check` 2,377,320 / 32,658, `np_uv_ctx_wheel_wake`
+2,486,457 / 38,646 and `ctx_release` 841,347 / 49,491 at w8, plus per-item
+`popInject`/`tryPushInjectRaw` `lean_mark_mt`/`lean_dec_ref_cold` and Deque/Task
+allocation callers. `#261 slice B` targets per-awaited-raw-op stop/cancel/IO.Ref
+churn: async stop/cancel symbols are each <0.1% of total self Ir (combined 0.13–0.32%)
+and the raw take/register chain is constant at 4,160 calls each across w1–w8, while
+cps-w1 has its main stop/cancel symbols at about 6.6% (removeStopHook alone 3.90%) and
+cps-w8 scheduler/executor is 17.14%, so slice B remains relevant to CPS/H2 served paths
+but does not explain the 64-connection multi-worker degradation. `#188` is the deeper
+design-first machine-entry executor substrate (prerequisites #185/#186) and is not
+next while a bounded dispatch/wake/owner-affinity optimization directly targets the
+measured cost; revisit #188 if the bounded change leaves the penalty or when
+trusted-base alignment becomes the priority. No throughput threshold or cross-run
+speedup claim is made. The full decision note is repeated in
+[`campaign-c275-3bd6967.md`](../bench/results/campaign-c275-3bd6967.md).
+
+### 20.8 Limits
+
+- **Shared host and single host.** All measurements ran on the shared host `guanyin`
+  with other jobs active (load 8–27 during echo; 11.71–21.00 callgrind; 14.15–17.09
+  perf; 14.18–14.57 CPU probe) and no CPU pinning (`Cpus_allowed_list 0-31`). All
+  traffic was loopback `127.0.0.1`; no separate host, second machine or cloud worker
+  was used. Absolute throughput and CPU-time rows are conditional on that shared load;
+  no cross-run or cross-machine comparison is made.
+- **Server vs client/ceiling separation.** The ceiling arm is the compiled Rust echo
+  instrument (`bench/echo-client --serve`) driven by the same compiled client, not
+  LeanIn; it bounds the client/ceiling side only and is not a server-capacity
+  measurement of LeanIn. The CPU probe's ceiling `server_cpu_s=0.000` is not sampled
+  (per-connection threads exit before sampling), not a zero cost. Node and Tokio are
+  peer arms; every LeanIn row is read beside its same-cycle ceiling row rather than
+  from a LeanIn-vs-peer ratio alone.
+- **Callgrind.** Multi-worker carrier scheduling is nondeterministic: repeat totals and
+  caller-arc counts vary a few percent across carriers (async w2 total Ir 54,281,242
+  vs repeat 55,375,309; async w8 69,350,330 vs 69,213,298). Callgrind counts
+  instructions, not wall time; it profiles the server process only (client
+  unprofiled) at 2048 requests (64 connections × 32 rounds); cps-w1 and vm-w1 have
+  main runs only; shares and Ir/request are instruction shares, not throughput ratios.
+- **Perf cpu-clock.** `perf_event_paranoid=2` restricted sampling to software
+  `cpu-clock` at 999 Hz, user-space self-time symbols only, with no callgraph and no
+  kernel stacks. Sample counts are modest for shorter profiles (418–848 samples for
+  client-async-w8, ceiling-server, async-w1, vm-w1); self-time percentages are not
+  paired ratios and carry sampling noise. cps profiles use 4000 rounds per connection
+  (256000 requests) while async/vm use 8000 (512000 requests). `perf-record-rc=130`
+  is the graceful SIGINT stop after the client completed (`client-rc=0`).
+- **Bucket classification.** Callgrind and perf bucket rules are the exact classifier
+  rules in [`c275-buckets.py`](../bench/results/c275-buckets.py); `other` is a
+  residual bucket containing `lean_apply*`, memory intrinsics, `operator new(...)`,
+  `lean::fix_args(...)` and application symbols, and Rust client symbols classify into
+  `locks/syscalls` or `other` in the client and ceiling profiles. The callgrind parser
+  captures full symbol names including spaces and strips the file prefix once in both
+  self and tree rows; every label reports `SELF_IR` and `UNACCOUNTED_IR=0`
+  (`COMPLETENESS=ok`), so the bucket self Ir sums equal `TOTAL_IR` on all ten main and
+  repeat runs. Bucket shares depend on those rules; the full per-label tables and
+  caller extracts are recorded in
+  [`callgrind-c275-3bd6967.txt`](../bench/results/callgrind-c275-3bd6967.txt).
+- **No thresholds or cross-run ratios.** Every timing value and ratio above is a
+  printed record from these raw streams/profiles, not an asserted threshold. Ratios
+  are same-invocation `pair|` ratios (peer/LeanIn) or same-cycle observations; no
+  cross-run speedup is claimed. `bench/run.sh`, `bench/PROTOCOL.md`, runtime source,
+  tests and existing `bench/results/` files are unchanged; the historical sections
+  above are untouched.
