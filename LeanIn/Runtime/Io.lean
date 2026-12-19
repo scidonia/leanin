@@ -8802,21 +8802,25 @@ enqueues the resume for a carrier; a connection without one resumes inline on th
 client shape). The bytes arrive by the same `read`/`readDone` shim path; only the delivery differs. -/
 private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
     (resume : Except IO.Error (Option ByteArray) → IO Unit)
-    (what : String := "Io.recvRaw") : IO Unit := do
+    (what : String := "Io.recvRaw") (beforeDeliver : IO Unit := pure ()) : IO Unit := do
   let ci := c.toImpl
-  let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (resume (match r with
-    | .ok (.read d) => .ok d
-    | .ok _         => .error (.userError s!"{what}: the loop delivered a mismatched completion")
-    | .error e      => .error e))
+  let complete : Except IO.Error Result → IO Unit := fun r => do
+    beforeDeliver
+    c.deliver (resume (match r with
+      | .ok (.read d) => .ok d
+      | .ok _         => .error (.userError s!"{what}: the loop delivered a mismatched completion")
+      | .error e      => .error e))
   if ci.ctx == 0 then
     registerRawCtx ci.ctx ci.id .read ticket complete
     unless (← npUvReadT ci.id size ticket) != 0 do
       withdrawRawTicket ci.id .read ticket
       closeOnRefusal ci "a refused read submission"
+      beforeDeliver
       c.deliverForeign (resume (.error (.userError s!"{what}: the loop refused a read submission")))
   else
     match ← carrierLoopForCtx? ci.ctx with
     | none =>
+        beforeDeliver
         c.deliverForeign (resume (.error loopGoneError))
     | some l =>
         match ← l.admitRead (tryRegisterRawCtx ci.ctx ci.id .read ticket complete)
@@ -8824,7 +8828,9 @@ private def recvRawTicket (c : Conn) (size : UInt64) (ticket : UInt64)
             (do
               withdrawRawCtx ci.ctx ci.id .read ticket
               closeOnRefusal ci "a refused read submission") with
-        | .error e => c.deliverForeign (resume (.error e))
+        | .error e =>
+            beforeDeliver
+            c.deliverForeign (resume (.error e))
         | .ok () => pure ()
 
 /-- The unchanged general ticketed receive body, used by a non-direct connection and by a direct-view fallback. -/
@@ -8867,10 +8873,8 @@ def recvWithdrawable (c : Conn) (size : UInt64)
   match ← freshTicket with
   | some ticket =>
       let settled ← LeanIn.Runtime.AtomicUInt64.new 0
-      let delivered : Except IO.Error (Option ByteArray) → IO Unit := fun r => do
-        LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
-        resume r
-      recvRawTicket c size ticket delivered (what := "Io.recvWithdrawable")
+      recvRawTicket c size ticket resume (what := "Io.recvWithdrawable")
+        (beforeDeliver := LeanIn.Runtime.AtomicUInt64.storeRelease settled 1)
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
         if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 0 then
@@ -8983,6 +8987,7 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
         return (do pure ())
   let offsetNanos := d.toInt.toNat * 1000000
   let won ← Std.Mutex.new false
+  let settled ← LeanIn.Runtime.AtomicUInt64.new 0
   let claim : IO Bool := won.atomically do
     if ← get then return false
     set true
@@ -8997,9 +9002,11 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
       | .error e         => resume (some (Except.error e))
   match ← (if ci.ctx == 0 then pure none else carrierLoopForCtx? ci.ctx) with
   | some l =>
-      let complete : Except IO.Error Result → IO Unit := fun r => c.deliver (do
-        l.eraseStallSlot ticket
-        finish r)
+      let complete : Except IO.Error Result → IO Unit := fun r => do
+        LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+        c.deliver (do
+          l.eraseStallSlot ticket
+          finish r)
       match ← l.admitRead
           (do
             l.insertStall ci.idx ci.id offsetNanos ticket
@@ -9019,7 +9026,8 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
       | .ok () =>
           if ci.direct then wakeDirectLoop ci
           return (do
-            if ← claim then
+            if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
+            else if ← claim then
               l.eraseStallSlot ticket
               withdrawRawCtx ci.ctx ci.id .read ticket
             else pure ())
@@ -9029,9 +9037,11 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
         let now ← IO.monoNanosNow
         defaultStallInsert stallMirrors
           { deadline := now + offsetNanos, idx := ci.idx, id := ci.id, ticket := ticket }
-        unless (← npRawRegisterT ci.id (opIdx .read) ticket (fun r => c.deliver (do
-          defaultStallErase stallMirrors ticket
-          finish r))) != 0 do
+        unless (← npRawRegisterT ci.id (opIdx .read) ticket (fun r => do
+          LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+          c.deliver (do
+            defaultStallErase stallMirrors ticket
+            finish r))) != 0 do
           defaultStallErase stallMirrors ticket
           closeOnRefusal ci "a refused read registration"
           c.deliverForeign (resume (some (Except.error
@@ -9045,7 +9055,8 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
             (.userError "Io.recvStallWithdrawable: the loop refused a read submission"))))
           return (do pure ())
         return (do
-          if ← claim then
+          if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
+          else if ← claim then
             defaultStallErase stallMirrors ticket
             withdrawRawTicket ci.id .read ticket
           else pure ())
@@ -9128,16 +9139,16 @@ def sendWithdrawable (c : Conn) (data : ByteArray)
   match ← freshTicket with
   | some ticket =>
       let settled ← LeanIn.Runtime.AtomicUInt64.new 0
-      let delivered : Except IO.Error Unit → IO Unit := fun r => do
+      registerRawCtx ci.ctx ci.id .write ticket (fun r => do
         LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
-        resume r
-      registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (delivered (match r with
-        | .ok _    => .ok ()
-        | .error e => .error e)))
+        c.deliver (resume (match r with
+          | .ok _    => .ok ()
+          | .error e => .error e)))
       unless (← npUvCtxWriteT ci.ctx ci.id data ticket) != 0 do
         withdrawRawCtx ci.ctx ci.id .write ticket
         closeOnRefusal ci "a refused write submission"
-        c.deliverForeign (delivered (.error
+        LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+        c.deliverForeign (resume (.error
           (.userError "Io.sendWithdrawable: the loop refused a write submission")))
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
@@ -9234,6 +9245,7 @@ def recvTimeoutWithdrawable (c : Conn)
       return (do pure ())
   | some ticket =>
       let won ← Std.Mutex.new false
+      let settled ← LeanIn.Runtime.AtomicUInt64.new 0
       let claim : IO Bool := won.atomically do
         if ← get then return false
         set true
@@ -9258,18 +9270,19 @@ def recvTimeoutWithdrawable (c : Conn)
         if ← claim then resume (some r)
       try
         recvRawTicket c size ticket finishRead (what := "Io.recvTimeoutWithdrawable")
+          (beforeDeliver := LeanIn.Runtime.AtomicUInt64.storeRelease settled 1)
       catch e =>
         Task.Cancel.set timerCancel
         retireTimer
         throw e
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
-        let mine ← claim
         Task.Cancel.set timerCancel
         retireTimer
-        if mine then
-          abandonRead
-        else pure ()
+        if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
+        else
+          let mine ← claim
+          if mine then abandonRead else pure ()
       return withdraw
 
 /-- **Submit one raw read and report the admission outcome.** The two admission paths are `recvRawTicket`'s:
@@ -9402,16 +9415,16 @@ def sendAllWithdrawable (c : Conn) (chunks : Array ByteArray)
   match ← freshTicket with
   | some ticket =>
       let settled ← LeanIn.Runtime.AtomicUInt64.new 0
-      let delivered : Except IO.Error Unit → IO Unit := fun r => do
+      registerRawCtx ci.ctx ci.id .write ticket (fun r => do
         LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
-        resume r
-      registerRawCtx ci.ctx ci.id .write ticket (fun r => c.deliver (delivered (match r with
-        | .ok _    => .ok ()
-        | .error e => .error e)))
+        c.deliver (resume (match r with
+          | .ok _    => .ok ()
+          | .error e => .error e)))
       unless (← npUvCtxWritevT ci.ctx ci.id chunks ticket) != 0 do
         withdrawRawCtx ci.ctx ci.id .write ticket
         closeOnRefusal ci "a refused write submission"
-        c.deliverForeign (delivered (.error
+        LeanIn.Runtime.AtomicUInt64.storeRelease settled 1
+        c.deliverForeign (resume (.error
           (.userError "Io.sendAllWithdrawable: the loop refused a write submission")))
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
