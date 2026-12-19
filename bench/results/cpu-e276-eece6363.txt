@@ -1,0 +1,56 @@
+# CPU-time probe raw stream for E276 (shared-push wake elision) — clean-build measurements
+# measured base: eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea; base binary sha256 62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874
+# measured head: eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea + uncommitted worktree changes on branch wi/e276
+#   final reviewed source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2
+#     LeanIn/Sched/Executor.lean 40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968
+#     LeanIn/Test/Control.lean f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb (test-only; does not affect the head binary)
+#     LeanIn/Exe/Controls.lean b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547 (documentation-only; does not affect the head binary)
+#     contract md b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01; contract sh 336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269
+#   head binary sha256 f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3
+#   Measured source commit: not committed at measurement time; commit identity is recorded in docs/PERFORMANCE.md (E276 section) after commit.
+# date: 2026-12-19 UTC; base clean snapshot window 21:47:49Z-21:58:28Z; final head clean snapshot window 22:58:45Z-23:06:24Z; host guanyin (shared host)
+#   (CPU-time rows carry loadBefore/loadAfter only, no per-row timestamps; base rows ran within the base clean
+#    window after the base perf profiles (ending 21:54:13Z), and final head rows ran in sequence after
+#    the final head perf profiles (ending 23:02:29Z) and before the paired echo sweep (starting 23:02:36Z).)
+#   Base clean rows are retained unchanged from the clean base build (same base binary 62c179b0...); final head clean rows
+#   are from the final clean build (head binary f7c362e8...); contract files updated after the clean build without changing production/Control bytes.
+# host shape: kernel 6.18.68; NixOS 27.05 (Axolotl); AMD Ryzen 9 7950X3D 16-Core Processor; 32 online logical CPUs;
+#   124.9 GiB RAM (MemTotal 130,977,068 kB); loopback 127.0.0.1; no CPU pinning; no cloud worker.
+# tools: measured toolchain: rustc /nix/store/y5xlpz5g3vvg6xm0brsp7s0h7hjld4zp-rust-default-1.103.0-nightly-2026-12-19/bin/rustc (rustc 1.103.0-nightly (f80689d74 2026-12-18)); cargo /nix/store/y5xlpz5g3vvg6xm0brsp7s0h7hjld4zp-rust-default-1.103.0-nightly-2026-12-19/bin/cargo (cargo 1.103.0-nightly (7eba9fe95 2026-12-11)); perf /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf (perf version 7.3.9, perf_event_paranoid=2); valgrind 3.27.1; Lean 4.35.0 (leanprover/lean4:v4.35.0); Node v24.22.3; Tokio 1.54.2.
+# build state: final head clean build: clean snapshot of the final reviewed worktree production/Control bytes (Basic 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede, Io 288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2, Executor 40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968, Control f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb, Controls b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547) excluding `.git`, `.lake`, `bench/echo-client` and `bench/echo-tokio/target`, with no `.lake` or `.git` before build; `nix develop -c lake build defuncEcho perfBench controls` -> `Build completed successfully (152 jobs)`; head binary sha256 f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3; after the build the contract files were updated to final md b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01 and sh 336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269 (contract-only D254 lineset pin; production LeanIn bytes and Control.lean unchanged, so the binary and build state are unchanged). base clean build (retained): fresh `git archive eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea` with no `.lake` before build; `nix develop -c lake build defuncEcho perfBench controls` -> `Build completed successfully (152 jobs)`; base binary sha256 62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874; base source/binary unchanged across the final head refresh. client build: `env -u NIX_LDFLAGS -u NIX_CFLAGS_COMPILE "$RUSTC" -O bench/echo-client.rs -o <scratch>/echo-client` from the clean base source (`$RUSTC` is the measured rustc store path above), RUNPATH only nix-store libraries; sha256 64fc33d14596816489011eba4769f25f0302d84ad251b3fe65831f6f0b228f41; Tokio peer built in the clean head snapshot with the recorded cargo/rustc (`env RUSTC="$RUSTC" "$CARGO" build --release --manifest-path bench/echo-tokio/Cargo.toml`; measured build ran through `nix develop -c cargo build --release --manifest-path bench/echo-tokio/Cargo.toml`).
+# workload: 64 connections x 2000 rounds per connection = 128000 requests x 1024 bytes, compiled client.
+# probe: server CPU read from /proc/<pid>/task/*/stat before and after the client phase; client CPU from
+#   resource.getrusage(RUSAGE_CHILDREN) delta; one CPU| row per worker count with wall, server/client CPU,
+#   client record, load before/after and rcs.
+# exact commands (clean binaries/client; recorded runs used the same arguments and ports):
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w1 26701 64 2000 1024 1 async /tmp/e276-clean/defuncEcho-base /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w2 26702 64 2000 1024 2 async /tmp/e276-clean/defuncEcho-base /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w4 26703 64 2000 1024 4 async /tmp/e276-clean/defuncEcho-base /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py base-cpu-async-w8 26704 64 2000 1024 8 async /tmp/e276-clean/defuncEcho-base /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w1 28201 64 2000 1024 1 async /tmp/e276-final-head/defuncEcho-head /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w2 28202 64 2000 1024 2 async /tmp/e276-final-head/defuncEcho-head /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w4 28203 64 2000 1024 4 async /tmp/e276-final-head/defuncEcho-head /tmp/e276-clean/echo-client
+#   python3 bench/results/c275-cpu-probe.py head-cpu-async-w8 28204 64 2000 1024 8 async /tmp/e276-final-head/defuncEcho-head /tmp/e276-clean/echo-client
+# load ranges (1/5/15-minute from recorded loadBefore/loadAfter): base 10.00-10.44 / 11.62-11.73 / 14.40-14.45; final head 12.84-13.61 / 13.84-14.01 / 10.01-10.04.
+# limits: shared host with other jobs active; single-session CPU probe readings, not paired ratios and not
+#   a timing threshold; throughput is not claimed from a single session; loopback only; no cloud worker.
+#
+# raw rows exactly as captured:
+# --- base ---
+CPU|label=base-cpu-async-w1|port=26701|conns=64|rounds=2000|payload=1024|workers=1|mode=async|server=/tmp/e276-clean/defuncEcho-base|client=/tmp/e276-clean/echo-client|loadBefore=10.44 11.73 14.45|loadAfter=10.44 11.73 14.45|wall_s=0.747|server_cpu_s=0.490|client_cpu_s=0.634|client_rc=0|client=client|rounds=128000|elapsedUs=745606|rps=171672.4
+CPU|label=base-cpu-async-w2|port=26702|conns=64|rounds=2000|payload=1024|workers=2|mode=async|server=/tmp/e276-clean/defuncEcho-base|client=/tmp/e276-clean/echo-client|loadBefore=10.44 11.73 14.45|loadAfter=10.00 11.62 14.40|wall_s=1.117|server_cpu_s=1.170|client_cpu_s=0.674|client_rc=0|client=client|rounds=128000|elapsedUs=1115325|rps=114764.7
+CPU|label=base-cpu-async-w4|port=26703|conns=64|rounds=2000|payload=1024|workers=4|mode=async|server=/tmp/e276-clean/defuncEcho-base|client=/tmp/e276-clean/echo-client|loadBefore=10.00 11.62 14.40|loadAfter=10.00 11.62 14.40|wall_s=1.403|server_cpu_s=2.390|client_cpu_s=0.664|client_rc=0|client=client|rounds=128000|elapsedUs=1401456|rps=91333.6
+CPU|label=base-cpu-async-w8|port=26704|conns=64|rounds=2000|payload=1024|workers=8|mode=async|server=/tmp/e276-clean/defuncEcho-base|client=/tmp/e276-clean/echo-client|loadBefore=10.00 11.62 14.40|loadAfter=10.00 11.62 14.40|wall_s=1.879|server_cpu_s=4.610|client_cpu_s=0.669|client_rc=0|client=client|rounds=128000|elapsedUs=1877909|rps=68160.9
+# --- head ---
+CPU|label=head-cpu-async-w1|port=28201|conns=64|rounds=2000|payload=1024|workers=1|mode=async|server=/tmp/e276-final-head/defuncEcho-head|client=/tmp/e276-clean/echo-client|loadBefore=13.61 14.01 10.04|loadAfter=13.61 14.01 10.04|wall_s=1.004|server_cpu_s=0.640|client_cpu_s=0.768|client_rc=0|client=client|rounds=128000|elapsedUs=1002900|rps=127629.9
+CPU|label=head-cpu-async-w2|port=28202|conns=64|rounds=2000|payload=1024|workers=2|mode=async|server=/tmp/e276-final-head/defuncEcho-head|client=/tmp/e276-clean/echo-client|loadBefore=13.61 14.01 10.04|loadAfter=13.61 14.01 10.04|wall_s=1.188|server_cpu_s=1.290|client_cpu_s=0.722|client_rc=0|client=client|rounds=128000|elapsedUs=1187040|rps=107831.2
+CPU|label=head-cpu-async-w4|port=28203|conns=64|rounds=2000|payload=1024|workers=4|mode=async|server=/tmp/e276-final-head/defuncEcho-head|client=/tmp/e276-clean/echo-client|loadBefore=13.61 14.01 10.04|loadAfter=12.84 13.84 10.01|wall_s=1.585|server_cpu_s=2.820|client_cpu_s=0.722|client_rc=0|client=client|rounds=128000|elapsedUs=1583715|rps=80822.6
+CPU|label=head-cpu-async-w8|port=28204|conns=64|rounds=2000|payload=1024|workers=8|mode=async|server=/tmp/e276-final-head/defuncEcho-head|client=/tmp/e276-clean/echo-client|loadBefore=12.84 13.84 10.01|loadAfter=12.84 13.84 10.01|wall_s=1.716|server_cpu_s=4.280|client_cpu_s=0.722|client_rc=0|client=client|rounds=128000|elapsedUs=1714551|rps=74655.1
+# --- derived server CPU per request (server_cpu_s / 128000 * 1e6, us/request) ---
+#   w1: base 3.83, head 5.00
+#   w2: base 9.14, head 10.08
+#   w4: base 18.67, head 22.03
+#   w8: base 36.02, head 33.44
+# (derived from the raw CPU| rows above; single-session values, not paired and not asserted against a threshold)
