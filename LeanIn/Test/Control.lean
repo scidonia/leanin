@@ -23027,6 +23027,85 @@ def runMode (args : List String) : IO UInt32 := do
   IO.println "  done"
   return 0
 
+@[extern "np_ctx_raw_register_t"] private opaque npOverflowRawRegisterT (ctx : UInt64) (conn : UInt32)
+  (op : UInt32) (ticket : UInt64) (k : Except IO.Error LeanIn.Runtime.Result → IO Unit) : IO UInt32
+@[extern "np_ctx_raw_take_t"] private opaque npOverflowRawTakeT (ctx : UInt64) (conn : UInt32)
+  (op : UInt32) (ticket : UInt64) :
+  IO (Option (Except IO.Error LeanIn.Runtime.Result → IO Unit))
+@[extern "np_ctx_raw_count_t"] private opaque npOverflowRawCountT (ctx : UInt64) : IO UInt32
+@[extern "np_ctx_raw_live_t"] private opaque npOverflowRawLiveT (ctx : UInt64) : IO Bool
+
+/-- **Overflow occupancy and take control on an isolated fresh context.** Registers two tickets on one key so
+the second enters the overflow pool, checks both are taken exactly once in reverse registration order, then
+repeats with the primary taken first so an overflow ticket must still be found after the primary slot is empty.
+Same-detector absent and bogus takes follow the affirmative `some` observations; the count, liveness and
+context release must return to zero and one. -/
+private def rawOverflowControl : IO Unit := do
+  let ctx ← LeanIn.Runtime.npUvCtxNew
+  unless ctx != 0 do
+    throw (IO.userError "raw overflow control: a fresh context was refused")
+  let k : Except IO.Error LeanIn.Runtime.Result → IO Unit := fun _ => pure ()
+  let t1 : UInt64 := 101
+  let t2 : UInt64 := 102
+  let r1 ← npOverflowRawRegisterT ctx 4000 0 t1 k
+  let r2 ← npOverflowRawRegisterT ctx 4000 0 t2 k
+  unless r1 == 1 && r2 == 1 do
+    throw (IO.userError s!"raw overflow control: same-key registrations did not both return 1 (r1={r1}, r2={r2})")
+  let c1 ← npOverflowRawCountT ctx
+  unless c1 == 2 do
+    throw (IO.userError s!"raw overflow control: count after two same-key registrations was {c1}, expected 2")
+  let liveHeld ← npOverflowRawLiveT ctx
+  unless liveHeld do
+    throw (IO.userError "raw overflow control: live flag was false while registrations were held")
+  let takenOverflow ← npOverflowRawTakeT ctx 4000 0 t2
+  unless takenOverflow.isSome do
+    throw (IO.userError "raw overflow control: overflow ticket was not found while the primary was occupied")
+  let takenPrimary ← npOverflowRawTakeT ctx 4000 0 t1
+  unless takenPrimary.isSome do
+    throw (IO.userError "raw overflow control: primary ticket was not found while the overflow was occupied")
+  let c2 ← npOverflowRawCountT ctx
+  unless c2 == 0 do
+    throw (IO.userError s!"raw overflow control: count after taking both same-key tickets was {c2}, expected 0")
+  let t3 : UInt64 := 103
+  let t4 : UInt64 := 104
+  let r3 ← npOverflowRawRegisterT ctx 4000 1 t3 k
+  let r4 ← npOverflowRawRegisterT ctx 4000 1 t4 k
+  unless r3 == 1 && r4 == 1 do
+    throw (IO.userError s!"raw overflow control: second-key registrations did not both return 1 (r3={r3}, r4={r4})")
+  let c3 ← npOverflowRawCountT ctx
+  unless c3 == 2 do
+    throw (IO.userError s!"raw overflow control: count after second-key registrations was {c3}, expected 2")
+  let takenPrimary2 ← npOverflowRawTakeT ctx 4000 1 t3
+  unless takenPrimary2.isSome do
+    throw (IO.userError "raw overflow control: second-key primary ticket was not found")
+  let c4 ← npOverflowRawCountT ctx
+  unless c4 == 1 do
+    throw (IO.userError s!"raw overflow control: count after taking the primary was {c4}, expected 1")
+  let takenOverflow2 ← npOverflowRawTakeT ctx 4000 1 t4
+  unless takenOverflow2.isSome do
+    throw (IO.userError "raw overflow control: overflow ticket was masked after the primary slot became empty")
+  let c5 ← npOverflowRawCountT ctx
+  unless c5 == 0 do
+    throw (IO.userError s!"raw overflow control: count after taking the second-key overflow was {c5}, expected 0")
+  let takenAgain4 ← npOverflowRawTakeT ctx 4000 1 t4
+  unless takenAgain4.isNone do
+    throw (IO.userError "raw overflow control: an overflow ticket was taken twice")
+  let takenAgain3 ← npOverflowRawTakeT ctx 4000 1 t3
+  unless takenAgain3.isNone do
+    throw (IO.userError "raw overflow control: a primary ticket was taken twice")
+  let takenBogus ← npOverflowRawTakeT ctx 4000 0 999
+  unless takenBogus.isNone do
+    throw (IO.userError "raw overflow control: a bogus ticket was found on an empty-overflow key")
+  let c6 ← npOverflowRawCountT ctx
+  unless c6 == 0 do
+    throw (IO.userError s!"raw overflow control: final count was {c6}, expected 0")
+  let live ← npOverflowRawLiveT ctx
+  unless live == false do
+    throw (IO.userError "raw overflow control: live flag remained true after all tickets were taken")
+  let freed ← LeanIn.Runtime.npUvCtxFree ctx
+  unless freed == 1 do
+    throw (IO.userError s!"raw overflow control: context free returned {freed}, expected 1")
+
 /-- **Run the named mode, then stop the I/O loop this process started.**
 
 The stop is the process's own bookkeeping rather than a mode's: a mode that bound a listener leaves a loop thread
@@ -23038,6 +23117,7 @@ def main (args : List String) : IO UInt32 := do
       (args.dropWhile (fun a => a != "--native-owner-safety") |>.drop 1)
   if args.contains "--raw-registry" then
     LeanIn.Runtime.Io.rawRegistrySelfTest
+    rawOverflowControl
     IO.println "raw registry: register/take/no-double-take/replace/withdraw, live count 0 -- ok"
     return 0
   let code ← runMode args
