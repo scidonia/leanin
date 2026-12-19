@@ -81,8 +81,8 @@ assertion_failed() {
 }
 
 case "$scenario" in
-LL1 | LL2 | LL3 | LL4 | LL5 | base) ;;
-*) setup_error "usage: nix develop -c bash tests/lower-layer-contract.sh LL1|LL2|LL3|LL4|LL5|base [--base-root <absolute path>]" ;;
+LL1 | LL2 | LL3 | LL4 | LL5 | LL6 | base) ;;
+*) setup_error "usage: nix develop -c bash tests/lower-layer-contract.sh LL1|LL2|LL3|LL4|LL5|LL6|base [--base-root <absolute path>]" ;;
 esac
 
 require_file() {
@@ -6869,6 +6869,331 @@ run_ll5() {
 }
 
 # =====================================================================================================
+# LL6 — formal-impact cross-document relations
+# =====================================================================================================
+
+ll6_resolve_link() {
+  # ll6_resolve_link <root> <source-file> <relative-target> — resolved within root and present.
+  local root="$1" source="$2" target="$3"
+  local pathpart="${target%%#*}"
+  local dir resolved
+  dir="$(dirname "$source")"
+  resolved="$(cd "$dir" 2>/dev/null && realpath -m -- "$pathpart" 2>/dev/null)" || return 1
+  case "$resolved" in
+  "$root"/*) ;;
+  *) return 1 ;;
+  esac
+  [ -f "$resolved" ] || return 1
+  return 0
+}
+
+check_ll6() {
+  # check_ll6 <tree-root> <workdir> <log> — 0 all relations hold; 1 relation failure.
+  local root="$1" work="$2" log="$3"
+  mkdir -p "$work" || return 2
+  : >"$log"
+  local failed=0
+  root="$(cd "$root" 2>/dev/null && pwd -P)" || {
+    printf 'tree root is absent\n' >>"$log"
+    return 1
+  }
+  local contract="$root/docs/design/13-runtime-contract.md"
+  local proof="$root/docs/proof-strategy.md"
+  local map="$root/tests/formal-impact-contract.md"
+  local model="$root/LeanIn/Model/RuntimeContract.lean"
+
+  local f rel
+  for f in "$contract" "$proof" "$map" "$model"; do
+    if [ ! -f "$f" ]; then
+      rel="${f#"$root"/}"
+      printf 'required file is absent: %s\n' "$rel" >>"$log"
+      failed=1
+    fi
+  done
+
+  ll6_need_term() {
+    local label="$1" file="$2" lit="$3"
+    if ! grep -Fq -- "$lit" "$file"; then
+      printf '%s missing term: %s\n' "$label" "$lit" >>"$log"
+      failed=1
+    fi
+  }
+  ll6_link_destinations() {
+    perl -ne 'while (/\]\(([^)]*)\)/g) { print "$1\n" }' "$1"
+  }
+  ll6_need_link() {
+    local label="$1" file="$2" source="$3" target="$4"
+    local dest="" candidate
+    while IFS= read -r candidate; do
+      if [ "$candidate" = "$target" ]; then
+        dest="$candidate"
+        break
+      fi
+    done < <(ll6_link_destinations "$file")
+    if [ -z "$dest" ]; then
+      printf '%s missing Markdown link destination: %s\n' "$label" "$target" >>"$log"
+      failed=1
+      return
+    fi
+    if ! ll6_resolve_link "$root" "$source" "$dest"; then
+      printf '%s link does not resolve: %s\n' "$label" "$dest" >>"$log"
+      failed=1
+    fi
+  }
+
+  local sec9_heading="## 9. Trusted-base assumptions and refinement obligations"
+  local sec10_heading="## 10. Non-goals and boundary"
+  if [ -f "$contract" ]; then
+    local n9 n10
+    n9="$(grep -Fx -c -- "$sec9_heading" "$contract" || true)"
+    n10="$(grep -Fx -c -- "$sec10_heading" "$contract" || true)"
+    [ "$n9" -eq 1 ] || {
+      printf 'contract §9 heading count=%s expected 1\n' "$n9" >>"$log"
+      failed=1
+    }
+    [ "$n10" -eq 1 ] || {
+      printf 'contract §10 heading count=%s expected 1\n' "$n10" >>"$log"
+      failed=1
+    }
+    if [ "$n9" -eq 1 ] && section_body "$contract" "$sec9_heading" "$work/sec9"; then
+      if awk -v s='**Formal-impact coverage map (issue #274).**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/sec9" >"$work/sec9-block" && [ -s "$work/sec9-block" ]; then
+        tr '\n\t' '  ' <"$work/sec9-block" | tr -s ' ' >"$work/sec9-block.norm"
+      else
+        printf '§9 missing formal-impact paragraph\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'contract §9 body is absent\n' >>"$log"
+      failed=1
+    fi
+    if [ "$n10" -eq 1 ] && section_body "$contract" "$sec10_heading" "$work/sec10"; then
+      if awk -v s='- **The formal-impact map neither proves nor discharges.**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^- / || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/sec10" >"$work/sec10-block" && [ -s "$work/sec10-block" ]; then
+        tr '\n\t' '  ' <"$work/sec10-block" | tr -s ' ' >"$work/sec10-block.norm"
+      else
+        printf '§10 missing formal-impact bullet\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'contract §10 body is absent\n' >>"$log"
+      failed=1
+    fi
+  fi
+
+  local proof_heading="## 2. The TCB, stated plainly"
+  if [ -f "$proof" ]; then
+    local pn
+    pn="$(grep -Fx -c -- "$proof_heading" "$proof" || true)"
+    [ "$pn" -eq 1 ] || {
+      printf 'proof-strategy section 2 heading count=%s expected 1\n' "$pn" >>"$log"
+      failed=1
+    }
+    if [ "$pn" -eq 1 ] && section_body "$proof" "$proof_heading" "$work/proof2"; then
+      if awk -v s='**Formal-impact coverage map (issue #274).**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/proof2" >"$work/proof-block" && [ -s "$work/proof-block" ]; then
+        tr '\n\t' '  ' <"$work/proof-block" | tr -s ' ' >"$work/proof-block.norm"
+      else
+        printf 'proof-strategy section 2 missing formal-impact paragraph\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'proof-strategy section 2 body is absent\n' >>"$log"
+      failed=1
+    fi
+  fi
+
+  local lit
+  if [ -f "$work/sec9-block.norm" ]; then
+    ll6_need_link "§9 coverage map" "$work/sec9-block.norm" "$contract" "../../tests/formal-impact-contract.md"
+    for lit in \
+      "raw registry/withdraw" "wake/waiter" "owner-stop/close/drain" \
+      "object ownership/refcounting" "handoff" "loop/FFI" \
+      "ObligationId" "behavior contracts" \
+      "semantics preserved + matching controls" "model updated" "new seam operation" \
+      "dispose --changed" "unregistered native operation or primitive" \
+      "valid disposition" "affirmative and negative controls" \
+      "do not prove the implementation" "do not discharge any obligation" \
+      "do not change runtime behavior"; do
+      ll6_need_term "§9" "$work/sec9-block.norm" "$lit"
+    done
+  fi
+  if [ -f "$work/sec10-block.norm" ]; then
+    ll6_need_link "§10 coverage map" "$work/sec10-block.norm" "$contract" "../../tests/formal-impact-contract.md"
+    for lit in \
+      "structural checks" "add no native refinement" "mark no obligation discharged" \
+      "add no runtime behavior or public route" "do not replace the model build or axiom audit" \
+      "all eight obligations remain undischarged" "caller-driven" \
+      "no hook or CI configuration"; do
+      ll6_need_term "§10" "$work/sec10-block.norm" "$lit"
+    done
+  fi
+  if [ -f "$work/proof-block.norm" ]; then
+    ll6_need_link "proof-strategy map" "$work/proof-block.norm" "$proof" "../tests/formal-impact-contract.md"
+    ll6_need_link "proof-strategy model" "$work/proof-block.norm" "$proof" "../LeanIn/Model/RuntimeContract.lean"
+    for lit in \
+      "D38" "raw registry/withdraw" "wake/waiter" "owner-stop/close/drain" \
+      "object ownership/refcounting" "handoff" "loop/FFI" \
+      "eight undischarged obligations" "model declarations" "behavior contracts" \
+      "semantics preserved + matching controls" "model updated" "new seam operation" \
+      "dispose --changed" \
+      "rejects an unregistered native operation/primitive or a missing disposition" \
+      "TCB rows" "remain unchanged" "not a proof or refinement" \
+      "adds no runtime behavior" "structural check"; do
+      ll6_need_term "proof-strategy" "$work/proof-block.norm" "$lit"
+    done
+  fi
+
+  [ "$failed" -eq 0 ] && return 0 || return 1
+}
+
+run_ll6() {
+  local work="$tmp/ll6"
+  mkdir -p "$work" || setup_error "cannot create LL6 scratch directory"
+  local log="$work/real.log"
+  local rc=0
+  check_ll6 "$repo_root" "$work/real" "$log" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    setup_error "LL6 check reported a setup failure" "$(cat "$log" 2>/dev/null || true)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    local -a details=()
+    while IFS= read -r line; do details+=("$line"); done <"$log"
+    assertion_failed "formal-impact cross-document relations failed" "${details[@]}"
+  fi
+  printf 'll6|role=positive-control|root=%s|contract=%s|proof=%s|map=%s|model=%s|sections=2|surfaces=6|dispositions=3|done=1\n' \
+    "$repo_root" "$contract_rel" "$proof_rel" "tests/formal-impact-contract.md" "$model_rel"
+
+  build_ll6_tree() {
+    local dest="$1"
+    mkdir -p "$dest/docs/design" "$dest/tests" "$dest/LeanIn/Model" ||
+      setup_error "cannot create isolated LL6 tree"
+    cp "$repo_root/$contract_rel" "$dest/$contract_rel" ||
+      setup_error "cannot copy contract document into isolated LL6 tree"
+    cp "$repo_root/$proof_rel" "$dest/$proof_rel" ||
+      setup_error "cannot copy proof-strategy document into isolated LL6 tree"
+    cp "$repo_root/tests/formal-impact-contract.md" "$dest/tests/formal-impact-contract.md" ||
+      setup_error "cannot copy formal-impact map into isolated LL6 tree"
+    cp "$repo_root/$model_rel" "$dest/$model_rel" ||
+      setup_error "cannot copy model into isolated LL6 tree"
+  }
+
+  run_ll6_negative() {
+    local name="$1" tree="$2" expect="$3"
+    local w="$work/neg-$name" lg="$work/neg-$name.log" nrc=0
+    check_ll6 "$tree" "$w" "$lg" || nrc=$?
+    if [ "$nrc" -eq 0 ]; then
+      setup_error "LL6 negative control $name was not rejected"
+    fi
+    if [ "$nrc" -eq 2 ]; then
+      setup_error "LL6 negative control $name returned setup exit 2, expected assertion exit 1" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    if [ "$nrc" -ne 1 ]; then
+      setup_error "LL6 negative control $name returned $nrc, expected 1" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    if ! grep -Fq -- "$expect" "$lg"; then
+      setup_error "LL6 negative control $name did not report the expected relation: $expect" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    printf 'll6|role=negative-control|case=%s|rejected=1|expectedRelation=%s|done=1\n' "$name" "$expect"
+  }
+
+  local tree
+
+  tree="$work/tree-missing-section9-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdispose --changed\E/dispose-removed/g' "$tree/$contract_rel" ||
+    setup_error "LL6 section 9 term control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 section 9 term control did not change the contract"
+  run_ll6_negative "missing-section9-term" "$tree" "§9 missing term: dispose --changed"
+
+  tree="$work/tree-missing-section10-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qmark no obligation discharged\E/mark obligations discharged/g' "$tree/$contract_rel" ||
+    setup_error "LL6 section 10 term control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 section 10 term control did not change the contract"
+  run_ll6_negative "missing-section10-term" "$tree" "§10 missing term: mark no obligation discharged"
+
+  tree="$work/tree-broken-map-link"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's{\Q../../tests/formal-impact-contract.md\E}{../../tests/missing-formal-impact.md}g' "$tree/$contract_rel" ||
+    setup_error "LL6 broken map link control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 broken map link control did not change the contract"
+  run_ll6_negative "broken-map-link" "$tree" "§9 coverage map missing Markdown link destination: ../../tests/formal-impact-contract.md"
+
+  tree="$work/tree-removed-map-file"
+  build_ll6_tree "$tree"
+  rm "$tree/tests/formal-impact-contract.md" ||
+    setup_error "LL6 removed map control could not remove tests/formal-impact-contract.md"
+  run_ll6_negative "removed-map-file" "$tree" "§9 coverage map link does not resolve"
+
+  tree="$work/tree-plain-text-target-wrong-link"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's{(\*\*Formal-impact coverage map \(issue #274\)\.\*\*.*?)\[`tests/formal-impact-contract\.md`\]\(\.\./\.\./tests/formal-impact-contract\.md\)}{${1}[`tests/formal-impact-contract.md`](../../tests/missing-formal-impact.md) (../../tests/formal-impact-contract.md)}s' "$tree/$contract_rel" ||
+    setup_error "LL6 plain-text target control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 plain-text target control did not change the contract"
+  run_ll6_negative "plain-text-target-wrong-link" "$tree" "§9 coverage map missing Markdown link destination: ../../tests/formal-impact-contract.md"
+
+  tree="$work/tree-positive-proof-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not prove the implementation\E/proves the implementation/g' "$tree/$contract_rel" ||
+    setup_error "LL6 negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 negation control did not change the contract"
+  run_ll6_negative "positive-proof-claim" "$tree" "§9 missing term: do not prove the implementation"
+
+  tree="$work/tree-positive-discharge-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not discharge any obligation\E/discharge any obligation/g' "$tree/$contract_rel" ||
+    setup_error "LL6 discharge negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 discharge negation control did not change the contract"
+  run_ll6_negative "positive-discharge-claim" "$tree" "§9 missing term: do not discharge any obligation"
+
+  tree="$work/tree-positive-runtime-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not change runtime behavior\E/change runtime behavior/g' "$tree/$contract_rel" ||
+    setup_error "LL6 runtime negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 runtime negation control did not change the contract"
+  run_ll6_negative "positive-runtime-claim" "$tree" "§9 missing term: do not change runtime behavior"
+
+  tree="$work/tree-positive-proof-strategy-runtime-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qit adds no runtime behavior\E/it adds runtime behavior/g' "$tree/$proof_rel" ||
+    setup_error "LL6 proof-strategy runtime negation control copy failed"
+  cmp -s "$repo_root/$proof_rel" "$tree/$proof_rel" &&
+    setup_error "LL6 proof-strategy runtime negation control did not change the document"
+  run_ll6_negative "positive-proof-strategy-runtime-claim" "$tree" "proof-strategy missing term: adds no runtime behavior"
+
+  tree="$work/tree-missing-proof-strategy-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qof D38\E/of D37/g' "$tree/$proof_rel" ||
+    setup_error "LL6 proof-strategy term control copy failed"
+  cmp -s "$repo_root/$proof_rel" "$tree/$proof_rel" &&
+    setup_error "LL6 proof-strategy term control did not change the document"
+  run_ll6_negative "missing-proof-strategy-term" "$tree" "proof-strategy missing term: D38"
+
+  printf 'll6|role=summary|controls=10|status=accepted|done=1\n'
+  printf 'lower-layer-contract: LL6 assertions hold\n'
+}
+
+# =====================================================================================================
 # base — absence observation on an isolated base archive, with same-detector control and exposure check
 # =====================================================================================================
 
@@ -7033,5 +7358,6 @@ LL2) run_ll2 ;;
 LL3) run_ll3 ;;
 LL4) run_ll4 ;;
 LL5) run_ll5 ;;
+LL6) run_ll6 ;;
 base) run_base ;;
 esac

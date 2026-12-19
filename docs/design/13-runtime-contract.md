@@ -1900,6 +1900,18 @@ semaphore or mutex model, no native refinement, Lean/native ABI or compiler/FFI 
 no weak-memory or linearizability proof and no discharge of the eight obligations, whose
 `obligationDischarged` markers remain false.
 
+**Formal-impact coverage map (issue #274).** The checked formal-impact coverage map in
+[`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) links the
+native-seam/runtime subsystems and operations in scope — raw registry/withdraw, wake/waiter,
+owner-stop/close/drain, object ownership/refcounting, handoff, and loop/FFI — to the eight
+refinement obligations (`ObligationId`), the model declarations in this contract's model, and the
+behavior contracts under tests/. A change touching a mapped source surface records one
+disposition: `semantics preserved + matching controls`, `model updated`, or `new seam operation`.
+`tests/formal-impact-contract.sh` checks the map, model and contract links, rejects an
+unregistered native operation or primitive found in the seam sources, and rejects a touched
+surface without a valid disposition, with affirmative and negative controls in the same check
+invocation. The caller-driven command `tests/formal-impact-contract.sh dispose --changed <repository-relative path>` checks the dispositions of changed paths. The map and disposition are inventory/check only: they do not prove the implementation, do not discharge any obligation, do not change runtime behavior, add no public API route, and do not replace the model build, axiom audit or behavior contracts.
+
 ## 10. Non-goals and boundary
 
 - **No Sealean/zigolean implementation** (or other cleanroom native runtime code) is part of this
@@ -1963,6 +1975,16 @@ no weak-memory or linearizability proof and no discharge of the eight obligation
   commit-point binding and post-close cutoff, closed-take empty-queue refusal, and the
   invocation-order FIFO profile restriction, and leaves every listed residual open with no
   numerical refcount correspondence claimed.
+
+- **The formal-impact map neither proves nor discharges.** The coverage map and disposition
+  checker in [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) are
+  structural checks over existing obligations and contracts: they add no native refinement, ABI,
+  compiler/FFI or weak-memory proof, mark no obligation discharged, add no runtime behavior or
+  public route, and do not replace the model build or axiom audit. The disposition check is
+  caller-driven over changed paths and adds no hook or CI configuration; the command
+  `tests/formal-impact-contract.sh dispose --changed <repository-relative path>` checks changed
+  paths. Issue #274 records the map and disposition, and all eight obligations remain
+  undischarged.
 - **Explicit profile restrictions after issue #253.** The immediate-release profile requires
   `HistoryState.noOutstandingRequestCredit` for transfer-free completion `completeEmpty`,
   `completePaired` and call-form `HistoryStep.complete`, with `HistoryCompletionStep.completeReadCredit`
