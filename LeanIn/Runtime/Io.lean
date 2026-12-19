@@ -9026,10 +9026,12 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
       | .ok () =>
           if ci.direct then wakeDirectLoop ci
           return (do
-            if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
-            else if ← claim then
-              l.eraseStallSlot ticket
-              withdrawRawCtx ci.ctx ci.id .read ticket
+            let mine ← claim
+            l.eraseStallSlot ticket
+            if mine then
+              if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 0 then
+                withdrawRawCtx ci.ctx ci.id .read ticket
+              else pure ()
             else pure ())
   | none =>
       if ci.ctx == 0 then
@@ -9055,10 +9057,12 @@ def recvStallWithdrawable (c : Conn) (d : Std.Time.Millisecond.Offset) (size : U
             (.userError "Io.recvStallWithdrawable: the loop refused a read submission"))))
           return (do pure ())
         return (do
-          if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
-          else if ← claim then
-            defaultStallErase stallMirrors ticket
-            withdrawRawTicket ci.id .read ticket
+          let mine ← claim
+          defaultStallErase stallMirrors ticket
+          if mine then
+            if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 0 then
+              withdrawRawTicket ci.id .read ticket
+            else pure ()
           else pure ())
       else
         -- The owning loop has retired or was never registered; no wheel remains to sweep a live slot and the
@@ -9277,12 +9281,14 @@ def recvTimeoutWithdrawable (c : Conn)
         throw e
       if ci.direct then wakeDirectLoop ci
       let withdraw : IO Unit := do
+        let mine ← claim
         Task.Cancel.set timerCancel
         retireTimer
-        if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 1 then pure ()
-        else
-          let mine ← claim
-          if mine then abandonRead else pure ()
+        if mine then
+          if (← LeanIn.Runtime.AtomicUInt64.loadAcquire settled) == 0 then
+            abandonRead
+          else pure ()
+        else pure ()
       return withdraw
 
 /-- **Submit one raw read and report the admission outcome.** The two admission paths are `recvRawTicket`'s:
