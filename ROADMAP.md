@@ -179,6 +179,125 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "docs explain the disposition without workflow jargon in runtime source"
       ],
       "commit": "test: map native-seam formal impact and require dispositions"
+    },
+    {
+      "id": "E276",
+      "title": "Shared-executor and multi-carrier dispatch/wake optimization after the 64-connection capacity profile (#276)",
+      "outcome": "The dominant shared-executor/multi-carrier dispatch, wake and owner-route cost identified by C275 is attributed and reduced with bounded changes, preserving public APIs and exact no-lost-wake, owner-lane, stop/close/abort, gate-eligibility and formal-impact semantics. Before/after w1/w2/w4/w8 evidence records instructions/locks/buckets and paired medians/ranges without timing thresholds.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Sync.lean",
+        "c/netuv.c",
+        "LeanIn/Exe/DefuncEcho.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/multi-carrier.sh",
+        "bench/results/",
+        "docs/PERFORMANCE.md"
+      ],
+      "overlap": "advisory",
+      "order": 5,
+      "overlapNote": "Starts after C275's decision (C275 merged); shares Executor/Io/controls with D247 and is integrated by the conductor. No API/contract change.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "before/after raw 64-connection/multi-worker w1/w2/w4/w8 evidence with commit/date/commands/load/limits, bucket/symbol attribution and paired medians/ranges; no timing threshold",
+        "focused contract for changed dispatch/wake semantics and limits plus existing PR/MA/LI/CMS/PA/SC/SD/TO/RM/raw-registry/multi-carrier checks green",
+        "formal-impact disposition for any touched native seam/raw registry/wake/owner-stop path; no owner-lane/stop/close/abort/no-lost-wake regression"
+      ],
+      "commit": "perf: reduce shared-executor multi-carrier dispatch and wake cost"
+    },
+    {
+      "id": "H188",
+      "title": "Machine-entry/native-driver spike after the 0.27 capacity profile (#188)",
+      "outcome": "A time-boxed deep spike evaluates the executor Lean-side substrate re-expressed as machine entries and/or a native machine driver, using C275's saturation attribution to decide whether moving stepping/operation dispatch below the Lean object/lock/scheduler layer is architecturally worth doing. It records one prototype or measured model, the GC/ownership/continuation boundary, costs, risks and a go/no-go recommendation; no production code commitment.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/design/16-machine-entry-spike.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/design/12-machine-spec.md",
+        "docs/decisions.md",
+        "docs/proof-strategy.md"
+      ],
+      "overlap": "advisory",
+      "order": 6,
+      "overlapNote": "Research/decision spike; no runtime/C implementation changes. Shares design/decision docs with the native-verification track and is integrated by the conductor.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "written machine-entry/native-driver fit map anchored in C275 buckets and current machine/await paths",
+        "one bounded prototype or executable model/measurement showing expected cost movement and explicit GC/ownership/continuation/ABI boundaries, costs and risks",
+        "go/no-go recommendation and smallest next slice; no production code or contract commitment"
+      ],
+      "commit": "docs: spike machine-entry and native-driver boundary"
+    },
+    {
+      "id": "D247",
+      "title": "Stop-drain SD18T/SD18TN/SD24 hang: lost close settlement and stop ordering (#247)",
+      "outcome": "The pre-existing stop-drain hang family (SD18T/SD18TN/SD24/SD11) is diagnosed and fixed at the root cause: a lost close settlement or stop ordering defect around PinnedClient/owner-stop settlement and drain ordering. Focused stop/close/no-lost-settlement contracts pass on the fixed tree with base observations recorded; existing cancellation/drain/owner-lane contracts stay green.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/stop-drain-contract.md",
+        "tests/stop-drain-contract.sh",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "docs/design/05-cancellation.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/interface.md"
+      ],
+      "overlap": "advisory",
+      "order": 7,
+      "overlapNote": "Correctness item shares Executor/Io/controls with E276; both are bounded and integrated by the conductor. Base failures SD18T/SD18TN/SD24/SD11 already reproduced on 3be602b.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "root-cause diagnosis with base/fixed observations for SD18T/SD18TN/SD24/SD11; no timeout/skip masking or assertion weakening",
+        "focused stop-drain/settlement contract and existing stop/deadline/scope/cancellation/owner-lane checks green",
+        "no runtime behavior outside stop/close settlement/order changed; docs updated for any corrected semantics"
+      ],
+      "commit": "runtime: fix stop-drain lost close settlement and ordering"
+    },
+    {
+      "id": "C265",
+      "title": "sync_core channel: C trace driver and differential conformance harness (#265)",
+      "outcome": "A test-only C driver exercises the real exported c/sync_core.c channel operations and emits a deterministic transition/state trace, and a differential harness compares it with the P264 concrete Lean model on scripted and bounded exhaustive/random schedules. The result is empirical C-to-concrete-model conformance evidence with explicit platform/mutex assumptions, not a C-source proof or weak-memory claim.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "tests/sync-core-channel-trace-contract.md",
+        "tests/sync-core-channel-trace-contract.sh",
+        "tests/sync-core-channel-trace-driver.c",
+        "c/sync_core.c",
+        "LeanIn/Model/RuntimeContract.lean",
+        "tests/lower-layer-contract.md",
+        "tests/lower-layer-contract.sh",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/design/00-glossary.md",
+        "docs/interface.md"
+      ],
+      "overlap": "advisory",
+      "order": 8,
+      "overlapNote": "Follows P264 (merged); touches tests and lower-layer docs/model alignment only, integrated by the conductor.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "test-only C trace driver over real exported sync_core channel operations with deterministic scripted traces and a bounded generated schedule suite",
+        "differential harness compares C traces with the concrete Lean model and rejects mutation/negative controls; explicit pthread/mutex/ABI assumptions and C-source-proof limit stated",
+        "no production behavior change; existing build/LL/raw-registry/native-sync contracts green"
+      ],
+      "commit": "test: add sync_core channel C trace conformance harness"
     }
   ]
 }
