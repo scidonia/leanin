@@ -154,6 +154,17 @@ contract over the emitted term do not change the TCB rows, the 12 trusted-base a
 obligations or the P8 open status: no assumption or obligation is discharged, and no native refinement, Lean/native
 ABI mapping, compiler/FFI correspondence, weak-memory or linearizability claim is added.
 
+**Formal-impact coverage map (issue #274).** The checked map in
+[`tests/formal-impact-contract.md`](../tests/formal-impact-contract.md) and the model in
+[`LeanIn/Model/RuntimeContract.lean`](../LeanIn/Model/RuntimeContract.lean) tie the native-seam
+subsystems — raw registry/withdraw, wake/waiter, owner-stop/close/drain, object ownership/refcounting,
+handoff, and loop/FFI — to the eight undischarged obligations of D38, the
+model declarations and the behavior contracts under tests/. A change touching a listed source
+surface records one disposition: `semantics preserved + matching controls`, `model updated`, or
+`new seam operation`. `tests/formal-impact-contract.sh` rejects an unregistered native
+operation/primitive or a missing disposition, requiring a valid disposition for every touched
+mapped surface, with affirmative and negative controls in the same check invocation. The caller-driven command `tests/formal-impact-contract.sh dispose --changed <repository-relative path>` checks the changed paths; it adds no hook or CI configuration. The map is an inventory and structural check, not a proof or refinement of the C or Lean runtime: the TCB rows, model obligations and the eight undischarged obligations remain unchanged, it adds no runtime behavior, and no claim beyond the named controls is added.
+
 ## 3. The property ladder
 
 Stated so that each rung is independently meaningful and independently provable.

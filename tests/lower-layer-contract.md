@@ -9,10 +9,11 @@ required sections and section-scoped normative wording, the backend-neutral capa
 declarations, corrected protocol semantics, axiom audit and source restrictions, and the
 assumption/obligation register plus non-goals.
 
-Every scenario acts on an external file, build or compile boundary. LL1, LL2, LL3 and LL5 read
-tracked documentation and Lean source files through named parsers and synthetic copies; LL4 builds
-`LeanIn.Model.RuntimeContract` under the pinned Lean toolchain and compiles a temporary Lean checker
-that imports the module. No scenario reaches a network service, a language model or a live clock.
+Every scenario acts on an external file, build or compile boundary. LL1, LL2, LL3, LL5 and LL6
+read tracked documentation and Lean source files through named parsers and synthetic copies; LL4
+builds `LeanIn.Model.RuntimeContract` under the pinned Lean toolchain and compiles a temporary
+Lean checker that imports the module. No scenario reaches a network service, a language model or a
+live clock.
 All temporary copies, extracted sections, checker source and logs live under a `mktemp -d`
 directory removed on exit; no tracked file is written outside this fixture and its Markdown page.
 One invocation runs one selected scenario.
@@ -27,6 +28,7 @@ nix develop -c bash tests/lower-layer-contract.sh LL2
 nix develop -c bash tests/lower-layer-contract.sh LL3
 nix develop -c bash tests/lower-layer-contract.sh LL4
 nix develop -c bash tests/lower-layer-contract.sh LL5
+nix develop -c bash tests/lower-layer-contract.sh LL6
 nix develop -c bash tests/lower-layer-contract.sh base
 nix develop -c bash tests/lower-layer-contract.sh base --base-root /absolute/path/to/isolated/base/archive
 ```
@@ -55,9 +57,10 @@ not a setup failure.
 
 ## Records and parsing
 
-The fixture prints one `ll1|...`/`ll2|...`/`ll3|...`/`ll4|...`/`ll5|...` record per control or
-relation group, each ending `|done=1`, and one `lower-layer-contract|role=...` line per base role.
-Records are `|`-separated `key=value` fields; a field helper requires one nonempty occurrence.
+The fixture prints one `ll1|...`/`ll2|...`/`ll3|...`/`ll4|...`/`ll5|...`/`ll6|...` record per
+control or relation group, each ending `|done=1`, and one `lower-layer-contract|role=...` line per
+base role. Records are `|`-separated `key=value` fields; a field helper requires one nonempty
+occurrence.
 Relations bind compared values to named fields or to parsed document/Lean structures rather than
 checking token presence in concatenated text: sections are extracted by exact `##` heading and
 searched only in their own body; capability operations are bound across the §8 table and the model's
@@ -72,12 +75,25 @@ are same-run controls: each must be rejected by the same detector the scenario u
 copy and the real files must be accepted. A control that fails to behave as required is a setup
 failure (exit `2`).
 
+LL6 extracts the formal-impact paragraph from §9 of `docs/design/13-runtime-contract.md`, the
+formal-impact bullet from §10, and the formal-impact paragraph from §2 of `docs/proof-strategy.md`
+within its own section body, normalizes paragraph whitespace, requires the named terms and
+dispositions inside each extracted block, and resolves the relative coverage-map and model links
+from the owning page's directory within the checked tree. A missing linked map file inside a
+temporary tree is a scenario assertion failure (exit `1`), not a setup failure.
+
 ## Limits
 
-- LL1, LL2, LL3 and LL5 are deterministic text/structure checks over the tracked files. They show
-  the required wording, sections, links, registers and capability bindings are present in their
-  owning locations and agree; they cannot establish semantic coverage or prove the prose is
-  mathematically sufficient.
+- LL1, LL2, LL3, LL5 and LL6 are deterministic text/structure checks over the tracked files. They
+  show the required wording, sections, links, registers, formal-impact cross-document relations
+  and capability bindings are present in their owning locations and agree; they cannot establish
+  semantic coverage or prove the prose is mathematically sufficient.
+- LL6 binds the formal-impact paragraph in contract §9, the non-proof and non-discharge bullet in
+  contract §10, and the formal-impact paragraph in `docs/proof-strategy.md` §2 to the coverage map
+  and model links, the six surface areas, all three disposition tokens, `dispose --changed`, the
+  test-only limits and the recorded undischarged status; it checks structural cross-references and
+  same-run negative controls only and cannot establish semantic coverage, prove a refinement,
+  discharge any obligation, change the TCB rows or observe runtime behavior.
 - LL4 checks the pure abstract protocol model's declarations, kernel-checked theorems, compiled
   example proofs over model transitions and witnesses, evaluated values read from model definitions
   (including the computed channel terminals, ring A/B states, reachable I/O sample and history
@@ -1600,3 +1616,61 @@ guarantees, implementation duties and optional adapter choices, missing dependen
 progress premises, undischarged refinement obligations with propositions/events/layers and a shared
 trace-refinement criterion, and recorded non-goals, with the contract and model register agreeing
 item-for-item.
+
+## LL6 — Formal-impact cross-document relations
+
+**Actor.** A LeanIn maintainer/tooling check reading the tracked contract, proof-strategy and
+formal-impact map pages through the fixture's section and paragraph parsers.
+
+**Boundary.** `docs/design/13-runtime-contract.md` §9–§10, `docs/proof-strategy.md` §2,
+`tests/formal-impact-contract.md` and `LeanIn/Model/RuntimeContract.lean` on disk, plus isolated
+`mktemp -d` trees holding copies of those files. No network service, model call or live clock is
+reached.
+
+**Given.** The three documentation files and the model file exist; the fixture extracts each
+required section by exact `##` heading, extracts the formal-impact paragraph or bullet inside its
+own section body, normalizes its whitespace, parses actual Markdown link destinations from the
+extracted block, and resolves each actual destination relative to the owning page's directory
+within the checked tree.
+
+**When.** The fixture runs `LL6`: it checks the §9 Formal-impact paragraph, the §10 Formal-impact
+bullet and the proof-strategy §2 Formal-impact paragraph against the required terms, links and
+test-only limits; and runs same-run negative controls on temporary tree copies that remove or
+change a §9 term, remove or change a §10 term, break the coverage-map link, keep the expected
+coverage-map target string as plain text while changing the §9 Markdown link destination to a
+missing target, remove the linked map file, replace the `do not prove the implementation`
+negation with a positive proof claim, replace `do not discharge any obligation` with the
+affirmative `discharge any obligation`, replace `do not change runtime behavior` with the
+affirmative `change runtime behavior`, replace proof-strategy's `it adds no runtime behavior`
+with `it adds runtime behavior`, and change the proof-strategy D38 reference.
+
+**Then.** Contract §9 contains the unique heading
+`## 9. Trusted-base assumptions and refinement obligations` and its Formal-impact paragraph names
+the resolved coverage map link `../../tests/formal-impact-contract.md`, the six surfaces (raw
+registry/withdraw, wake/waiter, owner-stop/close/drain, object ownership/refcounting, handoff,
+loop/FFI), `ObligationId`, behavior contracts, the three exact dispositions
+(`semantics preserved + matching controls`, `model updated`, `new seam operation`),
+`dispose --changed`, an unregistered native operation or primitive, a valid disposition,
+affirmative and negative controls, and the exact negative test-only claims `do not prove the
+implementation`, `do not discharge any obligation` and `do not change runtime behavior`. Contract §10 contains the unique heading
+`## 10. Non-goals and boundary` and its Formal-impact bullet names the resolved coverage map link,
+structural checks, add no native refinement, mark no obligation discharged, add no runtime
+behavior or public route, do not replace the model build or axiom audit, all eight obligations
+remain undischarged, caller-driven behavior and no hook or CI configuration. Proof-strategy §2
+(before §3) contains its Formal-impact paragraph naming D38, the resolved map link
+`../tests/formal-impact-contract.md` and model link `../LeanIn/Model/RuntimeContract.lean`, the
+six surfaces, eight undischarged obligations, model declarations, behavior contracts, all three
+dispositions, `dispose --changed`, rejection of an unregistered native operation/primitive or a
+missing disposition, unchanged TCB rows, that it is not a proof or refinement, `adds no runtime
+behavior` and a structural check. Every expected target appears as an actual Markdown link destination in
+its owning block and resolves within the checked tree; a paragraph that holds the target string
+only as plain text while its Markdown link points elsewhere is rejected. Each negative control is
+rejected at its own assertion (exit `1`) by the same parser while the real tree and copies are
+accepted; same-detector controls turn each proof, discharge and runtime claim affirmative and
+wait for the matching missing-term assertion, and the fixture prints `ll6|...|done=1` records for
+the positive and negative controls.
+
+**Why.** The coverage map and disposition checker are only a structural input to the contract and
+proof strategy; the documentation must keep the same surfaces, obligations, dispositions, command
+and non-claim limits in their owning sections without turning the map into a proof, refinement or
+obligation discharge.
