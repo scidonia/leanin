@@ -23034,6 +23034,8 @@ def runMode (args : List String) : IO UInt32 := do
   IO (Option (Except IO.Error LeanIn.Runtime.Result → IO Unit))
 @[extern "np_ctx_raw_count_t"] private opaque npOverflowRawCountT (ctx : UInt64) : IO UInt32
 @[extern "np_ctx_raw_live_t"] private opaque npOverflowRawLiveT (ctx : UInt64) : IO Bool
+@[extern "np_ctx_raw_take_all"] private opaque npOverflowRawTakeAll (ctx : UInt64) :
+  IO (Array (Except IO.Error LeanIn.Runtime.Result → IO Unit))
 
 /-- **Overflow occupancy and take control on an isolated fresh context.** Registers two tickets on one key so
 the second enters the overflow pool, checks both are taken exactly once in reverse registration order, then
@@ -23105,6 +23107,57 @@ private def rawOverflowControl : IO Unit := do
   let freed ← LeanIn.Runtime.npUvCtxFree ctx
   unless freed == 1 do
     throw (IO.userError s!"raw overflow control: context free returned {freed}, expected 1")
+  let ctx2 ← LeanIn.Runtime.npUvCtxNew
+  unless ctx2 != 0 do
+    throw (IO.userError "raw overflow control: a fresh take_all context was refused")
+  let ta1 : UInt64 := 201
+  let ta2 : UInt64 := 202
+  let ra1 ← npOverflowRawRegisterT ctx2 4000 0 ta1 k
+  let ra2 ← npOverflowRawRegisterT ctx2 4000 0 ta2 k
+  unless ra1 == 1 && ra2 == 1 do
+    throw (IO.userError s!"raw overflow control: take_all registrations did not both return 1 (ra1={ra1}, ra2={ra2})")
+  let ca1 ← npOverflowRawCountT ctx2
+  unless ca1 == 2 do
+    throw (IO.userError s!"raw overflow control: count before take_all was {ca1}, expected 2")
+  let liveTa ← npOverflowRawLiveT ctx2
+  unless liveTa do
+    throw (IO.userError "raw overflow control: live flag was false before take_all")
+  let takenAll ← npOverflowRawTakeAll ctx2
+  unless takenAll.size == 2 do
+    throw (IO.userError s!"raw overflow control: take_all returned size {takenAll.size}, expected 2")
+  let ca2 ← npOverflowRawCountT ctx2
+  unless ca2 == 0 do
+    throw (IO.userError s!"raw overflow control: count after take_all was {ca2}, expected 0")
+  let liveAfterTa ← npOverflowRawLiveT ctx2
+  unless liveAfterTa == false do
+    throw (IO.userError "raw overflow control: live flag remained true after take_all")
+  let taTake1 ← npOverflowRawTakeT ctx2 4000 0 ta1
+  unless taTake1.isNone do
+    throw (IO.userError "raw overflow control: take_all left the primary ticket takeable")
+  let taTake2 ← npOverflowRawTakeT ctx2 4000 0 ta2
+  unless taTake2.isNone do
+    throw (IO.userError "raw overflow control: take_all left the overflow ticket takeable")
+  let freedTa ← LeanIn.Runtime.npUvCtxFree ctx2
+  unless freedTa == 1 do
+    throw (IO.userError s!"raw overflow control: take_all context free returned {freedTa}, expected 1")
+  let ctx3 ← LeanIn.Runtime.npUvCtxNew
+  unless ctx3 != 0 do
+    throw (IO.userError "raw overflow control: a fresh drain context was refused")
+  let dr1 : UInt64 := 301
+  let dr2 : UInt64 := 302
+  let rd1 ← npOverflowRawRegisterT ctx3 4000 0 dr1 k
+  let rd2 ← npOverflowRawRegisterT ctx3 4000 0 dr2 k
+  unless rd1 == 1 && rd2 == 1 do
+    throw (IO.userError s!"raw overflow control: drain registrations did not both return 1 (rd1={rd1}, rd2={rd2})")
+  let cd1 ← npOverflowRawCountT ctx3
+  unless cd1 == 2 do
+    throw (IO.userError s!"raw overflow control: count before drain was {cd1}, expected 2")
+  let liveDr ← npOverflowRawLiveT ctx3
+  unless liveDr do
+    throw (IO.userError "raw overflow control: live flag was false before drain")
+  let freedDr ← LeanIn.Runtime.npUvCtxFree ctx3
+  unless freedDr == 1 do
+    throw (IO.userError s!"raw overflow control: drain context free returned {freedDr}, expected 1")
 
 /-- **Run the named mode, then stop the I/O loop this process started.**
 

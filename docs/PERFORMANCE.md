@@ -4460,6 +4460,118 @@ bench/results/campaign-lock-hotpath-14a0ea4.md
 bench/results/lock-hotpath-harness-14a0ea4.sh
 ```
 
+## A261: raw-registry overflow fast-out and settled-withdrawal skip (measured on `6f0499f`)
+
+### A261.1 Provenance and method
+
+These rows were measured on 2026-12-19 in the UTC window 14:28:13Z–14:31:00Z
+on shared host `guanyin`, kernel `6.18.68`, AMD Ryzen 9 7950X3D 16-Core
+Processor, 32 online logical CPUs, in the nix dev shell with Lean `4.35.0`.
+Both sides are isolated archives: the base was base commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8` (`8e75510`) at
+`/tmp/r261a-final2-base`; the head was commit
+`6f0499f8d2e4801a15ccf531b66223f741053acd` (`6f0499f`) at
+`/tmp/r261a-final2-head`. Both sides are deterministic callgrind instruction
+counts from the same workload shape.
+
+The runtime change removes redundant work on the raw ticketed registry path.
+The registry tracks overflow occupancy under `raw_lock`, and
+`np_ctx_raw_take_t` skips the `raw_extra` scan when the primary slot misses
+and overflow is empty. Withdrawable raw operations set a synchronous settled
+marker before queued delivery (`beforeDeliver` hook on `recvRawTicket`) and
+their returned withdrawal action skips the exact-ticket native lookup when
+that marker is set; stall and timeout withdrawals preserve claim ordering:
+take the claim first, then erase the stall slot or cancel and retire the
+timer, with only native withdrawal gated on the claim winning and `settled==0`.
+
+Workload shape: compiled pinned-body echo over `PinnedConn` through
+`serveGroupCarriers` on a one-worker executor and one carrier over local
+loopback, with `conns=1`, `rounds=200` and `payload=16` (200 echo requests
+over one connection). Commands, with base commit `8e75510` and head commit
+`6f0499f`:
+
+```text
+rm -rf /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
+mkdir -p /tmp/r261a-final2-base /tmp/r261a-final2-head /tmp/r261a-final2-measure
+git archive 8e75510b78165c89c7d1f1207c4e1de42dc093f8 | tar -x -C /tmp/r261a-final2-base
+git archive 6f0499f8d2e4801a15ccf531b66223f741053acd | tar -x -C /tmp/r261a-final2-head
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side base --tree /tmp/r261a-final2-base --out /tmp/r261a-final2-measure --commit 8e75510b78165c89c7d1f1207c4e1de42dc093f8 --conns 1 --rounds 200 --payload 16
+nix develop -c bash tests/machine-direct-connection-contract.sh MEASURE --workload pinned-await --side head --tree /tmp/r261a-final2-head --out /tmp/r261a-final2-measure --commit 6f0499f8d2e4801a15ccf531b66223f741053acd --conns 1 --rounds 200 --payload 16
+```
+
+Shared-host load averages (1/5/15-minute), before and after: base `8e75510`
+`21.16,16.01,10.75` before and `21.16,16.01,10.75` after; head `6f0499f`
+`15.99,16.09,11.65` before and `15.35,15.96,11.63` after. Lock symbol for the
+lock-count row: `pthread_mutex_lock+pthread_mutex_unlock`. Counts were read from
+the raw callgrind dumps at `/tmp/r261a-final2-measure/pinned-await-base.cg.base`
+and `/tmp/r261a-final2-measure/pinned-await-head.cg.head`, and self instruction
+counts from `callgrind_annotate --inclusive=no` on those dumps.
+
+### A261.2 Observed results
+
+All rows carry their commit; deltas are head `6f0499f` against base `8e75510`.
+
+| quantity (callgrind client phase) | base `8e75510` | head `6f0499f` | delta |
+| --- | --- | --- | --- |
+| total Ir (callgrind client phase) | 40683145 | 29329567 | -11353578 (-27.91% change vs base total client-phase Ir) |
+| locks (`pthread_mutex_lock+pthread_mutex_unlock`) | 1070616 | 1039120 | -31496 |
+| `np_ctx_raw_take_t` self Ir (callgrind_annotate --inclusive=no; share of total client-phase Ir) | 11548400 (28.39% share) | 46000 (0.16% share) | -11502400 |
+| `np_ctx_raw_take_t` calls | 800 | 400 | -400 |
+| `withdrawRawCtx` calls | 400 | 0 | -400 |
+
+`np_ctx_raw_take_t` call breakdown: base `8e75510` 800 = `withdrawRawCtx` 400
++ `rawResume` 200 + `readDone` 200; head `6f0499f` 400 = `withdrawRawCtx` 0 +
+`rawResume` 200 + `readDone` 200. The `keyCounts` fields were unchanged on the
+measured workload except two: at base `8e75510` `pinnedAwaitOp=86793`,
+`commitCallerItem=26800`, `OwnerStop_register=29637`, `OwnerStop_commit=36846`
+and `OwnerStop_identifies=29565`, against the same values at head `6f0499f`;
+`recvAsync` read 852195 at base `8e75510` and 858795 at head `6f0499f`, and
+`sendAsyncCore` read 761200 at base `8e75510` and 774800 at head `6f0499f`.
+That small `recvAsync`/`sendAsyncCore` rise comes from the per-operation
+settlement flag wrapper; total Ir is still lower.
+
+### A261.3 Decision and limits
+
+Decision: keep. The raw-registry path stops scanning an empty `raw_extra`
+overflow list and skips the exact-ticket native lookup for a settled
+withdrawal, so the deterministic `total Ir (callgrind client phase)` row at
+`docs/PERFORMANCE.md:4516` (40683145 at base `8e75510` vs 29329567 at head
+`6f0499f`), the `locks (pthread_mutex_lock+pthread_mutex_unlock)` row at
+`docs/PERFORMANCE.md:4517` (1070616 vs 1039120), the `np_ctx_raw_take_t`
+self Ir row at `docs/PERFORMANCE.md:4518` (11548400 vs 46000, measured by
+`callgrind_annotate --inclusive=no`), the `np_ctx_raw_take_t` calls row at
+`docs/PERFORMANCE.md:4519` (800 vs 400), and the `withdrawRawCtx` calls row
+at `docs/PERFORMANCE.md:4520` (400 vs 0) are lower at head `6f0499f`.
+
+Remeasurement trigger: re-measure the headline rows using the A261.1
+`MEASURE --workload pinned-await` commands on a fresh clean base/head archive
+pair whenever raw-registry occupancy accounting (`raw_extra_count` in
+`c/netuv.c`, `np_ctx_raw_register_t`, or the `np_ctx_raw_take_t` fast-out),
+the `recvRawTicket` delivery/settlement path (`beforeDeliver` and the
+withdrawable completion markers in `LeanIn/Runtime/Io.lean`), or the
+withdrawable raw-operation settlement/claim guards (`recvWithdrawable`,
+`sendWithdrawable`, `sendAllWithdrawable`, `recvStallWithdrawable`,
+`recvTimeoutWithdrawable`) change; these rows describe only measured revision
+`6f0499f`.
+
+The settled marker is set synchronously when the raw callback enters Lean
+before queued delivery; a concurrent withdrawal in the residual interval
+between native take returning a registration and Lean executing that marker
+can still observe 0 and perform one exact-ticket take that misses (safe under
+exact-ticket validation and the fast-out). The interval is not eliminated;
+closing it needs C-side state.
+
+Limits: local loopback, one-worker executor and one carrier, compiled
+pinned-body echo under callgrind's client phase; the evidence is deterministic
+instruction attribution only. No timing or throughput threshold is set and no
+timing or throughput claim is made. Raw callgrind dumps, annotation files and
+logs (`/tmp/r261a-final2-measure/pinned-await-base.cg.base`,
+`/tmp/r261a-final2-measure/pinned-await-head.cg.head`,
+`/tmp/r261a-final2-measure/pinned-await-base.annotate.txt`,
+`/tmp/r261a-final2-measure/pinned-await-head.annotate.txt`,
+`/tmp/r261a-final2-base.log`, `/tmp/r261a-final2-head.log`) are external scratch
+outside the repository and are not committed.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method
