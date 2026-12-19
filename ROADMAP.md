@@ -206,6 +206,60 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
           ]
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "E276 census re-pin: include DM6 census consistency pins",
+      "changes": [
+        {
+          "item": "E276",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh",
+            "tests/direct-machine-fast-path-contract.md",
+            "tests/direct-machine-fast-path-contract.sh"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/0.27",
@@ -344,7 +398,9 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "docs/design/02-sharing.md",
         "docs/decisions.md",
         "tests/dogfood-census-contract.md",
-        "tests/dogfood-census-contract.sh"
+        "tests/dogfood-census-contract.sh",
+        "tests/direct-machine-fast-path-contract.md",
+        "tests/direct-machine-fast-path-contract.sh"
       ],
       "overlap": "advisory",
       "order": 5,
