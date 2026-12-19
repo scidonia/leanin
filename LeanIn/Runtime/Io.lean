@@ -4247,10 +4247,13 @@ private def claim (l : Listener) (cell : Task.Join (Except IO.Error Result))
 /-- **Drain the foreign accept registrations posted to this loop.** Runs on the owning carrier before the
 drive's idle test: the claim either parks the accept in the table the owner is about to inspect (so the
 owner polls the listener) or settles an immediate outcome (an arrived connection or a recorded accept error)
-into the accept's own cell. A registration and the owner's drive obligation are therefore one ordered step on
-the owner's thread, not a table write followed by a wake that can race the owner's park. -/
-private def CarrierLoop.drainAcceptRegs (l : CarrierLoop) : IO Unit := do
-  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.acceptPending) == 0 then return
+into the accept's own cell, pushing the shared continuation. A registration and the owner's drive obligation
+are therefore one ordered step on the owner's thread, not a table write followed by a wake that can race the
+owner's park. Returns `true` when any registration resolved an immediate `.error` or `.ok (some id)` outcome,
+so `driveOnce` yields to the carrier loop for a `takeFor` recheck before any native poll; `false` when nothing
+was pending or every claimed registration parked its accept (`.ok none`). -/
+private def CarrierLoop.drainAcceptRegs (l : CarrierLoop) : IO Bool := do
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.acceptPending) == 0 then return false
   let regs ← l.acceptQueue.atomically do
     let r ← get
     match r with
@@ -4258,11 +4261,17 @@ private def CarrierLoop.drainAcceptRegs (l : CarrierLoop) : IO Unit := do
     | none => pure ()
     LeanIn.Runtime.AtomicUInt64.storeRelease l.acceptPending 0
     pure (r.getD [])
+  let mut resolved := false
   for reg in regs.reverse do
     match ← claim reg.listener reg.cell reg.push with
-    | .error e      => Task.Join.resolve reg.cell reg.push (.error e)
-    | .ok (some id) => Task.Join.resolve reg.cell reg.push (.ok (.accepted id))
-    | .ok none      => pure ()
+    | .error e =>
+        Task.Join.resolve reg.cell reg.push (.error e)
+        resolved := true
+    | .ok (some id) =>
+        Task.Join.resolve reg.cell reg.push (.ok (.accepted id))
+        resolved := true
+    | .ok none => pure ()
+  return resolved
 
 /-- **A direct read completed.** The high-bit stamp never enters the general raw registry: the exact direct slot
 is taken here, its bytes are taken with the same read ticket, and the callback runs inline on the loop owner
@@ -5466,8 +5475,10 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   l.requireOwner
   -- Foreign accept registrations are claimed here, on the owner, before every drive path (including the
   -- due-timer early returns and the no-wait poll branch below). The claim either parks the accept in the
-  -- table the idle test inspects or settles the accept's own cell directly.
-  l.drainAcceptRegs
+  -- table the idle test inspects or settles the accept's own cell directly; an immediate resolution pushed a
+  -- shared continuation, so return before any native poll setup and let the carrier loop's `takeFor` drain it.
+  let resolved ← l.drainAcceptRegs
+  if resolved then return true
   -- The reading the wheel's due test uses, and the base of the poll timeout below. A live loop reads the
   -- monotone clock as before; a loop a harness clock has armed reads that clock's virtual instant, so an
   -- advance moves every harness deadline on this loop without any wall time passing.

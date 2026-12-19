@@ -8,11 +8,12 @@
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH2
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH3
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH4
+#   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh EVIDENCE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh all
 #
-# The shell builds `controls` once, runs the strict record-detector self-test (accepting the four canonical
+# The shell builds `controls` once, runs the strict record-detector self-test (accepting the five canonical
 # LH records and the PWC4 record shape, rejecting structural and relational near-misses), then invokes
 # `lake exe controls --lock-hotpath <case>` under an external watchdog. Each live record must print exactly one
 # line after the controls baseline header, in the exact field order below, and satisfy the case's relations.
@@ -21,8 +22,9 @@
 # instead of building or running `controls`; it checks the documented measurement/evidence claims and historical
 # §1-§17 boundary without git or a live clock. `SCOPE` pins the protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact union of L256's paths, merged release/0.26.0 paths, and the
-# authorized integration paths); without `.git` metadata it runs the file and symbol checks only.
+# path allowlist against the base commit (the exact union of L256's paths, merged release/0.26.0 paths, the
+# authorized integration paths, and the 14 E276 evidence paths); without `.git` metadata it runs the file
+# and symbol checks only.
 #
 # Exit status: 0 the scenario's Then and all same-run controls hold (for EVIDENCE, every evidence assertion holds);
 # 1 the selected scenario's Then fails on its record fields, relations or evidence content; 2 setup before the
@@ -71,9 +73,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-  PARSER | LH1 | LH2 | LH3 | LH4 | EVIDENCE | SCOPE | all) ;;
+  PARSER | LH1 | LH2 | LH3 | LH4 | LH5 | EVIDENCE | SCOPE | all) ;;
   *)
-    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|EVIDENCE|SCOPE|all" \
+    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|LH5|EVIDENCE|SCOPE|all" \
       "got '${scenario}'"
     ;;
 esac
@@ -89,6 +91,7 @@ expected_fields_for() {
     LH2) printf '%s' "case localParkedBeforePush localValue sharedParkedBeforePush sharedValue cycles heldAfter parkedAfter" ;;
     LH3) printf '%s' "case parkedBeforeClose receiverResult closeWokeReceiver preStopAdmission admittedAfterStopRan postStopAdmission heldAfter stopping" ;;
     LH4) printf '%s' "case nestedOwnerDrive foreignStartedBeforeRelease foreignDrive sessionReleased postReleaseDrive errors" ;;
+    LH5) printf '%s' "case offLaneParked offLaneValue offLaneDelivered onLanePushAccepted onLaneDelivered onLaneValue stoppedAdmission stoppedDelivered heldAfter parkedAfter stopping" ;;
     *) return 1 ;;
   esac
 }
@@ -99,6 +102,7 @@ canonical_record_for() {
     LH2) printf '%s' "record:lockhotpath|case=LH2|localParkedBeforePush=yes|localValue=41|sharedParkedBeforePush=yes|sharedValue=42|cycles=2|heldAfter=0|parkedAfter=0" ;;
     LH3) printf '%s' "record:lockhotpath|case=LH3|parkedBeforeClose=yes|receiverResult=closed|closeWokeReceiver=yes|preStopAdmission=accepted|admittedAfterStopRan=yes|postStopAdmission=refused|heldAfter=0|stopping=yes" ;;
     LH4) printf '%s' "record:lockhotpath|case=LH4|nestedOwnerDrive=ok|foreignStartedBeforeRelease=yes|foreignDrive=ok|sessionReleased=yes|postReleaseDrive=ok|errors=none" ;;
+    LH5) printf '%s' "record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes" ;;
     *) return 1 ;;
   esac
 }
@@ -252,6 +256,20 @@ check_case_relations() {
       expect_pairs nestedOwnerDrive=ok foreignStartedBeforeRelease=yes foreignDrive=ok \
         sessionReleased=yes postReleaseDrive=ok errors=none || return 1
       ;;
+    LH5)
+      local k
+      for k in offLaneValue offLaneDelivered onLaneDelivered onLaneValue stoppedDelivered heldAfter parkedAfter; do
+        numeric_field "$k" || return 1
+      done
+      local off_value=$((10#${REC[offLaneValue]}))
+      local on_value=$((10#${REC[onLaneValue]}))
+      if [ "$off_value" -eq "$on_value" ]; then
+        CHECK_ERROR="offLaneValue=$off_value equals onLaneValue=$on_value, expected distinct sentinels"; return 1
+      fi
+      expect_pairs offLaneParked=yes offLaneValue=71 offLaneDelivered=1 \
+        onLanePushAccepted=yes onLaneDelivered=1 onLaneValue=72 \
+        stoppedAdmission=refused stoppedDelivered=0 heldAfter=0 parkedAfter=0 stopping=yes || return 1
+      ;;
     *)
       CHECK_ERROR="unknown case $case_id"
       return 1
@@ -269,7 +287,7 @@ check_record() {
 
 run_parser_selftest() {
   local c line expected rejected=0
-  for c in LH1 LH2 LH3 LH4; do
+  for c in LH1 LH2 LH3 LH4 LH5; do
     line="$(canonical_record_for "$c")"
     expected="$(expected_fields_for "$c")"
     if ! check_record_structural "$c" "$line"; then
@@ -294,11 +312,12 @@ run_parser_selftest() {
     fi
   done
 
-  local lh1 lh2 lh3 lh4
+  local lh1 lh2 lh3 lh4 lh5
   lh1="$(canonical_record_for LH1)"
   lh2="$(canonical_record_for LH2)"
   lh3="$(canonical_record_for LH3)"
   lh4="$(canonical_record_for LH4)"
+  lh5="$(canonical_record_for LH5)"
 
   expect_reject_structural() {
     local name="$1" case_id="$2" candidate="$3" fields
@@ -357,8 +376,51 @@ run_parser_selftest() {
     # comma is syntax-valid; this relation still rejects because errors must be none
     expect_reject_relation "wrong-errors" LH4 "$mut"
   fi
+  mut="${lh5/|offLaneDelivered=1/}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 missing-field mutation"
+  expect_reject_structural "LH5-missing-field" LH5 "$mut"
+  expect_reject_structural "LH5-extra-field" LH5 "$lh5|extra=1"
+  mut="${lh5/|offLaneValue=71|offLaneDelivered=1/|offLaneDelivered=1|offLaneValue=71}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 reordered-field mutation"
+  expect_reject_structural "LH5-reordered-fields" LH5 "$mut"
+  mut="${lh5/offLaneParked=yes/offLaneParked=no}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong offLaneParked mutation"
+  expect_reject_relation "LH5-wrong-offLaneParked" LH5 "$mut"
+  mut="${lh5/offLaneValue=71/offLaneValue=70}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong offLaneValue mutation"
+  expect_reject_relation "LH5-wrong-offLaneValue" LH5 "$mut"
+  mut="${lh5/offLaneValue=71/offLaneValue=72}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 duplicate-sentinel mutation"
+  expect_reject_relation "LH5-duplicate-sentinel" LH5 "$mut"
+  mut="${lh5/offLaneDelivered=1/offLaneDelivered=0}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong offLaneDelivered mutation"
+  expect_reject_relation "LH5-wrong-offLaneDelivered" LH5 "$mut"
+  mut="${lh5/onLanePushAccepted=yes/onLanePushAccepted=no}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong onLanePushAccepted mutation"
+  expect_reject_relation "LH5-wrong-onLanePushAccepted" LH5 "$mut"
+  mut="${lh5/onLaneDelivered=1/onLaneDelivered=2}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong onLaneDelivered mutation"
+  expect_reject_relation "LH5-wrong-onLaneDelivered" LH5 "$mut"
+  mut="${lh5/onLaneValue=72/onLaneValue=71}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong onLaneValue mutation"
+  expect_reject_relation "LH5-wrong-onLaneValue" LH5 "$mut"
+  mut="${lh5/stoppedAdmission=refused/stoppedAdmission=accepted}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong stoppedAdmission mutation"
+  expect_reject_relation "LH5-wrong-stoppedAdmission" LH5 "$mut"
+  mut="${lh5/stoppedDelivered=0/stoppedDelivered=1}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong stoppedDelivered mutation"
+  expect_reject_relation "LH5-wrong-stoppedDelivered" LH5 "$mut"
+  mut="${lh5/heldAfter=0/heldAfter=1}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong heldAfter mutation"
+  expect_reject_relation "LH5-wrong-heldAfter" LH5 "$mut"
+  mut="${lh5/parkedAfter=0/parkedAfter=1}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong parkedAfter mutation"
+  expect_reject_relation "LH5-wrong-parkedAfter" LH5 "$mut"
+  mut="${lh5/stopping=yes/stopping=no}"
+  [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong stopping mutation"
+  expect_reject_relation "LH5-wrong-stopping" LH5 "$mut"
 
-  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 4 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
+  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
 }
 
 ensure_controls_built() {
@@ -409,7 +471,11 @@ run_one_case() {
   if parse_record_line "$mutated" "$prefix" "$case_id" "$expected"; then
     setup_error "$case_id: detector control accepted a final-field-removed copy of the live record" "record=[$mutated]"
   fi
-  printf '%s: Then holds — %s\n' "$case_id" "$rec"
+  if [ "$case_id" = "LH5" ]; then
+    printf '%s: focused-alternative check holds — %s\n' "$case_id" "$rec"
+  else
+    printf '%s: Then holds — %s\n' "$case_id" "$rec"
+  fi
 }
 
 evidence_require_file() {
@@ -843,7 +909,7 @@ run_scope_pin() {
     "c/sync_core.c"
   )
   local -a protected_hashes=(
-    "e4094528461b63c48cf6494831a3a95f02378c51fd33a0b6c618e74c16a8db28"
+    "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
     "bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
@@ -914,7 +980,7 @@ run_scope_pin() {
   scope_expect_lineset "$scope_netuv" "direct" 236 \
     "4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f" "D254 direct token"
   scope_expect_lineset "$scope_io" "direct" 212 \
-    "899c2d0a5e84c5dc0c28baa4375d8e9e265dff999fd4d16b2dbd8254fb2b369f" "D254 direct token"
+    "9635e425ae4e45172841f16a3be07e71456ddb01c2e68d85119cfff9781e0019" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "ead220e6dfa91c59ab2276d99aa2087bab946c8af9d1b15e66823695bcbaeebf" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
@@ -1025,7 +1091,7 @@ npCtxDirectPoll|0cb57f1e6da7da3d054ab938423d8cebcd4e014f5799fe0d7bb4a6968aa568da
 rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c2de4
 readDone|c35a6ad99f4ca3a07d1ee4986cdd20d77a555c665a7dc5a1027d6ea3ef15456a
 opDone|f830fbc74bf20799bd1014d4739af1e84243991906ea702562479aa157725e68
-CarrierLoop.driveOnce|703a0c53a21d354f983a23182ec30027604877b36aefd4c28d2582d675e34eee
+CarrierLoop.driveOnce|d5865763a550b00337db3b8abf770139f0e1e8d106a9bd23ddf292d06f1a0889
 connectPipePinnedAttempt|4a42c8c3866289f9419ecc6cb1ba2dc32284ccd7e830075da1f82f034d87507c
 connectPinnedAttempt|6403cdaf9b2e9eed2fa7fb9f0d444b8a5881dd6bd7e077be64c3c544ba48185f
 recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
@@ -1067,6 +1133,7 @@ IODIRECTCALLERS
     changed_paths="$(printf '%s\n%s\n%s\n%s\n' "$diff_paths" "$cached_paths" "$head_paths" "$other_paths" | sed '/^$/d' | LC_ALL=C sort -u)"
     local -A scope_allow=()
     scope_allow[LeanIn/Exe/Controls.lean]=1
+    scope_allow[LeanIn/Runtime/Basic.lean]=1
     scope_allow[LeanIn/Runtime/Io.lean]=1
     scope_allow[LeanIn/Sched/Executor.lean]=1
     scope_allow[LeanIn/Test/Control.lean]=1
@@ -1077,6 +1144,21 @@ IODIRECTCALLERS
     scope_allow[bench/results/campaign-lock-hotpath-14a0ea4.md]=1
     scope_allow[bench/results/lock-hotpath-14a0ea4.txt]=1
     scope_allow[bench/results/lock-hotpath-harness-14a0ea4.sh]=1
+    # E276 evidence paths.
+    scope_allow[bench/results/callgrind-e276-eece6363.txt]=1
+    scope_allow[bench/results/profile-e276-base-async-w1.txt]=1
+    scope_allow[bench/results/profile-e276-base-async-w2.txt]=1
+    scope_allow[bench/results/profile-e276-base-async-w4.txt]=1
+    scope_allow[bench/results/profile-e276-base-async-w8.txt]=1
+    scope_allow[bench/results/profile-e276-head-async-w1.txt]=1
+    scope_allow[bench/results/profile-e276-head-async-w2.txt]=1
+    scope_allow[bench/results/profile-e276-head-async-w4.txt]=1
+    scope_allow[bench/results/profile-e276-head-async-w8.txt]=1
+    scope_allow[bench/results/cpu-e276-eece6363.txt]=1
+    scope_allow[bench/results/echo-e276-paired.txt]=1
+    scope_allow[bench/results/campaign-e276-eece6363.md]=1
+    scope_allow[bench/results/e276-formal-impact.md]=1
+    scope_allow[bench/results/e276-clean-verify.txt]=1
     # Integration with merged release/0.26.0 (D254/A255) and the newly authorized integration paths.
     scope_allow[LeanIn/Async.lean]=1
     scope_allow[LeanIn/Runtime/Net.lean]=1
@@ -1545,7 +1627,7 @@ fi
 run_parser_selftest
 
 if [ "$scenario" = "all" ]; then
-  for c in LH1 LH2 LH3 LH4; do
+  for c in LH1 LH2 LH3 LH4 LH5; do
     run_one_case "$c"
   done
   exit 0

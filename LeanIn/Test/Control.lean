@@ -22803,7 +22803,118 @@ private def lhLH4 : IO UInt32 := do
       try Runtime.Io.releaseDriver catch _ => pure ()
     throw e
 
-/-- Run one test-only lock/executor hot-path contract case (LH1-LH4). The shell fixture owns the parsed
+/-- Off-lane shared-push leg of **LH5**: worker 0's carrier runs a signal-wait leaf so its loop stays in the
+bounded native poll, on a two-carrier executor (worker 1 may be parked on the executor condition variable while
+worker 0 stays native-loop-driven idle); a dedicated off-lane thread pushes an item through `Runtime.sharedPush`
+that resolves a Join cell. The handshake records worker 0's native-loop-driven idle state (its polls advanced
+and its own park count unchanged at zero), the delivered sentinel, and the item's exactly-once counter read
+after the Join resolution and carrier stop/join cleanup. The handshake is not an assertion that worker 0 is
+instantaneously inside `uv_run` at the push instant, and does not claim a proof wake was emitted. -/
+private def lhLH5OffLane : IO (Bool × Nat × Nat) := do
+  let sentinel := 71
+  let e ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let hooks ← Runtime.Hooks.new
+  let sigAsync : LeanIn.Task.Async Unit := do
+    let _ ← Runtime.Leaf.awaitSignal hooks .sigusr1 false
+    pure ()
+  let sigTask ← Runtime.Spawn.spawn e Runtime.Priority.high sigAsync
+  let c ← Runtime.startCarriers e 2
+  let cleanup : IO (Option IO.Error) := do
+    let stopErr? ← try
+        c.stop
+        pure (none : Option IO.Error)
+      catch err =>
+        pure (some err)
+    let joinErr? ← try
+        c.join
+        pure (none : Option IO.Error)
+      catch err =>
+        pure (some err)
+    (try LeanIn.Task.Task.cancel sigTask (Runtime.sharedPush e) () catch _ => pure ())
+    match stopErr?, joinErr? with
+    | none, none => pure none
+    | some err, none => pure (some err)
+    | none, some err => pure (some err)
+    | some stopErr, some joinErr =>
+        pure (some (IO.userError s!"LH5 cleanup: carrier stop failed: {stopErr}; carrier join failed: {joinErr}"))
+  let outcome : IO (Except IO.Error (Bool × LeanIn.Task.Join Nat × Std.Mutex Nat)) := do
+    try
+      let rowBefore ← lhLoopRow c 0
+      let before := rowBefore.pollCount
+      lhWaitBounded "LH5 off-lane native-loop-driven idle handshake" 60000 do
+        let row ← lhLoopRow c 0
+        let snap ← lhCarrierSnapRow e 0
+        pure (row.pollCount >= before + 2 && snap.parkCount == 0)
+      let row ← lhLoopRow c 0
+      let snap ← lhCarrierSnapRow e 0
+      let offLaneParked := row.pollCount >= before + 2 && snap.parkCount == 0
+      let deliveredCount ← Std.Mutex.new (0 : Nat)
+      let cell ← LeanIn.Task.Join.new (α := Nat)
+      let offThread ← IO.asTask (do
+        let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+          lhCounterInc deliveredCount
+          LeanIn.Task.Join.resolve cell (Runtime.sharedPush e) sentinel
+        Runtime.sharedPush e item) _root_.Task.Priority.dedicated
+      lhWaitExcept offThread
+      lhWaitBounded "LH5 off-lane shared delivery" 60000 do
+        match ← LeanIn.Task.Join.value? cell with
+        | some _ => pure true
+        | none => pure false
+      pure (.ok (offLaneParked, cell, deliveredCount))
+    catch err =>
+      pure (.error err)
+  match ← outcome with
+  | .ok (offLaneParked, cell, deliveredCount) =>
+      match ← cleanup with
+      | some err => throw err
+      | none =>
+          let value? ← LeanIn.Task.Join.value? cell
+          let delivered ← lhCounterGet deliveredCount
+          return (offLaneParked, value?.getD 0, delivered)
+  | .error err =>
+      match ← cleanup with
+      | none => throw err
+      | some cleanupErr =>
+          throw (IO.userError s!"LH5 cleanup failed after primary error: primary={err}; cleanup={cleanupErr}")
+
+/-- **LH5 — shared-route delivery from a worker-0 carrier in native-loop-driven idle, from a lane-bound step,
+and after stop.** Phase one runs a two-carrier executor with a signal-wait leaf spawned on worker 0 and
+handshakes on worker 0's native-loop-driven idle (no executor-wide parked requirement, since worker 1 may
+park); a dedicated off-lane thread pushes an item and its delivery is read after stop/join quiescence. Phase
+two pushes from the program root running on a carrier lane and awaits its Join cell; phase three pushes both a
+typed raw admission and the shared route to the stopped executor from an off-lane thread and observes that
+neither item runs. -/
+private def lhLH5 : IO UInt32 := do
+  let onSentinel := 72
+  let (offLaneParked, offLaneValue, offLaneDelivered) ← lhLH5OffLane
+  let eOn ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let onCell ← LeanIn.Task.Join.new (α := Nat)
+  let onCount ← Std.Mutex.new (0 : Nat)
+  let program : LeanIn.Task.Async Nat := do
+    let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+      lhCounterInc onCount
+      LeanIn.Task.Join.resolve onCell (Runtime.sharedPush eOn) onSentinel
+    let _ ← monadLift (Runtime.sharedPush eOn item)
+    let token ← LeanIn.Task.Cancel.new
+    let task : LeanIn.Task.Task Nat := ⟨onCell, token⟩
+    LeanIn.Task.Async.await task
+  let (_cOn, onLaneValue) ← Runtime.runCarriers eOn 2 program
+  let onLaneDelivered ← lhCounterGet onCount
+  let onLaneAccepted := onLaneDelivered == 1 && onLaneValue == onSentinel
+  let stoppedCount ← Std.Mutex.new (0 : Nat)
+  let stoppedTask ← IO.asTask (do
+    let rawItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (lhCounterInc stoppedCount)
+    let adm ← eOn.tryPushInjectRaw rawItem
+    let pushItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction (lhCounterInc stoppedCount)
+    Runtime.sharedPush eOn pushItem
+    pure adm) _root_.Task.Priority.dedicated
+  let stoppedAdmission ← lhWaitExcept stoppedTask
+  let stoppedDelivered ← lhCounterGet stoppedCount
+  let s ← eOn.snapshot
+  IO.println s!"record:lockhotpath|case=LH5|offLaneParked={if offLaneParked then "yes" else "no"}|offLaneValue={offLaneValue}|offLaneDelivered={offLaneDelivered}|onLanePushAccepted={if onLaneAccepted then "yes" else "no"}|onLaneDelivered={onLaneDelivered}|onLaneValue={onLaneValue}|stoppedAdmission={lhpAdmissionText stoppedAdmission}|stoppedDelivered={stoppedDelivered}|heldAfter={s.held}|parkedAfter={s.parked}|stopping={if s.stopping then "yes" else "no"}"
+  return 0
+
+/-- Run one test-only lock/executor hot-path contract case (LH1-LH5). The shell fixture owns the parsed
 relational assertions and the record-detector control; a setup failure is reported with exit 2. -/
 def lockHotpathControl (args : List String) : IO UInt32 := do
   let caseName := args.head?.getD ""
@@ -22813,8 +22924,9 @@ def lockHotpathControl (args : List String) : IO UInt32 := do
     | "LH2" => lhLH2
     | "LH3" => lhLH3
     | "LH4" => lhLH4
+    | "LH5" => lhLH5
     | _ =>
-        IO.eprintln "controls --lock-hotpath takes LH1, LH2, LH3 or LH4"
+        IO.eprintln "controls --lock-hotpath takes LH1, LH2, LH3, LH4 or LH5"
         return 2
   catch e =>
     let msg := lhEscape (toString e)
