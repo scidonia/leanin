@@ -33,6 +33,38 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "P264 wiki identified summary/history omissions in decisions/glossary/interface; authorize doc updates",
+      "changes": [
+        {
+          "item": "P264",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md"
+          ],
+          "to": [
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md",
+            "docs/decisions.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.27",
@@ -54,7 +86,10 @@ The accepted C218 bounded abstract freeze is already merged into this release. T
         "tests/lower-layer-contract.sh",
         "docs/design/13-runtime-contract.md",
         "docs/proof-strategy.md",
-        "docs/primitive-theory.md"
+        "docs/primitive-theory.md",
+        "docs/decisions.md",
+        "docs/design/00-glossary.md",
+        "docs/interface.md"
       ],
       "overlap": "advisory",
       "order": 1,
