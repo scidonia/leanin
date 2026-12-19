@@ -156,14 +156,23 @@ temporary tree is a scenario assertion failure (exit `1`), not a setup failure.
   identity/storage generation, numerical refcount correspondence, capability reservation limit,
   read call-only restriction and native refinement/ABI/compiler/weak-memory/linearizability/
   progress remain deferred and unclaimed, and all eight obligations remain undischarged.
-  The issue #264 concrete channel model adds no C-source proof, no C trace harness (separate
-  issue #265), no weak-memory or linearizability proof, no semaphore or mutex model and no
-  obligation discharge: its reachability, ownership, close/destroy, node-destroy, refinement and
-  mutation facts are pure-Lean facts about the concrete model under the documented single-mutex
-  serialization premise (atomic critical-section transitions, no interleaved ready-check/park slow
-  path), with its refinement theorems restricted to the capacity-one slice, its ghost observation
-  state outside native `ChanCore` storage and non-quiescent destroy and unlinked-node lifecycle
-  outside the accepted abstract transition vocabulary; all eight obligations remain undischarged.
+  The issue #264 concrete channel model adds no C-source proof, no weak-memory or linearizability
+  proof, no semaphore or mutex model and no obligation discharge: its reachability, ownership,
+  close/destroy, node-destroy, refinement and mutation facts are pure-Lean facts about the
+  concrete model under the documented single-mutex serialization premise (atomic critical-section
+  transitions, no interleaved ready-check/park slow path), with its refinement theorems restricted
+  to the capacity-one slice, its ghost observation state outside native `ChanCore` storage and
+  non-quiescent destroy and unlinked-node lifecycle outside the accepted abstract transition
+  vocabulary. The issue #265 test-only C trace driver and temporary Lean differential harness
+  (`tests/sync-core-channel-trace-contract.md`) supply empirical C-to-concrete-model conformance
+  evidence on bounded scripted and deterministic generated traces under single-threaded,
+  serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no
+  other-platform/ABI claim; scalar Lean Nat payloads and waiter descriptors,
+  `-DNATIVE_SYNC_TEST` probe-only build); that evidence is not a C-source
+  proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness
+  proof, not a concurrent-schedule proof and not semaphore or mutex model coverage. No native
+  refinement, Lean/native ABI or compiler/FFI correspondence or obligation discharge is added;
+  all eight obligations remain undischarged.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -1465,10 +1474,17 @@ refinement is the capacity-one accepted slice, `CChanStep .destroy` requires an 
 and is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only
 sender/receiver list nodes while unlinked nodes remain owned by
 cancel/node-destroy/finalizer lifecycle, and node destroy matches `np_sync_node_destroy` without
-sweeping unlinked nodes. It is not a proof of the C implementation, adds no C trace harness
-(separate issue #265), no semaphore or mutex model, no native refinement, Lean/native ABI or
-compiler/FFI correspondence, no weak-memory or linearizability proof and no obligation discharge;
-all eight obligations remain undischarged.
+sweeping unlinked nodes. The issue #265 test-only C trace driver and temporary Lean differential
+harness (`tests/sync-core-channel-trace-contract.md`) now provide empirical C-to-concrete-model
+conformance evidence on bounded scripted and deterministic generated traces under single-threaded,
+serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/
+ABI claim; scalar Lean Nat payloads and waiter descriptors, `-DNATIVE_SYNC_TEST` probe-only
+build); that evidence is not a C-source proof,
+not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof and not semaphore or mutex model coverage. It is not a proof of the C
+implementation, adds no C-source proof, no semaphore or mutex model, no native refinement,
+Lean/native ABI or compiler/FFI correspondence, no weak-memory or linearizability proof and no
+obligation discharge; all eight obligations remain undischarged.
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit

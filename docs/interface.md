@@ -1025,7 +1025,15 @@ replacement; libuv is recorded only as one adapter and future epoll/io_uring/kqu
 remain possible. The issue #264 concrete `sync_core` channel state machine (`CChanState`,
 `CChanInv`, `cChanProject`) extends the model with a pure-Lean concrete refinement and mutation
 proof under the explicit single-mutex serialization premise, restricted to the capacity-one
-abstract slice and not a C-source proof or weak-memory claim. This is design documentation for the
+abstract slice and not a C-source proof or weak-memory claim. The issue #265 test-only C trace
+driver and temporary Lean differential harness (`tests/sync-core-channel-trace-contract.md`) add
+empirical C-to-concrete-model conformance evidence on bounded scripted and deterministic generated
+traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on
+Linux x86_64 (no other-platform/ABI claim), with scalar Lean Nat payloads and waiter descriptors
+and a `-DNATIVE_SYNC_TEST` probe-only build. That
+evidence is not a C-source proof, not a refinement, not a weak-memory proof, not a linearizability
+or progress/fairness proof, not a concurrent-schedule proof and not semaphore or mutex model
+coverage; all eight obligations remain undischarged and no runtime behavior changes. This is design documentation for the
 existing lower layer and a later cleanroom native implementation, not a new public API route or a
 change to the awaitability and refusal tables above; scheduler policy, cancellation claims, typed
 outcomes, route selection and lifecycle stay in Lean (D38).
