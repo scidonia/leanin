@@ -18,6 +18,7 @@
 #   nix develop -c bash tests/lower-layer-contract.sh LL3
 #   nix develop -c bash tests/lower-layer-contract.sh LL4
 #   nix develop -c bash tests/lower-layer-contract.sh LL5
+#   nix develop -c bash tests/lower-layer-contract.sh LL6
 #   nix develop -c bash tests/lower-layer-contract.sh base
 #   nix develop -c bash tests/lower-layer-contract.sh base --base-root /absolute/base/archive
 
