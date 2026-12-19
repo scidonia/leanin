@@ -446,8 +446,12 @@ private structure PinnedEnv where
   is only live when the construction site says how that is read. -/
   routeLive : IO Bool
   /-- Register a settlement item for this connection owner's pinned lane, answering the number that removes it or
-  `none` once the owner's executor has taken its stop registrations. -/
+  `none` once the owner's executor has taken its stop registrations. An admitted-lane post-stop registration is
+  retained for a chain already in flight. -/
   onStopItem : Task.Item → BaseIO (Option Nat)
+  /-- Strict post-close registration for pinned await/sleep: answers `none` once the close is published,
+  even from an admitted lane, so a post-stop entry settles closed inline instead of retaining an undrained hook. -/
+  onStopItemStrict : Task.Item → BaseIO (Option Nat)
   /-- Retire a stop registration and place the waiter's own settlement on the owner's lane in one committed
   transition (`Executor.commitStopItem`). Refused once the close has published: the stop section has taken the
   registration and places the closed settlement itself, so the caller queues nothing. -/
@@ -1292,7 +1296,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     (cleanupPush ownerPush : Task.Item → BaseIO Unit)
     (admissionPush : Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (pinnedPush : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission) (routeLive : IO Bool)
-    (onStopItem : Task.Item → BaseIO (Option Nat))
+    (onStopItem onStopItemStrict : Task.Item → BaseIO (Option Nat))
     (commitStop : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (commitStopOwner : Nat → Task.Item → BaseIO Sched.Executor.PinnedAdmission)
     (cancelStop : Nat → IO Unit) : IO PinnedConn := do
@@ -1306,6 +1310,7 @@ private def ofConn (c : Conn) (owner : Nat) (executorToken : Sched.Executor.Owne
     pinnedPush := pinnedPush
     routeLive := routeLive
     onStopItem := onStopItem
+    onStopItemStrict := onStopItemStrict
     commitStop := commitStop
     commitStopOwner := commitStopOwner
     cancelStop := cancelStop }, none, wakeSlot⟩)
@@ -1441,7 +1446,7 @@ def sleep (clock : Clock) (d : Std.Time.Millisecond.Offset) : Pinned Unit :=
       Task.Item.ofIndexed none (fun i => do
         let _ ← Task.Join.resolveFirst? cell (ctx.routeAt i) (.error closedError)
         pure ())
-    let some stopId ← env.onStopItem closedItem | k (.error closedError) ctx
+    let some stopId ← env.onStopItemStrict closedItem | k (.error closedError) ctx
     -- The fire and the retirement run on whichever thread armed or retired the timer, not necessarily the
     -- connection's carrier. A settlement commits its result item through the close registration: the commit
     -- retires the registration and queues the item on the owner's lane, while a refusal means the stop section
@@ -1547,7 +1552,7 @@ def await {α : Type} (t : PinnedTask α) : Pinned α :=
                   Task.Item.ofDeferred ctx fun ctx'' => k r ctx''
                 let closedItem : Task.Item :=
                   Task.Item.ofDeferred ctx fun ctx'' => k (.error closedError) ctx''
-                match ← env.onStopItem closedItem with
+                match ← env.onStopItemStrict closedItem with
                 | some id =>
                     Task.Join.onReady impl.handle.cell ctx fun r _ => do
                       -- A join delivery is made by whichever resolver drains the cell, on whatever thread fires
@@ -1652,9 +1657,11 @@ The body's first step is enqueued on worker `worker`'s pinned lane of the handle
 way the executor resolves its own lanes (modulo the carrier count). The body runs there as a lane task; its
 later steps follow the route table at the worker that fires them, as every runtime step's do. When the body
 settles with `r : Except IO.Error α`, the calling step resumes exactly once on the connection owner's lane with
-`r`. That resumption follows `Pinned.awaitShared`'s owner-lane contract and is implemented on the standing close
-arbitration (`onStopItem`/`commitStop`) that `Pinned.await` uses: a close that wins settles the caller once with
-the typed closed error on the returned `Except`, and the losing completion enqueues nothing.
+`r`. That resumption follows `Pinned.awaitShared`'s owner-lane contract and uses the ordinary admitted-lane close
+registration (`onStopItem`/`commitStop`) rather than the strict post-close registration of
+`Pinned.await`/`Pinned.sleep`: once the close is published, an admitted-lane registration is retained, so a close
+that wins settles the caller once with the typed closed error on the returned `Except`, and the losing completion
+enqueues nothing.
 
 Under the default `strict` policy a refused lane placement raises a typed `IO.Error.userError` naming
 `Pinned.placeOn` through the pinned error channel (catchable with `Pinned.handle`), the body's step is never
@@ -1840,8 +1847,11 @@ def recv (pc : PinnedConn) (size : UInt64 := 65536) : Pinned (Option ByteArray) 
     Io.recv (PinnedConn.raw pc) size
 
 /-- **The stop-raced receive, pinned.** One read submitted through `Io.recvRaw`, raced against the owner
-executor's close on the standing `PinnedEnv.onStopItem`/`commitStop` arbitration that `Pinned.sleep`,
-`Pinned.await` and `PinnedConn.awaitLeaf` use. The outcome contract matches unpinned `Conn.recv?`: outer `none`
+executor's close on the ordinary admitted-lane `PinnedEnv.onStopItem`/`commitStop` registration this operation
+shares with `PinnedConn.awaitLeaf` and `Pinned.placeOn` (retaining an admitted-lane post-stop registration),
+rather than the strict post-close registration (`onStopItemStrict`/`registerStrict`) that `Pinned.sleep` and
+`Pinned.await` use to answer closed inline once the close is published. The outcome contract matches unpinned
+`Conn.recv?`: outer `none`
 is the stop winner (here the owner executor's close), `some none` is end of stream, `some (some bytes)` is data,
 and the read's `IO.Error` travels the pinned error channel, catchable with `Pinned.handle`.
 
@@ -4173,6 +4183,7 @@ private def startOnCore {α : Type} (e : Executor cap) (requestedWorker? : Optio
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
       onStopItem := Sched.Executor.OwnerStop.register capTarget
+      onStopItemStrict := Sched.Executor.OwnerStop.registerStrict capTarget
       commitStop := Sched.Executor.OwnerStop.commit capTarget
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner capTarget
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel capTarget id }
@@ -4399,6 +4410,7 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker) (pinnedForeignAdmissionPush e worker)
     (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
@@ -4411,6 +4423,7 @@ private def pinnedInstallAccepted (e : Executor cap) (c : Conn) :
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
       onStopItem := Sched.Executor.OwnerStop.register cap
+      onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
@@ -4612,6 +4625,7 @@ def connectPipePinned (e : Executor cap) (path : ByteArray) (timeoutMs : UInt32 
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
@@ -4719,6 +4733,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
     (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
     (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
     (Sched.Executor.OwnerStop.register cap)
+    (Sched.Executor.OwnerStop.registerStrict cap)
     (Sched.Executor.OwnerStop.commit cap)
     (Sched.Executor.OwnerStop.commitOwner cap)
     (fun id => Sched.Executor.OwnerStop.cancel cap id))
@@ -4731,6 +4746,7 @@ def connectPinned (e : Executor cap) (addr : Std.Net.SocketAddress) (timeoutMs :
       pinnedPush := pinnedForeignAdmissionPush e
       routeLive := routeLive
       onStopItem := Sched.Executor.OwnerStop.register cap
+      onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
       commitStop := Sched.Executor.OwnerStop.commit cap
       commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
       cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id }
@@ -4814,8 +4830,11 @@ private def GroupListeners.closedAdmission? (g : GroupListeners) : IO Bool :=
 /-- Stop every member's accept side. `callerWorker?` names the carrier the stop is issued from, and each
 listener's parked accept is delivered through the verb of that identity: a listener this carrier owns takes its
 registered owner route, and a sibling's takes that sibling lane's foreign verb, which sets the readiness bit and
-broadcasts so the sibling's loop is woken. A caller that claims no carrier identity is `none`, and is treated as
-foreign for every listener: the owner-only verb is safe only on the listener's own carrier.
+broadcasts so the sibling's loop is woken. A stopping executor has closed foreign admission, so every listener
+takes its registered owner route there and the parked accept's continuation is queued for the owner drain rather
+than refused and dropped. A caller that claims no carrier identity is `none`, and is treated as foreign for
+every listener while the executor still admits work: the owner-only verb is safe only on the listener's own
+carrier.
 
 Every member is attempted even when one stop fails, and the first such failure is recorded on the group so the
 public call can raise it after its carriers have stopped and joined; a later failure never replaces it, and one
@@ -4830,14 +4849,25 @@ private def GroupListeners.abortAccepts (g : GroupListeners) (e : Executor cap)
         | none   => false
       if owns then
         l.abortAccept
+      else if ← e.isStopping then
+        -- Built without an identity, and the executor has closed admission for new work: deliver through the
+        -- listener's registered accept route so the continuation is queued on its owner route and drained.
+        l.abortAccept
       else
         l.abortAcceptForeign (fun it => do
           match ← Sched.Executor.tryPushPinnedRaw e l.ownerWorker (Task.Item.sendable it).val with
           | .accepted => pure ()
           | .refused =>
-              -- The sibling's executor has closed admission, which is also what ends that listener's accept
-              -- loop, so the abort this push would have delivered has nothing left to interrupt.
-              pure ())
+              -- The stop closed admission before publishing its flag: deliver through the owner-keyed close
+              -- hook while the stop section is still taking registrations, and otherwise onto the owner lane
+              -- the close drain takes, so the parked continuation is never dropped with the refused item.
+              let cap := e.ownerStop (e.workerId l.ownerWorker)
+              match ← Sched.Executor.OwnerStop.register cap it with
+              | some id =>
+                  let _ ← Sched.Executor.OwnerStop.commit cap id it
+                  pure ()
+              | none =>
+                  Sched.Executor.pushPinnedOwnerRaw e l.ownerWorker (Task.Item.sendable it).val)
     catch err =>
       g.recordAbortError err
 
@@ -5415,6 +5445,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
         (pinnedForeignPush e worker) (pinnedOwnerPush e worker)
         (pinnedForeignAdmissionPush e worker) (pinnedForeignAdmissionPush e) routeLive
         (Sched.Executor.OwnerStop.register cap)
+        (Sched.Executor.OwnerStop.registerStrict cap)
         (Sched.Executor.OwnerStop.commit cap)
         (Sched.Executor.OwnerStop.commitOwner cap)
         (fun id => Sched.Executor.OwnerStop.cancel cap id))
@@ -5429,6 +5460,7 @@ private def groupLaunchedPinned (e : Executor cap) (body : PinnedConn → Pinned
             pinnedPush := pinnedForeignAdmissionPush e
             routeLive := routeLive
             onStopItem := Sched.Executor.OwnerStop.register cap
+            onStopItemStrict := Sched.Executor.OwnerStop.registerStrict cap
             commitStop := Sched.Executor.OwnerStop.commit cap
             commitStopOwner := Sched.Executor.OwnerStop.commitOwner cap
             cancelStop := fun id => Sched.Executor.OwnerStop.cancel cap id })

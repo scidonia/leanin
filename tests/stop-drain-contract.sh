@@ -13,10 +13,11 @@
 #   nix develop -c bash tests/stop-drain-contract.sh SD18T
 #   nix develop -c bash tests/stop-drain-contract.sh SD18TN
 #   nix develop -c bash tests/stop-drain-contract.sh SD18TO
+#   nix develop -c bash tests/stop-drain-contract.sh SD43   (carrier-driven pinned close settlement)
 #   nix develop -c bash tests/stop-drain-contract.sh SD4N
 #   nix develop -c bash tests/stop-drain-contract.sh SD23
-#   nix develop -c bash tests/stop-drain-contract.sh SD24|SD26   (local loopback client peer)
-#   nix develop -c bash tests/stop-drain-contract.sh SD11|SD12|SD15|SD17   (local loopback peer)
+#   nix develop -c bash tests/stop-drain-contract.sh SD24|SD26|SD44   (local loopback client peer)
+#   nix develop -c bash tests/stop-drain-contract.sh SD11|SD12|SD15|SD17|SD45   (local loopback peer)
 #   nix develop -c bash tests/stop-drain-contract.sh SD41   (public API boundary; compiles probe modules)
 #   nix develop -c bash tests/stop-drain-contract.sh SD42   (public owner-stop provenance; runs the worker-1 carrier)
 #
@@ -65,6 +66,20 @@
 # capability nor the typed admission must return the local `.io` refusal at its call instant, before the leader
 # result; that synchronous refusal is the public distinction from a parked follower later receiving the leader
 # result. Compiled only when selected, like SD18.
+#
+# SD43: a real worker-0 carrier runs a loopback PinnedClient connect and queues closeB (slot), closeA and a
+# stop-gate (ring) before any is taken, so the gate stops the executor after both closes park. The completion
+# cells and the shared settle counter are read after Carriers.join; the program does not await a close barrier.
+# The ungated pair is the same-run both-ok control, and a third connection stages a capability-less leader close
+# (Task.Ctx.at) beside a capability-bearing follower.
+#
+# SD44: a serveShared accepted body's awaited Conn.recv stays live through a stop issued from a steward thread;
+# the loopback client sends one byte after the stop flag, and the body's own recv outcome, stopping-at-return,
+# and the serving call's result are the observables.
+#
+# SD45: a served pinned body stops its own executor and then enters a public Pinned.sleep on a never-firing
+# clock; under Pinned.handle the computation must settle with the designated closed error exactly once on the
+# owner lane and the route must return cleanly.
 #
 # SD18TO: a client connected on worker 0's lane, then a close step built for worker 1 with only the writable
 # `worker` field forged to 0. Where the owner check reads only that writable pair the close is accepted; where
@@ -130,14 +145,14 @@ undemonstrable_reason() {
   esac
 }
 case "$scenario" in
-  SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD18TO | SD21 | SD25E | SD27 | SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) ;;
+  SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD18TO | SD21 | SD25E | SD27 | SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40 | SD45) ;;
   SD41) ;;
   SD42) ;;
-  SD4N | SD23 | SD24 | SD26)
+  SD4N | SD23 | SD24 | SD26 | SD44)
     # The public channel, stopped-`Handle.spawn` and stopped-`serveShared` cases run on the base caller.
     label="$scenario" ;;
-  SD18TN)
-    # The capability-less leader context case runs on the existing loopback PinnedClient fixture.
+  SD18TN | SD43)
+    # The capability-less leader context and carrier-driven close settlement cases run on the TCP fixture.
     label="$scenario" ;;
   SD20)
     # The focused selector for this case lives in the service-affinity contract; this runner cites and runs it.
@@ -149,7 +164,7 @@ case "$scenario" in
     exit 2
     ;;
   *)
-    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41|SD42\n' "$0" >&2
+    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41|SD42|SD43|SD44|SD45\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1081,6 +1096,11 @@ private def addrText : Std.Net.SocketAddress → String
 
 private def bump (cell : Std.Mutex Nat) : IO Unit := cell.atomically do modify (fun n => n + 1)
 
+private def recvText : Except IO.Error (Option ByteArray) → String
+  | .ok none => "ok:none"
+  | .ok (some bytes) => s!"ok:bytes{bytes.size}:{oneLine (String.fromUTF8! bytes)}"
+  | .error err => "error:" ++ errorKind err
+
 private def runServe (mode stopFlag servedFlag : String) : IO UInt32 := do
   let e ← Sched.Executor.newMetered Item 256 1
   let hooks ← Runtime.Hooks.new
@@ -1158,8 +1178,65 @@ private def runServe (mode stopFlag servedFlag : String) : IO UInt32 := do
   else ""
   IO.println
     (s!"sd|scenario={mode}|serve={serveWord}|serveKind={serveKind}|serveText={serveText}" ++
-     s!"|bodyRuns={runs}|stopping={stopText stopping}" ++
-     s!"|stoppingAtBodyReturn={stopText atReturn}{releaseField}|steward={stewardErr}|done=1")
+      s!"|bodyRuns={runs}|stopping={stopText stopping}" ++
+      s!"|stoppingAtBodyReturn={stopText atReturn}{releaseField}|steward={stewardErr}|done=1")
+  return 0
+
+private def runSD44 (stopFlag servedFlag : String) : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let bodyRuns ← Std.Mutex.new (0 : Nat)
+  let recvCell ← Std.Mutex.new (none : Option String)
+  let stoppingAtReturn ← Std.Mutex.new false
+  let entered ← Event.new
+  let stewardFailure ← Std.Mutex.new (none : Option String)
+  let steward ← IO.asTask (do
+    try
+      Event.wait entered
+      e.stop
+      IO.FS.writeFile ⟨stopFlag⟩ ""
+    catch err =>
+      stewardFailure.atomically do set (some (oneLine (toString err)))) _root_.Task.Priority.dedicated
+  let body : Runtime.Conn → Runtime.Shared (Except IO.Error Unit) := fun c =>
+    Runtime.Shared.ofEAsync (show LeanIn.Task.EAsync IO.Error Unit from
+      ⟨fun k ctx => do
+        bump bodyRuns
+        Event.signal entered
+        -- The non-pinned accepted body's awaited read stays live through the stop and completes from the
+        -- peer's byte through the provider route; the outcome is recorded before the body settles.
+        (LeanIn.Runtime.Conn.recv c hooks 4096).step (fun r ctx' => do
+          let stopping ← e.isStopping
+          stoppingAtReturn.atomically do set stopping
+          recvCell.atomically do set (some (recvText r))
+          match r with
+          | .ok _ => k (.ok ()) ctx'
+          | .error err => k (.error err) ctx') ctx⟩)
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    IO.println s!"sd|ready|addr={addrText addr}"
+    (← IO.getStdout).flush
+  let serve : Except IO.Error Unit ← Runtime.withCarrierLoop fun lp => do
+    let r ← Runtime.serveShared lp e hooks (Runtime.loopback 0) (some 1) announce body
+    IO.FS.writeFile ⟨servedFlag⟩ ""
+    pure r
+  match ← IO.wait steward with
+  | .ok () => pure ()
+  | .error _ => pure ()
+  let runs ← bodyRuns.atomically do pure (← get)
+  let stopping ← e.isStopping
+  let atReturn ← stoppingAtReturn.atomically do pure (← get)
+  let recv? ← recvCell.atomically do pure (← get)
+  let stewardErr ← stewardFailure.atomically do pure ((← get).getD "-")
+  let serveWord := match serve with
+    | .ok () => "ok"
+    | .error _ => "error"
+  let serveKind := match serve with
+    | .ok () => "-"
+    | .error err => errorKind err
+  IO.println
+    (s!"sd|scenario=SD44|serve={serveWord}|serveKind={serveKind}" ++
+     s!"|bodyRuns={runs}|recv={recv?.getD "none"}" ++
+     s!"|stopping={stopText stopping}|stoppingAtBodyReturn={stopText atReturn}" ++
+     s!"|steward={stewardErr}|done=1")
   return 0
 
 private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
@@ -1174,11 +1251,13 @@ public def main (args : List String) : IO UInt32 := do
   | mode :: stopFlag :: servedFlag :: _ =>
       if mode == "SD24" || mode == "SD26" then
         runGuarded mode (runServe mode stopFlag servedFlag)
+      else if mode == "SD44" then
+        runGuarded mode (runSD44 stopFlag servedFlag)
       else
-        IO.println "sd|usage=SD24|SD26"
+        IO.println "sd|usage=SD24|SD26|SD44"
         return 2
   | _ =>
-      IO.println "sd|usage=SD24|SD26 <stop-flag> <served-flag>"
+      IO.println "sd|usage=SD24|SD26|SD44 <stop-flag> <served-flag>"
       return 2
 LEAN
 }
@@ -2028,11 +2107,65 @@ private def runPinned (mode : String) : IO UInt32 := do
     | some t => natText (workerOf tids t)
     | none   => "none"
   IO.println
-    (s!"sd|scenario={mode}|armed=1|routeOutcome={routeOut}|control={natText control?}" ++
+     (s!"sd|scenario={mode}|armed=1|routeOutcome={routeOut}|control={natText control?}" ++
      s!"|outcome={match outcome? with | some v => v | none => "none"}" ++
      s!"|outcomeKind={match kind? with | some v => v | none => "none"}" ++
      s!"|settles={settles}|contWorker={w}|laneResidue={laneLen s 0}" ++
      s!"|stopping={stopText stopping}|done=1")
+  return 0
+
+/-- SD45 — the served pinned body stops its own executor and then enters a public `Pinned.sleep` on a clock
+that never fires. No stop section remains to drain a registration made now, so the sleep must settle closed
+inline on its owner lane, under `Pinned.handle`, exactly once, and the route must return cleanly. -/
+private def runSD45 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let bodyRuns ← Std.Mutex.new (0 : Nat)
+  let cells : Cells :=
+    { outcome := ← Std.Mutex.new none
+    , kind := ← Std.Mutex.new none
+    , contTid := ← Std.Mutex.new none
+    , settles := ← Std.Mutex.new 0
+    , control := ← Std.Mutex.new none }
+  let addrCell ← Std.Mutex.new (none : Option String)
+  let addrEv ← Event.new
+  let routeOutcome ← Std.Mutex.new (none : Option String)
+  let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+    addrCell.atomically do set (some (addrText addr))
+    Event.signal addrEv
+  let body (pc : Runtime.PinnedConn) : Runtime.Pinned Unit := do
+    ownerIO pc (bodyRuns.atomically do modify (fun n => n + 1))
+    ownerIO pc e.stop
+    Runtime.Pinned.handle
+      (do
+        Runtime.Pinned.sleep idleClock 60000
+        recordOutcome pc cells "value" none)
+      (fun err => recordOutcome pc cells "error" (some err))
+  let routeTask ← startRoute e hooks announce body routeOutcome
+  Event.wait addrEv
+  let addr := match ← addrCell.atomically do pure (← get) with
+    | some a => a
+    | none   => "127.0.0.1:0"
+  IO.println s!"sd|ready|addr={addr}"
+  (← IO.getStdout).flush
+  awaitRoute routeTask "pinned"
+  let s ← e.snapshot
+  let stopping ← e.isStopping
+  let outcome? ← cells.outcome.atomically do pure (← get)
+  let kind? ← cells.kind.atomically do pure (← get)
+  let settles ← cells.settles.atomically do pure (← get)
+  let cont? ← cells.contTid.atomically do pure (← get)
+  let routeOut ← routeOutcome.atomically do pure ((← get).getD "none")
+  let runs ← bodyRuns.atomically do pure (← get)
+  let tids ← metricTids e
+  let w := match cont? with
+    | some t => natText (workerOf tids t)
+    | none   => "none"
+  IO.println
+    (s!"sd|scenario=SD45|bodyRuns={runs}|stopping={stopText stopping}" ++
+     s!"|outcome={match outcome? with | some v => v | none => "none"}" ++
+     s!"|outcomeKind={match kind? with | some v => v | none => "none"}" ++
+     s!"|settles={settles}|contWorker={w}|routeOutcome={routeOut}|done=1")
   return 0
 
 private def runGuarded (act : IO UInt32) : IO UInt32 := do
@@ -2048,8 +2181,9 @@ public def main (args : List String) : IO UInt32 := do
   | "SD12" :: _ => runGuarded runSD12
   | "SD15" :: _ => runGuarded (runPinned "SD15")
   | "SD17" :: _ => runGuarded (runPinned "SD17")
+  | "SD45" :: _ => runGuarded runSD45
   | _ =>
-      IO.println "sd|usage=SD11|SD12|SD15|SD17"
+      IO.println "sd|usage=SD11|SD12|SD15|SD17|SD45"
       return 2
 LEAN
 }
@@ -2306,7 +2440,7 @@ build_driver() {
       spawn_source
       source="$tmp/StopDrainSpawn.lean"
       cfile="$tmp/StopDrainSpawn.c" ;;
-    SD24 | SD26)
+    SD24 | SD26 | SD44)
       serve_source
       source="$tmp/StopDrainServe.lean"
       cfile="$tmp/StopDrainServe.c" ;;
@@ -2330,11 +2464,11 @@ build_driver() {
       capability_source
       source="$tmp/StopDrainCapability.lean"
       cfile="$tmp/StopDrainCapability.c" ;;
-    SD11 | SD12 | SD15 | SD17)
+    SD11 | SD12 | SD15 | SD17 | SD45)
       pinned_source
       source="$tmp/StopDrainPinned.lean"
       cfile="$tmp/StopDrainPinned.c" ;;
-    SD18T | SD18TN)
+    SD18T | SD18TN | SD43)
       tcp_source
       source="$tmp/StopDrainTcp.lean"
       cfile="$tmp/StopDrainTcp.c" ;;
@@ -2618,7 +2752,7 @@ private def runSD18TN (port : UInt16) : IO UInt32 := do
             (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 (some admitted) (none)
             (LeanIn.Runtime.ownerIdentities e)
         let ncWake : Item → BaseIO Unit := fun it =>
-          Sched.Executor.pushPinnedRaw e 0 (LeanIn.Task.Item.sendable it).val
+          Sched.Executor.pushPinnedOwnerRaw e 0 (LeanIn.Task.Item.sendable it).val
         let follower (cancel : LeanIn.Task.Cancel)
             (cell : Std.Mutex (Option (Except LeanIn.Net.Error Unit)))
             (count : Std.Mutex Nat) : IO Unit :=
@@ -2679,6 +2813,223 @@ public def main (args : List String) : IO UInt32 := do
           return 2
   | _ =>
       IO.println "sd|usage=SD18TN <port>"
+      return 2
+LEAN
+      ;;
+    SD43)
+      # The carrier-driven close settlement caller. A real worker-0 carrier runs the connect and queues
+      # closeB (LIFO slot), closeA (ring) and the stop-gate (ring) before any is taken, so the gate stops the
+      # executor while both closes park. It never awaits a close barrier, so a lost settlement returns from
+      # Carriers.join and leaves the outcome cell empty instead of hanging.
+      cat >>"$tmp/StopDrainTcp.lean" <<'LEAN'
+
+private structure PairResult where
+  connect : String
+  a : String
+  b : String
+  settles : Nat
+
+private structure CapResult where
+  connect : String
+  leader : String
+  follower : String
+  leaderSettles : Nat
+  followerSettles : Nat
+
+private def mkCloseItem (e : Sched.Executor Item 256) (pc : LeanIn.Net.Tcp.PinnedClient)
+    (finish : Except LeanIn.Net.Error Unit → LeanIn.Task.Ctx → IO Unit) : IO Item := do
+  let cancel ← LeanIn.Task.Cancel.new
+  pure (LeanIn.Task.Item.ofIndexed (some cancel)
+    (fun i => LeanIn.Runtime.fired cancel e (LeanIn.Net.Tcp.PinnedClient.close pc) finish i))
+
+private def rootItem (e : Sched.Executor Item 256) (cancel : LeanIn.Task.Cancel)
+    (prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit)
+    (connectCell : Std.Mutex (Option String))
+    (wake : IO Unit) : Item :=
+  LeanIn.Task.Item.ofIndexed (some cancel)
+    (fun i => LeanIn.Runtime.fired cancel e prog (fun r _ => do
+      match r with
+      | .ok () => pure ()
+      | .error err => do
+          connectCell.atomically do
+            modify (fun o => match o with | some _ => o | none => some s!"error:{kindWord err}")
+          wake
+          e.stop) i)
+
+private structure UObs where
+  a : Std.Mutex (Option String)
+  b : Std.Mutex (Option String)
+  n : Std.Mutex Nat
+  sig : LeanIn.Task.Join Unit
+  token : LeanIn.Task.Cancel
+
+private def uFinish (o : UObs) (slot : Std.Mutex (Option String))
+    (r : Except LeanIn.Net.Error Unit) (ctx : LeanIn.Task.Ctx) : IO Unit := do
+  slot.atomically do set (some (words r))
+  let k ← o.n.atomically do
+    let k ← get
+    set (k + 1)
+    pure (k + 1)
+  if k == 2 then
+    let _ ← LeanIn.Task.Join.resolveFirst? o.sig ctx.resume ()
+    pure ()
+  else pure ()
+
+private def runSD43Ungated (port : UInt16) : IO PairResult := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let addr := LeanIn.Runtime.loopback port
+  let connCell ← Std.Mutex.new (none : Option String)
+  let aOut ← Std.Mutex.new (none : Option String)
+  let bOut ← Std.Mutex.new (none : Option String)
+  let nOut ← Std.Mutex.new (0 : Nat)
+  let _ ← LeanIn.Runtime.withCarrierLoop fun lp => do
+    match ← LeanIn.Runtime.runOn lp e (LeanIn.Net.Tcp.PinnedClient.connect addr) with
+    | .error err =>
+        connCell.atomically do set (some s!"error:{kindWord err}")
+        pure ()
+    | .ok pc =>
+        connCell.atomically do set (some "ok")
+        let a ← Std.Mutex.new (none : Option String)
+        let b ← Std.Mutex.new (none : Option String)
+        let n ← Std.Mutex.new (0 : Nat)
+        let sig ← LeanIn.Task.Join.new (α := Unit)
+        let token ← LeanIn.Task.Cancel.new
+        let o : UObs := { a := a, b := b, n := n, sig := sig, token := token }
+        let prog : LeanIn.Task.Async Unit := do
+          let ca ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+          let cb ← LeanIn.Task.Async.ofIO LeanIn.Task.Cancel.new
+          let itemA ← LeanIn.Task.Async.ofIO (pure (LeanIn.Task.Item.ofIndexed (some ca)
+            (fun i => LeanIn.Runtime.fired ca e (LeanIn.Net.Tcp.PinnedClient.close pc)
+              (fun r ctx => uFinish o o.a r ctx) i)))
+          let itemB ← LeanIn.Task.Async.ofIO (pure (LeanIn.Task.Item.ofIndexed (some cb)
+            (fun i => LeanIn.Runtime.fired cb e (LeanIn.Net.Tcp.PinnedClient.close pc)
+              (fun r ctx => uFinish o o.b r ctx) i)))
+          LeanIn.Task.Async.ofIO (e.submit itemA)
+          LeanIn.Task.Async.ofIO (e.submit (LeanIn.Task.Item.ofAction (pure ())))
+          LeanIn.Task.Async.ofIO (e.spawn itemB)
+          let _ ← LeanIn.Task.Async.await (show LeanIn.Task.Task Unit from ⟨o.sig, o.token⟩)
+          pure ()
+        let _ ← LeanIn.Runtime.runOn lp e prog
+        let na ← o.a.atomically do pure (← get)
+        let nb ← o.b.atomically do pure (← get)
+        let nn ← o.n.atomically do pure (← get)
+        aOut.atomically do set na
+        bOut.atomically do set nb
+        nOut.atomically do set nn
+        pure ()
+  let conn ← connCell.atomically do pure ((← get).getD "none")
+  let a ← aOut.atomically do pure ((← get).getD "none")
+  let b ← bOut.atomically do pure ((← get).getD "none")
+  let n ← nOut.atomically do pure (← get)
+  pure { connect := conn, a := a, b := b, settles := n }
+
+private def runSD43Gated (port : UInt16) : IO PairResult := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let addr := LeanIn.Runtime.loopback port
+  let connectCell ← Std.Mutex.new (none : Option String)
+  let aCell ← Std.Mutex.new (none : Option String)
+  let bCell ← Std.Mutex.new (none : Option String)
+  let nCell ← Std.Mutex.new (0 : Nat)
+  let finish (slot : Std.Mutex (Option String)) (r : Except LeanIn.Net.Error Unit)
+      (_ : LeanIn.Task.Ctx) : IO Unit := do
+    slot.atomically do set (some (words r))
+    nCell.atomically do modify (fun k => k + 1)
+  let cancel ← LeanIn.Task.Cancel.new
+  let prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+    let pc ← LeanIn.Net.Tcp.PinnedClient.connect addr
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (connectCell.atomically do set (some "ok")))
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      let itemA ← mkCloseItem e pc (finish aCell)
+      let itemB ← mkCloseItem e pc (finish bCell)
+      e.submit itemA
+      e.submit (LeanIn.Task.Item.ofAction e.stop)
+      e.spawn itemB)
+    pure ()
+  e.pushPinnedRaw 0 (rootItem e cancel prog connectCell (pure ()))
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  carriers.join
+  let conn ← connectCell.atomically do pure ((← get).getD "none")
+  let a ← aCell.atomically do pure ((← get).getD "none")
+  let b ← bCell.atomically do pure ((← get).getD "none")
+  let n ← nCell.atomically do pure (← get)
+  pure { connect := conn, a := a, b := b, settles := n }
+
+private def runSD43Cap (port : UInt16) : IO CapResult := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let addr := LeanIn.Runtime.loopback port
+  let connectCell ← Std.Mutex.new (none : Option String)
+  let leaderCell ← Std.Mutex.new (none : Option String)
+  let followerCell ← Std.Mutex.new (none : Option String)
+  let leaderN ← Std.Mutex.new (0 : Nat)
+  let followerN ← Std.Mutex.new (0 : Nat)
+  let finishLeader (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit := do
+    leaderCell.atomically do set (some (words r))
+    leaderN.atomically do modify (fun k => k + 1)
+  let finishFollower (r : Except LeanIn.Net.Error Unit) (_ : LeanIn.Task.Ctx) : IO Unit := do
+    followerCell.atomically do set (some (words r))
+    followerN.atomically do modify (fun k => k + 1)
+  let cancel ← LeanIn.Task.Cancel.new
+  let prog : LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+    let pc ← LeanIn.Net.Tcp.PinnedClient.connect addr
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (connectCell.atomically do set (some "ok")))
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+      let fItem ← mkCloseItem e pc finishFollower
+      let leaderCancel ← LeanIn.Task.Cancel.new
+      let table : Nat → Item → BaseIO Unit := fun i it => (e.route i).enqueue it
+      let ownerWake : Nat → Item → BaseIO Sched.Executor.PinnedAdmission :=
+        fun i it => Sched.Executor.tryPushPinnedRaw e i it
+      let admitted : Item → BaseIO Sched.Executor.PinnedAdmission :=
+        fun it => Sched.Executor.tryPushInjectRaw e it
+      let capLessCtx : LeanIn.Task.Ctx :=
+        LeanIn.Task.Ctx.at leaderCancel table (LeanIn.Runtime.sharedPush e) ownerWake
+          (Sched.Executor.ownerToken e) ({} : LeanIn.Task.Local) 0 (some admitted) (none)
+          (LeanIn.Runtime.ownerIdentities e)
+      let leaderItem := LeanIn.Task.Item.ofIndexed (some leaderCancel)
+        (fun _ => (LeanIn.Net.Tcp.PinnedClient.close pc).step finishLeader capLessCtx)
+      e.spawn leaderItem
+      e.submit fItem
+      e.submit (LeanIn.Task.Item.ofAction e.stop))
+    pure ()
+  e.pushPinnedRaw 0 (rootItem e cancel prog connectCell (pure ()))
+  let carriers ← LeanIn.Runtime.startCarriers e 1
+  carriers.join
+  let conn ← connectCell.atomically do pure ((← get).getD "none")
+  let leader ← leaderCell.atomically do pure ((← get).getD "none")
+  let follower ← followerCell.atomically do pure ((← get).getD "none")
+  let ln ← leaderN.atomically do pure (← get)
+  let fn ← followerN.atomically do pure (← get)
+  pure { connect := conn, leader := leader, follower := follower,
+         leaderSettles := ln, followerSettles := fn }
+
+private def runSD43 (port : UInt16) : IO UInt32 := do
+  let u ← runSD43Ungated port
+  let g ← runSD43Gated port
+  let c ← runSD43Cap port
+  IO.println
+    (s!"sd|scenario=SD43|connect1={u.connect}|ungatedA={u.a}|ungatedB={u.b}" ++
+     s!"|ungatedSettles={u.settles}|connect2={g.connect}|gatedA={g.a}|gatedB={g.b}" ++
+     s!"|gatedSettles={g.settles}|connect3={c.connect}|capLeader={c.leader}" ++
+     s!"|capFollower={c.follower}|capLeaderSettles={c.leaderSettles}" ++
+     s!"|capFollowerSettles={c.followerSettles}|done=1")
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "SD43" :: port :: _ =>
+      match port.toNat? with
+      | some n => runGuarded "SD43" (runSD43 (UInt16.ofNat n))
+      | none =>
+          IO.println "sd|error|bad-port"
+          return 2
+  | _ =>
+      IO.println "sd|usage=SD43 <port>"
       return 2
 LEAN
       ;;
@@ -2869,6 +3220,14 @@ if mode == "SD27":
         pass
     first = read_to_close(c1)
 if mode == "SD26":
+    first = read_to_close(c1)
+if mode == "SD44":
+    if not wait_flag(stop_flag):
+        sys.exit(3)
+    try:
+        c1.sendall(b"x")
+    except OSError:
+        pass
     first = read_to_close(c1)
 if mode != "SD27" and not wait_flag(stop_flag):
     sys.exit(3)
@@ -3910,6 +4269,140 @@ check_sd25e() {
     "$(field "$rec" preOwnerPoll)" "$(field "$rec" preHeld)" "$(field "$rec" preReady)"
 }
 
+# --- SD43 ------------------------------------------------------------------------------------------
+check_sd43() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario connect1 ungatedA ungatedB ungatedSettles connect2 gatedA gatedB gatedSettles connect3 capLeader capFollower capLeaderSettles capFollowerSettles done" ] ||
+    setup_error "SD43 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" ungatedSettles gatedSettles capLeaderSettles capFollowerSettles
+
+  # Staged prerequisites: all three loopback connects succeeded and the ungated live pair is the both-ok
+  # positive control with one completion per close.
+  [ "$(field "$rec" connect1)" = "ok" ] || setup_error "the ungated loopback connect did not succeed" \
+    "connect1=$(field "$rec" connect1)" "record: $rec"
+  [ "$(field "$rec" connect2)" = "ok" ] || setup_error "the gated loopback connect did not succeed" \
+    "connect2=$(field "$rec" connect2)" "record: $rec"
+  [ "$(field "$rec" connect3)" = "ok" ] || setup_error "the capability-less leader loopback connect did not succeed" \
+    "connect3=$(field "$rec" connect3)" "record: $rec"
+  [ "$(field "$rec" ungatedA)" = "ok" ] && [ "$(field "$rec" ungatedB)" = "ok" ] ||
+    setup_error "the ungated both-ok control did not hold" \
+      "ungatedA=$(field "$rec" ungatedA)" "ungatedB=$(field "$rec" ungatedB)" "record: $rec"
+  [ "$(field "$rec" ungatedSettles)" = "2" ] ||
+    setup_error "the ungated positive control did not finish exactly once per close" \
+      "ungatedSettles=$(field "$rec" ungatedSettles)" "record: $rec"
+
+  # The scenario's own Then: both gated closes settle with the designated closed error and both completion
+  # continuations run on the owner lane after the stop.
+  [ "$(field "$rec" gatedA)" = "error:closed" ] ||
+    assertion_failed "the gated follower close did not settle with the designated closed error after the stop" \
+      "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" \
+      "gatedSettles=$(field "$rec" gatedSettles)" "record: $rec"
+  [ "$(field "$rec" gatedB)" = "error:closed" ] ||
+    assertion_failed "the gated leader close did not settle with the designated closed error after the stop" \
+      "gatedA=$(field "$rec" gatedA)" "gatedB=$(field "$rec" gatedB)" \
+      "gatedSettles=$(field "$rec" gatedSettles)" \
+      "note: an empty gatedB is a lost close-settlement continuation after the stop" "record: $rec"
+  [ "$(field "$rec" gatedSettles)" = "2" ] ||
+    assertion_failed "the gated pair did not finish exactly once per close" \
+      "gatedSettles=$(field "$rec" gatedSettles)" \
+      "note: each gated close must run its completion continuation exactly once after the stop" \
+      "record: $rec"
+
+  # The capability-less leader phase: the leader close under the context with ownerStop none and the
+  # capability-bearing follower each settle with the designated closed error exactly once.
+  [ "$(field "$rec" capLeader)" = "error:closed" ] ||
+    assertion_failed "the capability-less leader close did not settle with the designated closed error" \
+      "capLeader=$(field "$rec" capLeader)" "capFollower=$(field "$rec" capFollower)" \
+      "capLeaderSettles=$(field "$rec" capLeaderSettles)" \
+      "capFollowerSettles=$(field "$rec" capFollowerSettles)" \
+      "note: an empty capLeader is a lost post-stop settlement continuation" "record: $rec"
+  [ "$(field "$rec" capFollower)" = "error:closed" ] ||
+    assertion_failed "the capability-bearing follower close did not settle with the designated closed error" \
+      "capLeader=$(field "$rec" capLeader)" "capFollower=$(field "$rec" capFollower)" "record: $rec"
+  [ "$(field "$rec" capLeaderSettles)" = "1" ] ||
+    assertion_failed "the capability-less leader close did not run its continuation exactly once" \
+      "capLeaderSettles=$(field "$rec" capLeaderSettles)" "record: $rec"
+  [ "$(field "$rec" capFollowerSettles)" = "1" ] ||
+    assertion_failed "the capability-bearing follower close did not run its continuation exactly once" \
+      "capFollowerSettles=$(field "$rec" capFollowerSettles)" "record: $rec"
+  printf 'SD43 Then holds — gatedA=%s|gatedB=%s|gatedSettles=%s|capLeader=%s|capFollower=%s|capLeaderSettles=1|capFollowerSettles=1\n' \
+    "$(field "$rec" gatedA)" "$(field "$rec" gatedB)" "$(field "$rec" gatedSettles)" \
+    "$(field "$rec" capLeader)" "$(field "$rec" capFollower)"
+}
+
+# --- SD44 ------------------------------------------------------------------------------------------
+check_sd44() {
+  local rec="$1" fields
+  client_record="$(head -n 1 "$tmp/$label.client" 2>/dev/null || true)"
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario serve serveKind bodyRuns recv stopping stoppingAtBodyReturn steward done" ] ||
+    setup_error "SD44 record fields are [$fields], not the staged order" "record: $rec"
+  [ "$(serve_client_fields)" = "first second third" ] ||
+    setup_error "SD44 client record fields are [$(serve_client_fields)], not the staged order" \
+      "record: $client_record"
+  require_nats "$rec" bodyRuns stopping stoppingAtBodyReturn
+  [ "$(field "$rec" steward)" = "-" ] ||
+    setup_error "the contract steward failed before closing admission" "steward=$(field "$rec" steward)"
+  [ "$(field "$rec" bodyRuns)" = "1" ] ||
+    setup_error "the accepted body did not run exactly once" "bodyRuns=$(field "$rec" bodyRuns)" "record: $rec"
+  [ "$(field "$rec" stopping)" = "1" ] ||
+    setup_error "the executor was not stopping after the read" "record: $rec"
+  [ "$(field "$rec" stoppingAtBodyReturn)" = "1" ] ||
+    setup_error "the accepted body returned before admission closed" "record: $rec"
+  [ "$(field "$client_record" first)" = "closed" ] ||
+    setup_error "the accepted connection was not closed after its body finished" "client: $client_record"
+
+  # The scenario's own Then: the non-pinned body's awaited read stays live through the stop and completes with
+  # the peer's one-byte data value, the body returns normally after the stop, and the serving call returns ok.
+  [ "$(field "$rec" recv)" = "ok:bytes1:x" ] ||
+    assertion_failed "the non-pinned body's awaited read did not complete with the peer's byte after the stop" \
+      "recv=$(field "$rec" recv)" "serve=$(field "$rec" serve)" \
+      "serveKind=$(field "$rec" serveKind)" \
+      "note: a closed/loop-gone error means the stop hook closed the body rather than keeping it live on the provider route" \
+      "record: $rec"
+  [ "$(field "$rec" serve)" = "ok" ] ||
+    assertion_failed "serveShared did not return cleanly after the accepted body completed post-stop" \
+      "serve=$(field "$rec" serve)" "serveKind=$(field "$rec" serveKind)" "record: $rec"
+  printf 'SD44 Then holds — recv=%s|serve=ok|stoppingAtBodyReturn=1|clientFirst=closed\n' \
+    "$(field "$rec" recv)"
+}
+
+# --- SD45 ------------------------------------------------------------------------------------------
+check_sd45() {
+  local rec="$1" fields
+  fields="$(record_fields "${rec#sd|}")"
+  [ "$fields" = "scenario bodyRuns stopping outcome outcomeKind settles contWorker routeOutcome done" ] ||
+    setup_error "SD45 record fields are [$fields], not the staged order" "record: $rec"
+  require_nats "$rec" bodyRuns stopping settles
+  [ "$(field "$rec" bodyRuns)" = "1" ] ||
+    setup_error "the served pinned body did not run exactly once" "bodyRuns=$(field "$rec" bodyRuns)" "record: $rec"
+  [ "$(field "$rec" stopping)" = "1" ] ||
+    setup_error "the executor was not stopping after the body's own stop" "record: $rec"
+
+  # The scenario's own Then: the post-stop Pinned.sleep settles with the designated closed error exactly once
+  # on the owner lane and the pinned serving route returns cleanly.
+  [ "$(field "$rec" outcome)" = "error" ] ||
+    assertion_failed "the post-stop pinned sleep did not settle closed" \
+      "outcome=$(field "$rec" outcome)" "outcomeKind=$(field "$rec" outcomeKind)" \
+      "settles=$(field "$rec" settles)" "routeOutcome=$(field "$rec" routeOutcome)" \
+      "note: an unsettled body leaves no recorded outcome and the route with no result" "record: $rec"
+  [ "$(field "$rec" outcomeKind)" = "closed" ] ||
+    assertion_failed "the post-stop pinned sleep did not settle with the designated closed error" \
+      "outcomeKind=$(field "$rec" outcomeKind)" "record: $rec" \
+      "note: only the exact designated closed message labels \`closed\`"
+  [ "$(field "$rec" settles)" = "1" ] ||
+    assertion_failed "the post-stop pinned sleep did not settle exactly once" \
+      "settles=$(field "$rec" settles)" "record: $rec"
+  [ "$(field "$rec" contWorker)" = "0" ] ||
+    assertion_failed "the settlement did not run on the owner's carrier" \
+      "contWorker=$(field "$rec" contWorker)" "record: $rec"
+  [ "$(field "$rec" routeOutcome)" = "ok" ] ||
+    assertion_failed "the pinned serving route did not return cleanly after the post-stop settlement" \
+      "routeOutcome=$(field "$rec" routeOutcome)" "record: $rec"
+  printf 'SD45 Then holds — outcome=error|outcomeKind=closed|settles=1|contWorker=0|routeOutcome=ok\n'
+}
+
 # --- SD27 ------------------------------------------------------------------------------------------
 check_sd27() {
   local rec="$1" fields
@@ -4362,9 +4855,9 @@ check_sd18() {
 build_driver
 peer_source
 case "$label" in
-  SD11 | SD12 | SD15 | SD17) rec="$(run_pinned_scenario)" ;;
-  SD18T | SD18TN | SD18TO) rec="$(run_tcp_scenario)" ;;
-  SD24 | SD26 | SD27) rec="$(run_serve_scenario)" ;;
+  SD11 | SD12 | SD15 | SD17 | SD45) rec="$(run_pinned_scenario)" ;;
+  SD18T | SD18TN | SD18TO | SD43) rec="$(run_tcp_scenario)" ;;
+  SD24 | SD26 | SD27 | SD44) rec="$(run_serve_scenario)" ;;
   SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) rec="$(run_stop_drain_control)" ;;
   SD41) rec="$(run_sd41)" ;;
   *) rec="$(run_scenario)" ;;
@@ -4388,6 +4881,9 @@ case "$label" in
   SD18T) check_sd18t "$rec" ;;
   SD18TN) check_sd18tn "$rec" ;;
   SD18TO) check_sd18to "$rec" ;;
+  SD43) check_sd43 "$rec" ;;
+  SD44) check_sd44 "$rec" ;;
+  SD45) check_sd45 "$rec" ;;
   SD25E) check_sd25e "$rec" ;;
   SD31) check_sd31 "$rec" ;;
   SD32) check_sd32 "$rec" ;;

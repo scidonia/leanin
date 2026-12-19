@@ -12,19 +12,25 @@ commit or cancel minted for another worker and the closed admission after the st
 The actors are foreign clients of a public executor: a producer thread that holds no owner identity, a
 capability holder for one worker, a channel caller holding a context it built itself, an off-carrier caller
 using the runtime's `Handle`, a caller owning its carrier loop that awaits one stall read on a live loopback
-connection, and a serving caller driving `Runtime.serveShared` on its own carrier loop. The boundary is the
+connection, a caller that starts a real worker-0 carrier and reads its loopback pinned closes' own outcomes
+after `Carriers.join` (SD43), a serving caller driving `Runtime.serveShared` on its own carrier loop whose
+accepted body awaits one ordinary read across a stop (SD44), and a served pinned body that stops its own
+executor and then enters a public `Pinned.sleep` on a never-firing clock (SD45). The boundary is the
 public surface — the executor's `newMetered`, `pushPinnedRaw`, `pushInjectRaw`, `stop`,
 `Runtime.startCarriers`/`Carriers.join`, `snapshot`, `ownerStop` and the capability's
 `register`/`cancel`/`commit`; the `Channel` operations stepped under a public `Task.Ctx`;
 `Runtime.handle`/`Handle.spawn`; the public `OwnerStop` capability's
-`register`/`firesOnRegisteredLane?`/`commit`/`commitOwner` on the real worker-`1` carrier (SD42); and
-`Runtime.withCarrierLoop`/`Runtime.serveShared`/
+`register`/`firesOnRegisteredLane?`/`commit`/`commitOwner` on the real worker-`1` carrier (SD42);
+`LeanIn.Net.Tcp.PinnedClient.connect`/`close` and public `Task.Ctx.at` with `Runtime.ownerIdentities` for the
+capability-less leader context; public `Pinned.sleep`/`Pinned.await`/`Pinned.handle` on a served pinned route;
+and `Runtime.withCarrierLoop`/`Runtime.serveShared`/
 `Runtime.Io.recvStall` with the `Runtime.npUvConnect` submission fill — with the snapshot's `pinned`, `inject`
-and `stopping`, the operations' returned results, the fill's same-run refusal, the raised `IO.Error`, and the
-serving call's result as the observable outcome. No scenario reads a private lane, readiness word, queue
-internal, waiter list or test-only hook, and none uses an elapsed time or a timeout to decide an outcome. SD24
-and SD26's flag files synchronise the caller and its loopback client peer; they carry no outcome and never
-substitute for an assertion.
+and `stopping`, the operations' returned results, the fill's same-run refusal, the raised `IO.Error`, the close
+outcome cells and completion counts, the body's recorded read outcome, `stopping` at its return, and the
+serving call's or route's result as the observable outcome. No scenario reads a private lane, readiness word,
+queue internal, waiter list or test-only hook, and none uses an elapsed time or a timeout to decide an
+outcome. SD24, SD26 and SD44's flag files synchronise the caller and its loopback client peer; they carry no
+outcome and never substitute for an assertion.
 
 Run one scenario, from the repository root:
 
@@ -58,17 +64,24 @@ nix develop -c bash tests/stop-drain-contract.sh SD39
 nix develop -c bash tests/stop-drain-contract.sh SD40
 nix develop -c bash tests/stop-drain-contract.sh SD41
 nix develop -c bash tests/stop-drain-contract.sh SD42
+nix develop -c bash tests/stop-drain-contract.sh SD43
+nix develop -c bash tests/stop-drain-contract.sh SD44
+nix develop -c bash tests/stop-drain-contract.sh SD45
 ```
 
-The pinned settlement scenarios (SD11, SD12, SD15, SD17) serve one real local loopback peer through the public
-`Runtime.serveGroupCarriers` route; the fixture starts the peer after the route announces its address. SD18T and
-SD18TN (which also carries the SD18TNC subcase) run on a caller-owned carrier loop against a local listener whose
-connections the fixture's peer holds. SD23 drives the public `Handle.spawn` against a stopped executor. SD24 and
-SD26 drive the public `Runtime.serveShared` route with a real loopback client peer and stop the executor from a
-steward thread: SD24's refused root is a later accepted connection, and SD26's accepted body finishes after the
-stop. SD4N steps the public `Channel` operations under caller-built contexts, so the stoppable no-capability
-refusal and the synthetic control are read at their own step. SD24 and SD26's client peer waits on contract-owned
-flag files between its connections; those waits order the fixture's own actions and never decide an outcome. SD2,
+The pinned settlement scenarios (SD11, SD12, SD15, SD17, SD45) serve one real local loopback peer through the
+public `Runtime.serveGroupCarriers` route; the fixture starts the peer after the route announces its address.
+SD18T, SD18TN (which also carries the SD18TNC subcase) and SD43 run loopback `PinnedClient` closes against a
+local listener whose connections the fixture's peer holds: SD18T and SD18TN on a caller-owned carrier loop, and
+SD43's gated pair and capability-less leader phase on a real worker-0 carrier started with
+`Runtime.startCarriers` and read after `Carriers.join`, with the ungated pair as the same-run both-`ok` control.
+SD23 drives the public `Handle.spawn` against a stopped executor. SD24, SD26 and SD44 drive the public
+`Runtime.serveShared` route with a real loopback client peer and stop the executor from a steward thread: SD24's
+refused root is a later accepted connection, SD26's accepted body finishes after the stop, and SD44's accepted
+non-pinned body's awaited `Conn.recv` completes from the peer's post-stop byte. SD4N steps the public `Channel`
+operations under caller-built contexts, so the stoppable no-capability refusal and the synthetic control are read
+at their own step. SD24, SD26 and SD44's client peer waits on contract-owned flag files between its connections;
+those waits order the fixture's own actions and never decide an outcome. SD2,
 SD3, SD4, SD4C, SD4M, SD6, SD7, SD10, SD12N, SD16, SD18TC, SD19 and SD25 are selectable too; each answers the
 setup error naming the public boundary that cannot schedule its distinguishing observation, rather than
 reporting an assertion result. SD39 fills one caller-owned carrier's native submission queue from the loop step
@@ -229,6 +242,32 @@ sd|scenario=SD11|armed=<0|1>|routeOutcome=<text>|control=<n|none>|outcome=<error
 ```
 sd|scenario=SD12|timerWins=<value|closed|userError|otherError|none>|timerWinsSettles=<n>|stopWins=<value|closed|userError|otherError|none>|stopWinsSettles=<n>|lateAdds=<0|1>|laneResidue=<n>|stopping=<0|1>|routeOutcome=<text>|done=1
 ```
+
+```
+sd|scenario=SD43|connect1=<ok|error:kind>|ungatedA=<ok|error:kind>|ungatedB=<ok|error:kind>|ungatedSettles=<n>|connect2=<ok|error:kind>|gatedA=<ok|error:kind>|gatedB=<ok|error:kind>|gatedSettles=<n>|connect3=<ok|error:kind>|capLeader=<ok|error:kind>|capFollower=<ok|error:kind>|capLeaderSettles=<n>|capFollowerSettles=<n>|done=1
+```
+
+```
+sd|scenario=SD44|serve=<ok|error>|serveKind=<userError|other|->|bodyRuns=<n>|recv=<ok:bytes<n>:<text>|ok:none|error:kind>|stopping=<0|1>|stoppingAtBodyReturn=<0|1>|steward=<text|->|done=1
+```
+
+SD44 uses the same three-field client record as SD26 (`client first second third`). Its `first` is the accepted
+connection read to the server's close after the peer sends its post-stop byte; `second` is `none` and `third` is
+the connect attempted after the serving call returned.
+
+```
+sd|scenario=SD45|bodyRuns=<n>|stopping=<0|1>|outcome=<error|value|none>|outcomeKind=<closed|userError|otherError|none>|settles=<n>|contWorker=<n|none>|routeOutcome=<text>|done=1
+```
+
+The SD43 `connect1`, `connect2` and `connect3` fields are the three loopback connects (ungated control, gated
+pair, capability-less leader phase). `ungatedA`/`ungatedB`, `gatedA`/`gatedB` and `capLeader`/`capFollower` are
+the closes' own `Net.Error` outcome cells, read after `Carriers.join`; `gatedA` is the ring follower and `gatedB`
+the slot leader, exactly as in SD18T. `ungatedSettles` and `gatedSettles` count both closes' completion
+continuations; `capLeaderSettles` and `capFollowerSettles` count the capability-less leader's and
+capability-bearing follower's own completions. SD45's `outcome`/`outcomeKind`/`settles`/`contWorker`/`routeOutcome`
+use the same labels as SD11: the body records the `Pinned.handle` outcome, `settles` counts its settlement
+continuations, `contWorker` is the carrier index that ran the settled continuation, and `routeOutcome` is the
+pinned serving route's own result.
 
 In SD11's `outcomeKind` (and in SD15's and SD17's), `closed` labels exactly the contract's designated closed
 message (`Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle`); any other user error
@@ -651,17 +690,25 @@ connect either completes or refuses immediately), so the selector answers that g
 ## SD10 — a committed-but-unresumed connection await
 
 `ConnImpl.joinPush` and the producer cells that publish a completion register the waiter and close before or
-atomically with parking. Delivery runs only through `Delivery.stopCap`'s owner-keyed register/commit; the raw
-`d.ownerPush`/`d.foreignPush` paths are gone. Two cases define the settlement:
+atomically with parking, and the connection's shape selects the settlement route:
 
-1. **The route has the close capability and the stop has already published**: the register refuses, the caller
-   receives the designated closed error, and nothing is appended and nothing is duplicated.
-2. **The route has no step or route capability**: the operation returns its own error before any register or
-   native submission, and no raw append occurs.
+1. **An owner-keyed stop-capability path**: a step carrying `ctx.ownerStop` outside the non-pinned
+   no-capability provider route below, or a born-pinned carrier-context connection whose published route
+   carries a stop capability, registers the waiter and its closed settlement through that capability's
+   `OwnerStop` register/commit; a stop that takes the registration first closes it, and a committed result
+   resumes the caller on the owner's route.
+2. **A non-pinned connection with a published provider route carrying no stop capability**: a context with
+   `ctx.ownerStop` follows that route's non-deferred `foreignPush` and installs no stop hook, so an admitted
+   operation stays live through the stop; a context with `ctx.ownerStop = none` follows it only when it is
+   token-less (synthetic or compiled-operation context), while a token-bearing no-capability context answers
+   `none` and returns its pre-park user error before any registration or submission. On the default context
+   (`c.ctx == 0`) or a missing route, a runtime token-bearing context with no step capability answers `none`
+   and returns its own pre-park error before any register or native submission; a pinned connection whose
+   published route carries no stop capability answers `none`; and only a token-less synthetic context keeps
+   the shared Unit route.
 
-A committed result resumes the caller on the owner's route; a stop that takes the registration first closes it.
-No synthetic-live route stands in for either real pinned route, and no refused path returns without an outcome.
-The fixture does not construct a live native completion, so the selector answers that gap as a setup error.
+No synthetic-live route stands in for a real pinned route, and no refused path returns without an outcome. The
+fixture does not construct a live native completion, so the selector answers that gap as a setup error.
 
 ## SD11 — a pending await settles closed exactly once at the close
 
@@ -802,12 +849,19 @@ behaviour**: a resolve issued after the owner's admission has closed is not asse
 not imply that the generic delivery path was altered.
 
 The selected settlements are the connection's own `ConnImpl.joinPush` and producer-cell path (SD10), and the
-pinned `Pinned.await` / `Pinned.sleep` capabilities (SD11/SD12), which carry the typed admission or an
-owner-keyed registration. For `joinPush`, delivery runs only through `Delivery.stopCap`: a route with the close
-capability whose stop has already published refuses the register and returns the designated closed error with no
-append and no duplicate; a route with no step or route capability returns the operation's own error before any
-register or native submission, with no raw append. No synthetic-live route stands in for either real pinned
-route, and no raw `d.ownerPush`/`d.foreignPush` push remains.
+pinned `Pinned.await` / `Pinned.sleep` capabilities (SD11/SD12), which carry an owner-keyed registration or the
+post-close strict refusal for an entry made after the stop (SD45). For `joinPush`, delivery uses the route the
+connection shape selects: an owner-keyed stop capacity whose stop has already published refuses the register and
+returns the designated closed error with no append and no duplicate; for a non-pinned connection with a
+published provider route carrying no stop capability, a context with `ctx.ownerStop` follows that route's
+non-deferred `foreignPush` and installs no stop hook, and a context with `ctx.ownerStop = none` follows it only
+when it is token-less (synthetic or compiled-operation context), while a token-bearing no-capability context
+answers `none` and returns its pre-park user error before any registration or submission; a runtime
+token-bearing context with no step capability on the default context (`c.ctx == 0`) or a missing route answers
+`none` and returns its own pre-park error before any register or native submission, a pinned connection whose
+published route carries no stop capability answers `none`, and only a token-less synthetic context keeps the
+shared Unit route. No synthetic-live route stands in for a real pinned route, and no refused path returns
+without an outcome.
 
 The fixture can reach the generic after-stop case only by resolving after `stop`, and whether the settlement item
 is drained before the carrier's exit drain is a race with no public gate between the admission closure and that
@@ -1501,4 +1555,105 @@ The scenario does not cover the refused root (SD24) or the grace-drain path (SD2
 
 **Carrier-wake attribution.** The public record cannot distinguish which internal wake delivered the body
 completion; the contract asserts only the observable body/serve outcome, not the private route that woke it.
+
+## SD43 — post-stop pinned close settlement continuation is delivered on the owner lane
+
+**Actor.** A caller that starts a real worker-0 carrier (`Runtime.startCarriers e 1`), runs loopback
+`PinnedClient` connections whose connect and closes execute on that carrier's lane (a public `Runtime.fired`
+`Task.Item` root), and reads the closes' own outcome cells and completion counters after `Carriers.join`.
+
+**Boundary.** Public `Runtime.startCarriers`/`Carriers.join`, `Sched.Executor.stop`, `LeanIn.Net.Tcp.PinnedClient`
+`connect`/`close`, `Runtime.withCarrierLoop` for the ungated positive control's route, and public `Task.Ctx.at`
+with `Runtime.ownerIdentities` for the capability-less leader phase. The fixture never awaits a close barrier in
+the gated phases.
+
+**Given.** Each phase uses one metered executor with one worker and a local loopback listener peer. The
+carrier-driven program connects the pinned client and queues `closeB` in the worker-0 LIFO slot and `closeA`
+then a stop-gate in the ring (the same documented order as SD18T), before any item is taken. The gate calls
+`e.stop` after both closes have parked. The ungated pair uses the caller-owned carrier loop with a no-op gate
+and is the same-run positive control: both closes are produced on a live executor. A third connection repeats
+the stopped ordering with the leader close under a
+capability-less `Task.Ctx.at` context carrying the live token, route table, typed shared admission, owner-wake
+table and identity lookup but `ownerStop := none`, beside a capability-bearing follower close.
+
+**When.** The carrier drains after `e.stop`; `Carriers.join` returns. The caller reads the two close outcome
+cells and the shared completion counter for the ungated control and the gated pair, and the leader/follower
+outcome cells and their own completion counts for the capability-less phase.
+
+**Then.** Parse one structured record and assert, in this order:
+
+- *Staged prerequisites (exit `2`):* `connect1`, `connect2` and `connect3` are `ok`; the ungated pair reads
+  `ungatedA = ok` and `ungatedB = ok` with `ungatedSettles = 2`.
+- The gated pair reads `gatedA = error:closed` and `gatedB = error:closed` — the designated closed `Net.Error`
+  for both the ring follower and the slot leader — and `gatedSettles = 2`, one completion per close.
+- The capability-less leader phase reads `capLeader = error:closed` and `capFollower = error:closed`, with
+  `capLeaderSettles = 1` and `capFollowerSettles = 1`, so each receives the designated closed error exactly
+  once.
+
+Any `none` outcome or count other than the stated one fails this scenario's own `Then`. Because the gated
+program never awaits the close barrier, a lost continuation returns from `Carriers.join` with an empty outcome
+cell or a short count and fails the assertion rather than timing out.
+
+**Limitation.** The record reads only the closes' own public `Net.Error` cells and completion counters; it does
+not read the stop registry, waiter list, or any private route. The peer's flag-free listener holds the three
+loopback connections open for the scenario.
+
+## SD44 — a non-pinned served body's awaited read stays live through stop and the provider route
+
+**Actor.** A serving caller driving public `Runtime.serveShared` on a caller-owned carrier loop
+(`Runtime.withCarrierLoop`/`runOn`), one accepted ordinary connection whose body awaits public
+`Runtime.Conn.recv`, a steward thread that calls `e.stop`, and a deterministic loopback client peer that writes
+one byte after the stop flag.
+
+**Boundary.** Public `Runtime.withCarrierLoop`/`Runtime.serveShared`, `Runtime.Conn.recv`,
+`Sched.Executor.stop`/`isStopping`, the body's outcome/return cells and the serving call's `Except`; no private
+route or registry read.
+
+**Given.** One metered executor with `serveShared` accepting one connection. The body bumps its run counter,
+signals entry, and calls `Conn.recv c hooks 4096`. The steward waits for entry, calls `e.stop`, and writes the
+stop flag. The client waits for the stop flag, sends one byte on the accepted connection, and reads to close.
+The body records its recv outcome and `isStopping` at return; the serving call returns its `Except`.
+
+**When.** Stop occurs while the body's read is awaiting the peer; the peer's byte arrives after the stop; the
+serving call returns and the body drains.
+
+**Then.** Parse one structured record and the client record and assert, in this order:
+
+- *Staged prerequisites (exit `2`):* the client field set is `first second third`; `steward = -`;
+  `bodyRuns = 1`; `stopping = 1`; `stoppingAtBodyReturn = 1`; and `first = closed`.
+- `recv = ok:bytes1:x`: the body's recv result is the peer's one-byte data value, not a closed or loop-gone
+  error; the body returned normally after the stop.
+- `serve = ok`: the serving call returned cleanly after the accepted body completed post-stop.
+
+**Limitation.** The record observes the body's own public recv outcome and the serving return; it does not
+read the provider route cell or count private settlements. The flag files synchronise the caller and client
+peer and carry no outcome.
+
+## SD45 — a pinned await entered after the owner close settles closed instead of retaining an undrained hook
+
+**Actor.** A served pinned connection body running on its owner lane that stops its own executor (`e.stop`) and
+then enters a public `Pinned.sleep` on a never-firing clock, reading the pinned computation's own outcome under
+`Pinned.handle` and the route's terminal result.
+
+**Boundary.** Public `Runtime.serveGroupCarriers`, `Sched.Executor.stop`, public
+`Pinned.sleep`/`Pinned.await`/`Pinned.handle`, the body's recorded outcome cells, and the route's returned
+outcome; no private stop-list read.
+
+**Given.** One real loopback connection accepted through `serveGroupCarriers`. The body bumps its run counter,
+calls `e.stop`, and then immediately awaits `Pinned.sleep idleClock 60000` under `Pinned.handle`. With the
+stop already published and no stop section remaining, the sleep must settle closed inline on its owner lane.
+
+**When.** The body stops its own executor and enters the public sleep; the route returns and the caller
+records the body's outcome, settlement count, the carrier that ran the continuation, and the route result.
+
+**Then.** Parse one structured record and assert, in this order:
+
+- *Staged prerequisites (exit `2`):* `bodyRuns = 1` and `stopping = 1`.
+- `outcome = error`, `outcomeKind = closed`, `settles = 1`, `contWorker = 0`, and `routeOutcome = ok`: the
+  post-stop sleep settles with the designated closed error exactly once on the owner lane and the pinned
+  serving route returns cleanly.
+
+**Limitation.** The public record reads the body's recorded outcome and the route's return; it does not inspect
+the stop registry or count hooks. The never-firing clock is a harness `Clock`; no elapsed time decides the
+outcome.
 
