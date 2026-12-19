@@ -4,7 +4,7 @@ Scope: the C table that parks one Lean continuation per `(connection, op)` for t
 
 ## State and operations
 
-State is `S = ⟨slots : (conn, op) ⇀ Obj, count : Nat, lock⟩`, where `Obj` is a Lean closure. Operations:
+State is `S = ⟨slots : (conn, op) ⇀ Obj, count : Nat, lock⟩`, where `Obj` is a Lean closure. The original key-only registry replaces a slot in place; the ticketed registry the runtime uses stores primary slots and a shared overflow pool, and under `raw_lock` tracks `raw_live_count` as the occupied primary plus overflow slots and `raw_extra_count` as the occupied overflow slots. Operations:
 
 | operation               | transition                                                                                                                                                                                                                           |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -13,9 +13,11 @@ State is `S = ⟨slots : (conn, op) ⇀ Obj, count : Nat, lock⟩`, where `Obj` 
 | `withdraw(conn, op)`    | `take` and drop: the continuation is never invoked.                                                                                                                                                                                  |
 | `drain()`               | at loop teardown: decrements every remaining `Obj`, clears all slots, sets `count = 0`.                                                                                                                                              |
 
+The table states the key-only registry. In the ticketed registry, `register` never replaces a live entry: a second live ticket for the same `(conn, op)` occupies an overflow slot, incrementing `raw_extra_count` and `raw_live_count`; a repeated registration of the same ticket already in the primary slot, or a full registry, is refused. `take` matches the exact ticket in the primary entry and, only when `raw_extra_count` is nonzero, searches the overflow slots, decrementing `raw_extra_count` for an overflow take and `raw_live_count` for either. `drain` and `take_all` clear both tables and reset `raw_extra_count` and `raw_live_count` to zero.
+
 ## Invariants
 
-- **I1 — accounting.** `count` equals the number of occupied slots. Checked by the self-test after each transition.
+- **I1 — accounting.** `count` equals the number of occupied slots; in the ticketed registry `raw_extra_count` equals the occupied overflow slots and primary plus overflow equals `raw_live_count`. Under `NETUV_RAW_CHECK=1`, `raw_occupancy_check` validates both equalities after successful registration, take/withdraw, take-all and drain, aborting with `raw registry occupancy mismatch: ...` on mismatch; the self-test and overflow control observe the count and live flag return to zero.
 - **I2 — single ownership.** Every occupied slot holds exactly one reference that no other owner holds; `register` consumes its argument, and no path both stores and decrements the same reference (`old == k` is legal when the caller's second use carries its own increment).
 - **I3 — exactly once.** `take` clears the slot before the caller invokes the closure, so a second completion or a late event finds `none`; a timeout and a completion race resolve to one `take`.
 - **I4 — no stranded operation.** A refused registration is reported to Lean, which raises; it is not a silent drop. (This was a real gap in the first version: out-of-range and pre-loop registrations were silently dropped.)
@@ -46,10 +48,10 @@ This is an ownership boundary, not a bypass: the reference is still owned exactl
 
 Checked by execution:
 
-- `lake exe controls --raw-registry` — register/take, no double take, replace, withdraw, count returns to zero;
+- `lake exe controls --raw-registry` — register/take, no double take, same-key registrations retained without replacement, withdraw, count returns to zero; overflow control covers finding the overflow ticket while the primary is occupied, still finding it after the primary is emptied, repeat and bogus takes returning `none`, count and live returning to zero, `take_all` resetting live overflow, and context free draining the overflow state;
 - `tests/executor-contract.sh SC19/20/23/24/27` and `tests/bridge-contract.sh BT1–3`, including the exact stall instant and the error/EOF paths;
 - a 30 s mixed stress run at C=8 (keep-alive, pipelined, churn), zero errors;
-- `NETUV_RAW_CHECK=1` adds the scalar-closure check and traces refusals.
+- the raw-registry check runs both with and without `NETUV_RAW_CHECK=1`; with it, `raw_occupancy_check` validates `raw_extra_count` against the occupied overflow slots and primary plus overflow against `raw_live_count`, alongside the scalar-closure check.
 
 Assumed, not proved:
 
