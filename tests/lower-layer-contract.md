@@ -140,6 +140,14 @@ failure (exit `2`).
   identity/storage generation, numerical refcount correspondence, capability reservation limit,
   read call-only restriction and native refinement/ABI/compiler/weak-memory/linearizability/
   progress remain deferred and unclaimed, and all eight obligations remain undischarged.
+  The issue #264 concrete channel model adds no C-source proof, no C trace harness (separate
+  issue #265), no weak-memory or linearizability proof, no semaphore or mutex model and no
+  obligation discharge: its reachability, ownership, close/destroy, node-destroy, refinement and
+  mutation facts are pure-Lean facts about the concrete model under the documented single-mutex
+  serialization premise (atomic critical-section transitions, no interleaved ready-check/park slow
+  path), with its refinement theorems restricted to the capacity-one slice, its ghost observation
+  state outside native `ChanCore` storage and non-quiescent destroy and unlinked-node lifecycle
+  outside the accepted abstract transition vocabulary; all eight obligations remain undischarged.
 - The watchdogs bound hangs only and establish neither timing nor causality.
 - The base observation reads an isolated archive of `d881a86cdc12686f1e4464161604eec9bcb9d1fa`; it
   does not build or execute base code. The archive's `ROADMAP.md` names the planned
@@ -1396,6 +1404,55 @@ wrong-credit/no-cut/unrelated rejection booleans, `preSendEmptyActivityOK`,
 computed from model definitions and asserted in shell with expected values; no literal
 self-fulfilling field is introduced, and the existing absent/duplicate/malformed-record setup
 failures and custom-axiom, synthetic-`sorryAx` and nonexistent-theorem controls remain.
+
+Issue #264 extends the same compiled checker and axiom audit with the concrete `sync_core` channel
+state machine without weakening existing declarations, checks or controls. The LL4 `vocab`,
+`theorems` and `private_theorems` arrays cover the concrete model types, helpers, operations,
+projection, named states and mutants (`CNodeState`, `NodeId`, `CListKind`, `CWaitDesc`, `CNode`,
+`CWaiterList`, `CChanWakeKind`, `CChanGhost`, `CChanState`, `CChanInv`, `CChanReachable`,
+`CChanReachNoDestroy`, `CChanOp`, `CChanStep`, `CChanObservationAgrees`,
+`CChanDestroyQuiescent`, `CChanModelWellFormed`, `cMaxU64`, `cRingOccupied`, `cBufferPayloads`,
+`cChainDescs`, `cFull`, `cChanCapacityOne`, `cChanInitial1`, `cChanNew`, `cChanTrySend`,
+`cChanTryRecv`, `cChanClose`, `cChanDestroy`, `cChanNodeNew`, `cChanNodeDestroy`,
+`cChanParkSend`, `cChanParkRecv`, `cChanAttach`, `cChanCancel`, `cChanFinishWake`,
+`cChanApplyOp?`, `cChanRun?`, `cChanProject`, `cChanProject_inv`, `cChan_initial_project`,
+`desc0`, `cChanGoodOps`, `cChanGoodTerminal`, `cChanGoodFullState`,
+`cChanGoodParkedReceiverState`, `cChanGoodSendWakeState`, `cChanGoodCloseNoticeState`,
+`cChanGoodNodeDoneState`, `cChanMutWrongWake`, `cChanMutLostClose`, `cChanMutOverwrite`,
+`cChanMutPrematureCredit`, `cChanMutDoubleShellRelease`, `cChanMutStoreAfterPreparing`), the 23
+public concrete theorems (`cChanNew_refuses_zero`, `cChanNew_ok`, `cChanInitial1_eq_new`,
+`cChanInitial1_inv`, `cChanInitial1_capacityOne`, `cChanReachable_inv`, `cChanTrySend_ownership`,
+`cChanTryRecv_ownership`, `cChanAttach_stores_only_preparing`, `cChanCancel_returns_or_marks`,
+`cChanDetachFinish_releases_once`, `cChanPark_shell_reference`, `cChanNodeDestroy_preserves`,
+`cChanClose_preserves_buffered`, `cChanDestroy_idempotent_drains_once`, `cChanProject_inv`,
+`cChan_initial_project`, `cChan_step_refines`, `cChanDestroy_quiescent_refines`,
+`cChan_reachNoDestroy_refines`, `cChanGoodTerminal_reachable`,
+`cChanMutantBaseStates_reachable`, `cChanMutants_rejected`) and all appended private helper
+theorems under their environment-resolved internal names. Compiled examples cover each contract
+and all six mutants: creation/refusal and invariant/reachability (FC1), send retention and take
+delivery/refusal (FC2), descriptor storage/drop, cancel return, detach/release, park shell
+reference and node-destroy preservation (FC3), close buffered preservation and destroy
+idempotence (FC4), projection invariant, initial projection equality, step refinement, quiescent
+destroy stutter and no-destroy reachability refinement (FC5), and positive reachable states with
+rejections of the wrong-wake, lost-close, overwrite, premature-credit, double-shell-release and
+store-after-preparing mutants by the same `CChanInv`/`CChanModelWellFormed` predicate (FC6). The
+computed `case=concrete-channel` behavior record reads the model definitions and asserts
+`capacity=1`, `sendAccepted=true`, `sendRetained=1`, `recvValue=1`, `recvDelivered=true`,
+`closeBuffered=1`, `closeSticky=true`, `destroyIdempotent=true`, `waiterStored=true`,
+`waiterDropped=1`, `wrongWakeRejected=true`, `lostCloseRejected=true`, `overwriteRejected=true`,
+`prematureCreditRejected=true`, `doubleShellRejected=true`, `storeAfterPreparingRejected=true` and
+`refinesGood=true`, with exactly one record required. The concrete model is a pure-Lean model
+under the documented single-mutex serialization assumption (operations are atomic
+critical-section transitions; no interleaved ready-check/park slow path), with `CChanGhost` as the
+ghost observation state projected by `cChanProject` rather than native `ChanCore` storage; its
+refinement is the capacity-one accepted slice, `CChanStep .destroy` requires an empty wake chain
+and is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only
+sender/receiver list nodes while unlinked nodes remain owned by
+cancel/node-destroy/finalizer lifecycle, and node destroy matches `np_sync_node_destroy` without
+sweeping unlinked nodes. It is not a proof of the C implementation, adds no C trace harness
+(separate issue #265), no semaphore or mutex model, no native refinement, Lean/native ABI or
+compiler/FFI correspondence, no weak-memory or linearizability proof and no obligation discharge;
+all eight obligations remain undischarged.
 
 **Why.** The contract's Lean model must build under the repository gate with no `sorry`, no new
 axioms outside Lean built-ins, no FFI/IO side effects and corrected public semantics; the axiom audit
