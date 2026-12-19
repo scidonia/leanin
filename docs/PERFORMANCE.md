@@ -5174,6 +5174,319 @@ logs (`/tmp/r261a-final2-measure/pinned-await-base.cg.base`,
 `/tmp/r261a-final2-base.log`, `/tmp/r261a-final2-head.log`) are external scratch
 outside the repository and are not committed.
 
+## E276: shared-executor and multi-carrier wake optimization (measured on `eece6363` and `425a9b5`)
+
+### E276.1 Provenance and method
+
+These rows were measured on 2026-12-19 UTC on shared host `guanyin` (kernel `6.18.68`,
+NixOS 27.05 Axolotl, AMD Ryzen 9 7950X3D 16-Core Processor, 32 online logical CPUs,
+124.9 GiB RAM, loopback `127.0.0.1`, no CPU pinning). The measured base is commit
+`eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea` (`eece6363`). The final head rows were
+measured before commit `425a9b5edae01535ca92dbdefef3fde411e2c034` (`425a9b5`) existed,
+on source bytes identical to the committed blobs; the committed blobs at `425a9b5`
+match the measured source SHA-256 hashes: `LeanIn/Runtime/Basic.lean`
+`3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`,
+`LeanIn/Runtime/Io.lean`
+`288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2`,
+`LeanIn/Sched/Executor.lean`
+`40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968` (byte-identical to
+base), `LeanIn/Test/Control.lean`
+`f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb`,
+`LeanIn/Exe/Controls.lean`
+`b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547`, and the contract
+files `tests/lock-executor-hotpath-contract.md`
+`b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01` and
+`tests/lock-executor-hotpath-contract.sh`
+`336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269`.
+
+- **Build state and binary identities:** the base was built fresh from an archive of
+  `eece6363` with no `.lake` before build (`nix develop -c lake build defuncEcho
+  perfBench controls` -> `Build completed successfully (152 jobs)`); base binary
+  `defuncEcho` SHA-256
+  `62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874`. The base clean
+  measurements are retained unchanged because the base source and binary are unchanged.
+  The final head was built fresh from a clean snapshot of the final head source excluding
+  `.git`, `.lake`, `bench/echo-client` and `bench/echo-tokio/target`, with no `.lake` or
+  `.git` before build (`Build completed successfully (152 jobs)`); head binary
+  `defuncEcho` SHA-256
+  `f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3`, built with the
+  carrier teardown-depth guard and the Io pre-poll accept-resolution drain fix. The
+  compiled echo client SHA-256 is
+  `64fc33d14596816489011eba4769f25f0302d84ad251b3fe65831f6f0b228f41` (RUNPATH carries
+  nix-store libraries only). `LeanIn/Test/Control.lean` is test-only and
+  `LeanIn/Exe/Controls.lean` changes only a documentation comment; neither affects the
+  `defuncEcho` binary. No warmed `.lake` result is cited.
+- **Toolchain:** `rustc 1.103.0-nightly (f80689d74 2026-12-18)`, `cargo 1.103.0-nightly
+  (7eba9fe95 2026-12-11)`, `perf 7.3.9` (`perf_event_paranoid=2`), `valgrind-3.27.1`
+  with `callgrind_annotate-3.27.1`, Lean 4.35.0 (`leanprover/lean4:v4.35.0`), Node
+  v24.22.3 and Tokio 1.54.2 (`multi_thread`).
+- **Measurement windows (UTC):** base clean snapshot 21:47:49Z-21:58:28Z (callgrind base
+  rows 21:52:14Z-21:53:00Z; perf base rows 21:53:41Z-21:54:13Z); final head clean
+  snapshot 22:58:45Z-23:06:24Z (callgrind head rows 23:01:14Z-23:02:00Z; perf head rows
+  23:02:00Z-23:02:29Z); CPU-time probe between the final head perf rows and the paired
+  sweep; paired base/head echo sweep 23:02:36Z-23:03:49Z; head same-session
+  Node/Tokio/ceiling sweep 23:03:49Z-23:06:24Z.
+- **Load ranges (1/5/15-minute `/proc/loadavg`, shared host with other jobs active):**
+  callgrind base `8.48-12.60 / 11.88-12.67 / 14.87-15.10`; callgrind final head
+  `11.96-16.49 / 13.57-14.50 / 9.61-10.05`; perf base `9.18-12.07 / 11.63-12.12 /
+  14.53-14.67`; perf final head `13.61-16.13 / 14.01-14.45 / 10.03-10.06`; CPU-time
+  probe base `10.00-10.44 / 11.62-11.73 / 14.40-14.45`; CPU-time probe final head
+  `12.84-13.61 / 13.84-14.01 / 10.01-10.04`; paired echo `11.68-15.60 / 13.54-14.46 /
+  9.97-10.50`; head same-session sweep `12.95-26.27 / 13.97-17.48 / 10.49-12.29`.
+- **Where the cost was:** at base `eece6363`, the 8-worker async callgrind tree shows
+  `Runtime.sharedPush` (4,224 calls, 24,764,935 inclusive Ir) calling
+  `Driver.wakeOwnerLoops` (16,829,007 inclusive Ir) and `Io.wakeCarrierLoops` (16,509,829
+  inclusive Ir, 4,288 calls), which iterates every registered carrier loop and issues
+  `np_uv_ctx_wheel_wake` (38,656 calls, 2,487,104 self Ir). At 8 workers, about 4,160 of
+  the 4,224 `sharedPush` calls come from a listener-loop dispatch on a same-executor
+  lane, where the driver loop's next `takeFor` already rechecks the shared inject before
+  native poll or park, so the all-loop native wake is redundant there.
+- **Change measured:** `Runtime.sharedPush` skips `wakeOwnerLoops` only for an accepted
+  push from a thread on a lane of the same executor (`LaneProvenance.currentLane?`
+  instance equals `Sched.Executor.ownerInstanceId e`) while carrier teardown depth is
+  zero; off-lane callers, active teardown (`launchCarrier` rebinds the lane around
+  `shutdownAndFree`), a missing depth cell (default 1) and every refused push keep the
+  existing wake/refusal behavior. `CarrierLoop.drainAcceptRegs` reports immediate
+  accept/error resolutions and `CarrierLoop.driveOnce` returns before native poll setup
+  when one resolved, so the carrier loop's `takeFor` drains the shared continuation
+  before polling. `LeanIn/Sched/Executor.lean` stays byte-identical to base; no public
+  API, C, extern, raw-registry or model/proof file changes.
+- **Measurement methods:** callgrind client-phase instrumentation of the compiled
+  `defuncEcho async` server at 64 connections x 32 rounds x 1024 bytes = 2,048 requests
+  per label, workers 1/2/4/8, with main and repeat labels, using
+  `bench/results/c275-profile-harness-3bd6967.sh cg` then
+  `callgrind_annotate --inclusive=no --auto=no --threshold=100`,
+  `callgrind_annotate --inclusive=yes --tree=both --auto=no --threshold=100` and
+  `python3 bench/results/c275-buckets.py cg`; every label reports `UNACCOUNTED_IR=0` and
+  `COMPLETENESS=ok`. Perf profiles are software `cpu-clock` samples at 999 Hz
+  (`perf record -e cpu-clock -F 999`) over 64 x 8000 x 1024 = 512,000 requests per label
+  with `perf report --stdio --no-children --percent-limit 0 --sort symbol`. The CPU-time
+  probe runs 64 x 2000 x 1024 = 128,000 requests and reads server CPU from
+  `/proc/<pid>/task/*/stat`. The paired echo runs 64 x 2000 x 1024 = 128,000 requests
+  per arm for 5 cycles per worker, alternating base-head on odd cycles and head-base on
+  even cycles with a fresh server per arm, through
+  `bench/results/lock-hotpath-harness-14a0ea4.sh paired`. The same-session control sweep
+  runs the compiled client against LeanIn, Node v24.22.3, Tokio `multi_thread` and the
+  compiled Rust client ceiling in A/B/C/D order, 9 rounds = 3 sessions per mode per arm
+  (async/cps/vm), through `bench/run.sh --client compiled --lean-workers N
+  --tokio-workers N`.
+- **Raw records:** all exact setup, replay, command, load and provenance blocks are in
+  [`bench/results/campaign-e276-eece6363.md`](../bench/results/campaign-e276-eece6363.md);
+  callgrind totals/attribution in
+  [`bench/results/callgrind-e276-eece6363.txt`](../bench/results/callgrind-e276-eece6363.txt);
+  perf symbol tables in `bench/results/profile-e276-base-async-w{1,2,4,8}.txt` and
+  `bench/results/profile-e276-head-async-w{1,2,4,8}.txt`; CPU rows in
+  [`bench/results/cpu-e276-eece6363.txt`](../bench/results/cpu-e276-eece6363.txt); paired
+  and same-session streams in
+  [`bench/results/echo-e276-paired.txt`](../bench/results/echo-e276-paired.txt); the
+  clean-tree verification receipt in
+  [`bench/results/e276-clean-verify.txt`](../bench/results/e276-clean-verify.txt); and the
+  formal-impact disposition in
+  [`bench/results/e276-formal-impact.md`](../bench/results/e276-formal-impact.md). Raw
+  callgrind dumps, annotations, perf `.data` files, server logs and scratch outputs stayed
+  outside the repository; the measured scratch roots were:
+
+```text
+/tmp/e276-clean
+/tmp/e276-final-head
+```
+
+### E276.2 Callgrind instruction counts and attribution
+
+Each row is one label of 2,048 requests; `Ir/req` divides the label total by 2,048.
+`Main %` and `Repeat %` are computed per row as `% = (head − base) / base × 100` on
+main Ir and repeat Ir respectively. Base rows are retained from the clean base build
+(base binary `62c179b0...`); head rows are from the final clean head build (head binary
+`f7c362e8...`).
+
+| Worker | Base main Ir | Base main Ir/req | Base repeat Ir | Base repeat Ir/req | Head main Ir | Head main Ir/req | Head repeat Ir | Head repeat Ir/req | Main % | Repeat % | Unit / construction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| w1 | 21,889,475 | 10,688.2 | 21,889,530 | 10,688.2 | 21,912,649 | 10,699.5 | 22,045,882 | 10,764.6 | +0.11% | +0.71% | % = (head − base) / base × 100 on main Ir / repeat Ir |
+| w2 | 55,276,676 | 26,990.6 | 54,456,655 | 26,590.2 | 52,906,381 | 25,833.2 | 54,637,008 | 26,678.2 | -4.29% | +0.33% | % = (head − base) / base × 100 on main Ir / repeat Ir |
+| w4 | 58,620,412 | 28,623.2 | 58,618,643 | 28,622.4 | 53,706,693 | 26,224.0 | 53,263,748 | 26,007.7 | -8.38% | -9.14% | % = (head − base) / base × 100 on main Ir / repeat Ir |
+| w8 | 68,788,590 | 33,588.2 | 67,197,797 | 32,811.4 | 54,287,493 | 26,507.6 | 54,060,802 | 26,396.9 | -21.08% | -19.55% | % = (head − base) / base × 100 on main Ir / repeat Ir |
+
+- **Repeated-run ranges:** w1 base 21,889,475-21,889,530 vs head 21,912,649-22,045,882;
+  w2 base 54,456,655-55,276,676 vs head 52,906,381-54,637,008; w4 base
+  58,618,643-58,620,412 vs head 53,263,748-53,706,693; w8 base 67,197,797-68,788,590 vs
+  head 54,060,802-54,287,493.
+- **Key w8 attribution (main, repeat in parentheses):** `Runtime.sharedPush` inclusive
+  24,764,935 -> 11,356,006 (24,741,752 -> 11,365,897); `wakeOwnerLoops` inclusive
+  16,829,007 -> 11,519 in 2 remaining boxed calls (repeat 7,502 in 1 call);
+  `wakeCarrierLoops` inclusive 16,509,829 / 4,288 calls -> 8,467 / 2 calls (repeat 4,584
+  / 1 call); `np_uv_ctx_wheel_wake` self 2,487,104 / 38,656 calls -> 1,294 / 20 calls
+  (repeat 647 / 10 calls); `ctx_acquire` self 4,552,692 / 49,317 calls -> 540,811 /
+  14,920 calls; `ctx_owner_check` self 2,365,636 / 32,503 calls -> 92,276 / 2,591 calls;
+  `ctx_release` self 840,616 / 49,448 calls -> 255,884 / 15,052 calls; `uv_once` self
+  244,524 / 34,932 calls -> 5,131 / 733 calls; `pthread_mutex_lock` self 3,669,486 /
+  104,838 calls -> 1,251,590 / 35,752 calls.
+- **Lane-predicate cost and residual shared-inject work (w8):**
+  `LaneProvenance.currentLane?` is absent from the base attribution and adds inclusive
+  2,466,564 (4,224 calls, self 118,272) in the head (repeat inclusive 2,465,561); the Io
+  pre-poll guard reads `CarrierLoop.drainAcceptRegs` self 16,854 -> 11,832 (inclusive
+  827,205 -> 27,781) and `CarrierLoop.driveOnce` self 134,389 -> 111,674 (inclusive
+  38,705,740 -> 25,021,697). Residual shared-inject work remains in `tryPushInjectRaw`
+  (inclusive 7,956,114 -> 7,934,952) and `popInject` (inclusive 7,928,515 -> 7,909,260).
+  The teardown-depth guard's atomic operations are not separately named symbols in the
+  w8 attribution.
+- **w1 overhead:** the single-carrier rows show the lane predicate and pre-poll guard on
+  a flat workload: main 21,889,475 -> 21,912,649 (+23,174 Ir, +0.11%) and repeat
+  21,889,530 -> 22,045,882 (+156,352 Ir, +0.71%).
+
+### E276.3 Perf cpu-clock shares and CPU-time probe
+
+Perf shares are user-space self-time percentages from `perf report --stdio --no-children
+--percent-limit 0 --sort symbol` (software `cpu-clock` at 999 Hz, 512,000 requests per
+label); they are not paired ratios. Full symbol tables are in the `profile-e276-*` files.
+
+| Worker | Side | Samples | heap/refcount/GC | locks/syscalls | scheduler/executor | loop/libuv/FFI | other |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| w1 | base | 705 | 18.02% | 39.99% | 0.57% | 32.19% | 9.20% |
+| w1 | head | 728 | 24.59% | 37.92% | 0.28% | 29.12% | 8.13% |
+| w2 | base | 4K | 39.71% | 23.89% | 8.80% | 17.36% | 10.08% |
+| w2 | head | 3K | 40.27% | 23.73% | 9.14% | 16.89% | 10.06% |
+| w4 | base | 7K | 34.67% | 25.80% | 13.44% | 17.83% | 8.19% |
+| w4 | head | 6K | 34.03% | 30.01% | 13.59% | 14.70% | 8.02% |
+| w8 | base | 15K | 31.86% | 28.01% | 15.38% | 17.46% | 7.41% |
+| w8 | head | 13K | 32.85% | 28.56% | 16.99% | 14.01% | 7.61% |
+
+The CPU-time probe runs 128,000 requests per row and reads server CPU from
+`/proc/<pid>/task/*/stat`; `server us/request = server CPU s / 128,000 requests × 10^6`
+and `requests/s = 128,000 requests / client elapsed time`. These are single-session
+probe rows, not paired ratios and not a throughput claim.
+
+| Worker | Side | wall (s) | server CPU (s) | server us/request | client CPU (s) | requests/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| w1 | base | 0.747 | 0.490 | 3.83 | 0.634 | 171,672.4 |
+| w1 | head | 1.004 | 0.640 | 5.00 | 0.768 | 127,629.9 |
+| w2 | base | 1.117 | 1.170 | 9.14 | 0.674 | 114,764.7 |
+| w2 | head | 1.188 | 1.290 | 10.08 | 0.722 | 107,831.2 |
+| w4 | base | 1.403 | 2.390 | 18.67 | 0.664 | 91,333.6 |
+| w4 | head | 1.585 | 2.820 | 22.03 | 0.722 | 80,822.6 |
+| w8 | base | 1.879 | 4.610 | 36.02 | 0.669 | 68,160.9 |
+| w8 | head | 1.716 | 4.280 | 33.44 | 0.722 | 74,655.1 |
+
+### E276.4 Paired echo and same-session controls
+
+Paired base/head echo runs 5 cycles per worker at 64 connections x 2,000 rounds x 1,024
+bytes = 128,000 requests per arm in alternating base-head/head-base order with a fresh
+server per arm. `headOverBase` is dimensionless (`×`) and equals `head RPS / base RPS per
+cycle`; its median and range are over the five cycle multipliers. Base and head RPS
+medians and ranges are in requests/s and are computed from the raw pair arms. The w8 pair
+reports `5` cycles: `0.8284, 0.7403, 1.2001, 0.9490, 1.1819`.
+
+| Worker | headOverBase cycles | Median headOverBase | Range headOverBase | Base RPS median [range] | Head RPS median [range] | Unit / construction |
+| --- | --- | ---: | --- | --- | --- | --- |
+| w1 | 0.9787, 0.9708, 1.0231, 0.9650, 0.9968 | 0.9787 | 0.9650-1.0231 | 168,026.1 [159,894.8-169,725.4] | 163,589.7 [157,216.1-169,188.2] | ×; head RPS / base RPS per cycle |
+| w2 | 0.5941, 1.3598, 1.3352, 0.8647, 0.8141 | 0.8647 | 0.5941-1.3598 | 88,302.9 [55,805.8-118,523.1] | 76,355.7 [70,415.7-106,703.3] | ×; head RPS / base RPS per cycle |
+| w4 | 0.8181, 0.8810, 1.0820, 0.8556, 0.9945 | 0.8810 | 0.8181-1.0820 | 67,993.3 [61,165.3-80,677.0] | 66,181.1 [57,861.0-69,026.0] | ×; head RPS / base RPS per cycle |
+| w8 | 0.8284, 0.7403, 1.2001, 0.9490, 1.1819 | 0.9490 | 0.7403-1.2001 | 60,737.2 [51,154.2-67,671.4] | 57,030.4 [48,374.3-71,785.3] | ×; head RPS / base RPS per cycle |
+
+All four paired medians are below 1 on the shared host and every range crosses 1; the w8
+head RPS median `57,030.4` replaces the earlier provisional warm-build `56,488.4` and
+pre-fix clean `68,422.3`. The paired sweep is not a timing threshold and no throughput
+speedup is claimed from it.
+
+Head same-session controls (async mode medians and ranges in requests/s; 3 sessions per
+arm from the final head clean snapshot; Node runs single-threaded, Tokio runs
+`multi_thread` at the same worker count, and the ceiling arm is the compiled Rust echo
+client acting as server and client). The cps and vm modes are recorded in
+`bench/results/echo-e276-paired.txt`.
+
+| Worker | LeanIn median [range] | Node median [range] | Tokio median [range] | Ceiling median [range] |
+| --- | --- | --- | --- | --- |
+| w1 | 158,207.5 [140,675.4-170,364.2] | 127,889.0 [114,911.7-151,214.6] | 199,635.2 [158,590.7-204,542.2] | 1,048,472.1 [1,001,819.3-1,160,449.0] |
+| w2 | 82,210.7 [77,588.3-102,980.2] | 115,022.3 [83,331.2-120,227.5] | 279,950.0 [115,064.6-288,693.6] | 1,061,120.2 [432,146.8-1,138,383.2] |
+| w4 | 66,767.4 [66,718.8-77,524.8] | 119,496.6 [115,477.9-126,941.8] | 452,509.1 [448,268.4-462,255.4] | 1,075,405.0 [1,047,595.9-1,327,087.0] |
+| w8 | 51,432.5 [49,617.9-59,726.3] | 123,968.9 [120,259.0-140,986.5] | 563,410.9 [496,779.9-568,975.8] | 1,076,850.4 [817,278.5-1,175,490.2] |
+
+These are same-session controls, not cross-run ratios.
+
+### E276.5 Semantics, formal impact and verification
+
+- **Preserved semantics:** accepted shared pushes still append under `tryPushInjectRaw`'s
+  mutex with the parked `cv.notifyOne` protocol, pending mirror and flush/overflow
+  accounting; refused pushes still wake nothing. The native all-loop wake is skipped only
+  for an accepted push on a same-executor driving lane at teardown depth 0; the active
+  lane's next `takeFor` rechecks the shared inject before native poll or park (pinned and
+  ordinary work first; any carrier may take the shared item), and an immediate foreign
+  accept resolution makes `CarrierLoop.driveOnce` return true before native poll setup so
+  `takeFor` drains the shared continuation first. Off-lane threads, active carrier
+  teardown and a missing teardown-depth cell force `wakeOwnerLoops`. `LeanIn/Sched/Executor.lean`
+  is byte-identical to base (`40bf39c7...`): no new exported declaration, and lane
+  membership is computed in `Runtime.Basic` from existing `LaneProvenance.currentLane?`
+  and public `Sched.Executor.ownerInstanceId`.
+- **Focused check scope:** `LH5` in `tests/lock-executor-hotpath-contract.sh` is a focused
+  regression check of public shared-route delivery/refusal/residue (off-lane and on-lane
+  delivery, stopped admission, `heldAfter=0`, `parkedAfter=0`); it does not assert native
+  wake emission. The internal wake elision and its instruction-cost effect are established
+  by source review and the callgrind/perf records above.
+- **Formal-impact disposition:**
+  [`bench/results/e276-formal-impact.md`](../bench/results/e276-formal-impact.md) carries
+  five `semantics preserved + matching controls` rows for `LeanIn/Runtime/Io.lean` on
+  mapped surfaces `raw-registry-withdraw`, `wake-waiter`, `owner-stop-close-drain`,
+  `ownership` and `loop-ffi`, plus explicit prose for unmapped
+  `LeanIn/Runtime/Basic.lean` with matching controls `LH5`/`LH2`, `PWC4`/`PWC3`,
+  caller-loop, `LI1`/`LI2`, `CMS1`/`CMS2`, `SC17`/`SC18`/`SC22`, `SD42` and `TO1`. No C
+  export, Lean extern, primitive, raw-registry entry or model/proof file changed.
+  `tests/formal-impact-contract.sh FI1`, `FI2` and `dispose` over the changed paths
+  (including this documentation change; mappedPairs=5, all other changed paths
+  unrelated) are accepted.
+- **Clean-tree verification:** `bench/results/e276-clean-verify.txt` records the final
+  clean head snapshot (no `.git` and no `.lake` before the 152-job build) and 82
+  clean-tree steps, each in a separate `systemd-run --user --scope -p MemoryMax=16G
+  -p MemorySwapMax=0` scope, all exit 0: no-git `SCOPE` (protected hashes, `c/netuv.c`
+  `uv_async_send` count 23, removed-driver-hook absence); `PARSER`, `LH5`, `all`;
+  `PWC3`/`PWC4`/`all`; `CL1`/`CL2`/`CL4`; `LI1`/`LI2` plus appended `LI3`-`LI5`;
+  `CMS1`/`CMS2`; `SC2`/`SC17`/`SC18`/`SC22`/`SC31`; per-carrier `SC28`/`SC29`/`SC31`;
+  `SD1`/`SD8`/`SD8T`/`SD9`/`SD12`-`SD15`/`SD17`/`SD18`/`SD42`; `tests/multi-carrier.sh`;
+  `tests/timer-wheel-wake.sh`; `NETUV_RAW_CHECK=1 lake exe controls --raw-registry`;
+  pinned-recv `PR-a`-`PR-i` (9); machine-await `MA1`-`MA17` (17); pinned-await-owner
+  `PA1`-`PA4` (4); `TO1`; refusal-message `RM1`-`RM6` (6); worker-observation
+  `WO1`-`WO6`. The per-carrier `tests/per-carrier-loop-contract.sh SC29` is green in the
+  receipt (two distinct owner-bound loop rows); it is distinct from
+  `tests/executor-contract.sh SC29`, a pre-existing intermittent `conn7` last-exchange
+  hang on both base and head (stress runs: base 7/12 pass, head 5/12 pass; not in the
+  receipt). Known base-identical failures not rerun or recorded in the final receipt:
+  `LI8`, `PA-api` (`PA1`-`PA7`, loader link missing `np_spsc_arm`), `CL3` arm B
+  (`taken=none`), `SD27`, `SD11`/`SD18T`/`SD18TN`/`SD24`. With `.git` metadata present,
+  `SCOPE` exits 1 at the pre-existing historical allowlist path identically on base and
+  head; the no-git `SCOPE` passes.
+
+### E276.6 Decision, remeasurement trigger and limits
+
+**Decision: keep.** The deterministic callgrind totals fall across the multi-carrier
+rows: w2 main 55,276,676 -> 52,906,381 (-4.29%; repeat 54,456,655 -> 54,637,008, +0.33%,
+flat), w4 main 58,620,412 -> 53,706,693 (-8.38%) and repeat 58,618,643 -> 53,263,748
+(-9.14%), w8 main 68,788,590 -> 54,287,493 (-21.08%) and repeat 67,197,797 -> 54,060,802
+(-19.55%). The w1 rows are nearly flat (+0.11% main, +0.71% repeat: +23,174 Ir and
++156,352 Ir); that delta is accepted as tiny single-carrier lane-check overhead and is
+not a rollback trigger. The paired medians are all below 1 with wide ranges crossing 1 on
+the shared host, so no throughput speedup, regression threshold or single-session timing
+claim is made; the keep decision rests on the deterministic instruction reduction.
+
+**Remeasurement trigger:** re-measure the E276 rows on a fresh clean base/head pair
+whenever `Runtime.sharedPush`, `Runtime.wakeOwnerLoops`, `Io.wakeCarrierLoops`,
+`CarrierLoop.driveOnce` or `CarrierLoop.drainAcceptRegs`, the lane-provenance lookup or
+the carrier teardown-depth guard, or the async echo path changes, and before adopting
+scaling changes that rely on these rows. These rows describe only measured base
+`eece6363` and head source bytes at `425a9b5`.
+
+**Limits.** Measurements ran on shared host `guanyin` with other jobs active; load
+ranges overlap across arms and no CPU pinning was used. Network traffic is local loopback
+only (no separate host and no cloud worker). Callgrind covers 2,048 requests per label in
+the client phase only; multi-carrier callgrind scheduling is nondeterministic across
+carriers, so repeat totals and caller arc counts vary by a few percent, and instruction
+shares are not wall timing. Perf cpu-clock samples are user-space self-time symbols only
+(999 Hz, no callgraph, no kernel stacks) and their shares are not paired ratios. The
+CPU-time probe rows are single-session readings at 128,000 requests, not paired ratios.
+The paired echo sweep uses 5 cycles per worker and reports ranges; no cross-run ratio is
+computed, no single-session speedup is claimed and no timing threshold is asserted. The
+clean build state is described in E276.1 (no warmed `.lake` cited). Residual shared-inject
+cost remains in `tryPushInjectRaw`/`popInject`, the teardown-depth guard's atomic
+operations are not separately named symbols in the w8 attribution, and the w1 rows are
+slightly higher in total instructions because of the lane predicate and pre-poll guard.
+
 ## A255: compiled async echo allocation, refcount and GC reductions (measured against `c4373a6`)
 
 ### A255.1 Provenance and method

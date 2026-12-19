@@ -1,0 +1,1740 @@
+# E276 clean-tree verification receipt
+
+Final clean-tree verification on the final E276 bytes (shared-push wake elision with the
+teardown-depth guard, and the Io pre-poll drain recheck) for the lock/executor hot-path
+work. This receipt records the snapshot provenance, final source and contract hashes, the
+clean build proof, the no-git `SCOPE` output, the guard/check attribution, the per-command
+systemd-run scope note, and the complete verification log with all 82 clean-tree steps/exits
+(55 initial steps: `SCOPE` plus 54 focused and named selectors, plus 27 appended selectors
+on the same final clean head snapshot, including per-carrier `SC29`), all exit 0, and
+readable outputs.
+
+## Final source and contract hashes
+
+- Base commit: `eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea`
+- Measured head revision: `eece6363d6dd409ccc8e9bb8f1b3285662d9a9ea` + final reviewed `wi/e276` worktree changes
+- `LeanIn/Runtime/Basic.lean`: `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`
+- `LeanIn/Runtime/Io.lean`: `288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2`
+- `LeanIn/Sched/Executor.lean`: `40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968` (byte-identical to base)
+- `LeanIn/Test/Control.lean`: `f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb` (test-only; does not affect `defuncEcho`)
+- `LeanIn/Exe/Controls.lean`: `b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547` (documentation-only comment change; does not affect `defuncEcho`)
+- `tests/lock-executor-hotpath-contract.md`: `b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01`
+- `tests/lock-executor-hotpath-contract.sh`: `336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269`
+- Base binary `defuncEcho`: `62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874` (clean base build retained)
+- Final head binary `defuncEcho`: `f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3` (final clean head build)
+- Compiled echo client: `64fc33d14596816489011eba4769f25f0302d84ad251b3fe65831f6f0b228f41`
+
+The verification snapshot hashes equal these final worktree hashes: Basic, Io, Executor,
+Control, Controls, contract md and contract sh all match the values above.
+
+## Clean snapshot provenance and build proof
+
+- **Base clean build (retained):** a fresh `git archive` of base commit `eece6363` in an isolated
+  clean tree with no `.lake` before build; `nix develop -c lake build defuncEcho perfBench controls`
+  reported `Build completed successfully (152 jobs)`; base binary sha256 `62c179b0…`. Base clean
+  measurements remain valid because the base source and binary are unchanged.
+- **Final head clean snapshot (`head-src`):** a clean rsync snapshot of the final reviewed worktree
+  production/Control bytes excluding `.git`, `.lake`, `bench/echo-client` and `bench/echo-tokio/target`;
+  the snapshot was asserted `.lake`-free and `.git`-free before the clean build. `nix develop -c lake
+  build defuncEcho perfBench controls` reported `Build completed successfully (152 jobs)`; head binary
+  sha256 `f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3`. The production LeanIn bytes and `Control.lean` hashes above are the bytes
+  built into that binary. After the clean build the contract files were updated to the final
+  md `b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01` and sh `336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269` (contract-only D254 direct-lineset pin; production LeanIn
+  bytes and `Control.lean` unchanged, so the binary and build state are unchanged). The snapshot
+  has no `.git` metadata, and all 55 initial selectors in the log below were rerun on the final
+  contract bytes in separate systemd-run scopes (plus the 27 appended selectors; 82 total receipt
+  steps): `SCOPE`, `PARSER`, `LH5`, `all` and the remaining 51
+  selectors all ran on the final contract bytes while the production/Control bytes were identical
+  to those built into the clean head binary. The embedded log's `measurement_head_contract_*`
+  fields record the contract bytes present in the measurement meta before the pin update; the
+  final contract hashes are the values listed above.
+- **Tokio peer:** built in the clean head snapshot with `nix develop -c cargo build --release
+  --manifest-path bench/echo-tokio/Cargo.toml`; observed tail ``Finished `release` profile [optimized]
+  target(s) in 2.82s``.
+- **Receipt freshness:** this receipt was generated from the final verification log on the final
+  head snapshot after the teardown-depth guard, the Io pre-poll guard and the final contract edits;
+  no warmed `.lake` result from an earlier revision is cited.
+
+## Teardown-depth guard, Io pre-poll guard and check attribution
+
+`LeanIn/Runtime/Basic.lean` adds a private carrier teardown-depth counter (`carrierTeardownDepthCell`
+for the atomic `UInt64` in an `Option` cell, read through `carrierTeardownDepth?`).
+`launchCarrier` increments that depth before its `LaneProvenance.withLane` binding around
+`lp.shutdownAndFree` and decrements it in the nested `finally`; a missing cell throws at launch.
+`Runtime.sharedPush` reads `LaneProvenance.currentLane?` to decide `onLane`
+(`inst == Sched.Executor.ownerInstanceId e`) and reads the teardown depth (default 1 when the cell
+is unset, which forces the wake). It skips `wakeOwnerLoops` only when `onLane` is true and the
+teardown depth is zero. Thus a push from a thread bound to a lane of the same executor during the
+driving loop elides the wake, while any active teardown depth forces `wakeOwnerLoops` during the
+`launchCarrier` `shutdownAndFree` binding so raw callbacks invoked in teardown still wake the
+owner loops; off-lane pushes always wake.
+
+`LeanIn/Runtime/Io.lean` changes `CarrierLoop.drainAcceptRegs` to return whether any claimed foreign
+accept registration resolved an immediate `.error` or `.ok (some id)` outcome, and changes
+`CarrierLoop.driveOnce` to return before native poll setup when that report is true so the carrier
+loop's `takeFor` drains the shared continuation the resolution pushed. Direct-route dispatch and
+completion bodies remain byte-identical to base.
+
+**Attribution and adjacent checks.** The wake-elision decision and the teardown-depth and Io pre-poll
+guards are attributed by source review and deterministic callgrind measurement, not by any selector's
+wake-emission observation. `LH5` is a focused regression check of preserved public shared-route
+delivery (off-lane native-loop-idle carrier, lane-bound step, stopped refusal) and does not detect
+or claim to observe teardown wake emission; it observes public delivery, refusal and snapshot
+outcomes only. Adjacent checks also exit 0 below: `LH2` (foreign local/shared completion waking a
+parked owner), `PWC3`/`PWC4`, `LI1`/`LI2`, `CMS1`/`CMS2`, `SC17`, `SC18`, `SC22`, `SD42`, `TO1` and the
+named `PR`/`MA`/`PA`/`RM` selectors. The receipt ran `SC17`, `SC18` and `SC22` individually, not a
+full `SC17`–`SC22` range. Each selector verifies its named scenario and same-run controls; these
+checks do not by themselves establish wake emission or the internal skip decision.
+
+## Scope note — separate systemd-run scopes
+
+Every verification command in the log below ran serially in its own separate
+`systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` scope (one fresh scope per
+command); the commands were NOT run in one shared scope. Each log step records its
+`CMD:`, `SCOPE:` invocation, `Running as unit: run-....scope` line, output, and `EXIT[<label>]=`.
+
+## No-git SCOPE
+
+Exit `0`; exact output:
+
+```text
+SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)
+```
+
+## Initial 55 clean-tree exits with readable outputs (full verification log)
+
+The log below contains the initial 55 steps: `SCOPE`, then all 54 focused and named selectors,
+with each command line, separate systemd-run scope unit, Lean banner where printed, readable
+selector output, and exit status. All 55 initial exits are `0`. The appended section later adds
+27 selectors on the same final clean head snapshot, for 82 total receipt steps, all exit 0.
+
+```text
+===== E276 CLEAN-TREE VERIFICATION (FINAL HEAD) =====
+verified_at_utc=2026-12-19T23:15:08Z
+snapshot=/tmp/e276-final-head/head-src
+source_basic_sha256=3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+source_io_sha256=288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2
+source_executor_sha256=40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968
+source_control_sha256=f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb
+source_controls_sha256=b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547
+contract_md_sha256=b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01
+contract_sh_sha256=336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269
+head_bin_sha256=f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3
+base_bin_sha256=62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874
+client_sha256=64fc33d14596816489011eba4769f25f0302d84ad251b3fe65831f6f0b228f41
+git_metadata_present=no
+lake_dir_before_build=absent (rsync excluded .lake/.git; script asserted both absent before build)
+clean_build_command=nix develop -c lake build defuncEcho perfBench controls
+clean_build_tail=Build completed successfully (152 jobs).
+clean_build_log=/tmp/e276-final-head/build.log
+lake_dir_present_after_build=yes
+controls_binary_present=yes
+controls_binary_sha256=4f5c097f9eb785d312e8b146487776c70ba004ce0463d8a7d76be2aba0053b03
+tokio_build_tail=    Finished `release` profile [optimized] target(s) in 2.82s
+measurement_meta=/tmp/e276-final-head/meta.txt
+measurement_base_bin_sha256=62c179b022b449515ac7fc4f6f624e5f1cd96e26ea09431ef0f51825ced94874
+measurement_client_sha256=64fc33d14596816489011eba4769f25f0302d84ad251b3fe65831f6f0b228f41
+measurement_head_source_basic_sha256=3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+measurement_head_source_io_sha256=288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2
+measurement_head_source_control_sha256=f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb
+measurement_head_source_controls_sha256=b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547
+measurement_head_source_executor_sha256=40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968
+measurement_head_contract_md_sha256=82fc31a491e117562d3e9ebd8d3f944ae3d128b5314c2250ebc7857976272c05
+measurement_head_contract_sh_sha256=b4813df06404af2c44064c8cd8415956960683453c979666a8b288255314278b
+measurement_head_bin_sha256=f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3
+measurement_load_start=13.70 9.78 7.56
+measurement_load_end=20.79 17.48 12.29
+scope_note=Each verification command below ran serially in its own separate systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 scope; commands were NOT run in one shared scope.
+no_git_note=The snapshot has no .git metadata (rsync excluded .git/.lake); SCOPE runs without git history and reports changed-path allowlist check skipped.
+contract_update_note=The 152-job clean build and measurement binaries were built before a contract-only D254 direct-lineset pin update in tests/lock-executor-hotpath-contract.{md,sh}; production LeanIn sources and LeanIn/Test/Control.lean are unchanged, and all 55 selectors below were rerun on the final contract bytes.
+
+===== STEP: SCOPE =====
+CMD: nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
+Running as unit: run-p1149918-i5342263.scope; invocation ID: 6b428da828c949a1a44bffee51dd5e11
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23 and removed-driver-hook absence verified (no .git metadata: changed-path allowlist check skipped)
+EXIT[SCOPE]=0
+===== STEP: PARSER =====
+CMD: nix develop -c bash tests/lock-executor-hotpath-contract.sh PARSER
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lock-executor-hotpath-contract.sh PARSER
+Running as unit: run-p1152341-i5344686.scope; invocation ID: 7bf43bee782447ce9e0ea74ed216b61d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected 28 near-misses
+EXIT[PARSER]=0
+===== STEP: LH5 =====
+CMD: nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
+Running as unit: run-p1154791-i5347136.scope; invocation ID: d6c53b68b8f44585b858cf6b182ee165
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected 28 near-misses
+LH5: focused-alternative check holds — record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes
+EXIT[LH5]=0
+===== STEP: ALL =====
+CMD: nix develop -c bash tests/lock-executor-hotpath-contract.sh all
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lock-executor-hotpath-contract.sh all
+Running as unit: run-p1157552-i5349897.scope; invocation ID: de482124ab9747a7979bcbc427b5d9dd
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected 28 near-misses
+LH1: Then holds — record:lockhotpath|case=LH1|ownerCycles=32|completed=96|valuesMatch=yes|channelRounds=32|channelValuesMatch=yes|twoCarrierCompleted=16|heldAfter=0|parkedAfter=0|stopping=no
+LH2: Then holds — record:lockhotpath|case=LH2|localParkedBeforePush=yes|localValue=41|sharedParkedBeforePush=yes|sharedValue=42|cycles=2|heldAfter=0|parkedAfter=0
+LH3: Then holds — record:lockhotpath|case=LH3|parkedBeforeClose=yes|receiverResult=closed|closeWokeReceiver=yes|preStopAdmission=accepted|admittedAfterStopRan=yes|postStopAdmission=refused|heldAfter=0|stopping=yes
+LH4: Then holds — record:lockhotpath|case=LH4|nestedOwnerDrive=ok|foreignStartedBeforeRelease=yes|foreignDrive=ok|sessionReleased=yes|postReleaseDrive=ok|errors=none
+LH5: focused-alternative check holds — record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes
+EXIT[ALL]=0
+===== STEP: PWC3 =====
+CMD: nix develop -c bash tests/public-wake-contract.sh PWC3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/public-wake-contract.sh PWC3
+Running as unit: run-p1162412-i5354757.scope; invocation ID: a948e89c07614734b0da1cc7c6524e21
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+public-wake-contract: PARSER ok: accepted 8 canonical records; rejected 9 near-misses; JS1 detector accepted and mutated copy rejected
+PWC3: Then holds — record:publicwake|case=PWC3|ownerCommit=accepted|ownerTook=1|ownerWakeDelta=0|foreignFallbackCommit=accepted|foreignTook=1|foreignWakeDelta=1|cancelRetiredCommit=refused|stopPlaced=2|stopWakeDelta=1|unregisteredRegisterAfterStop=none|oldCommitAfterStop=refused|admittedAfterStopRegister=some|admittedAfterStopCommit=accepted|admittedAfterStopTook=1|unadmittedAfterStopRegister=none|unadmittedAfterStopCommit=refused|sameCapability=1|wrongWorker=0
+EXIT[PWC3]=0
+===== STEP: PWC4 =====
+CMD: nix develop -c bash tests/public-wake-contract.sh PWC4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/public-wake-contract.sh PWC4
+Running as unit: run-p1163255-i5355600.scope; invocation ID: 3bcb64add2ac4c93a80168757d64ccfd
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+public-wake-contract: PARSER ok: accepted 8 canonical records; rejected 9 near-misses; JS1 detector accepted and mutated copy rejected
+PWC4: Then holds — record:publicwake|case=PWC4|sharedParkReturned=1|sharedItem=11|localParkReturned=1|localItem=33|pinnedParkReturned=1|pinnedItem=22|pinnedBroadcastDelta=1|waitForWorkWoken=1
+EXIT[PWC4]=0
+===== STEP: CL4 =====
+CMD: nix develop -c bash tests/caller-loop-serve-contract.sh CL4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/caller-loop-serve-contract.sh CL4
+Running as unit: run-p1163566-i5355911.scope; invocation ID: 9ff3bbf945804e2fa27a00f79352de22
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+CL4 arm A: the accepted foreign push of 101 ran the installed wake 1 time(s) and the item was taken
+CL4 control B: the owner-route push of 102 ran the installed wake 0 time(s) and the item was taken
+CL4 control C: the refused foreign push ran the installed wake 0 time(s)
+CL4|ok|armA=taken=101,wakeCount=1|armB=taken=102,wakeCount=0|armC=refused,wakeCount=0
+EXIT[CL4]=0
+===== STEP: LI1 =====
+CMD: nix develop -c bash tests/lane-integration-contract.sh LI1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lane-integration-contract.sh LI1
+Running as unit: run-p1167365-i5359710.scope; invocation ID: 5da06c8f64874971878c10093e4b3457
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lane-integration-contract|LI1|ok|ownerTid=1170233|producerTid=1170231|routeKind=pinned|refAwait=closed|stopAttach=stopped|done=1
+EXIT[LI1]=0
+===== STEP: LI2 =====
+CMD: nix develop -c bash tests/lane-integration-contract.sh LI2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lane-integration-contract.sh LI2
+Running as unit: run-p1170567-i5362912.scope; invocation ID: 8007aa4212a24a7886c83997c4b22a8a
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lane-integration-contract|LI2|mode=scheduler|ok|ownerTid=1171552|decoyTid=1171550|wakeCallsDelta=2|parkDelta=1|unparkDelta=1|pollDelta=0|done=1
+lane-integration-contract|LI2|mode=native|ok|ownerTid=1171558|decoyTid=1171556|wakeCallsDelta=2|parkDelta=0|unparkDelta=0|pollDelta=1|done=1
+EXIT[LI2]=0
+===== STEP: CMS1 =====
+CMD: nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS1
+Running as unit: run-p1172432-i5364777.scope; invocation ID: dd79bc0fce844869b6e670052f05d25e
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+CMS1|ok|loopOwnerTid=1172877|bodyEntryTid=1172877|afterReadySendTid=1172877|afterRecvTid=1172877|afterResponseSendTid=1172877|response=cms1-response|reboundAddress=127.0.0.1:43755
+EXIT[CMS1]=0
+===== STEP: CMS2 =====
+CMD: nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/caller-multicarrier-serve-contract.sh CMS2
+Running as unit: run-p1173049-i5365394.scope; invocation ID: e0ce8172a13843f9af132871146019ea
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+CMS2|ok|loopOwnerTid=1173431|bodyEntryTid=1173431|afterReadySendTid=1173431|afterRecvTid=1173431|afterResponseSendTid=1173431|response=cms2-response|reboundAddress=127.0.0.1:38893
+EXIT[CMS2]=0
+===== STEP: SC17 =====
+CMD: nix develop -c bash tests/executor-contract.sh SC17
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/executor-contract.sh SC17
+Running as unit: run-p1173580-i5365925.scope; invocation ID: 841bb46cb68a4bebbef911876ae5c40d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC17 control: rejected the work running on the calling thread, a connection accepted after the stop, a harness clock that never advanced, and a duplicate token id
+SC17 ok (invocation 1): ranTid=1174302 carrierTid=1174302 parkedBefore=1 | acceptedAtStop=1 acceptedFinal=1 offered=2 bodyDone=yes | longElapsed=30000000 shortElapsed=20000000 pendingAfter=1 deadlineAt=30000000
+SC17 ok (invocation 2): ranTid=1174712 carrierTid=1174712 parkedBefore=1 | acceptedAtStop=1 acceptedFinal=1 offered=2 bodyDone=yes | longElapsed=30000000 shortElapsed=20000000 pendingAfter=1 deadlineAt=30000000
+SC17 ok (invocation 3): ranTid=1175137 carrierTid=1175137 parkedBefore=1 | acceptedAtStop=1 acceptedFinal=1 offered=2 bodyDone=yes | longElapsed=30000000 shortElapsed=20000000 pendingAfter=1 deadlineAt=30000000
+EXIT[SC17]=0
+===== STEP: SC18 =====
+CMD: nix develop -c bash tests/executor-contract.sh SC18
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/executor-contract.sh SC18
+Running as unit: run-p1175550-i5367895.scope; invocation ID: 552e0f2be4584c658f3582e97f887343
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+⚠ [6/146] Replayed LeanIn.Data.Deque
+warning: LeanIn/Data/Deque.lean:131:7: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Data/Deque.lean:184:0: 'LeanIn.Deque.push_toList' depends on axioms: [propext]
+info: LeanIn/Data/Deque.lean:185:0: 'LeanIn.Deque.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:186:0: 'LeanIn.Deque.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Deque.lean:187:0: 'LeanIn.Deque.pop_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:188:0: 'LeanIn.Deque.size_eq_zero_iff' depends on axioms: [propext]
+ℹ [7/146] Replayed LeanIn.Data.Slots
+info: LeanIn/Data/Slots.lean:102:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+ℹ [8/146] Replayed LeanIn.Data.Ring
+info: LeanIn/Data/Ring.lean:317:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:318:0: 'LeanIn.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:319:0: 'LeanIn.pop_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:320:0: 'LeanIn.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:321:0: 'LeanIn.pop_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:499:0: 'LeanIn.OwnerRing.toList_length' depends on axioms: [propext]
+info: LeanIn/Data/Ring.lean:500:0: 'LeanIn.OwnerRing.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:501:0: 'LeanIn.OwnerRing.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:502:0: 'LeanIn.OwnerRing.pop_size' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:503:0: 'LeanIn.OwnerRing.keepFirst_toList' depends on axioms: [propext]
+ℹ [9/146] Replayed LeanIn.Model.Pool
+info: LeanIn/Model/Pool.lean:628:0: 'LeanIn.Model.take_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:629:0: 'LeanIn.Model.submit_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:630:0: 'LeanIn.Model.submit_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:631:0: 'LeanIn.Model.toRing_len' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:632:0: 'LeanIn.Model.toRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:633:0: 'LeanIn.Model.spawn_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:634:0: 'LeanIn.Model.spawn_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:635:0: 'LeanIn.Model.take_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:636:0: 'LeanIn.Model.takeSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:637:0: 'LeanIn.Model.flushSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:638:0: 'LeanIn.Model.flushSlot_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:639:0: 'LeanIn.Model.take_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:640:0: 'LeanIn.Model.takeFromRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:641:0: 'LeanIn.Model.spawn_inFlight' depends on axioms: [propext, Quot.sound]
+ℹ [10/146] Replayed LeanIn.Sched.Pool
+info: LeanIn/Sched/Pool.lean:480:0: 'LeanIn.Sched.takeReport_inFlight' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:481:0: 'LeanIn.Sched.tick_inFlight' does not depend on any axioms
+info: LeanIn/Sched/Pool.lean:482:0: 'LeanIn.Sched.takeReport_lifoPolls' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:483:0: 'LeanIn.Sched.takeReport_flushes_when_spent' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:484:0: 'LeanIn.Sched.takeReport_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+ℹ [12/146] Replayed LeanIn.Model.Inject
+info: LeanIn/Model/Inject.lean:65:0: 'LeanIn.Model.push_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:66:0: 'LeanIn.Model.pop_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:67:0: 'LeanIn.Model.pop_returns_if_present' does not depend on any axioms
+ℹ [13/146] Replayed LeanIn.Model.Scheduler
+info: LeanIn/Model/Scheduler.lean:237:0: 'LeanIn.Model.reachable_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Scheduler.lean:238:0: 'LeanIn.Model.enqueue_live' depends on axioms: [propext, Quot.sound]
+⚠ [14/146] Replayed LeanIn.Model.Multi
+warning: LeanIn/Model/Multi.lean:491:8: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Model/Multi.lean:1834:0: 'LeanIn.Model.Multi.reachable_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1835:0: 'LeanIn.Model.Multi.reachable_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1836:0: 'LeanIn.Model.Multi.reachable_bound' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1837:0: 'LeanIn.Model.Multi.reachable_toSched_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1838:0: 'LeanIn.Model.Multi.tick_other_untouched' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1839:0: 'LeanIn.Model.Multi.takeStep_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1840:0: 'LeanIn.Model.pushSharedWithoutWaking_breaks_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1841:0: 'LeanIn.Model.parkHoldingOwnWork_breaks_ZeroParked' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1842:0: 'LeanIn.Model.stealDropping_breaks_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1843:0: 'LeanIn.Model.fourthPoll_breaks_bound' depends on axioms: [propext, Quot.sound]
+ℹ [39/146] Replayed LeanIn.Model.Service
+info: LeanIn/Model/Service.lean:837:0: 'LeanIn.Model.accept_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:838:0: 'LeanIn.Model.request_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:839:0: 'LeanIn.Model.respond_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:840:0: 'LeanIn.Model.deadline_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:841:0: 'LeanIn.Model.complete_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:842:0: 'LeanIn.Model.close_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:843:0: 'LeanIn.Model.reachable_invariants' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:844:0: 'LeanIn.Model.reachable_noDrop' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:845:0: 'LeanIn.Model.reachable_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:846:0: 'LeanIn.Model.reachable_requests' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:847:0: 'LeanIn.Model.reachable_pendingWithinLive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:848:0: 'LeanIn.Model.abandon_breaks_noDrop' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:849:0: 'LeanIn.Model.acceptBeyondBound_breaks_bounded' does not depend on any axioms
+info: LeanIn/Model/Service.lean:850:0: 'LeanIn.Model.closeDropping_breaks_requests' depends on axioms: [propext, Quot.sound]
+ℹ [53/146] Replayed LeanIn.Theory.Bridge
+info: LeanIn/Theory/Bridge.lean:471:0: 'LeanIn.notifyOne_no_waiters' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:472:0: 'LeanIn.reacquisition_while_others_wait' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:473:0: 'LeanIn.wait_cycle_reachable' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:474:0: 'LeanIn.afterWait_releases' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:475:0: 'LeanIn.reacquisition_is_anyone' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:477:0: 'LeanIn.lock_wait_unlock_postcondition' depends on axioms: [lock_spec, unlock_spec, wait_spec]
+info: LeanIn/Theory/Bridge.lean:478:0: 'LeanIn.readings_monotone_across_a_call' depends on axioms: [clock_spec, lock_spec]
+info: LeanIn/Theory/Bridge.lean:479:0: 'LeanIn.distinct_mutexes_are_distinct_locks' does not depend on any axioms
+info: LeanIn/Theory/Bridge.lean:480:0: 'LeanIn.notifyOne_no_additions' depends on axioms: [propext, notifyOne_spec]
+info: LeanIn/Theory/Bridge.lean:481:0: 'LeanIn.notifyAll_no_additions' depends on axioms: [notifyAll_spec]
+⚠ [55/146] Replayed LeanIn.Test.Machines
+warning: LeanIn/Test/Machines.lean:65:8: Variable name `r1` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r1
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:73:8: Variable name `r0` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r0
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:92:8: Variable name `w` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _w
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:93:8: Variable name `got` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _got
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+⚠ [60/146] Replayed LeanIn.Test.Control
+warning: LeanIn/Test/Control.lean:12695:8: Variable name `e` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _e
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:12976:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13184:5: Variable name `push` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _push
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13437:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13524:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13561:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+ℹ [61/146] Replayed LeanIn.Test.Send
+info: LeanIn/Test/Send.lean:24:0: default.sendable : Sendable Task.Item
+info: LeanIn/Test/Send.lean:28:16: Unknown constant `LeanIn.Sendable.mk`
+ℹ [62/146] Replayed LeanIn.Test.ExecutorNarrowing
+info: LeanIn/Test/ExecutorNarrowing.lean:30:0: fun e => e.workerCount : Sched.Executor Nat 256 → Nat
+info: LeanIn/Test/ExecutorNarrowing.lean:31:0: fun e => e.isStopping : Sched.Executor Nat 256 → IO Bool
+info: LeanIn/Test/ExecutorNarrowing.lean:34:61: Unknown constant `_private.LeanIn.Sched.Executor.0.LeanIn.Sched.Executor.workers`
+info: LeanIn/Test/ExecutorNarrowing.lean:34:0: fun e => sorry : (e : Sched.Executor Nat 256) → ?m.4 e
+info: LeanIn/Test/ExecutorNarrowing.lean:37:15: Unknown constant `LeanIn.Sched.Executor.mk`
+info: LeanIn/Test/ExecutorNarrowing.lean:41:4: Invalid `⟨...⟩` notation: Constructor for `LeanIn.Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:40:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+info: LeanIn/Test/ExecutorNarrowing.lean:44:17: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:59: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+SC18 stage clause one, P carriers at 44ms
+SC18 stage clause one, P = 1 control at 84ms
+SC18 stage clause three, carriers started at 87ms
+SC18 stage clause three, drained at 89ms
+SC18 stage scale arm, carriers started at 97ms
+SC18 stage scale arm, pushed at 585ms
+SC18 stage scale arm, polled at 585ms
+SC18 stage scale arm, drained at 586ms
+SC18 stage clause two, steal read at 586ms
+SC18 stage batch arm p = 1 at 587ms
+SC18 stage batch arm p = 2 at 640ms
+SC18 stage batch arm p = 4 at 688ms
+SC18 stage batch arm p = 8 at 743ms
+SC18 stage chain arm start at 813ms
+SC18 stage chain arm done at 1013ms
+SC18 stage steal bench start at 1013ms
+SC18 note: sendctl| and carriersctl| above are descriptions of the fixture's exercises, not readings of the system
+SC18 stage records printed at 1014ms
+SC18 control: accepted a well-formed record carrying chainCarriers = 2; rejected the work on the calling thread, a thief that kept a batch, and a slot-cleared victim
+SC18 ok: carriers=4 distinctCarriers=4 carrierCount1=1 chainCarriers=2 | victimRingBefore=200 victimRingAfter=199 stolen=1 slotStolen=no thiefSlotAfter=- | parkedBefore=4 readyBefore=0 ranTid=1175828 spawnedTid=1175817 inFlightAfter=0 remaining=0
+EXIT[SC18]=0
+===== STEP: SC22 =====
+CMD: nix develop -c bash tests/executor-contract.sh SC22
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/executor-contract.sh SC22
+Running as unit: run-p1176724-i5369069.scope; invocation ID: 75f34263bdb846ccad4b1200dfa1ebe8
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+⚠ [6/146] Replayed LeanIn.Data.Deque
+warning: LeanIn/Data/Deque.lean:131:7: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Data/Deque.lean:184:0: 'LeanIn.Deque.push_toList' depends on axioms: [propext]
+info: LeanIn/Data/Deque.lean:185:0: 'LeanIn.Deque.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:186:0: 'LeanIn.Deque.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Deque.lean:187:0: 'LeanIn.Deque.pop_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:188:0: 'LeanIn.Deque.size_eq_zero_iff' depends on axioms: [propext]
+ℹ [7/146] Replayed LeanIn.Data.Slots
+info: LeanIn/Data/Slots.lean:102:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+ℹ [8/146] Replayed LeanIn.Data.Ring
+info: LeanIn/Data/Ring.lean:317:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:318:0: 'LeanIn.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:319:0: 'LeanIn.pop_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:320:0: 'LeanIn.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:321:0: 'LeanIn.pop_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:499:0: 'LeanIn.OwnerRing.toList_length' depends on axioms: [propext]
+info: LeanIn/Data/Ring.lean:500:0: 'LeanIn.OwnerRing.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:501:0: 'LeanIn.OwnerRing.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:502:0: 'LeanIn.OwnerRing.pop_size' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:503:0: 'LeanIn.OwnerRing.keepFirst_toList' depends on axioms: [propext]
+ℹ [9/146] Replayed LeanIn.Model.Pool
+info: LeanIn/Model/Pool.lean:628:0: 'LeanIn.Model.take_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:629:0: 'LeanIn.Model.submit_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:630:0: 'LeanIn.Model.submit_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:631:0: 'LeanIn.Model.toRing_len' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:632:0: 'LeanIn.Model.toRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:633:0: 'LeanIn.Model.spawn_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:634:0: 'LeanIn.Model.spawn_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:635:0: 'LeanIn.Model.take_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:636:0: 'LeanIn.Model.takeSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:637:0: 'LeanIn.Model.flushSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:638:0: 'LeanIn.Model.flushSlot_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:639:0: 'LeanIn.Model.take_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:640:0: 'LeanIn.Model.takeFromRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:641:0: 'LeanIn.Model.spawn_inFlight' depends on axioms: [propext, Quot.sound]
+ℹ [10/146] Replayed LeanIn.Sched.Pool
+info: LeanIn/Sched/Pool.lean:480:0: 'LeanIn.Sched.takeReport_inFlight' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:481:0: 'LeanIn.Sched.tick_inFlight' does not depend on any axioms
+info: LeanIn/Sched/Pool.lean:482:0: 'LeanIn.Sched.takeReport_lifoPolls' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:483:0: 'LeanIn.Sched.takeReport_flushes_when_spent' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:484:0: 'LeanIn.Sched.takeReport_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+ℹ [12/146] Replayed LeanIn.Model.Inject
+info: LeanIn/Model/Inject.lean:65:0: 'LeanIn.Model.push_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:66:0: 'LeanIn.Model.pop_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:67:0: 'LeanIn.Model.pop_returns_if_present' does not depend on any axioms
+ℹ [13/146] Replayed LeanIn.Model.Scheduler
+info: LeanIn/Model/Scheduler.lean:237:0: 'LeanIn.Model.reachable_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Scheduler.lean:238:0: 'LeanIn.Model.enqueue_live' depends on axioms: [propext, Quot.sound]
+⚠ [14/146] Replayed LeanIn.Model.Multi
+warning: LeanIn/Model/Multi.lean:491:8: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Model/Multi.lean:1834:0: 'LeanIn.Model.Multi.reachable_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1835:0: 'LeanIn.Model.Multi.reachable_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1836:0: 'LeanIn.Model.Multi.reachable_bound' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1837:0: 'LeanIn.Model.Multi.reachable_toSched_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1838:0: 'LeanIn.Model.Multi.tick_other_untouched' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1839:0: 'LeanIn.Model.Multi.takeStep_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1840:0: 'LeanIn.Model.pushSharedWithoutWaking_breaks_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1841:0: 'LeanIn.Model.parkHoldingOwnWork_breaks_ZeroParked' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1842:0: 'LeanIn.Model.stealDropping_breaks_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1843:0: 'LeanIn.Model.fourthPoll_breaks_bound' depends on axioms: [propext, Quot.sound]
+ℹ [39/146] Replayed LeanIn.Model.Service
+info: LeanIn/Model/Service.lean:837:0: 'LeanIn.Model.accept_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:838:0: 'LeanIn.Model.request_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:839:0: 'LeanIn.Model.respond_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:840:0: 'LeanIn.Model.deadline_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:841:0: 'LeanIn.Model.complete_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:842:0: 'LeanIn.Model.close_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:843:0: 'LeanIn.Model.reachable_invariants' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:844:0: 'LeanIn.Model.reachable_noDrop' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:845:0: 'LeanIn.Model.reachable_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:846:0: 'LeanIn.Model.reachable_requests' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:847:0: 'LeanIn.Model.reachable_pendingWithinLive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:848:0: 'LeanIn.Model.abandon_breaks_noDrop' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:849:0: 'LeanIn.Model.acceptBeyondBound_breaks_bounded' does not depend on any axioms
+info: LeanIn/Model/Service.lean:850:0: 'LeanIn.Model.closeDropping_breaks_requests' depends on axioms: [propext, Quot.sound]
+ℹ [53/146] Replayed LeanIn.Theory.Bridge
+info: LeanIn/Theory/Bridge.lean:471:0: 'LeanIn.notifyOne_no_waiters' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:472:0: 'LeanIn.reacquisition_while_others_wait' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:473:0: 'LeanIn.wait_cycle_reachable' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:474:0: 'LeanIn.afterWait_releases' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:475:0: 'LeanIn.reacquisition_is_anyone' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:477:0: 'LeanIn.lock_wait_unlock_postcondition' depends on axioms: [lock_spec, unlock_spec, wait_spec]
+info: LeanIn/Theory/Bridge.lean:478:0: 'LeanIn.readings_monotone_across_a_call' depends on axioms: [clock_spec, lock_spec]
+info: LeanIn/Theory/Bridge.lean:479:0: 'LeanIn.distinct_mutexes_are_distinct_locks' does not depend on any axioms
+info: LeanIn/Theory/Bridge.lean:480:0: 'LeanIn.notifyOne_no_additions' depends on axioms: [propext, notifyOne_spec]
+info: LeanIn/Theory/Bridge.lean:481:0: 'LeanIn.notifyAll_no_additions' depends on axioms: [notifyAll_spec]
+⚠ [55/146] Replayed LeanIn.Test.Machines
+warning: LeanIn/Test/Machines.lean:65:8: Variable name `r1` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r1
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:73:8: Variable name `r0` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r0
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:92:8: Variable name `w` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _w
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:93:8: Variable name `got` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _got
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+⚠ [60/146] Replayed LeanIn.Test.Control
+warning: LeanIn/Test/Control.lean:12695:8: Variable name `e` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _e
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:12976:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13184:5: Variable name `push` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _push
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13437:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13524:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13561:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+ℹ [61/146] Replayed LeanIn.Test.Send
+info: LeanIn/Test/Send.lean:24:0: default.sendable : Sendable Task.Item
+info: LeanIn/Test/Send.lean:28:16: Unknown constant `LeanIn.Sendable.mk`
+ℹ [62/146] Replayed LeanIn.Test.ExecutorNarrowing
+info: LeanIn/Test/ExecutorNarrowing.lean:30:0: fun e => e.workerCount : Sched.Executor Nat 256 → Nat
+info: LeanIn/Test/ExecutorNarrowing.lean:31:0: fun e => e.isStopping : Sched.Executor Nat 256 → IO Bool
+info: LeanIn/Test/ExecutorNarrowing.lean:34:61: Unknown constant `_private.LeanIn.Sched.Executor.0.LeanIn.Sched.Executor.workers`
+info: LeanIn/Test/ExecutorNarrowing.lean:34:0: fun e => sorry : (e : Sched.Executor Nat 256) → ?m.4 e
+info: LeanIn/Test/ExecutorNarrowing.lean:37:15: Unknown constant `LeanIn.Sched.Executor.mk`
+info: LeanIn/Test/ExecutorNarrowing.lean:41:4: Invalid `⟨...⟩` notation: Constructor for `LeanIn.Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:40:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+info: LeanIn/Test/ExecutorNarrowing.lean:44:17: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:59: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+SC22 control: accepted the deferred item on the firing worker's own pool as route|creator=0|firer=1|p=2|creatorPoolBefore=0|creatorPoolAfter=0|firerPoolBefore=0|firerPoolAfter=1|pendingAfter=0|creatorTid=9|firerTid=8|continuationTid=8|continuationRuns=1|resolverRounds=3|bound=200000|runUs=1
+SC22 control: rejected the pre-fix spelling, where the deferred item lands in the creator's pool and the creator runs it
+SC22 control: rejected the shared route, where the deferred item goes to the shared list rather than a worker's own pool
+SC22 control: rejected the same item read in both pools
+SC22 control: rejected an item that reached no pool and never ran
+SC22 control: rejected the deferred continuation run by a thread that is neither the creator nor the firing worker
+SC22 control: rejected the two roles collapsed onto one worker
+SC22 control: rejected a resolve that hit the mode's own round count
+SC22 control: accepted the completed crossing as crossing|p=2|completed=1|creatorRuns=1|childRuns=1|continuationRuns=1|crossed=1|waiterParked=1|creatorTid=9|childTid=8|continuationTid=8|completionRounds=3|bound=200000|heldAfterStop=0|runUs=1
+SC22 control: rejected a chain that never completed, its deferred continuation never run
+SC22 control: rejected a completion whose continuation never ran
+SC22 control: rejected a completed chain with its link short
+SC22 control: rejected a completion on one carrier where a crossing was required
+SC22 control: rejected a completion that arrived at no parked wait
+SC22 control: rejected a completion read after the mode's own round count expired
+SC22 control: rejected a link run twice
+SC22 control: rejected a drain that left the deferred item behind
+SC22 ok: route creator=0 firer=1 p=2 creatorPoolBefore=0 creatorPoolAfter=0 firerPoolBefore=0 firerPoolAfter=1 pendingAfter=0 creatorTid=1176890 firerTid=1176891 continuationTid=1176891 continuationRuns=1 resolverRounds=706 | crossing p=2 completed=1 creatorRuns=1 childRuns=1 continuationRuns=1 crossed=1 waiterParked=1 childTid=1176895 completionRounds=13481 heldAfterStop=0 bound=200000
+EXIT[SC22]=0
+===== STEP: SD42 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD42
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD42
+Running as unit: run-p1178101-i5370446.scope; invocation ID: e436e61475d845bc92255ebc98225f8d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD42 Then holds — ownerMatch=some:true|ownerAdmission=accepted|ownerWakeDelta=0|detectorAdmission=accepted|detectorWakeDelta=1|directMatch=none|directAdmission=accepted|foreignWakeDelta=1
+EXIT[SD42]=0
+===== STEP: MULTI_CARRIER =====
+CMD: nix develop -c bash tests/multi-carrier.sh
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/multi-carrier.sh
+Running as unit: run-p1178965-i5371310.scope; invocation ID: 30d9b973859044cd93a09e6803e46a6c
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+⚠ [6/124] Replayed LeanIn.Data.Deque
+warning: LeanIn/Data/Deque.lean:131:7: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Data/Deque.lean:184:0: 'LeanIn.Deque.push_toList' depends on axioms: [propext]
+info: LeanIn/Data/Deque.lean:185:0: 'LeanIn.Deque.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:186:0: 'LeanIn.Deque.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Deque.lean:187:0: 'LeanIn.Deque.pop_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:188:0: 'LeanIn.Deque.size_eq_zero_iff' depends on axioms: [propext]
+ℹ [7/124] Replayed LeanIn.Data.Slots
+info: LeanIn/Data/Slots.lean:102:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+ℹ [8/124] Replayed LeanIn.Data.Ring
+info: LeanIn/Data/Ring.lean:317:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:318:0: 'LeanIn.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:319:0: 'LeanIn.pop_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:320:0: 'LeanIn.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:321:0: 'LeanIn.pop_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:499:0: 'LeanIn.OwnerRing.toList_length' depends on axioms: [propext]
+info: LeanIn/Data/Ring.lean:500:0: 'LeanIn.OwnerRing.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:501:0: 'LeanIn.OwnerRing.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:502:0: 'LeanIn.OwnerRing.pop_size' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:503:0: 'LeanIn.OwnerRing.keepFirst_toList' depends on axioms: [propext]
+ℹ [9/124] Replayed LeanIn.Model.Pool
+info: LeanIn/Model/Pool.lean:628:0: 'LeanIn.Model.take_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:629:0: 'LeanIn.Model.submit_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:630:0: 'LeanIn.Model.submit_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:631:0: 'LeanIn.Model.toRing_len' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:632:0: 'LeanIn.Model.toRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:633:0: 'LeanIn.Model.spawn_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:634:0: 'LeanIn.Model.spawn_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:635:0: 'LeanIn.Model.take_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:636:0: 'LeanIn.Model.takeSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:637:0: 'LeanIn.Model.flushSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:638:0: 'LeanIn.Model.flushSlot_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:639:0: 'LeanIn.Model.take_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:640:0: 'LeanIn.Model.takeFromRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:641:0: 'LeanIn.Model.spawn_inFlight' depends on axioms: [propext, Quot.sound]
+ℹ [10/124] Replayed LeanIn.Sched.Pool
+info: LeanIn/Sched/Pool.lean:480:0: 'LeanIn.Sched.takeReport_inFlight' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:481:0: 'LeanIn.Sched.tick_inFlight' does not depend on any axioms
+info: LeanIn/Sched/Pool.lean:482:0: 'LeanIn.Sched.takeReport_lifoPolls' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:483:0: 'LeanIn.Sched.takeReport_flushes_when_spent' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:484:0: 'LeanIn.Sched.takeReport_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+ℹ [12/124] Replayed LeanIn.Model.Inject
+info: LeanIn/Model/Inject.lean:65:0: 'LeanIn.Model.push_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:66:0: 'LeanIn.Model.pop_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:67:0: 'LeanIn.Model.pop_returns_if_present' does not depend on any axioms
+ℹ [13/124] Replayed LeanIn.Model.Scheduler
+info: LeanIn/Model/Scheduler.lean:237:0: 'LeanIn.Model.reachable_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Scheduler.lean:238:0: 'LeanIn.Model.enqueue_live' depends on axioms: [propext, Quot.sound]
+⚠ [14/124] Replayed LeanIn.Model.Multi
+warning: LeanIn/Model/Multi.lean:491:8: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Model/Multi.lean:1834:0: 'LeanIn.Model.Multi.reachable_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1835:0: 'LeanIn.Model.Multi.reachable_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1836:0: 'LeanIn.Model.Multi.reachable_bound' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1837:0: 'LeanIn.Model.Multi.reachable_toSched_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1838:0: 'LeanIn.Model.Multi.tick_other_untouched' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1839:0: 'LeanIn.Model.Multi.takeStep_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1840:0: 'LeanIn.Model.pushSharedWithoutWaking_breaks_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1841:0: 'LeanIn.Model.parkHoldingOwnWork_breaks_ZeroParked' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1842:0: 'LeanIn.Model.stealDropping_breaks_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1843:0: 'LeanIn.Model.fourthPoll_breaks_bound' depends on axioms: [propext, Quot.sound]
+ℹ [39/124] Replayed LeanIn.Model.Service
+info: LeanIn/Model/Service.lean:837:0: 'LeanIn.Model.accept_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:838:0: 'LeanIn.Model.request_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:839:0: 'LeanIn.Model.respond_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:840:0: 'LeanIn.Model.deadline_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:841:0: 'LeanIn.Model.complete_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:842:0: 'LeanIn.Model.close_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:843:0: 'LeanIn.Model.reachable_invariants' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:844:0: 'LeanIn.Model.reachable_noDrop' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:845:0: 'LeanIn.Model.reachable_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:846:0: 'LeanIn.Model.reachable_requests' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:847:0: 'LeanIn.Model.reachable_pendingWithinLive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:848:0: 'LeanIn.Model.abandon_breaks_noDrop' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:849:0: 'LeanIn.Model.acceptBeyondBound_breaks_bounded' does not depend on any axioms
+info: LeanIn/Model/Service.lean:850:0: 'LeanIn.Model.closeDropping_breaks_requests' depends on axioms: [propext, Quot.sound]
+ℹ [53/124] Replayed LeanIn.Theory.Bridge
+info: LeanIn/Theory/Bridge.lean:471:0: 'LeanIn.notifyOne_no_waiters' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:472:0: 'LeanIn.reacquisition_while_others_wait' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:473:0: 'LeanIn.wait_cycle_reachable' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:474:0: 'LeanIn.afterWait_releases' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:475:0: 'LeanIn.reacquisition_is_anyone' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:477:0: 'LeanIn.lock_wait_unlock_postcondition' depends on axioms: [lock_spec, unlock_spec, wait_spec]
+info: LeanIn/Theory/Bridge.lean:478:0: 'LeanIn.readings_monotone_across_a_call' depends on axioms: [clock_spec, lock_spec]
+info: LeanIn/Theory/Bridge.lean:479:0: 'LeanIn.distinct_mutexes_are_distinct_locks' does not depend on any axioms
+info: LeanIn/Theory/Bridge.lean:480:0: 'LeanIn.notifyOne_no_additions' depends on axioms: [propext, notifyOne_spec]
+info: LeanIn/Theory/Bridge.lean:481:0: 'LeanIn.notifyAll_no_additions' depends on axioms: [notifyAll_spec]
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+multiCarrier|tasks=64|carriers=3
+multi-carrier: ok
+EXIT[MULTI_CARRIER]=0
+===== STEP: TIMER_WHEEL_WAKE =====
+CMD: nix develop -c bash tests/timer-wheel-wake.sh
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/timer-wheel-wake.sh
+Running as unit: run-p1179722-i5372067.scope; invocation ID: 287f17eb39b84fe8ba0e9d6053d3ed20
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+timer-wheel-wake: ok|ctx_raw=1|refused_raw=1|default_raw=1|control_is_envelope=1
+EXIT[TIMER_WHEEL_WAKE]=0
+===== STEP: RAW_REGISTRY =====
+CMD: env NETUV_RAW_CHECK=1 nix develop -c lake exe controls --raw-registry
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- env NETUV_RAW_CHECK=1 nix develop -c lake exe controls --raw-registry
+Running as unit: run-p1179957-i5372302.scope; invocation ID: efe2d804bf494e23a355ef89067f19a3
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+⚠ [6/146] Replayed LeanIn.Data.Deque
+warning: LeanIn/Data/Deque.lean:131:7: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Data/Deque.lean:184:0: 'LeanIn.Deque.push_toList' depends on axioms: [propext]
+info: LeanIn/Data/Deque.lean:185:0: 'LeanIn.Deque.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:186:0: 'LeanIn.Deque.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Deque.lean:187:0: 'LeanIn.Deque.pop_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:188:0: 'LeanIn.Deque.size_eq_zero_iff' depends on axioms: [propext]
+ℹ [7/146] Replayed LeanIn.Data.Slots
+info: LeanIn/Data/Slots.lean:102:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+ℹ [8/146] Replayed LeanIn.Data.Ring
+info: LeanIn/Data/Ring.lean:317:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:318:0: 'LeanIn.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:319:0: 'LeanIn.pop_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:320:0: 'LeanIn.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:321:0: 'LeanIn.pop_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:499:0: 'LeanIn.OwnerRing.toList_length' depends on axioms: [propext]
+info: LeanIn/Data/Ring.lean:500:0: 'LeanIn.OwnerRing.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:501:0: 'LeanIn.OwnerRing.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:502:0: 'LeanIn.OwnerRing.pop_size' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:503:0: 'LeanIn.OwnerRing.keepFirst_toList' depends on axioms: [propext]
+ℹ [9/146] Replayed LeanIn.Model.Pool
+info: LeanIn/Model/Pool.lean:628:0: 'LeanIn.Model.take_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:629:0: 'LeanIn.Model.submit_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:630:0: 'LeanIn.Model.submit_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:631:0: 'LeanIn.Model.toRing_len' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:632:0: 'LeanIn.Model.toRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:633:0: 'LeanIn.Model.spawn_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:634:0: 'LeanIn.Model.spawn_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:635:0: 'LeanIn.Model.take_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:636:0: 'LeanIn.Model.takeSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:637:0: 'LeanIn.Model.flushSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:638:0: 'LeanIn.Model.flushSlot_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:639:0: 'LeanIn.Model.take_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:640:0: 'LeanIn.Model.takeFromRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:641:0: 'LeanIn.Model.spawn_inFlight' depends on axioms: [propext, Quot.sound]
+ℹ [10/146] Replayed LeanIn.Sched.Pool
+info: LeanIn/Sched/Pool.lean:480:0: 'LeanIn.Sched.takeReport_inFlight' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:481:0: 'LeanIn.Sched.tick_inFlight' does not depend on any axioms
+info: LeanIn/Sched/Pool.lean:482:0: 'LeanIn.Sched.takeReport_lifoPolls' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:483:0: 'LeanIn.Sched.takeReport_flushes_when_spent' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:484:0: 'LeanIn.Sched.takeReport_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+ℹ [12/146] Replayed LeanIn.Model.Inject
+info: LeanIn/Model/Inject.lean:65:0: 'LeanIn.Model.push_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:66:0: 'LeanIn.Model.pop_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:67:0: 'LeanIn.Model.pop_returns_if_present' does not depend on any axioms
+ℹ [13/146] Replayed LeanIn.Model.Scheduler
+info: LeanIn/Model/Scheduler.lean:237:0: 'LeanIn.Model.reachable_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Scheduler.lean:238:0: 'LeanIn.Model.enqueue_live' depends on axioms: [propext, Quot.sound]
+⚠ [14/146] Replayed LeanIn.Model.Multi
+warning: LeanIn/Model/Multi.lean:491:8: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Model/Multi.lean:1834:0: 'LeanIn.Model.Multi.reachable_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1835:0: 'LeanIn.Model.Multi.reachable_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1836:0: 'LeanIn.Model.Multi.reachable_bound' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1837:0: 'LeanIn.Model.Multi.reachable_toSched_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1838:0: 'LeanIn.Model.Multi.tick_other_untouched' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1839:0: 'LeanIn.Model.Multi.takeStep_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1840:0: 'LeanIn.Model.pushSharedWithoutWaking_breaks_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1841:0: 'LeanIn.Model.parkHoldingOwnWork_breaks_ZeroParked' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1842:0: 'LeanIn.Model.stealDropping_breaks_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1843:0: 'LeanIn.Model.fourthPoll_breaks_bound' depends on axioms: [propext, Quot.sound]
+ℹ [39/146] Replayed LeanIn.Model.Service
+info: LeanIn/Model/Service.lean:837:0: 'LeanIn.Model.accept_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:838:0: 'LeanIn.Model.request_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:839:0: 'LeanIn.Model.respond_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:840:0: 'LeanIn.Model.deadline_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:841:0: 'LeanIn.Model.complete_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:842:0: 'LeanIn.Model.close_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:843:0: 'LeanIn.Model.reachable_invariants' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:844:0: 'LeanIn.Model.reachable_noDrop' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:845:0: 'LeanIn.Model.reachable_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:846:0: 'LeanIn.Model.reachable_requests' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:847:0: 'LeanIn.Model.reachable_pendingWithinLive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:848:0: 'LeanIn.Model.abandon_breaks_noDrop' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:849:0: 'LeanIn.Model.acceptBeyondBound_breaks_bounded' does not depend on any axioms
+info: LeanIn/Model/Service.lean:850:0: 'LeanIn.Model.closeDropping_breaks_requests' depends on axioms: [propext, Quot.sound]
+ℹ [53/146] Replayed LeanIn.Theory.Bridge
+info: LeanIn/Theory/Bridge.lean:471:0: 'LeanIn.notifyOne_no_waiters' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:472:0: 'LeanIn.reacquisition_while_others_wait' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:473:0: 'LeanIn.wait_cycle_reachable' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:474:0: 'LeanIn.afterWait_releases' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:475:0: 'LeanIn.reacquisition_is_anyone' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:477:0: 'LeanIn.lock_wait_unlock_postcondition' depends on axioms: [lock_spec, unlock_spec, wait_spec]
+info: LeanIn/Theory/Bridge.lean:478:0: 'LeanIn.readings_monotone_across_a_call' depends on axioms: [clock_spec, lock_spec]
+info: LeanIn/Theory/Bridge.lean:479:0: 'LeanIn.distinct_mutexes_are_distinct_locks' does not depend on any axioms
+info: LeanIn/Theory/Bridge.lean:480:0: 'LeanIn.notifyOne_no_additions' depends on axioms: [propext, notifyOne_spec]
+info: LeanIn/Theory/Bridge.lean:481:0: 'LeanIn.notifyAll_no_additions' depends on axioms: [notifyAll_spec]
+⚠ [55/146] Replayed LeanIn.Test.Machines
+warning: LeanIn/Test/Machines.lean:65:8: Variable name `r1` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r1
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:73:8: Variable name `r0` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r0
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:92:8: Variable name `w` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _w
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:93:8: Variable name `got` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _got
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+⚠ [60/146] Replayed LeanIn.Test.Control
+warning: LeanIn/Test/Control.lean:12695:8: Variable name `e` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _e
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:12976:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13184:5: Variable name `push` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _push
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13437:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13524:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13561:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+ℹ [61/146] Replayed LeanIn.Test.Send
+info: LeanIn/Test/Send.lean:24:0: default.sendable : Sendable Task.Item
+info: LeanIn/Test/Send.lean:28:16: Unknown constant `LeanIn.Sendable.mk`
+ℹ [62/146] Replayed LeanIn.Test.ExecutorNarrowing
+info: LeanIn/Test/ExecutorNarrowing.lean:30:0: fun e => e.workerCount : Sched.Executor Nat 256 → Nat
+info: LeanIn/Test/ExecutorNarrowing.lean:31:0: fun e => e.isStopping : Sched.Executor Nat 256 → IO Bool
+info: LeanIn/Test/ExecutorNarrowing.lean:34:61: Unknown constant `_private.LeanIn.Sched.Executor.0.LeanIn.Sched.Executor.workers`
+info: LeanIn/Test/ExecutorNarrowing.lean:34:0: fun e => sorry : (e : Sched.Executor Nat 256) → ?m.4 e
+info: LeanIn/Test/ExecutorNarrowing.lean:37:15: Unknown constant `LeanIn.Sched.Executor.mk`
+info: LeanIn/Test/ExecutorNarrowing.lean:41:4: Invalid `⟨...⟩` notation: Constructor for `LeanIn.Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:40:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+info: LeanIn/Test/ExecutorNarrowing.lean:44:17: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:59: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+raw registry: register/take/no-double-take/replace/withdraw, live count 0 -- ok
+EXIT[RAW_REGISTRY]=0
+===== STEP: PR-a =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-a
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-a
+Running as unit: run-p1180111-i5372456.scope; invocation ID: 1b71dbd47d534609a906d5584ebaf56e
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-a|dataClass=data|dataLen=10|eofClass=eof|sweepClass=none|withdrawLate=0|refusalRoute=retired-loop|ok=1
+EXIT[PR-a]=0
+===== STEP: PR-b =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-b
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-b
+Running as unit: run-p1180850-i5373195.scope; invocation ID: d751afc51fc64b2a9f9a1056da29cc89
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-b|dataClass=data|dataLen=9|eofClass=eof|errKind=io|resumeCounts=1,1,1|ok=1
+EXIT[PR-b]=0
+===== STEP: PR-c =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-c
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-c
+Running as unit: run-p1181385-i5373730.scope; invocation ID: 10f39429b2a449beb428d5ab91c5bf06
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-c|swData=data|scData=data|swEof=eof|scEof=eof|swStall=none|scStall=none|ndPending=0|ok=1
+EXIT[PR-c]=0
+===== STEP: PR-d =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-d
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-d
+Running as unit: run-p1182041-i5374386.scope; invocation ID: 2e5b0829184d42d38e3aa86994d93bd3
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-d|tok=error|cell=error|ready=error|readwin=data|ok=1
+EXIT[PR-d]=0
+===== STEP: PR-e =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-e
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-e
+Running as unit: run-p1182893-i5375238.scope; invocation ID: 1b1f68eb617b45d484e672092a246f51
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-e|ready=error/closed|parked=error/closed|rr=error/closed|abort=userError|resume=0|ok=1
+EXIT[PR-e]=0
+===== STEP: PR-f =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-f
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-f
+Running as unit: run-p1183890-i5376235.scope; invocation ID: 6ce8339fd47a497896c9adf28dcb2c35
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-f|typed=error/deadline|newDeadline=none|data=data|eof=eof|err=io|closed=closed|retained=data/none/none|ok=1
+EXIT[PR-f]=0
+===== STEP: PR-g =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-g
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-g
+Running as unit: run-p1185008-i5377353.scope; invocation ID: 00f4ef6c56cb421dbf21cb7ae02e005d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-g|controls=1,1,1|interface=1,1|async=1|machine-spec=1,1|ok=1
+EXIT[PR-g]=0
+===== STEP: PR-h =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-h
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-h
+Running as unit: run-p1185548-i5377893.scope; invocation ID: ed6a6cb1f3af49efafb122d161d91dea
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-h|data=data/9|late=data|eof=eof|reset=error/io|stop=1/0|cancel=error/cancelled|closed=error/closed|rr=error/closed|refuse=io,io|ok=1
+EXIT[PR-h]=0
+===== STEP: PR-i =====
+CMD: nix develop -c bash tests/pinned-recv-contract.sh PR-i
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-recv-contract.sh PR-i
+Running as unit: run-p1187003-i5379348.scope; invocation ID: 9a6b3b1180364820bc7125c87862445e
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-recv-contract|PR-i|controls=1,1,1,1|interface=1,1|async=1|machine-spec=1,1|ok=1
+EXIT[PR-i]=0
+===== STEP: MA1 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA1
+Running as unit: run-p1188135-i5380480.scope; invocation ID: 456dd0e317d84948822f6e622ec846b8
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA1|bodyTid=1188769|firingWorker=0|boundMatch=some-true|stopCancel=ok|resultValue=ma1-body-value|resumeTid=1188769
+EXIT[MA1]=0
+===== STEP: MA2 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA2
+Running as unit: run-p1189825-i5382170.scope; invocation ID: d5d62d4b9587468e896567a6ed521d79
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA2|foreignChannel=thrown|foreignBodyRuns=0|controlBodyTid=1190356|controlChannel=ok|controlValue=ma2-control-value
+EXIT[MA2]=0
+===== STEP: MA3 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA3
+Running as unit: run-p1190913-i5383258.scope; invocation ID: ff56b518096c4b78a2f17443b25edd1d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA3|opCallbackTid=1191457|opWake=yes|resumeTid=1191456|logTid=1191456|ownerActionCount=1|nonOwnerActionCount=0|resultValue=ma3-body-value
+EXIT[MA3]=0
+===== STEP: MA4 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA4
+Running as unit: run-p1192358-i5384703.scope; invocation ID: 22bad1466c1e446f86bdf9d34f50703c
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA4|opCallbackTid=1192986|handlerTid=1192984|cleanupRunTid=1192984|ownerActionCount=3|nonOwnerActionCount=0|caughtKind=userError|resultValue=ma4-handled
+EXIT[MA4]=0
+===== STEP: MA5 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA5
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA5
+Running as unit: run-p1194104-i5386449.scope; invocation ID: 11296299e0a8479fa16773c805f933a4
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA5|readyChildTid=1195254|readyJoinTid=1195253|parkedChildTid=1195254|parkedResumeTid=1195253|parkedOwnerActionCount=1|nonOwnerActionCount=0|resultValue=ma5-body-value
+EXIT[MA5]=0
+===== STEP: MA6 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA6
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA6
+Running as unit: run-p1196571-i5388916.scope; invocation ID: 35a0a49c58444659aad8522209a633ec
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA6|childTid=1197312|childDoneTid=1197312|resumeTid=1197311|ownerActionCount=1|nonOwnerActionCount=0|resultValue=ma6-child-value
+EXIT[MA6]=0
+===== STEP: MA7 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA7
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA7
+Running as unit: run-p1198035-i5390380.scope; invocation ID: 17528d33a9864307a87e7e3ed63c49d0
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA7|childTid=1198629|handlerTid=1198628|cleanupRunTid=1198628|ownerActionCount=3|nonOwnerActionCount=0|abortObserverCount=1|abortReasonMatches=yes|abortTypedHandlerCount=0|resultValue=ma7-handled
+EXIT[MA7]=0
+===== STEP: MA8 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA8
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA8
+Running as unit: run-p1200513-i5392858.scope; invocation ID: 8a8d5f02fad24ab1b39db3c89631faad
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA8|abortTid=1201122|cleanupRunTid=1201122|cleanupSeq=1|abortSettleSeq=2|handlerClosedCount=1|lateCallerActionCount=0
+EXIT[MA8]=0
+===== STEP: MA9 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA9
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA9
+Running as unit: run-p1203297-i5395642.scope; invocation ID: a6b4e04e633e4e059fc327a915a134e4
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA9|directChildTid=1203857|directParentTid=1203857|handlerTid=1203857|cleanupRunTid=1203857|ownerActionCount=3|nonOwnerActionCount=0|caughtKind=userError|resultValue=ma9-handled
+EXIT[MA9]=0
+===== STEP: MA10 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA10
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA10
+Running as unit: run-p1206468-i5398813.scope; invocation ID: a1e7a6699708472cbb25373b9cb83a5a
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA10|childTid=1206870|abortTid=1206873|cleanupRunTid=1206873|abortCount=1|cleanupRunCount=1|lateCallerActionCount=0|abortCountAfterChild=1
+EXIT[MA10]=0
+===== STEP: MA11 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA11
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA11
+Running as unit: run-p1209483-i5401828.scope; invocation ID: 5232edcae8da4cf781a5fcf8cfc1bd47
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA11|childTid=1209964|abortTid=1209967|cleanupRunTid=1209967|abortCount=1|cleanupRunCount=1|lateCallerActionCount=0|abortCountAfterChild=1
+EXIT[MA11]=0
+===== STEP: MA12 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA12
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA12
+Running as unit: run-p1212490-i5404835.scope; invocation ID: ff97ea1faaa64fbba986e310912e9486
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA12|arm=success|finalizerSeq=2|resumeSeq=3|bracketChannel=ok|bracketValue=ok|cleanupChannel=ok|cleanupErrorKind=none
+machine-await-contract|MA12|arm=bodyError|finalizerSeq=2|resumeSeq=3|bracketChannel=exceptValue|bracketValue=ma12-body-error|cleanupChannel=ok|cleanupErrorKind=none
+machine-await-contract|MA12|arm=finOverValue|finalizerSeq=2|resumeSeq=3|bracketChannel=exceptValue|bracketValue=ma12-finalizer-error|cleanupChannel=ok|cleanupErrorKind=none
+machine-await-contract|MA12|arm=finOverBodyError|finalizerSeq=2|resumeSeq=3|bracketChannel=exceptValue|bracketValue=ma12-finalizer-error|cleanupChannel=ok|cleanupErrorKind=none
+machine-await-contract|MA12|arm=cancelClean|finalizerSeq=2|resumeSeq=3|bracketChannel=exceptValue|bracketValue=ma12-cancel-sentinel|cleanupChannel=ok|cleanupErrorKind=none
+machine-await-contract|MA12|arm=cancelFail|finalizerSeq=2|resumeSeq=3|bracketChannel=exceptValue|bracketValue=ma12-cancel-sentinel|cleanupChannel=exceptValue|cleanupErrorKind=userError
+EXIT[MA12]=0
+===== STEP: MA13 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA13
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA13
+Running as unit: run-p1218101-i5410446.scope; invocation ID: 2c765c1db8d94036b91d36a179339932
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA13|arm=success|bodyTid=1218522|finalizerSeq=2|resumeTid=1218521|resumeSeq=3|cleanupRunTid=1218521|ownerActionCount=3|bracketValue=ok
+machine-await-contract|MA13|arm=finFail|bodyTid=1218534|finalizerSeq=2|resumeTid=1218533|resumeSeq=3|cleanupRunTid=1218533|ownerActionCount=3|bracketValue=ma13-finalizer-error
+machine-await-contract|MA13|arm=cancel|bodyTid=1218551|finalizerSeq=2|resumeTid=1218550|resumeSeq=3|cleanupRunTid=1218550|ownerActionCount=3|bracketValue=ma13-cancel-sentinel
+EXIT[MA13]=0
+===== STEP: MA14 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA14
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA14
+Running as unit: run-p1225550-i5417895.scope; invocation ID: a185ba2c0185491db938e7d78511dbcd
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA14|arm=compiled|ownerTid=1226080
+machine-await-contract|MA14|arm=direct|ownerTid=1226097
+machine-await-contract|MA14|arm=control|ownerTid=1226108
+EXIT[MA14]=0
+===== STEP: MA15 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA15
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA15
+Running as unit: run-p1227648-i5419993.scope; invocation ID: f63b993bb1774de689a73ed0ce53db23
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA15|arm=refuse|ownerTid=1231410
+machine-await-contract|MA15|arm=stopped|ownerTid=1231452
+machine-await-contract|MA15|arm=close|ownerTid=1231485
+machine-await-contract|MA15|arm=parkedclose|ownerTid=1231643
+EXIT[MA15]=0
+===== STEP: MA16 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA16
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA16
+Running as unit: run-p1235116-i5427461.scope; invocation ID: e286dc34fff94ddfb85626a1c247f5c5
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA16|arm=cancelSend|ownerTid=1235828
+machine-await-contract|MA16|arm=cancelAll|ownerTid=1235844
+machine-await-contract|MA16|arm=compiledStop|ownerTid=1235874
+machine-await-contract|MA16|arm=directClose|ownerTid=1235904
+EXIT[MA16]=0
+===== STEP: MA17 =====
+CMD: nix develop -c bash tests/machine-await-contract.sh MA17
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/machine-await-contract.sh MA17
+Running as unit: run-p1239100-i5431445.scope; invocation ID: 3b041d367c4443849d86ccd26002f52b
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+machine-await-contract|MA17|ok=1
+EXIT[MA17]=0
+===== STEP: PA1 =====
+CMD: nix develop -c bash tests/pinned-await-owner-contract.sh PA1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-await-owner-contract.sh PA1
+Running as unit: run-p1242714-i5435059.scope; invocation ID: b4a76effcc3a4808b0b907bd3c7eaf9c
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-await-owner-contract|PA1|ownerTid=1246099|metric0Tid=1246099|metric1Tid=1246100|recvHex=70696e6e65642d61776169742d72656376|recvLen=17|resumeTid=1246099|peerRefused=0|markerRan=1|releaseRan=1|ownerPeer=some
+EXIT[PA1]=0
+===== STEP: PA2 =====
+CMD: nix develop -c bash tests/pinned-await-owner-contract.sh PA2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-await-owner-contract.sh PA2
+Running as unit: run-p1246322-i5438667.scope; invocation ID: b3daea4105034423885b9d6d2b8612e0
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-await-owner-contract|PA2|ownerTid=1246636|metric0Tid=1246636|metric1Tid=1246637|sentHex=70696e6e65642d61776169742d73656e64|sentLen=17|resumeTid=1246636|peerRefused=0|markerRan=1|releaseRan=1|ownerPeer=some
+EXIT[PA2]=0
+===== STEP: PA3 =====
+CMD: nix develop -c bash tests/pinned-await-owner-contract.sh PA3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-await-owner-contract.sh PA3
+Running as unit: run-p1246888-i5439233.scope; invocation ID: 46a07e49cd3e4d8f92a8344c44ebb6e3
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-await-owner-contract|PA3|ownerTid=1247315|metric0Tid=1247315|metric1Tid=1247316|sentHex=70696e6e65642d61776169742d73656e642d616c6c|sentLen=21|resumeTid=1247315|peerRefused=0|markerRan=1|releaseRan=1|ownerPeer=some
+EXIT[PA3]=0
+===== STEP: PA4 =====
+CMD: nix develop -c bash tests/pinned-await-owner-contract.sh PA4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/pinned-await-owner-contract.sh PA4
+Running as unit: run-p1247551-i5439896.scope; invocation ID: a056b6ed03674222aae6d3385a053ab4
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+pinned-await-owner-contract|PA4|ownerTid=1247886|metric0Tid=1247886|metric1Tid=1247887|eof=1|resumeTid=1247886|peerRefused=0|markerRan=1|releaseRan=1|ownerPeer=some
+EXIT[PA4]=0
+===== STEP: TO1 =====
+CMD: nix develop -c bash tests/teardown-order-contract.sh TO1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/teardown-order-contract.sh TO1
+Running as unit: run-p1248079-i5440424.scope; invocation ID: 8ccd03f7420545c486cab5b90e35d197
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+to|scenario=TO1|leg=supported|outcome=clean|kind=none|message=-|stoppingAfter=1|cleanup=none|route=returned
+to|scenario=TO1|leg=wrong|outcome=refused|kind=userError|message=Runtime.Io.stop: an executor-owned carrier loop still has an active pinned-group listener or parked pinned-group accept and its owning executor has not stopped; stop the owning executor first with Sched.Executor.stop (or Carriers.stop), then call Runtime.Io.stop; pinned-group teardown order: executor.stop then Io.stop|stoppingAfter=0|cleanup=ok|route=returned
+EXIT[TO1]=0
+===== STEP: RM1 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM1
+Running as unit: run-p1248600-i5440945.scope; invocation ID: 984d013835d64e75af7bc9f97ad1c348
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM1 holds
+EXIT[RM1]=0
+===== STEP: RM2 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM2
+Running as unit: run-p1249699-i5442044.scope; invocation ID: 9379b7d9ef84490b954652efa1f6cac8
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM2 holds
+EXIT[RM2]=0
+===== STEP: RM3 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM3
+Running as unit: run-p1249981-i5442326.scope; invocation ID: 8fafa8f014c347089922aba9a4942287
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM3 holds
+EXIT[RM3]=0
+===== STEP: RM4 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM4
+Running as unit: run-p1250388-i5442733.scope; invocation ID: f0fe924b9bab426c8019b8f20834dd10
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM4 holds
+EXIT[RM4]=0
+===== STEP: RM5 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM5
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM5
+Running as unit: run-p1251798-i5444143.scope; invocation ID: a3d582aae7a542d5ba0aa9eda8f8e456
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM5 holds
+EXIT[RM5]=0
+===== STEP: RM6 =====
+CMD: nix develop -c bash tests/refusal-message-contract.sh RM6
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/refusal-message-contract.sh RM6
+Running as unit: run-p1255882-i5448227.scope; invocation ID: dcb7109bc06c46bd8cec8c5ffe2d5a81
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+refusal-message-contract: RM6 holds
+EXIT[RM6]=0
+===== SUMMARY =====
+EXIT_COUNT=55
+EXIT_NONZERO_COUNT=0
+DONE
+```
+
+## Summary of exits
+
+- No-git `SCOPE`: `EXIT[SCOPE]=0`.
+- Lock/executor hot-path: `PARSER=0`, `LH5=0`, `ALL=0` (`all` includes `LH1`–`LH5`).
+- Public wake: `PWC3=0`, `PWC4=0`; caller loop: `CL4=0`.
+- Lane integration: `LI1=0`, `LI2=0`; caller-multicarrier: `CMS1=0`, `CMS2=0`.
+- Executor: `SC17=0`, `SC18=0`, `SC22=0` (run individually, not a full `SC17`–`SC22` range);
+  stop-drain: `SD42=0`.
+- Auxiliaries: `MULTI_CARRIER=0`, `TIMER_WHEEL_WAKE=0`, `RAW_REGISTRY=0`.
+- Named selectors: pinned-recv `PR-a`–`PR-i` all `0` (9); machine-await `MA1`–`MA17` all `0`
+  (17); pinned-await-owner `PA1`–`PA4` all `0` (4); teardown-order `TO1=0`; refusal-message
+  `RM1`–`RM6` all `0` (6).
+- Count: 1 `SCOPE` + 54 selectors = 55 initial steps, all `EXIT=0`; no clean-tree failure
+  occurred (the appended section adds 27 selectors, for 82 total steps).
+
+## Limits
+
+- The verification snapshot carries no `.git` metadata, so `SCOPE` runs the protected-file
+  hash checks, the `c/netuv.c` `uv_async_send` count-23 check and the removed-driver-hook
+  absence check without the changed-path allowlist check; git-mode `SCOPE` is not claimed
+  green on this snapshot.
+- The clean verification ran from the final head snapshot after its clean 152-job build on the
+  final production/Control bytes (the build began with no `.lake` or `.git` present). The contract
+  files were updated after that build (contract-only D254 direct-lineset pin; production/Control
+  bytes unchanged), and all 55 initial selectors were rerun on the final contract bytes (plus
+  27 appended selectors; see below). Base clean rows
+  are retained from the clean base build (base binary `62c179b0…`); head rows are from the final
+  clean head build (head binary `f7c362e8…`).
+- Wake-elision attribution and the teardown-depth and Io pre-poll guards rest on source review and
+  callgrind measurement, not on these selectors. `LH5` does not detect or claim to observe
+  teardown wake emission; `SC17`, `SC18` and `SC22` were run individually, not a full `SC17`–`SC22`
+  range; exit `0` means the selected scenario's Then and same-run controls held, not that unselected
+  cases were checked.
+- `LeanIn/Test/Control.lean` is test-only, `LeanIn/Exe/Controls.lean` is documentation-only,
+  and the contract prose/allowlist edits do not affect the measured `defuncEcho` binary; the
+  binary hashes above identify the measured executables and the head clean build.
+- Each command ran serially in its own separate memory-capped systemd-run scope on shared
+  host `guanyin`; no cloud worker was used.
+- Raw scratch inputs and logs remain external to the repository; the full observed
+  verification log is reproduced above.
+
+## Additional required selectors on final clean tree
+
+This appended section records the remaining required selectors run after the 55-step receipt
+above on the same final clean head snapshot (`head-src`), without altering the previous 55-check
+log or results; with per-carrier `SC29` added below, the appended section has 27 selectors and
+the receipt totals 82 steps (55 initial + 27 appended), all exit 0. All commands ran serially in
+the final clean head snapshot (`head-src`), each in its own
+separate `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash ...`
+scope (one fresh scope per command; not one shared scope), with a 1800s per-command timeout.
+
+- **Final source and contract hashes (re-checked after this run, unchanged):**
+  - `LeanIn/Runtime/Basic.lean`: `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`
+  - `LeanIn/Runtime/Io.lean`: `288711b623858339d95bf095e70fc42f67216f1f16281c3bafe6e96a800330e2`
+  - `LeanIn/Sched/Executor.lean`: `40bf39c734556a69b8e33f702cb6de475398bb316631b1fa2ea0c88e73bf0968` (byte-identical to base)
+  - `LeanIn/Test/Control.lean`: `f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb` (test-only)
+  - `LeanIn/Exe/Controls.lean`: `b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547` (documentation-only)
+  - `tests/lock-executor-hotpath-contract.md`: `b71bb98a277c959865af829b8bda4b0f1ed225e7a06c0c9a3ca91ccea37f8d01`
+  - `tests/lock-executor-hotpath-contract.sh`: `336286c05b692fd580476594d840efb68aea4685e738bc112c5471f2b9614269`
+  - Final head binary `defuncEcho`: `f7c362e8a882560acdd50e5ee4dd0474fb5cac4e48bd185024bea1c90a92bce3` (unchanged after this run)
+- **Selectors run (27 additional; all exit 0):**
+  - Lane integration: `LI3`, `LI4`, `LI5`.
+  - Executor: `SC2`, `SC31` (run individually, not a range).
+  - Per-carrier loop: `SC28`, `SC29`, `SC31` (run individually; per-carrier `SC29` is included
+    and green with two distinct owner-bound loop rows; the flaky `SC29` timeout belongs to
+    `tests/executor-contract.sh SC29`, a pre-existing last-exchange flake, not this selector).
+  - Stop-drain greens: `SD1`, `SD8`, `SD8T`, `SD9`, `SD12`, `SD13`, `SD14`, `SD15`, `SD17`, `SD18`;
+    known base-identical failures `SD11`, `SD18T`, `SD18TN`, `SD24` were not rerun.
+  - Public wake: `all` (`PARSER` and `PWC1`–`PWC8`, exit 0).
+  - Caller loop: `CL1`, `CL2`.
+  - Worker observation: `WO1`, `WO2`, `WO3`, `WO4`, `WO5`, `WO6`.
+- **Exclusions:** `tests/executor-contract.sh SC29` is not in the final clean receipt: it is a
+  pre-existing last-exchange flake (stress runs: base 7/12 pass, head 5/12 pass; both show the
+  same `conn7` timeout). Known base-identical `SD11`, `SD18T`, `SD18TN`, `SD24` were not rerun.
+  Per-carrier `SC29` (`tests/per-carrier-loop-contract.sh SC29`) is included and green above.
+- **Observed notes:** all 27 selectors exit 0 with no timeouts and no clean-tree failures.
+  Per-carrier `SC29` exited 0 in 4s with two distinct owner-bound loop rows (`worker=0`,
+  `worker=1`; handles 1 and 2; positive poll counts; task tids 1507707 and 1507708).
+  `SC2`'s `lake exe controls --executor-park` replayed 146 Lean targets (linter warnings/info
+  included in the output below); source and contract hashes and the clean head binary hash
+  `f7c362e8…` remained unchanged after the run.
+- **Counts:** 27 additional selector steps, all `EXIT=0`; 55 initial + 27 appended = 82 total
+  receipt steps, with 0 nonzero exits.
+
+```text
+===== STEP: LI3 =====
+CMD: nix develop -c bash tests/lane-integration-contract.sh LI3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lane-integration-contract.sh LI3
+Running as unit: run-p1403365-i5595710.scope; invocation ID: 227550f9389646dbb5f946d28fff1f51
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lane-integration-contract|LI3|ok|extTid=1409278|mainTid=1409277|spscDeliver1=ownerAccepted|drainPhaseClosing=stopped|cancelValue=cancelled-on-ext|done=1
+EXIT[LI3]=0
+WALL[LI3]=6s
+===== STEP: LI4 =====
+CMD: nix develop -c bash tests/lane-integration-contract.sh LI4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lane-integration-contract.sh LI4
+Running as unit: run-p1410477-i5602822.scope; invocation ID: 2e33135374f94ae5a5acc834d704cba4
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lane-integration-contract|controls|listing|variants=2|ok|done=1
+lane-integration-contract|controls|unknown-case|exit=2|ok|done=1
+lane-integration-contract|PK1|ok|capacity=2|cycles=4|maxConcurrentSteps=1|exitSame=yes|done=1
+lane-integration-contract|LI4|case=spsc-ownership|ok|done=1
+lane-integration-contract|LI4|case=spsc-fifo-backpressure|ok|done=1
+lane-integration-contract|LI4|case=spsc-arm-wake|ok|done=1
+lane-integration-contract|LI4|case=spsc-close-cancel|ok|done=1
+lane-integration-contract|LI4|case=adapter-external|section=spsc|ok|mainTid=1418814|extTid=1418815|spscDeliver1=ownerAccepted|spscDeliver2=ownerRefused|done=1
+lane-integration-contract|LI4|ok|cases=5|listing=ok|unknown=ok|pk1=ok|done=1
+EXIT[LI4]=0
+WALL[LI4]=8s
+===== STEP: LI5 =====
+CMD: nix develop -c bash tests/lane-integration-contract.sh LI5
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/lane-integration-contract.sh LI5
+Running as unit: run-p1419906-i5612251.scope; invocation ID: 982b633d923d42c98431512d33e0f0f4
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+lane-integration-contract|controls|listing|variants=2|ok|done=1
+lane-integration-contract|controls|unknown-case|exit=2|ok|done=1
+lane-integration-contract|PK1|ok|capacity=2|cycles=4|maxConcurrentSteps=1|exitSame=yes|done=1
+lane-integration-contract|LI5|case=mpsc-attach-owner|ok|done=1
+lane-integration-contract|LI5|case=mpsc-fifo-backpressure|ok|done=1
+lane-integration-contract|LI5|case=mpsc-producer-park-cancel|ok|cancelParked=1|wakeParked=1|controlCancelParked=1|controlWakeParked=1|destroyParked=1|done=1
+lane-integration-contract|LI5|case=mpsc-control-priority|ok|done=1
+lane-integration-contract|LI5|case=mpsc-seal-finish-drain|ok|done=1
+lane-integration-contract|LI5|case=adapter-pinned|ok|prePreTid=1425851|producerTid=1425848|refusedCount=1|done=1
+lane-integration-contract|LI5|case=adapter-shared-scheduler|mode=scheduler|ok|ownerTid=1426590|worker1Tid=some 1426591|wakeCallsDelta=2|parkDelta=1|unparkDelta=1|pollDelta=0|done=1
+lane-integration-contract|LI5|case=adapter-shared-native-poll|mode=native|ok|ownerTid=1428748|worker1Tid=none|wakeCallsDelta=2|parkDelta=0|unparkDelta=0|pollDelta=1|done=1
+lane-integration-contract|LI5|case=adapter-external|section=mpsc|ok|mainTid=1431995|extTid=1431997|refWakeRefusedCount=1|postStopAttach=refused:stopped|done=1
+lane-integration-contract|LI5|ok|cases=9|listing=ok|unknown=ok|pk1=ok|done=1
+EXIT[LI5]=0
+WALL[LI5]=13s
+===== STEP: SC2 =====
+CMD: nix develop -c bash tests/executor-contract.sh SC2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/executor-contract.sh SC2
+Running as unit: run-p1433436-i5625781.scope; invocation ID: 88c53d99edd043f7b5f8d6f2f2e16264
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC2 control: accepted the staged deliveries [[31,32]]
+SC2 control: accepted the same identities delivered in the other order [[32,31]]
+SC2 control: rejected an empty delivery beside remaining=0 [[]]
+SC2 control: rejected a duplicated delivery with an identity missing beside remaining=0 [[31,31]]
+⚠ [6/146] Replayed LeanIn.Data.Deque
+warning: LeanIn/Data/Deque.lean:131:7: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Data/Deque.lean:184:0: 'LeanIn.Deque.push_toList' depends on axioms: [propext]
+info: LeanIn/Data/Deque.lean:185:0: 'LeanIn.Deque.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:186:0: 'LeanIn.Deque.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Deque.lean:187:0: 'LeanIn.Deque.pop_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Deque.lean:188:0: 'LeanIn.Deque.size_eq_zero_iff' depends on axioms: [propext]
+ℹ [7/146] Replayed LeanIn.Data.Slots
+info: LeanIn/Data/Slots.lean:102:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+ℹ [8/146] Replayed LeanIn.Data.Ring
+info: LeanIn/Data/Ring.lean:317:0: 'LeanIn.slot_ne' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:318:0: 'LeanIn.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:319:0: 'LeanIn.pop_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:320:0: 'LeanIn.push_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:321:0: 'LeanIn.pop_wf' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:499:0: 'LeanIn.OwnerRing.toList_length' depends on axioms: [propext]
+info: LeanIn/Data/Ring.lean:500:0: 'LeanIn.OwnerRing.push_toList' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Data/Ring.lean:501:0: 'LeanIn.OwnerRing.pop_toList' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:502:0: 'LeanIn.OwnerRing.pop_size' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Data/Ring.lean:503:0: 'LeanIn.OwnerRing.keepFirst_toList' depends on axioms: [propext]
+ℹ [9/146] Replayed LeanIn.Model.Pool
+info: LeanIn/Model/Pool.lean:628:0: 'LeanIn.Model.take_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:629:0: 'LeanIn.Model.submit_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:630:0: 'LeanIn.Model.submit_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:631:0: 'LeanIn.Model.toRing_len' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:632:0: 'LeanIn.Model.toRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:633:0: 'LeanIn.Model.spawn_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:634:0: 'LeanIn.Model.spawn_bounded' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:635:0: 'LeanIn.Model.take_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:636:0: 'LeanIn.Model.takeSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:637:0: 'LeanIn.Model.flushSlot_conserves' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:638:0: 'LeanIn.Model.flushSlot_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Pool.lean:639:0: 'LeanIn.Model.take_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:640:0: 'LeanIn.Model.takeFromRing_inFlight' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Pool.lean:641:0: 'LeanIn.Model.spawn_inFlight' depends on axioms: [propext, Quot.sound]
+ℹ [10/146] Replayed LeanIn.Sched.Pool
+info: LeanIn/Sched/Pool.lean:480:0: 'LeanIn.Sched.takeReport_inFlight' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:481:0: 'LeanIn.Sched.tick_inFlight' does not depend on any axioms
+info: LeanIn/Sched/Pool.lean:482:0: 'LeanIn.Sched.takeReport_lifoPolls' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:483:0: 'LeanIn.Sched.takeReport_flushes_when_spent' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Sched/Pool.lean:484:0: 'LeanIn.Sched.takeReport_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+ℹ [12/146] Replayed LeanIn.Model.Inject
+info: LeanIn/Model/Inject.lean:65:0: 'LeanIn.Model.push_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:66:0: 'LeanIn.Model.pop_length' depends on axioms: [propext]
+info: LeanIn/Model/Inject.lean:67:0: 'LeanIn.Model.pop_returns_if_present' does not depend on any axioms
+ℹ [13/146] Replayed LeanIn.Model.Scheduler
+info: LeanIn/Model/Scheduler.lean:237:0: 'LeanIn.Model.reachable_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Scheduler.lean:238:0: 'LeanIn.Model.enqueue_live' depends on axioms: [propext, Quot.sound]
+⚠ [14/146] Replayed LeanIn.Model.Multi
+warning: LeanIn/Model/Multi.lean:491:8: Variable name `x` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+info: LeanIn/Model/Multi.lean:1834:0: 'LeanIn.Model.Multi.reachable_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1835:0: 'LeanIn.Model.Multi.reachable_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1836:0: 'LeanIn.Model.Multi.reachable_bound' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1837:0: 'LeanIn.Model.Multi.reachable_toSched_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1838:0: 'LeanIn.Model.Multi.tick_other_untouched' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1839:0: 'LeanIn.Model.Multi.takeStep_returns_if_present' depends on axioms: [propext]
+info: LeanIn/Model/Multi.lean:1840:0: 'LeanIn.Model.pushSharedWithoutWaking_breaks_live' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1841:0: 'LeanIn.Model.parkHoldingOwnWork_breaks_ZeroParked' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1842:0: 'LeanIn.Model.stealDropping_breaks_consistent' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Multi.lean:1843:0: 'LeanIn.Model.fourthPoll_breaks_bound' depends on axioms: [propext, Quot.sound]
+ℹ [39/146] Replayed LeanIn.Model.Service
+info: LeanIn/Model/Service.lean:837:0: 'LeanIn.Model.accept_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:838:0: 'LeanIn.Model.request_inv' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:839:0: 'LeanIn.Model.respond_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:840:0: 'LeanIn.Model.deadline_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:841:0: 'LeanIn.Model.complete_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:842:0: 'LeanIn.Model.close_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:843:0: 'LeanIn.Model.reachable_invariants' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:844:0: 'LeanIn.Model.reachable_noDrop' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:845:0: 'LeanIn.Model.reachable_bounded' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:846:0: 'LeanIn.Model.reachable_requests' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:847:0: 'LeanIn.Model.reachable_pendingWithinLive' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: LeanIn/Model/Service.lean:848:0: 'LeanIn.Model.abandon_breaks_noDrop' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Model/Service.lean:849:0: 'LeanIn.Model.acceptBeyondBound_breaks_bounded' does not depend on any axioms
+info: LeanIn/Model/Service.lean:850:0: 'LeanIn.Model.closeDropping_breaks_requests' depends on axioms: [propext, Quot.sound]
+ℹ [53/146] Replayed LeanIn.Theory.Bridge
+info: LeanIn/Theory/Bridge.lean:471:0: 'LeanIn.notifyOne_no_waiters' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:472:0: 'LeanIn.reacquisition_while_others_wait' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:473:0: 'LeanIn.wait_cycle_reachable' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:474:0: 'LeanIn.afterWait_releases' depends on axioms: [propext]
+info: LeanIn/Theory/Bridge.lean:475:0: 'LeanIn.reacquisition_is_anyone' depends on axioms: [propext, Quot.sound]
+info: LeanIn/Theory/Bridge.lean:477:0: 'LeanIn.lock_wait_unlock_postcondition' depends on axioms: [lock_spec, unlock_spec, wait_spec]
+info: LeanIn/Theory/Bridge.lean:478:0: 'LeanIn.readings_monotone_across_a_call' depends on axioms: [clock_spec, lock_spec]
+info: LeanIn/Theory/Bridge.lean:479:0: 'LeanIn.distinct_mutexes_are_distinct_locks' does not depend on any axioms
+info: LeanIn/Theory/Bridge.lean:480:0: 'LeanIn.notifyOne_no_additions' depends on axioms: [propext, notifyOne_spec]
+info: LeanIn/Theory/Bridge.lean:481:0: 'LeanIn.notifyAll_no_additions' depends on axioms: [notifyAll_spec]
+⚠ [55/146] Replayed LeanIn.Test.Machines
+warning: LeanIn/Test/Machines.lean:65:8: Variable name `r1` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r1
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:73:8: Variable name `r0` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _r0
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:92:8: Variable name `w` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _w
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Machines.lean:93:8: Variable name `got` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _got
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+⚠ [60/146] Replayed LeanIn.Test.Control
+warning: LeanIn/Test/Control.lean:12695:8: Variable name `e` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _e
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:12976:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13184:5: Variable name `push` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _push
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13437:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13524:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+warning: LeanIn/Test/Control.lean:13561:12: Variable name `activeTask` is not explicitly referenced.
+
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _activeTask
+
+Note: This linter can be disabled with `set_option linter.unusedVariables false`
+ℹ [61/146] Replayed LeanIn.Test.Send
+info: LeanIn/Test/Send.lean:24:0: default.sendable : Sendable Task.Item
+info: LeanIn/Test/Send.lean:28:16: Unknown constant `LeanIn.Sendable.mk`
+ℹ [62/146] Replayed LeanIn.Test.ExecutorNarrowing
+info: LeanIn/Test/ExecutorNarrowing.lean:30:0: fun e => e.workerCount : Sched.Executor Nat 256 → Nat
+info: LeanIn/Test/ExecutorNarrowing.lean:31:0: fun e => e.isStopping : Sched.Executor Nat 256 → IO Bool
+info: LeanIn/Test/ExecutorNarrowing.lean:34:61: Unknown constant `_private.LeanIn.Sched.Executor.0.LeanIn.Sched.Executor.workers`
+info: LeanIn/Test/ExecutorNarrowing.lean:34:0: fun e => sorry : (e : Sched.Executor Nat 256) → ?m.4 e
+info: LeanIn/Test/ExecutorNarrowing.lean:37:15: Unknown constant `LeanIn.Sched.Executor.mk`
+info: LeanIn/Test/ExecutorNarrowing.lean:41:4: Invalid `⟨...⟩` notation: Constructor for `LeanIn.Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:40:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+info: LeanIn/Test/ExecutorNarrowing.lean:44:17: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:59: invalid {...} notation, constructor for `Sched.Executor` is marked as private
+info: LeanIn/Test/ExecutorNarrowing.lean:48:0: fun e => ?m.4 : (e : Sched.Executor Nat 256) → ?m.5 e
+SC2 ok: before=1 after=1 observed=pre-notify=emitted-before-park,pre-notify=completed,parked-first=parked,producer=emitted-after-park,parked-first=completed,drain=0 queued=[31,32] delivered=[31,32] remaining=0
+EXIT[SC2]=0
+WALL[SC2]=3s
+===== STEP: SC31 =====
+CMD: nix develop -c bash tests/executor-contract.sh SC31
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/executor-contract.sh SC31
+Running as unit: run-p1435524-i5627869.scope; invocation ID: b3ff05ac100d4140979e4a3186103e4b
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC31 ok: deadline-wins read none at wonAt=5000000 with the loser's sleep entry still pending (pendingAfter=1) and the body through the grace to now=35000000; body-wins read some:PAYLOAD at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep-wins read some:unit at wonAt=2000000 with the timer retired before its due (pendingAfter=0); sleep deadline-wins read none at wonAt=5000000 with the sleep entry still pending (pendingAfter=1) through the grace to now=35000000; spawn-await and join deadline-wins each read none at wonAt=5000000 with the loser's suspension alive (pendingAfter=1) through the grace to now=35000000; channel deadline-wins read none at wonAt=5000000 with pendingAfter=0, the loser waiter's consumption of the later send witnessed by the empty queue probe after the settle sleep; childDone markers one per completing child (clauses one, two, five, six)
+EXIT[SC31]=0
+WALL[SC31]=7s
+===== STEP: PCS28 =====
+CMD: nix develop -c bash tests/per-carrier-loop-contract.sh SC28
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/per-carrier-loop-contract.sh SC28
+Running as unit: run-p1437523-i5629868.scope; invocation ID: c41550e4d2f143e38878261889919a55
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC28 control: rejected an owner mismatch, one shared handle, a zero poll count, an unresolved result, and a mislabelled worker
+carrierLoop|taskWorker=0|worker=0|registerTid=1438595|owner=some:1438595|handle=1|polls=4|signal=ok:15
+carrierLoop|taskWorker=1|worker=1|registerTid=1438596|owner=some:1438596|handle=2|polls=4|signal=ok:15
+SC28 Then: for each carrier, the signal task's registration thread is that carrier row's owner, the two carriers' native loop handles are distinct, both poll counts are positive, and both awaited results are the typed successful SIGTERM result (ok:15)
+EXIT[PCS28]=0
+WALL[PCS28]=5s
+===== STEP: PCS31 =====
+CMD: nix develop -c bash tests/per-carrier-loop-contract.sh SC31
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/per-carrier-loop-contract.sh SC31
+Running as unit: run-p1438683-i5631028.scope; invocation ID: e9140b3f09a547f69e01ffdd65188920
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC31 control: rejected a firing thread that is not the row owner, a row whose worker is not its timer worker, a wrong deadline, a zero fire count, a repeated fire count, and a single row
+carrierTimer|fireWorker=0|worker=0|fireCount=1|fireTid=1439443|owner=some:1439443|fireInstant=1000000
+carrierTimer|fireWorker=1|worker=1|fireCount=1|fireTid=1439444|owner=some:1439444|fireInstant=2000000
+SC31 Then: each of the two one-shot harness timers fired exactly once, on the thread the carrier capability reports as the owner of the returned observation row for the worker it was armed on, and their virtual readings are the successive deadlines 1000000 and 2000000 ns
+EXIT[PCS31]=0
+WALL[PCS31]=5s
+===== STEP: SD1 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD1
+Running as unit: run-p1439523-i5631868.scope; invocation ID: 8535c3580c1543fd9b5256b1a1b9dcfe
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD1 Then holds — laneAfterPost=0|deliveredAfterPost=11|stopping=1
+EXIT[SD1]=0
+WALL[SD1]=4s
+===== STEP: SD8 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD8
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD8
+Running as unit: run-p1440068-i5632413.scope; invocation ID: f8b204b6a24a4f4c9bc9ce383afb6bd2
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD8 Then holds — injectAfterPost=0|deliveredAfterPost=11
+EXIT[SD8]=0
+WALL[SD8]=4s
+===== STEP: SD8T =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD8T
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD8T
+Running as unit: run-p1440530-i5632875.scope; invocation ID: bb334b7bf6e94114a83a31304556b776
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD8T Then holds — postAdmission=refused|injectAfterPost=0|deliveredAfterPost=11
+EXIT[SD8T]=0
+WALL[SD8T]=3s
+===== STEP: SD9 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD9
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD9
+Running as unit: run-p1440905-i5633250.scope; invocation ID: 543bd62bb31c48789ae93b1152237956
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD9 holds (preservation control: the drain-owned sink is independent of the admission decisions) — injectAfterPost=1|deliveredAfterPost=11
+EXIT[SD9]=0
+WALL[SD9]=4s
+===== STEP: SD12 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD12
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD12
+Running as unit: run-p1441144-i5633489.scope; invocation ID: 1b11adca38ed438f9e30cf029245f7cc
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD12 Then holds — timerWins=value|stopWins=closed|lateAdds=1|laneResidue=0
+EXIT[SD12]=0
+WALL[SD12]=4s
+===== STEP: SD13 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD13
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD13
+Running as unit: run-p1441460-i5633805.scope; invocation ID: ada2f8be3bdd44e08217f169af83ec4b
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD13 Then holds — postRegister=none|postCommit=refused|laneAfterPostCommit=1
+EXIT[SD13]=0
+WALL[SD13]=4s
+===== STEP: SD14 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD14
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD14
+Running as unit: run-p1441794-i5634139.scope; invocation ID: d42ce2d787b34edd8ba65ee689e0c383
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD14 Then holds — lane0=1|lane1=1|pairs=11@0,22@1
+EXIT[SD14]=0
+WALL[SD14]=3s
+===== STEP: SD15 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD15
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD15
+Running as unit: run-p1442116-i5634461.scope; invocation ID: e817a58e095a45d89188c999da41f127
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD15 Then holds — outcome=error|outcomeKind=closed|settles=1|contWorker=0|laneResidue=0
+EXIT[SD15]=0
+WALL[SD15]=4s
+===== STEP: SD17 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD17
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD17
+Running as unit: run-p1442425-i5634770.scope; invocation ID: f9f8527d80774c038fac17764043c583
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD17 Then holds — outcome=error|outcomeKind=closed|settles=1|contWorker=0|laneResidue=0
+EXIT[SD17]=0
+WALL[SD17]=4s
+===== STEP: SD18 =====
+CMD: nix develop -c bash tests/stop-drain-contract.sh SD18
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/stop-drain-contract.sh SD18
+Running as unit: run-p1442673-i5635018.scope; invocation ID: ce29566ce4b84e3789d78479f1c7190d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SD18 Then holds — wrongOwnerCommit=refused|ownerCommit=accepted|repeatCommit=refused|laneAfterStop=2|pairs=33@0,22@0|postStopRegister=none|postStopCommit=refused
+EXIT[SD18]=0
+WALL[SD18]=4s
+===== STEP: PWC_ALL =====
+CMD: nix develop -c bash tests/public-wake-contract.sh all
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/public-wake-contract.sh all
+Running as unit: run-p1442944-i5635289.scope; invocation ID: 744f113729a64e3eb29777df9e1a187f
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+public-wake-contract: PARSER ok: accepted 8 canonical records; rejected 9 near-misses; JS1 detector accepted and mutated copy rejected
+PWC1: Then holds — record:publicwake|case=PWC1|trySent=sent|tryFull=full|tryEmpty=empty|bufferedValue=7|closedSend=closed|closedTrySend=closed|closedRecv=closed|closedTryRecv=closed|drainCount=2|drainValues=5,6|drainThenRecv=closed|capacityZero=error|capacityZeroNamesCapacity=1
+PWC2: Then holds — record:publicwake|case=PWC2|channelSettled=cancelled|channelValueAfterCancel=7|senderSettled=cancelled|senderValueAfterCancel=7|senderAfterRecv=empty|semSettled=cancelled|semPermitRetained=1|mutexSettled=cancelled|mutexPermitRetained=1|finalizerChannelRecv=1|finalizerChannelSend=1|finalizerSem=1|finalizerMutex=1|finalizerTotal=4|handleOutcome=cancelled
+PWC3: Then holds — record:publicwake|case=PWC3|ownerCommit=accepted|ownerTook=1|ownerWakeDelta=0|foreignFallbackCommit=accepted|foreignTook=1|foreignWakeDelta=1|cancelRetiredCommit=refused|stopPlaced=2|stopWakeDelta=1|unregisteredRegisterAfterStop=none|oldCommitAfterStop=refused|admittedAfterStopRegister=some|admittedAfterStopCommit=accepted|admittedAfterStopTook=1|unadmittedAfterStopRegister=none|unadmittedAfterStopCommit=refused|sameCapability=1|wrongWorker=0
+PWC4: Then holds — record:publicwake|case=PWC4|sharedParkReturned=1|sharedItem=11|localParkReturned=1|localItem=33|pinnedParkReturned=1|pinnedItem=22|pinnedBroadcastDelta=1|waitForWorkWoken=1
+PWC5: Then holds — record:publicwake|case=PWC5|closeFirst=ok|closeSecond=ok|sendAfterClose=closed|trySendAfterClose=closed|bufferedFirst=7|thenClosed=closed|drainedCount=2|drainedSet=5,6|drainThenRecv=closed|parkedSender=closed|senderBufferedValue=1|parkedReceiver=closed
+PWC6: Then holds — record:publicwake|case=PWC6|stopping=1|preStopAccepted=accepted|unadmittedAfterStop=refused|admittedAfterStop=accepted|pinnedAfterStop=refused|takenCount=2|takenSet=10,20|drainEmpty=1|stopSecond=ok|closedSharedRecognizer=1
+PWC7: Then holds — record:publicwake|case=PWC7|cycles=4|semParkedCancel=4|semGrant=4|mutexParkedCancel=4|mutexGrant=4|channelParkedCancel=4|channelGrant=4|finalizers=12|errors=0
+PWC8: Then holds — record:publicwake|case=PWC8|sharedKind=shared|sharedWorker=0|sharedOwnerMatch=1|sharedWrongOwner=0|firstAttach=attached|secondAttach=alreadyAttached|closedBefore=0|closedAfter=1|pushAfterClose=refused|reattach=attached|staleClosePreservesLive=1|stoppedAttach=stopped|invalidWorker=error
+EXIT[PWC_ALL]=0
+WALL[PWC_ALL]=6s
+===== STEP: CL1 =====
+CMD: nix develop -c bash tests/caller-loop-serve-contract.sh CL1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/caller-loop-serve-contract.sh CL1
+Running as unit: run-p1443335-i5635680.scope; invocation ID: e82b642067d84ca69cfb5ece8e9c6a05
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+CL1 control: the caller-loop client exchange ran on thread 1443506, the loop owner
+CL1|ok|loopOwnerTid=1443506|handlerTid=1443506|clientOperationTid=1443506|response=cl1-scripted-response|announceError=userError:cl1-announce-refused|reboundAddress=127.0.0.1:37471
+EXIT[CL1]=0
+WALL[CL1]=4s
+===== STEP: CL2 =====
+CMD: nix develop -c bash tests/caller-loop-serve-contract.sh CL2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/caller-loop-serve-contract.sh CL2
+Running as unit: run-p1443629-i5635974.scope; invocation ID: 70135a1d126e40a79827deff702da141
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+CL2 stages: poolSubmitted and pushed markers were observed before the reply bound
+CL2|ok|loopOwnerTid=1443798|handlerTid=1443798|parkedSeen=1|jobResult=child(cl2-downstream-request)|reply=cl2-marker:child(cl2-downstream-request)cl2-downstream-request
+EXIT[CL2]=0
+WALL[CL2]=5s
+===== STEP: WO1 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO1
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO1
+Running as unit: run-p1443925-i5636270.scope; invocation ID: 6616f2c2fc74429bb951728b5a831138
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO1|arm0Tid=1446802|arm1Tid=1446803
+EXIT[WO1]=0
+WALL[WO1]=4s
+===== STEP: WO2 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO2
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO2
+Running as unit: run-p1448069-i5640414.scope; invocation ID: 5cdeec6956d7404c91b05ad3f78104af
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO2|unboundLane=none|metadataWorker=some 5|liveLane=some 0
+EXIT[WO2]=0
+WALL[WO2]=6s
+===== STEP: WO3 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO3
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO3
+Running as unit: run-p1452372-i5644717.scope; invocation ID: b1301f8812d84692985531a8ca41069b
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO3|preTid=1452567|postTid=1452568|preWorker=0|postWorker=1
+EXIT[WO3]=0
+WALL[WO3]=5s
+===== STEP: WO4 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO4
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO4
+Running as unit: run-p1453353-i5645698.scope; invocation ID: 0da49738837d408eb60112ee539b7672
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO4|monoTid=1453705|compiledTid=1453705|peerAddr=127.0.0.1:57856
+EXIT[WO4]=0
+WALL[WO4]=5s
+===== STEP: WO5 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO5
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO5
+Running as unit: run-p1454824-i5647169.scope; invocation ID: d266f2ae115340db90da9b0c949ee8e2
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO5|compiledLane=none|liveLane=some|liveWorker=0
+EXIT[WO5]=0
+WALL[WO5]=6s
+===== STEP: WO6 =====
+CMD: nix develop -c bash tests/worker-observation-contract.sh WO6
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/worker-observation-contract.sh WO6
+Running as unit: run-p1456813-i5649158.scope; invocation ID: b24ff7370d08462c8d9288620a286e2d
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+worker-observation-contract|WO6|docs=held
+EXIT[WO6]=0
+WALL[WO6]=9s
+===== STEP: SC29 =====
+CMD: nix develop -c bash tests/per-carrier-loop-contract.sh SC29
+SCOPE: systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- nix develop -c bash tests/per-carrier-loop-contract.sh SC29
+Running as unit: run-p1507211-i5699556.scope; invocation ID: a2c0abfe8f9b4955b062d2ddc8889491
+leanin: Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+SC29 control: rejected an owner mismatch, an extra field, one shared handle, a zero poll count, a worker with no readiness task, a repeated worker, an extra observation row, and a single row
+carrierRun|worker=0|taskTid=1507707|owner=some:1507707|handle=1|polls=1
+carrierRun|worker=1|taskTid=1507708|owner=some:1507708|handle=2|polls=1
+SC29 Then: the observation list has exactly one row for each of workers 0 and 1; each row's owner is the thread id the readiness task queued on that row's worker recorded, its poll count is positive, and the two rows' native handles differ
+EXIT[SC29]=0
+WALL[SC29]=4s
+DONE
+```

@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Task.Send
 public import LeanIn.Runtime.Io
+import LeanIn.Runtime.AtomicUInt64
 import LeanIn.Runtime.Driver
 import LeanIn.Sched.LaneProvenance
 
@@ -55,6 +56,16 @@ arriving from another thread may only *enqueue*.
 
 namespace LeanIn.Runtime
 
+/-- Threads currently inside `launchCarrier`'s teardown binding and `shutdownAndFree`. Carried in an `Option`
+cell because `AtomicUInt64` has no `Inhabited` instance for an `initialize`-bound constant. -/
+private initialize carrierTeardownDepthCell : IO.Ref (Option LeanIn.Runtime.AtomicUInt64) ← do
+  let cell ← LeanIn.Runtime.AtomicUInt64.new 0
+  IO.mkRef (some cell)
+
+/-- The teardown-depth cell, or `none` if module initialization did not fill it. -/
+private def carrierTeardownDepth? : BaseIO (Option LeanIn.Runtime.AtomicUInt64) :=
+  carrierTeardownDepthCell.get
+
 /-- The runtime's executor: it holds task steps. -/
 abbrev Executor (cap : Nat) := Sched.Executor Task.Item cap
 
@@ -90,13 +101,29 @@ def sharedPush (e : Executor cap) : Task.Item → BaseIO Unit :=
     -- consumed value into a success claim.
     match ← Sched.Executor.tryPushInjectRaw e (Task.Item.sendable it).val with
     | .accepted =>
-        -- A delivery from a thread that owns no queue — a stock-task completion, a `Handle.spawn`, an
-        -- off-carrier resolution — must also end the I/O loop's park, because a single-carrier driver parks on
-        -- the loop, not on the executor's condvar, and only this wake reaches it there. The shim fires it only
-        -- when the loop is genuinely parked, so a busy driver's own pushes are not woken spuriously. A carrier
+        -- A delivery from a thread outside this executor's lanes — a stock-task completion, a `Handle.spawn`,
+        -- an off-carrier resolution, the default pump — must also end the I/O loop's park, because a
+        -- single-carrier driver parks on the loop, not on the executor's condvar, and only this wake reaches it
+        -- there. The shim sends the wake whenever the loop and its wake handle are live, not only when the
+        -- loop is parked (`c.netuv.c:6158-6171`), so a busy driver's own pushes may also be woken. A carrier
         -- may instead be parked in its own loop's bounded poll, which the executor's notification does not
-        -- reach, so every carrier loop is woken too.
-        wakeOwnerLoops
+        -- reach, so every carrier loop is woken too. A delivery from a thread
+        -- bound to a lane of this executor needs neither while that lane is still driven: `carrierShift`'s
+        -- `LaneProvenance.withLane` wraps the whole driver loop, which continues taking and checks the shared
+        -- list before it can park or enter its native poll, reaching the accepted item eventually even though
+        -- `takeFor` serves its pinned and ordinary queues before the shared list. After the shift ends,
+        -- however, `launchCarrier` rebinds the same lane around `lp.shutdownAndFree`; no next take on that
+        -- lane is guaranteed, and teardown invokes outstanding raw callbacks whose non-pinned route can come
+        -- back here. Any active teardown therefore forces the all-loop wake, while only an on-lane push
+        -- outside teardown may skip it.
+        let onLane ← match ← LeanIn.Sched.LaneProvenance.currentLane? with
+          | some (inst, _) => pure (inst == Sched.Executor.ownerInstanceId e)
+          | none => pure false
+        let teardownDepth ← match ← carrierTeardownDepth? with
+          | some depth => LeanIn.Runtime.AtomicUInt64.loadAcquire depth
+          | none => pure (1 : UInt64)
+        unless onLane && teardownDepth == 0 do
+          wakeOwnerLoops
     | .refused =>
         -- Consumed, not discarded through a Unit producer: the item was refused, so it is not on the shared
         -- list and the wakes have nothing to release.
@@ -514,8 +541,15 @@ private def launchCarrier (e : Executor cap) (worker : Nat) (onStart onExit : Na
         finally
           onExit worker
       finally
-        LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
-          lp.shutdownAndFree) _root_.Task.Priority.dedicated
+        let some depth ← carrierTeardownDepth?
+          | throw (IO.userError "Runtime.launchCarrier: the carrier teardown-depth cell was not initialised")
+        let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth 1
+        try
+          LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId ((e.workerId worker).index)
+            lp.shutdownAndFree
+        finally
+          let _ ← LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed depth (UInt64.ofNat 18446744073709551615)
+          pure ()) _root_.Task.Priority.dedicated
 
 /-- Install `lp`'s owner wake for `worker` of `e`: one no-op item pushed through the executor's foreign pinned
 lane. The push marks that lane ready and broadcasts to a carrier parked on the executor's condition variable,
