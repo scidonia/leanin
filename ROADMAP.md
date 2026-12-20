@@ -1,6 +1,6 @@
 # Roadmap: 0.28.0 next release
 
-Initial scope is the next unblocked native-verification/conformance slice (#266) while the v0.27.x patch lane carries downstream-native-loader and multi-worker scaling work (#279/#280). Scope will grow as work is accepted.
+Initial scope is the next unblocked native-verification/conformance slices: sync_core semaphore/mutex/waiter (#266), lane-handoff SPSC (#268), pinned-cell owner/foreign queue (#270), Lean runtime ABI/GC boundary (#271) and event-loop/libuv capability seam (#272). Each item owns a new model module, focused contract/test files and a standalone design page; the conductor owns shared RuntimeContract imports, README/AGENTS indexes and pinned document/test hashes. The v0.27.x patch lane develops downstream-native-loader and multi-worker scaling work (#279/#280).
 
 ```json
 {
@@ -17,7 +17,7 @@ Initial scope is the next unblocked native-verification/conformance slice (#266)
     {
       "id": "S266",
       "title": "sync_core semaphore, mutex and waiter: concrete refinement and C trace conformance (#266)",
-      "outcome": "The P264/C265 concrete-model and test-only C trace-conformance route extends from the channel slice to the sync_core semaphore, mutex and waiter state/transition families under explicit single-mutex/platform assumptions, with kernel-checked refinement/mutation proofs and bounded differential C traces; limits remain explicit and no C-source or weak-memory claim is made.",
+      "outcome": "Extend the P264/C265 concrete model and test-only C trace-conformance route to sync_core semaphore, mutex and waiter under explicit single-mutex/platform assumptions, with kernel-checked refinement/mutation proofs and bounded differential C traces; limits remain explicit and no C-source or weak-memory claim is made.",
       "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Model/RuntimeContract.lean",
@@ -51,6 +51,103 @@ Initial scope is the next unblocked native-verification/conformance slice (#266)
         "lake build, LL1-LL6, CCT/contract checks, axiom audit with allowed axioms only and no sorry; docs/evidence state concrete-model and empirical limits"
       ],
       "commit": "model: extend sync_core concrete refinement and trace conformance to semaphore, mutex and waiter"
+    },
+    {
+      "id": "L268",
+      "title": "Lane-handoff SPSC arm/doorbell core: concrete refinement and C conformance (#268)",
+      "outcome": "Define a pure-Lean concrete state/transition model for the lane-handoff SPSC arm/doorbell core under explicit single-thread/ordered-atomic assumptions, prove concrete obligations/mutations, and provide test-only C trace conformance over the real exports; no C-source, weak-memory or linearizability claim is added.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/LaneHandoffSpsc.lean",
+        "c/lane_handoff_spsc.c",
+        "c/lane_handoff_common.c",
+        "tests/spsc-core-refinement-contract.md",
+        "tests/spsc-core-refinement-contract.sh",
+        "tests/spsc-core-refinement-driver.c",
+        "docs/design/17-spsc-refinement.md"
+      ],
+      "overlap": "advisory",
+      "order": 2,
+      "overlapNote": "Unique model/test/design paths; conductor owns shared imports, README/AGENTS and pinned doc/test hashes.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "pure-Lean concrete model with kernel-checked refinement/mutation controls for SPSC arm/doorbell and ownership transitions",
+        "bounded test-only C trace conformance over real lane_handoff_spsc exports with explicit ordered-atomic assumptions and limits",
+        "lake build, LL1-LL6/contract controls, axiom audit with allowed axioms only and no sorry; standalone design page records assumptions/limits and conductor-owned index updates are reported"
+      ],
+      "commit": "model: add lane-handoff SPSC concrete refinement and C conformance"
+    },
+    {
+      "id": "P270",
+      "title": "Pinned-cell owner and foreign queue core: concrete refinement and C conformance (#270)",
+      "outcome": "Define a pure-Lean concrete state/transition model for the pinned-cell owner/foreign queue handoff and ownership rules under explicit platform assumptions, with mutation/refinement proofs and bounded test-only C trace conformance over pinned_cell exports; no C-source or weak-memory claim is added.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/PinnedCellCore.lean",
+        "c/pinned_cell.c",
+        "tests/pinned-cell-core-refinement-contract.md",
+        "tests/pinned-cell-core-refinement-contract.sh",
+        "tests/pinned-cell-core-refinement-driver.c",
+        "docs/design/18-pinned-cell-refinement.md"
+      ],
+      "overlap": "advisory",
+      "order": 3,
+      "overlapNote": "Unique model/test/design paths; conductor owns shared imports/docs/pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "pure-Lean concrete owner/foreign queue state model and kernel-checked refinement/mutation controls",
+        "bounded differential C trace conformance over real pinned_cell exports with explicit assumptions/limits",
+        "lake build, LL/contract controls, axiom audit with allowed axioms only and no sorry; standalone design page records scope/limits and conductor-owned index updates are reported"
+      ],
+      "commit": "model: add pinned-cell concrete refinement and C conformance"
+    },
+    {
+      "id": "A271",
+      "title": "Lean runtime ABI, GC/refcount, mark-MT and external-class boundary (#271)",
+      "outcome": "Formalize a bounded concrete/contract model for the Lean runtime ABI, GC/refcount, mark-MT and external-class boundary and validate it with focused controls/assumption register, without claiming native/C or FFI implementation proof.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/RuntimeBoundary.lean",
+        "tests/runtime-boundary-contract.md",
+        "tests/runtime-boundary-contract.sh",
+        "docs/design/19-runtime-boundary.md"
+      ],
+      "overlap": "advisory",
+      "order": 4,
+      "overlapNote": "Unique model/test/design paths; conductor owns shared imports/docs/pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "bounded Lean model/contract for ownership/refcount/mark-MT/external-class boundary and named assumptions",
+        "focused positive/negative controls including mutation controls and explicit unverified-native/FFI limits",
+        "lake build, LL/contract controls, axiom audit with allowed axioms only and no sorry; standalone design page records assumptions/scope and conductor-owned index updates are reported"
+      ],
+      "commit": "model: formalize Lean runtime ABI and GC boundary assumptions"
+    },
+    {
+      "id": "V272",
+      "title": "Event-loop/libuv capability seam: mechanized assumptions and conformance (#272)",
+      "outcome": "Mechanize the event-loop/libuv capability seam as a Lean spec/contract with explicit named platform assumptions and focused conformance controls, or a bounded decision note if an own-backend replacement is required; no libuv/OS proof claim.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Model/EventLoopSeam.lean",
+        "tests/event-loop-seam-contract.md",
+        "tests/event-loop-seam-contract.sh",
+        "docs/design/20-event-loop-seam.md"
+      ],
+      "overlap": "advisory",
+      "order": 5,
+      "overlapNote": "Unique model/test/design paths; conductor owns shared imports/docs/pins.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "Lean capability-seam spec/model and named assumption register for loop/timer/IO callback/wake behavior",
+        "focused conformance controls and a bounded own-backend/replace decision with explicit limits",
+        "lake build, LL/contract controls, axiom audit with allowed axioms only and no sorry; standalone design page records scope/limits and conductor-owned index updates are reported"
+      ],
+      "commit": "model: mechanize event-loop capability seam assumptions"
     }
   ]
 }
