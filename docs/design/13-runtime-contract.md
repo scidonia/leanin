@@ -1919,6 +1919,25 @@ refinement, Lean/native ABI or compiler/FFI correspondence, no weak-memory or li
 and no discharge of the eight obligations, whose `obligationDischarged` markers remain false; all
 eight obligations remain undischarged.
 
+**Concrete pinned-cell model (issue #270).** The pure Lean concrete model in
+[`LeanIn/Model/PinnedCellCore.lean`](../../LeanIn/Model/PinnedCellCore.lean) covers the private
+pinned cell's owner-only FIFO, foreign inbound FIFO guarded by the submission mutex, owner-only
+foreign backlog, readiness word, counters, admission/tombstone flags and ghost ownership ledgers
+(`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`), with kernel-checked invariant
+preservation, view refinement, ownership and lifecycle theorems, three reachable witnesses and
+seven mutation controls under an explicit single-threaded serialized operation premise. The
+standalone design page is [18 — Pinned-cell concrete refinement](18-pinned-cell-refinement.md), and
+the issue #270 test-only C trace driver and temporary Lean differential harness in
+[`tests/pinned-cell-core-refinement-contract.md`](../../tests/pinned-cell-core-refinement-contract.md)
+(PCC1–PCC7 plus the `new surface` base observation) supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted, exhaustive and seeded schedules under
+single-threaded serialized `uv_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no
+other-platform/ABI claim), with a `-DPINNED_CELL_TEST` probe-only build and counted external
+payloads. That evidence is not a C-source proof, not a refinement, not a weak-memory proof, not a
+linearizability or progress/fairness proof, not a concurrent-schedule proof and not a Lean/native
+ABI or compiler/FFI proof; it discharges none of the eight obligations, whose
+`obligationDischarged` markers remain false, and all eight obligations remain undischarged.
+
 **Formal-impact coverage map (issue #274).** The checked formal-impact coverage map in
 [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) links the
 native-seam/runtime subsystems and operations in scope — raw registry/withdraw, wake/waiter,

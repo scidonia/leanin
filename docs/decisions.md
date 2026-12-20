@@ -760,6 +760,26 @@ list nodes while unlinked nodes remain under cancel/node-destroy/finalizer lifec
 stopping/per-entry strict cleanup stays outside native `ChanCore`, and all eight obligations remain
 undischarged (`obligationDischarged` remains false).
 
+**Concrete pinned-cell model (issue #270).** The D38 model now also contains a pure-Lean concrete
+sequential model for the private pinned cell's owner/foreign queues in
+`LeanIn/Model/PinnedCellCore.lean` (`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`),
+covering the owner-only FIFO, inbound foreign FIFO guarded by the submission mutex, owner-only
+foreign backlog, readiness word, depth/taken/prefer counters, closed/destroyed flags and ghost
+ownership ledgers. Its kernel-checked results include `init_inv`, `step_preserves_inv`,
+`trace_preserves_inv`, `step_apply`, `step_refines_spec`, the ownership and lifecycle theorems,
+three reachable witnesses and seven mutation controls; the model assumes single-threaded serialized
+operation as an explicit premise, not an axiom. The standalone design page is
+[18 — Pinned-cell concrete refinement](design/18-pinned-cell-refinement.md), and the issue #270
+test-only C trace driver and temporary Lean differential harness in
+`tests/pinned-cell-core-refinement-contract.md` supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted, exhaustive and seeded schedules under single-threaded
+serialized `uv_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI
+claim; `-DPINNED_CELL_TEST` probe-only build). That evidence is not a C-source proof, not a
+refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof, not a Lean/native ABI or compiler/FFI proof and not a proof of
+`c/pinned_cell.c`. The D38 assumption and obligation registers are unchanged, and all eight
+obligations remain undischarged (`obligationDischarged` remains false).
+
 ______________________________________________________________________
 
 ### D39 — Compiled machines gain a narrowed direct fast path: ready channel/mutex/semaphore, ready-first select cell scan, and immediate single-use spawn+join collapse.

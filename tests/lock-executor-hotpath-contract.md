@@ -605,7 +605,7 @@ working tree/index and untracked nonignored files.
   `LeanIn/Async.lean` `8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7`;
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
-  `c/pinned_cell.c` `3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f`;
+  `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
   `c/sync_core.c` `9554fd11dcbd4822415ca3079977486c532d3911db5b858c8507af2573de8025`.
 * **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `23`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
@@ -617,9 +617,10 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 76 paths (the original 11 L256 paths, the exact 16 additional paths from merged
-  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, and forty-five baseline branch
-  paths already changed at base `eece636`): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
+  exactly these 96 paths (the original 11 L256 paths, the exact 16 additional paths from merged
+  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, forty-five baseline branch
+  paths already changed at base `eece636`, and twenty additional merged post-0.27.0 paths for the sync-core,
+  runtime-boundary and pinned-cell slices): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
   `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
   `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
   `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
@@ -652,7 +653,16 @@ working tree/index and untracked nonignored files.
   `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
   `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
   `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
-  `tests/pinned-caller-owned-serve-contract.sh`, plus the E276 shared-push wake code/evidence paths
+  `tests/pinned-caller-owned-serve-contract.sh`, `AGENTS.md`, `c/sync_core.c`,
+  `docs/design/03-synchronization.md`, `docs/design/09-proofs.md`,
+  `docs/design/16-machine-entry-spike.md`, `docs/introduction.md`, `docs/releases/0.27.0.md`,
+  `tests/sync-core-channel-trace-contract.md`, `tests/sync-core-channel-trace-contract.sh`,
+  `tests/sync-core-channel-trace-driver.c`, `LeanIn/Model/PinnedCellCore.lean`,
+  `LeanIn/Model/RuntimeBoundary.lean`, `c/pinned_cell.c`,
+  `docs/design/18-pinned-cell-refinement.md`, `docs/design/19-runtime-boundary.md`,
+  `tests/pinned-cell-core-refinement-contract.md`, `tests/pinned-cell-core-refinement-contract.sh`,
+  `tests/pinned-cell-core-refinement-driver.c`, `tests/runtime-boundary-contract.md`,
+  `tests/runtime-boundary-contract.sh`, plus the E276 shared-push wake code/evidence paths
   (`LeanIn/Runtime/Basic.lean` and the fourteen `bench/results/*-e276-*` files). Any path outside it fails
   the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
