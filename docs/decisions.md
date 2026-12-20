@@ -780,6 +780,27 @@ concurrent-schedule proof, not a Lean/native ABI or compiler/FFI proof and not a
 `c/pinned_cell.c`. The D38 assumption and obligation registers are unchanged, and all eight
 obligations remain undischarged (`obligationDischarged` remains false).
 
+**Concrete SPSC model (issue #268).** The D38 model also has a standalone pure-Lean concrete
+sequential model for the lane-handoff SPSC arm/doorbell ring in
+`LeanIn/Model/LaneHandoffSpsc.lean` (`SpscState`, `SpscInv`, `SpscReach`, `spscNew`,
+`spscAttachProducer`, `spscAttachConsumer`, `spscOffer`, `spscCut`/`spscClose`/`spscCancel`,
+`spscTake`, `spscArm`, `spscDrainWake`, `spscReleaseShell`), covering owner precedence, packed
+tail/armed publication and coalesced doorbell wake, close/cancel admission cuts and drain
+settlement, and shell release with kernel-checked invariant preservation, eight reachable witnesses
+and five mutation controls under explicit single-threaded operation-order and ordered-atomic
+assumptions. It has no import edge to `LeanIn.Model.RuntimeContract` and claims no projection or
+refinement relation to the abstract `SpscArmState`/`RingState` models; the D38 assumption and
+obligation registers are unchanged. The standalone design page is
+[17 — Lane-handoff SPSC concrete refinement](design/17-spsc-refinement.md), and the issue #268
+test-only C trace driver and temporary Lean differential harness in
+`tests/spsc-core-refinement-contract.md` supply empirical C-to-concrete-model trace conformance
+evidence only on bounded scripted and deterministic exhaustive/seeded schedules under
+single-threaded ordered-atomic and pinned Lean C ABI assumptions on Linux x86_64 (no
+other-platform/ABI claim; `-DNATIVE_SYNC_TEST` probe-only build). That evidence is not a C-source
+proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof,
+not a concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; all eight
+obligations remain undischarged (`obligationDischarged` remains false).
+
 ______________________________________________________________________
 
 ### D39 — Compiled machines gain a narrowed direct fast path: ready channel/mutex/semaphore, ready-first select cell scan, and immediate single-use spawn+join collapse.

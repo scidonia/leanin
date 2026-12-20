@@ -96,6 +96,7 @@ nix develop -c bash tests/worker-observation-contract.sh WO1  # task-op worker a
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
 nix develop -c bash tests/sync-core-channel-trace-contract.sh CCT1  # sync_core channel C trace driver vs concrete model (CCT1–CCT6)
 nix develop -c bash tests/pinned-cell-core-refinement-contract.sh PCC1  # pinned-cell owner/foreign queue C trace driver vs concrete model (PCC1–PCC7)
+nix develop -c bash tests/spsc-core-refinement-contract.sh SPR1  # lane-handoff SPSC arm/doorbell C trace driver vs concrete model (SPR1–SPR6)
 nix develop -c bash tests/public-wake-contract.sh PWC1      # public wake/waiter contract and controls --public-wake (PARSER, PWC1–PWC8)
 nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff common core (C1–C5)
 nix develop -c bash tests/spsc-handoff-contract.sh H1       # single-producer/single-consumer handoff (H1–H11)
@@ -228,10 +229,12 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/design/14-direct-machine-fast-path.md`](docs/design/14-direct-machine-fast-path.md) | The direct-machine fast-path design and evaluation: synchronous spawn/select/channel/timer lowering, M227 measurement and limits |
 | [`docs/design/15-native-verification-spike.md`](docs/design/15-native-verification-spike.md) | The native verification spike: Sealean as a C-source proof route, observed gaps and bounded no-go |
 | [`docs/design/16-machine-entry-spike.md`](docs/design/16-machine-entry-spike.md) | The machine-entry and native-driver spike: cost fit, GC/ownership/continuation boundaries, model and bounded no-go |
+| [`docs/design/17-spsc-refinement.md`](docs/design/17-spsc-refinement.md) | The lane-handoff SPSC arm/doorbell concrete model and its bounded empirical C trace conformance (SPR1–SPR6), with explicit single-thread and ordered-atomic limits |
 | [`docs/design/18-pinned-cell-refinement.md`](docs/design/18-pinned-cell-refinement.md) | The pinned-cell owner/foreign queue concrete model and its bounded empirical C trace conformance (PCC1–PCC7), with explicit single-threaded and Lean C ABI limits |
 | [`docs/design/19-runtime-boundary.md`](docs/design/19-runtime-boundary.md) | The bounded Lean runtime ABI, GC/refcount, mark-MT and external-class boundary model, its named assumption/limit registers and non-proof limits |
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL6 and the base-absence observation)                                           |
 | [`tests/sync-core-channel-trace-contract.md`](tests/sync-core-channel-trace-contract.md) | The test-only C trace driver and differential conformance harness for the sync_core channel concrete model (CCT1–CCT6) |
+| [`tests/spsc-core-refinement-contract.md`](tests/spsc-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the lane-handoff SPSC concrete model (SPR1–SPR6) |
 | [`tests/pinned-cell-core-refinement-contract.md`](tests/pinned-cell-core-refinement-contract.md) | The test-only C trace driver and differential conformance harness for the pinned-cell owner/foreign queue concrete model (PCC1–PCC7 and base) |
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |

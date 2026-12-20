@@ -171,6 +171,25 @@ weak-memory or refinement proof and discharges none of the eight obligations; al
 remain undischarged and P8 remains open. The TCB rows, the 12 trusted-base assumptions and the 8
 refinement obligations are unchanged.
 
+**Concrete SPSC model (issue #268).** The standalone pure-Lean concrete model in
+`LeanIn/Model/LaneHandoffSpsc.lean` (`SpscState`, `SpscInv`, `SpscReach`) covers the lane-handoff
+SPSC ring's owner-checked endpoints, packed tail/armed publication, coalesced eventfd doorbell,
+close/cancel cuts, take/drain settlement and shell release, with kernel-checked invariant
+preservation, ownership/arm-doorbell/cut-drain/release obligations, eight reachable witnesses and
+five mutation controls under explicit single-threaded operation-order and ordered-atomic
+assumptions. It has no import edge to `LeanIn.Model.RuntimeContract` and claims no refinement
+relation to its abstract `SpscArmState`/`RingState` models. The issue #268 test-only C trace driver
+and temporary Lean differential harness (`tests/spsc-core-refinement-contract.md`, SPR1–SPR6 plus
+the `new surface` base observation) supply empirical C-to-concrete-model trace conformance only on
+bounded scripted and deterministic exhaustive/seeded schedules under single-threaded ordered-atomic
+and pinned Lean C ABI assumptions on Linux x86_64 (no other-platform/ABI claim;
+`-DNATIVE_SYNC_TEST` probe-only build). That empirical trace conformance is not a C-source proof,
+not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; the concrete model is
+not a proof of `c/lane_handoff_spsc.c`, it adds no weak-memory or refinement proof and discharges
+none of the eight obligations; all eight obligations remain undischarged and P8 remains open. The
+TCB rows, the 12 trusted-base assumptions and the 8 refinement obligations are unchanged.
+
 **C-source proof-route spike (issue #273).** The time-boxed spike documented in
 [`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public
 revision `9d819f10411d02c2c7890bd1e1f6517597b5310e` for the native C cores (whole-unit adapter versus source-pinned

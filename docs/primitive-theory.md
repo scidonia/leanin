@@ -256,6 +256,19 @@ ______________________________________________________________________
 
 No new Lean axiom or theorem is added: the handoff cores and adapters add no `IO.Promise`, no scheduler primitive, no Bridge axiom or import edge, and `#print axioms` is unchanged; D7's register and the existing TCB history are retained. The trusted native row is recorded in [`proof-strategy.md`](proof-strategy.md) §2/§6 and D37. `ParkedLane.Home` and `Task.Sync.Channel` are unchanged.
 
+The standalone SPSC concrete model (`LeanIn.Model.LaneHandoffSpsc`, issue #268) adds kernel-checked
+theorems using only the allowed axioms and no new axiom, `Bridge` import edge or production extern;
+the handoff cores and adapters' trusted row and `#print axioms` are unchanged. Its concrete
+sequential model (`SpscState`, `SpscInv`, `SpscReach`) covers owner precedence, packed tail/armed
+publication and coalesced doorbell wake, close/cancel cuts and drain settlement, and shell release,
+with eight reachable witnesses and five mutation controls under explicit single-threaded
+operation-order and ordered-atomic assumptions; design page
+[17 — Lane-handoff SPSC concrete refinement](design/17-spsc-refinement.md) and test-only C trace
+conformance contract [`tests/spsc-core-refinement-contract.md`](../tests/spsc-core-refinement-contract.md)
+(SPR1–SPR6) record empirical C-to-concrete-model conformance only under pinned Lean C ABI and Linux
+x86_64 assumptions, not a C-source proof, refinement, weak-memory, linearizability,
+progress/fairness or concurrent-schedule proof; all eight obligations remain undischarged.
+
 ______________________________________________________________________
 
 ## Lower-layer runtime contract and assumption register

@@ -30,11 +30,28 @@ The four totals over the scope are:
 | marker | pinned total |
 | --- | --- |
 | M1 | 209 |
-| M2 | 199 |
+| M2 | 213 |
 | M3a | 675 |
 | M3b | 426 |
 
-Sum of the four marker-line counts: 1509.
+Sum of the four marker-line counts: 1523.
+
+### Re-pin (2026-12-20) — merged A271/P270/L268 collector census
+
+The merged collector includes the pinned-cell concrete refinement fixture
+`tests/pinned-cell-core-refinement-contract.sh`, the lane-handoff SPSC concrete refinement fixture
+`tests/spsc-core-refinement-contract.sh`, and the runtime-boundary contract fixture
+`tests/runtime-boundary-contract.sh`, measured with the unchanged detector over
+`LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under `LC_ALL=C` (197 scope files).
+Measured final totals: `197 209 213 675 426`. Old -> new pinned values: M1 `209 -> 209`, M2
+`199 -> 213`, M3a `675 -> 675`, M3b `426 -> 426`, sum `1509 -> 1523`. The provenance is:
+`tests/pinned-cell-core-refinement-contract.sh` contributes `0/8/0/0` (M2 +8),
+`tests/spsc-core-refinement-contract.sh` contributes `0/6/0/0` (M2 +6), and
+`tests/runtime-boundary-contract.sh` contributes `0/0/0/0`; the three fixtures are the 195th, 196th
+and 197th scope files and account for the whole M2 +14 delta, with M1, M3a and M3b unchanged. The
+old values remain recorded above and in the earlier re-pin history as withdrawn rather than erased.
+The detector, affirmative needles, ported files and migrated-surface arms are unchanged and still
+hold. Measured on 2026-12-20; `DC1` exits 0 with `M1=209 M2=213 M3a=675 M3b=426`.
 
 ### Re-pin (2026-12-19) — E276 shared-push wake elision merged collector census
 

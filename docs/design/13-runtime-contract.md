@@ -1938,6 +1938,28 @@ linearizability or progress/fairness proof, not a concurrent-schedule proof and 
 ABI or compiler/FFI proof; it discharges none of the eight obligations, whose
 `obligationDischarged` markers remain false, and all eight obligations remain undischarged.
 
+**Concrete SPSC model (issue #268).** The standalone pure-Lean concrete model in
+[`LeanIn/Model/LaneHandoffSpsc.lean`](../../LeanIn/Model/LaneHandoffSpsc.lean) covers the
+lane-handoff SPSC ring's fields and 13 exported operations (`SpscState`, `SpscInv`, `SpscReach`,
+`spscNew`, `spscAttachProducer`, `spscAttachConsumer`, `spscOffer`, `spscCut`/`spscClose`/`spscCancel`,
+`spscTake`, `spscArm`, `spscDrainWake`, `spscReleaseShell`), with kernel-checked invariant
+preservation, ownership precedence, arm/doorbell, cut/drain, attach and quiescent-release
+obligations, eight reachable witnesses and five mutation controls under explicit single-threaded
+operation-order and ordered-atomic assumptions. It has no import edge to
+[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) and claims no projection
+or refinement relation to the abstract `SpscArmState`/`RingState` protocol models. The standalone
+design page is [17 — Lane-handoff SPSC concrete refinement](17-spsc-refinement.md), and the issue
+#268 test-only C trace driver and temporary Lean differential harness in
+[`tests/spsc-core-refinement-contract.md`](../../tests/spsc-core-refinement-contract.md)
+(SPR1–SPR6 plus the `new surface` base observation) supply empirical C-to-concrete-model trace
+conformance evidence only on bounded scripted and deterministic exhaustive/seeded schedules under
+single-threaded ordered-atomic and pinned Lean C ABI assumptions on Linux x86_64, with scalar Lean
+Nat payload ids and `-DNATIVE_SYNC_TEST` probes. That evidence is not a C-source proof, not a
+refinement, not a weak-memory proof, not a linearizability or progress/fairness proof, not a
+concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; it discharges none of the
+eight obligations, whose `obligationDischarged` markers remain false, and all eight obligations
+remain undischarged.
+
 **Formal-impact coverage map (issue #274).** The checked formal-impact coverage map in
 [`tests/formal-impact-contract.md`](../../tests/formal-impact-contract.md) links the
 native-seam/runtime subsystems and operations in scope — raw registry/withdraw, wake/waiter,

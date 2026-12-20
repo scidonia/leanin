@@ -617,10 +617,10 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 96 paths (the original 11 L256 paths, the exact 16 additional paths from merged
+  exactly these 102 paths (the original 11 L256 paths, the exact 16 additional paths from merged
   `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, forty-five baseline branch
-  paths already changed at base `eece636`, and twenty additional merged post-0.27.0 paths for the sync-core,
-  runtime-boundary and pinned-cell slices): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
+  paths already changed at base `eece636`, and twenty-six additional merged post-0.27.0 paths for the sync-core,
+  runtime-boundary, pinned-cell and lane-handoff SPSC slices): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
   `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
   `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
   `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
@@ -662,7 +662,10 @@ working tree/index and untracked nonignored files.
   `docs/design/18-pinned-cell-refinement.md`, `docs/design/19-runtime-boundary.md`,
   `tests/pinned-cell-core-refinement-contract.md`, `tests/pinned-cell-core-refinement-contract.sh`,
   `tests/pinned-cell-core-refinement-driver.c`, `tests/runtime-boundary-contract.md`,
-  `tests/runtime-boundary-contract.sh`, plus the E276 shared-push wake code/evidence paths
+  `tests/runtime-boundary-contract.sh`, `LeanIn/Model/LaneHandoffSpsc.lean`, `c/lane_handoff_spsc.c`,
+  `docs/design/17-spsc-refinement.md`, `tests/spsc-core-refinement-contract.md`,
+  `tests/spsc-core-refinement-contract.sh`, `tests/spsc-core-refinement-driver.c`, plus the E276 shared-push
+  wake code/evidence paths
   (`LeanIn/Runtime/Basic.lean` and the fourteen `bench/results/*-e276-*` files). Any path outside it fails
   the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit

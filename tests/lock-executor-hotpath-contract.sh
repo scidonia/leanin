@@ -1246,6 +1246,12 @@ IODIRECTCALLERS
     scope_allow[tests/pinned-cell-core-refinement-driver.c]=1
     scope_allow[tests/runtime-boundary-contract.md]=1
     scope_allow[tests/runtime-boundary-contract.sh]=1
+    scope_allow[LeanIn/Model/LaneHandoffSpsc.lean]=1
+    scope_allow[c/lane_handoff_spsc.c]=1
+    scope_allow[docs/design/17-spsc-refinement.md]=1
+    scope_allow[tests/spsc-core-refinement-contract.md]=1
+    scope_allow[tests/spsc-core-refinement-contract.sh]=1
+    scope_allow[tests/spsc-core-refinement-driver.c]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then
