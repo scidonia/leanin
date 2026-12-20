@@ -277,4 +277,6 @@ The close covered here is the unbuffered close result. A refused close is report
 rather than hidden as success (CS3); a successful close is followed by refusal of a further operation (CS2, CS4,
 CS5). No buffered-plaintext flush at close is covered by this contract, because these connected handles buffer
 no writes; the buffered writer's close-time drain/flush is covered in `tests/buf-writer.md` (its close-order and
-close-failure modes).
+close-failure modes). Directional write-side half-close is a separate contract in
+[`tests/connected-stream-finish-contract.md`](connected-stream-finish-contract.md) (`CF1`–`CF13`); this page's
+close scope and `tests/stream-contract.sh` are unchanged.

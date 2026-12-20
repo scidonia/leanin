@@ -797,7 +797,7 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
   - `c/netuv.c` `direct`: 236 lines, `4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f`;
-    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `9635e425ae4e45172841f16a3be07e71456ddb01c2e68d85119cfff9781e0019`
+    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada`
     (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
@@ -872,7 +872,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 147-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 158-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

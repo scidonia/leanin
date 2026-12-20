@@ -35,6 +35,18 @@ Three promises shape it.
   `.closed` to later `write` and `flush` even when it also stores a failure; a repeated close succeeds without
   another carrier close.
 
+* **Finishing the write side is not closing.** `finish` drains the buffer through the same bounded submission
+  loop, flushes the carrier and then invokes the carrier's optional `finish?` field, in that order, so it
+  completes after the accepted bytes and does not skip the carrier's ordering point. A stream without `finish?`
+  refuses with `.unsupported` before touching the buffer or the carrier. A zero-byte drain acceptance restores
+  the exact unsent suffix and reports `.noProgress`; a carrier failure in the drain, the flush or the finish is
+  terminal and stored as `.stream`. On success the writer is marked finished and a repeated `finish` returns
+  success without a second carrier call. `finish` never calls the carrier's `close` and leaves the carrier
+  handle open, so a reader over the same stream and carrier stays readable; later `write` and `flush` report
+  `WriterError.closed`. `close` after a finish skips the drain and carrier flush and closes the carrier once,
+  keeping the existing close-failure precedence and idempotent repeated close; `finish` after close reports
+  `.closed`. `close` remains the full release.
+
 * **One operation at a time.** The handle admits one `write`, `flush` or `close` and refuses a second with
   `.busy` rather than parking it, so two computations cannot interleave their bytes or reorder them. The lock is
   held only for each state change; no lock is held across a carrier operation. The writer is marked closed after
@@ -86,6 +98,9 @@ private structure State (ε : Type) where
   closed : Bool := false
   /-- The carrier's stream failure once it is terminal; from then on no carrier call is made. -/
   failed : Option ε := none
+  /-- The writer's write side has been finished successfully; later writes and flushes report closed and a
+  repeated finish succeeds without carrier work. -/
+  finished : Bool := false
 
 /-- The representation behind a `BufferedWriter`: the carrier's four operations and its handle, the submission
 threshold, and the buffer with its admission and terminal-failure bits. Private — a handle exposes none of it. -/
@@ -168,6 +183,12 @@ private def mapStream {ε β : Type} (a : Task.EAsync ε β) : Task.EAsync (Writ
 private def capture {ε α : Type} (a : Task.EAsync ε α) : Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
 
+/-- A failing computation's outcome as a value on another error channel, for an operation that reports the
+captured writer failure on its own channel. -/
+private def captureValue {ε' ε α : Type} (a : Task.EAsync ε α) :
+    Task.EAsync ε' (Except ε α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
 /-- Store the carrier's stream failure as terminal. The first one is kept: once it is set the writer makes no
 carrier call that could produce another. Run while the writer is admitted. -/
 private def recordFailure (w : BufferedWriter ε α) (error : ε) : IO Unit :=
@@ -176,10 +197,11 @@ private def recordFailure (w : BufferedWriter ε α) (error : ε) : IO Unit :=
     if s.failed.isSome then set s
     else set { s with failed := some error }
 
-/-- The stored terminal failure, if the writer has one. Run while the writer is admitted. -/
-private def storedFailure (w : BufferedWriter ε α) : IO (Option ε) :=
+/-- The writer's finished bit and stored terminal failure, read while the writer is admitted. -/
+private def closeState (w : BufferedWriter ε α) : IO (Bool × Option ε) :=
   w.state.atomically do
-    return (← get).failed
+    let s ← get
+    return (s.finished, s.failed)
 
 /-- Run one carrier action, recording a `.stream` failure as terminal and re-throwing every failure unchanged. A
 stream failure is not restored: the carrier may have accepted an unknown prefix, so the submitted bytes are
@@ -203,12 +225,12 @@ private inductive Admission (ε : Type) where
 
 /-- Take the writer for one operation, or answer why not. The lock is held for this decision only; the
 operation itself runs outside it, so a second operation is refused with `.busy` rather than parked on the lock.
-A closed writer is answered before a stored failure, so once a close has completed the writer reports `.closed`
-rather than the terminal error that close itself reported. -/
+A closed writer or one whose write side was finished is answered before a stored failure, so once a close has
+completed the writer reports `.closed` rather than the terminal error that close itself reported. -/
 private def admit (w : BufferedWriter ε α) : IO (Admission ε) :=
   w.state.atomically do
     let s ← get
-    if s.closed then return .closed
+    if s.closed || s.finished then return .closed
     else if s.busy then return .busy
     else
       match s.failed with
@@ -216,6 +238,43 @@ private def admit (w : BufferedWriter ε α) : IO (Admission ε) :=
       | none =>
           set { s with busy := true }
           return .admitted
+
+/-- What the finish's admission answered. `admitted` carries the carrier's finish operation captured under the
+lock, so the operation itself runs outside the lock. -/
+private inductive FinishAdmission (ε α : Type) where
+  /-- The writer's write side is already finished: an idempotent success with no carrier work. -/
+  | done
+  /-- The writer is closed; finish reports `.closed`. -/
+  | closed
+  /-- The carrier has no `finish?` field; finish reports `.unsupported` without touching the buffer. -/
+  | unsupported
+  /-- Another operation holds the writer; finish reports `.busy`. -/
+  | busy
+  /-- The writer is terminal on a stored carrier failure; finish reports it as `.stream`. -/
+  | failed (error : ε)
+  /-- The writer is admitted for finish and the carrier's finish operation is present. -/
+  | admitted (finish : α → Task.EAsync ε Unit)
+
+/-- Take the writer for a finish, or answer why not. The closed check precedes the capability check, so a
+closed writer reports `.closed` even when the carrier offers no finish; an unsupported carrier is refused
+before the buffer or carrier is touched; an already-finished writer succeeds without a second carrier call;
+busy and stored terminal failure keep their existing meanings. -/
+private def admitFinish (w : BufferedWriter ε α) : IO (FinishAdmission ε α) :=
+  w.state.atomically do
+    let s ← get
+    if s.closed then return .closed
+    else
+      match w.stream.finish? with
+      | none => return .unsupported
+      | some finish =>
+          if s.finished then return .done
+          else if s.busy then return .busy
+          else
+            match s.failed with
+            | some error => return .failed error
+            | none =>
+                set { s with busy := true }
+                return .admitted finish
 
 /-- What the close's admission answered. -/
 private inductive CloseAdmission where
@@ -241,6 +300,13 @@ private def release (w : BufferedWriter ε α) : IO Unit :=
   w.state.atomically do
     let s ← get
     set { s with busy := false }
+
+/-- Mark the write side finished and free the writer's admission. Run only after the carrier's finish
+succeeded. -/
+private def markFinished (w : BufferedWriter ε α) : IO Unit :=
+  w.state.atomically do
+    let s ← get
+    set { s with busy := false, finished := true }
 
 /-- Finish a close: the writer is terminal and its lock is free. The closed bit is set on every close path,
 including one that reports a carrier refusal, so the writer is never left looking open after its close ran. -/
@@ -323,9 +389,9 @@ write. A carrier `.stream` failure is terminal: the submitted batch is not put b
 have accepted an unknown prefix, and the stored error is reported by this call and by every later `write` or
 `flush`. A zero-byte acceptance (`noProgress`) restores the exact unsent suffix and leaves the writer retryable,
 so a failed buffered write's bytes can be submitted with `flush` rather than writing the same buffer again. A
-closed writer is refused with `.closed` even when it also stores a stream failure, an operation already in
-flight with `.busy`, and an open writer terminal on an earlier stream failure with that stored `.stream`; none
-touches the buffer.
+closed writer, or one whose write side was finished by `finish`, is refused with `.closed` even when it also
+stores a stream failure, an operation already in flight with `.busy`, and an open writer terminal on an
+earlier stream failure with that stored `.stream`; none touches the buffer.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def write (w : BufferedWriter ε α) (bytes : ByteArray) : Task.EAsync (WriterError ε) Nat := do
   match ← liftIO (w.admit) with
@@ -341,11 +407,45 @@ def write (w : BufferedWriter ε α) (bytes : ByteArray) : Task.EAsync (WriterEr
       | .error e => throw e
       | .ok ()   => return bytes.size
 
+/-- Map a writer-level failure onto the finish channel, keeping the carrier's typed error verbatim. -/
+private def toFinishError {ε : Type} : WriterError ε → FinishError ε
+  | .stream error => .stream error
+  | .noProgress => .noProgress
+  | .closed => .closed
+  | .busy => .busy
+
+/-- **Finish the write side.** A writer that is not yet finished drains its buffer through the bounded
+submission loop, flushes the carrier and then invokes the carrier's `finish?` field, in that order, so the
+finish orders after the accepted bytes and never calls `close`. A stream without `finish?` is refused with
+`.unsupported` before any buffer or carrier work. A zero-byte drain acceptance restores the exact unsent
+suffix and reports `.noProgress`; a carrier failure in the drain, the flush or the finish is stored terminal as
+`.stream`. On success the writer is marked finished, and a repeated finish returns success without carrier
+work. A closed writer reports `.closed`, an operation already in flight `.busy`, and an open writer terminal on
+a stored stream failure its stored `.stream` without carrier calls.
+**Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
+def finish (w : BufferedWriter ε α) : Task.EAsync (FinishError ε) Unit := do
+  match ← liftIO (w.admitFinish) with
+  | .done => pure ()
+  | .closed => throw .closed
+  | .unsupported => throw .unsupported
+  | .busy => throw .busy
+  | .failed error => throw (.stream error)
+  | .admitted carrierFinish =>
+      let result : Except (WriterError ε) Unit ← captureValue (do
+        w.drain
+        guardStream w (w.stream.flush w.carrier)
+        guardStream w (carrierFinish w.carrier))
+      match result with
+      | .ok () => liftIO (w.markFinished)
+      | .error error =>
+          liftIO (w.release)
+          throw (toFinishError error)
+
 /-- **Flush the buffer.** Submit every buffered byte, then flush the carrier; success means nothing is left in
 the buffer and the carrier has pushed what it held. A carrier `.stream` failure is terminal and reported as
 `.stream`; a zero-byte acceptance is reported as `.noProgress` with the exact unsent suffix restored. A closed
-writer reports `.closed`; an open writer already terminal on an earlier stream failure reports that stored
-`.stream` without any carrier call.
+writer or one whose write side was finished reports `.closed`; an open writer already terminal on an earlier
+stream failure reports that stored `.stream` without any carrier call.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def flush (w : BufferedWriter ε α) : Task.EAsync (WriterError ε) Unit := do
   match ← liftIO (w.admit) with
@@ -366,28 +466,32 @@ closes the carrier, in that order, so a close with an empty buffer still flushes
 later steps are attempted whatever the earlier ones did: only a buffer submission that failed skips the carrier
 flush, and a carrier that refused the submission or the flush still gets its close, so it is released rather
 than abandoned. A writer already terminal on a stored stream failure skips the submission and the carrier flush
-entirely and closes the carrier once. The reported failure is the carrier close's when it failed, and otherwise
-the first step's own failure — the buffer submission's, the carrier flush's, or the stored stream failure when
-those steps were skipped — so none is dropped by the cleanup; a submission's `.noProgress` is reported the same
-way. The writer is marked closed after that attempt: later `write` and `flush` are refused with `.closed`, and a
-close repeated after it finished succeeds without a second submission, carrier flush or carrier close.
+entirely and closes the carrier once. A writer whose write side was finished by `finish` skips the submission
+and the carrier flush as well — the write side is already finished and the buffer empty — and still closes the
+carrier once. The reported failure is the carrier close's when it failed, and otherwise the first step's own
+failure — the buffer submission's, the carrier flush's, or the stored stream failure when those steps were
+skipped — so none is dropped by the cleanup; a submission's `.noProgress` is reported the same way. The writer
+is marked closed after that attempt: later `write` and `flush` are refused with `.closed`, and a close repeated
+after it finished succeeds without a second submission, carrier flush or carrier close.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def close (w : BufferedWriter ε α) : Task.EAsync (WriterError ε) Unit := do
   match ← liftIO (w.admitClose) with
   | .done   => pure ()
   | .busy   => throw .busy
   | .admitted =>
-      let prior ← liftIO (w.storedFailure)
+      let (finished, prior) ← liftIO (w.closeState)
       let pending : Option (WriterError ε) ←
         match prior with
         | some error => pure (some (.stream error))
         | none =>
-            match ← capture (w.drain) with
-            | .error e => pure (some e)
-            | .ok () =>
-                match ← capture (guardStream w (w.stream.flush w.carrier)) with
-                | .error e => pure (some e)
-                | .ok ()   => pure none
+            if finished then pure none
+            else
+              match ← capture (w.drain) with
+              | .error e => pure (some e)
+              | .ok () =>
+                  match ← capture (guardStream w (w.stream.flush w.carrier)) with
+                  | .error e => pure (some e)
+                  | .ok ()   => pure none
       let carrier : Except (WriterError ε) Unit ←
         capture (guardStream w (w.stream.close w.carrier))
       liftIO (w.finishClose)

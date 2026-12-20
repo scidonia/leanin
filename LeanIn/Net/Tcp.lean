@@ -103,7 +103,9 @@ structure State where
   reading : Bool := false
   /-- A write is parked or being set up. -/
   writing : Bool := false
-  /-- `shutdown` has been requested. -/
+  /-- `shutdown` or finish has been requested; writes refuse once set. A caller observing this without
+  `writeFinished` set joins the in-flight submission's shared shutdown completion instead of reporting success
+  before its result. -/
   shutting : Bool := false
   /-- `claim` has handed the socket to another owner. -/
   claimed : Bool := false
@@ -143,6 +145,15 @@ structure State where
   closeAttempts : Nat := 0
   /-- Who owns the client's one native close submission. -/
   closeSubmission : CloseSubmission := .idle
+  /-- A write-side finish or shutdown has completed successfully; a later repeated finish or shutdown is a
+  no-op and later writes refuse. -/
+  writeFinished : Bool := false
+  /-- The terminal typed failure of the first write-side finish attempt, retained for later finish callers. -/
+  finishFailed : Option LeanIn.Net.Error := none
+  /-- The original carrier failure of the terminal write-side shutdown or finish attempt, retained beside
+  `finishFailed` so later `shutdown` callers report the failure instead of idempotent success. The first
+  stored failure is kept. -/
+  shutdownFailure : Option IO.Error := none
 
 /- One event on the coordinator's channel for a staggered host connect: an attempt's outcome, the timer that
 starts the next address, or the one total budget expiring. It carries no `Client`, so a Retire group can hold
@@ -236,6 +247,12 @@ private def ioErrorOf (e : LeanIn.Net.Error) : IO.Error :=
 handle whose loop is gone is a closed handle. Every other carrier failure keeps its `.io` description. -/
 private def ofCarrierIO (e : IO.Error) : LeanIn.Net.Error :=
   if LeanIn.Runtime.Io.isLoopGone e then .closed else .ofIO e
+
+/-- The transport channel's reading of a write-side finish failure: a close refusal or a handle whose owning
+loop is gone is `.closed`, because the write side is terminated; every other carrier failure keeps its `.io`
+description. -/
+private def finishErrorOf (e : IO.Error) : LeanIn.Net.Error :=
+  if LeanIn.Runtime.isConnClosed e then .closed else ofCarrierIO e
 
 /-- An `IO.Error` channel's result as a value on the transport channel, so `recv?` can clear its buffered bit
 before it releases admission and then report the failure. -/
@@ -704,14 +721,34 @@ private partial def scanUntilClient (c : Client) (delim : ByteArray) (maxLen : N
                     liftIO (prependSuffix c leftover)
                     scanUntilClient c delim maxLen hooks clock stop deadline combined
 
-private def beginShutdown (c : Client) : IO (Except IO.Error Bool) :=
+/-- The decision `Tcp.Client.shutdown` takes under the client state lock. A claimed client refuses, a closed
+client is done, a stored shutdown or finish failure is reported again, a completed successful shutdown or finish
+is done, and an in-flight shutdown or finish (shutting set, writeFinished unset) is joined on the connection's
+shared shutdown completion. Only a write side neither shutting nor finished starts a fresh shutdown. -/
+private inductive ShutdownDecision where
+  /-- Refuse with this failure, or report a stored one. -/
+  | error (failure : IO.Error)
+  /-- The write side is already down successfully, or the client is closed. -/
+  | done
+  /-- A shutdown or finish is in flight; join its shared completion and await its actual result. -/
+  | join
+  /-- This caller starts the shutdown and records its outcome. -/
+  | submit
+
+private def beginShutdown (c : Client) : IO ShutdownDecision :=
   c.state.atomically do
     let s : State ← get
     if s.claimed then
       return .error (IO.userError "Tcp.Client: the connection is claimed by another owner")
-    if s.closed || s.shutting then return .ok false
-    set ({ s with shutting := true } : State)
-    return .ok true
+    if s.closed then return .done
+    match s.shutdownFailure with
+    | some e => return .error e
+    | none =>
+        if s.writeFinished then return .done
+        else if s.shutting then return .join
+        else
+          set ({ s with shutting := true } : State)
+          return .submit
 
 /-- A relative deadline as the shim's millisecond budget. -/
 private def timeoutMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
@@ -967,15 +1004,29 @@ def sendAll (c : Client) (chunks : Array ByteArray) : Task.EAsync IO.Error Unit 
       throw e)
   monadLift (release c false)
 
-/-- Shut down the write side. Repeated shutdown joins the same operation rather than becoming a second one, and a
-closed client is left as it was because its write side is already down. A **claimed** client refuses with an
-error naming the state, rather than reporting a shutdown another owner did not ask for.
+/-- Shut down the write side. A repeated shutdown, or one concurrent with an in-flight shutdown or finish,
+joins the connection's shared shutdown completion rather than making a second native submission or reporting
+success before its result; success is reported only after the shutdown or finish completed successfully. A
+closed client is left as it was because its write side is already down, and a stored shutdown or finish failure
+is reported again rather than as idempotent success. A **claimed** client refuses with an error naming the
+state, rather than reporting a shutdown another owner did not ask for.
 **Awaitability:** machine-op — await via Machine.awaitOp push; monadic via Task.Async.await. -/
 def shutdown (c : Client) : Task.EAsync IO.Error Unit := do
   match ← monadLift (beginShutdown c) with
   | .error e => throw e
-  | .ok true => Runtime.Io.shutdown c.conn
-  | .ok false => pure ()
+  | .done => pure ()
+  | .join | .submit =>
+      match ← capture (Runtime.Io.shutdown c.conn) with
+      | .ok () =>
+          Task.EAsync.ofAsync (Task.Async.ofIO (c.state.atomically do
+            let s ← get
+            set ({ s with writeFinished := true, shutdownFailure := none } : State)))
+      | .error e =>
+          Task.EAsync.ofAsync (Task.Async.ofIO (c.state.atomically do
+            let s ← get
+            if s.shutdownFailure.isSome then pure ()
+            else set ({ s with shutdownFailure := some e } : State)))
+          throw e
 
 /-- The role of one close call: already done, joining an attempt in flight, or leading a new attempt. -/
 private inductive CloseRole where
@@ -2400,10 +2451,57 @@ def transport : Transport Client where
   close := fun c => mapCarrierIO (closeWith c Runtime.Io.loopGoneError)
   recvSized? := some (fun hooks clock c size stop deadline => recvSized? c size hooks clock stop deadline)
 
+/-- **The write-side finish for `Tcp.connectedStream`.** Under the client state lock a closed client refuses
+`.closed`, a claimed client or one with a write in progress refuses `.busy`, a stored terminal finish failure is
+reported without carrier I/O, and an already-finished write side reports success without carrier I/O. Otherwise
+the write admission is taken with `shutting` set and `Runtime.Io.shutdown` runs outside the lock, joining an
+in-flight shutdown's shared completion when one was started by `Tcp.Client.shutdown`; its success marks
+`writeFinished`, clears any stored shutdown failure, and leaves `shutting` set so later writes refuse as the
+existing write paths already do, while a native failure is stored as the terminal typed `finishFailed` (`.closed`
+for a closed or loop-gone handle, otherwise `.io` with the carrier's description) together with the original
+carrier error for later `Tcp.Client.shutdown` callers (the first stored failure is kept). The write admission is
+released on every path, and reads stay admitted and usable after finish because their admission does not consult
+the finish state. -/
+private def finishClient (c : Client) : Task.EAsync LeanIn.Net.Error Unit := do
+  let plan : Except LeanIn.Net.Error Bool ← liftIO (c.state.atomically do
+    let s ← get
+    if s.closed then return .error .closed
+    else if s.claimed || s.writing then return .error .busy
+    else
+      match s.finishFailed with
+      | some e => return .error e
+      | none =>
+          if s.writeFinished then return .ok false
+          else
+            set ({ s with writing := true, shutting := true } : State)
+            return .ok true)
+  match plan with
+  | .error e => throw e
+  | .ok false => pure ()
+  | .ok true =>
+      match ← captureIO (Runtime.Io.shutdown c.conn) with
+      | .ok () =>
+          liftIO (c.state.atomically do
+            let s ← get
+            set ({ s with writing := false, writeFinished := true, shutdownFailure := none } : State))
+      | .error e =>
+          let mapped := finishErrorOf e
+          liftIO (c.state.atomically do
+            let s ← get
+            set ({ s with writing := false, finishFailed := some mapped,
+                           shutdownFailure :=
+                             match s.shutdownFailure with
+                             | some _ => s.shutdownFailure
+                             | none => some e } : State))
+          throw mapped
+
 /-- **The `ConnectedStream` dictionary for a TCP client.** The carrier keeps its `LeanIn.Net.Error` channel:
 `read` is the typed receive, `write` sends the whole buffer and reports its length because native TCP writes are
-unbuffered, `flush` succeeds without native work, and `close` is the idempotent teardown that reports a refusal.
-The legacy `Tcp.transport` dictionary above is unchanged. -/
+unbuffered, `flush` succeeds without native work, `close` is the idempotent teardown that reports a refusal, and
+`finish?` is the idempotent write-side half-close over `Runtime.Io.shutdown` (`finishClient`), leaving the read
+side usable while later writes refuse, joining a concurrent in-flight shutdown's shared completion so success
+follows its result, and retaining a failed finish's original carrier error for `Tcp.Client.shutdown`. The legacy
+`Tcp.transport` dictionary above is unchanged. -/
 def connectedStream : ConnectedStream LeanIn.Net.Error Client where
   read := fun c size => recvChecked c size none
   write := fun c bytes => do
@@ -2414,6 +2512,7 @@ def connectedStream : ConnectedStream LeanIn.Net.Error Client where
   recv? := some (fun hooks clock c stop deadline => LeanIn.Net.Tcp.recv? c hooks clock stop deadline)
   recvUntil? := some (fun hooks clock c delim maxLen stop deadline =>
     LeanIn.Net.Tcp.recvUntil? c delim maxLen hooks clock stop deadline)
+  finish? := some finishClient
 
 /-- **Whether the last close's recovery aborted a still-parked native read.** Diagnostic for the
 close-recovery scenario, like `ReadSlot.readyCount`; it is not carrier surface and no carrier branches on it.
@@ -2497,6 +2596,10 @@ private structure State where
   inflight : Bool := false
   /-- A completed read outcome waits in the slot and has not been taken. -/
   buffered : Bool := false
+  /-- A write-side finish has completed successfully; repeated finish is a no-op and later writes refuse. -/
+  writeFinished : Bool := false
+  /-- The terminal typed failure of the first write-side finish attempt, retained for later callers. -/
+  finishFailed : Option LeanIn.Net.Error := none
 
 /-- The representation: the connection, the owner-stop capability of the lane its connect ran on, the lifecycle
 lock, and the one-slot read path that retains a completed read across a lost caller wait. -/
@@ -2601,18 +2704,33 @@ private inductive Direction where
   | admitted
   | busy
   | closed
+  /-- The write direction is closed by a successful finish or a terminal finish failure. -/
+  | writeShut
+
+/-- The typed write-side-shut-down refusal reported for a write after a successful finish or a terminal finish
+failure. -/
+private def writeShutDownError : LeanIn.Net.Error :=
+  .io "PinnedClient: the write side is shut down"
 
 /-- Admit one direction of the duplex handle, holding it until `releaseDirection`. A released handle refuses
 `.closed`; a close that has been elected but has not yet seen native release, and an occupied direction, refuse
-`.busy`: only the acknowledgement's terminal publication turns the handle into `.closed`. -/
+`.busy`: only the acknowledgement's terminal publication turns the handle into `.closed`. A write after a
+successful finish or a terminal finish failure is refused as the write-side-shut-down typed `.io` refusal, while
+reads use the independent read direction and stay admitted. -/
 private def admit (pc : PinnedClient) (reading : Bool) : IO Direction :=
   (toImpl pc).state.atomically do
     let s ← get
     if s.closed then return .closed
     else if s.closing then return .busy
-    else if (if reading then s.reading else s.writing) then return .busy
+    else if reading then
+      if s.reading then return .busy
+      else
+        set { s with reading := true }
+        return .admitted
+    else if s.writeFinished || s.finishFailed.isSome then return .writeShut
+    else if s.writing then return .busy
     else
-      if reading then set { s with reading := true } else set { s with writing := true }
+      set { s with writing := true }
       return .admitted
 
 /-- Release one admitted direction. -/
@@ -2629,6 +2747,7 @@ private def withDirection {α : Type} (pc : PinnedClient) (reading : Bool)
   match ← liftIO (admit pc reading) with
   | .closed => throw .closed
   | .busy   => throw .busy
+  | .writeShut => throw writeShutDownError
   | .admitted =>
       match ← captureIO (op (toImpl pc).conn) with
       | .ok v    => liftIO (releaseDirection pc reading); return v
@@ -2827,8 +2946,9 @@ private def select (pc : PinnedClient) (op : String) (readSize suffixLimit : UIn
     Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
   requireOwner pc op
   match ← liftIO (admit pc true) with
-  | .closed   => throw .closed
-  | .busy     => throw .busy
+  | .closed    => throw .closed
+  | .busy      => throw .busy
+  | .writeShut => throw writeShutDownError
   | .admitted =>
       let r ← captureError (do
         match ← liftIO (takeReadSuffix pc suffixLimit) with
@@ -2947,6 +3067,7 @@ def recvUntil? (pc : PinnedClient) (delim : ByteArray) (maxLen : UInt64)
   match ← liftIO (admit pc true) with
   | .closed => throw .closed
   | .busy   => throw .busy
+  | .writeShut => throw writeShutDownError
   | .admitted =>
       let r ← captureError do
         if delim.size == 0 then
@@ -3185,10 +3306,52 @@ def transport : Transport PinnedClient where
         return some (some (bytes.extract 0 count))
     | other => return other)
 
+/-- **The owner-gated write-side finish for `PinnedClient.connectedStream`.** The owner check runs before any
+state or socket work. Under the state lock a closed handle refuses `.closed`, a closing handle refuses `.busy`,
+a stored terminal finish failure is reported without carrier I/O, an already-finished write side reports success
+without carrier I/O, and a write in progress refuses `.busy`. Otherwise the write direction is taken with
+`writing` set and `Runtime.Io.shutdown` runs outside the lock; its success sets `writeFinished` so later writes
+refuse while reads stay admitted, and a native failure is stored as the terminal typed `finishFailed` (`.closed`
+for a closed or loop-gone handle, otherwise `.io` with the carrier's description). The write direction is
+released on every path. -/
+private def finishPinnedClient (pc : PinnedClient) : Task.EAsync LeanIn.Net.Error Unit := do
+  requireOwner pc "PinnedClient.finish"
+  let plan : Except LeanIn.Net.Error Bool ←
+    liftIO ((toImpl pc).state.atomically do
+      let s ← get
+      if s.closed then return .error .closed
+      else if s.closing then return .error .busy
+      else
+        match s.finishFailed with
+        | some e => return .error e
+        | none =>
+            if s.writeFinished then return .ok false
+            else if s.writing then return .error .busy
+            else
+              set { s with writing := true }
+              return .ok true)
+  match plan with
+  | .error e => throw e
+  | .ok false => pure ()
+  | .ok true =>
+      match ← captureIO (Runtime.Io.shutdown (toImpl pc).conn) with
+      | .ok () =>
+          liftIO ((toImpl pc).state.atomically do
+            let s ← get
+            set { s with writing := false, writeFinished := true })
+      | .error e =>
+          let mapped := finishErrorOf e
+          liftIO ((toImpl pc).state.atomically do
+            let s ← get
+            set { s with writing := false, finishFailed := some mapped })
+          throw mapped
+
 /-- **The `ConnectedStream` dictionary for a pinned client.** The handle stays owner-only and keeps its
 `LeanIn.Net.Error` channel: `read` and `write` run through the owner-checked receive and send, `write` reports
-the whole buffer because native TCP writes are unbuffered, `flush` succeeds without native work, and `close`
-reports a refusal. The legacy `PinnedClient.transport` dictionary above is unchanged. -/
+the whole buffer because native TCP writes are unbuffered, `flush` succeeds without native work, `close`
+reports a refusal, and `finish?` is the owner-gated idempotent write-side half-close (`finishPinnedClient`)
+whose later writes refuse while reads stay usable. The legacy `PinnedClient.transport` dictionary above is
+unchanged. -/
 def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
   read := fun pc size => recv pc size
   write := fun pc bytes => do
@@ -3199,6 +3362,7 @@ def connectedStream : ConnectedStream LeanIn.Net.Error PinnedClient where
   recv? := some (fun hooks clock pc stop deadline => LeanIn.Net.Tcp.PinnedClient.recv? pc hooks clock stop deadline)
   recvUntil? := some (fun hooks clock pc delim maxLen stop deadline =>
     LeanIn.Net.Tcp.PinnedClient.recvUntil? pc delim maxLen hooks clock stop deadline)
+  finish? := some finishPinnedClient
 
 end PinnedClient
 

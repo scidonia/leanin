@@ -536,10 +536,10 @@ executable, network service, model or live clock is involved.
 **Given / When / Then.** MD7 parses document structure and asserts required statements inside their
 anchored paragraphs, sections, tables and code blocks instead of searching concatenated page text:
 
-- `docs/interface.md` keeps its awaitability table region pinned (595 table rows after the four
+- `docs/interface.md` keeps its awaitability table region pinned (598 table rows after the four
   owner-lane arms rows `LeanIn.Runtime.Submitted.start`/`LeanIn.Runtime.selectOwner` `task-op` and
   `LeanIn.Runtime.Submitted.take?`/`waiterCount` `io`; 10 class headings, sha256
-  `89affa2dabeadb4998cfa7dbab0cc039a7dc34c2563c5b7cbe9ac1f85bc65238`, the 21 machine-direct rows
+  `b279e0fa4ee8ee3e7a3cbef4a807dc12600869c47014d97ff8a9aaf9c4a452b9`, the 21 machine-direct rows
   unchanged) and its 82-row MT refusal table unchanged (sha256
   `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), and has the two F246 `io`
   rows `LeanIn.Runtime.serveSingleOwner` and `LeanIn.Runtime.Io.CarrierLoop.directOpCounts`. The

@@ -123,6 +123,7 @@ nix develop -c bash tests/pinned-placement-entry-contract.sh PE1  # public pinne
 nix develop -c bash tests/lane-integration-contract.sh LI1  # wake adapters and controls --lane-handoff (LI1–LI5, LI8, base)
 nix develop -c bash tests/lane-benchmark-contract.sh LB1  # handoff/native-sync benchmark grammar and campaign records (LB1–LB8)
 nix develop -c bash tests/handoff-hang-contract.sh HH1    # handoff-matrix SPSC hang contract (HH1–HH3)
+nix develop -c bash tests/connected-stream-finish-contract.sh CF1  # connected-stream directional finish: BufferedWriter/Pinned/TCP/Pipe/Unix/Process/self-stdio, released-loop failed finish/retained shutdown (CF1–CF13)
 
 nix fmt                                 # treefmt over nix, shell, markdown and TOML
 ```
@@ -258,6 +259,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
 | [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) | Self-contained `libleanin_LeanIn.so` interpreter loading, downstream/benchmark directories, copied closures and the missing-loader failure (NL1–NL4) |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
+| [`tests/connected-stream-finish-contract.md`](tests/connected-stream-finish-contract.md) | Connected-stream directional finish (write-side half-close) contract and limits (CF1–CF13; CF13 released-loop failed finish/retained shutdown) |
 | [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
 | [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |
 | [`docs/interface.md`](docs/interface.md)                           | The fixed interface: one spec, two implementations                                                                                   |

@@ -2,6 +2,7 @@ module
 
 public import Std
 public import LeanIn.Net.Error
+public import LeanIn.Net.Transport
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Io
 public import LeanIn.Async.Machine
@@ -1746,7 +1747,13 @@ direct `PinnedConn` operation, and the twin reader deliberately offers no cancel
 
 Every field is a connection-bound pinned operation, so it keeps that operation's owner-lane boundary: a step
 that is not the connection's owner is refused through the landed `laneRefusal` two-case guard before the socket
-is touched, and no field adds a refusal rule or a crossing to the shared side. -/
+is touched, and no field adds a refusal rule or a crossing to the shared side.
+
+The optional `finish?` field adds a write-side half-close with the same shape and outcome contract as
+`ConnectedStream.finish?`: when admitted it is idempotent after success, orders after already-accepted writes, completes on carrier or engine acceptance rather than peer acknowledgement, leaves the read side and the handle open, refuses after termination with its typed carrier error, and never closes the carrier.
+`PinnedStream.finish` reports `.unsupported` when the field is absent; a finish-incapable carrier through `Pipe.connectedStream` keeps
+the field and reports its typed `IO.Error` (such as `connFinishUnsupportedError`) as `.stream`, not `.unsupported`; a capability refusal leaves the connection unchanged, so ordinary I/O remains subject to that descriptor's direction.
+`close` remains the full release. -/
 structure PinnedStream (α : Type) where
   /-- Receive up to a requested number of bytes; `none` is end of stream, which is not a failure. -/
   read : α → UInt64 → Pinned (Option ByteArray)
@@ -1764,6 +1771,31 @@ structure PinnedStream (α : Type) where
   flush : α → Pinned Unit
   /-- Close the connection's socket. -/
   close : α → Pinned Unit
+  /-- **The optional write-side half-close.** `none` means the carrier has no finish capability and `PinnedStream.finish` reports `.error .unsupported`; a present field whose carrier
+  refuses its capability check reports that typed `IO.Error` (for example `connFinishUnsupportedError`) as
+  `.stream`. When present, the operation submits or completes the carrier's write-side shutdown after already-accepted writes in order, completes when the carrier or engine
+  accepts the shutdown rather than when the peer acknowledges it, and on an admitted finish leaves the read side and the handle open; a capability refusal leaves the connection unchanged, so ordinary I/O remains subject to that descriptor's direction.
+  It refuses after termination (reset, STOP_SENDING, close or idle timeout) with the carrier's own typed
+  `IO.Error`, and it is idempotent after success: repeating it performs no second carrier operation. It is not
+  a QUIC-specific, reset, STOP_SENDING or connection-close API; `close` remains the full release. -/
+  finish? : Option (α → Pinned Unit) := none
+
+/-- **Typed pinned finish (write-side half-close).** With no `finish?` field it reports
+`.error .unsupported`; otherwise it runs the carrier's pinned finish in the same environment and reports its
+`IO.Error` as `.error (.stream e)` — including a carrier's typed capability refusal such as a finish-incapable
+connection's `connFinishUnsupportedError` — preserving the carrier's failure without throwing out of this helper.
+It never calls `close` and never closes the carrier: idempotence, ordering after accepted writes and read-side preservation are the carrier's obligations.
+**Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
+def PinnedStream.finish {α : Type} (s : PinnedStream α) (carrier : α) :
+    Pinned (Except (LeanIn.Net.FinishError IO.Error) Unit) :=
+  match s.finish? with
+  | none => Pinned.ret (.error .unsupported)
+  | some finish =>
+      Pinned.ofRun fun env =>
+        ⟨fun k ctx => (Pinned.run (finish carrier) env).step (fun r ctx' =>
+          k (.ok (match r with
+            | .ok ()   => .ok ()
+            | .error e => .error (.stream e))) ctx') ctx⟩
 
 /-- Per-call controls for `PinnedConn.recvWith?`. -/
 structure PinnedRecvControls where
@@ -2793,7 +2825,12 @@ def sendAll (pc : PinnedConn) (data : Array ByteArray) : Pinned Unit :=
     PinnedConn.requireOwner pc "PinnedConn.sendAll"
     Io.sendAll (PinnedConn.raw pc) data
 
-/-- Shut down the write side of the connection, pinned.
+/-- Shut down the write side of the connection, pinned. This is the owner-gated, idempotent write-side
+half-close inherited from `Io.shutdown`'s per-connection lifecycle: the first call submits the native shutdown
+and later calls join or report its retained outcome without a second submission, a connection closed through an
+accepted close submission refuses with the typed closed `IO.Error`, and `PinnedConn.recv`/`recv?`/`recvWith?`
+stay usable while `PinnedConn.send`/`sendAll` refuse writes through the write-phase check. A finish-incapable connection refuses with `connFinishUnsupportedError` before any lifecycle-state change or native submission, leaving the connection unchanged so ordinary I/O remains subject to that descriptor's direction; a TCP `PinnedConn` is finish-capable. `PinnedConn.close`
+remains the full release.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
 def shutdown (pc : PinnedConn) : Pinned Unit :=
   Pinned.ofRun fun _ => do
@@ -2811,15 +2848,17 @@ def close (pc : PinnedConn) : Pinned Unit :=
 /-- **The pinned stream dictionary over a `PinnedConn`.** Each field is the landed owner-gated operation
 verbatim: `read` is `PinnedConn.recv`, `recv?` is `some (PinnedConn.recv?)` — the stop-raced receive settled
 against the owner executor's close — `write` is `PinnedConn.send` reporting the whole buffer because native TCP
-writes are unbuffered, `flush` completes without a socket operation, and `close` is `PinnedConn.close`. The
-dictionary adds no guard, no completion route and no monad crossing; each field refuses and resumes exactly as
-its direct operation does. -/
+writes are unbuffered, `flush` completes without a socket operation, `close` is `PinnedConn.close`, and `finish?`
+is `some (fun pc => PinnedConn.shutdown pc)`, the owner-gated idempotent write-side half-close over a finish-capable TCP connection. The dictionary
+adds no guard, no completion route and no monad crossing; each field refuses and resumes exactly as its direct
+operation does. -/
 def stream : PinnedStream PinnedConn where
   read  := fun pc size => recv pc size
   recv? := some (fun pc size => PinnedConn.recv? pc size)
   write := fun pc bytes => do send pc bytes; pure bytes.size
   flush := fun _ => Pinned.ret ()
   close := fun pc => close pc
+  finish? := some (fun pc => PinnedConn.shutdown pc)
 
 /-- The loop that currently owns the connection, read-only, pinned: the accepting loop before a move and the target loop after one. It is a loop's identity, not a worker index.
 **Awaitability:** pinned — Pinned monad; not machine-awaitable (no Awaitable instance). -/
@@ -3165,9 +3204,10 @@ decreasing_by
 
 /-- **The pinned twin of the buffered reader.** Same shape and retention contract as the landed `BufReader`: it
 reads the requested bytes across however many short `PinnedStream.read` calls the stream produces, and keeps
-bytes delivered past the request in `unread` for the next read. It deliberately offers no cancelable read: no
-current caller needs a cancelable buffered read, and a twin over the stream's `recv?` field is a trivial
-follow-on composition, not part of this reader's contract. -/
+bytes delivered past the request in `unread` for the next read. A reader over a carrier whose write side has
+been finished remains readable: finish half-closes only the write direction and leaves the read side and the
+handle open. It deliberately offers no cancelable read: no current caller needs a cancelable buffered read, and
+a twin over the stream's `recv?` field is a trivial follow-on composition, not part of this reader's contract. -/
 structure PinnedBufReader (α : Type) where
   /-- The stream this reader draws bytes from. -/
   stream : PinnedStream α
