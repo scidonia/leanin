@@ -3950,9 +3950,9 @@ base_cli_stage_lines=0
 base_cli_record_lines=0
 
 detect_base_lane_cli() {
-  local exe="$1" out="$2" err="$3" rc=0 first
-  shift 3
-  timeout "$watchdog" "$exe" "$@" >"$out" 2>"$err" || rc=$?
+  local exe="$1" out="$2" err="$3" lib_dir="$4" rc=0 first
+  shift 4
+  timeout "$watchdog" env LD_LIBRARY_PATH="$lib_dir" "$exe" "$@" >"$out" 2>"$err" || rc=$?
   [ "$rc" -ne 124 ] ||
     setup_error "the base controls CLI detector did not finish before the watchdog" \
       "args: $*" "$(tail -n 20 "$out")"
@@ -4236,13 +4236,13 @@ LEAN
   local s2_list_exit s2_list_lines s2_list_cases s2_list_stage s2_list_record
   local s2_own_exit s2_own_lines s2_own_cases s2_own_stage s2_own_record
   local s2_ext_exit s2_ext_lines s2_ext_cases s2_ext_stage s2_ext_record
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-list.out" "$tmp/base-lh-list.err" --lane-handoff list
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-list.out" "$tmp/base-lh-list.err" "$base_tree/.lake/build/lib" --lane-handoff list
   s2_list_exit="$base_cli_rc"; s2_list_lines="$base_cli_line_count"
   s2_list_cases="$base_cli_cases_lines"; s2_list_stage="$base_cli_stage_lines"; s2_list_record="$base_cli_record_lines"
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-own.out" "$tmp/base-lh-own.err" --lane-handoff spsc-ownership
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-own.out" "$tmp/base-lh-own.err" "$base_tree/.lake/build/lib" --lane-handoff spsc-ownership
   s2_own_exit="$base_cli_rc"; s2_own_lines="$base_cli_line_count"
   s2_own_cases="$base_cli_cases_lines"; s2_own_stage="$base_cli_stage_lines"; s2_own_record="$base_cli_record_lines"
-  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-ext.out" "$tmp/base-lh-ext.err" --lane-handoff adapter-external
+  detect_base_lane_cli "$s2_base_controls" "$tmp/base-lh-ext.out" "$tmp/base-lh-ext.err" "$base_tree/.lake/build/lib" --lane-handoff adapter-external
   s2_ext_exit="$base_cli_rc"; s2_ext_lines="$base_cli_line_count"
   s2_ext_cases="$base_cli_cases_lines"; s2_ext_stage="$base_cli_stage_lines"; s2_ext_record="$base_cli_record_lines"
   printf 'li|role=absence-evidence|surface=lane-handoff|baseCommit=%s|recordLaneHandoffMatches=%s|laneHandoffCaseMarkerMatches=%s|laneHandoffFlagMatches=%s|laneHandoffModeMatches=%s|lhWithCaseMatches=%s|laneHandoffLiteralControlsMatches=%s|laneHandoffLiteralLeanInMatches=%s|laneHandoffLiteralCoreMatches=%s|caseNameMatches=%s|caseNamesChecked=%s|baseControlParkedBranch=%s|baseControlLaneHandoffBranch=%s|baseControlsExeLaneHandoffLiteral=%s|baseControlsExeDefaultRoute=%s|baseControlLaneHandoffSection=%s|baseHandoffDirEntries=%s|baseHandoffDirExtras=%s|baseCliListExit=%s|baseCliListHeader=%s|baseCliListLines=%s|baseCliListCasesLine=%s|baseCliListStageLine=%s|baseCliListRecordLine=%s|baseCliOwnershipExit=%s|baseCliOwnershipHeader=%s|baseCliOwnershipLines=%s|baseCliOwnershipCasesLine=%s|baseCliOwnershipStageLine=%s|baseCliOwnershipRecordLine=%s|baseCliExternalExit=%s|baseCliExternalHeader=%s|baseCliExternalLines=%s|baseCliExternalCasesLine=%s|baseCliExternalStageLine=%s|baseCliExternalRecordLine=%s|done=1\n' \
@@ -4258,7 +4258,7 @@ LEAN
 
   # Role 2 — detector-validity control on the same CLI, grep/file and compile detectors.
   local s2_pk1_out="$tmp/base-pk1.out" s2_pk1_err="$tmp/base-pk1.err" s2_pk1_rc=0 s2_pk1_record_count s2_pk1_line
-  timeout "$watchdog" "$s2_base_controls" --parked-lane PK1 >"$s2_pk1_out" 2>"$s2_pk1_err" || s2_pk1_rc=$?
+  timeout "$watchdog" env LD_LIBRARY_PATH="$base_tree/.lake/build/lib" "$s2_base_controls" --parked-lane PK1 >"$s2_pk1_out" 2>"$s2_pk1_err" || s2_pk1_rc=$?
   [ "$s2_pk1_rc" -ne 124 ] ||
     setup_error "the base PK1 preservation control did not finish before the watchdog" "$(tail -n 20 "$s2_pk1_err")"
   [ "$s2_pk1_rc" -eq 0 ] ||

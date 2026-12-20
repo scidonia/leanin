@@ -515,7 +515,9 @@ modules and the existing controls mode are present at base, so their behavior is
 surface rather than a pre-fix assertion red; no staged cut or reconstructed snapshot is used. The `base` selector
 extracts the committed base tree into a fresh temporary directory outside the repository, copies the contract files
 into it, builds base `controls` there, runs the detectors and prints three separate `surface=lane-handoff` role
-records before exiting 3:
+records before exiting 3. Base `controls` invocations run with `LD_LIBRARY_PATH` set to the isolated base tree's
+`.lake/build/lib`, so a seeded build cache containing shared libraries such as `libnetuv.so` resolves them from the
+isolated tree; this supplies isolated build runtime resolution and changes no assertion.
 
 - **Role 1 — absence evidence.** The grep/file detector scoped to the controls surface (base
   `LeanIn/Test/Control.lean` and `LeanIn/Exe/Controls.lean`) finds zero matches for `record:lanehandoff`,
