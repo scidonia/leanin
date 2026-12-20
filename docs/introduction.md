@@ -24,7 +24,7 @@ The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge'
 
 ## Reading path
 
-This introduction opens a thirteen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
+This introduction opens a seventeen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
 
 1. [00 — Glossary](design/00-glossary.md): a lookup table, not required reading — come back to it when you want a term's exact declaration.
 1. [01 — Mental model](design/01-mental-model.md): the executor and the task layer.
@@ -40,6 +40,10 @@ This introduction opens a thirteen-page series. The chapters build on each other
 1. [11 — Signals](design/11-signals.md): the re-armable per-delivery signal watcher family and the bounded-channel wrapper — carrier-local placement, the two documented lies, stop-path retirement and signal dispositions.
 1. [12 — The machine spec](design/12-machine-spec.md): the emission contract for `async def`, machine-to-machine composition, context-independent await, and the migration from the reference CPS form.
 1. [13 — The lower-layer runtime contract](design/13-runtime-contract.md): the backend-neutral seam contract for object ownership and marking, publication and slot reuse, waiters and wake, bounded primitives, close/drain/refusal vocabulary, no-allocation fast paths, the abstract event-loop/I/O capability seam, and the trusted-base/refinement-obligation register.
+
+1. [14 — Direct-machine fast path](design/14-direct-machine-fast-path.md): the synchronous spawn/select/channel/timer lowering design, M227 measurement and limits.
+1. [15 — Native verification spike](design/15-native-verification-spike.md): the Sealean C-source proof-route evaluation, observed gaps and bounded no-go.
+1. [16 — Machine-entry spike](design/16-machine-entry-spike.md): the machine-entry/native-driver feasibility report, cost and boundary analysis and bounded no-go.
 
 ## Where the detail lives
 

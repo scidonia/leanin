@@ -1132,4 +1132,17 @@ LEAN_EXPORT uint64_t np_sync_test_node_seq(b_lean_obj_arg node_arg) {
   return node->seq;
 }
 
+/* Borrowed ring payload at logical head-to-tail position `index`, or NULL when out of range. */
+LEAN_EXPORT lean_object *np_sync_test_chan_buffer_at(b_lean_obj_arg chan_arg, uint64_t index) {
+  sync_chan_t *chan = (sync_chan_t *)lean_get_external_data(chan_arg);
+  if (chan->ring == NULL || chan->ring_cap == 0 || index >= chan->size) return NULL;
+  return chan->ring[(chan->head + index) % chan->ring_cap];
+}
+
+/* Borrowed stored waiter descriptor on a node, or NULL when none is attached. */
+LEAN_EXPORT lean_object *np_sync_test_node_waiter(b_lean_obj_arg node_arg) {
+  sync_node_t *node = (sync_node_t *)lean_get_external_data(node_arg);
+  return node->waiter;
+}
+
 #endif /* NATIVE_SYNC_TEST */

@@ -593,9 +593,16 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 208`, `M2 = 190`, `M3a = 672`, `M3b = 423`, the page's pinned table and sum carry the
-    same four values and sum `1493` (192 scope files), the live `## DC1` Then states the same four
-    values, and the page retains the old-to-new provenance history for
+    `M1 = 209`, `M2 = 199`, `M3a = 675`, `M3b = 426`, the page's pinned table and sum carry the
+    same four values and sum `1509` (194 scope files), the live `## DC1` Then states the same four
+    values, and the page retains the old-to-new provenance history for the 2026-12-19 E276
+    shared-push wake elision merged collector re-pin (`tests/stop-drain-contract.sh` moved
+    `3/7/0/10` -> `4/9/3/11` adding M1 +1, M2 +2, M3a +3, M3b +1; new
+    `tests/sync-core-channel-trace-contract.sh` `0/7/0/0` adding M2 +7 and the 194th scope file;
+    `LeanIn/Test/Control.lean` adds M3b +2 from the typed `Task.Async` `sigAsync` and `program`
+    declarations; other changed E276 scope files `LeanIn/Exe/Controls.lean` and
+    `tests/lock-executor-hotpath-contract.sh` add no marker lines; totals
+    `208/190/672/423` -> `209/199/675/426`, sum `1493` -> `1509`), the
     `tests/direct-machine-fast-path-contract.sh` (`0/0/0/0` -> `1/0/0/0` -> `2/0/0/4` -> `5/0/2/8`),
     the 2026-12-18 U238 controlled UDP receive re-pin (`tests/udp-contract.sh`
     `3/2/7/0` -> `8/6/34/0`; totals `196/172/643/371` -> `201/176/670/371`, sum `1382` -> `1418`),

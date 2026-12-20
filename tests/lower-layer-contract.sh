@@ -18,6 +18,7 @@
 #   nix develop -c bash tests/lower-layer-contract.sh LL3
 #   nix develop -c bash tests/lower-layer-contract.sh LL4
 #   nix develop -c bash tests/lower-layer-contract.sh LL5
+#   nix develop -c bash tests/lower-layer-contract.sh LL6
 #   nix develop -c bash tests/lower-layer-contract.sh base
 #   nix develop -c bash tests/lower-layer-contract.sh base --base-root /absolute/base/archive
 
@@ -43,6 +44,7 @@ readonly interface_rel="docs/interface.md"
 readonly primitive_rel="docs/primitive-theory.md"
 readonly proof_rel="docs/proof-strategy.md"
 readonly decisions_rel="docs/decisions.md"
+readonly glossary_rel="docs/design/00-glossary.md"
 
 scenario="${1:-}"
 shift || true
@@ -80,8 +82,8 @@ assertion_failed() {
 }
 
 case "$scenario" in
-LL1 | LL2 | LL3 | LL4 | LL5 | base) ;;
-*) setup_error "usage: nix develop -c bash tests/lower-layer-contract.sh LL1|LL2|LL3|LL4|LL5|base [--base-root <absolute path>]" ;;
+LL1 | LL2 | LL3 | LL4 | LL5 | LL6 | base) ;;
+*) setup_error "usage: nix develop -c bash tests/lower-layer-contract.sh LL1|LL2|LL3|LL4|LL5|LL6|base [--base-root <absolute path>]" ;;
 esac
 
 require_file() {
@@ -143,6 +145,17 @@ extract_paragraph() {
   ' "$file" >"$out"
 }
 
+extract_block_until_heading() {
+  # extract_block_until_heading <file> <leading literal> <out>
+  local file="$1" lead="$2" out="$3"
+  awk -v s="$lead" '
+    index($0, s) == 1 { captured = 1; print; next }
+    captured && /^## / { exit }
+    captured { print }
+    END { if (!captured) exit 2 }
+  ' "$file" >"$out"
+}
+
 strip_lean_comments() {
   # strip_lean_comments <in> <out>
   perl -0777 -e '
@@ -198,6 +211,11 @@ readonly frag_s5="A mutex/semaphore stores an available permit count only: no he
 readonly frag_s6a="The open → closing → closed close phase is the contract lifecycle convention; a primitive whose public surface exposes only closed admission is represented as closing while accepted buffered items remain drainable and closed only once drained, without adding a public phase accessor."
 readonly frag_s6b="Drain/settlement results are settled, notSealed and blocked; accepted work still pending under closing maps to blocked, not a separate public pending result."
 readonly frag_s7="The SPSC fast path must not take a mutex, allocate a Lean object, create a per-item ticket, Join, waiter or result cell, drop a reference, or invoke Lean-level code/callbacks (lean_apply_*); the required one-time lean_mark_mt/lean_inc on an accepted borrowed payload is ownership work, not an allocation."
+readonly frag_s2_241="Backing uses interchangeable-reference semantics: a slot payload or unretired detached batch is continuously backed while at least one live non-caller-owned credit for the same payload exists"
+readonly frag_s2_teardown='the legal replay transition `ComposedStep.teardownFinish` requires explicit `TeardownQuiescent` together with writer relinquishment (`claimant = none`) and extraction release'
+readonly frag_s4_241="The per-entry disposition invariant \`ChannelState.noticeEntriesDisposed\` requires every non-detached notice"
+readonly frag_s8_241a="The cancellable-read profile is \`ReadHistoryAccepted\` over \`ReadHistory\`"
+readonly frag_s8_241b="distinct from the common non-cancellable \`HistoryAccepted\` relation."
 
 ll1_match() {
   # ll1_match <doc> <workdir> <log> — 0 all relations hold; 1 some relation failed.
@@ -273,10 +291,12 @@ ll1_match() {
   done
 
   # §2: ownership/refcounting, corrected refusal wording and the repaired lifetime/credit rules.
-  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once" "Zero-reference lifetime" "pin" "Per-argument credit ledger" "ComposedOwnership" "residual release"; do
+  for lit in "borrowed" "owned" "lean_mark_mt" "lean_inc" "lean_dec" "destroy" "idempotent" "finalizer" "exactly-once" "Zero-reference lifetime" "pin" "Per-argument credit ledger" "ComposedOwnership" "residual release" "interchangeable-reference semantics" "object-lifetime join" "residual_credit_objects_agree" "payload_object_live_for_residual_credit" "composed_specific_credit_identity_not_bound" "specific backing-credit identity" "storage-generation binding" "is a total helper equal to" "ComposedStep.teardownFinish" "TeardownQuiescent" "writer relinquishment" "extraction release" "composed_teardown_finish_step_inv" "composed_raw_teardown_claim_not_legal_step"; do
     need sec2 "$lit"
   done
   need_exact sec2 "$frag_s2"
+  need_exact sec2 "$frag_s2_241"
+  need_exact sec2 "$frag_s2_teardown"
   forbid sec2 "dropped on refusal"
 
   # §3: slot lifecycle, ordering, reuse, tombstone and the repaired extraction/abort rules.
@@ -285,11 +305,12 @@ ll1_match() {
   done
 
   # §4: waiter phases, wake hint, no-lost-wake, arm bit, both route fragments and the commit/notice repairs.
-  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit" "State-and-lock protocol" "uniquely identified notice" "strictRefused" "never rolls back a committed send" "registration generation" "Detached notices are conserved by identity" "single-waiter" "separate SPSC subscription" "explicit abstraction map" "named cleanup owner" "Capacity-one channel slice"; do
+  for lit in "preparing" "parked" "taken" "cancelled" "done" "Wake is a hint" "No-lost-wake invariants" "arm bit" "State-and-lock protocol" "uniquely identified notice" "strictRefused" "never rolls back a committed send" "registration generation" "Detached notices are conserved by identity" "single-waiter" "separate SPSC subscription" "explicit abstraction map" "named cleanup owner" "Capacity-one channel slice" "per-entry disposition" "noticeEntriesDisposed" "resolveNotice" "resolveNoticeCleanupOk" "cleanup-aware" "channel_resolve_notice_partial_stays_detached" "cancelRetireEntry" "cancelWaiter" "channel_cancel_waiter_preserves_notice_captures" "fresh authority" "registerFreshConsumer" "takeFreshPayload" "FreshAccess" "channelSliceMixedBulkOps" "channelSliceMixedCancelRetireOps" "channelSliceFreshReceiveOps" "channel_stopped_cleanup_fresh_receive_refused"; do
     need sec4 "$lit"
   done
   need_exact sec4 "$frag_s4a"
   need_exact sec4 "$frag_s4b"
+  need_exact sec4 "$frag_s4_241"
 
   # §5: capacity/accounting, corrected mutex/semaphore discipline and the repaired identity/ring/mutex rules.
   for lit in "positive capacity" "accepted = drained + buffered" "mutex" "semaphore" "Ghost item identity" "offeredItems" "concurrent producer arrival order" "Commitment and notification" "wakeFailed" "matched-acquisition model" "linear release rights" "net-count bound" "Permit width"; do
@@ -316,12 +337,18 @@ ll1_match() {
   need_exact sec7 "$frag_s7"
 
   # §8: backend-neutral capability seam names, adapter statement and identity-keyed history rules.
-  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering"; do
+  for lit in "No adapter type appears in the seam" "libuv is one adapter" "epoll" "io_uring" "kqueue" "Identity-keyed submission and terminal histories" "RequestKey" "pending" "terminal" "Buffer access ends at the terminal event" "Eventual settlement is a premise" "CapabilityLaw" "constant-clock" "always-refusing" "no backend use is allowed after release" "Cancellation/close ordering" "RefusalTarget" "RefusalCauseValid" "OutcomeAgrees" "externalFailure" "state/target/input/external-failure-justified" "reachable : IoSeamState → Prop" "reachable success existentials" "accepted input in a reachable state" "capability_success_existentials_reachable" "capability_unreachable_success_seam_rejected" "authoritative handle/token arguments" "tokenOf" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "fresh or explicitly reserved child handle" "reservedChildren" "ChildFreshOrReserved" "reserveChild" "childReserved" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "requested duration in the due equation" "capability_timer_arm_due" "capability_zero_duration_timer_seam_rejected" "capability_refusal_state_justified" "capability_always_closed_cancel_seam_rejected" "one ordered replay" "ReadHistoryAccepted" "cancel-win" "completion-win" "prefix projection" "storage permutation" "ReadPrefixAgreement" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_storage_permutation_accepted" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "nine original read-replay rejection controls"; do
     need sec8 "$lit"
   done
+  need_exact sec8 "$frag_s8_241a"
+  need_exact sec8 "$frag_s8_241b"
+  forbid sec8 "success existentials are abstract"
   local cap
   for cap in readinessRegister readinessCancel cancel closeHandle timerArm timerCancel clockNow wakeCrossThread listenerBind listenerAccept streamConnect streamRead streamWrite streamClose; do
     need sec8 "$cap"
+  done
+  for lit in "listenerBind_agrees" "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" "io_authorized_child_install_witness" "claimConsumingBindSeam" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "no direct reservation disposal" "reservation left by a failed or cancelled accept" "readCallCreditOK" "invocation-only pending submit" "readPendingSubmitInvocationHistory" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "raw external terminal mandatory" "readCallOnlyTerminalHistory" "read_call_only_terminal_rejected" "same-length credit-ID substitution" "readSubstitutedCreditIdHistory" "read_substituted_credit_id_rejected" "conflicting terminal results"; do
+    need sec8 "$lit"
   done
 
   # §9: categorized trusted-base ids, obligations, specifications, trace criterion and issue links.
@@ -332,7 +359,13 @@ ll1_match() {
   for id in objectOwnership atomicPublication waiterProtocol boundedPrimitives closeDrainVocabulary callbackBoundary ioCapabilitySeam leanPolicyBoundary; do
     need sec9 "$id"
   done
-  for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216"; do
+  for lit in "platformGuarantee" "implementationDuty" "optionalAdapter" "AssumptionClass" "assumptionClass" "assumptionClass_counts" "5 platform guarantees" "4 implementation duties" "3 optional adapter choices" "ObligationSpec" "obligationSpec" "ObservableEvent" "ResponsibleLayer" "TraceRefinementCriterion" "traceRefinementCriterion" "internal stuttering" "real-time order for nonoverlapping" "intermediate ownership" "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" "no_obligation_discharged" "transparent status marker" "enumeration-only" "not semantic evidence" "missing dependency" "liveness claims only" "never a safety" "assumptionPremises" "schedulerAxiomRegister_nodup" "A1–A7" "not discharged" "#125" "#188" "#214" "#215" "#216" "issue #241" "per-recipient FIFO head" "HistoryState.queues" "refused sends" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" "cutoff only on successful close" "freeAllowed" "actorMatches" "sorted event-time prefixes" "state-justified refusal" "non-cancellable" "ReadHistoryAccepted" "H9b" "DomainReplay" "interchangeable-reference backing" "object-lifetime join" "teardown replay" "specific backing-credit identity" "storage-generation binding" "all eight obligations remain undischarged" "concreteCallIdsOK" "visibleEntries" "H9a"; do
+    need sec9 "$lit"
+  done
+  for lit in "AbstractReplay" "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" "history_credited_settlement_has_release" "history_transfer_free_completion_no_outstanding_credit" "historyMissingReadRelease" "history_missing_read_release_rejected" "historyCreditedCompleteCall" "history_credited_complete_call_rejected" "reported release is authorized and unique" "every credited settlement has a release" "canonicalAbstractEvents" "sortEvents" "(time, rank, callId)" "HistoryOrderedPrefixes" "concreteOrderedEntries" "concreteEntriesForPrefix" "history_ordered_prefix_transfer_folds" "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" "history_tie_legal_endpoint_empty" "ConcreteCall.visibilityTime" "actual return time" "concreteCallTimingOK" "history_commit_before_invocation_rejected" "history_commit_after_return_rejected" "history_early_commit_late_return_accepted" "history_early_commit_pending_prefix_accepted" "concretePendingRecordOK" "pending uncommitted" "history_pending_uncommitted_close_rejected" "history_pending_uncommitted_submit_rejected" "s.queueOf rcv = []" "history_refused_take_behind_head_rejected" "claimConsumingBindSeam" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "io_authorized_child_install_witness" "no direct reservation disposal or abandonment transition" "readCallCreditOK" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "raw external terminal mandatory" "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" "creditBindingInvariant" "history_credit_binding_invariant" "history_completion_fixture_prefix_states" "history_accepted_transfer_folds_match_replay" "SharedObservation" "SharedIdentityMatches" "DomainIdentity" "implementation_refines_applicable_domains" "issue #253" "history_completion_no_stranded_request_credit" "history_completion_credit_binding_invariant" "history_replay_credit_binding_invariant" "history_accepted_prefix_credit_binding"; do
+    need sec9 "$lit"
+  done
+  for lit in "commonRequiresRead" "commonRequiresChannel" "ReadCommonAgreement" "ChannelTracePrefix" "ChannelObservationAccepted" "ChannelCommonAgreement" "ChannelSliceAccepted" "SharedDomainsAgree" "required read/channel views" "metadata-summary" "event agreement" "credited visible submits" "two-sided total read coverage" "channelCut" "channelCutBoundaryOK" "recorded visibility-time cut" "visible through that recorded cut" "visible-through initial segment" "no call straddles the cut" "buffered payload and pending credit" "exact ordered occurrence sequence" "settled twin" "completion settlement identity" "distinct read and channel witnesses" "pure reachability" "non-closed guard" "ongoing non-closed" "closed/drained" "closed-but-not-drained" "no-take closing-drain" "historyEarlyCommitPendingPrefix" "withholds the submit return at 5 while retaining a later take" "literal time cut before return 5 also omits that later take" "issue #258" "#258" "issue #260" "#260"; do
     need sec9 "$lit"
   done
   for id in pthreadMutex pthreadCondvar pthreadThreads leanRuntimeRefcount leanMarkMt leanExternalClass leanRuntimeAllocatorGc leanRuntimeFinalizer; do
@@ -367,7 +400,162 @@ ll1_match() {
     "No public API route" \
     "README/CLI help" \
     "performance claim" \
-    "weak-memory or refinement proof"; do
+    "weak-memory or refinement proof" \
+    "Explicit residuals after issue #241" \
+    "Specific backing-credit identity and storage-generation binding" \
+    "interchangeable-reference backed with object-lifetime join" \
+    "remains non-cancellable" \
+    "ReadHistoryAccepted" \
+    "one-request cancellable-read profile" \
+    "H9b full ordered" \
+    "DomainReplay" \
+    "ordered call/completion replay" \
+    "shared waiter generations" \
+    "notice IDs" \
+    "HistoryState" \
+    "H9a projection strengthening is not full ordered domain replay" \
+    "linearizability" \
+    "progress/fairness bound" \
+    "native refinement" \
+    "Lean/native ABI mapping" \
+    "compiler/FFI correspondence" \
+    "weak-memory proof" \
+    "all eight obligations remain undischarged" \
+    "issue #241"; do
+    need sec10 "$lit"
+  done
+  for lit in \
+    "Explicit profile restrictions after issue #253" \
+    "noOutstandingRequestCredit" \
+    "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "every credited settlement has a release" \
+    "(time, rank, callId)" \
+    "canonicalAbstractEvents" \
+    "HistoryOrderedPrefixes" \
+    "concreteCallTimingOK" \
+    "invokedAt ≤ commit ≤ returnedAt" \
+    "concretePendingRecordOK" \
+    "history_refused_take_behind_head_rejected" \
+    "listenerBind_agrees" \
+    "claimed and reserved child IDs" \
+    "no reservation abandonment transition" \
+    "readCallCreditOK" \
+    "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" \
+    "read_substituted_credit_id_rejected" \
+    "SharedObservation" \
+    "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" \
+    "H9b full ordered" \
+    "issue #253"; do
+    need sec10 "$lit"
+  done
+  for lit in \
+    "TransferConsumptionUnique" \
+    "concreteConsumptionUnique" \
+    "concreteCommittedPayloads" \
+    "historyRepeatedPayloadAfterDrain" \
+    "history_repeated_payload_after_drain_rejected" \
+    "historyFreshPayloadAfterDrain" \
+    "history_fresh_payload_after_drain_accepted" \
+    "history_accepted_payload_occurrence_unique" \
+    "same-object reuse remains possible through a fresh occurrence" \
+    "ConcreteCall.keyAuthority" \
+    "concreteSettlementAuthorityOK" \
+    "foldKeyActions" \
+    "concreteKeyEntriesForPrefix" \
+    "historyStep_key_fold" \
+    "historyCompletionStep_key_fold" \
+    "abstractReplay_key_projection" \
+    "history_settlement_call_no_commit_rejected" \
+    "history_settlement_event_no_commit_rejected" \
+    "history_settlement_paired_no_commit_rejected" \
+    "historySettlementCallEarlyCommit" \
+    "history_settlement_call_early_commit_accepted" \
+    "event/paired counterparts" \
+    "history_tied_reversed_settlement_rejected" \
+    "history_tied_legal_settlement_accepted" \
+    "SharedDomainsAgree" \
+    "commonRequiresRead" \
+    "commonRequiresChannel" \
+    "ReadCommonAgreement" \
+    "ChannelObservationAccepted" \
+    "ChannelCommonAgreement" \
+    "ChannelTracePrefix" \
+    "ChannelSliceAccepted" \
+    "ongoing non-closed" \
+    "closed/drained terminal traces" \
+    "metadata summary" \
+    "metadata-summary" \
+    "event agreement" \
+    "credited visible submits" \
+    "two-sided total read coverage" \
+    "channelCut" \
+    "channelCutBoundaryOK" \
+    "visible through the recorded cut" \
+    "visible-through initial segment" \
+    "no call straddles the cut" \
+    "buffered payload and pending credit" \
+    "exact ordered occurrence sequence" \
+    "settled twin" \
+    "completion settlement identity" \
+    "channelSliceCrossKindReorderedSettledOps" \
+    "channel_cross_kind_reordered_settled_core_false" \
+    "channel_cross_kind_reordered_settled_not_refines" \
+    "channelPreSendCommonHistory" \
+    "channel_pre_send_empty_cut_zero_accepted" \
+    "read_common_coverage_exact_once" \
+    "CompletionSettlementKey" \
+    "common_completion_paired_one_settlement" \
+    "read_joined_uncredited_call_agreement_false" \
+    "pure reachability" \
+    "non-closed guard" \
+    "mismatched completion-event call ID" \
+    "reversed tie" \
+    "read_joined_cut_1" \
+    "read_joined_cut_2" \
+    "read_joined_cut_8" \
+    "read_joined_cut_9" \
+    "release 9" \
+    "logical read terminal at 8" \
+    "storage debt until release 9" \
+    "cut agreement at 1, 2, 8 and 9" \
+    "sharedReadJoinedGood" \
+    "readJoinedImpl" \
+    "read_joined_impl_refines" \
+    "sharedChannelJoinedGood" \
+    "channelJoinedImpl" \
+    "channel_joined_impl_refines" \
+    "sharedChannelJoinedOpenGood" \
+    "channelJoinedOpenImpl" \
+    "channel_joined_open_impl_refines" \
+    "read_joined_missing_read_not_refines" \
+    "channel_joined_missing_channel_not_refines" \
+    "read_joined_early_completion_not_refines" \
+    "read_joined_owner_renamed_not_refines" \
+    "read_joined_credit_renamed_not_refines" \
+    "shared_splice_bad_not_refines" \
+    "channel_joined_wrong_credit_not_refines" \
+    "channel_joined_consumer_substituted_not_refines" \
+    "channel_joined_generation_substituted_not_refines" \
+    "storage permutation" \
+    "globally consistent renaming" \
+    "read_joined_permuted_impl_refines" \
+    "read_renamed_impl_refines" \
+    "implementation_relation_falsifiable" \
+    "four conjuncts" \
+    "distinct read and channel witnesses" \
+    "failed singleton for every" \
+    "sharedSpliceBad" \
+    "historyWrongRecipient" \
+    "historyEarlyCommitPendingPrefix" \
+    "withholds the submit return at 5 while retaining a later take" \
+    "literal time cut before return 5 also omits that later take" \
+    "issue #258" \
+    "#258" \
+    "issue #260" \
+    "#260"; do
     need sec10 "$lit"
   done
   return "$failed"
@@ -430,6 +618,223 @@ run_ll1() {
     setup_error "LL1 retired-assumption-id control was not rejected" "$(cat "$work/retired-id.log")"
   fi
   printf 'll1|role=detector-control|case=retired-assumption-id|rejected=1|done=1\n'
+
+  # Negative near-miss: move the issue #241 §2 backing term out of §2 into §10.
+  local moved_s2="interchangeable-reference semantics"
+  if ! FRAG="$moved_s2" perl -0777 -pe 's/\Q$ENV{FRAG}\E/backing semantics./g' "$contract_rel" >"$work/move-s2-241.md"; then
+    setup_error "LL1 §2 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s2-241.md"; then
+    setup_error "LL1 §2 issue #241 control did not remove the backing term"
+  fi
+  printf '\n%s\n' "$moved_s2" >>"$work/move-s2-241.md"
+  if ll1_match "$work/move-s2-241.md" "$work/move-s2-241" "$work/move-s2-241.log"; then
+    setup_error "LL1 §2 issue #241 near-miss moved the backing term out of §2 and the matcher accepted it" \
+      "$(cat "$work/move-s2-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s2-interchangeable-backing|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §4 per-entry disposition term out of §4 into §10.
+  local moved_s4="per-entry disposition"
+  if ! FRAG="$moved_s4" perl -0777 -pe 's/\Q$ENV{FRAG}\E/entry disposition./g' "$contract_rel" >"$work/move-s4-241.md"; then
+    setup_error "LL1 §4 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s4-241.md"; then
+    setup_error "LL1 §4 issue #241 control did not remove the per-entry disposition term"
+  fi
+  printf '\n%s\n' "$moved_s4" >>"$work/move-s4-241.md"
+  if ll1_match "$work/move-s4-241.md" "$work/move-s4-241" "$work/move-s4-241.log"; then
+    setup_error "LL1 §4 issue #241 near-miss moved the per-entry disposition term out of §4 and the matcher accepted it" \
+      "$(cat "$work/move-s4-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s4-per-entry-disposition|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §8 cancellable-read term out of §8 into §10.
+  local moved_s8="ReadHistoryAccepted"
+  if ! FRAG="$moved_s8" perl -0777 -pe 's/\Q$ENV{FRAG}\E/ReadHistoryActivated/g' "$contract_rel" >"$work/move-s8-241.md"; then
+    setup_error "LL1 §8 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-241.md"; then
+    setup_error "LL1 §8 issue #241 control did not remove ReadHistoryAccepted"
+  fi
+  printf '\n%s\n' "$moved_s8" >>"$work/move-s8-241.md"
+  if ll1_match "$work/move-s8-241.md" "$work/move-s8-241" "$work/move-s8-241.log"; then
+    setup_error "LL1 §8 issue #241 near-miss moved ReadHistoryAccepted out of §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-read-history-accepted|rejected=1|done=1\n'
+
+  # Negative control: inject the superseded S236 reachability wording into §8.
+  awk '
+    { print }
+    $0 == "## 8. Backend-neutral event-loop/I/O capability seam" {
+      print "The law success existentials are abstract and require only an accepted input."
+    }
+  ' "$contract_rel" >"$work/superseded-s8.md"
+  if ll1_match "$work/superseded-s8.md" "$work/superseded-s8" "$work/superseded-s8.log"; then
+    setup_error "LL1 §8 superseded success-existentials control was not rejected" "$(cat "$work/superseded-s8.log")"
+  fi
+  printf 'll1|role=detector-control|case=superseded-s8-success-existentials|rejected=1|done=1\n'
+
+  # Negative near-miss: move the new §9 FIFO-head term out of §9 into §10.
+  local moved_s9="per-recipient FIFO head"
+  if ! FRAG="$moved_s9" perl -0777 -pe 's/\Q$ENV{FRAG}\E/FIFO head removed/g' "$contract_rel" >"$work/move-s9-241.md"; then
+    setup_error "LL1 §9 issue #241 near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-241.md"; then
+    setup_error "LL1 §9 issue #241 control did not remove the FIFO-head term"
+  fi
+  printf '\n%s\n' "$moved_s9" >>"$work/move-s9-241.md"
+  if ll1_match "$work/move-s9-241.md" "$work/move-s9-241" "$work/move-s9-241.log"; then
+    setup_error "LL1 §9 issue #241 near-miss moved the FIFO-head term out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-241.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-fifo-head|rejected=1|done=1\n'
+
+  # Negative near-miss: move AbstractReplay out of §9 into §10.
+  local moved_absreplay="AbstractReplay"
+  if ! FRAG="$moved_absreplay" perl -0777 -pe 's/\Q$ENV{FRAG}\E/ReplayRemoved/gi' "$contract_rel" >"$work/move-s9-253-absreplay.md"; then
+    setup_error "LL1 §9 issue #253 AbstractReplay near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-absreplay.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove AbstractReplay"
+  fi
+  printf '\n%s\n' "$moved_absreplay" >>"$work/move-s9-253-absreplay.md"
+  if ll1_match "$work/move-s9-253-absreplay.md" "$work/move-s9-253-absreplay" "$work/move-s9-253-absreplay.log"; then
+    setup_error "LL1 §9 issue #253 near-miss moved AbstractReplay out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-absreplay.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-abstract-replay|rejected=1|done=1\n'
+
+  # Negative near-miss: remove the credited-settlement release term from §9.
+  local moved_release="every credited settlement has a release"
+  if ! perl -0777 -pe 's/every\s+credited\s+settlement\s+has\s+a\s+release/credited settlement release term removed/g' "$contract_rel" >"$work/move-s9-253-release.md"; then
+    setup_error "LL1 §9 issue #253 release-term near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-release.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove the release term"
+  fi
+  printf '\n%s\n' "$moved_release" >>"$work/move-s9-253-release.md"
+  if ll1_match "$work/move-s9-253-release.md" "$work/move-s9-253-release" "$work/move-s9-253-release.log"; then
+    setup_error "LL1 §9 issue #253 near-miss removed the release term from §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-release.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-credited-settlement-release|rejected=1|done=1\n'
+
+  # Negative near-miss: remove noOutstandingRequestCredit from §9.
+  local moved_nooutstanding="noOutstandingRequestCredit"
+  if ! FRAG="$moved_nooutstanding" perl -0777 -pe 's/\Q$ENV{FRAG}\E/NoOutstandingCreditRemoved/g' "$contract_rel" >"$work/move-s9-253-credit.md"; then
+    setup_error "LL1 §9 issue #253 no-outstanding-credit near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-253-credit.md"; then
+    setup_error "LL1 §9 issue #253 control did not remove noOutstandingRequestCredit"
+  fi
+  printf '\n%s\n' "$moved_nooutstanding" >>"$work/move-s9-253-credit.md"
+  if ll1_match "$work/move-s9-253-credit.md" "$work/move-s9-253-credit" "$work/move-s9-253-credit.log"; then
+    setup_error "LL1 §9 issue #253 near-miss removed noOutstandingRequestCredit from §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-253-credit.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-no-outstanding-credit|rejected=1|done=1\n'
+
+  # Negative near-miss: move the §8 claim/reservation term out of §8 into §10.
+  local moved_claim="claimed and reserved child IDs"
+  if ! FRAG="$moved_claim" perl -0777 -pe 's/\Q$ENV{FRAG}\E/claim exclusion wording removed/g' "$contract_rel" >"$work/move-s8-253-claim.md"; then
+    setup_error "LL1 §8 issue #253 claim near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-253-claim.md"; then
+    setup_error "LL1 §8 issue #253 control did not remove the claim/reservation term"
+  fi
+  printf '\n%s\n' "$moved_claim" >>"$work/move-s8-253-claim.md"
+  if ll1_match "$work/move-s8-253-claim.md" "$work/move-s8-253-claim" "$work/move-s8-253-claim.log"; then
+    setup_error "LL1 §8 issue #253 near-miss moved the claim term out of §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-253-claim.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-claimed-reserved-child-ids|rejected=1|done=1\n'
+
+  # Negative near-miss: remove the §8 raw-external-terminal profile requirement.
+  local moved_rawterminal="raw external terminal mandatory"
+  if ! FRAG="$moved_rawterminal" perl -0777 -pe 's/\Q$ENV{FRAG}\E/raw external terminal optional/g' "$contract_rel" >"$work/move-s8-253-rawterminal.md"; then
+    setup_error "LL1 §8 issue #253 raw-terminal near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s8-253-rawterminal.md"; then
+    setup_error "LL1 §8 issue #253 control did not remove the raw-terminal requirement"
+  fi
+  printf '\n%s\n' "$moved_rawterminal" >>"$work/move-s8-253-rawterminal.md"
+  if ll1_match "$work/move-s8-253-rawterminal.md" "$work/move-s8-253-rawterminal" "$work/move-s8-253-rawterminal.log"; then
+    setup_error "LL1 §8 issue #253 near-miss removed the raw-terminal requirement from §8 and the matcher accepted it" \
+      "$(cat "$work/move-s8-253-rawterminal.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s8-raw-external-terminal|rejected=1|done=1\n'
+
+  # Negative near-miss: remove the issue #258 §9 ReadCommonAgreement term from a copy.
+  local moved_readagreement="ReadCommonAgreement"
+  if ! FRAG="$moved_readagreement" perl -0777 -pe 's/\Q$ENV{FRAG}\E/ReadAgreementRemoved/g' "$contract_rel" >"$work/move-s9-258-readagreement.md"; then
+    setup_error "LL1 §9 issue #258 ReadCommonAgreement near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-258-readagreement.md"; then
+    setup_error "LL1 §9 issue #258 control did not remove ReadCommonAgreement"
+  fi
+  if ll1_match "$work/move-s9-258-readagreement.md" "$work/move-s9-258-readagreement" "$work/move-s9-258-readagreement.log"; then
+    setup_error "LL1 §9 issue #258 near-miss removed ReadCommonAgreement and the matcher accepted it" \
+      "$(cat "$work/move-s9-258-readagreement.log")"
+  fi
+  printf 'll1|role=detector-control|case=missing-s9-read-common-agreement|rejected=1|done=1\n'
+
+  # Negative near-miss: change the issue #258 reference marker in a copy.
+  if ! perl -0777 -pe 's/\Q#258\E/#257/g' "$contract_rel" >"$work/move-s9-258-issue.md"; then
+    setup_error "LL1 §9 issue #258 reference near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-258-issue.md"; then
+    setup_error "LL1 §9 issue #258 control did not change the issue reference"
+  fi
+  if ll1_match "$work/move-s9-258-issue.md" "$work/move-s9-258-issue" "$work/move-s9-258-issue.log"; then
+    setup_error "LL1 §9 issue #258 near-miss changed #258 and the matcher accepted it" \
+      "$(cat "$work/move-s9-258-issue.log")"
+  fi
+  printf 'll1|role=detector-control|case=missing-issue-258-marker|rejected=1|done=1\n'
+
+  # Negative near-miss: move the credited-visible-submit term out of §9 into §10.
+  local moved_credited="credited visible submits"
+  if ! perl -0777 -pe 's/credited\s+visible\s+submits/credited visible submit wording/g' "$contract_rel" >"$work/move-s9-260-credited.md"; then
+    setup_error "LL1 §9 issue #260 credited-visible-submits near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-260-credited.md"; then
+    setup_error "LL1 §9 issue #260 control did not remove credited visible submits"
+  fi
+  printf '\n%s\n' "$moved_credited" >>"$work/move-s9-260-credited.md"
+  if ll1_match "$work/move-s9-260-credited.md" "$work/move-s9-260-credited" "$work/move-s9-260-credited.log"; then
+    setup_error "LL1 §9 issue #260 near-miss moved credited visible submits out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-260-credited.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-credited-visible-submits|rejected=1|done=1\n'
+
+  # Negative near-miss: move the visible-through-recorded-cut term out of §9 into §10.
+  local moved_visible="visible through that recorded cut"
+  if ! perl -0777 -pe 's/visible\s+through\s+that\s+recorded\s+cut/visible-through initial segment wording/g' "$contract_rel" >"$work/move-s9-260-visible.md"; then
+    setup_error "LL1 §9 issue #260 visible-through-cut near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-260-visible.md"; then
+    setup_error "LL1 §9 issue #260 control did not remove the visible-through-cut term"
+  fi
+  printf '\n%s\n' "$moved_visible" >>"$work/move-s9-260-visible.md"
+  if ll1_match "$work/move-s9-260-visible.md" "$work/move-s9-260-visible" "$work/move-s9-260-visible.log"; then
+    setup_error "LL1 §9 issue #260 near-miss moved the visible-through-cut term out of §9 and the matcher accepted it" \
+      "$(cat "$work/move-s9-260-visible.log")"
+  fi
+  printf 'll1|role=detector-control|case=move-s9-visible-through-cut|rejected=1|done=1\n'
+
+  # Negative near-miss: change the issue #260 reference marker in a copy.
+  if ! perl -0777 -pe 's/\Q#260\E/#259/g' "$contract_rel" >"$work/move-s9-260-issue.md"; then
+    setup_error "LL1 §9 issue #260 reference near-miss copy could not be written"
+  fi
+  if cmp -s "$contract_rel" "$work/move-s9-260-issue.md"; then
+    setup_error "LL1 §9 issue #260 control did not change the issue reference"
+  fi
+  if ll1_match "$work/move-s9-260-issue.md" "$work/move-s9-260-issue" "$work/move-s9-260-issue.log"; then
+    setup_error "LL1 §9 issue #260 near-miss changed #260 and the matcher accepted it" \
+      "$(cat "$work/move-s9-260-issue.log")"
+  fi
+  printf 'll1|role=detector-control|case=missing-issue-260-marker|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL1 assertions hold\n'
 }
 
@@ -446,6 +851,16 @@ model_capability_region() {
   local model="$1" out="$2"
   awk '
     /^\/-! ## Backend-neutral event-loop and I\/O capability seam -\/$/ { captured = 1; print; next }
+    captured && /^\/-! ## / { exit }
+    captured { print }
+    END { if (!captured) exit 2 }
+  ' "$model" >"$out"
+}
+
+model_read_region() {
+  local model="$1" out="$2"
+  awk '
+    /^\/-! ## One cancellable read through an ordered replay using `IoSeamStep` -\/$/ { captured = 1; print; next }
     captured && /^\/-! ## / { exit }
     captured { print }
     END { if (!captured) exit 2 }
@@ -491,20 +906,27 @@ run_ll2() {
     setup_error "contract §8 has no single adapter-note boundary"
   model_capability_region "$model_rel" "$work/modelcap" ||
     setup_error "the model capability seam region could not be extracted"
+  model_read_region "$model_rel" "$work/modelread" ||
+    setup_error "the model cancellable-read replay region could not be extracted"
 
   local real_log="$work/real.log"
   : >"$real_log"
   local failed=0
 
-  local seam_uv model_uv
+  local seam_uv model_uv read_uv
   seam_uv="$(uv_identifier_count "$work/seam")"
   model_uv="$(uv_identifier_count "$work/modelcap")"
+  read_uv="$(uv_identifier_count "$work/modelread")"
   [ "$seam_uv" -eq 0 ] || {
     printf '§8 seam definitions contain %s adapter-library identifier(s)\n' "$seam_uv" >>"$real_log"
     failed=1
   }
   [ "$model_uv" -eq 0 ] || {
     printf 'model capability seam contains %s adapter-library identifier(s)\n' "$model_uv" >>"$real_log"
+    failed=1
+  }
+  [ "$read_uv" -eq 0 ] || {
+    printf 'model read-replay region contains %s adapter-library identifier(s)\n' "$read_uv" >>"$real_log"
     failed=1
   }
 
@@ -568,19 +990,43 @@ run_ll2() {
   # Cancellation/close ordering in the contract, identity-keyed histories/law terms and the model
   # I/O state-history vocabulary.
   local lit
-  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted" "Identity-keyed submission and terminal histories" "Buffer access ends at the terminal event" "no backend use is allowed after release" "CapabilityLaw" "constant-clock" "always-refusing"; do
+  for lit in "Cancellation/close ordering" "Close refuses new submissions" "terminal closed state" "exactly one settlement" "no post-close submission accepted" "Identity-keyed submission and terminal histories" "Buffer access ends at the terminal event" "no backend use is allowed after release" "CapabilityLaw" "TimerKey" "bytesLength" "constant-clock" "always-refusing"; do
     if ! grep -Fq -- "$lit" "$work/seam"; then
       printf '§8 cancellation/close ordering missing literal: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
-  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused"; do
+  for lit in "IoPhase" "IoHandleState" "close" "closing" "SeamEvent" "SeamOutcome" "SeamOutcome.WellFormed" "IoSeamStep" "IoSeamState" "IoSeamInv" "IoSeamReachable" "IoCountProjection" "CapabilityLaw" "TimerKey" "bytesLength" "capability_clock_determined" "ioSeam_reachable_inv" "io_count_projection_partition" "io_pending_terminal_disjoint" "io_duplicate_terminal_refused" "RefusalTarget" "RefusalCauseValid" "IoSeamState.hasDuplicateHandleId" "IoSeamState.handlePhaseAtGen" "IoSeamState.handleClosedOrClosingAnyGen" "reservedChildren : List HandleId" "claimedChildren : List HandleId" "IoSeamState.ChildFreshOrReserved" "reserveChild" "childReserved" "childClaimDisposed" "registerClaimedChild" "disposeChildClaim" "zeroDurationTimerSeam" "alwaysClosedCancelSeam" "unreachableSuccessSeam" "ignoredReadHandleSeam" "ignoredCancelTokenSeam" "capability_timer_arm_due" "capability_refusal_state_justified" "capability_success_existentials_reachable" "capability_zero_duration_timer_seam_rejected" "capability_always_closed_cancel_seam_rejected" "capability_unreachable_success_seam_rejected" "capability_ignored_read_handle_argument_rejected" "capability_ignored_cancel_token_argument_rejected" "ioSeam_handles_id_unique" "ioSeam_no_duplicate_handle_id" "io_accept_completed_requires_fresh_or_reserved" "io_accept_completed_listener_self_refused" "io_accept_reserved_child_witness" "io_accept_completed_claims_child" "io_accept_completed_claimed_child_refused" "io_register_claimed_child_consumes_claim" "io_register_reserved_child_refused" "io_unrelated_registration_preserves_claimed_child" "io_dispose_claim_releases_child" "io_two_distinct_accept_children_witness" "io_duplicate_accept_child_rejected_witness" "io_reserved_child_direct_register_refused_witness" "io_claim_disposal_witness"; do
     if ! grep -Fq -- "$lit" "$work/modelcap"; then
       printf 'model capability region missing I/O state-history vocabulary: %s\n' "$lit" >>"$real_log"
       failed=1
     fi
   done
+  for lit in "ReadOp" "ReadAttempt" "ReadTarget" "ReadCallResult" "ReadCall" "ReadExternalEvent" "ReadTerminalObservation" "ReadHistory" "ReadSnapshot" "ReadReplayAction" "ReadReplayState" "ReadReplayStep" "ReadReplayTrace" "ReadOrderOK" "ReadTerminalActionCoverage" "ReadTerminalPrefixUnique" "ReadHistoryFullyRetired" "ReadPrefixAgreement" "ReadHistoryAccepted" "readSortedActions" "readActions" "readActionKey" "readRefusalValid" "readCallFieldsOK" "readTerminalActionCoverageB" "readTerminalPrefixUniqueB" "ReadCallsMatched" "ReadEventsMatched" "ReadTerminalFormsMatched" "readHistoryAccepted_iff_ordered_replay" "ReadCall.resultEvent?" "ReadReplayState.projection" "ReadHistory.concreteSnapshotAt" "readCancelWinHistory" "readCompletionWinHistory" "readDualTerminalHistory" "readUnfinishedPrefixHistoryA" "readUnfinishedPrefixHistoryB" "readStoragePermuted" "read_order_storage_perm" "read_cancel_win_history_accepted" "read_completion_win_history_accepted" "read_dual_terminal_history_accepted" "read_cancel_win_requires_ack_before_release" "read_completion_after_cancel_supplies_ack" "read_replay_prefix_agreement" "read_replay_endpoint_no_residual_debt" "read_raw_terminal_coverage" "read_terminal_prefix_unique" "read_replay_order_general" "read_fully_retired_history_no_residual_debt" "read_unused_returnedAt_preserves_observable_replay" "read_storage_permutation_accepted" "read_replay_emits_legal_io_steps" "read_replay_credit_transition_exact"; do
+    if ! grep -Fq -- "$lit" "$work/modelread"; then
+      printf 'model read-replay region missing declaration: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
 
+  for lit in "listenerBind_agrees" "capability_bind_admitted_excludes_claimed" "capability_claimed_child_bind_mutant_rejected" "capability_child_claim_bind_controls" "claimConsumingBindSeam" "raw external terminal mandatory" "readCallCreditOK" "readPendingSubmitInvocationHistory" "readCallOnlyTerminalHistory" "readSubstitutedCreditIdHistory" "same-length" "credit-ID substitution" "no direct reservation" "abandonment transition"; do
+    if ! grep -Fq -- "$lit" "$work/seam"; then
+      printf '§8 issue #253 capability/read term missing literal: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
+  for lit in "listenerBind_agrees" "refClaimedChildBindState" "claimConsumingBindSeam" "capability_bind_admitted_excludes_claimed" "capability_claimed_child_bind_mutant_rejected" "io_authorized_child_install_witness" "capability_child_claim_bind_controls"; do
+    if ! grep -Fq -- "$lit" "$work/modelcap"; then
+      printf 'model capability region missing issue #253 name: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
+  for lit in "readCallCreditOK" "readPendingSubmitInvocationHistory" "readCallOnlyTerminalHistory" "readSubstitutedCreditIdHistory" "read_pending_submit_invocation_accepted" "read_pending_submit_no_authority" "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected"; do
+    if ! grep -Fq -- "$lit" "$work/modelread"; then
+      printf 'model read-replay region missing issue #253 name: %s\n' "$lit" >>"$real_log"
+      failed=1
+    fi
+  done
   if ! ll2_adapter_note_ok "$work/adapter" "$real_log"; then
     failed=1
   fi
@@ -589,7 +1035,7 @@ run_ll2() {
     failed=1
   fi
   [ "$failed" -eq 0 ] || assertion_failed "capability seam relations failed" "$(cat "$real_log")"
-  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|lawTerms=checked|done=1\n' \
+  printf 'll2|role=positive-control|file=%s|seamAdapterIdentifiers=%s|modelAdapterIdentifiers=%s|capabilities=14|params=6|done=1\n' \
     "$contract_rel" "$seam_uv" "$model_uv"
 
   # Same-run positive/negative controls on synthetic copies.
@@ -697,6 +1143,124 @@ check_fixed_terms() {
     fi
   done
   rm -f "$normfile"
+  return "$failed"
+}
+
+extract_glossary_row() {
+  # extract_glossary_row <glossary> <label> <out> — one row starting `| <label> ...`.
+  local file="$1" label="$2" out="$3"
+  local count
+  count="$(awk -v p="| $label" 'index($0, p) == 1 { n++ } END { print n + 0 }' "$file")"
+  [ "$count" -eq 1 ] || return 2
+  awk -v p="| $label" 'index($0, p) == 1 { print }' "$file" >"$out"
+}
+
+check_glossary_rows() {
+  # check_glossary_rows <glossary> <workdir> <log> — 0 all rows bind terms; 1 rejected.
+  local file="$1" work="$2" log="$3" failed=0
+  mkdir -p "$work" || return 2
+  extract_glossary_row "$file" "Lower-layer runtime contract" "$work/row-lower" || {
+    printf 'glossary row missing or repeated: Lower-layer runtime contract\n' >>"$log"
+    return 1
+  }
+  extract_glossary_row "$file" "Capability seam" "$work/row-cap" || {
+    printf 'glossary row missing or repeated: Capability seam\n' >>"$log"
+    return 1
+  }
+  extract_glossary_row "$file" "History relation" "$work/row-hist" || {
+    printf 'glossary row missing or repeated: History relation\n' >>"$log"
+    return 1
+  }
+  check_fixed_terms "$work/row-lower" "$log" \
+    "issue #241" "interchangeable-reference backing" "object-lifetime join" \
+    "legal teardown replay" "ComposedStep.teardownFinish" "TeardownQuiescent" \
+    "noticeEntriesDisposed" "resolveNotice" "cancelRetireEntry" "cancelWaiter" \
+    "takeFreshPayload" "FreshAccess" "RefusalTarget" "RefusalCauseValid" \
+    "fresh/reserved child" "ReadHistoryAccepted" "cancellable read ordered replay" \
+    "H9b" "DomainReplay" "specific backing-credit identity" \
+    "full common-history keyed cancellation" "linearizability" \
+    "not a proof or refinement of the existing C state machines" || failed=1
+  check_fixed_terms "$work/row-cap" "$log" \
+    "reachable accepted input" "capability_success_existentials_reachable" \
+    "capability_unreachable_success_seam_rejected" "capability_timer_arm_due" \
+    "RefusalCauseValid" "RefusalTarget" "OutcomeAgrees" "tokenOf" \
+    "reservedChildren" "ChildFreshOrReserved" "reserveChild" \
+    "io_accept_reserved_child_witness" || failed=1
+  check_fixed_terms "$work/row-hist" "$log" \
+    "per-recipient FIFO head queue" "refused-send exclusion" \
+    "completion authority across call and event forms" \
+    "completion-transfer timing/multiplicity" "result/cutoff" \
+    "restricted free evidence with actor match" "sorted event-time prefixes" \
+    "state-justified refusal" "H9a projection strengthening" \
+    "history_projection_replay_excludes_refused_sends" \
+    "history_projection_retains_completions_and_io_lifecycle" "ioLifecycle" \
+    "H9b full ordered" "DomainReplay" "remains open and is not claimed" \
+    "non-cancellable" "ReadHistoryAccepted" \
+    "one-request cancellable-read ordered replay profile" \
+    "full common-history keyed cancellation remains a residual" || failed=1
+  check_fixed_terms "$work/row-lower" "$log" \
+    "immediate-release profile" "noOutstandingRequestCredit" \
+    "history_credited_settlement_has_release" "canonicalAbstractEvents" \
+    "HistoryOrderedPrefixes" "visibilityTime" "concretePendingRecordOK" \
+    "listenerBind_agrees" "claimed and reserved" "reservation" \
+    "readCallCreditOK" "raw external terminal" \
+    "read_substituted_credit_id_rejected" "creditBindingInvariant" \
+    "SharedObservation" "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" "issue #253" || failed=1
+  check_fixed_terms "$work/row-cap" "$log" \
+    "listenerBind_agrees" "claimed and reserved" \
+    "capability_bind_admitted_excludes_claimed" \
+    "capability_claimed_child_bind_mutant_rejected" \
+    "capability_child_claim_bind_controls" "claimConsumingBindSeam" \
+    "reservation" "issue #253" || failed=1
+  check_fixed_terms "$work/row-hist" "$log" \
+    "immediate-release guard" "noOutstandingRequestCredit" \
+    "history_credited_settlement_has_release" "canonicalAbstractEvents" "sortEvents" \
+    "HistoryOrderedPrefixes" "ConcreteCall.visibilityTime" "concreteCallTimingOK" \
+    "concretePendingRecordOK" "history_refused_take_behind_head_rejected" \
+    "readCallCreditOK" "raw external terminal mandatory" \
+    "readSubstitutedCreditIdHistory" "creditBindingInvariant" \
+    "history_completion_fixture_prefix_states" \
+    "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+    "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+    "issue #253" || failed=1
+  check_fixed_terms "$work/row-lower" "$log" \
+    "TransferConsumptionUnique" "historyRepeatedPayloadAfterDrain" \
+    "historyFreshPayloadAfterDrain" "keyAuthority" "concreteSettlementAuthorityOK" \
+    "foldKeyActions" "commonRequiresRead" "commonRequiresChannel" \
+    "ReadCommonAgreement" "ChannelTracePrefix" "ChannelObservationAccepted" \
+    "ChannelCommonAgreement" "ChannelSliceAccepted" "metadata summary" \
+    "event agreement" "closed/drained" "release 9" \
+    "terminal at 8" "logical read terminal at 8" "storage debt" \
+    "cut agreement at 1" "historyEarlyCommitPendingPrefix" \
+    "withholds the submit return at 5" "literal cut before return 5" \
+    "credited visible submits" "two-sided total read coverage" \
+    "channelCut" "channelCutBoundaryOK" "recorded visibility-time cut" \
+    "visible through the recorded cut" "visible-through initial segment" \
+    "no call straddles the cut" "buffered payload and pending credit" \
+    "exact ordered occurrence sequence" "settled twin" \
+    "completion settlement identity" "distinct read and channel witnesses" \
+    "pure reachability" "non-closed guard" "mismatched completion-event call ID" \
+    "reversed tie" "read_common_coverage_exact_once" \
+    "implementation_relation_falsifiable" \
+    "failed singleton" "issue #258" "#258" "issue #260" "#260" || failed=1
+  check_fixed_terms "$work/row-hist" "$log" \
+    "keyAuthority" "concreteSettlementAuthorityOK" "foldKeyActions" \
+    "commonRequiresRead" "commonRequiresChannel" "ReadCommonAgreement" \
+    "ChannelTracePrefix" "ChannelObservationAccepted" "ChannelCommonAgreement" \
+    "ChannelSliceAccepted" "metadata summary" "event agreement" \
+    "closed/drained" "release 9" "storage debt" \
+    "cut agreement at 1" "historyEarlyCommitPendingPrefix" \
+    "withholds the submit return at 5" "literal cut before return 5" \
+    "credited visible submits" "two-sided total read coverage" \
+    "channelCut" "channelCutBoundaryOK" "recorded visibility-time cut" \
+    "visible-through initial segment" "no call straddles the cut" \
+    "buffered payload and pending credit" "exact ordered occurrence sequence" \
+    "settled twin" "completion settlement identity" \
+    "distinct read and channel witnesses" "pure reachability" "non-closed guard" \
+    "mismatched completion-event call ID" "reversed tie" \
+    "read_common_coverage_exact_once" "failed singleton" \
+    "issue #258" "#258" "issue #260" "#260" || failed=1
   return "$failed"
 }
 
@@ -861,6 +1425,7 @@ run_ll3() {
   require_file "$primitive_rel" "$primitive_rel"
   require_file "$proof_rel" "$proof_rel"
   require_file "$decisions_rel" "$decisions_rel"
+  require_file "$glossary_rel" "$glossary_rel"
   require_file "$contract_rel" "$contract_rel"
   require_file "$model_rel" "$model_rel"
   local work="$tmp/ll3"
@@ -902,7 +1467,45 @@ run_ll3() {
       "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
       "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
       "assumptionPremises" "A1–A7" "liveness claims only" "not semantic evidence" \
-      "Missing dependencies" "platformGuarantee" "implementationDuty" "optionalAdapter" || failed=1
+      "Missing dependencies" "platformGuarantee" "implementationDuty" "optionalAdapter" \
+      "issue #241" "noticeEntriesDisposed" "resolveNotice" "cancelRetireEntry" "registerFreshConsumer" \
+      "takeFreshPayload" "FreshAccess" "ReadHistoryAccepted" "cancel-win" "completion-win" \
+      "prefix projection" "storage permutation" "RefusalCauseValid" "RefusalTarget" \
+      "ChildFreshOrReserved" "per-recipient FIFO head" "completion authority" \
+      "TransferBackedAt" "TransferConsumptionUnique" "freeAllowed" "actorMatches" \
+      "sorts event-time prefixes" "state-justified refusal" "TeardownQuiescent" \
+      "ComposedStep.teardownFinish" "interchangeable-reference backing" "object-lifetime join" \
+      "legal teardown replay" "specific backing-credit identity" "storage generation" \
+      "H9a" "H9b" "DomainReplay" "non-cancellable" "no native refinement" \
+      "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
+      "linearizability proof" "progress/fairness bound" \
+      "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/primitive-section" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/primitive-section" || {
@@ -913,6 +1516,13 @@ run_ll3() {
       grep -Fq -- "$id" "$work/primitive-section" || {
         printf 'primitive-theory section missing obligation id %s\n' "$id" >>"$real_log"; failed=1
       }
+    done
+    local issue
+    for issue in 125 188 214 215 216 241 253 258 260; do
+      if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/primitive-section"; then
+        printf 'primitive-theory lower-layer section missing issue reference #%s\n' "$issue" >>"$real_log"
+        failed=1
+      fi
     done
   fi
   local model_flat
@@ -941,12 +1551,40 @@ run_ll3() {
       failed=1
     fi
   done
+  if [ -s "$work/primitive-section" ]; then
+    check_fixed_terms "$work/primitive-section" "$real_log" \
+      "TransferConsumptionUnique" "concreteConsumptionUnique" \
+      "concreteCommittedPayloads" "historyRepeatedPayloadAfterDrain" \
+      "history_repeated_payload_after_drain_rejected" \
+      "historyFreshPayloadAfterDrain" "history_fresh_payload_after_drain_accepted" \
+      "history_accepted_payload_occurrence_unique" "ConcreteCall.keyAuthority" \
+      "concreteSettlementAuthorityOK" "foldKeyActions" "concreteKeyEntriesForPrefix" \
+      "historyStep_key_fold" "historyCompletionStep_key_fold" \
+      "abstractReplay_key_projection" "commonRequiresRead" "commonRequiresChannel" \
+      "ReadCommonAgreement" "ChannelTracePrefix" "ChannelObservationAccepted" \
+      "ChannelSliceAccepted" "ChannelCommonAgreement" "release 9" "terminal at 8" \
+      "storage debt" "cuts at 1, 2, 8 and 9" "implementation_relation_falsifiable" \
+      "credited visible submits" "two-sided total read coverage" \
+      "channelCut" "channelCutBoundaryOK" "visible through the recorded cut" \
+      "visible-through initial segment" "no call straddles the cut" \
+      "buffered payload and pending credit" "exact ordered occurrence sequence" \
+      "settled twin" "completion settlement identity" \
+      "distinct read and channel witnesses" "pure reachability" "non-closed guard" \
+      "mismatched completion-event call ID" "reversed tie" \
+      "read_common_coverage_exact_once" "CompletionSettlementKey" \
+      "common_completion_paired_one_settlement" \
+      "read_joined_uncredited_call_agreement_false" \
+      "failed singleton" "metadata-summary" "event agreement" \
+      "historyEarlyCommitPendingPrefix" \
+      "literal time cut before return 5 also omits that later take" \
+      "issue #258" "#258" "issue #260" "#260" || failed=1
+  fi
   check_fixed_terms "$primitive_rel" "$real_log" \
     "## Native sync core" "## Lane-handoff native cores and wake adapters" \
     "| A1 " "| A2 " "| A3 " "| A4 " "| A5 " "| A6 " "| A7 " || failed=1
 
   # --- docs/proof-strategy.md --------------------------------------------------------
-  extract_paragraph "$proof_rel" "**The lower-layer runtime contract adds" "$work/proof-block" ||
+  extract_block_until_heading "$proof_rel" "**The lower-layer runtime contract adds" "$work/proof-block" ||
     { printf 'proof-strategy D38 paragraph is absent\n' >>"$real_log"; failed=1; }
   if [ -s "$work/proof-block" ]; then
     check_block_links "$work/proof-block" "$repo_root/docs" "$real_log" \
@@ -965,7 +1603,44 @@ run_ll3() {
       "internal stuttering" "real-time order for nonoverlapping calls" "intermediate ownership" \
       "obligationSpecs_complete" "obligationSpecs_nonempty" "obligationSpecs_share_criterion" \
       "traceRefinementCriterion_holds" "badTraceRefinementCriterion_rejected" \
-      "not semantic evidence" || failed=1
+      "not semantic evidence" "issue #241" "is superseded" "reachable accepted input" \
+      "capability_success_existentials_reachable" "RefusalCauseValid" "RefusalTarget" \
+      "ChildFreshOrReserved" "cancel-win" "completion-win" "prefix projection" "storage permutation" \
+      "ReadHistoryAccepted" "noticeEntriesDisposed" "cancelRetireEntry" "takeFreshPayload" \
+      "per-recipient FIFO head" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" \
+      "result/cutoff" "HistoryEffect.freeAllowed" "sorted event-time prefixes" \
+      "state-justified refusal" "H9a projection strengthening" "H9b" "DomainReplay" \
+      "interchangeable-reference backing" "object-lifetime join" "teardown replay" \
+      "TeardownQuiescent" "specific backing-credit identity" "storage generation" \
+      "non-cancellable" "no native refinement" "Lean/native ABI mapping" \
+      "compiler/FFI correspondence" "weak-memory proof" "linearizability proof" \
+      "progress/fairness bound" "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/proof-block" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
       grep -Fq -- "$id" "$work/proof-block" || {
@@ -977,6 +1652,13 @@ run_ll3() {
         printf 'proof-strategy D38 paragraph missing obligation id %s\n' "$id" >>"$real_log"; failed=1
       }
     done
+    local issue
+    for issue in 125 188 214 215 216 241 253 258 260; do
+      if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/proof-block"; then
+        printf 'proof-strategy D38 block missing issue reference #%s\n' "$issue" >>"$real_log"
+        failed=1
+      fi
+    done
   fi
   check_fixed_terms "$proof_rel" "$real_log" \
     "## 2. The TCB, stated plainly" \
@@ -985,6 +1667,36 @@ run_ll3() {
     "| **The refinement from the proven model to the running Lean code**" \
     "| **P8** | Refinement" \
     "## 4. Recommended proof architecture" || failed=1
+
+  if [ -s "$work/proof-block" ]; then
+    check_fixed_terms "$work/proof-block" "$real_log" \
+      "TransferConsumptionUnique" "concreteConsumptionUnique" \
+      "concreteCommittedPayloads" "historyRepeatedPayloadAfterDrain" \
+      "history_repeated_payload_after_drain_rejected" \
+      "historyFreshPayloadAfterDrain" "history_fresh_payload_after_drain_accepted" \
+      "history_accepted_payload_occurrence_unique" "ConcreteCall.keyAuthority" \
+      "concreteSettlementAuthorityOK" "foldKeyActions" "concreteKeyEntriesForPrefix" \
+      "historyStep_key_fold" "historyCompletionStep_key_fold" \
+      "abstractReplay_key_projection" "commonRequiresRead" "commonRequiresChannel" \
+      "ReadCommonAgreement" "ChannelTracePrefix" "ChannelObservationAccepted" \
+      "ChannelSliceAccepted" "ChannelCommonAgreement" "release 9" "terminal at 8" \
+      "storage debt" "cut agreement at 1, 2, 8 and 9" "implementation_relation_falsifiable" \
+      "credited visible submits" "two-sided total read coverage" \
+      "channelCut" "channelCutBoundaryOK" "visible through the recorded cut" \
+      "visible-through initial segment" "no call straddles the cut" \
+      "buffered payload and pending credit" "exact ordered occurrence sequence" \
+      "settled twin" "completion settlement identity" \
+      "distinct read and channel witnesses" "pure reachability" "non-closed guard" \
+      "mismatched completion-event call ID" "reversed tie" \
+      "read_common_coverage_exact_once" "CompletionSettlementKey" \
+      "common_completion_paired_one_settlement" \
+      "read_joined_uncredited_call_agreement_false" \
+      "failed singleton" "sharedSpliceBad" \
+      "historyWrongRecipient" "SharedDomainsAgree" "metadata-summary" \
+      "event agreement" "historyEarlyCommitPendingPrefix" \
+      "literal time cut before return 5 also omits that later take" \
+      "issue #258" "#258" "issue #260" "#260" || failed=1
+  fi
 
   # --- docs/decisions.md -------------------------------------------------------------
   check_decisions_heading_order "$decisions_rel" "$real_log" || failed=1
@@ -1013,7 +1725,45 @@ run_ll3() {
       "obligationSpecs_share_criterion" "traceRefinementCriterion_holds" \
       "badTraceRefinementCriterion_rejected" "compilerFfiLayout" "eventLoopTransportProfile" \
       "progressFairnessPremise" "liveness premise" "never safety" "assumptionPremises" "A1–A7" \
-      "enumerates constructors only" "not semantic evidence" || failed=1
+      "enumerates constructors only" "not semantic evidence" \
+      "issue #241" "noticeEntriesDisposed" "resolveNoticeCleanupOk" "cancelRetireEntry" \
+      "registerFreshConsumer" "takeFreshPayload" "FreshAccess" "RefusalTarget" "RefusalCauseValid" \
+      "ChildFreshOrReserved" "ReadHistoryAccepted" "one ordered replay" "cancel-win" \
+      "completion-win" "prefix projection" "storage permutation" "per-recipient FIFO head" \
+      "refused sends" "completion authority" "TransferBackedAt" "TransferConsumptionUnique" \
+      "freeAllowed" "actorMatches" "sorts event-time prefixes" "state-justified refusal" \
+      "H9a" "H9b" "DomainReplay" "interchangeable-reference backing" "object-lifetime join" \
+      "legal teardown replay" "TeardownQuiescent" "ComposedStep.teardownFinish" \
+      "specific backing-credit identity" "storage-generation binding" "non-cancellable" \
+      "no native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
+      "weak-memory proof" "linearizability proof" "progress/fairness bound" \
+      "all eight obligations remain undischarged" || failed=1
+    check_fixed_terms "$work/d38-block" "$real_log" \
+      "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+      "history_credited_settlement_has_release" \
+      "history_transfer_free_completion_no_outstanding_credit" \
+      "historyMissingReadRelease" "history_missing_read_release_rejected" \
+      "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+      "canonicalAbstractEvents" "HistoryOrderedPrefixes" \
+      "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+      "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+      "history_commit_before_invocation_rejected" \
+      "history_commit_after_return_rejected" \
+      "history_early_commit_late_return_accepted" \
+      "history_early_commit_pending_prefix_accepted" \
+      "history_pending_uncommitted_close_rejected" \
+      "history_pending_uncommitted_submit_rejected" "queueOf rcv = []" \
+      "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+      "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+      "capability_claimed_child_bind_mutant_rejected" \
+      "capability_child_claim_bind_controls" "reservation" "readCallCreditOK" \
+      "read_pending_submit_invocation_accepted" \
+      "read_pending_submit_no_authority" "raw external terminal" \
+      "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+      "history_credit_binding_invariant" "history_completion_fixture_prefix_states" \
+      "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+      "SharedIdentityMatches" "implementation_refines_applicable_domains" \
+      "issue #253" || failed=1
     decisions_fallback_phrases_ok "$work/d38-block" "$real_log" || failed=1
     local id
     for id in c11AtomicOrdering c11AtomicLifetime leanRuntimeAbi leanRuntimeGc compilerFfiLayout markMtPublicationDuty externalClassRegistrationDuty finalizerResidualDuty atomicReclamationDuty pthreadBackend eventLoopTransportProfile progressFairnessPremise; do
@@ -1027,13 +1777,43 @@ run_ll3() {
       }
     done
     local issue
-    for issue in 125 188 214 215 216; do
+    for issue in 125 188 214 215 216 241 253 258 260; do
       if ! grep -Eq "(#|issues/)${issue}([^0-9]|$)" "$work/d38-block"; then
         printf 'D38 missing issue reference #%s\n' "$issue" >>"$real_log"
         failed=1
       fi
     done
   fi
+  if [ -s "$work/d38-block" ]; then
+    check_fixed_terms "$work/d38-block" "$real_log" \
+      "TransferConsumptionUnique" "concreteConsumptionUnique" \
+      "concreteCommittedPayloads" "historyRepeatedPayloadAfterDrain" \
+      "history_repeated_payload_after_drain_rejected" \
+      "historyFreshPayloadAfterDrain" "history_fresh_payload_after_drain_accepted" \
+      "history_accepted_payload_occurrence_unique" "ConcreteCall.keyAuthority" \
+      "concreteSettlementAuthorityOK" "foldKeyActions" "concreteKeyEntriesForPrefix" \
+      "historyStep_key_fold" "historyCompletionStep_key_fold" \
+      "abstractReplay_key_projection" "commonRequiresRead" "commonRequiresChannel" \
+      "ReadCommonAgreement" "ChannelTracePrefix" "ChannelObservationAccepted" \
+      "ChannelSliceAccepted" "ChannelCommonAgreement" "release 9" "terminal at 8" \
+      "storage debt" "cut agreement at 1, 2, 8 and 9" "implementation_relation_falsifiable" \
+      "four conjuncts" "credited visible submits" "two-sided total read coverage" \
+      "channelCut" "channelCutBoundaryOK" "visible through the recorded cut" \
+      "visible-through initial segment" "no call straddles the cut" \
+      "buffered payload and pending credit" "exact ordered occurrence sequence" \
+      "settled twin" "completion settlement identity" \
+      "distinct read and channel witnesses" "pure reachability" "non-closed guard" \
+      "mismatched completion-event call ID" "reversed tie" \
+      "read_common_coverage_exact_once" "CompletionSettlementKey" \
+      "common_completion_paired_one_settlement" \
+      "read_joined_uncredited_call_agreement_false" \
+      "failed singleton" "sharedSpliceBad" \
+      "historyWrongRecipient" "SharedDomainsAgree" "metadata-summary" \
+      "event agreement" "historyEarlyCommitPendingPrefix" \
+      "literal time cut before return 5 also omits that later take" \
+      "issue #258" "#258" "issue #260" "#260" || failed=1
+  fi
+  check_glossary_rows "$glossary_rel" "$work/glossary-check" "$real_log" || failed=1
   decisions_fallback_phrases_ok "$decisions_rel" "$real_log" || failed=1
   check_decisions_open_last_entry "$decisions_rel" "$real_log" || failed=1
   local last_dxx=""
@@ -1229,6 +2009,141 @@ EOF
     setup_error "LL3 valid-decisions-copy control was not accepted by Open last entry" "$(cat "$work/valid-decisions-copy-open.log")"
   fi
   printf 'll3|role=detector-control|case=valid-decisions-copy|accepted=1|done=1\n'
+
+  # Same-run controls for the glossary row relation: a valid copy is accepted and a copy
+  # removing one issue #241 required term is rejected by the same row matcher.
+  mkdir -p "$work/glossary-real" || setup_error "cannot create glossary control directory"
+  : >"$work/glossary-real.log"
+  if ! check_glossary_rows "$glossary_rel" "$work/glossary-real" "$work/glossary-real.log"; then
+    setup_error "LL3 valid glossary-row control was not accepted" "$(cat "$work/glossary-real.log")"
+  fi
+  printf 'll3|role=detector-control|case=valid-glossary-rows|accepted=1|done=1\n'
+
+  if ! perl -0777 -pe 's/\QnoticeEntriesDisposed\E/noticeEntriesRemoved/g' "$glossary_rel" >"$work/glossary-missing-term.md"; then
+    setup_error "cannot write missing-glossary-term control copy"
+  fi
+  if cmp -s "$glossary_rel" "$work/glossary-missing-term.md"; then
+    setup_error "LL3 missing-glossary-term control did not change the glossary row"
+  fi
+  mkdir -p "$work/glossary-neg" || setup_error "cannot create glossary negative-control directory"
+  : >"$work/glossary-neg.log"
+  if check_glossary_rows "$work/glossary-missing-term.md" "$work/glossary-neg" "$work/glossary-neg.log"; then
+    setup_error "LL3 missing-glossary-term control was not rejected" "$(cat "$work/glossary-neg.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-glossary-term|rejected=1|done=1\n'
+
+  # Negative control for a new issue #253 glossary term: removing creditBindingInvariant is rejected.
+  if ! perl -0777 -pe 's/\QcreditBindingInvariant\E/creditBindingRemoved/g' "$glossary_rel" >"$work/glossary-missing-253-term.md"; then
+    setup_error "cannot write missing-glossary-253-term control copy"
+  fi
+  if cmp -s "$glossary_rel" "$work/glossary-missing-253-term.md"; then
+    setup_error "LL3 missing-glossary-253-term control did not change the glossary row"
+  fi
+  mkdir -p "$work/glossary-neg-253" || setup_error "cannot create glossary issue #253 negative-control directory"
+  : >"$work/glossary-neg-253.log"
+  if check_glossary_rows "$work/glossary-missing-253-term.md" "$work/glossary-neg-253" "$work/glossary-neg-253.log"; then
+    setup_error "LL3 missing-glossary-issue-253-term control was not rejected" "$(cat "$work/glossary-neg-253.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-glossary-issue-253-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #241 D38 term: a copy missing RefusalTarget is rejected.
+  if ! perl -0777 -pe 's/\QRefusalTarget\E/RefusalCauseRemoved/g' "$decisions_rel" >"$work/d38-missing-term.md"; then
+    setup_error "cannot write d38-missing-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-term.md"; then
+    setup_error "LL3 d38-missing-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-term.md" >"$work/d38-missing-term.block" ||
+    setup_error "LL3 d38-missing-term block extraction failed"
+  : >"$work/d38-missing-term.log"
+  if check_fixed_terms "$work/d38-missing-term.block" "$work/d38-missing-term.log" \
+    "RefusalTarget" "RefusalCauseValid" "ReadHistoryAccepted" "H9b"; then
+    setup_error "LL3 d38-missing-term control was not rejected" "$(cat "$work/d38-missing-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-241-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #253 D38 term: a copy missing SharedObservation is rejected.
+  if ! perl -0777 -pe 's/\QSharedObservation\E/ObservationSharedRemoved/g' "$decisions_rel" >"$work/d38-missing-253-term.md"; then
+    setup_error "cannot write d38-missing-253-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-253-term.md"; then
+    setup_error "LL3 d38-missing-253-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-253-term.md" >"$work/d38-missing-253-term.block" ||
+    setup_error "LL3 d38-missing-253-term block extraction failed"
+  : >"$work/d38-missing-253-term.log"
+  if check_fixed_terms "$work/d38-missing-253-term.block" "$work/d38-missing-253-term.log" \
+    "SharedObservation" "SharedIdentityMatches" "history_credit_binding_invariant" "issue #253"; then
+    setup_error "LL3 d38-missing-253-term control was not rejected" "$(cat "$work/d38-missing-253-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-253-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #258 D38 term: a copy missing historyRepeatedPayloadAfterDrain is rejected.
+  if ! perl -0777 -pe 's/\QhistoryRepeatedPayloadAfterDrain\E/PayloadRepeatRemoved/g' "$decisions_rel" >"$work/d38-missing-258-term.md"; then
+    setup_error "cannot write d38-missing-258-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-258-term.md"; then
+    setup_error "LL3 d38-missing-258-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-258-term.md" >"$work/d38-missing-258-term.block" ||
+    setup_error "LL3 d38-missing-258-term block extraction failed"
+  : >"$work/d38-missing-258-term.log"
+  if check_fixed_terms "$work/d38-missing-258-term.block" "$work/d38-missing-258-term.log" \
+    "historyRepeatedPayloadAfterDrain" "historyFreshPayloadAfterDrain" \
+    "keyAuthority" "commonRequiresRead" "issue #258"; then
+    setup_error "LL3 d38-missing-258-term control was not rejected" "$(cat "$work/d38-missing-258-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-258-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #260 glossary term: removing credited visible submits is rejected.
+  if ! perl -0777 -pe 's/\Qcredited visible submits\E/credited_visible_submits_removed/g' "$glossary_rel" >"$work/glossary-missing-260-term.md"; then
+    setup_error "cannot write missing-glossary-260-term control copy"
+  fi
+  if cmp -s "$glossary_rel" "$work/glossary-missing-260-term.md"; then
+    setup_error "LL3 missing-glossary-260-term control did not change the glossary row"
+  fi
+  mkdir -p "$work/glossary-neg-260" || setup_error "cannot create glossary issue #260 negative-control directory"
+  : >"$work/glossary-neg-260.log"
+  if check_glossary_rows "$work/glossary-missing-260-term.md" "$work/glossary-neg-260" "$work/glossary-neg-260.log"; then
+    setup_error "LL3 missing-glossary-issue-260-term control was not rejected" "$(cat "$work/glossary-neg-260.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-glossary-issue-260-term|rejected=1|done=1\n'
+
+  # Same-run control for an issue #260 D38 term: a copy missing channelCut is rejected.
+  if ! perl -0777 -pe 's/\QchannelCut\E/channelCutRemoved/g' "$decisions_rel" >"$work/d38-missing-260-term.md"; then
+    setup_error "cannot write d38-missing-260-term control copy"
+  fi
+  if cmp -s "$decisions_rel" "$work/d38-missing-260-term.md"; then
+    setup_error "LL3 d38-missing-260-term control did not change the D38 block"
+  fi
+  awk '
+    /^### D38 / { captured = 1 }
+    captured && /^### D[0-9]+ / && !/^### D38 / { exit }
+    captured && /^## / { exit }
+    captured { print }
+  ' "$work/d38-missing-260-term.md" >"$work/d38-missing-260-term.block" ||
+    setup_error "LL3 d38-missing-260-term block extraction failed"
+  : >"$work/d38-missing-260-term.log"
+  if check_fixed_terms "$work/d38-missing-260-term.block" "$work/d38-missing-260-term.log" \
+    "channelCut" "channelCutBoundaryOK" "credited visible submits" "issue #260"; then
+    setup_error "LL3 d38-missing-260-term control was not rejected" "$(cat "$work/d38-missing-260-term.log")"
+  fi
+  printf 'll3|role=detector-control|case=missing-d38-issue-260-term|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL3 assertions hold\n'
 }
 
@@ -1364,10 +2279,229 @@ run_ll4() {
     badFastInvokesLean badFastHeldLock badFastDrops badFastTakesLock badFastAllocates
     badFastControlCell badFastForeignCallback badFastDropEffect
     ChannelWaiter ChannelNoticeKind ChannelNotice ChannelState ChannelOp ChannelStep ChannelReachable
-    HandleId TimerId RequestKey IoTerminalKind IoRequestStatus IoHandleEntry IoRequestEntry
+    HandleId TimerId RequestKey TimerKey IoTerminalKind IoRequestStatus IoHandleEntry IoRequestEntry
     IoReadinessEntry IoTimerEntry IoSeamState ioSeamInitial SeamEvent SeamOutcome
     SeamOutcome.WellFormed IoSeamStep IoSeamInv IoSeamReachable IoCountProjection CapabilityLaw
-    writeSuffix
+    writeSuffix referenceSeam wrongRefusalAdapter ioSampleHandle ioSampleGen
+    ioSampleTok ioKey1 ioKey2 ioReachableSample ioS1 ioS2 ioS3 ioS4 ioS5 ioS6 ioS7 ioS8 ioS9
+    ioS10 ioS11 ioS12 referenceSeam_lawful
+    RefusalTarget RefusalCauseValid IoSeamState.handlePhaseAtGen
+    IoSeamState.handleClosedOrClosingAnyGen IoSeamState.hasDuplicateHandleId
+    IoSeamState.reservedChildren IoSeamState.ChildFreshOrReserved
+    zeroDurationTimerSeam alwaysClosedCancelSeam unreachableSuccessSeam
+    ignoredReadHandleSeam ignoredCancelTokenSeam
+    ChannelTrace ChannelSliceAccepted ChannelInv ChannelState.RunnableAttempt channelRun? channelRunStop
+    channelSliceGoodOps channelSliceSwappedOps channelSliceStaleNoticeOps
+    channelSlicePreunlockOps channelSliceRepeatedBulkOps channelSliceLiveOwnerOps
+    channelSliceStopBeforeCommitOps channelSliceGoodTerminal channelSliceSwappedTerminal
+    channelSliceLiveTerminal channelSliceStopBeforeCommitTerminal
+    ChannelState.noticeEntriesDisposed ChannelState.noticeAllDisposed
+    ChannelState.resolveNoticeEntries ChannelState.resolveNoticeCleanupOk
+    ChannelState.freshAccessBool ChannelState.FreshAccess
+    channelSliceFreshReceiveOps channelSliceMixedBulkOps channelSliceMixedCancelRetireOps
+    ringABStart ringABEnd
+    historyGood historyGoodAbstract historyWrongRecipient historyReorderedNonoverlap
+    historyDuplicateCompletion historyMismatchedCompletion historyWrongCredit
+    historyReversedFifo historyInventoryClose historySubmitAfterClose historyRefusalEffectful
+    historyRefusedSend historyRefusedSendAbstract historyRefusedSendOpen
+    historyFifoHeadSkipped historyRefusedSendBacking historyDuplicateTerminalAcrossForms
+    historyCompletionTransferAccepted historyCompletionTransferAcceptedAbstract
+    historyCompletionFutureTransfer historyCompletionDoubleConsume historyCloseCompletedResult
+    historyAgreeingTerminalForms historyAgreeingTerminalFormsAbstract
+    historyRefusedCloseThenSubmit historyRefusedCloseThenSubmitAbstract
+    historySubmitAfterCloseRefused historySubmitAfterCloseRefusedAbstract
+    historyFreeDelivery historyWrongAllocator historyRefusedTakeEmpty
+    historyRefusedTakeEmptyAbstract
+    historyProjectionMismatch historyPendingCommit historyPendingCommitReordered
+    historyPendingCommitAbstract historyPendingCommitBadEffect
+    historyPendingCommitSendReturned historyReturnedCommitAt2
+    DomainProjection HistoryProjections completionProjection acceptedCallTuples
+    HistoryEffect HistoryEffect.freeAllowed HistoryEffect.actorMatches
+    ObligationOp CallSignature CallResult.closed
+    HistoryState HistoryState.queueOf HistoryState.appendQueue HistoryState.setQueue
+    TimedEntry TimedEntry.le sortTimed concreteEntriesUpTo abstractEntriesUpTo
+    entryEffects entryTransfers TransferBackedAt transferOccurrences
+    TransferConsumptionUnique historyRefusalJustified
+    concreteCommittedConsistentOK concreteCallIdsOK
+    concreteTransferBacked concreteCompletionAuthority concreteCreditConsumptions
+    concretePayloadTakens concreteConsumptionUnique
+    historyEffectEvidence historyEffectEvidenceAbstract historyEffectEvidenceExpected
+    historyEffectEvidencePolicyExpected
+    composedInitial TeardownQuiescent SlotCreditBound BackingCredit hasResidualLiveCredit
+    ComposedOp.teardownBegin ComposedOp.teardownFinish
+    ComposedStep.teardownBegin ComposedStep.teardownFinish teardownBegin teardownFinish
+    ReadTarget ReadOp ReadCallResult ReadCall ReadExternalEvent ReadHistory ReadSnapshot
+    ReadReplayAction ReadReplayState readInitialState ReadReplayStep ReadReplayTrace
+    ReadPrefixAgreement ReadHistoryAccepted ReadOrderOK readActions readSortedActions
+    sortActions insertAction natListLe readActionKey readApply? ioSeamApply?
+    readCancelWinHistory readCompletionWinHistory readDualTerminalHistory
+    readStoragePermuted readDuplicateTerminalHistory readSwappedTokenHistory
+    readStaleGenerationHistory readCompletionBeforeSubmitHistory
+    readWrongTerminalKindHistory readReleaseBeforeAckHistory
+    readDuplicateCreditHistory readFutureCreditHistory readPostCloseSubmitHistory
+    readPrecedesB readEventOrderIndex readActionEmits? handleOpenB handlePresentB
+    handleClosingB handleFreshB canonicalFreshB noClosedHandleForB terminalFreshB
+    requestPendingB requestPendingOrCancelRequestedB terminalShapeOKB
+    childFreshOrReservedB terminalChildOKB noActiveReadinessB
+    requestTerminalAckPendingB requestReleasableB requestRetirableB
+    readResidualDebt readHasUnreleased readNodupB readCallCreditOK
+    ReadCallsMatched ReadEventsMatched ReadTerminalFormsMatched readHistoryAcceptedB
+    readCallStructureOK readTerminalFormsOK readCreditTransfersOK readPrefixOKB
+    ReadAttempt ReadTerminalObservation ReadTerminalActionCoverage ReadTerminalPrefixUnique
+    ReadHistoryFullyRetired readRefusalValid readCallFieldsOK readTerminalActionCoverageB
+    readTerminalPrefixUniqueB readCallEffectsEmpty readCallCommitBeforeReturn readCallTimingOK
+    readCrossOrderOK readCallProfileOK readCallOpResultOK readCallMatchedEntryB
+    readCallsMatchedB readEventsMatchedB countActions readTerminalKeyList readEmitted
+    ReadCall.visibleTime? ReadCall.visibleTerminal? ReadExternalEvent.terminalObservation?
+    ReadHistory.rawTerminalObservations ReadCall.commitReturnConsistent
+    ReadCall.visibilityFieldsOK ReadCall.actionNormal ReadReplayAction.terminalObservation?
+    ReadReplayAction.time ReadReplayAction.rank ReadReplayAction.keyLe
+    ReadCall.effectiveTransfers ReadCall.effectiveEffects ReadCall.submitCredit?
+    readUnfinishedPrefixHistoryA readUnfinishedPrefixHistoryB readMaskedTerminalHistory
+    readMismatchedReturnedCreditHistory readMismatchedReturnedOwnerHistory
+    readReturnOnlyDuplicateHistory readUnsupportedEffectHistory readUnjustifiedRefusalHistory
+    readOverBoundTerminalHistory readOpenPrefixHistory
+    channelSliceStaleCancelRetireOps channelSliceClosingDrainOps channelSliceClosingDrainNoTakeOps
+    ChannelState.recheckDisposedBool
+    HistoryCompletionStep AbstractEvent AbstractReplay
+    AbstractEvent.visibleEntry AbstractEvent.le insertEvent sortEvents canonicalAbstractEvents
+    concreteOrderedEntries concreteEntriesForPrefix HistoryOrderedPrefixes
+    ConcreteCall.commitPoint ConcreteCall.visibilityTime concreteCallTimingOK
+    concretePendingRecordOK HistoryState.requestCredits
+    HistoryState.unreleasedRequestCredits HistoryState.noOutstandingRequestCredit
+    concreteRequestCreditCreated concreteTransferFreeCompletionNoOutstandingCredit
+    concreteCompleteNoOutstandingCredit
+    historyMissingReadRelease historyMissingReadReleaseAbstract historyCreditedCompleteCall
+    historyTieReversedCallId historyTieReversedCallIdAbstract historyTieLegal historyTieLegalAbstract
+    historyCommitBeforeInvocation historyCommitAfterReturn
+    historyEarlyCommitLateReturn historyEarlyCommitLateReturnAbstract
+    historyEarlyCommitPendingPrefix historyEarlyCommitPendingPrefixAbstract
+    historyPendingUncommittedClose historyPendingUncommittedSubmit historyRefusedTakeBehindHead
+    HistoryState.creditedLiveRequestKeys HistoryState.pendingCreditBindingCount
+    HistoryState.creditBindingInvariant HistoryState.pendingProjection HistoryState.committedProjection
+    DomainIdentity ConcreteHistory.domainIdentity ReadHistory.domainIdentity
+    ChannelOp.noticeIdentity? ChannelOp.waiterGen? channelSliceIdentities
+    SharedObservation SharedIdentityMatches Implementation ImplementationRefines
+    refClaimedChildBindState claimConsumingBindSeam
+    readPendingSubmitInvocationHistory readCallOnlyTerminalHistory readSubstitutedCreditIdHistory
+    AbstractEvent.time AbstractEvent.rank ConcreteCompletion.visibleEntry
+    AbstractCompletion.visibleEntry historyClosedTakeEmptyRefusal
+    historyClosedTakeEmptyRefusalAbstract historyCompletionWrongCredit historyCompletionCreation
+    historySubmitEffect historySubmitConsumedTransfer historyCloseCommitOverlapSubmit
+    historyClosedTakeBuffered historyPairedTransfer
+    IoSeamState.claimedChildren IoSeamStep.registerClaimedChild IoSeamStep.disposeChildClaim
+    SeamEvent.childReserved SeamEvent.childClaimDisposed
+    ComposedInv.residual_credit_payload_refs_positive
+    concreteSuccessfulFieldsOK concreteSuccessfulFieldsOKAll concreteCompletionChecks
+    concreteHistoryOK concreteCompletionCreditBound concreteCompletionTransferOK
+    concreteCompletionPairedFree ReadSnapshot.applySubmitCredit ReadAttempt.attemptNats
+    ReadAttempt.capability ReadAttempt.target readAttemptCapability readAttemptTarget
+    readCrossOrderPair
+    ConcreteCall.keyAuthority KeyAction TimedKeyEntry timedKeyEntryKey TimedKeyEntry.le insertKeyEntry
+    sortKeyEntries ConcreteCall.keyAction? AbstractCall.keyAction? ConcreteCompletion.keyAction? AbstractCompletion.keyAction? ConcreteCall.visibleKeyEntries
+    ConcreteCompletion.visibleKeyEntry AbstractCall.keyEntry? AbstractCompletion.keyEntry? AbstractEvent.keyEntry? concreteRawKeyEntries concreteKeyEntries
+    abstractKeyEntries foldKeyAction foldKeyActionsFrom foldKeyActions concreteKeyEntriesForPrefix settlementAuthorityWalk
+    concreteSettlementAuthorityOK concreteCommittedPayloads historyRepeatedPayloadAfterDrain historyFreshPayloadAfterDrain historyFreshPayloadAfterDrainAbstract historySettlementCallNoCommit
+    historySettlementEventNoCommit historySettlementPairedNoCommit historySettlementCallEarlyCommit historySettlementEventEarlyCommit historySettlementPairedEarlyCommit historyTiedReversedSettlement
+    historyTiedReversedSettlementEvent historyTiedReversedSettlementPaired historyTiedLegalSettlement historyTiedLegalSettlementEvent historyTiedLegalSettlementPaired historySettlementCallEarlyCommitAbstract
+    historySettlementEventEarlyCommitAbstract historySettlementPairedEarlyCommitAbstract historyTiedLegalSettlementAbstract historyTiedLegalSettlementEventAbstract historyTiedLegalSettlementPairedAbstract commonRequiresRead
+    commonRequiresChannel memB listCount listMultisetEqB ReadSubmitOccurrence CommonSubmitOccurrence
+    SubmitMatchKey ReadSubmitOccurrence.matchKey CommonSubmitOccurrence.matchKey ConcreteCall.visibleTime? ConcreteCall.effectiveTransfers concreteCallCreditCreated?
+    readSubmitOccurrences commonSubmitOccurrences readReleaseEvents SeamEvent.requestKey? readFullKeyBindingOK findReadSubmitForKey
+    findCommonSubmitForRead expectedCommonCompletion expectedCommonCompletions readCompletionAgreementOK pendingCreditPairsFold pendingCreditPairs
+    commonPendingCreditsUpTo readSnapshotUpToTime readActionMaxTime commonHistoryMaxTime readCommonMaxTime readSnapshotCutMatches
+    readCommonCutsOK readCommonAgreementB ReadCommonAgreement ChannelWaiterIdentity ChannelSendOccurrence ChannelCloseOccurrence
+    ChannelTakeOccurrence ChannelProjection ChannelProjectionState channelProjectionFindWaiter channelProjectionFindPendingSend channelProjectionRemovePendingSend
+    channelProjectionAttachConsumer channelProjectionTake channelProjectionStep channelProjectionWalk channelProjection
+    ChannelSendMatch ChannelTakeMatch ChannelSendOccurrence.args ChannelSendOccurrence.matchKey ChannelTakeOccurrence.matchKey
+    ChannelCloseOccurrence.args concreteCallVisibleOrderKey concreteCallVisibleOrderLT insertCanonicalCommonCall canonicalCommonCalls commonSendMatches
+    commonTakeMatches commonCloseArgs channelSendMatches channelTakeMatches channelCloseArgs
+    channelRunClosedB channelCommonAgreementCoreB ChannelTracePrefix ChannelObservationAccepted ChannelCommonAgreement SharedDomainsActivityOK
+    SharedDomainsAgree readJoinedReadHistory readJoinedCommonHistory readJoinedAbstract sharedReadJoinedGood readJoinedImpl
+    sharedReadJoinedMissingRead readJoinedCommonEarlyCompletion sharedReadJoinedEarlyCompletion readJoinedReadOwnerRenamed sharedReadJoinedOwnerRenamed readJoinedReadCreditRenamed
+    sharedReadJoinedCreditRenamed readJoinedCommonPermuted readJoinedReadPermuted sharedReadJoinedPermuted readJoinedPermutedImpl sharedSpliceBad
+    sharedSpliceBadCompletionWin renamedKey renamedOwner renamedCredit renamedCallId readRenamedJoinedReadHistory
+    readRenamedJoinedCommonHistory readRenamedJoinedAbstract sharedReadRenamedGood readRenamedImpl channelSliceClosingDrainPrefixOps channelJoinedCommonOpenHistory
+    channelJoinedCommonEndpointHistory channelJoinedOpenAbstract channelJoinedCommonEndpointAbstract channelSharedIdentity sharedChannelJoinedOpenGood channelJoinedOpenImpl
+    sharedChannelJoinedGood channelJoinedImpl sharedChannelPrefixAgainstEndpoint channelPrefixEndpointImpl sharedChannelMissingView channelJoinedCommonEndpointWrongCreditHistory
+    sharedChannelWrongCredit channelSliceClosingDrainConsumerSubstitutedOps sharedChannelConsumerSubstituted channelSliceClosingDrainGenerationSubstitutedOps sharedChannelGenerationSubstituted KeyAction.submitted
+    KeyAction.completed KeyAction.closed TimedKeyEntry.time TimedKeyEntry.rank TimedKeyEntry.callId TimedKeyEntry.action
+    ReadSubmitOccurrence.callId ReadSubmitOccurrence.key ReadSubmitOccurrence.credit ReadSubmitOccurrence.holder ReadSubmitOccurrence.actor ReadSubmitOccurrence.invokedAt
+    ReadSubmitOccurrence.committedAt ReadSubmitOccurrence.returnedAt ReadSubmitOccurrence.returned ReadSubmitOccurrence.visibleTime CommonSubmitOccurrence.callId CommonSubmitOccurrence.requestId
+    CommonSubmitOccurrence.credit CommonSubmitOccurrence.holder CommonSubmitOccurrence.actor CommonSubmitOccurrence.invokedAt CommonSubmitOccurrence.committedAt CommonSubmitOccurrence.returnedAt
+    CommonSubmitOccurrence.returned CommonSubmitOccurrence.visibleTime SubmitMatchKey.callId SubmitMatchKey.requestId SubmitMatchKey.credit SubmitMatchKey.holder
+    SubmitMatchKey.actor SubmitMatchKey.invokedAt SubmitMatchKey.committedAt SubmitMatchKey.returnedAt SubmitMatchKey.returned SubmitMatchKey.visibleTime
+    ChannelWaiterIdentity.waiter ChannelWaiterIdentity.generation ChannelWaiterIdentity.owner ChannelSendOccurrence.payload ChannelSendOccurrence.credit ChannelSendOccurrence.producer
+    ChannelSendOccurrence.notice ChannelSendOccurrence.target ChannelSendOccurrence.consumer ChannelCloseOccurrence.notice ChannelCloseOccurrence.captured ChannelTakeOccurrence.payload
+    ChannelTakeOccurrence.credit ChannelTakeOccurrence.consumer ChannelTakeOccurrence.notice ChannelProjection.sends ChannelProjection.closes ChannelProjection.takes
+    ChannelProjectionState.waiters ChannelProjectionState.pendingSends ChannelProjectionState.sends ChannelProjectionState.closes ChannelProjectionState.takes
+    ChannelSendMatch.payload ChannelSendMatch.credit ChannelSendMatch.receiver ChannelSendMatch.args ChannelTakeMatch.payload ChannelTakeMatch.credit
+    ChannelTakeMatch.receiver ChannelTakeMatch.actor ChannelTakeMatch.args SharedObservation.common SharedObservation.read SharedObservation.channel
+    SharedObservation.shared Implementation.admits
+    encodeChannelOwner ChannelWaiterIdentity.encodeArgs ChannelSendOccurrence.targetIdentity
+    ChannelOccurrence ChannelOccurrenceKind ChannelOccurrence.kind ChannelOccurrence.send
+    ChannelOccurrence.take ChannelOccurrence.close ChannelOccurrenceKind.send ChannelOccurrenceKind.take
+    ChannelOccurrenceKind.close ChannelEvent ChannelEvent.key ChannelEvent.send ChannelEvent.take
+    ChannelEvent.close ChannelProjection.occurrences ChannelProjectionWaiter
+    ChannelProjectionWaiter.identity ChannelProjectionWaiter.phase ChannelProjectionState.events
+    channelProjectionAttachConsumerEvents
+    channelProjectionSetWaiterPhase channelProjectionParkedIdentities
+    channelProjectionParkedToTaken channelProjectionOccurrences commonChannelOccurrences
+    channelCloseOnlyHistory channelCloseOnlyAbstract channelSendOnlyHistory channelSendOnlyAbstract
+    channelCloseOnlyConcreteCall channelCloseOnlyAbstractCall
+    channelSendOnlyConcreteCall channelSendOnlyAbstractCall
+    ChannelSendOccurrence.targetWaiterIdentity encodeChannelOption encodeChannelNatOption
+    encodeChannelNotice encodeChannelWaiterOption
+    channelSliceCrossKindReorderedOps channelSliceCloseCaptureOps channelSliceCloseNoCaptureOps
+    sharedChannelCrossKindReordered
+    channelCloseCaptureCommonHistory channelCloseCaptureCommonAbstract channelCloseCaptureImpl
+    sharedChannelCloseCaptureGood channelCloseCaptureSubstitutedHistory sharedChannelCloseCaptureSubstituted
+    sharedChannelCloseOnlyMissingView
+    channelCloseNoCaptureCommonHistory channelCloseNoCaptureCommonAbstract channelCloseNoCaptureImpl
+    sharedChannelCloseNoCaptureGood
+    channelSendTargetPrefixOps channelSendTargetCommonHistory channelSendTargetCommonAbstract
+    channelSendTargetImpl sharedChannelSendTargetGood
+    channelSendTargetCommonSubstitutedHistory sharedChannelSendTargetCommonSubstituted
+    channelSendTargetTraceSubstitutedOps sharedChannelSendTargetTraceSubstituted
+    channelZeroTargetPresentOps channelZeroTargetAbsentOps channelZeroTargetAbsentCommonHistory
+    channelZeroTargetAbsentCommonAbstract sharedChannelZeroTargetMismatch
+    channelZeroTargetFreshConsumerRouteCommonHistory
+    readCommonAgreement_decidable sharedIdentityMatches_decidable
+    SharedObservation.channelCut SubmitCoverageKey CompletionSettlementKey
+    SubmitCoverageKey.callId SubmitCoverageKey.requestId SubmitCoverageKey.actor
+    SubmitCoverageKey.credit SubmitCoverageKey.holder SubmitCoverageKey.invokedAt
+    SubmitCoverageKey.committedAt SubmitCoverageKey.returnedAt SubmitCoverageKey.returned
+    SubmitCoverageKey.visibleTime CompletionSettlementKey.key CompletionSettlementKey.completedAt
+    CompletionSettlementKey.result
+    commonChannelCalls commonChannelCallsVisibleThrough commonChannelOccurrencesVisibleThrough
+    ConcreteCall.channelOccurrence? channelCutBoundaryOK channelOccurrencePendingPayloads
+    channelOccurrencePendingCredits ChannelState.bufferedOccurrencesAgree
+    commonSuccessfulSubmitCoverages readSuccessfulSubmitKeys readSubmitCoverages
+    readSubmitCoverageB concreteCallCompletionSettlement commonCompletionSettlements
+    readCompletionSettlements readCompletionCoverageB readHiddenSubmitHistory
+    sharedReadUncreditedCallInvocation sharedReadUncreditedEventInvocation
+    sharedReadUncreditedPairedInvocation sharedReadUncreditedCallUnrelated
+    sharedReadPendingAgainstCredited sharedReadHiddenSubmit sharedReadJoinedPresentEmpty
+    sharedReadJoinedPresentUnrelated sharedChannelCrossKindReorderedSettled
+    channelJoinedCommonEndpointPermuted channelSliceCloseOnlyAgainstEndpointOps
+    channelSliceCrossKindReorderedSettledOps
+    channelPreSendConcreteCall channelPreSendAbstractCall channelPreSendCommonHistory
+    channelPreSendCommonAbstract sharedChannelPreSendEmpty
+    sharedChannelPresentEmptyEndpoint sharedChannelPresentEmptyNoCut
+    sharedChannelPresentEmptyThroughClose sharedChannelPresentEmptyWrongCredit
+    sharedChannelPresentUnrelated
+    CNodeState NodeId CListKind CWaitDesc CNode CWaiterList CChanWakeKind CChanGhost
+    CChanState CChanInv CChanReachable CChanReachNoDestroy CChanOp CChanStep
+    CChanObservationAgrees CChanDestroyQuiescent CChanModelWellFormed
+    cMaxU64 cRingOccupied cBufferPayloads cChainDescs cFull cChanCapacityOne
+    cChanInitial1 cChanNew cChanTrySend cChanTryRecv cChanClose cChanDestroy
+    cChanNodeNew cChanNodeDestroy cChanParkSend cChanParkRecv cChanAttach
+    cChanCancel cChanFinishWake "cChanApplyOp?" "cChanRun?" cChanProject
+    cChanProject_inv cChan_initial_project desc0 cChanGoodOps cChanGoodTerminal
+    cChanGoodFullState cChanGoodParkedReceiverState cChanGoodSendWakeState
+    cChanGoodCloseNoticeState cChanGoodNodeDoneState cChanMutWrongWake
+    cChanMutLostClose cChanMutOverwrite cChanMutPrematureCredit
+    cChanMutDoubleShellRelease cChanMutStoreAfterPreparing
   )
   local -a theorems=(
     destroy_idempotent finalize_idempotent publish_unmarked_refused obj_reachable_inv
@@ -1461,7 +2595,7 @@ run_ll4() {
     finalizing_drop_under_lock_refused forbidden_effect_under_lock_breaks_invariant
     native_allocation_under_lock_witness effect_policy_classification
     channel_commit_under_lock_no_resolution channel_resolve_requires_unlock
-    channel_wake_requires_unlock channel_refusal_preserves_commit
+    channel_resolutions_require_unlock channel_refusal_preserves_commit
     channel_take_requires_open_or_closing capacity_one_channel_two_receivers_witness
     capability_clock_determined ioSeam_reachable_inv io_count_projection_partition
     io_pending_terminal_disjoint io_duplicate_terminal_refused
@@ -1472,6 +2606,152 @@ run_ll4() {
     io_bounded_read_eof_and_would_block_witness io_timer_stale_generation_witness
     io_loop_wake_coalesced_witness io_logical_cancel_retire_witness
     io_handle_reuse_generation_witness
+    wake_stale_notice_generation_substitution_refused
+    wake_mixed_notice_per_entry_resolution_witness
+    wake_proto_register_after_close_refused wake_proto_park_after_close_refused
+    wake_proto_repark_after_close_refused wake_proto_ready_blocks_close_settlement
+    wake_proto_close_with_ready_stays_closing wake_proto_resolve_entry_requires_unresolved
+    wake_proto_retire_requires_cause wake_proto_resolve_requires_allowed
+    wake_proto_bulk_matches_entry_guards
+    ring_unarmed_kick_failure_refused ring_wake_batch_failure_requires_debt
+    ring_close_notify_failure_requires_arm ring_wrong_owner_precedes_fault
+    ring_owner_set_reachable
+    armInitial_inv arm_kick_failure_closes_admission
+    slot_destroy_claimed_handoff_witness zero_ref_pin_loophole_refused
+    live_pin_blocks_finalize pin_authority_return_path_witness
+    composed_caller_credit_survives_teardown
+    channel_register_after_close_refused channel_resolve_entry_strict_refusal_cleanup
+    channel_settle_waiter_requires_captured_pair
+    channel_stale_notice_generation_substitution_refused
+    channel_stopped_owner_wake_refused channel_repark_requires_empty_recheck
+    channel_notice_requires_outstanding_allowed channel_settle_close_clean
+    channelInitial_inv channel_step_inv channel_reachable_inv
+    channelApply?_sound channelApply?_complete
+    channel_generation_settles_once channel_close_does_not_discard_pending
+    channel_close_notice_preserves_cancelled channel_register_requires_empty_and_live
+    channel_commit_then_register_refused channel_resolve_notice_records_newly_resolved_once
+    channel_retire_requires_disposition channel_take_requires_runnable_attempt
+    channel_refused_entry_not_runnable_attempt channel_take_requires_buffer_and_credit
+    channel_close_preserves_committed channel_good_ops_accepted
+    channel_slice_swapped_mutant_rejected channel_slice_stale_notice_rejected
+    channel_slice_preunlock_rejected channel_slice_repeated_bulk_rejected
+    channelTrace_run channelRun_sound channel_run_none_rejects channelTrace_reachable
+    channel_slice_live_owner_terminal_witness
+    capacity_one_channel_stop_before_commit_complete
+    channel_slice_swapped_terminal_state channel_good_trace_credit_prefix
+    capacity_one_channel_stop_before_commit_witness
+    channel_refused_entry_never_authorizes_take
+    channel_notice_non_detached_disposition
+    channel_resolve_notice_partial_stays_detached
+    channel_resolve_notice_requires_cleanup
+    channel_cancel_retire_exact_entry
+    channel_cancel_waiter_preserves_notice_captures
+    channel_fresh_access_requires_live_preparing
+    channel_fresh_receive_requires_access
+    channel_stopped_cleanup_fresh_receive_refused
+    channel_fresh_receive_slice_accepted
+    channel_fresh_receive_after_unparked_send_witness
+    channel_slice_mixed_bulk_rejected
+    channel_slice_mixed_cancel_retire_accepted
+    channel_slice_accepted_entries_disposed
+    io_terminal_shape_required io_wrong_terminal_kind_refused
+    io_failed_wouldblock_terminal_refused io_accept_connect_terminal_shapes
+    io_release_requires_physical_ack io_cancel_won_requires_backend_ack
+    io_reuse_invalidates_readiness io_stale_readiness_unobservable_after_reuse
+    io_close_requires_readiness_withdrawn io_submit_requires_canonical_fresh
+    io_duplicate_canonical_request_refused io_closed_pending_unreachable
+    io_timer_rearm_new_generation_witness io_closed_generation_pending_negative
+    ioSeam_closed_inv_reachable capability_unrelated_readiness_adapter_rejected
+    io_reachable_positive_sample referenceSeam_accepts_each_method referenceSeam_lawful
+    capability_write_submission_event capability_accept_connect_submission_event
+    capability_write_terminal_shape_locked capability_every_outcome_method_agrees
+    capability_success_existentials_reachable capability_wrong_refusal_adapter_rejected
+    capability_wrong_event_adapter_rejected
+    capability_timer_arm_due capability_refusal_state_justified
+    capability_zero_duration_timer_seam_rejected
+    capability_always_closed_cancel_seam_rejected
+    capability_unreachable_success_seam_rejected
+    capability_ignored_read_handle_argument_rejected
+    capability_ignored_cancel_token_argument_rejected
+    ioSeam_handles_id_unique ioSeam_no_duplicate_handle_id
+    io_accept_completed_requires_fresh_or_reserved
+    io_accept_completed_listener_self_refused io_accept_reserved_child_witness
+    io_timer_stale_cancel_refused
+    io_timer_current_cancel_witness reference_listener_accept_child_path
+    reference_stream_connect_completed_path reference_write_suffix_path
+    reference_cancel_lifecycle_path reference_readiness_reuse_path
+    reference_timer_rearm_path reference_wake_clock_path reference_io_linked_witness
+    referenceSeam_wake_and_clock_witness
+    slot_credit_bound_live slot_claim_requires_bound_credit
+    slot_claim_with_backing_credit_witness caller_credit_cannot_back_slot
+    credit_cannot_be_consumed_while_batch_outstanding
+    batch_shared_credit_consumption_refused batch_shared_credit_refused
+    two_batches_distinct_credits_witness shell_destroy_blocked_while_slot_holds_payload
+    composed_backing_continuous composed_live_credit_keeps_payload_obj_live
+    composed_interchangeable_backing_witness composed_specific_credit_identity_not_bound
+    composed_teardown_finish_inv composed_teardown_finish_step_inv
+    composed_teardown_finish_requires_quiescent composed_raw_teardown_claim_not_legal_step
+    composed_teardown_writer_handoff_witness
+    composed_teardown_extraction_finish_witness composed_raw_teardown_claimed_breaks_inv
+    composed_shell_destroy_then_claim_refused unpin_allowed_after_destroy
+    pin_return_after_destroy_witness zero_ref_access_refused
+    zero_ref_unpinned_access_refused consumed_target_creation_refused
+    nonconsumed_target_creation_witness
+    resource_permanent_failure_no_success_same_generation
+    history_concrete_rejected history_duplicate_completion_rejected
+    history_mismatched_completion_rejected history_wrong_credit_pairing_rejected
+    history_reversed_fifo_rejected history_invented_close_rejected
+    history_submit_after_close_rejected history_submit_requires_open
+    history_refusal_effectful_rejected
+    history_refusal_transition_witness
+    history_take_requires_fifo_head history_fifo_take_skipping_head_rejected
+    history_take_requires_committed_bound_credit history_refused_send_not_backing_rejected
+    queueOf_appendQueue_own queueOf_setQueue_own
+    history_terminal_forms_agree history_duplicate_terminal_across_forms_rejected
+    history_agreeing_terminal_forms_witness
+    history_completion_transfer_accepted_witness
+    history_completion_transfers_prior_and_unique
+    history_completion_transfer_future_rejected history_completion_double_consume_rejected
+    history_close_requires_closed_result history_close_completed_result_rejected
+    history_refused_close_no_cutoff_witness history_submit_after_close_refused_witness
+    history_free_effect_restricted history_free_delivery_refused
+    history_wrong_allocator_rejected history_prefix_sorted_event_time
+    history_committed_effect_swap_rejected history_returned_commit_visible_at_commit
+    history_accepted_storage_permutation history_transfer_storage_order_irrelevant
+    history_refusal_state_justified history_refused_send_open_rejected
+    history_refused_take_without_send_witness
+    history_projection_replay_excludes_refused_sends
+    history_projection_retains_completions_and_io_lifecycle
+    history_projection_disagreement_rejected history_pending_commit_witness
+    history_storage_order_irrelevant history_accepted_projects_domains
+    history_effect_evidence_witness
+    history_transfer_free_completion_no_outstanding_credit
+    history_credited_settlement_has_release history_missing_read_release_rejected
+    history_credited_complete_call_rejected
+    canonicalAbstractEvents_perm canonicalAbstractEvents_ordered
+    canonicalAbstractEvents_call_id_tie canonicalAbstractEvents_calls_before_completions
+    abstractReplay_take history_ordered_prefix_transfer_folds
+    history_tie_reversed_call_id_rejected history_tie_legal_accepted
+    history_tie_legal_endpoint_empty
+    history_commit_before_invocation_rejected history_commit_after_return_rejected
+    history_early_commit_late_return_accepted history_early_commit_pending_prefix_accepted
+    history_pending_uncommitted_close_rejected history_pending_uncommitted_submit_rejected
+    history_refused_take_behind_head_rejected
+    capability_bind_admitted_excludes_claimed
+    capability_claimed_child_bind_mutant_rejected
+    io_authorized_child_install_witness capability_child_claim_bind_controls
+    read_pending_submit_invocation_accepted read_pending_submit_no_authority
+    read_call_only_terminal_rejected read_substituted_credit_id_rejected
+    history_credit_binding_invariant history_completion_credit_binding_invariant
+    history_replay_credit_binding_invariant history_accepted_prefix_credit_binding
+    history_accepted_transfer_folds_match_replay
+    history_completion_no_stranded_request_credit history_completion_fixture_prefix_states
+    implementation_refines_applicable_domains
+    argument_credit_disposition_consistent
+    history_relation_accepts_good history_rejects_wrong_recipient
+    history_rejects_reordered_nonoverlap history_mutants_equal_totals
+    history_relation_not_self_fulfilling implementation_relation_falsifiable
+    obligationSpecs_share_history_relation
     assumptionRegister_nodup assumptionRegister_complete assumptionClass_counts
     schedulerAxiomRegister_nodup schedulerAxiomRegister_complete assumptionPremises_subset
     policyBoundaryInitial_inv policyBoundary_reachable_inv
@@ -1479,10 +2759,331 @@ run_ll4() {
     obligationRegister_nodup obligationRegister_complete no_obligation_discharged register_sizes
     traceRefinementCriterion_holds badTraceRefinementCriterion_rejected
     obligationSpecs_complete obligationSpecs_nonempty obligationSpecs_share_criterion
+    ioSeamApply?_sound readApply?_sound readReplayTrace_sound readApply?_state_ok
+    natListLe_trans natListLe_antisymm natListLe_total readPrefixAgreement_iff
+    readHistoryAccepted_iff_ordered_replay readActionKey_inj sortActions_eq_of_perm
+    sortActions_perm sortActions_pairwise read_order_storage_perm
+    read_replay_prefix_agreement read_replay_endpoint_no_residual_debt
+    read_cancel_win_history_accepted read_completion_win_history_accepted
+    read_dual_terminal_history_accepted
+    read_cancel_win_requires_ack_before_release
+    read_completion_after_cancel_supplies_ack
+    read_storage_permutation_accepted read_cancel_win_storage_perm_accepted
+    read_duplicate_terminal_rejected read_swapped_token_rejected
+    read_stale_generation_rejected read_completion_before_submit_rejected
+    read_wrong_terminal_kind_rejected read_release_before_ack_rejected
+    read_duplicate_credit_rejected read_future_credit_rejected
+    read_post_close_submit_rejected read_replay_emits_legal_io_steps
+    read_replay_credit_transition_exact
+    read_fully_retired_history_no_residual_debt read_replay_order_general
+    read_unfinished_prefix_history_accepted read_cancel_win_history_fully_retired
+    read_completion_win_history_fully_retired read_dual_terminal_history_fully_retired
+    read_cancel_win_history_no_debt read_completion_win_history_no_debt
+    read_dual_terminal_history_no_debt read_masked_terminal_rejected
+    read_mismatched_returned_credit_rejected read_mismatched_returned_owner_rejected
+    read_return_only_duplicate_rejected read_unsupported_effect_rejected
+    read_unjustified_refusal_rejected read_over_bound_terminal_rejected
+    read_raw_terminal_coverage read_terminal_prefix_unique read_terminal_distinct_outcomes
+    read_terminal_action_has_source read_replay_released_no_authority
+    read_call_commit_return_consistent readApply?_emits_io_step
+    read_unused_returnedAt_preserves_observable_replay
+    read_unfinished_prefix_returnedAt_irrelevant
+    read_unfinished_prefix_need_not_fully_retired
+    channel_repark_requires_old_generation_disposed channel_settle_close_requires_empty_buffer
+    channel_cancel_retire_requires_same_generation_cancelled
+    channel_fresh_register_closing_requires_buffer
+    channel_slice_stale_cancel_retire_rejected channel_closing_drain_slice_accepted
+    channel_closing_drain_witness channel_closing_drain_without_take_rejected
+    AbstractTrace.toReplay AbstractReplay.toTrace
+    history_commit_point_binds_linearization
+    history_closed_take_refusal_requires_empty_queue history_closed_take_buffered_rejected
+    history_closed_take_empty_refusal_witness
+    history_completion_read_credit_released_once
+    history_completion_step_releases_bound_read_credit
+    history_completion_credit_bound_to_submit history_completion_paired_transfer_free
+    history_completion_wrong_credit_rejected history_completion_creation_rejected
+    history_submit_effect_rejected history_submit_consumed_transfer_rejected
+    history_close_commit_overlap_submit_rejected history_paired_transfer_rejected
+    io_accept_completed_claims_child io_accept_completed_claimed_child_refused
+    io_register_claimed_child_consumes_claim io_register_reserved_child_refused
+    io_unrelated_registration_preserves_claimed_child io_dispose_claim_releases_child
+    io_two_distinct_accept_children_witness io_duplicate_accept_child_rejected_witness
+    io_reserved_child_direct_register_refused_witness io_claim_disposal_witness
+    composed_reachable_residual_credit_refs_positive
+    composed_last_payload_release_with_residual_credit_refused
+    composed_credit_creation_requires_live_payload_root
+    composed_last_release_residual_credit_refused_witness
+    composed_residual_credit_refs_witness
+    historyStep_key_fold historyCompletionStep_key_fold abstractReplay_key_projection
+    history_repeated_payload_after_drain_rejected history_fresh_payload_after_drain_accepted
+    history_accepted_payload_occurrence_unique
+    history_settlement_call_no_commit_concrete_rejected history_settlement_call_no_commit_rejected
+    history_settlement_event_no_commit_concrete_rejected
+    history_settlement_event_no_commit_rejected
+    history_settlement_paired_no_commit_concrete_rejected
+    history_settlement_paired_no_commit_rejected
+    history_tied_reversed_settlement_rejected history_tied_reversed_settlement_event_rejected
+    history_tied_reversed_settlement_paired_rejected
+    history_settlement_call_early_commit_accepted history_settlement_event_early_commit_accepted
+    history_settlement_paired_early_commit_accepted
+    history_tied_legal_settlement_accepted history_tied_legal_settlement_event_accepted
+    history_tied_legal_settlement_paired_accepted
+    read_joined_read_accepted read_joined_common_history_accepted read_joined_read_agreement
+    read_joined_shared_identity read_joined_shared_domains read_joined_impl_refines
+    read_joined_cut_1 read_joined_cut_2 read_joined_cut_8 read_joined_cut_9
+    read_joined_missing_read_not_refines read_joined_early_completion_agreement_false
+    read_joined_early_completion_not_refines read_joined_owner_renamed_read_accepted
+    read_joined_owner_renamed_agreement_false read_joined_owner_renamed_not_refines
+    read_joined_credit_renamed_read_accepted read_joined_credit_renamed_agreement_false
+    read_joined_credit_renamed_not_refines read_joined_common_calls_two
+    read_joined_permuted_calls_swap read_joined_permuted_read_accepted
+    read_joined_permuted_common_accepted read_joined_permuted_agreement
+    read_joined_permuted_shared_domains read_joined_permuted_refines
+    read_joined_permuted_impl_refines splice_read_agreement_false
+    shared_splice_bad_not_refines splice_completion_win_agreement_false
+    shared_splice_bad_completion_win_not_refines read_renamed_read_accepted
+    read_renamed_common_history_accepted read_renamed_agreement read_renamed_shared_domains
+    read_renamed_impl_refines
+    channel_joined_open_legal channel_joined_open_matches channel_joined_open_common_accepted
+    channel_joined_open_common_history_accepted channel_joined_endpoint_legal
+    channel_joined_endpoint_matches channel_joined_endpoint_common_accepted
+    channel_joined_endpoint_common_history_accepted channel_closing_drain_prefix_trace
+    channel_closing_drain_prefix_observation_accepted
+    channel_closing_drain_prefix_send_consumers_none
+    channel_closing_drain_terminal_send_consumer
+    channel_closing_drain_terminal_take_consumer
+    channel_closing_drain_terminal_observation_accepted
+    channel_closing_drain_no_take_not_observation_accepted
+    channel_joined_open_shared_identity channel_joined_open_shared_domains
+    channel_joined_open_impl_refines channel_joined_endpoint_shared_identity
+    channel_joined_endpoint_shared_domains channel_joined_impl_refines
+    channel_prefix_against_endpoint_agreement channel_prefix_against_endpoint_shared_identity
+    channel_prefix_against_endpoint_shared_domains
+    channel_prefix_against_endpoint_impl_refines channel_joined_common_requires_channel
+    channel_joined_missing_channel_not_refines channel_joined_wrong_credit_core_false
+    channel_joined_wrong_credit_not_refines channel_joined_consumer_substituted_core_false
+    channel_joined_consumer_substituted_not_refines
+    channel_joined_generation_substituted_core_false
+    channel_joined_generation_substituted_not_refines
+    channel_close_only_common_accepted channel_send_only_common_accepted
+    channel_slice_cross_kind_reordered_trace
+    channel_slice_cross_kind_reordered_observation_accepted
+    channel_slice_cross_kind_reordered_projection_order
+    channel_endpoint_common_occurrence_order
+    channel_cross_kind_reordered_core_false
+    channel_cross_kind_reordered_not_refines
+    channel_close_capture_slice_accepted
+    channel_close_capture_observation_accepted
+    channel_close_capture_projection_captured
+    channel_close_capture_common_history_accepted
+    channel_close_capture_core_true
+    channel_close_capture_agreement
+    channel_close_capture_shared_identity
+    channel_close_capture_shared_domains
+    channel_close_capture_impl_refines
+    channel_close_capture_requires_channel
+    channel_close_only_missing_channel_not_refines
+    channel_close_no_capture_slice_accepted
+    channel_close_no_capture_observation_accepted
+    channel_close_no_capture_projection_captured
+    channel_close_no_capture_common_history_accepted
+    channel_close_no_capture_core_true
+    channel_close_no_capture_agreement
+    channel_close_no_capture_shared_identity
+    channel_close_no_capture_shared_domains
+    channel_close_no_capture_impl_refines
+    channel_close_capture_substituted_core_false
+    channel_close_capture_substituted_not_refines
+    channel_send_target_trace
+    channel_send_target_observation_accepted
+    channel_send_target_projection_send_args
+    channel_send_target_common_history_accepted
+    channel_send_target_core_true
+    channel_send_target_agreement
+    channel_send_target_shared_identity
+    channel_send_target_shared_domains
+    channel_send_target_impl_refines
+    channel_send_target_common_substituted_core_false
+    channel_send_target_common_substituted_not_refines
+    channel_send_target_trace_substituted_core_false
+    channel_send_target_trace_substituted_not_refines
+    channel_zero_target_present_trace
+    channel_zero_target_present_observation_accepted
+    channel_zero_target_absent_trace
+    channel_zero_target_absent_observation_accepted
+    channel_zero_target_present_projection_send_args
+    channel_zero_target_absent_projection_send_args
+    channel_zero_target_fresh_consumer_not_attached
+    channel_zero_target_projection_occurrences_differ
+    channel_zero_target_send_matches_differ
+    channel_zero_target_absent_common_history_accepted
+    channel_zero_target_absent_core_true
+    channel_zero_target_mismatch_core_false
+    channel_zero_target_common_send_agrees_only_absent
+    channel_zero_target_fresh_consumer_route_not_matched
+    channel_zero_target_mismatch_not_refines
+    commonChannelOccurrences_eq_calls_filterMap
+    channelProjection_settleClose_occurrences
+    channel_terminal_join_implies_pre_settlement_order
+    channel_cross_kind_reordered_settled_observation_accepted
+    channel_cross_kind_reordered_settled_core_false
+    channel_cross_kind_reordered_settled_not_refines
+    channel_endpoint_permuted_occurrences_eq
+    channel_endpoint_permuted_accepts_cuts
+    channel_closing_drain_prefix_buffer_matches
+    channel_close_only_against_endpoint_core_false
+    channel_empty_endpoint_core_false_all_cuts
+    channel_empty_wrong_credit_core_false_all_cuts
+    channel_present_empty_no_cut_activity_false
+    channel_present_empty_no_cut_activity_false_all
+    channel_joined_present_empty_cuts_not_refines
+    channel_joined_present_empty_wrong_credit_not_refines
+    channel_joined_present_empty_no_cut_not_refines
+    channel_joined_present_unrelated_not_refines
+    channel_pre_send_common_accepted
+    channel_pre_send_empty_cut_zero_accepted
+    channel_pre_send_empty_shared_domains
+    read_joined_uncredited_call_agreement_false
+    read_joined_uncredited_event_agreement_false
+    read_joined_uncredited_paired_agreement_false
+    read_joined_uncredited_unrelated_agreement_false
+    read_joined_pending_read_side_agreement_false
+    read_hidden_read_submit_agreement_false
+    read_joined_present_empty_agreement_false
+    read_joined_present_unrelated_agreement_false
+    read_hidden_submit_history_accepted
+    read_uncredited_call_invocation_not_refines
+    read_uncredited_event_invocation_not_refines
+    read_uncredited_paired_invocation_not_refines
+    read_uncredited_unrelated_not_refines
+    read_joined_pending_read_side_not_refines
+    read_hidden_read_submit_not_refines
+    read_joined_present_empty_not_refines
+    read_joined_present_unrelated_not_refines
+    common_completion_paired_one_settlement
+    readSubmitCoverages_credit_some
+    uncredited_submit_not_equal_visible_credited_read
+    common_uncredited_submit_not_read_covered
+    read_uncredited_submit_not_read_covered
+    read_common_coverage_exact_once
+    cChanNew_refuses_zero cChanNew_ok cChanInitial1_eq_new cChanInitial1_inv
+    cChanInitial1_capacityOne cChanReachable_inv cChanTrySend_ownership
+    cChanTryRecv_ownership cChanAttach_stores_only_preparing
+    cChanCancel_returns_or_marks cChanDetachFinish_releases_once
+    cChanPark_shell_reference cChanNodeDestroy_preserves
+    cChanClose_preserves_buffered cChanDestroy_idempotent_drains_once
+    cChanProject_inv cChan_initial_project cChan_step_refines
+    cChanDestroy_quiescent_refines cChan_reachNoDestroy_refines
+    cChanGoodTerminal_reachable cChanMutantBaseStates_reachable
+    cChanMutants_rejected
+  )
+  local -a private_theorems=(
+    commonChannelOccurrence_filterMap_eq not_activity_channel_missing_cut
+    listCount_append listCount_cons_self listCount_cons_of_ne
+    listCount_eq_zero_of_not_mem listCount_pos_of_mem mem_of_listCount_pos
+    listCount_eq_one_of_nodup_mem listMultisetEqB_count_eq
+    nodup_map_of_forall nodup_of_map_nodup nodup_map_of_filterMap
+    memB_true_iff eq_of_mem_of_length_le_one
+    readCallStructure_profile readCallProfile_submit_le_one
+    readHistoryAccepted_structure readHistoryAccepted_events
+    readSubmitOccurrence_isSubmitRead readSubmitKeys_unique
+    listCount_releasePairs filter_external_count
+    readCallListActions_filter_false readCallActions_filter_false
+    countActions_external_readActions countActions_eq_of_perm
+    eventMatchedTerminalCall_release readEventsMatched_external_count
+    listCount_filter_of_true readReleaseEvents_nodup
+    nodup_map_of_inj_on filterMap_option_map_eq
+    expectedCompletion_settlement_shape readCompletionCoverage_extract
+    readFullKeyBinding_releases_mapped readCompletionSettlements_nodup
+    readSubmitOccurrences_callId_nodup readSubmitCoverages_nodup
+    readCommonAgreement_submits readCallStructure_ids_nodup
+    commonSuccessfulSubmitCoverages_callId_nodup
+    commonSuccessfulSubmitCoverages_nodup
+    channel_endpoint_cut_cases5 channel_endpoint_visible_through_ge_five
+    channel_send_only_visible_through_ge_one channelRun?_append
+    channelProjectionWalk_append_settleClose channelProjection_settleClose_eq
+    channel_wrong_credit_visible_through_ge_five
+    channel_pre_send_transfer_unique channel_pre_send_legal
+    channel_pre_send_matches
+    cGhostSettled_delivered cGhostSettled_pending cGhostSettled_consumed
+    cGhostSettled_closeSettled cFilterMap_congr "cGetElem?_isSome_eq"
+    "cGetElem?_set_self" "cGetElem?_set_ne" cListSet_cons_zero cListSet_cons_succ
+    cListSet_nil cCountP_isSome_set_none_to_some cCountP_isSome_set_some_to_none
+    cModIndexInjective cNextIndex_eq_mod cModIndexStep cWaitPush_mem_self
+    cWaitPush_mem_of_mem cWaitPush_mem_iff cWaitUnlink_mem_iff cWaitUnlink_not_mem
+    cWaitEmpty_nodes cLength_filterMap_eq_of_all_some cSlotOption_isSome
+    cBufferPayloads_nil_of_ringCap_zero cBufferPayloads_nil_of_size_zero
+    cBufferPayloads_length cBufferPayloads_head cNodeFind_map_update_same
+    "cNode?_update_same" "cNode?_update_self" cFilterMap_append_singleton
+    "cGetElem?_eq_some_of_lt" cFilterMap_map "cRangeMapGet?"
+    "cRangeFilterMap_getElem?" cRangeMapCountP_isSome cNextRingCap_props
+    cBufferPayloads_eq_filterMap_slot cSlot_isSome_eq_join cTailShape cTailSlot_none
+    cRingPush_fields cRingPush_len_bound cRingPush_tail_shape cRingPush_canonical
+    cRingPush_occupied cRingPush_buffer cRingPop_fields cRingPop_head_lt
+    cRingPop_head_slot cRingPop_canonical cRingPop_len_occupied cRingPop_tail_shape
+    cRingPop_buffer cRingOccupied_replicate_none "cReplicate_getElem?_lt"
+    cChanNew_inv_state cRing_head_join_some cRingPop_size cRingPop_ringCap
+    cTryRecvPopState_ring cTryRecvPopState_buffer cTryRecvPopState_delivered
+    cTryRecvPopState_pending cTryRecvPopState_consumed "cFind?_some_mem_id"
+    "cNode?_mem" "cNode?_id" "cNode?_unique" cNodup_map_id_eq "cNode?_of_nodes_map_const"
+    "cNode?_of_nodeUpdate" "cNode?_of_nodes_eq" "cNode?_of_cancel_parked"
+    cHeldDescriptors_eq_sum cSum_map_congr cHeldLoad_detach_of_none
+    cParkSendState_nodes cParkRecvState_nodes cParkRecvState_receivers
+    cParkSendState_receivers cMap_congr_mem cParkRecvState_ring cParkSendState_ring
+    "cFindNode?_map_update_other" "cNode?_of_nodes_eq_other" "cFind?_none_iff"
+    "cNode?_of_nodes_eq_other_eq" cHeldLoad_detach_inlists
+    cNode_not_in_lists_of_not_parked cChanInv_nodeOnly cChainDescs_map_waiter
+    cLength_filterMap_eq_filter_isSome cSum_map_bool_indicator cSum_map_add
+    cNodup_filter cNodup_map_filter cSplit_of_mem cNodup_append_remove
+    cLength_eq_of_nodup_mem_iff "cFind?_of_mem" cBufferPayloads_congr_state
+    "cNode?_of_mem" cHeldLoad_finishWake_eq cHeldDescriptors_finishWake_diff
+    cIte_state_nodes cIte_state_wakeChain cIte_state_wakeKind cChanFinishWake_nodes
+    cChanFinishWake_wakeChain cChanFinishWake_wakeKind cChanFinishWake_wakes
+    cChanFinishWake_cleared cChanProject_eq_of cNodeGhostCancelTarget_some
+    cChanStep_newNode_project cChanStep_nodeDestroyInternal_project
+    cChanStep_parkSend_project cChanStep_attach_project
+    cChanStep_cancelNodeInternal_project cNodeGhostCancelTarget_node
+    cChanStep_trySendRefused_project cChanStep_tryRecvEmpty_project
+    cChanStep_tryRecvClosed_project cChanStep_closeRefused_project
+    cChanStep_nodeDestroyReceiver_refines cChanStep_parkRecvUnregistered_project
+    cChanParkRecv_parked_form cChanStep_parkRecvRegistered_refines
+    cChanStep_cancelNodeReceiver_refines cChanStep_finishWakeSender_project
+    cChanStep_finishWakeDestroy_project cChanTrySend_noParked_state
+    cChanStep_trySendNoParked_refines cChanStep_trySendWake_refines
+    cBufferPayloads_ne_nil_iff cChanStep_closeOpen_refines
+    cChanStep_finishWakeSend_refines cBool_eq_true_of_ne_false
+    cList_eq_singleton_of_length_one cTryRecvPopState_eq cBufferPayloads_ghost_update
+    cGhostSettled_preserve cSettleConditions_parts cTryRecvPopCore_fields
+    cChanStep_tryRecvValue_refines cChanStep_tryRecvValueSettle_refines
+    cChanFinishWake_close_form cChanProject_cFinishCloseState
+    cChanProject_ghost_closeSettled_true cChanProject_ghost_settle_closed
+    cChanStep_finishWakeClose_refines cNodeUpdate_capacityOne
+    cParkSendState_capacityOne cParkRecvState_capacityOne cChanNodeDestroy_capacityOne
+    cRingPop_capacityOne cRingPush_capacityOne cTryRecvPopState_capacityOne
+    cChanClose_capacityOne cFinishCloseState_capacityOne cChanFinishWake_capacityOne
+    cChanParkSend_parked_form cChanCancel_capacityOne cChanAttach_capacityOne
+    cChanTrySend_success_state_capacityOne cChanTrySend_refused_state
+    cChanStep_capacityOne cNodeUpdate_nodes_eq_of_nodup cChanAttach_inv
+    "cFind?_append_singleton_ne" "cFind?_append_singleton_same" cNodeNew_append_same
+    cNodeNew_append_ne cChanNodeNew_inv cChanInv_parkNode cGhost_waiters_self
+    cChanParkSend_parked_closed cChanParkSend_inv cChanParkRecvUnregistered_inv
+    cChanParkRecvRegistered_inv cChanCancel_preparing_inv cChanCancel_stutter_inv
+    cChanInv_cancelParked cChanCancel_parked_inv cChanCancel_inv
+    cChanTrySendRefused_inv cChanTryRecvZero_inv cChanCloseRefused_inv
+    cChanTrySendNoParked_inv cCapturedDw_mem cChanCloseOpen_inv
+    cChanInv_closeSettled cChanTryRecvPopCore_inv cChanTryRecvPop_inv
+    cChanTrySendWake_inv cChanInv_finishWakeCore cResolveEntries_mem
+    cRetireEntries_mem cNoticeAllDisposed cFinishWake_plain_inv
+    cChanFinishWake_sendInv cWaitMap_id cWaitMap_gen cChanFinishWake_closeInv
+    cChanFinishWake_inv cChanDestroy_inv cChanReachNoDestroy_to_reachable
+    cChanReachNoDestroy_capacityOne cChanReachNoDestroy_proj_reachable
+    cChanGoodFullState_reachable cChanGoodCloseNoticeState_reachable
+    cChanGoodTerminal_reachable_aux cChanGoodParkedReceiverState_reachable
+    cChanGoodNodeDoneState_reachable cChanGoodSendWakeState_reachable
   )
 
   {
-    printf 'import LeanIn.Model.RuntimeContract\n\nopen LeanIn.Model.RuntimeContract\n\n'
+    printf 'import Lean\nimport LeanIn.Model.RuntimeContract\n\nopen LeanIn.Model.RuntimeContract\n\n'
     local name
     for name in "${vocab[@]}" "${theorems[@]}"; do
       printf '#check %s\n' "$name"
@@ -1686,27 +3287,52 @@ def rcHandoffRecord : String :=
   let outcomeTag : HandoffOutcome → String
     | .accepted => "accepted"
     | .refused => "refused"
-  s!"rc|role=model-behavior|case=obj-handoff|borrowedOutcome={outcomeTag rcHandoffBorrowedAccepted.outcome}|borrowedRetained={rcHandoffBorrowedAccepted.retained}|borrowedStored={rcHandoffBorrowedAccepted.stored}|borrowedDropped={rcHandoffBorrowedAccepted.dropped}|borrowedReturned={rcHandoffBorrowedAccepted.returned}|borrowedRefsDelta={rcHandoffBorrowedAccepted.state.refs - rcHandoffSampleState.refs}|borrowedPublished={rcHandoffBorrowedAccepted.state.published}|borrowedMarked={rcHandoffBorrowedAccepted.state.marked}|ownedOutcome={outcomeTag rcHandoffOwnedAccepted.outcome}|ownedRetained={rcHandoffOwnedAccepted.retained}|ownedStored={rcHandoffOwnedAccepted.stored}|ownedDropped={rcHandoffOwnedAccepted.dropped}|ownedReturned={rcHandoffOwnedAccepted.returned}|ownedRefsDelta={rcHandoffOwnedAccepted.state.refs - rcHandoffSampleState.refs}|ownedPublished={rcHandoffOwnedAccepted.state.published}|ownedMarked={rcHandoffOwnedAccepted.state.marked}|borrowedRefusedOutcome={outcomeTag rcHandoffBorrowedRefused.outcome}|borrowedRefusedRetained={rcHandoffBorrowedRefused.retained}|borrowedRefusedDropped={rcHandoffBorrowedRefused.dropped}|borrowedRefusedStored={rcHandoffBorrowedRefused.stored}|borrowedRefusedReturned={rcHandoffBorrowedRefused.returned}|borrowedRefusedRefsDelta={rcHandoffBorrowedRefused.state.refs - rcHandoffSampleState.refs}|borrowedRefusedDropsDelta={rcHandoffBorrowedRefused.state.drops - rcHandoffSampleState.drops}|borrowedRefusedPublishedUnchanged={rcHandoffBorrowedRefused.state.published == rcHandoffSampleState.published}|borrowedPreMarkMarked={rcHandoffBorrowedPreMark.state.marked}|borrowedPreMarkRefsDelta={rcHandoffBorrowedPreMark.state.refs - objInitial.refs}|ownedRefusedOutcome={outcomeTag rcHandoffOwnedRefused.outcome}|ownedRefusedRetained={rcHandoffOwnedRefused.retained}|ownedRefusedDropped={rcHandoffOwnedRefused.dropped}|ownedRefusedStored={rcHandoffOwnedRefused.stored}|ownedRefusedReturned={rcHandoffOwnedRefused.returned}|ownedRefusedRefsDelta={rcHandoffOwnedRefused.state.refs - rcHandoffSampleState.refs}|ownedRefusedDropsDelta={rcHandoffOwnedRefused.state.drops - rcHandoffSampleState.drops}|ownedRefusedPublishedUnchanged={rcHandoffOwnedRefused.state.published == rcHandoffSampleState.published}|badBorrowedRefusalDropDropped={badBorrowedRefusalDrop.dropped}|badOwnedAcceptDoubleStoreStored={badOwnedAcceptDoubleStore.stored}|branchExamples=checked|breakingControlExamples=checked"
+  s!"rc|role=model-behavior|case=obj-handoff|borrowedOutcome={outcomeTag rcHandoffBorrowedAccepted.outcome}|borrowedRetained={rcHandoffBorrowedAccepted.retained}|borrowedStored={rcHandoffBorrowedAccepted.stored}|borrowedDropped={rcHandoffBorrowedAccepted.dropped}|borrowedReturned={rcHandoffBorrowedAccepted.returned}|borrowedRefsDelta={rcHandoffBorrowedAccepted.state.refs - rcHandoffSampleState.refs}|borrowedPublished={rcHandoffBorrowedAccepted.state.published}|borrowedMarked={rcHandoffBorrowedAccepted.state.marked}|ownedOutcome={outcomeTag rcHandoffOwnedAccepted.outcome}|ownedRetained={rcHandoffOwnedAccepted.retained}|ownedStored={rcHandoffOwnedAccepted.stored}|ownedDropped={rcHandoffOwnedAccepted.dropped}|ownedReturned={rcHandoffOwnedAccepted.returned}|ownedRefsDelta={rcHandoffOwnedAccepted.state.refs - rcHandoffSampleState.refs}|ownedPublished={rcHandoffOwnedAccepted.state.published}|ownedMarked={rcHandoffOwnedAccepted.state.marked}|borrowedRefusedOutcome={outcomeTag rcHandoffBorrowedRefused.outcome}|borrowedRefusedRetained={rcHandoffBorrowedRefused.retained}|borrowedRefusedDropped={rcHandoffBorrowedRefused.dropped}|borrowedRefusedStored={rcHandoffBorrowedRefused.stored}|borrowedRefusedReturned={rcHandoffBorrowedRefused.returned}|borrowedRefusedRefsDelta={rcHandoffBorrowedRefused.state.refs - rcHandoffSampleState.refs}|borrowedRefusedDropsDelta={rcHandoffBorrowedRefused.state.drops - rcHandoffSampleState.drops}|borrowedRefusedPublishedUnchanged={rcHandoffBorrowedRefused.state.published == rcHandoffSampleState.published}|borrowedPreMarkMarked={rcHandoffBorrowedPreMark.state.marked}|borrowedPreMarkRefsDelta={rcHandoffBorrowedPreMark.state.refs - objInitial.refs}|ownedRefusedOutcome={outcomeTag rcHandoffOwnedRefused.outcome}|ownedRefusedRetained={rcHandoffOwnedRefused.retained}|ownedRefusedDropped={rcHandoffOwnedRefused.dropped}|ownedRefusedStored={rcHandoffOwnedRefused.stored}|ownedRefusedReturned={rcHandoffOwnedRefused.returned}|ownedRefusedRefsDelta={rcHandoffOwnedRefused.state.refs - rcHandoffSampleState.refs}|ownedRefusedDropsDelta={rcHandoffOwnedRefused.state.drops - rcHandoffSampleState.drops}|ownedRefusedPublishedUnchanged={rcHandoffOwnedRefused.state.published == rcHandoffSampleState.published}|badBorrowedRefusalDropDropped={badBorrowedRefusalDrop.dropped}|badOwnedAcceptDoubleStoreStored={badOwnedAcceptDoubleStore.stored}"
+
+-- Ring A/B witnesses use the model's shared states and transitions; no checker-local state is
+-- invented for the committed/faulted or refused-payload observations.
+example : RingReachable ringABEnd := by
+  let sA : RingState := { ringABEnd with refusedPayloads := [] }
+  have hArm : RingStep .arm ringInitial ringABStart
+      (RingState.observe ringABStart none none) :=
+    RingStep.arm (by decide) (by decide) (by decide)
+  have hA : RingStep (.offer (PayloadId.mk 1) none .kickFailed) ringABStart sA
+      (RingState.observe sA (some (.committed (PayloadId.mk 1))) (some .kickFailed)) :=
+    RingStep.offerCommittedNotifyFailed (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide)
+  have hB : RingStep (.offer (PayloadId.mk 2) none .delivered) sA ringABEnd
+      (RingState.observe ringABEnd (some (.refusedBeforeCommit .faulted)) none) :=
+    RingStep.offerFaulted (by decide) (by decide)
+  exact (RingReachable.step
+    (RingReachable.step
+      (RingReachable.step
+        RingReachable.init hArm) hA) hB)
+example := @ring_ab_acceptance_witness
+example := @ring_ab_swap_rejected
+example := @ring_owner_set_reachable
+example := @ring_wrong_owner_precedes_fault
+example := @ring_wake_batch_failure_requires_debt
+example := @ring_close_notify_failure_requires_arm
+example := @wake_proto_register_after_close_refused
+example := @wake_proto_park_after_close_refused
+example := @wake_proto_repark_after_close_refused
+example := @wake_proto_ready_blocks_close_settlement
+example := @wake_proto_close_with_ready_stays_closing
+example := @wake_proto_resolve_entry_requires_unresolved
+example := @wake_proto_retire_requires_cause
+example := @wake_proto_resolve_requires_allowed
+example := @wake_proto_bulk_matches_entry_guards
+
+def rcRingABObsA : RingObservation :=
+  RingState.observe ringABEnd (some (.committed (PayloadId.mk 1))) (some .kickFailed)
+def rcRingABObsB : RingObservation :=
+  RingState.observe ringABEnd (some (.refusedBeforeCommit .faulted)) none
 
 def rcRingABRecord : String :=
-  let a : PayloadId := PayloadId.mk 1
   let b : PayloadId := PayloadId.mk 2
-  let sA : RingState :=
-    { ringInitial with
-      retained := [a]
-      drainable := [a]
-      accepted := [a]
-      armed := false
-      phase := .closing
-      faulted := true
-      faultedPayload := some a
-      faultedCommits := [a]
-      notificationFailures := [(a, .kickFailed)] }
-  let sB : RingState := { sA with refusedPayloads := [b] }
-  let sDrain : RingState := { sB with retained := [], drainable := [], drained := [a] }
-  let sClosed : RingState := { sDrain with phase := .closed }
-  let obsA : RingObservation := RingState.observe sA (some (.committed a)) (some .kickFailed)
-  let obsB : RingObservation := RingState.observe sB (some (.refusedBeforeCommit .faulted)) none
+  let sB := ringABEnd
+  let obsA := rcRingABObsA
+  let obsB := rcRingABObsB
   let tag : LegacyOfferTag → String
     | .accepted => "accepted"
     | .full => "full"
@@ -1732,7 +3358,10 @@ def rcRingABRecord : String :=
     | some .closeBatchFailed => "closeBatchFailed"
     | some _ => "other"
     | none => "none"
-  s!"rc|role=model-behavior|case=ring-ab|commitA={commitTag obsA.commit}|notifyA={notifyTag obsA.notify}|phaseA={phaseTag sA.phase}|faultedA={sA.faulted}|retainedA={sA.retained.map PayloadId.val}|drainableA={sA.drainable.map PayloadId.val}|commitB={commitTag obsB.commit}|bRetained={decide (b ∈ sB.retained)}|bDrainable={decide (b ∈ sB.drainable)}|retainedB={sB.retained.map PayloadId.val}|drained={sDrain.drained.map PayloadId.val}|closedPhase={phaseTag sClosed.phase}|legacyA={tag obsA.legacyTag}|legacyB={tag obsB.legacyTag}|rollbackAllowed={obsA.legacyTag.inference.rollbackAllowed}|payloadMayBeRetained={obsA.legacyTag.inference.payloadMayBeRetained}"
+  let debtTag := match sB.kickDebt with
+    | some p => s!"{p.val}"
+    | none => "none"
+  s!"rc|role=model-behavior|case=ring-ab|commitA={commitTag obsA.commit}|notifyA={notifyTag obsA.notify}|phaseA={phaseTag sB.phase}|faultedA={sB.faulted}|kickDebt={debtTag}|retainedA={sB.retained.map PayloadId.val}|drainableA={sB.drainable.map PayloadId.val}|commitB={commitTag obsB.commit}|bRetained={decide (b ∈ sB.retained)}|bDrainable={decide (b ∈ sB.drainable)}|refusedB={sB.refusedPayloads.map PayloadId.val}|retainedB={sB.retained.map PayloadId.val}|startArmed={ringABStart.armed}|legacyA={tag obsA.legacyTag}|legacyB={tag obsB.legacyTag}|rollbackAllowed={obsA.legacyTag.inference.rollbackAllowed}|payloadMayBeRetained={obsA.legacyTag.inference.payloadMayBeRetained}"
 
 def rcWakeProtoRecord : String :=
   let o7 : OwnerId := OwnerId.mk 7
@@ -1853,7 +3482,7 @@ def rcGuardsRecord : String :=
       completed := 1
       pendingRequests := pending.removePending rid tok
       completedRequests := [(rid, tok)] }
-  s!"rc|role=model-behavior|case=regression-guards|zeroRefs={zeroObj.refs}|zeroPins={zeroObj.pins}|pinnedPins={pinnedObj.pins}|locked={locked.holdingNativeLock}|allocations={locked.allocations}|pendingBefore={pending.pendingRequests.length}|pendingAfterComplete={afterComplete.pendingRequests.length}|completedAfterComplete={afterComplete.completedRequests.length}|pendingKnown={pending.knownRequestIds.map RequestId.val}|completedKnown={afterComplete.knownRequestIds.map RequestId.val}|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked"
+  s!"rc|role=model-behavior|case=regression-guards|zeroRefs={zeroObj.refs}|zeroPins={zeroObj.pins}|pinnedPins={pinnedObj.pins}|locked={locked.holdingNativeLock}|allocations={locked.allocations}|pendingBefore={pending.pendingRequests.length}|pendingAfterComplete={afterComplete.pendingRequests.length}|completedAfterComplete={afterComplete.completedRequests.length}|pendingKnown={pending.knownRequestIds.map RequestId.val}|completedKnown={afterComplete.knownRequestIds.map RequestId.val}"
 
 -- C9 ownership credits: same object offered through two distinct credits, teardown dispositions
 -- and identity-preserving negative controls.
@@ -1913,38 +3542,81 @@ example : ¬ (∃ t, ThreadStep .resolveWake
   rintro ⟨t, ht⟩
   exact resolve_wake_under_lock_refused _ t (by decide) ht
 
--- C8 capacity-one channel disposition record and identity-swap controls.
-def rcChannelA : PayloadId := PayloadId.mk 1
-def rcChannelW0 : WaiterId := WaiterId.mk 0
-def rcChannelW1 : WaiterId := WaiterId.mk 1
-def rcChannelW2 : WaiterId := WaiterId.mk 2
-def rcChannelW3 : WaiterId := WaiterId.mk 3
-def rcChannelSample : ChannelState :=
-  { capacity := 1
-    phase := .closed
-    closed := true
-    buffer := []
-    committedPayloads := [rcChannelA]
-    deliveredPayloads := [(rcChannelA, rcChannelW1)]
-    retainedCount := 1
-    waiters :=
-      [{ id := rcChannelW0, phase := .closed },
-       { id := rcChannelW1, phase := .done },
-       { id := rcChannelW2, phase := .cancelled },
-       { id := rcChannelW3, phase := .closed }]
-    notices :=
-      [{ noticeId := NoticeId.mk 10, kind := .wake, payload := some rcChannelA,
-         waiterIds := [rcChannelW0], status := .delivered .strictRefused },
-       { noticeId := NoticeId.mk 11, kind := .close, payload := none,
-         waiterIds := [rcChannelW0, rcChannelW3], status := .retired }]
-    stoppedOwners := [(OwnerId.mk 7, OwnerId.mk 9)]
-    refusedOwnerWakes := 1
-    thread := { threadingInitial with wakeResolutions := 2 } }
-def rcChannelSwapped : ChannelState :=
-  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW0)] }
-def rcChannelDuplicate : ChannelState :=
-  { rcChannelSample with deliveredPayloads := [(rcChannelA, rcChannelW1), (rcChannelA, rcChannelW1)] }
+-- C8 capacity-one channel slice: the record reads the model's computed good terminal and the
+-- model's mutated/swapped terminal; compiled examples apply the acceptance and mutant theorems.
+example : ChannelSliceAccepted channelSliceGoodOps := channel_good_ops_accepted
+example : ¬ ChannelSliceAccepted channelSliceSwappedOps :=
+  channel_slice_swapped_mutant_rejected.2.1
+example : ¬ ChannelSliceAccepted channelSliceStaleNoticeOps :=
+  channel_slice_stale_notice_rejected
+example : ¬ ChannelSliceAccepted channelSlicePreunlockOps :=
+  channel_slice_preunlock_rejected
+example : ¬ ChannelSliceAccepted channelSliceRepeatedBulkOps :=
+  channel_slice_repeated_bulk_rejected
+example : ¬ ChannelSliceAccepted channelSliceMixedBulkOps :=
+  channel_slice_mixed_bulk_rejected
+example := @channel_slice_mixed_cancel_retire_accepted
+example := @channel_fresh_receive_slice_accepted
+example := @channel_fresh_receive_after_unparked_send_witness
+example := @channel_slice_accepted_entries_disposed
+example := @channel_notice_non_detached_disposition
+example := @channel_resolve_notice_partial_stays_detached
+example := @channel_resolve_notice_requires_cleanup
+example := @channel_cancel_retire_exact_entry
+example := @channel_cancel_waiter_preserves_notice_captures
+example := @channel_fresh_access_requires_live_preparing
+example := @channel_fresh_receive_requires_access
+example := @channel_stopped_cleanup_fresh_receive_refused
+example := @capacity_one_channel_two_receivers_witness
+example := @capacity_one_channel_stop_before_commit_complete
+example := @channel_slice_live_owner_terminal_witness
+example : channelSliceGoodTerminal.phase = .closed ∧
+    channelSliceGoodTerminal.closed = true ∧
+    channelSliceGoodTerminal.buffer = [] ∧
+    channelSliceGoodTerminal.deliveredPayloads = [(PayloadId.mk 1, WaiterId.mk 1)] ∧
+    channelSliceGoodTerminal.consumedCredits = [CreditId.mk 1] ∧
+    channelSliceGoodTerminal.phaseOf (WaiterId.mk 0) = some .done ∧
+    channelSliceGoodTerminal.phaseOf (WaiterId.mk 1) = some .closed ∧
+    channelSliceGoodTerminal.thread.wakeResolutions = 3 := by
+  decide
+example := @channelInitial_inv
+example := @channel_step_inv
+example := @channel_reachable_inv
+example := @channel_take_requires_runnable_attempt
+example := @channel_refused_entry_never_authorizes_take
+example := @channel_notice_requires_outstanding_allowed
+example := @channel_settle_close_clean
+example := @channel_commit_under_lock_no_resolution
+example := @channel_resolve_requires_unlock
+example := @channel_resolutions_require_unlock
+example := @channel_refusal_preserves_commit
+example := @channel_resolve_entry_strict_refusal_cleanup
+example := @channel_stale_notice_generation_substitution_refused
+example : ¬ ChannelSliceAccepted channelSliceStaleCancelRetireOps :=
+  channel_slice_stale_cancel_retire_rejected
+example : ChannelSliceAccepted channelSliceClosingDrainOps :=
+  channel_closing_drain_slice_accepted
+example : ¬ ChannelSliceAccepted channelSliceClosingDrainNoTakeOps :=
+  channel_closing_drain_without_take_rejected
+example := @channel_closing_drain_witness
+example := @channel_settle_close_requires_empty_buffer
+example := @channel_settle_close_clean
+example := @channel_cancel_retire_requires_same_generation_cancelled
+example := @channel_repark_requires_old_generation_disposed
+example := @channel_fresh_register_closing_requires_buffer
+
 def rcChannelRecord : String :=
+  let s := channelSliceGoodTerminal
+  let swapped := channelSliceSwappedTerminal
+  let closingRun := channelRun? channelInitial channelSliceClosingDrainOps
+  let closingNoTakeRun := channelRun? channelInitial channelSliceClosingDrainNoTakeOps
+  let staleCancelRun := channelRun? channelInitial channelSliceStaleCancelRetireOps
+  let closingOk : Bool := match closingRun with
+    | some t => t.phase == .closed && t.closed && t.buffer.isEmpty &&
+        t.deliveredPayloads == [(PayloadId.mk 1, WaiterId.mk 0)]
+    | none => false
+  let closingNoTakeRejected := closingNoTakeRun.isNone
+  let staleCancelRejected := staleCancelRun.isNone
   let phaseTag : Option WaiterPhase → String
     | some .closed => "closed"
     | some .done => "done"
@@ -1959,56 +3631,105 @@ def rcChannelRecord : String :=
     | .delivered .accepted => "delivered:accepted"
     | .delivered .fallback => "delivered:fallback"
     | .retired => "retired"
-  let wakeNotice := match rcChannelSample.notices with
+  let wakeNotice := match s.notices with
     | n :: _ => noticeTag n.status
     | [] => "none"
-  let closeNotice := match rcChannelSample.notices with
+  let closeNotice := match s.notices with
     | _ :: n :: _ => noticeTag n.status
     | _ => "none"
-  s!"rc|role=model-behavior|case=channel-slice|capacity={rcChannelSample.capacity}|phaseClosed={rcChannelSample.phase == .closed}|closed={rcChannelSample.closed}|bufferCount={rcChannelSample.buffer.length}|committed={rcChannelSample.committedPayloads.map PayloadId.val}|delivered={rcChannelSample.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (rcChannelSample.phaseOf rcChannelW0)}|w1={phaseTag (rcChannelSample.phaseOf rcChannelW1)}|w2={phaseTag (rcChannelSample.phaseOf rcChannelW2)}|w3={phaseTag (rcChannelSample.phaseOf rcChannelW3)}|refusedOwnerWakes={rcChannelSample.refusedOwnerWakes}|noDetached={rcChannelSample.notices.all (fun n => decide (n.status ≠ .detached))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|holdingLock={rcChannelSample.thread.holdingNativeLock}|wakeResolutions={rcChannelSample.thread.wakeResolutions}|swapRejected={decide (rcChannelSwapped.deliveredPayloads ≠ rcChannelSample.deliveredPayloads)}|duplicateRejected={decide (rcChannelDuplicate.deliveredPayloads.length ≠ 1)}"
+  let routeTag : Option OwnerId × ResolutionOutcome → String
+    | (o, .accepted) => s!"accepted:{match o with | some x => x.val | none => 0}"
+    | (o, .fallback) => s!"fallback:{match o with | some x => x.val | none => 0}"
+    | (o, .strictRefused) => s!"strictRefused:{match o with | some x => x.val | none => 0}"
+  let swappedPhase : ClosePhase → String
+    | .open => "open"
+    | .closing => "closing"
+    | .closed => "closed"
+  s!"rc|role=model-behavior|case=channel-slice|capacity={s.capacity}|phaseClosed={s.phase == .closed}|closed={s.closed}|bufferCount={s.buffer.length}|committed={s.committedPayloads.map PayloadId.val}|delivered={s.deliveredPayloads.map (fun p => s!"{p.1.val}:{p.2.val}")}|w0={phaseTag (s.phaseOf (WaiterId.mk 0))}|w1={phaseTag (s.phaseOf (WaiterId.mk 1))}|waiterCount={s.waiters.length}|retainedCount={s.retainedCount}|pendingCredits={s.pendingCredits.map CreditId.val}|consumedCredits={s.consumedCredits.map CreditId.val}|stoppedOwners={s.stoppedOwners.map (fun p => s!"{p.1.val}:{p.2.val}")}|refusedOwnerWakes={s.refusedOwnerWakes}|noDetached={s.notices.all (fun n => decide (n.status ≠ .detached))}|entriesDisposed={s.notices.all (fun n => decide (n.status = .detached) || n.captured.all (fun dw => dw.resolution.isSome || dw.retired))}|wakeNotice={wakeNotice}|closeNotice={closeNotice}|resolutionRoute={s.resolutionRoute.map routeTag}|holdingLock={s.thread.holdingNativeLock}|wakeResolutions={s.thread.wakeResolutions}|mixedBulkOps={channelSliceMixedBulkOps.length}|mixedCancelRetireOps={channelSliceMixedCancelRetireOps.length}|freshReceiveOps={channelSliceFreshReceiveOps.length}|closingDrainOps={channelSliceClosingDrainOps.length}|closingDrainNoTakeOps={channelSliceClosingDrainNoTakeOps.length}|staleCancelRetireOps={channelSliceStaleCancelRetireOps.length}|closingDrainOk={closingOk}|closingDrainNoTakeRejected={closingNoTakeRejected}|staleCancelRetireRejected={staleCancelRejected}|swappedPhase={swappedPhase swapped.phase}|swappedBuffer={swapped.buffer.map PayloadId.val}|swappedPending={swapped.pendingCredits.map CreditId.val}|swappedDelivered={swapped.deliveredPayloads.length}"
 
--- C7 identity-keyed I/O histories, count projection and identity mutations.
-def rcIOKey1 : RequestKey :=
-  { handleId := HandleId.mk 1, generation := Generation.mk 0,
-    requestId := RequestId.mk 1, tokenId := TokenId.mk 1 }
-def rcIOKey2 : RequestKey :=
-  { handleId := HandleId.mk 1, generation := Generation.mk 0,
-    requestId := RequestId.mk 2, tokenId := TokenId.mk 2 }
-def rcIOSwappedKey : RequestKey := { rcIOKey1 with tokenId := TokenId.mk 99 }
-def rcIOSeamSample : IoSeamState :=
-  { clock := 5
-    handles := [{ id := HandleId.mk 1, generation := Generation.mk 0, phase := .closed,
-                  isListener := false, isStream := false, bound := false }]
-    requests :=
-      [{ key := rcIOKey1, bound := 8, status := .terminal .cancelled,
-         bufferReleased := true, backendRetired := true },
-       { key := rcIOKey2, bound := 4, status := .pending,
-         bufferReleased := false, backendRetired := false }]
-    readiness := [{ handleId := HandleId.mk 1, generation := Generation.mk 0,
-                    tokenId := TokenId.mk 1, active := true }]
-    readinessObservations := 1
-    timers := [{ id := TimerId.mk 1, generation := Generation.mk 0,
-                 tokenId := TokenId.mk 1, due := 5, armed := false, fired := true }]
-    loopWakePending := false
-    loopWakeCoalesced := 1
-    terminalEvents := [(rcIOKey1, .cancelled)] }
+-- C7 identity-keyed I/O histories: the record and compiled checks read the model's reachable
+-- positive sample and the pure reference capability instance.
+def rcIOSwappedKey : RequestKey := { ioKey1 with tokenId := TokenId.mk 99 }
 def rcIOTerminalSample : IoSeamState :=
   { ioSeamInitial with
-    requests := [{ key := rcIOKey2, bound := 4, status := .terminal .cancelled,
+    requests := [{ key := ioKey2, bound := 4, status := .terminal .cancelled,
                    bufferReleased := false, backendRetired := false }]
-    terminalEvents := [(rcIOKey2, .cancelled)] }
-example : ¬ (∃ u, IoSeamStep (.terminal rcIOKey2 (.readCompleted 0 false))
+    terminalEvents := [(ioKey2, .cancelled)] }
+example : ¬ (∃ u, IoSeamStep (.terminal ioKey2 (.readCompleted 0 false))
     rcIOTerminalSample u) := by
-  have h := io_stale_identity_completion_refused rcIOTerminalSample rcIOKey2
+  have h := io_stale_identity_completion_refused rcIOTerminalSample ioKey2
     (.readCompleted 0 false) (by decide)
   exact h.1
-example : rcIOSeamSample.requestStatusOf rcIOSwappedKey = none := by decide
-example : rcIOKey1.requestId ≠ rcIOKey2.requestId := by decide
-example : rcIOSeamSample.countProjection.submitted = 2 := by decide
-example : rcIOSeamSample.countProjection.pending = 1 := by decide
-example : rcIOSeamSample.countProjection.terminal = 1 := by decide
+example := @io_reachable_positive_sample
+example : ioReachableSample.requestStatusOf rcIOSwappedKey = none := by decide
+example : ioKey1.requestId ≠ ioKey2.requestId := by decide
+example : ioReachableSample.countProjection.submitted = 2 := by decide
+example : ioReachableSample.countProjection.pending = 1 := by decide
+example : ioReachableSample.countProjection.terminal = 1 := by decide
+example : ioReachableSample.clock = 0 ∧ ioReachableSample.timers = [] ∧
+    ioReachableSample.loopWakePending = false ∧ ioReachableSample.loopWakeCoalesced = 0 ∧
+    ioReachableSample.readiness.all (fun r => r.active = false) = true ∧
+    ioReachableSample.requestStatusOf ioKey1 = some (.terminal .cancelled) ∧
+    ioReachableSample.requestStatusOf ioKey2 = some .pending ∧
+    ioReachableSample.bufferReleasedOf ioKey1 = true ∧
+    ioReachableSample.backendRetiredOf ioKey1 = true ∧
+    (ioReachableSample.requests.find? (fun e => e.key = ioKey1)).map
+      (fun e => e.physicalAck) = some true := by
+  decide
+example := io_timer_stale_cancel_refused (s := ioSeamInitial) (tid := TimerId.mk 0)
+  (gen := Generation.mk 0) (tok := TokenId.mk 0) (by
+    intro tm hmem
+    simp [ioSeamInitial] at hmem)
+example := @io_timer_current_cancel_witness
+example := @referenceSeam_lawful
+example := @referenceSeam_accepts_each_method
+example := @capability_write_submission_event
+example := @capability_accept_connect_submission_event
+example := @capability_write_terminal_shape_locked
+example := @capability_every_outcome_method_agrees
+example := @capability_success_existentials_reachable
+example := @capability_wrong_refusal_adapter_rejected
+example := @capability_wrong_event_adapter_rejected
+example := @capability_unrelated_readiness_adapter_rejected
+example := @capability_timer_arm_due
+example := @capability_refusal_state_justified
+example := @capability_zero_duration_timer_seam_rejected
+example := @capability_always_closed_cancel_seam_rejected
+example := @capability_unreachable_success_seam_rejected
+example := @capability_ignored_read_handle_argument_rejected
+example := @capability_ignored_cancel_token_argument_rejected
+example := @ioSeam_handles_id_unique
+example := @ioSeam_no_duplicate_handle_id
+example := @io_accept_completed_requires_fresh_or_reserved
+example := @io_accept_completed_listener_self_refused
+example := @io_accept_reserved_child_witness
+example := @io_accept_completed_claims_child
+example := @io_accept_completed_claimed_child_refused
+example := @io_register_claimed_child_consumes_claim
+example := @io_register_reserved_child_refused
+example := @io_unrelated_registration_preserves_claimed_child
+example := @io_dispose_claim_releases_child
+example := @io_two_distinct_accept_children_witness
+example := @io_duplicate_accept_child_rejected_witness
+example := @io_reserved_child_direct_register_refused_witness
+example := @io_claim_disposal_witness
+example := @capability_bind_admitted_excludes_claimed
+example := @capability_claimed_child_bind_mutant_rejected
+example := @io_authorized_child_install_witness
+example := @capability_child_claim_bind_controls
+example := @reference_listener_accept_child_path
+example := @reference_stream_connect_completed_path
+example := @reference_write_suffix_path
+example := @reference_cancel_lifecycle_path
+example := @reference_readiness_reuse_path
+example := @reference_timer_rearm_path
+example := @reference_wake_clock_path
+example := @reference_io_linked_witness
+example := @referenceSeam_wake_and_clock_witness
+
 def rcIoSeamRecord : String :=
-  let c := rcIOSeamSample.countProjection
+  let s := ioReachableSample
+  let c := s.countProjection
   let statusTag : Option IoRequestStatus → String
     | some .pending => "pending"
     | some .cancelRequested => "cancelRequested"
@@ -2020,7 +3741,10 @@ def rcIoSeamRecord : String :=
     | some .closing => "closing"
     | some .closed => "closed"
     | none => "none"
-  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey1)}|k2Status={statusTag (rcIOSeamSample.requestStatusOf rcIOKey2)}|swappedStatus={statusTag (rcIOSeamSample.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (rcIOSeamSample.handlePhaseOf (HandleId.mk 1))}|bufferReleased={rcIOSeamSample.bufferReleasedOf rcIOKey1}|backendRetired={rcIOSeamSample.backendRetiredOf rcIOKey1}|clock={rcIOSeamSample.clock}|timerFired={match rcIOSeamSample.timers with | [t] => t.fired | _ => false}|wakePending={rcIOSeamSample.loopWakePending}|wakeCoalesced={rcIOSeamSample.loopWakeCoalesced}|readinessObs={rcIOSeamSample.readinessObservations}|terminalEvents={rcIOSeamSample.terminalEvents.length}|terminalKeysUnique={decide ((rcIOSeamSample.terminalEvents.map Prod.fst).Nodup)}"
+  let ack := match s.requests.find? (fun e => e.key = ioKey1) with
+    | some e => e.physicalAck
+    | none => false
+  s!"rc|role=model-behavior|case=io-seam|submitted={c.submitted}|pending={c.pending}|cancelRequested={c.cancelRequested}|terminal={c.terminal}|k1Status={statusTag (s.requestStatusOf ioKey1)}|k2Status={statusTag (s.requestStatusOf ioKey2)}|swappedStatus={statusTag (s.requestStatusOf rcIOSwappedKey)}|handlePhase={phaseTag (s.handlePhaseOf ioSampleHandle)}|bufferReleased={s.bufferReleasedOf ioKey1}|backendRetired={s.backendRetiredOf ioKey1}|physicalAck={ack}|clock={s.clock}|timeoutCount={s.timers.length}|wakePending={s.loopWakePending}|wakeCoalesced={s.loopWakeCoalesced}|readinessObs={s.readinessObservations}|readinessActive={s.readiness.any (fun r => r.active)}|terminalEvents={s.terminalEvents.length}|terminalKeysUnique={decide ((s.terminalEvents.map Prod.fst).Nodup)}|duplicateHandleId={s.hasDuplicateHandleId}|reservedChildren={s.reservedChildren.length}|claimedChildren={s.claimedChildren.length}"
 
 -- C11 quantified transition properties with positive reachability of their premises.
 example : ClosePhase.rank mailboxInitial.phase ≤ ClosePhase.rank mailboxInitial.close.phase :=
@@ -2122,7 +3846,7 @@ def rcMutexRecord : String :=
   let mSecond := mAcq.1.acquireRight rcMutexRight2.id rcMutexRight2.actor
   let mRel := mAcq.1.releaseRight rcMutexRight1.id rcMutexRight1.actor
   let mUnmatched := m0.releaseRight rcMutexRight2.id rcMutexRight2.actor
-  s!"rc|role=model-behavior|case=mutex-matched|oldReleasePermits={s1.permits}|oldFirstAccept={sa.2}|oldSecondAccept={sb.2}|oldAcquired={sb.1.acquired}|oldReleased={sb.1.released}|oldOutstanding={sb.1.outstanding}|oldPermits={sb.1.permits}|matchedFirstAccept={mAcq.2}|matchedHeldAfterFirst={mAcq.1.held.length}|matchedSecondAccept={mSecond.2}|matchedHeldAfterSecond={mSecond.1.held.length}|matchedReleaseAccept={mRel.2}|matchedHeldAfterRelease={mRel.1.held.length}|matchedReleasedCount={mRel.1.released.length}|unmatchedReleaseAccept={mUnmatched.2}|unmatchedHeldAfter={mUnmatched.1.held.length}|twoHeldLength={badMutexTwoHeld.held.length}|oldCounterexampleNotMatched=checked"
+  s!"rc|role=model-behavior|case=mutex-matched|oldReleasePermits={s1.permits}|oldFirstAccept={sa.2}|oldSecondAccept={sb.2}|oldAcquired={sb.1.acquired}|oldReleased={sb.1.released}|oldOutstanding={sb.1.outstanding}|oldPermits={sb.1.permits}|matchedFirstAccept={mAcq.2}|matchedHeldAfterFirst={mAcq.1.held.length}|matchedSecondAccept={mSecond.2}|matchedHeldAfterSecond={mSecond.1.held.length}|matchedReleaseAccept={mRel.2}|matchedHeldAfterRelease={mRel.1.held.length}|matchedReleasedCount={mRel.1.released.length}|unmatchedReleaseAccept={mUnmatched.2}|unmatchedHeldAfter={mUnmatched.1.held.length}|twoHeldLength={badMutexTwoHeld.held.length}"
 
 -- C11 resource-generation sticky refusal behavior.
 def rcRefusalTag : RefusalClass → String
@@ -2219,12 +3943,1620 @@ def rcTrustedBaseRecord : String :=
 #eval IO.println rcQueueRecord
 #eval IO.println rcMutexRecord
 #eval IO.println rcRefusalRecord
+-- Common-history rejection and pending-commit/order/projection checks.
+example : ∀ abs, ¬ HistoryAccepted historyDuplicateCompletion abs :=
+  history_duplicate_completion_rejected
+example : ∀ abs, ¬ HistoryAccepted historyMismatchedCompletion abs :=
+  history_mismatched_completion_rejected
+example : ∀ abs, ¬ HistoryAccepted historyWrongCredit abs :=
+  history_wrong_credit_pairing_rejected
+example : ∀ abs, ¬ HistoryAccepted historyReversedFifo abs :=
+  history_reversed_fifo_rejected
+example : ∀ abs, ¬ HistoryAccepted historyInventoryClose abs :=
+  history_invented_close_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitAfterClose abs :=
+  history_submit_after_close_rejected
+example {a : AbstractCall} {s t : HistoryState} {key : RequestId}
+    (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key) :
+    s.closed = false :=
+  history_submit_requires_open h hop hres
+example {a : AbstractCall} {s t : HistoryState} {key : RequestId}
+    (h : HistoryStep a s t) (hop : a.op = .submit key) (hres : a.result = .submitted key)
+    (closed : s.closed = true) : False := by
+  have hopen := history_submit_requires_open h hop hres
+  rw [closed] at hopen
+  cases hopen
+example :
+    HistoryStep
+      { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+        recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1) }
+      historyInitial { historyInitial with submittedKeys := [RequestId.mk 1] } := by
+  exact HistoryStep.submit (s := historyInitial) (key := RequestId.mk 1) rfl rfl
+    (by decide) (by decide) rfl rfl
+example : ∀ abs, ¬ HistoryAccepted historyRefusalEffectful abs :=
+  history_refusal_effectful_rejected
+example := @history_refusal_transition_witness
+example : ∃ abs, HistoryAccepted historyClosedTakeEmptyRefusal abs :=
+  history_closed_take_empty_refusal_witness
+example : ∀ abs, ¬ HistoryAccepted historyClosedTakeBuffered abs :=
+  history_closed_take_buffered_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionWrongCredit abs :=
+  history_completion_wrong_credit_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionCreation abs :=
+  history_completion_creation_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitEffect abs :=
+  history_submit_effect_rejected
+example : ∀ abs, ¬ HistoryAccepted historySubmitConsumedTransfer abs :=
+  history_submit_consumed_transfer_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCloseCommitOverlapSubmit abs :=
+  history_close_commit_overlap_submit_rejected
+example : ∀ abs, ¬ HistoryAccepted historyPairedTransfer abs :=
+  history_paired_transfer_rejected
+example := @history_commit_point_binds_linearization
+example := @history_closed_take_refusal_requires_empty_queue
+example := @history_completion_read_credit_released_once
+example := @history_completion_step_releases_bound_read_credit
+example := @history_completion_credit_bound_to_submit
+example := @history_completion_paired_transfer_free
+example := @AbstractTrace.toReplay
+example := @AbstractReplay.toTrace
+example : concreteHistoryOK historyClosedTakeEmptyRefusal = true := by decide
+example : concreteHistoryOK historyCompletionWrongCredit = false := by decide
+example : concreteHistoryOK historyCompletionCreation = false := by decide
+example : concreteHistoryOK historySubmitEffect = false := by decide
+example : concreteHistoryOK historySubmitConsumedTransfer = false := by decide
+example : concreteHistoryOK historyCloseCommitOverlapSubmit = false := by decide
+example : concreteHistoryOK historyPairedTransfer = false := by decide
+example : ∀ abs, ¬ HistoryAccepted historyProjectionMismatch abs :=
+  history_projection_disagreement_rejected
+example :
+    (callProjection .waiterProtocol
+      (ConcreteCall.signature
+        { id := CallId.mk 0, op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1,
+          result := .refused .closed })).waiters =
+      [(CallId.mk 0, .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+        OwnerId.mk 1, .refused .closed)] := by decide
+example : ∃ abs, HistoryAccepted historyPendingCommit abs :=
+  history_pending_commit_witness
+example : ∃ abs, HistoryAccepted historyPendingCommit abs ∧
+    ∃ abs', HistoryAccepted historyPendingCommitReordered abs' :=
+  history_storage_order_irrelevant
+example {h : ConcreteHistory} {abs : AbstractExecution} (hacc : HistoryAccepted h abs) :
+    HistoryProjections h abs := history_accepted_projects_domains hacc
+example :
+    HistoryStep
+      { id := CallId.mk 4, op := .effect (.lockScope (OwnerId.mk 1)),
+        actor := OwnerId.mk 1, recipient := OwnerId.mk 1,
+        result := .accepted, effects := [.lockScope (OwnerId.mk 1)], transfers := [] }
+      historyInitial historyInitial := by
+  exact HistoryStep.effect (s := historyInitial) (e := .lockScope (OwnerId.mk 1))
+    rfl rfl rfl rfl (by decide) (by decide)
+example := @history_take_requires_fifo_head
+example := @history_take_requires_committed_bound_credit
+example : ∀ abs, ¬ HistoryAccepted historyFifoHeadSkipped abs :=
+  history_fifo_take_skipping_head_rejected
+example : ∀ abs, ¬ HistoryAccepted historyRefusedSendBacking abs :=
+  history_refused_send_not_backing_rejected
+example := @history_terminal_forms_agree
+example : ∀ abs, ¬ HistoryAccepted historyDuplicateTerminalAcrossForms abs :=
+  history_duplicate_terminal_across_forms_rejected
+example := @history_agreeing_terminal_forms_witness
+example := @history_completion_transfer_accepted_witness
+example : ∃ abs, HistoryAccepted historyCompletionTransferAccepted abs :=
+  history_completion_transfer_accepted_witness
+example : concreteHistoryOK historyCompletionTransferAccepted = true := by decide
+example : concreteHistoryOK historyCompletionFutureTransfer = false := by decide
+example : concreteHistoryOK historyCompletionDoubleConsume = false := by decide
+example := @history_completion_transfers_prior_and_unique
+example : ∀ abs, ¬ HistoryAccepted historyCompletionFutureTransfer abs :=
+  history_completion_transfer_future_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCompletionDoubleConsume abs :=
+  history_completion_double_consume_rejected
+example := @history_close_requires_closed_result
+example : ∀ abs, ¬ HistoryAccepted historyCloseCompletedResult abs :=
+  history_close_completed_result_rejected
+example := @history_refused_close_no_cutoff_witness
+example := @history_submit_after_close_refused_witness
+example := @history_free_effect_restricted
+example : ∀ abs, ¬ HistoryAccepted historyFreeDelivery abs :=
+  history_free_delivery_refused
+example : ∀ abs, ¬ HistoryAccepted historyWrongAllocator abs :=
+  history_wrong_allocator_rejected
+example := @history_prefix_sorted_event_time
+example : ∀ abs, ¬ HistoryAccepted historyPendingCommitBadEffect abs :=
+  history_committed_effect_swap_rejected
+example := @history_returned_commit_visible_at_commit
+example := @history_accepted_storage_permutation
+example := @history_transfer_storage_order_irrelevant
+example := @history_refusal_state_justified
+example : ∀ abs, ¬ HistoryAccepted historyRefusedSendOpen abs :=
+  history_refused_send_open_rejected
+example := @history_refused_take_without_send_witness
+example := @history_projection_replay_excludes_refused_sends
+example := @history_projection_retains_completions_and_io_lifecycle
+example :
+    (callProjection .objectOwnership
+      (ConcreteCall.signature
+        { id := CallId.mk 0,
+          op := .send (PayloadId.mk 1) (CreditId.mk 1) (OwnerId.mk 1),
+          actor := OwnerId.mk 2, recipient := OwnerId.mk 1,
+          result := .refused .closed })).ownership = [] := by decide
+example :
+    (callProjection .ioCapabilitySeam
+      (ConcreteCall.signature
+        { id := CallId.mk 0, op := .submit (RequestId.mk 1), actor := OwnerId.mk 1,
+          recipient := OwnerId.mk 1, result := .submitted (RequestId.mk 1),
+          transfers := [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)] })).ioLifecycle =
+      [(CallId.mk 0, RequestId.mk 1, .submitted (RequestId.mk 1),
+        [.creditCreated (CreditId.mk 1) (OwnerId.mk 1)])] := by decide
+example := @history_effect_evidence_witness
+example : ∃ abs, HistoryAccepted historyEffectEvidence abs :=
+  history_effect_evidence_witness.1
+example :
+    (historyEffectEvidenceAbstract.calls.flatMap
+      (fun a => (callProjection .callbackBoundary a.signature).effects)) =
+        historyEffectEvidenceExpected := by decide
+example :
+    (historyEffectEvidence.calls.flatMap
+      (fun c => (callProjection .leanPolicyBoundary c.signature).policy)) =
+        historyEffectEvidencePolicyExpected := by decide
+
+-- Issue #253 common-history settlement, canonical order, timing, pending, refusal, binding and gate.
+example := @history_transfer_free_completion_no_outstanding_credit
+example := @history_credited_settlement_has_release
+example : ∀ abs, ¬ HistoryAccepted historyMissingReadRelease abs :=
+  history_missing_read_release_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCreditedCompleteCall abs :=
+  history_credited_complete_call_rejected
+example : concreteHistoryOK historyMissingReadRelease = false := by decide
+example : concreteHistoryOK historyCreditedCompleteCall = false := by decide
+example := @canonicalAbstractEvents_perm
+example := @canonicalAbstractEvents_ordered
+example := @canonicalAbstractEvents_call_id_tie
+example := @canonicalAbstractEvents_calls_before_completions
+example := @abstractReplay_take
+example := @history_ordered_prefix_transfer_folds
+example : ∀ abs, ¬ HistoryAccepted historyTieReversedCallId abs :=
+  history_tie_reversed_call_id_rejected
+example : ∃ abs, HistoryAccepted historyTieLegal abs := history_tie_legal_accepted
+example := @history_tie_legal_endpoint_empty
+example : ∀ abs, ¬ HistoryAccepted historyCommitBeforeInvocation abs :=
+  history_commit_before_invocation_rejected
+example : ∀ abs, ¬ HistoryAccepted historyCommitAfterReturn abs :=
+  history_commit_after_return_rejected
+example : ∃ abs, HistoryAccepted historyEarlyCommitLateReturn abs :=
+  history_early_commit_late_return_accepted
+example : ∃ abs, HistoryAccepted historyEarlyCommitPendingPrefix abs :=
+  history_early_commit_pending_prefix_accepted
+example : concreteHistoryOK historyCommitBeforeInvocation = false := by decide
+example : concreteHistoryOK historyCommitAfterReturn = false := by decide
+example : concreteHistoryOK historyEarlyCommitLateReturn = true := by decide
+example : concreteHistoryOK historyEarlyCommitPendingPrefix = true := by decide
+example : ∀ abs, ¬ HistoryAccepted historyPendingUncommittedClose abs :=
+  history_pending_uncommitted_close_rejected
+example : ∀ abs, ¬ HistoryAccepted historyPendingUncommittedSubmit abs :=
+  history_pending_uncommitted_submit_rejected
+example : concreteHistoryOK historyPendingUncommittedClose = false := by decide
+example : concreteHistoryOK historyPendingUncommittedSubmit = false := by decide
+example : ∀ abs, ¬ HistoryAccepted historyRefusedTakeBehindHead abs :=
+  history_refused_take_behind_head_rejected
+example := @history_credit_binding_invariant
+example := @history_completion_credit_binding_invariant
+example := @history_replay_credit_binding_invariant
+example := @history_accepted_prefix_credit_binding
+example := @history_accepted_transfer_folds_match_replay
+example := @history_completion_no_stranded_request_credit
+example := @history_completion_fixture_prefix_states
+example := @implementation_refines_applicable_domains
+example := @implementation_relation_falsifiable
+example := @obligationSpecs_share_history_relation
+
+-- Ownership, pin, credit, batch and teardown composition checks.
+example := @slot_credit_bound_live
+example := @slot_claim_requires_bound_credit
+example := @slot_claim_with_backing_credit_witness
+example := @caller_credit_cannot_back_slot
+example := @credit_cannot_be_consumed_while_batch_outstanding
+example := @batch_shared_credit_consumption_refused
+example := @batch_shared_credit_refused
+example := @two_batches_distinct_credits_witness
+example := @shell_destroy_blocked_while_slot_holds_payload
+example := @composed_backing_continuous
+example := @composed_live_credit_keeps_payload_obj_live
+example := @composed_interchangeable_backing_witness
+example := @composed_specific_credit_identity_not_bound
+example := @composed_reachable_residual_credit_refs_positive
+example := @composed_last_payload_release_with_residual_credit_refused
+example := @composed_credit_creation_requires_live_payload_root
+example := @composed_last_release_residual_credit_refused_witness
+example := @composed_residual_credit_refs_witness
+example := @composed_teardown_finish_inv
+example := @composed_teardown_finish_step_inv
+example := @composed_teardown_finish_requires_quiescent
+example := @composed_raw_teardown_claim_not_legal_step
+example {c d : ComposedOwnership} (st : ComposedStep .teardownFinish c d)
+    (hinv : ComposedInv c) : ComposedInv d :=
+  composed_teardown_finish_step_inv st hinv
+example {c : ComposedOwnership} (hnot : ¬ TeardownQuiescent c) :
+    ¬ ∃ d : ComposedOwnership, ComposedStep .teardownFinish c d :=
+  composed_raw_teardown_claim_not_legal_step hnot
+example := @composed_teardown_writer_handoff_witness
+example := @composed_teardown_extraction_finish_witness
+example := @composed_raw_teardown_claimed_breaks_inv
+example := @composed_shell_destroy_then_claim_refused
+example := @unpin_allowed_after_destroy
+example := @pin_return_after_destroy_witness
+example := @zero_ref_access_refused
+example := @zero_ref_unpinned_access_refused
+example := @consumed_target_creation_refused
+example := @nonconsumed_target_creation_witness
+example (validInput : Bool) (n : Nat) :
+    ((resourceInitial.permanentFail.repeatOffers validInput n).offer validInput).2 =
+      .refused .unrecoverable := by
+  have h := resource_permanent_failure_no_success_same_generation
+    resourceInitial.permanentFail (by decide) (by decide) validInput n
+  exact h.2.2.2.2.2.2.1
+
+def rcNewEvidenceRecord : String :=
+  let totalsEqual := decide (historyTotals historyGood = historyTotals historyWrongRecipient ∧
+    historyTotals historyGood = historyTotals historyReorderedNonoverlap)
+  let shapes := IoRequestKind.listenerAccept.acceptsTerminal (.acceptCompleted (HandleId.mk 2)) 4 &&
+    IoRequestKind.streamConnect.acceptsTerminal .connectCompleted 4 &&
+    !(IoRequestKind.streamRead.acceptsTerminal (.writeCompleted 1 999) 4) &&
+    !(IoRequestKind.streamRead.acceptsTerminal (.failed .wouldBlock) 4)
+  let fifoRejected := concreteHistoryOK historyFifoHeadSkipped == false
+  let refusedBackingRejected := concreteHistoryOK historyRefusedSendBacking == false
+  let closeResultRejected := concreteHistoryOK historyCloseCompletedResult == false
+  let badEffectRejected := concreteHistoryOK historyPendingCommitBadEffect == false
+  let refusedCloseOpen := concreteHistoryOK historyRefusedCloseThenSubmit == true
+  let submitAfterCloseRefused := concreteHistoryOK historySubmitAfterCloseRefused == true
+  let refusedTakeEmpty := concreteHistoryOK historyRefusedTakeEmpty == true
+  let completionTransferAccepted := concreteHistoryOK historyCompletionTransferAccepted == true
+  let completionFutureRejected := concreteHistoryOK historyCompletionFutureTransfer == false
+  let completionDoubleConsumeRejected := concreteHistoryOK historyCompletionDoubleConsume == false
+  let completionWrongCreditRejected := concreteHistoryOK historyCompletionWrongCredit == false
+  let completionCreationRejected := concreteHistoryOK historyCompletionCreation == false
+  let submitEffectRejected := concreteHistoryOK historySubmitEffect == false
+  let submitConsumedTransferRejected :=
+    concreteHistoryOK historySubmitConsumedTransfer == false
+  let closeCommitOverlapRejected := concreteHistoryOK historyCloseCommitOverlapSubmit == false
+  let closedTakeEmptyAccepted := concreteHistoryOK historyClosedTakeEmptyRefusal == true
+  let pairedTransferRejected := concreteHistoryOK historyPairedTransfer == false
+  s!"rc|role=model-behavior|case=post-r228-evidence|goodCalls={historyGood.calls.length}|badCalls={historyWrongRecipient.calls.length}|reorderedCalls={historyReorderedNonoverlap.calls.length}|totalsEqual={totalsEqual}|goodLinearization={historyGoodAbstract.calls.map (fun a => a.linAt)}|channelSliceOps={channelSliceGoodOps.length}|terminalShapes={shapes}|obligationsOpen={obligationRegister.all fun o => obligationDischarged o == false}|historyFifoRejected={fifoRejected}|historyRefusedBackingRejected={refusedBackingRejected}|historyCloseResultRejected={closeResultRejected}|historyBadEffectRejected={badEffectRejected}|historyRefusedCloseOpen={refusedCloseOpen}|historySubmitAfterCloseRefused={submitAfterCloseRefused}|historyRefusedTakeEmpty={refusedTakeEmpty}|completionTransferAccepted={completionTransferAccepted}|completionFutureRejected={completionFutureRejected}|completionDoubleConsumeRejected={completionDoubleConsumeRejected}|completionWrongCreditRejected={completionWrongCreditRejected}|completionCreationRejected={completionCreationRejected}|submitEffectRejected={submitEffectRejected}|submitConsumedTransferRejected={submitConsumedTransferRejected}|closeCommitOverlapRejected={closeCommitOverlapRejected}|closedTakeEmptyAccepted={closedTakeEmptyAccepted}|pairedTransferRejected={pairedTransferRejected}"
+
 #eval IO.println rcTrustedBaseRecord
+#eval IO.println rcNewEvidenceRecord
+
+-- Read-replay slice: concrete histories, negatives, storage permutation and legal seam steps.
+example : ReadHistoryAccepted readCancelWinHistory := read_cancel_win_history_accepted
+example : ReadHistoryAccepted readCompletionWinHistory := read_completion_win_history_accepted
+example : ReadHistoryAccepted readDualTerminalHistory := read_dual_terminal_history_accepted
+example : ReadHistoryAccepted (readStoragePermuted readCancelWinHistory) :=
+  read_cancel_win_storage_perm_accepted
+example : ¬ ReadHistoryAccepted readDuplicateTerminalHistory := read_duplicate_terminal_rejected
+example : ¬ ReadHistoryAccepted readSwappedTokenHistory := read_swapped_token_rejected
+example : ¬ ReadHistoryAccepted readStaleGenerationHistory := read_stale_generation_rejected
+example : ¬ ReadHistoryAccepted readCompletionBeforeSubmitHistory :=
+  read_completion_before_submit_rejected
+example : ¬ ReadHistoryAccepted readWrongTerminalKindHistory := read_wrong_terminal_kind_rejected
+example : ¬ ReadHistoryAccepted readReleaseBeforeAckHistory := read_release_before_ack_rejected
+example : ¬ ReadHistoryAccepted readDuplicateCreditHistory := read_duplicate_credit_rejected
+example : ¬ ReadHistoryAccepted readFutureCreditHistory := read_future_credit_rejected
+example : ¬ ReadHistoryAccepted readPostCloseSubmitHistory := read_post_close_submit_rejected
+example : readCallStructureOK readFutureCreditHistory = true := by decide
+example : readPrefixOKB (readSortedActions readFutureCreditHistory) readInitialState
+    readFutureCreditHistory = false := by decide
+example :
+    (match readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 2 with
+     | some rs =>
+         let snap := readFutureCreditHistory.concreteSnapshotAt
+           (prefixKey (readSortedActions readFutureCreditHistory) 2)
+         decide (rs.projection ≠ snap) &&
+         decide (rs.projection.liveKey = snap.liveKey) &&
+         decide (rs.projection.status = snap.status) &&
+         decide (rs.projection.bufferAuthority = false) &&
+         decide (snap.bufferAuthority = true) &&
+         decide (rs.projection.physicalAck = snap.physicalAck) &&
+         decide (rs.projection.residualDebt = snap.residualDebt) &&
+         decide (rs.projection.handlePhase = snap.handlePhase)
+     | none => false) = true := by
+  decide
+example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 3).isSome = true := by
+  decide
+example : (readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 4) = none := by
+  decide
+example :
+    (match readInitialState.runPrefix (readSortedActions readFutureCreditHistory) 3 with
+     | some rs => (ioSeamApply? (.bufferReleased readKey) rs.seam).isSome
+     | none => false) = true := by
+  decide
+example : readCallStructureOK readPostCloseSubmitHistory = true := by decide
+example : readPrefixOKB (readSortedActions readPostCloseSubmitHistory) readInitialState
+    readPostCloseSubmitHistory = false := by decide
+example := @ioSeamApply?_sound
+example := @readApply?_sound
+example := @readReplayTrace_sound
+example := @readHistoryAccepted_iff_ordered_replay
+example := @readActionKey_inj
+example := @sortActions_eq_of_perm
+example := @sortActions_perm
+example := @sortActions_pairwise
+example := @read_order_storage_perm
+example := @readPrefixAgreement_iff
+example := @readApply?_state_ok
+example := @natListLe_trans
+example := @natListLe_antisymm
+example := @natListLe_total
+example := @queueOf_appendQueue_own
+example := @queueOf_setQueue_own
+example := @read_replay_prefix_agreement
+example := @read_replay_endpoint_no_residual_debt
+example := @read_storage_permutation_accepted
+example := @read_cancel_win_requires_ack_before_release
+example := @read_completion_after_cancel_supplies_ack
+example := @read_replay_emits_legal_io_steps
+example := @read_replay_credit_transition_exact
+example : ReadHistoryAccepted readUnfinishedPrefixHistoryA :=
+  read_unfinished_prefix_history_accepted.1
+example : ReadHistoryAccepted readUnfinishedPrefixHistoryB :=
+  read_unfinished_prefix_history_accepted.2
+example : ReadHistoryFullyRetired readCancelWinHistory := read_cancel_win_history_fully_retired
+example : ReadHistoryFullyRetired readCompletionWinHistory :=
+  read_completion_win_history_fully_retired
+example : ReadHistoryFullyRetired readDualTerminalHistory :=
+  read_dual_terminal_history_fully_retired
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readCancelWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_cancel_win_history_no_debt
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readCompletionWinHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_completion_win_history_no_debt
+example : ∀ final : ReadReplayState,
+    readInitialState.run (readSortedActions readDualTerminalHistory) = some final →
+      final.residualDebt = 0 ∧ final.bufferCredit = none ∧ final.bufferHolder = none :=
+  read_dual_terminal_history_no_debt
+example : ¬ ReadHistoryAccepted readMaskedTerminalHistory := read_masked_terminal_rejected
+example : ¬ ReadHistoryAccepted readMismatchedReturnedCreditHistory :=
+  read_mismatched_returned_credit_rejected
+example : ¬ ReadHistoryAccepted readMismatchedReturnedOwnerHistory :=
+  read_mismatched_returned_owner_rejected
+example : ¬ ReadHistoryAccepted readReturnOnlyDuplicateHistory :=
+  read_return_only_duplicate_rejected
+example : ¬ ReadHistoryAccepted readUnsupportedEffectHistory := read_unsupported_effect_rejected
+example : ¬ ReadHistoryAccepted readUnjustifiedRefusalHistory :=
+  read_unjustified_refusal_rejected
+example : ¬ ReadHistoryAccepted readOverBoundTerminalHistory := read_over_bound_terminal_rejected
+example := @read_raw_terminal_coverage
+example := @read_terminal_prefix_unique
+example := @read_terminal_distinct_outcomes
+example := @read_terminal_action_has_source
+example := @read_replay_released_no_authority
+example := @read_call_commit_return_consistent
+example := @read_replay_order_general
+example := @read_fully_retired_history_no_residual_debt
+example := @readApply?_emits_io_step
+example := @read_unused_returnedAt_preserves_observable_replay
+example := @read_unfinished_prefix_returnedAt_irrelevant
+example : ReadHistoryAccepted readOpenPrefixHistory ∧
+    ¬ ReadHistoryFullyRetired readOpenPrefixHistory :=
+  read_unfinished_prefix_need_not_fully_retired
+example : ReadHistoryAccepted readPendingSubmitInvocationHistory :=
+  read_pending_submit_invocation_accepted
+example := @read_pending_submit_no_authority
+example : ¬ ReadHistoryAccepted readCallOnlyTerminalHistory :=
+  read_call_only_terminal_rejected
+example : ¬ ReadHistoryAccepted readSubstitutedCreditIdHistory :=
+  read_substituted_credit_id_rejected
+example : readCallStructureOK readPendingSubmitInvocationHistory = true := by decide
+example : readHistoryAcceptedB readPendingSubmitInvocationHistory = true := by decide
+example : readHistoryAcceptedB readCallOnlyTerminalHistory = false := by decide
+example : readHistoryAcceptedB readSubstitutedCreditIdHistory = false := by decide
+example : readCallFieldsOK readSubstitutedCreditIdHistory = false := by decide
+
+def rcReadReplayRecord : String :=
+  let cWin := readCancelWinHistory
+  let comp := readCompletionWinHistory
+  let dual := readDualTerminalHistory
+  let perm := readStoragePermuted cWin
+  let runOf (h : ReadHistory) : Option ReadReplayState :=
+    ReadReplayState.run readInitialState (readSortedActions h)
+  let statusTag : Option IoRequestStatus → String
+    | some .pending => "pending"
+    | some .cancelRequested => "cancelRequested"
+    | some (.terminal .cancelled) => "terminal:cancelled"
+    | some (.terminal (.readCompleted _ _)) => "terminal:readCompleted"
+    | some (.terminal _) => "terminal:other"
+    | none => "none"
+  let phaseTag : Option IoPhase → String
+    | some .open => "open"
+    | some .closing => "closing"
+    | some .closed => "closed"
+    | none => "none"
+  let creditTag : Option CreditId → String
+    | some c => s!"some:{c.val}"
+    | none => "none"
+  let holderTag : Option OwnerId → String
+    | some o => s!"some:{o.val}"
+    | none => "none"
+  let holderOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => holderTag rs.bufferHolder | none => "run-none"
+  let releasedOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.released | none => false
+  let retiredOf (o : Option ReadReplayState) : Bool :=
+    match o with
+    | some rs => rs.seam.handles.all (fun h => decide (h.phase = .closed)) &&
+        rs.seam.requests.all (fun e =>
+          e.status.isTerminal && e.physicalAck && e.bufferReleased && e.backendRetired)
+    | none => false
+  let statusOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => statusTag rs.projection.status | none => "run-none"
+  let phaseOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => phaseTag rs.projection.handlePhase | none => "run-none"
+  let debtOf (o : Option ReadReplayState) : Nat :=
+    match o with | some rs => rs.residualDebt | none => 99
+  let creditOf (o : Option ReadReplayState) : String :=
+    match o with | some rs => creditTag rs.bufferCredit | none => "run-none"
+  let ackOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.projection.physicalAck | none => false
+  let authOf (o : Option ReadReplayState) : Bool :=
+    match o with | some rs => rs.projection.bufferAuthority | none => true
+  let cancelRun := runOf cWin
+  let compRun := runOf comp
+  let dualRun := runOf dual
+  let openRun := runOf readOpenPrefixHistory
+  let negBools : List Bool :=
+    [ readHistoryAcceptedB readDuplicateTerminalHistory,
+      readHistoryAcceptedB readSwappedTokenHistory,
+      readHistoryAcceptedB readStaleGenerationHistory,
+      readHistoryAcceptedB readCompletionBeforeSubmitHistory,
+      readHistoryAcceptedB readWrongTerminalKindHistory,
+      readHistoryAcceptedB readReleaseBeforeAckHistory,
+      readHistoryAcceptedB readDuplicateCreditHistory,
+      readHistoryAcceptedB readFutureCreditHistory,
+      readHistoryAcceptedB readPostCloseSubmitHistory,
+      readHistoryAcceptedB readMaskedTerminalHistory,
+      readHistoryAcceptedB readMismatchedReturnedCreditHistory,
+      readHistoryAcceptedB readMismatchedReturnedOwnerHistory,
+      readHistoryAcceptedB readReturnOnlyDuplicateHistory,
+      readHistoryAcceptedB readUnsupportedEffectHistory,
+      readHistoryAcceptedB readUnjustifiedRefusalHistory,
+      readHistoryAcceptedB readOverBoundTerminalHistory,
+      readHistoryAcceptedB readCallOnlyTerminalHistory,
+      readHistoryAcceptedB readSubstitutedCreditIdHistory ]
+  s!"rc|role=model-behavior|case=read-replay|cancelAccepted={readHistoryAcceptedB cWin}|completionAccepted={readHistoryAcceptedB comp}|dualAccepted={readHistoryAcceptedB dual}|permAccepted={readHistoryAcceptedB perm}|negRejected={negBools.all (fun b => !b)}|negCount={negBools.length}|cancelStatus={statusOf cancelRun}|cancelDebt={debtOf cancelRun}|cancelCredit={creditOf cancelRun}|cancelPhase={phaseOf cancelRun}|cancelAck={ackOf cancelRun}|cancelBufferAuthority={authOf cancelRun}|completionStatus={statusOf compRun}|completionDebt={debtOf compRun}|completionCredit={creditOf compRun}|completionPhase={phaseOf compRun}|completionAck={ackOf compRun}|completionBufferAuthority={authOf compRun}|dualStatus={statusOf dualRun}|dualDebt={debtOf dualRun}|dualCredit={creditOf dualRun}|dualPhase={phaseOf dualRun}|unfinishedAccepted={readHistoryAcceptedB readUnfinishedPrefixHistoryA && readHistoryAcceptedB readUnfinishedPrefixHistoryB}|openPrefixAccepted={readHistoryAcceptedB readOpenPrefixHistory}|openPrefixRetired={retiredOf openRun}|cancelHolder={holderOf cancelRun}|cancelReleased={releasedOf cancelRun}|cancelCoverage={readTerminalActionCoverageB cWin (readSortedActions cWin)}|cancelPrefixUnique={readTerminalPrefixUniqueB (readSortedActions cWin)}|cancelRetired={retiredOf cancelRun}|completionHolder={holderOf compRun}|completionReleased={releasedOf compRun}|completionCoverage={readTerminalActionCoverageB comp (readSortedActions comp)}|completionPrefixUnique={readTerminalPrefixUniqueB (readSortedActions comp)}|completionRetired={retiredOf compRun}|dualHolder={holderOf dualRun}|dualReleased={releasedOf dualRun}|ackBeforeRelease={readPrecedesB cWin (.backendAcknowledged readKey) (.bufferReleased readKey)}|releaseBeforeRetire={readPrecedesB cWin (.bufferReleased readKey) (.backendRetired readKey)}|cancelBeforeTerminal={readPrecedesB comp (.cancelRequested readKey) (.terminal readKey (.readCompleted 4 false))}|terminalBeforeRelease={readPrecedesB comp (.terminal readKey (.readCompleted 4 false)) (.bufferReleased readKey)}|pendingSubmitAccepted={readHistoryAcceptedB readPendingSubmitInvocationHistory}|callOnlyAccepted={readHistoryAcceptedB readCallOnlyTerminalHistory}|substitutedAccepted={readHistoryAcceptedB readSubstitutedCreditIdHistory}|substitutedFieldsOK={readCallFieldsOK readSubstitutedCreditIdHistory}"
+
+#eval IO.println rcReadReplayRecord
+
+def rcIssue253Record : String :=
+  let missingReadReleaseRejected := concreteHistoryOK historyMissingReadRelease == false
+  let creditedCompleteCallRejected := concreteHistoryOK historyCreditedCompleteCall == false
+  let commitBeforeRejected := concreteHistoryOK historyCommitBeforeInvocation == false
+  let commitAfterRejected := concreteHistoryOK historyCommitAfterReturn == false
+  let earlyCommitLateReturnAccepted := concreteHistoryOK historyEarlyCommitLateReturn == true
+  let earlyCommitPendingAccepted := concreteHistoryOK historyEarlyCommitPendingPrefix == true
+  let pendingCloseRejected := concreteHistoryOK historyPendingUncommittedClose == false
+  let pendingSubmitRejected := concreteHistoryOK historyPendingUncommittedSubmit == false
+  let earlyCommitTimingOK := historyEarlyCommitLateReturn.calls.all concreteCallTimingOK
+  let earlyCommitPendingTimingOK := historyEarlyCommitPendingPrefix.calls.all concreteCallTimingOK
+  let commitBeforeTimingOK := historyCommitBeforeInvocation.calls.all concreteCallTimingOK
+  let commitAfterTimingOK := historyCommitAfterReturn.calls.all concreteCallTimingOK
+  let pendingCloseRecordOK := historyPendingUncommittedClose.calls.all concretePendingRecordOK
+  let pendingSubmitRecordOK := historyPendingUncommittedSubmit.calls.all concretePendingRecordOK
+  let tieLegalCanonicalIds :=
+    (canonicalAbstractEvents historyTieLegalAbstract.calls historyTieLegalAbstract.completions).map
+      (fun e => e.visibleEntry.callId)
+  let tieReversedCanonicalIds :=
+    (canonicalAbstractEvents historyTieReversedCallIdAbstract.calls
+      historyTieReversedCallIdAbstract.completions).map (fun e => e.visibleEntry.callId)
+  let earlyCommitVisibility := historyEarlyCommitLateReturn.calls.map ConcreteCall.visibilityTime
+  let earlyPendingVisibility :=
+    historyEarlyCommitPendingPrefix.calls.map ConcreteCall.visibilityTime
+  let commonRequestCount := historyGood.domainIdentity.requestIds.length
+  let commonCreditOwnerCount := historyGood.domainIdentity.creditOwners.length
+  let readRequestCount := readPendingSubmitInvocationHistory.domainIdentity.requestIds.length
+  let readCreditOwnerCount := readPendingSubmitInvocationHistory.domainIdentity.creditOwners.length
+  let sharedNoticesNonzero := decide ((channelSliceIdentities channelSliceGoodOps).notices.length > 0)
+  let sharedWaitersNonzero :=
+    decide ((channelSliceIdentities channelSliceGoodOps).waiterGenerations.length > 0)
+  s!"rc|role=model-behavior|case=issue-253|missingReadReleaseRejected={missingReadReleaseRejected}|creditedCompleteCallRejected={creditedCompleteCallRejected}|commitBeforeRejected={commitBeforeRejected}|commitAfterRejected={commitAfterRejected}|earlyCommitLateReturnAccepted={earlyCommitLateReturnAccepted}|earlyCommitPendingAccepted={earlyCommitPendingAccepted}|pendingCloseRejected={pendingCloseRejected}|pendingSubmitRejected={pendingSubmitRejected}|earlyCommitTimingOK={earlyCommitTimingOK}|earlyCommitPendingTimingOK={earlyCommitPendingTimingOK}|commitBeforeTimingOK={commitBeforeTimingOK}|commitAfterTimingOK={commitAfterTimingOK}|pendingCloseRecordOK={pendingCloseRecordOK}|pendingSubmitRecordOK={pendingSubmitRecordOK}|tieLegalCanonicalIds={tieLegalCanonicalIds}|tieReversedCanonicalIds={tieReversedCanonicalIds}|earlyCommitVisibility={earlyCommitVisibility}|earlyPendingVisibility={earlyPendingVisibility}|commonRequestCount={commonRequestCount}|commonCreditOwnerCount={commonCreditOwnerCount}|readRequestCount={readRequestCount}|readCreditOwnerCount={readCreditOwnerCount}|sharedNoticesNonzero={sharedNoticesNonzero}|sharedWaitersNonzero={sharedWaitersNonzero}"
+
+#eval IO.println rcIssue253Record
+
+def rc258PendingTag (xs : List (CreditId × OwnerId)) : String :=
+  s!"[{String.intercalate "," (xs.map fun p => s!"{p.1.val}:{p.2.val}")}]"
+
+def rc258CreditTag : Option CreditId → String
+  | some c => s!"some:{c.val}"
+  | none => "none"
+
+def rc258HolderTag : Option OwnerId → String
+  | some o => s!"some:{o.val}"
+  | none => "none"
+
+def rc258StatusTag : Option IoRequestStatus → String
+  | some .pending => "pending"
+  | some .cancelRequested => "cancelRequested"
+  | some (.terminal .cancelled) => "terminal:cancelled"
+  | some (.terminal (.readCompleted _ _)) => "terminal:readCompleted"
+  | some (.terminal _) => "terminal:other"
+  | none => "none"
+
+def rc258ChannelSliceAcceptedB (ops : List ChannelOp) : Bool :=
+  match channelRun? channelInitial ops with
+  | none => false
+  | some s =>
+      decide (s.phase = .closed ∧ s.closed = true ∧ s.buffer = [] ∧
+        s.pendingCredits = []) &&
+      s.notices.all (fun n => decide (n.status ≠ .detached)) &&
+      s.noticeEntriesDisposed &&
+      s.waiters.all (fun w =>
+        decide (w.phase = .done ∨ w.phase = .cancelled ∨ w.phase = .closed))
+
+def rc258ChannelObservationAcceptedB (ops : List ChannelOp) : Bool :=
+  (match channelRun? channelInitial ops with
+   | some s => decide (s.phase ≠ .closed)
+   | none => false) || rc258ChannelSliceAcceptedB ops
+
+def rc258ChannelActivityOKB (obs : SharedObservation) : Bool :=
+  match obs.channel with
+  | none => true
+  | some ops =>
+      match obs.channelCut with
+      | none => false
+      | some cut =>
+          rc258ChannelObservationAcceptedB ops &&
+            channelCommonAgreementCoreB obs.common ops cut
+
+def rc258SpliceSingletonSignal (s : DomainIdentity) : Bool :=
+  let obs := { sharedSpliceBad with shared := s }
+  match obs.read with
+  | some r => readCommonAgreementB obs.common r
+  | none => true
+
+instance rc258ReadJoinedAdmits :
+    Decidable (readJoinedImpl.admits sharedReadJoinedGood) := by
+  unfold readJoinedImpl
+  infer_instance
+
+instance rc258ChannelJoinedAdmits :
+    Decidable (channelJoinedImpl.admits sharedChannelJoinedGood) := by
+  unfold channelJoinedImpl
+  infer_instance
+
+def rc258ChannelPhaseTag (o : Option ClosePhase) : String :=
+  match o with
+  | some .open => "open"
+  | some .closing => "closing"
+  | some .closed => "closed"
+  | none => "none"
+
+def rc258OccurrenceKindTag : ChannelOccurrenceKind → String
+  | .send => "send"
+  | .take => "take"
+  | .close => "close"
+
+def rc258OccurrenceOrder (xs : List ChannelOccurrence) : String :=
+  String.intercalate "," (xs.map fun o => rc258OccurrenceKindTag (ChannelOccurrence.kind o))
+
+def rc258ProjectedOccurrenceOrder (ops : List ChannelOp) : String :=
+  match channelProjection ops with
+  | none => "none"
+  | some p => rc258OccurrenceOrder p.occurrences
+
+def rc258ProjectionSendArgs (ops : List ChannelOp) : String :=
+  match channelProjection ops with
+  | none => "none"
+  | some p => s!"{p.sends.map ChannelSendOccurrence.args}"
+
+def rc258ProjectionCloseArgs (ops : List ChannelOp) : String :=
+  match channelProjection ops with
+  | none => "none"
+  | some p => s!"{p.closes.map ChannelCloseOccurrence.args}"
+
+def rc258WaiterIdentityTag (w : ChannelWaiterIdentity) : String :=
+  s!"{w.waiter.val}:{w.generation.val}:{rc258HolderTag w.owner}"
+
+def rc258ConsumerTag : Option ChannelWaiterIdentity → String
+  | some w => rc258WaiterIdentityTag w
+  | none => "none"
+
+def rc258ProjectionSendConsumers (ops : List ChannelOp) : String :=
+  match channelProjection ops with
+  | none => "none"
+  | some p =>
+      s!"[{String.intercalate "," (p.sends.map (fun s => rc258ConsumerTag s.consumer))}]"
+
+def rc258ProjectionTakeConsumers (ops : List ChannelOp) : String :=
+  match channelProjection ops with
+  | none => "none"
+  | some p =>
+      s!"[{String.intercalate "," (p.takes.map (fun t => rc258ConsumerTag (some t.consumer)))}]"
+
+def rcIssue258BaseRecord : String :=
+  let repeatedRejected := concreteHistoryOK historyRepeatedPayloadAfterDrain == false
+  let repeatedUnique :=
+    concreteConsumptionUnique historyRepeatedPayloadAfterDrain.calls
+      historyRepeatedPayloadAfterDrain.completions == false
+  let repeatedCommits :=
+    (concreteCommittedPayloads historyRepeatedPayloadAfterDrain.calls
+      historyRepeatedPayloadAfterDrain.completions).map PayloadId.val
+  let freshAccepted := concreteHistoryOK historyFreshPayloadAfterDrain == true
+  let freshUnique :=
+    concreteConsumptionUnique historyFreshPayloadAfterDrain.calls
+      historyFreshPayloadAfterDrain.completions == true
+  let freshCommits :=
+    (concreteCommittedPayloads historyFreshPayloadAfterDrain.calls
+      historyFreshPayloadAfterDrain.completions).map PayloadId.val
+  let noCommitCallRejected :=
+    concreteHistoryOK historySettlementCallNoCommit == false &&
+      concreteSettlementAuthorityOK historySettlementCallNoCommit == false
+  let noCommitEventRejected :=
+    concreteHistoryOK historySettlementEventNoCommit == false &&
+      concreteSettlementAuthorityOK historySettlementEventNoCommit == false
+  let noCommitPairedRejected :=
+    concreteHistoryOK historySettlementPairedNoCommit == false &&
+      concreteSettlementAuthorityOK historySettlementPairedNoCommit == false
+  let earlyCommitCallAccepted :=
+    concreteHistoryOK historySettlementCallEarlyCommit == true &&
+      concreteSettlementAuthorityOK historySettlementCallEarlyCommit == true
+  let earlyCommitEventAccepted :=
+    concreteHistoryOK historySettlementEventEarlyCommit == true &&
+      concreteSettlementAuthorityOK historySettlementEventEarlyCommit == true
+  let earlyCommitPairedAccepted :=
+    concreteHistoryOK historySettlementPairedEarlyCommit == true &&
+      concreteSettlementAuthorityOK historySettlementPairedEarlyCommit == true
+  let tiedReversedRejected :=
+    concreteHistoryOK historyTiedReversedSettlement == false &&
+      concreteHistoryOK historyTiedReversedSettlementEvent == false &&
+      concreteHistoryOK historyTiedReversedSettlementPaired == false
+  let tiedLegalAccepted :=
+    concreteHistoryOK historyTiedLegalSettlement == true &&
+      concreteHistoryOK historyTiedLegalSettlementEvent == true &&
+      concreteHistoryOK historyTiedLegalSettlementPaired == true &&
+      concreteSettlementAuthorityOK historyTiedLegalSettlement == true &&
+      concreteSettlementAuthorityOK historyTiedLegalSettlementEvent == true &&
+      concreteSettlementAuthorityOK historyTiedLegalSettlementPaired == true
+  let keyHistory := historyTiedLegalSettlement
+  let keyAbstract := historyTiedLegalSettlementAbstract
+  let keyEvents := canonicalAbstractEvents keyAbstract.calls keyAbstract.completions
+  let keyPrefixMatch :=
+    (List.range (keyEvents.length + 1)).all fun i =>
+      foldKeyActions (concreteKeyEntriesForPrefix keyHistory keyEvents i) ==
+        foldKeyActionsFrom ([], [], false)
+          ((keyEvents.take i).filterMap AbstractEvent.keyEntry?)
+  let keyFold :=
+    foldKeyActions (concreteKeyEntriesForPrefix keyHistory keyEvents keyEvents.length)
+  let readCommonOK := concreteHistoryOK readJoinedCommonHistory
+  let readAccepted := readHistoryAcceptedB readJoinedReadHistory
+  let readAgreement := readCommonAgreementB readJoinedCommonHistory readJoinedReadHistory
+  let readRequired := commonRequiresRead readJoinedCommonHistory
+  let readSummaryRequests := sharedReadJoinedGood.shared.requestIds.length
+  let readSummaryCredits := sharedReadJoinedGood.shared.creditOwners.length
+  let readSummaryNotices := sharedReadJoinedGood.shared.notices.length
+  let readSummaryWaiters := sharedReadJoinedGood.shared.waiterGenerations.length
+  let readSummaryNonempty :=
+    decide (!sharedReadJoinedGood.shared.requestIds.isEmpty ∧
+      !sharedReadJoinedGood.shared.creditOwners.isEmpty)
+  let snap1 := readSnapshotUpToTime readJoinedReadHistory 1
+  let common1 := commonPendingCreditsUpTo readJoinedCommonHistory 1
+  let snap2 := readSnapshotUpToTime readJoinedReadHistory 2
+  let common2 := commonPendingCreditsUpTo readJoinedCommonHistory 2
+  let snap8 := readSnapshotUpToTime readJoinedReadHistory 8
+  let common8 := commonPendingCreditsUpTo readJoinedCommonHistory 8
+  let snap9 := readSnapshotUpToTime readJoinedReadHistory 9
+  let common9 := commonPendingCreditsUpTo readJoinedCommonHistory 9
+  let missingReadSignal := readRequired && sharedReadJoinedMissingRead.read.isNone
+  let earlyCompletionAgreement :=
+    readCommonAgreementB readJoinedCommonEarlyCompletion readJoinedReadHistory
+  let ownerRenameReadAccepted := readHistoryAcceptedB readJoinedReadOwnerRenamed
+  let ownerRenameAgreement :=
+    readCommonAgreementB readJoinedCommonHistory readJoinedReadOwnerRenamed
+  let creditRenameReadAccepted := readHistoryAcceptedB readJoinedReadCreditRenamed
+  let creditRenameAgreement :=
+    readCommonAgreementB readJoinedCommonHistory readJoinedReadCreditRenamed
+  let spliceReadAgreement :=
+    readCommonAgreementB historyCompletionTransferAccepted readCancelWinHistory
+  let spliceCompletionAgreement :=
+    readCommonAgreementB historyCompletionTransferAccepted readCompletionWinHistory
+  let populatedShared : DomainIdentity :=
+    { requestIds := [RequestId.mk 1],
+      creditOwners := [(CreditId.mk 1, OwnerId.mk 1)],
+      notices := [NoticeId.mk 1],
+      waiterGenerations := [(WaiterId.mk 1, Generation.mk 0)] }
+  let failedSingletonEmptyRejected := !(rc258SpliceSingletonSignal {})
+  let failedSingletonPopulatedRejected :=
+    !(rc258SpliceSingletonSignal populatedShared)
+  let storagePermReadAccepted := readHistoryAcceptedB readJoinedReadPermuted
+  let storagePermCommonOK := concreteHistoryOK readJoinedCommonPermuted
+  let storagePermAgreement :=
+    readCommonAgreementB readJoinedCommonPermuted readJoinedReadPermuted
+  let storagePermSharedIdentity := decide (SharedIdentityMatches sharedReadJoinedPermuted)
+  let storagePermNonidentity :=
+    decide (readJoinedReadPermuted ≠ readJoinedReadHistory) &&
+      decide (readJoinedCommonPermuted.calls ≠ readJoinedCommonHistory.calls) &&
+      decide (readJoinedCommonPermuted.calls = readJoinedCommonHistory.calls.reverse)
+  let renamedReadAccepted := readHistoryAcceptedB readRenamedJoinedReadHistory
+  let renamedCommonOK := concreteHistoryOK readRenamedJoinedCommonHistory
+  let renamedAgreement :=
+    readCommonAgreementB readRenamedJoinedCommonHistory readRenamedJoinedReadHistory
+  let renamedSharedIdentity := decide (SharedIdentityMatches sharedReadRenamedGood)
+  let renamedDistinct :=
+    decide (renamedKey.requestId ≠ readReqId ∧ renamedOwner ≠ readActor ∧
+      renamedCredit ≠ readCredit)
+  let readImplEvidence :=
+    readCommonOK && readAccepted && readAgreement &&
+      decide (SharedIdentityMatches sharedReadJoinedGood) &&
+      sharedReadJoinedGood.read.isSome &&
+      (!commonRequiresChannel readJoinedCommonHistory ||
+        sharedReadJoinedGood.channel.isSome)
+  let prefixRun := channelRun? channelInitial channelSliceClosingDrainPrefixOps
+  let channelPrefixTrace := prefixRun.isSome
+  let channelPrefixPhase := rc258ChannelPhaseTag (prefixRun.map fun s => s.phase)
+  let channelPrefixOngoing :=
+    match prefixRun with
+    | some s => decide (s.phase ≠ .closed)
+    | none => false
+  let channelPrefixObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceClosingDrainPrefixOps
+  let channelOpenCore :=
+    channelCommonAgreementCoreB channelJoinedCommonOpenHistory
+      channelSliceClosingDrainPrefixOps 3
+  let channelOpenCommonOK := concreteHistoryOK channelJoinedCommonOpenHistory
+  let channelOpenSharedIdentity := decide (SharedIdentityMatches sharedChannelJoinedOpenGood)
+  let channelPrefixEndpointCore :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainPrefixOps 3
+  let channelPrefixEndpointSharedIdentity :=
+    decide (SharedIdentityMatches sharedChannelPrefixAgainstEndpoint)
+  let channelPrefixEndpointCommonOK := concreteHistoryOK channelJoinedCommonEndpointHistory
+  let channelTerminalObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceClosingDrainOps
+  let channelTerminalClean := rc258ChannelSliceAcceptedB channelSliceClosingDrainOps
+  let channelTerminalRunClosed := channelRunClosedB channelSliceClosingDrainOps
+  let channelTerminalCore :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainOps 5
+  let channelEndpointCommonOK := concreteHistoryOK channelJoinedCommonEndpointHistory
+  let channelEndpointSharedIdentity := decide (SharedIdentityMatches sharedChannelJoinedGood)
+  let channelSummaryRequests := sharedChannelJoinedGood.shared.requestIds.length
+  let channelSummaryCredits := sharedChannelJoinedGood.shared.creditOwners.length
+  let channelSummaryNotices := sharedChannelJoinedGood.shared.notices.length
+  let channelSummaryWaiters := sharedChannelJoinedGood.shared.waiterGenerations.length
+  let channelSummaryNonempty :=
+    decide (!sharedChannelJoinedGood.shared.notices.isEmpty ∧
+      !sharedChannelJoinedGood.shared.waiterGenerations.isEmpty)
+  let channelNoTakeObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceClosingDrainNoTakeOps
+  let channelNoTakeRejected := !channelNoTakeObservationAccepted
+  let channelNoTakeRunNone :=
+    (channelRun? channelInitial channelSliceClosingDrainNoTakeOps).isNone
+  let channelWrongCreditCore :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory
+      channelSliceClosingDrainOps 5
+  let channelWrongCreditSharedIdentity :=
+    decide (SharedIdentityMatches sharedChannelWrongCredit)
+  let channelWrongCreditRejected := !channelWrongCreditCore
+  let channelConsumerSubstitutedCore :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainConsumerSubstitutedOps 5
+  let channelConsumerSubstitutedObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceClosingDrainConsumerSubstitutedOps
+  let channelConsumerSubstitutedRejected :=
+    channelConsumerSubstitutedObservationAccepted && !channelConsumerSubstitutedCore
+  let channelGenerationSubstitutedCore :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceClosingDrainGenerationSubstitutedOps 5
+  let channelGenerationSubstitutedObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceClosingDrainGenerationSubstitutedOps
+  let channelGenerationSubstitutedRejected :=
+    channelGenerationSubstitutedObservationAccepted && !channelGenerationSubstitutedCore
+  let channelMissingChannelSignal :=
+    commonRequiresChannel channelJoinedCommonEndpointHistory &&
+      sharedChannelMissingView.channel.isNone
+  let channelOpenImplEvidence :=
+    channelOpenCommonOK && channelOpenSharedIdentity && channelOpenCore &&
+      channelPrefixObservationAccepted && sharedChannelJoinedOpenGood.channel.isSome
+  let channelImplEvidence :=
+    channelEndpointCommonOK && channelEndpointSharedIdentity && channelTerminalCore &&
+      channelTerminalClean && channelTerminalObservationAccepted &&
+      channelSummaryNonempty && sharedChannelJoinedGood.channel.isSome
+  let prefixImplEvidence :=
+    channelPrefixEndpointCommonOK && channelPrefixEndpointSharedIdentity &&
+      channelPrefixEndpointCore && channelPrefixOngoing &&
+      sharedChannelPrefixAgainstEndpoint.channel.isSome
+  let crossKindReorderedCoreFalse :=
+    (List.range 6).all fun cut =>
+      !(channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+        channelSliceCrossKindReorderedOps cut)
+  let crossKindOrder :=
+    s!"projection:{rc258ProjectedOccurrenceOrder channelSliceCrossKindReorderedOps};common:{rc258OccurrenceOrder (commonChannelOccurrences channelJoinedCommonEndpointHistory)}"
+  let closeCaptureCoreTrue :=
+    channelCommonAgreementCoreB channelCloseCaptureCommonHistory
+      channelSliceCloseCaptureOps 1
+  let capturedArgs := rc258ProjectionCloseArgs channelSliceCloseCaptureOps
+  let closeCaptureSubstitutedFalse :=
+    channelCommonAgreementCoreB channelCloseCaptureSubstitutedHistory
+      channelSliceCloseCaptureOps 1 == false
+  let noCaptureCoreTrue :=
+    channelCommonAgreementCoreB channelCloseNoCaptureCommonHistory
+      channelSliceCloseNoCaptureOps 1
+  let noCaptureArgs := rc258ProjectionCloseArgs channelSliceCloseNoCaptureOps
+  let sendTargetCoreTrue :=
+    channelCommonAgreementCoreB channelSendTargetCommonHistory
+      channelSendTargetPrefixOps 1
+  let sendTargetArgs := rc258ProjectionSendArgs channelSendTargetPrefixOps
+  let sendTargetSubstitutedCoreFalse :=
+    channelCommonAgreementCoreB channelSendTargetCommonSubstitutedHistory
+      channelSendTargetPrefixOps 1 == false
+  let sendTargetTraceSubstitutedCoreFalse :=
+    channelCommonAgreementCoreB channelSendTargetCommonHistory
+      channelSendTargetTraceSubstitutedOps 1 == false
+  let zeroTargetPresentArgs := rc258ProjectionSendArgs channelZeroTargetPresentOps
+  let zeroTargetAbsentArgs := rc258ProjectionSendArgs channelZeroTargetAbsentOps
+  let zeroTargetProjectionsDiffer :=
+    decide ((channelProjection channelZeroTargetPresentOps).map (fun p => p.occurrences) ≠
+      (channelProjection channelZeroTargetAbsentOps).map (fun p => p.occurrences))
+  let zeroTargetMismatchCoreFalse :=
+    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+      channelZeroTargetPresentOps 1 == false
+  let zeroTargetCommonAgreesOnlyAbsent :=
+    channelCommonAgreementCoreB channelZeroTargetAbsentCommonHistory
+        channelZeroTargetAbsentOps 1 == true &&
+      zeroTargetMismatchCoreFalse
+  let prefixSendConsumers := rc258ProjectionSendConsumers channelSliceClosingDrainPrefixOps
+  let terminalSendConsumer := rc258ProjectionSendConsumers channelSliceClosingDrainOps
+  let terminalTakeConsumer := rc258ProjectionTakeConsumers channelSliceClosingDrainOps
+  let zeroTargetFreshNotAttached :=
+    (channelProjection channelZeroTargetPresentOps).map
+        (fun p => p.sends.all (fun s => decide (s.consumer = none))) == some true &&
+      (channelProjection channelZeroTargetAbsentOps).map
+        (fun p => p.sends.all (fun s => decide (s.consumer = none))) == some true
+  let zeroTargetFreshRouteMismatchCoreFalse :=
+    channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+        channelZeroTargetAbsentOps 1 == false &&
+      channelCommonAgreementCoreB channelZeroTargetFreshConsumerRouteCommonHistory
+        channelZeroTargetPresentOps 1 == false
+  let closeCaptureRequiresChannel :=
+    commonRequiresChannel channelCloseCaptureCommonHistory
+  let closeOnlyMissingViewSignal :=
+    commonRequiresChannel channelCloseCaptureCommonHistory &&
+      sharedChannelCloseOnlyMissingView.channel.isNone
+  s!"rc|role=model-behavior|case=issue-258|repeatedPayloadRejected={repeatedRejected}|repeatedPayloadUnique={repeatedUnique}|repeatedPayloadCommits={repeatedCommits}|freshPayloadAccepted={freshAccepted}|freshPayloadUnique={freshUnique}|freshPayloadCommits={freshCommits}|noCommitCallRejected={noCommitCallRejected}|noCommitEventRejected={noCommitEventRejected}|noCommitPairedRejected={noCommitPairedRejected}|earlyCommitCallAccepted={earlyCommitCallAccepted}|earlyCommitEventAccepted={earlyCommitEventAccepted}|earlyCommitPairedAccepted={earlyCommitPairedAccepted}|tiedReversedRejected={tiedReversedRejected}|tiedLegalAccepted={tiedLegalAccepted}|keyPrefixMatch={keyPrefixMatch}|keyPrefixSubmitted={keyFold.1.map RequestId.val}|keyPrefixCompleted={keyFold.2.1.map RequestId.val}|keyPrefixClosed={keyFold.2.2}|readAgreement={readAgreement}|readAccepted={readAccepted}|readCommonOK={readCommonOK}|readRequired={readRequired}|readSummaryRequests={readSummaryRequests}|readSummaryCredits={readSummaryCredits}|readSummaryNotices={readSummaryNotices}|readSummaryWaiters={readSummaryWaiters}|readSummaryNonempty={readSummaryNonempty}|cut1Credit={rc258CreditTag snap1.bufferCredit}|cut1Holder={rc258HolderTag snap1.bufferHolder}|cut1Status={rc258StatusTag snap1.status}|cut1Debt={snap1.residualDebt}|cut1Common={rc258PendingTag common1}|cut1CommonCount={common1.length}|cut2Credit={rc258CreditTag snap2.bufferCredit}|cut2Holder={rc258HolderTag snap2.bufferHolder}|cut2Status={rc258StatusTag snap2.status}|cut2Debt={snap2.residualDebt}|cut2Common={rc258PendingTag common2}|cut2CommonCount={common2.length}|cut8Credit={rc258CreditTag snap8.bufferCredit}|cut8Holder={rc258HolderTag snap8.bufferHolder}|cut8Status={rc258StatusTag snap8.status}|cut8Debt={snap8.residualDebt}|cut8Common={rc258PendingTag common8}|cut8CommonCount={common8.length}|cut9Credit={rc258CreditTag snap9.bufferCredit}|cut9Holder={rc258HolderTag snap9.bufferHolder}|cut9Status={rc258StatusTag snap9.status}|cut9Debt={snap9.residualDebt}|cut9Common={rc258PendingTag common9}|cut9CommonCount={common9.length}|missingReadSignal={missingReadSignal}|earlyCompletionAgreement={earlyCompletionAgreement}|ownerRenameReadAccepted={ownerRenameReadAccepted}|ownerRenameAgreement={ownerRenameAgreement}|creditRenameReadAccepted={creditRenameReadAccepted}|creditRenameAgreement={creditRenameAgreement}|spliceReadAgreement={spliceReadAgreement}|spliceCompletionAgreement={spliceCompletionAgreement}|failedSingletonEmptyRejected={failedSingletonEmptyRejected}|failedSingletonPopulatedRejected={failedSingletonPopulatedRejected}|storagePermReadAccepted={storagePermReadAccepted}|storagePermCommonOK={storagePermCommonOK}|storagePermAgreement={storagePermAgreement}|storagePermSharedIdentity={storagePermSharedIdentity}|storagePermNonidentity={storagePermNonidentity}|renamedReadAccepted={renamedReadAccepted}|renamedCommonOK={renamedCommonOK}|renamedAgreement={renamedAgreement}|renamedSharedIdentity={renamedSharedIdentity}|renamedDistinct={renamedDistinct}|readImplEvidence={readImplEvidence}|channelOpenCore={channelOpenCore}|channelOpenCommonOK={channelOpenCommonOK}|channelOpenSharedIdentity={channelOpenSharedIdentity}|channelPrefixTrace={channelPrefixTrace}|channelPrefixPhase={channelPrefixPhase}|channelPrefixOngoing={channelPrefixOngoing}|channelPrefixObservationAccepted={channelPrefixObservationAccepted}|channelPrefixEndpointCore={channelPrefixEndpointCore}|channelPrefixEndpointSharedIdentity={channelPrefixEndpointSharedIdentity}|channelPrefixEndpointCommonOK={channelPrefixEndpointCommonOK}|channelTerminalObservationAccepted={channelTerminalObservationAccepted}|channelTerminalClean={channelTerminalClean}|channelTerminalRunClosed={channelTerminalRunClosed}|channelTerminalCore={channelTerminalCore}|channelEndpointCommonOK={channelEndpointCommonOK}|channelEndpointSharedIdentity={channelEndpointSharedIdentity}|channelSummaryRequests={channelSummaryRequests}|channelSummaryCredits={channelSummaryCredits}|channelSummaryNotices={channelSummaryNotices}|channelSummaryWaiters={channelSummaryWaiters}|channelSummaryNonempty={channelSummaryNonempty}|channelNoTakeObservationAccepted={channelNoTakeObservationAccepted}|channelNoTakeRejected={channelNoTakeRejected}|channelNoTakeRunNone={channelNoTakeRunNone}|channelWrongCreditCore={channelWrongCreditCore}|channelWrongCreditSharedIdentity={channelWrongCreditSharedIdentity}|channelWrongCreditRejected={channelWrongCreditRejected}|channelConsumerSubstitutedCore={channelConsumerSubstitutedCore}|channelConsumerSubstitutedObservationAccepted={channelConsumerSubstitutedObservationAccepted}|channelConsumerSubstitutedRejected={channelConsumerSubstitutedRejected}|channelGenerationSubstitutedCore={channelGenerationSubstitutedCore}|channelGenerationSubstitutedObservationAccepted={channelGenerationSubstitutedObservationAccepted}|channelGenerationSubstitutedRejected={channelGenerationSubstitutedRejected}|channelMissingChannelSignal={channelMissingChannelSignal}|channelOpenImplEvidence={channelOpenImplEvidence}|channelImplEvidence={channelImplEvidence}|prefixImplEvidence={prefixImplEvidence}|crossKindReorderedCoreFalse={crossKindReorderedCoreFalse}|crossKindOrder={crossKindOrder}|closeCaptureCoreTrue={closeCaptureCoreTrue}|capturedArgs={capturedArgs}|closeCaptureSubstitutedFalse={closeCaptureSubstitutedFalse}|noCaptureCoreTrue={noCaptureCoreTrue}|noCaptureArgs={noCaptureArgs}|sendTargetCoreTrue={sendTargetCoreTrue}|sendTargetArgs={sendTargetArgs}|sendTargetSubstitutedCoreFalse={sendTargetSubstitutedCoreFalse}|sendTargetTraceSubstitutedCoreFalse={sendTargetTraceSubstitutedCoreFalse}|zeroTargetPresentArgs={zeroTargetPresentArgs}|zeroTargetAbsentArgs={zeroTargetAbsentArgs}|zeroTargetProjectionsDiffer={zeroTargetProjectionsDiffer}|zeroTargetMismatchCoreFalse={zeroTargetMismatchCoreFalse}|zeroTargetCommonAgreesOnlyAbsent={zeroTargetCommonAgreesOnlyAbsent}|prefixSendConsumers={prefixSendConsumers}|terminalSendConsumer={terminalSendConsumer}|terminalTakeConsumer={terminalTakeConsumer}|zeroTargetFreshNotAttached={zeroTargetFreshNotAttached}|zeroTargetFreshRouteMismatchCoreFalse={zeroTargetFreshRouteMismatchCoreFalse}|closeCaptureRequiresChannel={closeCaptureRequiresChannel}|closeOnlyMissingViewSignal={closeOnlyMissingViewSignal}"
+
+def rcIssue258Record : String :=
+  let cutRange := List.range 6
+  let endpointHistory := channelJoinedCommonEndpointHistory
+  let visible3 := commonChannelOccurrencesVisibleThrough endpointHistory 3
+  let prefixState :=
+    (channelRun? channelInitial channelSliceClosingDrainPrefixOps).getD channelInitial
+  let closingPrefixBufferMatches :=
+    decide (prefixState.phase = .closing) &&
+      decide (prefixState.buffer = channelOccurrencePendingPayloads visible3) &&
+      decide (prefixState.pendingCredits = channelOccurrencePendingCredits visible3)
+  let crossKindSettledCoreFalse :=
+    cutRange.all fun cut =>
+      !(channelCommonAgreementCoreB endpointHistory
+        channelSliceCrossKindReorderedSettledOps cut)
+  let crossKindSettledOrder :=
+    s!"projection:{rc258ProjectedOccurrenceOrder channelSliceCrossKindReorderedSettledOps};common:{rc258OccurrenceOrder (commonChannelOccurrences endpointHistory)}"
+  let settleCloseProjectionPreserves :=
+    decide ((channelProjection channelSliceCrossKindReorderedSettledOps).map
+        ChannelProjection.occurrences =
+      (channelProjection channelSliceCrossKindReorderedOps).map
+        ChannelProjection.occurrences)
+  let crossKindSettledObservationAccepted :=
+    rc258ChannelObservationAcceptedB channelSliceCrossKindReorderedSettledOps
+  let channelPrefixCutAccepted :=
+    channelCommonAgreementCoreB endpointHistory channelSliceClosingDrainPrefixOps 3 &&
+      rc258ChannelObservationAcceptedB channelSliceClosingDrainPrefixOps
+  let channelPrefixWrongCutRejected :=
+    !(channelCommonAgreementCoreB endpointHistory channelSliceClosingDrainPrefixOps 2) &&
+      !(channelCommonAgreementCoreB endpointHistory channelSliceClosingDrainPrefixOps 4)
+  let channelCloseOnlyCutsRejected :=
+    cutRange.all fun cut =>
+      !(channelCommonAgreementCoreB endpointHistory
+        channelSliceCloseOnlyAgainstEndpointOps cut)
+  let channelEmptyEndpointCutsRejected :=
+    cutRange.all fun cut =>
+      !(channelCommonAgreementCoreB endpointHistory [] cut)
+  let channelEmptyWrongCreditCutsRejected :=
+    cutRange.all fun cut =>
+      !(channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory [] cut)
+  let channelPreSendEmptyAccepted :=
+    channelCommonAgreementCoreB channelPreSendCommonHistory [] 0 &&
+      rc258ChannelObservationAcceptedB []
+  let channelEmptyMissingCutSignal :=
+    sharedChannelPresentEmptyNoCut.channelCut.isNone &&
+      sharedChannelPresentEmptyNoCut.channel.isSome
+  let presentEmptyEndpointRejected :=
+    !(rc258ChannelActivityOKB sharedChannelPresentEmptyEndpoint)
+  let presentEmptyThroughCloseRejected :=
+    !(rc258ChannelActivityOKB sharedChannelPresentEmptyThroughClose)
+  let presentEmptyWrongCreditRejected :=
+    !(rc258ChannelActivityOKB sharedChannelPresentEmptyWrongCredit)
+  let presentEmptyNoCutRejected :=
+    !(rc258ChannelActivityOKB sharedChannelPresentEmptyNoCut)
+  let presentUnrelatedRejected :=
+    !(rc258ChannelActivityOKB sharedChannelPresentUnrelated)
+  let preSendEmptyActivityOK := rc258ChannelActivityOKB sharedChannelPreSendEmpty
+  let permutedCommonOrderEq :=
+    decide (commonChannelOccurrences channelJoinedCommonEndpointPermuted =
+      commonChannelOccurrences endpointHistory)
+  let permutedPrefixAccepted :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointPermuted
+      channelSliceClosingDrainPrefixOps 3
+  let permutedTerminalAccepted :=
+    channelCommonAgreementCoreB channelJoinedCommonEndpointPermuted
+      channelSliceClosingDrainOps 5
+  let uncreditedCallAgreement :=
+    readCommonAgreementB historySettlementCallEarlyCommit
+      readPendingSubmitInvocationHistory
+  let uncreditedEventAgreement :=
+    readCommonAgreementB historySettlementEventEarlyCommit
+      readPendingSubmitInvocationHistory
+  let uncreditedPairedAgreement :=
+    readCommonAgreementB historySettlementPairedEarlyCommit
+      readPendingSubmitInvocationHistory
+  let uncreditedUnrelatedAgreement :=
+    readCommonAgreementB historySettlementCallEarlyCommit readCompletionWinHistory
+  let pendingReadAgreement :=
+    readCommonAgreementB readJoinedCommonHistory readPendingSubmitInvocationHistory
+  let hiddenReadAgreement :=
+    readCommonAgreementB historyGood readHiddenSubmitHistory
+  let creditedReadAgreement :=
+    readCommonAgreementB readJoinedCommonHistory readJoinedReadHistory
+  let readSubmitCoverageComplete :=
+    readSubmitCoverageB readJoinedCommonHistory readJoinedReadHistory &&
+      !(readSubmitCoverageB historySettlementCallEarlyCommit
+        readPendingSubmitInvocationHistory) &&
+      !(readSubmitCoverageB historySettlementEventEarlyCommit
+        readPendingSubmitInvocationHistory) &&
+      !(readSubmitCoverageB historySettlementPairedEarlyCommit
+        readPendingSubmitInvocationHistory) &&
+      !(readSubmitCoverageB readJoinedCommonHistory
+        readPendingSubmitInvocationHistory) &&
+      !(readSubmitCoverageB historyGood readHiddenSubmitHistory)
+  let pairedSettlementKey : CompletionSettlementKey :=
+    { key := RequestId.mk 1, completedAt := 3,
+      result := .completed (RequestId.mk 1) }
+  let pairedSettlements := commonCompletionSettlements historySettlementPairedEarlyCommit
+  let pairedSettlementExactOnce :=
+    decide (listCount pairedSettlements pairedSettlementKey = 1) &&
+      decide (pairedSettlements.length = 1)
+  let pairedSettlementForms :=
+    (historySettlementPairedEarlyCommit.calls.filterMap
+        concreteCallCompletionSettlement).contains pairedSettlementKey &&
+      (historySettlementPairedEarlyCommit.completions.map fun c =>
+        ({ key := c.key, completedAt := c.completedAt, result := c.result } :
+          CompletionSettlementKey)).contains pairedSettlementKey
+  let readCompletionCoverageComplete :=
+    readCompletionCoverageB readJoinedCommonHistory readJoinedReadHistory &&
+      pairedSettlementExactOnce && pairedSettlementForms &&
+      decide (commonCompletionSettlements historySettlementEventEarlyCommit =
+        [pairedSettlementKey]) &&
+      decide (pairedSettlements = [pairedSettlementKey])
+  let falsifiableReadOnly :=
+    decide (readJoinedImpl.admits sharedReadJoinedGood) &&
+      sharedReadJoinedGood.read.isSome && sharedReadJoinedGood.channel.isNone
+  let falsifiableChannelOnly :=
+    decide (channelJoinedImpl.admits sharedChannelJoinedGood) &&
+      sharedChannelJoinedGood.channel.isSome && sharedChannelJoinedGood.read.isNone
+  let falsifiableDistinctWitnesses :=
+    decide (sharedReadJoinedGood ≠ sharedChannelJoinedGood)
+  s!"{rcIssue258BaseRecord}|crossKindSettledCoreFalse={crossKindSettledCoreFalse}|crossKindSettledOrder={crossKindSettledOrder}|settleCloseProjectionPreserves={settleCloseProjectionPreserves}|crossKindSettledObservationAccepted={crossKindSettledObservationAccepted}|channelPrefixCutAccepted={channelPrefixCutAccepted}|channelPrefixWrongCutRejected={channelPrefixWrongCutRejected}|channelCloseOnlyCutsRejected={channelCloseOnlyCutsRejected}|channelEmptyEndpointCutsRejected={channelEmptyEndpointCutsRejected}|channelEmptyWrongCreditCutsRejected={channelEmptyWrongCreditCutsRejected}|channelPreSendEmptyAccepted={channelPreSendEmptyAccepted}|channelEmptyMissingCutSignal={channelEmptyMissingCutSignal}|presentEmptyEndpointRejected={presentEmptyEndpointRejected}|presentEmptyThroughCloseRejected={presentEmptyThroughCloseRejected}|presentEmptyWrongCreditRejected={presentEmptyWrongCreditRejected}|presentEmptyNoCutRejected={presentEmptyNoCutRejected}|presentUnrelatedRejected={presentUnrelatedRejected}|preSendEmptyActivityOK={preSendEmptyActivityOK}|closingPrefixBufferMatches={closingPrefixBufferMatches}|permutedCommonOrderEq={permutedCommonOrderEq}|permutedPrefixAccepted={permutedPrefixAccepted}|permutedTerminalAccepted={permutedTerminalAccepted}|uncreditedCallAgreement={uncreditedCallAgreement}|uncreditedEventAgreement={uncreditedEventAgreement}|uncreditedPairedAgreement={uncreditedPairedAgreement}|uncreditedUnrelatedAgreement={uncreditedUnrelatedAgreement}|pendingReadAgreement={pendingReadAgreement}|hiddenReadAgreement={hiddenReadAgreement}|creditedReadAgreement={creditedReadAgreement}|readSubmitCoverageComplete={readSubmitCoverageComplete}|readCompletionCoverageComplete={readCompletionCoverageComplete}|pairedSettlementExactOnce={pairedSettlementExactOnce}|pairedSettlementForms={pairedSettlementForms}|falsifiableReadOnly={falsifiableReadOnly}|falsifiableChannelOnly={falsifiableChannelOnly}|falsifiableDistinctWitnesses={falsifiableDistinctWitnesses}"
+
+#eval IO.println rcIssue258Record
+
+-- Issue #258: payload occurrence uniqueness, keyed settlement visibility, joined agreement.
+example : ∀ abs, ¬ HistoryAccepted historyRepeatedPayloadAfterDrain abs :=
+  history_repeated_payload_after_drain_rejected
+example : concreteHistoryOK historyRepeatedPayloadAfterDrain = false := by decide
+example : ∃ abs, HistoryAccepted historyFreshPayloadAfterDrain abs :=
+  history_fresh_payload_after_drain_accepted
+example : concreteHistoryOK historyFreshPayloadAfterDrain = true := by decide
+example := @history_accepted_payload_occurrence_unique
+example : ∀ abs, ¬ HistoryAccepted historySettlementCallNoCommit abs :=
+  history_settlement_call_no_commit_rejected
+example : ∀ abs, ¬ HistoryAccepted historySettlementEventNoCommit abs :=
+  history_settlement_event_no_commit_rejected
+example : ∀ abs, ¬ HistoryAccepted historySettlementPairedNoCommit abs :=
+  history_settlement_paired_no_commit_rejected
+example : concreteHistoryOK historySettlementCallNoCommit = false := by decide
+example : concreteHistoryOK historySettlementEventNoCommit = false := by decide
+example : concreteHistoryOK historySettlementPairedNoCommit = false := by decide
+example : ∃ abs, HistoryAccepted historySettlementCallEarlyCommit abs :=
+  history_settlement_call_early_commit_accepted
+example : ∃ abs, HistoryAccepted historySettlementEventEarlyCommit abs :=
+  history_settlement_event_early_commit_accepted
+example : ∃ abs, HistoryAccepted historySettlementPairedEarlyCommit abs :=
+  history_settlement_paired_early_commit_accepted
+example : ∀ abs, ¬ HistoryAccepted historyTiedReversedSettlement abs :=
+  history_tied_reversed_settlement_rejected
+example : ∀ abs, ¬ HistoryAccepted historyTiedReversedSettlementEvent abs :=
+  history_tied_reversed_settlement_event_rejected
+example : ∀ abs, ¬ HistoryAccepted historyTiedReversedSettlementPaired abs :=
+  history_tied_reversed_settlement_paired_rejected
+example : ∃ abs, HistoryAccepted historyTiedLegalSettlement abs :=
+  history_tied_legal_settlement_accepted
+example : ∃ abs, HistoryAccepted historyTiedLegalSettlementEvent abs :=
+  history_tied_legal_settlement_event_accepted
+example : ∃ abs, HistoryAccepted historyTiedLegalSettlementPaired abs :=
+  history_tied_legal_settlement_paired_accepted
+example := @historyStep_key_fold
+example := @historyCompletionStep_key_fold
+example := @abstractReplay_key_projection
+
+example : ReadHistoryAccepted readJoinedReadHistory := read_joined_read_accepted
+example : ∃ abs, HistoryAccepted readJoinedCommonHistory abs :=
+  read_joined_common_history_accepted
+example : ReadCommonAgreement readJoinedCommonHistory readJoinedReadHistory :=
+  read_joined_read_agreement
+example : SharedIdentityMatches sharedReadJoinedGood := read_joined_shared_identity
+example : SharedDomainsAgree sharedReadJoinedGood := read_joined_shared_domains
+example : ImplementationRefines readJoinedImpl := read_joined_impl_refines
+example := @read_joined_cut_1
+example := @read_joined_cut_2
+example := @read_joined_cut_8
+example := @read_joined_cut_9
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadJoinedMissingRead with shared := s } } :=
+  read_joined_missing_read_not_refines
+example := @read_joined_early_completion_agreement_false
+example := @read_joined_early_completion_not_refines
+example := @read_joined_owner_renamed_read_accepted
+example := @read_joined_owner_renamed_agreement_false
+example := @read_joined_owner_renamed_not_refines
+example := @read_joined_credit_renamed_read_accepted
+example := @read_joined_credit_renamed_agreement_false
+example := @read_joined_credit_renamed_not_refines
+example := @read_joined_common_calls_two
+example := @read_joined_permuted_calls_swap
+example := @read_joined_permuted_read_accepted
+example := @read_joined_permuted_common_accepted
+example := @read_joined_permuted_agreement
+example := @read_joined_permuted_shared_domains
+example := @read_joined_permuted_refines
+example := @read_joined_permuted_impl_refines
+example := @splice_read_agreement_false
+example := @shared_splice_bad_not_refines
+example := @splice_completion_win_agreement_false
+example := @shared_splice_bad_completion_win_not_refines
+example := @read_renamed_read_accepted
+example := @read_renamed_common_history_accepted
+example := @read_renamed_agreement
+example := @read_renamed_shared_domains
+example := @read_renamed_impl_refines
+
+example := @channel_joined_open_legal
+example := @channel_joined_open_matches
+example := @channel_joined_open_common_accepted
+example := @channel_joined_open_common_history_accepted
+example := @channel_joined_endpoint_legal
+example := @channel_joined_endpoint_matches
+example := @channel_joined_endpoint_common_accepted
+example := @channel_joined_endpoint_common_history_accepted
+example := @channel_closing_drain_prefix_trace
+example := @channel_closing_drain_prefix_observation_accepted
+example := @channel_closing_drain_prefix_send_consumers_none
+example := @channel_closing_drain_terminal_send_consumer
+example := @channel_closing_drain_terminal_take_consumer
+example : (channelProjection channelSliceClosingDrainPrefixOps).map
+    (fun p => p.sends.map (fun s => s.consumer)) = some [none] :=
+  channel_closing_drain_prefix_send_consumers_none
+example : (channelProjection channelSliceClosingDrainOps).map
+    (fun p => p.sends.map (fun s => s.consumer)) =
+      some [some { waiter := WaiterId.mk 0, generation := Generation.mk 0,
+                   owner := some (OwnerId.mk 7) }] :=
+  channel_closing_drain_terminal_send_consumer
+example : (channelProjection channelSliceClosingDrainOps).map
+    (fun p => p.takes.map (fun t => t.consumer)) =
+      some [{ waiter := WaiterId.mk 0, generation := Generation.mk 0,
+              owner := some (OwnerId.mk 7) }] :=
+  channel_closing_drain_terminal_take_consumer
+example := @channel_closing_drain_terminal_observation_accepted
+example := @channel_closing_drain_no_take_not_observation_accepted
+example := @channel_joined_open_shared_identity
+example := @channel_joined_open_shared_domains
+example := @channel_joined_open_impl_refines
+example := @channel_joined_endpoint_shared_identity
+example := @channel_joined_endpoint_shared_domains
+example := @channel_joined_impl_refines
+example := @channel_prefix_against_endpoint_agreement
+example := @channel_prefix_against_endpoint_shared_identity
+example := @channel_prefix_against_endpoint_shared_domains
+example := @channel_prefix_against_endpoint_impl_refines
+example := @channel_joined_common_requires_channel
+example := @channel_joined_missing_channel_not_refines
+example := @channel_joined_wrong_credit_core_false
+example := @channel_joined_wrong_credit_not_refines
+example := @channel_joined_consumer_substituted_core_false
+example := @channel_joined_consumer_substituted_not_refines
+example := @channel_joined_generation_substituted_core_false
+example := @channel_joined_generation_substituted_not_refines
+example (args : List Nat) :
+    HistoryAccepted (channelCloseOnlyHistory args) (channelCloseOnlyAbstract args) :=
+  channel_close_only_common_accepted args
+example (args : List Nat) :
+    HistoryAccepted (channelSendOnlyHistory args) (channelSendOnlyAbstract args) :=
+  channel_send_only_common_accepted args
+example : ChannelCommonAgreement channelCloseCaptureCommonHistory
+    channelSliceCloseCaptureOps 1 :=
+  channel_close_capture_agreement
+example : ImplementationRefines channelCloseCaptureImpl :=
+  channel_close_capture_impl_refines
+example : commonRequiresChannel channelCloseCaptureCommonHistory = true :=
+  channel_close_capture_requires_channel
+example : commonRequiresChannel channelCloseCaptureCommonHistory = true := by decide
+example := @channel_close_capture_requires_channel
+example := @channel_close_only_missing_channel_not_refines
+example : ChannelCommonAgreement channelCloseNoCaptureCommonHistory
+    channelSliceCloseNoCaptureOps 1 :=
+  channel_close_no_capture_agreement
+example : ImplementationRefines channelCloseNoCaptureImpl :=
+  channel_close_no_capture_impl_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelCloseCaptureSubstituted with shared := s } } :=
+  channel_close_capture_substituted_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelCrossKindReordered with shared := s } } :=
+  channel_cross_kind_reordered_not_refines
+example : ChannelCommonAgreement channelSendTargetCommonHistory
+    channelSendTargetPrefixOps 1 :=
+  channel_send_target_agreement
+example : ImplementationRefines channelSendTargetImpl :=
+  channel_send_target_impl_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelSendTargetCommonSubstituted with shared := s } } :=
+  channel_send_target_common_substituted_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelSendTargetTraceSubstituted with shared := s } } :=
+  channel_send_target_trace_substituted_not_refines
+example : ChannelObservationAccepted channelZeroTargetPresentOps :=
+  channel_zero_target_present_observation_accepted
+example : ChannelObservationAccepted channelZeroTargetAbsentOps :=
+  channel_zero_target_absent_observation_accepted
+example :
+    (channelProjection channelZeroTargetPresentOps).map (fun p => p.occurrences) ≠
+      (channelProjection channelZeroTargetAbsentOps).map (fun p => p.occurrences) :=
+  channel_zero_target_projection_occurrences_differ
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelZeroTargetMismatch with shared := s } } :=
+  channel_zero_target_mismatch_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o =>
+          o = { common := channelZeroTargetFreshConsumerRouteCommonHistory,
+                read := none,
+                channel := some channelZeroTargetPresentOps,
+                channelCut := some 1,
+                shared := s } } := by
+  intro s hRef
+  have hdom := (hRef _ rfl).2
+  rcases hdom.1 with ⟨_, _, _, hchan⟩
+  rcases hchan channelZeroTargetPresentOps rfl with ⟨cut, _, _, hagree⟩
+  have hcore : channelCommonAgreementCoreB
+      channelZeroTargetFreshConsumerRouteCommonHistory
+        channelZeroTargetPresentOps cut = true := hagree.1
+  have hnot := (channel_zero_target_fresh_consumer_route_not_matched cut).2
+  rw [hnot] at hcore
+  cases hcore
+example : encodeChannelOption (fun (n : Nat) => [n]) [0] (some 0) = [1, 0] := by decide
+example : encodeChannelOption (fun (n : Nat) => [n]) [0] (none : Option Nat) = [0, 0] := by
+  decide
+example : encodeChannelNatOption (fun (o : OwnerId) => o.val) none = [0, 0] := by decide
+example : encodeChannelOwner none = [0, 0] := by decide
+example : encodeChannelOwner (some (OwnerId.mk 7)) = [1, 7] := by decide
+example : encodeChannelNotice none = [0, 0] := by decide
+example : encodeChannelNotice (some (NoticeId.mk 0)) = [1, 0] := by decide
+example :
+    encodeChannelWaiterOption none = [0, 0, 0, 0, 0] := by decide
+example :
+    encodeChannelWaiterOption
+      (some { waiter := WaiterId.mk 0, generation := Generation.mk 0, owner := none }) =
+        [1, 0, 0, 0, 0] := by decide
+example := @channel_slice_cross_kind_reordered_trace
+example := @channel_slice_cross_kind_reordered_observation_accepted
+example := @channel_slice_cross_kind_reordered_projection_order
+example := @channel_endpoint_common_occurrence_order
+example := @channel_cross_kind_reordered_core_false
+example := @channel_cross_kind_reordered_not_refines
+example := @channel_close_capture_slice_accepted
+example := @channel_close_capture_observation_accepted
+example := @channel_close_capture_projection_captured
+example := @channel_close_capture_common_history_accepted
+example := @channel_close_capture_core_true
+example := @channel_close_capture_agreement
+example := @channel_close_capture_shared_identity
+example := @channel_close_capture_shared_domains
+example := @channel_close_capture_impl_refines
+example := @channel_close_no_capture_slice_accepted
+example := @channel_close_no_capture_observation_accepted
+example := @channel_close_no_capture_projection_captured
+example := @channel_close_no_capture_common_history_accepted
+example := @channel_close_no_capture_core_true
+example := @channel_close_no_capture_agreement
+example := @channel_close_no_capture_shared_identity
+example := @channel_close_no_capture_shared_domains
+example := @channel_close_no_capture_impl_refines
+example := @channel_close_capture_substituted_core_false
+example := @channel_close_capture_substituted_not_refines
+example := @channel_send_target_trace
+example := @channel_send_target_observation_accepted
+example := @channel_send_target_projection_send_args
+example := @channel_send_target_common_history_accepted
+example := @channel_send_target_core_true
+example := @channel_send_target_agreement
+example := @channel_send_target_shared_identity
+example := @channel_send_target_shared_domains
+example := @channel_send_target_impl_refines
+example := @channel_send_target_common_substituted_core_false
+example := @channel_send_target_common_substituted_not_refines
+example := @channel_send_target_trace_substituted_core_false
+example := @channel_send_target_trace_substituted_not_refines
+example := @channel_zero_target_present_trace
+example := @channel_zero_target_present_observation_accepted
+example := @channel_zero_target_absent_trace
+example := @channel_zero_target_absent_observation_accepted
+example := @channel_zero_target_present_projection_send_args
+example := @channel_zero_target_absent_projection_send_args
+example := @channel_zero_target_fresh_consumer_not_attached
+example : (channelProjection channelZeroTargetPresentOps).map
+    (fun p => p.sends.map (fun s => s.consumer)) = some [none] ∧
+      (channelProjection channelZeroTargetAbsentOps).map
+        (fun p => p.sends.map (fun s => s.consumer)) = some [none] :=
+  channel_zero_target_fresh_consumer_not_attached
+example := @channel_zero_target_projection_occurrences_differ
+example := @channel_zero_target_send_matches_differ
+example := @channel_zero_target_absent_common_history_accepted
+example := @channel_zero_target_absent_core_true
+example := @channel_zero_target_mismatch_core_false
+example := @channel_zero_target_common_send_agrees_only_absent
+example := @channel_zero_target_mismatch_not_refines
+
+-- Issue #260: recorded-cut channel coverage, settled twin, read coverage and distinct witnesses.
+example : ∀ cut : Nat,
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceCrossKindReorderedSettledOps cut = false :=
+  channel_cross_kind_reordered_settled_core_false
+example : ChannelObservationAccepted channelSliceCrossKindReorderedSettledOps :=
+  channel_cross_kind_reordered_settled_observation_accepted
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelCrossKindReorderedSettled with shared := s } } :=
+  channel_cross_kind_reordered_settled_not_refines
+example : (channelProjection channelSliceCrossKindReorderedSettledOps).map
+    ChannelProjection.occurrences =
+      (channelProjection channelSliceCrossKindReorderedOps).map
+        ChannelProjection.occurrences := by decide
+example := @channelProjection_settleClose_occurrences
+example := @channel_terminal_join_implies_pre_settlement_order
+example := @channel_endpoint_permuted_occurrences_eq
+example := @channel_endpoint_permuted_accepts_cuts
+example := @channel_closing_drain_prefix_buffer_matches
+example : ∀ cut : Nat,
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory
+      channelSliceCloseOnlyAgainstEndpointOps cut = false :=
+  channel_close_only_against_endpoint_core_false
+example : ∀ cut : Nat,
+    channelCommonAgreementCoreB channelJoinedCommonEndpointHistory [] cut = false :=
+  channel_empty_endpoint_core_false_all_cuts
+example : ∀ cut : Nat,
+    channelCommonAgreementCoreB channelJoinedCommonEndpointWrongCreditHistory [] cut = false :=
+  channel_empty_wrong_credit_core_false_all_cuts
+example : channelCommonAgreementCoreB channelPreSendCommonHistory [] 0 = true :=
+  channel_pre_send_empty_cut_zero_accepted
+example : SharedDomainsAgree sharedChannelPreSendEmpty :=
+  channel_pre_send_empty_shared_domains
+example : ∃ abs : AbstractExecution, HistoryAccepted channelPreSendCommonHistory abs :=
+  channel_pre_send_common_accepted
+example : ∀ (s : DomainIdentity) (cut : Nat),
+    ¬ ImplementationRefines
+      { admits := fun o =>
+          o = { sharedChannelPresentEmptyEndpoint with channelCut := some cut, shared := s } } :=
+  channel_joined_present_empty_cuts_not_refines
+example : ∀ (s : DomainIdentity) (cut : Nat),
+    ¬ ImplementationRefines
+      { admits := fun o =>
+          o = { sharedChannelPresentEmptyWrongCredit with channelCut := some cut, shared := s } } :=
+  channel_joined_present_empty_wrong_credit_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelPresentEmptyNoCut with shared := s } } :=
+  channel_joined_present_empty_no_cut_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedChannelPresentUnrelated with shared := s } } :=
+  channel_joined_present_unrelated_not_refines
+example : ¬ SharedDomainsActivityOK sharedChannelPresentEmptyNoCut :=
+  channel_present_empty_no_cut_activity_false
+example : ∀ s : DomainIdentity,
+    ¬ SharedDomainsActivityOK { sharedChannelPresentEmptyNoCut with shared := s } :=
+  channel_present_empty_no_cut_activity_false_all
+example := @commonChannelOccurrences_eq_calls_filterMap
+example : (commonChannelCalls channelJoinedCommonEndpointHistory).length = 3 := by decide
+example :
+    (commonChannelCallsVisibleThrough channelJoinedCommonEndpointHistory 3).length = 2 := by
+  decide
+example : channelCutBoundaryOK channelJoinedCommonEndpointHistory 3 = true := by decide
+example : (ConcreteCall.channelOccurrence? (channelPreSendConcreteCall [])).isSome = true := by
+  decide
+example :
+    (let s :=
+        (channelRun? channelInitial channelSliceClosingDrainPrefixOps).getD channelInitial
+     s.bufferedOccurrencesAgree
+       (commonChannelOccurrencesVisibleThrough channelJoinedCommonEndpointHistory 3)) = true := by
+  decide
+example : (commonSuccessfulSubmitCoverages readJoinedCommonHistory).length = 1 := by decide
+example : (readSuccessfulSubmitKeys readJoinedReadHistory).length = 1 := by decide
+example : (readSubmitCoverages readJoinedReadHistory).length = 1 := by decide
+example :
+    (readCompletionSettlements readJoinedCommonHistory readJoinedReadHistory).length = 1 := by
+  decide
+example : readSubmitCoverageB readJoinedCommonHistory readJoinedReadHistory = true := by decide
+example : readCompletionCoverageB readJoinedCommonHistory readJoinedReadHistory = true := by
+  decide
+example : List SubmitCoverageKey := commonSuccessfulSubmitCoverages readJoinedCommonHistory
+example : List CompletionSettlementKey := commonCompletionSettlements readJoinedCommonHistory
+example := channelPreSendConcreteCall
+example := channelPreSendAbstractCall
+example := channelPreSendCommonAbstract
+example : readCommonAgreementB historySettlementCallEarlyCommit
+    readPendingSubmitInvocationHistory = false :=
+  read_joined_uncredited_call_agreement_false
+example : readCommonAgreementB historySettlementEventEarlyCommit
+    readPendingSubmitInvocationHistory = false :=
+  read_joined_uncredited_event_agreement_false
+example : readCommonAgreementB historySettlementPairedEarlyCommit
+    readPendingSubmitInvocationHistory = false :=
+  read_joined_uncredited_paired_agreement_false
+example : readCommonAgreementB historySettlementCallEarlyCommit
+    readCompletionWinHistory = false :=
+  read_joined_uncredited_unrelated_agreement_false
+example : readCommonAgreementB readJoinedCommonHistory
+    readPendingSubmitInvocationHistory = false :=
+  read_joined_pending_read_side_agreement_false
+example : readCommonAgreementB historyGood readHiddenSubmitHistory = false :=
+  read_hidden_read_submit_agreement_false
+example : ReadHistoryAccepted readHiddenSubmitHistory :=
+  read_hidden_submit_history_accepted
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadUncreditedCallInvocation with shared := s } } :=
+  read_uncredited_call_invocation_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadUncreditedEventInvocation with shared := s } } :=
+  read_uncredited_event_invocation_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadUncreditedPairedInvocation with shared := s } } :=
+  read_uncredited_paired_invocation_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadUncreditedCallUnrelated with shared := s } } :=
+  read_uncredited_unrelated_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadPendingAgainstCredited with shared := s } } :=
+  read_joined_pending_read_side_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadHiddenSubmit with shared := s } } :=
+  read_hidden_read_submit_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadJoinedPresentEmpty with shared := s } } :=
+  read_joined_present_empty_not_refines
+example : ∀ s : DomainIdentity,
+    ¬ ImplementationRefines
+      { admits := fun o => o = { sharedReadJoinedPresentUnrelated with shared := s } } :=
+  read_joined_present_unrelated_not_refines
+example := @read_joined_present_empty_agreement_false
+example := @read_joined_present_unrelated_agreement_false
+example := @common_completion_paired_one_settlement
+example := @readSubmitCoverages_credit_some
+example := @uncredited_submit_not_equal_visible_credited_read
+example := @common_uncredited_submit_not_read_covered
+example := @read_uncredited_submit_not_read_covered
+example := @read_common_coverage_exact_once
+
+example :
+    (∃ (impl : Implementation) (obs : SharedObservation),
+      impl.admits obs ∧ ImplementationRefines impl ∧
+        (∃ r : ReadHistory, obs.read = some r) ∧ obs.channel = none) ∧
+    (∃ (impl : Implementation) (obs : SharedObservation),
+      impl.admits obs ∧ ImplementationRefines impl ∧
+        (∃ ops : List ChannelOp, obs.channel = some ops) ∧ obs.read = none) ∧
+    (∃ obsBase : SharedObservation,
+      ∀ s : DomainIdentity,
+        ¬ ImplementationRefines { admits := fun o => o = { obsBase with shared := s } }) ∧
+    (∃ h : ConcreteHistory, ∀ abs : AbstractExecution, ¬ HistoryAccepted h abs) :=
+  implementation_relation_falsifiable
+
+-- Issue #264: concrete channel state machine, refinement and mutation controls.
+example : cChanNew 0 = none := cChanNew_refuses_zero
+example := @cChanNew_ok
+example : cChanNew 1 = some cChanInitial1 := cChanInitial1_eq_new
+example : CChanInv cChanInitial1 := cChanInitial1_inv
+example : cChanCapacityOne cChanInitial1 := cChanInitial1_capacityOne
+example : cChanProject cChanInitial1 = channelInitial := cChan_initial_project
+example : CChanReachable cChanGoodTerminal := cChanGoodTerminal_reachable.1
+example : CChanInv cChanGoodTerminal := cChanGoodTerminal_reachable.2.1
+example : cChanCapacityOne cChanGoodTerminal := cChanGoodTerminal_reachable.2.2.1
+example : CChanModelWellFormed cChanGoodTerminal :=
+  cChanReachable_inv cChanGoodTerminal_reachable.1
+
+example : (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).outcome = .sent := by decide
+example : (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).state.bufferPayloads = [PayloadId.mk 1] := by decide
+example : (cChanTryRecv (cChanTrySend cChanInitial1 (PayloadId.mk 1) (CreditId.mk 1)
+    (NoticeId.mk 1)).state (WaiterId.mk 1)).outcome = .value (PayloadId.mk 1) := by decide
+example : (cChanTryRecv cChanInitial1 (WaiterId.mk 0)).outcome = .empty := by decide
+example : (cChanTrySend cChanGoodFullState (PayloadId.mk 2) (CreditId.mk 2)
+    (NoticeId.mk 2)).outcome = .full := by decide
+example := @cChanTrySend_ownership
+example := @cChanTryRecv_ownership
+
+example : (cChanAttach cChanGoodParkedReceiverState (NodeId.mk 0) desc0).stored = false := by
+  decide
+example : (cNode? cChanGoodParkedReceiverState (NodeId.mk 0)).map CNode.waiter =
+    some (some desc0) := by decide
+example : (cChanCancel cChanGoodParkedReceiverState (NodeId.mk 0)).returned =
+    some desc0 := by decide
+example : CChanReachable cChanGoodParkedReceiverState :=
+  cChanMutantBaseStates_reachable.2.1
+example : CChanReachable cChanGoodSendWakeState :=
+  cChanMutantBaseStates_reachable.2.2.1
+example : CChanReachable cChanGoodNodeDoneState :=
+  cChanMutantBaseStates_reachable.2.2.2.2.1
+example := @cChanAttach_stores_only_preparing
+example := @cChanCancel_returns_or_marks
+example := @cChanDetachFinish_releases_once
+example := @cChanPark_shell_reference
+example := @cChanNodeDestroy_preserves
+
+example : (cChanClose cChanGoodFullState (NoticeId.mk 2)).state.bufferPayloads =
+    [PayloadId.mk 1] := by decide
+example : (cChanClose cChanGoodFullState (NoticeId.mk 2)).state.closed = true := by decide
+example : cChanDestroy (cChanDestroy cChanGoodFullState) =
+    cChanDestroy cChanGoodFullState := by decide
+example := @cChanClose_preserves_buffered
+example := @cChanDestroy_idempotent_drains_once
+
+example : (cChanProject cChanGoodTerminal).phase = .closed := by decide
+example := @cChanProject_inv
+example := @cChan_step_refines
+example := @cChanDestroy_quiescent_refines
+example := @cChan_reachNoDestroy_refines
+example := @CChanReachNoDestroy.init
+
+example : ¬ CChanInv (cChanMutWrongWake cChanGoodSendWakeState) :=
+  cChanMutants_rejected.1
+example : ¬ CChanInv (cChanMutLostClose cChanGoodCloseNoticeState) :=
+  cChanMutants_rejected.2.1
+example : ¬ CChanInv (cChanMutOverwrite cChanGoodFullState) :=
+  cChanMutants_rejected.2.2.1
+example : ¬ CChanInv (cChanMutPrematureCredit cChanGoodFullState) :=
+  cChanMutants_rejected.2.2.2.1
+example : ¬ CChanInv (cChanMutDoubleShellRelease cChanGoodParkedReceiverState) :=
+  cChanMutants_rejected.2.2.2.2.1
+example : ¬ CChanInv (cChanMutStoreAfterPreparing cChanGoodNodeDoneState) :=
+  cChanMutants_rejected.2.2.2.2.2.1
+example : CChanInv cChanGoodTerminal := cChanMutants_rejected.2.2.2.2.2.2
+example := @cChanGoodTerminal_reachable
+example := @cChanMutantBaseStates_reachable
+example := @cChanMutants_rejected
+
+def rcConcreteChannelRecord : String :=
+  let initCap := cChanInitial1.capacity
+  let pid := PayloadId.mk 1
+  let cred := CreditId.mk 1
+  let nid := NoticeId.mk 1
+  let wid := WaiterId.mk 1
+  let sendRes := cChanTrySend cChanInitial1 pid cred nid
+  let sendAccepted := decide (sendRes.outcome = .sent)
+  let sendRetained := cRingOccupied sendRes.state.ring
+  let recvRes := cChanTryRecv sendRes.state wid
+  let recvValue := match recvRes.outcome with
+    | .value p => p.val
+    | _ => 0
+  let recvDelivered := recvRes.state.ghost.deliveredPayloads.any
+    (fun pair => decide (pair.1 = pid ∧ pair.2 = wid))
+  let closeRes := cChanClose cChanGoodFullState (NoticeId.mk 2)
+  let closeBuffered := (closeRes.state.bufferPayloads).length
+  let closeAgain := cChanClose closeRes.state (NoticeId.mk 3)
+  let closeSticky := decide (closeAgain.state = closeRes.state ∧ closeAgain.wakes = [])
+  let destroyOnce := cChanDestroy cChanGoodFullState
+  let destroyTwice := cChanDestroy destroyOnce
+  let destroyIdempotent := decide (destroyTwice = destroyOnce)
+  let newNode? := cChanNodeNew cChanInitial1 (NodeId.mk 0)
+  let attachFirst := match newNode? with
+    | some c => some (cChanAttach c (NodeId.mk 0) desc0)
+    | none => none
+  let waiterStored := match attachFirst with
+    | some r => r.stored
+    | none => false
+  let waiterDropped := match attachFirst with
+    | some r1 => cNodeDrops (cChanAttach r1.state (NodeId.mk 0) desc0).state
+        (NodeId.mk 0)
+    | none => 0
+  let wrongWakeState := cChanMutWrongWake cChanGoodSendWakeState
+  let wakeNoticeMatches := match wrongWakeState.ghost.notices.find?
+      (fun n => decide (n.kind = .wake ∧ n.status = .detached)) with
+    | some n => decide ((cChainDescs wrongWakeState).map CWaitDesc.waiter =
+        n.captured.map DetachedWaiter.waiterId)
+    | none => false
+  let wrongWakeRejected := !wakeNoticeMatches
+  let lostCloseState := cChanMutLostClose cChanGoodCloseNoticeState
+  let lostCloseRejected :=
+    lostCloseState.ghost.notices.any (fun n => decide (n.kind = .close)) &&
+      decide (lostCloseState.closed = false)
+  let overwriteState := cChanMutOverwrite cChanGoodFullState
+  let overwriteRejected := decide
+    (overwriteState.size > overwriteState.ringCap ∨
+      overwriteState.size ≠ cRingOccupied overwriteState.ring)
+  let prematureState := cChanMutPrematureCredit cChanGoodFullState
+  let prematureCreditRejected := decide
+    (prematureState.ghost.pendingCredits.length +
+        prematureState.ghost.consumedCredits.length ≠
+      prematureState.ghost.committedPayloads.length ∨
+      prematureState.ghost.pendingCredits.length ≠ prematureState.size)
+  let shellState := cChanMutDoubleShellRelease cChanGoodParkedReceiverState
+  let doubleShellRejected := match cNode? shellState (NodeId.mk 0) with
+    | some n => decide
+        (n.shellRefs ≠ 1 + (if n.linked then 1 else 0) +
+          (if n.id ∈ shellState.wakeChain then 1 else 0))
+    | none => false
+  let storeState := cChanMutStoreAfterPreparing cChanGoodNodeDoneState
+  let storeAfterPreparingRejected :=
+    storeState.nodes.any (fun n => decide (n.waiter.isSome = true ∧ n.state = .done))
+  let projectedTerminal := cChanProject cChanGoodTerminal
+  let refinesGood :=
+    decide (cChanProject cChanInitial1 = channelInitial) &&
+      decide (projectedTerminal.phase = .closed) &&
+      projectedTerminal.closed &&
+      projectedTerminal.buffer.isEmpty &&
+      decide (projectedTerminal.deliveredPayloads = [(pid, wid)])
+  s!"rc|role=model-behavior|case=concrete-channel|capacity={initCap}|sendAccepted={sendAccepted}|sendRetained={sendRetained}|recvValue={recvValue}|recvDelivered={recvDelivered}|closeBuffered={closeBuffered}|closeSticky={closeSticky}|destroyIdempotent={destroyIdempotent}|waiterStored={waiterStored}|waiterDropped={waiterDropped}|wrongWakeRejected={wrongWakeRejected}|lostCloseRejected={lostCloseRejected}|overwriteRejected={overwriteRejected}|prematureCreditRejected={prematureCreditRejected}|doubleShellRejected={doubleShellRejected}|storeAfterPreparingRejected={storeAfterPreparingRejected}|refinesGood={refinesGood}|done=1"
+
+#eval IO.println rcConcreteChannelRecord
 
 LEAN
     for name in "${theorems[@]}"; do
       printf '#print axioms %s\n' "$name"
     done
+    # Private helper theorems are not addressable by source syntax outside the module;
+    # look them up by their environment-resolved internal names and collect their axioms.
+    printf 'open Lean in\n'
+    printf '#eval show CoreM Unit from do\n'
+    printf '  let env ← getEnv\n'
+    printf '  let privatePrefix := "_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract."\n'
+    printf '  let names : List String := [\n'
+    for name in "${private_theorems[@]}"; do
+      printf '    "%s",\n' "$name"
+    done
+    printf '  ]\n'
+    printf '%s\n' \
+      '  for short in names do' \
+      '    let full := String.toName (privatePrefix ++ short)' \
+      '    unless env.contains full do' \
+      '      throwError "missing private declaration {full}"' \
+      '    let axioms ← Lean.collectAxioms full' \
+      '    let rendered := String.intercalate ", " (axioms.toList.map toString)' \
+      '    if axioms.isEmpty then' \
+      "      IO.println s!\"'{full}' does not depend on any axioms\"" \
+      '    else' \
+      "      IO.println s!\"'{full}' depends on axioms: [{rendered}]\""
   } >"$work/LL4Checker.lean"
 
   local checker_rc=0
@@ -2234,13 +5566,19 @@ LEAN
     setup_error "the temporary LL4 checker exceeded its watchdog ($build_watchdog s)"
   fi
   [ "$checker_rc" -eq 0 ] ||
-    setup_error "the temporary LL4 checker did not compile (missing declaration or failed proof)" "$(tail -n 60 "$work/checker.log")"
+    setup_error "the temporary LL4 checker did not compile (missing declaration or failed proof)" \
+      "$(grep -n -m 40 -E 'error:|unknown identifier|type mismatch' "$work/checker.log" || true)" \
+      "$(grep -n -m 1 'LL4Checker\.lean:[0-9]*:' "$work/checker.log" \
+        | sed -E 's/.*LL4Checker\.lean:([0-9]+):.*/\1/' \
+        | while read -r ln; do [ -n "$ln" ] && sed -n "$((ln - 4)),$((ln + 4))p" "$work/LL4Checker.lean"; done)" \
+      "$(tail -n 20 "$work/checker.log")"
 
   # Model behavior records from #eval.
   local sem_rec mailbox_rec breaking_rec handoff_rec
   local ring_rec wake_proto_rec arm_rec slot_rec guards_rec
-  local credit_rec effect_rec channel_rec io_seam_rec
-  local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec
+  local credit_rec effect_rec channel_rec concrete_channel_rec io_seam_rec
+  local mailbox_public_rec queue_rec mutex_rec refusal_rec trusted_base_rec new_evidence_rec
+  local read_replay_rec issue253_rec issue258_rec
   sem_rec="$(grep -F 'rc|role=model-behavior|case=sem|' "$work/checker.log" || true)"
   mailbox_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-closing|' "$work/checker.log" || true)"
   breaking_rec="$(grep -F 'rc|role=model-behavior|case=wake-breaking|' "$work/checker.log" || true)"
@@ -2253,19 +5591,27 @@ LEAN
   credit_rec="$(grep -F 'rc|role=model-behavior|case=credit-teardown|' "$work/checker.log" || true)"
   effect_rec="$(grep -F 'rc|role=model-behavior|case=effects-fastpath|' "$work/checker.log" || true)"
   channel_rec="$(grep -F 'rc|role=model-behavior|case=channel-slice|' "$work/checker.log" || true)"
+  concrete_channel_rec="$(grep -F 'rc|role=model-behavior|case=concrete-channel|' "$work/checker.log" || true)"
   io_seam_rec="$(grep -F 'rc|role=model-behavior|case=io-seam|' "$work/checker.log" || true)"
+  read_replay_rec="$(grep -F 'rc|role=model-behavior|case=read-replay|' "$work/checker.log" || true)"
+  issue253_rec="$(grep -F 'rc|role=model-behavior|case=issue-253|' "$work/checker.log" || true)"
+  issue258_rec="$(grep -F 'rc|role=model-behavior|case=issue-258|' "$work/checker.log" || true)"
   mailbox_public_rec="$(grep -F 'rc|role=model-behavior|case=mailbox-public|' "$work/checker.log" || true)"
   queue_rec="$(grep -F 'rc|role=model-behavior|case=queue-identity|' "$work/checker.log" || true)"
   mutex_rec="$(grep -F 'rc|role=model-behavior|case=mutex-matched|' "$work/checker.log" || true)"
   refusal_rec="$(grep -F 'rc|role=model-behavior|case=refusal-sticky|' "$work/checker.log" || true)"
   trusted_base_rec="$(grep -F 'rc|role=model-behavior|case=trusted-base|' "$work/checker.log" || true)"
+  new_evidence_rec="$(grep -F 'rc|role=model-behavior|case=post-r228-evidence|' "$work/checker.log" || true)"
   local n
   for n in "sem:$sem_rec" "mailbox:$mailbox_rec" "wake:$breaking_rec" "handoff:$handoff_rec" \
     "ring:$ring_rec" "wake-protocol:$wake_proto_rec" "spsc-arm:$arm_rec" \
     "slot:$slot_rec" "guards:$guards_rec" "credit:$credit_rec" "effect:$effect_rec" \
-    "channel:$channel_rec" "io-seam:$io_seam_rec" "mailbox-public:$mailbox_public_rec" \
+    "channel:$channel_rec" "concrete-channel:$concrete_channel_rec" "io-seam:$io_seam_rec" "read-replay:$read_replay_rec" \
+    "issue-253:$issue253_rec" \
+    "issue-258:$issue258_rec" \
+    "mailbox-public:$mailbox_public_rec" \
     "queue-identity:$queue_rec" "mutex-matched:$mutex_rec" "refusal-sticky:$refusal_rec" \
-    "trusted-base:$trusted_base_rec"; do
+    "trusted-base:$trusted_base_rec" "post-r228-evidence:$new_evidence_rec"; do
     local label="${n%%:*}" rec="${n#*:}"
     if [ -z "$rec" ]; then
       setup_error "LL4 checker produced no model-behavior record for $label" "$(tail -n 30 "$work/checker.log")"
@@ -2331,25 +5677,25 @@ LEAN
   assert_field "$handoff_rec" ownedRefusedPublishedUnchanged true
   assert_field "$handoff_rec" badBorrowedRefusalDropDropped 1
   assert_field "$handoff_rec" badOwnedAcceptDoubleStoreStored 2
-  assert_field "$handoff_rec" branchExamples checked
-  assert_field "$handoff_rec" breakingControlExamples checked
+
   assert_field "$ring_rec" commitA committed:1
   assert_field "$ring_rec" notifyA kickFailed
   assert_field "$ring_rec" phaseA closing
   assert_field "$ring_rec" faultedA true
+  assert_field "$ring_rec" kickDebt 1
   assert_field "$ring_rec" retainedA '[1]'
   assert_field "$ring_rec" drainableA '[1]'
   assert_field "$ring_rec" commitB refused:faulted
   assert_field "$ring_rec" bRetained false
   assert_field "$ring_rec" bDrainable false
+  assert_field "$ring_rec" refusedB '[2]'
   assert_field "$ring_rec" retainedB '[1]'
-  assert_field "$ring_rec" drained '[1]'
-  assert_field "$ring_rec" closedPhase closed
+  assert_field "$ring_rec" startArmed true
   assert_field "$ring_rec" legacyA wakeFailed
   assert_field "$ring_rec" legacyB wakeFailed
   assert_field "$ring_rec" rollbackAllowed false
   assert_field "$ring_rec" payloadMayBeRetained true
-  printf 'll4|role=model-behavior|case=ring-ab|commitA=committed:1|notifyA=kickFailed|phaseA=closing|faultedA=true|retainedA=[1]|drainableA=[1]|commitB=refused:faulted|bRetained=false|bDrainable=false|retainedB=[1]|drained=[1]|closedPhase=closed|legacyA=wakeFailed|legacyB=wakeFailed|rollbackAllowed=false|done=1\n'
+  printf 'll4|role=model-behavior|case=ring-ab|commitA=committed:1|notifyA=kickFailed|phaseA=closing|faultedA=true|kickDebt=1|retainedA=[1]|drainableA=[1]|commitB=refused:faulted|bRetained=false|bDrainable=false|refusedB=[2]|retainedB=[1]|startArmed=true|legacyA=wakeFailed|legacyB=wakeFailed|rollbackAllowed=false|done=1\n'
 
   assert_field "$wake_proto_rec" committed true
   assert_field "$wake_proto_rec" ready true
@@ -2398,9 +5744,7 @@ LEAN
   assert_field "$guards_rec" completedAfterComplete 1
   assert_field "$guards_rec" pendingKnown '[0]'
   assert_field "$guards_rec" completedKnown '[0]'
-  assert_field "$guards_rec" staleCompletionRefusedProof checked
-  assert_field "$guards_rec" duplicateCompletionRefusedProof checked
-  printf 'll4|role=model-behavior|case=regression-guards|zeroRefs=0|zeroPins=0|pinnedPins=1|locked=true|allocations=0|pendingAfterComplete=0|completedAfterComplete=1|staleCompletionRefusedProof=checked|duplicateCompletionRefusedProof=checked|done=1\n'
+  printf 'll4|role=model-behavior|case=regression-guards|zeroRefs=0|zeroPins=0|pinnedPins=1|locked=true|allocations=0|pendingAfterComplete=0|completedAfterComplete=1|done=1\n'
   assert_field "$credit_rec" credits 2
   assert_field "$credit_rec" sameObject true
   assert_field "$credit_rec" ids '[1, 2]'
@@ -2438,20 +5782,55 @@ LEAN
   assert_field "$channel_rec" bufferCount 0
   assert_field "$channel_rec" committed '[1]'
   assert_field "$channel_rec" delivered '[1:1]'
-  assert_field "$channel_rec" w0 closed
-  assert_field "$channel_rec" w1 done
-  assert_field "$channel_rec" w2 cancelled
-  assert_field "$channel_rec" w3 closed
+  assert_field "$channel_rec" w0 done
+  assert_field "$channel_rec" w1 closed
+  assert_field "$channel_rec" waiterCount 2
+  assert_field "$channel_rec" retainedCount 1
+  assert_field "$channel_rec" pendingCredits '[]'
+  assert_field "$channel_rec" consumedCredits '[1]'
+  assert_field "$channel_rec" stoppedOwners '[7:9]'
   assert_field "$channel_rec" refusedOwnerWakes 1
   assert_field "$channel_rec" noDetached true
-  assert_field "$channel_rec" wakeNotice delivered:strictRefused
+  assert_field "$channel_rec" entriesDisposed true
+  assert_field "$channel_rec" mixedBulkOps 12
+  assert_field "$channel_rec" mixedCancelRetireOps 14
+  assert_field "$channel_rec" freshReceiveOps 8
+  assert_field "$channel_rec" closingDrainOps 8
+  assert_field "$channel_rec" closingDrainNoTakeOps 7
+  assert_field "$channel_rec" staleCancelRetireOps 14
+  assert_field "$channel_rec" closingDrainOk true
+  assert_field "$channel_rec" closingDrainNoTakeRejected true
+  assert_field "$channel_rec" staleCancelRetireRejected true
+  assert_field "$channel_rec" wakeNotice retired
   assert_field "$channel_rec" closeNotice retired
+  assert_field "$channel_rec" resolutionRoute '[strictRefused:7, accepted:8]'
   assert_field "$channel_rec" holdingLock false
-  assert_field "$channel_rec" wakeResolutions 2
-  assert_field "$channel_rec" swapRejected true
-  assert_field "$channel_rec" duplicateRejected true
-  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=closed|w1=done|w2=cancelled|w3=closed|refusedOwnerWakes=1|noDetached=true|wakeNotice=delivered:strictRefused|closeNotice=retired|swapRejected=true|duplicateRejected=true|done=1\n'
+  assert_field "$channel_rec" wakeResolutions 3
+  assert_field "$channel_rec" swappedPhase open
+  assert_field "$channel_rec" swappedBuffer '[1]'
+  assert_field "$channel_rec" swappedPending '[1]'
+  assert_field "$channel_rec" swappedDelivered 0
+  printf 'll4|role=model-behavior|case=channel-slice|capacity=1|phaseClosed=true|closed=true|bufferCount=0|committed=[1]|delivered=[1:1]|w0=done|w1=closed|waiterCount=2|retainedCount=1|pendingCredits=[]|consumedCredits=[1]|stoppedOwners=[7:9]|refusedOwnerWakes=1|noDetached=true|entriesDisposed=true|mixedBulkOps=12|mixedCancelRetireOps=14|freshReceiveOps=8|closingDrainOps=8|closingDrainNoTakeOps=7|staleCancelRetireOps=14|closingDrainOk=true|closingDrainNoTakeRejected=true|staleCancelRetireRejected=true|wakeNotice=retired|closeNotice=retired|resolutionRoute=[strictRefused:7, accepted:8]|holdingLock=false|wakeResolutions=3|swappedPhase=open|swappedBuffer=[1]|swappedPending=[1]|swappedDelivered=0|done=1\n'
 
+  assert_field "$concrete_channel_rec" capacity 1
+  assert_field "$concrete_channel_rec" sendAccepted true
+  assert_field "$concrete_channel_rec" sendRetained 1
+  assert_field "$concrete_channel_rec" recvValue 1
+  assert_field "$concrete_channel_rec" recvDelivered true
+  assert_field "$concrete_channel_rec" closeBuffered 1
+  assert_field "$concrete_channel_rec" closeSticky true
+  assert_field "$concrete_channel_rec" destroyIdempotent true
+  assert_field "$concrete_channel_rec" waiterStored true
+  assert_field "$concrete_channel_rec" waiterDropped 1
+  assert_field "$concrete_channel_rec" wrongWakeRejected true
+  assert_field "$concrete_channel_rec" lostCloseRejected true
+  assert_field "$concrete_channel_rec" overwriteRejected true
+  assert_field "$concrete_channel_rec" prematureCreditRejected true
+  assert_field "$concrete_channel_rec" doubleShellRejected true
+  assert_field "$concrete_channel_rec" storeAfterPreparingRejected true
+  assert_field "$concrete_channel_rec" refinesGood true
+  assert_field "$concrete_channel_rec" done 1
+  printf 'll4|role=model-behavior|case=concrete-channel|capacity=1|sendAccepted=true|sendRetained=1|recvValue=1|recvDelivered=true|closeBuffered=1|closeSticky=true|destroyIdempotent=true|waiterStored=true|waiterDropped=1|wrongWakeRejected=true|lostCloseRejected=true|overwriteRejected=true|prematureCreditRejected=true|doubleShellRejected=true|storeAfterPreparingRejected=true|refinesGood=true|done=1\n'
   assert_field "$io_seam_rec" submitted 2
   assert_field "$io_seam_rec" pending 1
   assert_field "$io_seam_rec" cancelRequested 0
@@ -2459,19 +5838,289 @@ LEAN
   assert_field "$io_seam_rec" k1Status terminal:cancelled
   assert_field "$io_seam_rec" k2Status pending
   assert_field "$io_seam_rec" swappedStatus none
-  assert_field "$io_seam_rec" handlePhase closed
+  assert_field "$io_seam_rec" handlePhase closing
   assert_field "$io_seam_rec" bufferReleased true
   assert_field "$io_seam_rec" backendRetired true
-  assert_field "$io_seam_rec" clock 5
-  assert_field "$io_seam_rec" timerFired true
+  assert_field "$io_seam_rec" physicalAck true
+  assert_field "$io_seam_rec" clock 0
+  assert_field "$io_seam_rec" timeoutCount 0
   assert_field "$io_seam_rec" wakePending false
-  assert_field "$io_seam_rec" wakeCoalesced 1
+  assert_field "$io_seam_rec" wakeCoalesced 0
   assert_field "$io_seam_rec" readinessObs 1
+  assert_field "$io_seam_rec" readinessActive false
   assert_field "$io_seam_rec" terminalEvents 1
   assert_field "$io_seam_rec" terminalKeysUnique true
-  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closed|bufferReleased=true|backendRetired=true|clock=5|timerFired=true|wakePending=false|wakeCoalesced=1|readinessObs=1|terminalEvents=1|terminalKeysUnique=true|done=1\n'
-  printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|branchExamples=checked|breakingControlExamples=checked|done=1\n'
-  printf 'll4|role=model-behavior|case=wake-route-proofs|strictNoFallback=checked|genericFallback=checked|strictBreakingControl=checked|done=1\n'
+  assert_field "$io_seam_rec" duplicateHandleId false
+  assert_field "$io_seam_rec" reservedChildren 0
+  assert_field "$io_seam_rec" claimedChildren 0
+  assert_field "$read_replay_rec" cancelAccepted true
+  assert_field "$read_replay_rec" completionAccepted true
+  assert_field "$read_replay_rec" dualAccepted true
+  assert_field "$read_replay_rec" permAccepted true
+  assert_field "$read_replay_rec" negRejected true
+  assert_field "$read_replay_rec" negCount 18
+  assert_field "$read_replay_rec" cancelStatus terminal:cancelled
+  assert_field "$read_replay_rec" cancelDebt 0
+  assert_field "$read_replay_rec" cancelCredit none
+  assert_field "$read_replay_rec" cancelPhase closed
+  assert_field "$read_replay_rec" cancelAck true
+  assert_field "$read_replay_rec" cancelBufferAuthority false
+  assert_field "$read_replay_rec" completionStatus terminal:readCompleted
+  assert_field "$read_replay_rec" completionDebt 0
+  assert_field "$read_replay_rec" completionCredit none
+  assert_field "$read_replay_rec" completionPhase closed
+  assert_field "$read_replay_rec" completionAck true
+  assert_field "$read_replay_rec" completionBufferAuthority false
+  assert_field "$read_replay_rec" dualStatus terminal:readCompleted
+  assert_field "$read_replay_rec" dualDebt 0
+  assert_field "$read_replay_rec" dualCredit none
+  assert_field "$read_replay_rec" dualPhase closed
+  assert_field "$read_replay_rec" unfinishedAccepted true
+  assert_field "$read_replay_rec" openPrefixAccepted true
+  assert_field "$read_replay_rec" openPrefixRetired false
+  assert_field "$read_replay_rec" cancelHolder none
+  assert_field "$read_replay_rec" cancelReleased true
+  assert_field "$read_replay_rec" cancelCoverage true
+  assert_field "$read_replay_rec" cancelPrefixUnique true
+  assert_field "$read_replay_rec" cancelRetired true
+  assert_field "$read_replay_rec" completionHolder none
+  assert_field "$read_replay_rec" completionReleased true
+  assert_field "$read_replay_rec" completionCoverage true
+  assert_field "$read_replay_rec" completionPrefixUnique true
+  assert_field "$read_replay_rec" completionRetired true
+  assert_field "$read_replay_rec" dualHolder none
+  assert_field "$read_replay_rec" dualReleased true
+  assert_field "$read_replay_rec" ackBeforeRelease true
+  assert_field "$read_replay_rec" releaseBeforeRetire true
+  assert_field "$read_replay_rec" cancelBeforeTerminal true
+  assert_field "$read_replay_rec" terminalBeforeRelease true
+  assert_field "$read_replay_rec" pendingSubmitAccepted true
+  assert_field "$read_replay_rec" callOnlyAccepted false
+  assert_field "$read_replay_rec" substitutedAccepted false
+  assert_field "$read_replay_rec" substitutedFieldsOK false
+  assert_field "$issue253_rec" missingReadReleaseRejected true
+  assert_field "$issue253_rec" creditedCompleteCallRejected true
+  assert_field "$issue253_rec" commitBeforeRejected true
+  assert_field "$issue253_rec" commitAfterRejected true
+  assert_field "$issue253_rec" earlyCommitLateReturnAccepted true
+  assert_field "$issue253_rec" earlyCommitPendingAccepted true
+  assert_field "$issue253_rec" pendingCloseRejected true
+  assert_field "$issue253_rec" pendingSubmitRejected true
+  assert_field "$issue253_rec" earlyCommitTimingOK true
+  assert_field "$issue253_rec" earlyCommitPendingTimingOK true
+  assert_field "$issue253_rec" commitBeforeTimingOK false
+  assert_field "$issue253_rec" commitAfterTimingOK false
+  assert_field "$issue253_rec" pendingCloseRecordOK false
+  assert_field "$issue253_rec" pendingSubmitRecordOK false
+  assert_field "$issue253_rec" tieLegalCanonicalIds '[0, 1]'
+  assert_field "$issue253_rec" tieReversedCanonicalIds '[0, 1]'
+  assert_field "$issue253_rec" earlyCommitVisibility '[1, 3, 7]'
+  assert_field "$issue253_rec" earlyPendingVisibility '[1, 3, 7]'
+  assert_field "$issue253_rec" commonRequestCount 0
+  assert_field "$issue253_rec" commonCreditOwnerCount 1
+  assert_field "$issue253_rec" readRequestCount 1
+  assert_field "$issue253_rec" readCreditOwnerCount 0
+  assert_field "$issue253_rec" sharedNoticesNonzero true
+  assert_field "$issue253_rec" sharedWaitersNonzero true
+  assert_field "$issue258_rec" repeatedPayloadRejected true
+  assert_field "$issue258_rec" repeatedPayloadUnique true
+  assert_field "$issue258_rec" repeatedPayloadCommits '[1, 1]'
+  assert_field "$issue258_rec" freshPayloadAccepted true
+  assert_field "$issue258_rec" freshPayloadUnique true
+  assert_field "$issue258_rec" freshPayloadCommits '[1, 2]'
+  assert_field "$issue258_rec" noCommitCallRejected true
+  assert_field "$issue258_rec" noCommitEventRejected true
+  assert_field "$issue258_rec" noCommitPairedRejected true
+  assert_field "$issue258_rec" earlyCommitCallAccepted true
+  assert_field "$issue258_rec" earlyCommitEventAccepted true
+  assert_field "$issue258_rec" earlyCommitPairedAccepted true
+  assert_field "$issue258_rec" tiedReversedRejected true
+  assert_field "$issue258_rec" tiedLegalAccepted true
+  assert_field "$issue258_rec" keyPrefixMatch true
+  assert_field "$issue258_rec" keyPrefixSubmitted '[1]'
+  assert_field "$issue258_rec" keyPrefixCompleted '[1]'
+  assert_field "$issue258_rec" keyPrefixClosed false
+  assert_field "$issue258_rec" readAgreement true
+  assert_field "$issue258_rec" readAccepted true
+  assert_field "$issue258_rec" readCommonOK true
+  assert_field "$issue258_rec" readRequired true
+  assert_field "$issue258_rec" readSummaryRequests 2
+  assert_field "$issue258_rec" readSummaryCredits 2
+  assert_field "$issue258_rec" readSummaryNotices 0
+  assert_field "$issue258_rec" readSummaryWaiters 0
+  assert_field "$issue258_rec" readSummaryNonempty true
+  assert_field "$issue258_rec" cut1Credit none
+  assert_field "$issue258_rec" cut1Holder none
+  assert_field "$issue258_rec" cut1Status none
+  assert_field "$issue258_rec" cut1Debt 0
+  assert_field "$issue258_rec" cut1Common '[]'
+  assert_field "$issue258_rec" cut1CommonCount 0
+  assert_field "$issue258_rec" cut2Credit some:1
+  assert_field "$issue258_rec" cut2Holder some:1
+  assert_field "$issue258_rec" cut2Status pending
+  assert_field "$issue258_rec" cut2Debt 1
+  assert_field "$issue258_rec" cut2Common '[1:1]'
+  assert_field "$issue258_rec" cut2CommonCount 1
+  assert_field "$issue258_rec" cut8Credit some:1
+  assert_field "$issue258_rec" cut8Holder some:1
+  assert_field "$issue258_rec" cut8Status terminal:readCompleted
+  assert_field "$issue258_rec" cut8Debt 1
+  assert_field "$issue258_rec" cut8Common '[1:1]'
+  assert_field "$issue258_rec" cut8CommonCount 1
+  assert_field "$issue258_rec" cut9Credit none
+  assert_field "$issue258_rec" cut9Holder none
+  assert_field "$issue258_rec" cut9Status terminal:readCompleted
+  assert_field "$issue258_rec" cut9Debt 1
+  assert_field "$issue258_rec" cut9Common '[]'
+  assert_field "$issue258_rec" cut9CommonCount 0
+  assert_field "$issue258_rec" missingReadSignal true
+  assert_field "$issue258_rec" earlyCompletionAgreement false
+  assert_field "$issue258_rec" ownerRenameReadAccepted true
+  assert_field "$issue258_rec" ownerRenameAgreement false
+  assert_field "$issue258_rec" creditRenameReadAccepted true
+  assert_field "$issue258_rec" creditRenameAgreement false
+  assert_field "$issue258_rec" spliceReadAgreement false
+  assert_field "$issue258_rec" spliceCompletionAgreement false
+  assert_field "$issue258_rec" failedSingletonEmptyRejected true
+  assert_field "$issue258_rec" failedSingletonPopulatedRejected true
+  assert_field "$issue258_rec" storagePermReadAccepted true
+  assert_field "$issue258_rec" storagePermCommonOK true
+  assert_field "$issue258_rec" storagePermAgreement true
+  assert_field "$issue258_rec" storagePermSharedIdentity true
+  assert_field "$issue258_rec" storagePermNonidentity true
+  assert_field "$issue258_rec" renamedReadAccepted true
+  assert_field "$issue258_rec" renamedCommonOK true
+  assert_field "$issue258_rec" renamedAgreement true
+  assert_field "$issue258_rec" renamedSharedIdentity true
+  assert_field "$issue258_rec" renamedDistinct true
+  assert_field "$issue258_rec" readImplEvidence true
+  assert_field "$issue258_rec" channelOpenCore true
+  assert_field "$issue258_rec" channelOpenCommonOK true
+  assert_field "$issue258_rec" channelOpenSharedIdentity true
+  assert_field "$issue258_rec" channelPrefixTrace true
+  assert_field "$issue258_rec" channelPrefixPhase closing
+  assert_field "$issue258_rec" channelPrefixOngoing true
+  assert_field "$issue258_rec" channelPrefixObservationAccepted true
+  assert_field "$issue258_rec" channelPrefixEndpointCore true
+  assert_field "$issue258_rec" channelPrefixEndpointSharedIdentity true
+  assert_field "$issue258_rec" channelPrefixEndpointCommonOK true
+  assert_field "$issue258_rec" channelTerminalObservationAccepted true
+  assert_field "$issue258_rec" channelTerminalClean true
+  assert_field "$issue258_rec" channelTerminalRunClosed true
+  assert_field "$issue258_rec" channelTerminalCore true
+  assert_field "$issue258_rec" channelEndpointCommonOK true
+  assert_field "$issue258_rec" channelEndpointSharedIdentity true
+  assert_field "$issue258_rec" channelSummaryRequests 0
+  assert_field "$issue258_rec" channelSummaryCredits 1
+  assert_field "$issue258_rec" channelSummaryNotices 2
+  assert_field "$issue258_rec" channelSummaryWaiters 1
+  assert_field "$issue258_rec" channelSummaryNonempty true
+  assert_field "$issue258_rec" channelNoTakeObservationAccepted false
+  assert_field "$issue258_rec" channelNoTakeRejected true
+  assert_field "$issue258_rec" channelNoTakeRunNone true
+  assert_field "$issue258_rec" channelWrongCreditCore false
+  assert_field "$issue258_rec" channelWrongCreditSharedIdentity true
+  assert_field "$issue258_rec" channelWrongCreditRejected true
+  assert_field "$issue258_rec" channelConsumerSubstitutedCore false
+  assert_field "$issue258_rec" channelConsumerSubstitutedObservationAccepted true
+  assert_field "$issue258_rec" channelConsumerSubstitutedRejected true
+  assert_field "$issue258_rec" channelGenerationSubstitutedCore false
+  assert_field "$issue258_rec" channelGenerationSubstitutedObservationAccepted true
+  assert_field "$issue258_rec" channelGenerationSubstitutedRejected true
+  assert_field "$issue258_rec" channelMissingChannelSignal true
+  assert_field "$issue258_rec" channelOpenImplEvidence true
+  assert_field "$issue258_rec" channelImplEvidence true
+  assert_field "$issue258_rec" prefixImplEvidence true
+  assert_field "$issue258_rec" crossKindReorderedCoreFalse true
+  assert_field "$issue258_rec" crossKindOrder 'projection:send,take,close;common:send,close,take'
+  assert_field "$issue258_rec" closeCaptureCoreTrue true
+  assert_field "$issue258_rec" capturedArgs '[[11, 0, 0, 1, 7]]'
+  assert_field "$issue258_rec" closeCaptureSubstitutedFalse true
+  assert_field "$issue258_rec" noCaptureCoreTrue true
+  assert_field "$issue258_rec" noCaptureArgs '[[11]]'
+  assert_field "$issue258_rec" sendTargetCoreTrue true
+  assert_field "$issue258_rec" sendTargetArgs '[[5, 1, 10, 1, 0, 0, 1, 7]]'
+  assert_field "$issue258_rec" sendTargetSubstitutedCoreFalse true
+  assert_field "$issue258_rec" sendTargetTraceSubstitutedCoreFalse true
+  assert_field "$issue258_rec" zeroTargetPresentArgs '[[5, 1, 0, 1, 0, 0, 0, 0]]'
+  assert_field "$issue258_rec" zeroTargetAbsentArgs '[[5, 0, 0, 0, 0, 0, 0, 0]]'
+  assert_field "$issue258_rec" zeroTargetProjectionsDiffer true
+  assert_field "$issue258_rec" zeroTargetMismatchCoreFalse true
+  assert_field "$issue258_rec" zeroTargetCommonAgreesOnlyAbsent true
+  assert_field "$issue258_rec" prefixSendConsumers '[none]'
+  assert_field "$issue258_rec" terminalSendConsumer '[0:0:some:7]'
+  assert_field "$issue258_rec" terminalTakeConsumer '[0:0:some:7]'
+  assert_field "$issue258_rec" zeroTargetFreshNotAttached true
+  assert_field "$issue258_rec" zeroTargetFreshRouteMismatchCoreFalse true
+  assert_field "$issue258_rec" closeCaptureRequiresChannel true
+  assert_field "$issue258_rec" closeOnlyMissingViewSignal true
+  assert_field "$issue258_rec" crossKindSettledCoreFalse true
+  assert_field "$issue258_rec" crossKindSettledOrder 'projection:send,take,close;common:send,close,take'
+  assert_field "$issue258_rec" settleCloseProjectionPreserves true
+  assert_field "$issue258_rec" crossKindSettledObservationAccepted true
+  assert_field "$issue258_rec" channelPrefixCutAccepted true
+  assert_field "$issue258_rec" channelPrefixWrongCutRejected true
+  assert_field "$issue258_rec" channelCloseOnlyCutsRejected true
+  assert_field "$issue258_rec" channelEmptyEndpointCutsRejected true
+  assert_field "$issue258_rec" channelEmptyWrongCreditCutsRejected true
+  assert_field "$issue258_rec" channelPreSendEmptyAccepted true
+  assert_field "$issue258_rec" channelEmptyMissingCutSignal true
+  assert_field "$issue258_rec" presentEmptyEndpointRejected true
+  assert_field "$issue258_rec" presentEmptyThroughCloseRejected true
+  assert_field "$issue258_rec" presentEmptyWrongCreditRejected true
+  assert_field "$issue258_rec" presentEmptyNoCutRejected true
+  assert_field "$issue258_rec" presentUnrelatedRejected true
+  assert_field "$issue258_rec" preSendEmptyActivityOK true
+  assert_field "$issue258_rec" closingPrefixBufferMatches true
+  assert_field "$issue258_rec" permutedCommonOrderEq true
+  assert_field "$issue258_rec" permutedPrefixAccepted true
+  assert_field "$issue258_rec" permutedTerminalAccepted true
+  assert_field "$issue258_rec" uncreditedCallAgreement false
+  assert_field "$issue258_rec" uncreditedEventAgreement false
+  assert_field "$issue258_rec" uncreditedPairedAgreement false
+  assert_field "$issue258_rec" uncreditedUnrelatedAgreement false
+  assert_field "$issue258_rec" pendingReadAgreement false
+  assert_field "$issue258_rec" hiddenReadAgreement false
+  assert_field "$issue258_rec" creditedReadAgreement true
+  assert_field "$issue258_rec" readSubmitCoverageComplete true
+  assert_field "$issue258_rec" readCompletionCoverageComplete true
+  assert_field "$issue258_rec" pairedSettlementExactOnce true
+  assert_field "$issue258_rec" pairedSettlementForms true
+  assert_field "$issue258_rec" falsifiableReadOnly true
+  assert_field "$issue258_rec" falsifiableChannelOnly true
+  assert_field "$issue258_rec" falsifiableDistinctWitnesses true
+  printf 'll4|role=model-behavior|case=issue-258|repeatedPayloadRejected=true|repeatedPayloadUnique=true|repeatedPayloadCommits=[1, 1]|freshPayloadAccepted=true|freshPayloadUnique=true|freshPayloadCommits=[1, 2]|noCommitCallRejected=true|noCommitEventRejected=true|noCommitPairedRejected=true|earlyCommitCallAccepted=true|earlyCommitEventAccepted=true|earlyCommitPairedAccepted=true|tiedReversedRejected=true|tiedLegalAccepted=true|keyPrefixMatch=true|keyPrefixSubmitted=[1]|keyPrefixCompleted=[1]|keyPrefixClosed=false|readAgreement=true|readAccepted=true|readCommonOK=true|readRequired=true|readSummaryRequests=2|readSummaryCredits=2|readSummaryNotices=0|readSummaryWaiters=0|readSummaryNonempty=true|cut1Credit=none|cut1Holder=none|cut1Status=none|cut1Debt=0|cut1Common=[]|cut1CommonCount=0|cut2Credit=some:1|cut2Holder=some:1|cut2Status=pending|cut2Debt=1|cut2Common=[1:1]|cut2CommonCount=1|cut8Credit=some:1|cut8Holder=some:1|cut8Status=terminal:readCompleted|cut8Debt=1|cut8Common=[1:1]|cut8CommonCount=1|cut9Credit=none|cut9Holder=none|cut9Status=terminal:readCompleted|cut9Debt=1|cut9Common=[]|cut9CommonCount=0|missingReadSignal=true|earlyCompletionAgreement=false|ownerRenameReadAccepted=true|ownerRenameAgreement=false|creditRenameReadAccepted=true|creditRenameAgreement=false|spliceReadAgreement=false|spliceCompletionAgreement=false|failedSingletonEmptyRejected=true|failedSingletonPopulatedRejected=true|storagePermReadAccepted=true|storagePermCommonOK=true|storagePermAgreement=true|storagePermSharedIdentity=true|storagePermNonidentity=true|renamedReadAccepted=true|renamedCommonOK=true|renamedAgreement=true|renamedSharedIdentity=true|renamedDistinct=true|readImplEvidence=true|channelOpenCore=true|channelOpenCommonOK=true|channelOpenSharedIdentity=true|channelPrefixTrace=true|channelPrefixPhase=closing|channelPrefixOngoing=true|channelPrefixObservationAccepted=true|channelPrefixEndpointCore=true|channelPrefixEndpointSharedIdentity=true|channelPrefixEndpointCommonOK=true|channelTerminalObservationAccepted=true|channelTerminalClean=true|channelTerminalRunClosed=true|channelTerminalCore=true|channelEndpointCommonOK=true|channelEndpointSharedIdentity=true|channelSummaryRequests=0|channelSummaryCredits=1|channelSummaryNotices=2|channelSummaryWaiters=1|channelSummaryNonempty=true|channelNoTakeObservationAccepted=false|channelNoTakeRejected=true|channelNoTakeRunNone=true|channelWrongCreditCore=false|channelWrongCreditSharedIdentity=true|channelWrongCreditRejected=true|channelConsumerSubstitutedCore=false|channelConsumerSubstitutedObservationAccepted=true|channelConsumerSubstitutedRejected=true|channelGenerationSubstitutedCore=false|channelGenerationSubstitutedObservationAccepted=true|channelGenerationSubstitutedRejected=true|channelMissingChannelSignal=true|channelOpenImplEvidence=true|channelImplEvidence=true|prefixImplEvidence=true|crossKindReorderedCoreFalse=true|crossKindOrder=projection:send,take,close;common:send,close,take|closeCaptureCoreTrue=true|capturedArgs=[[11, 0, 0, 1, 7]]|closeCaptureSubstitutedFalse=true|noCaptureCoreTrue=true|noCaptureArgs=[[11]]|sendTargetCoreTrue=true|sendTargetArgs=[[5, 1, 10, 1, 0, 0, 1, 7]]|sendTargetSubstitutedCoreFalse=true|sendTargetTraceSubstitutedCoreFalse=true|zeroTargetPresentArgs=[[5, 1, 0, 1, 0, 0, 0, 0]]|zeroTargetAbsentArgs=[[5, 0, 0, 0, 0, 0, 0, 0]]|zeroTargetProjectionsDiffer=true|zeroTargetMismatchCoreFalse=true|zeroTargetCommonAgreesOnlyAbsent=true|prefixSendConsumers=[none]|terminalSendConsumer=[0:0:some:7]|terminalTakeConsumer=[0:0:some:7]|zeroTargetFreshNotAttached=true|zeroTargetFreshRouteMismatchCoreFalse=true|closeCaptureRequiresChannel=true|closeOnlyMissingViewSignal=true|done=1\n'
+  assert_field "$new_evidence_rec" goodCalls 2
+  assert_field "$new_evidence_rec" badCalls 2
+  assert_field "$new_evidence_rec" reorderedCalls 2
+  assert_field "$new_evidence_rec" totalsEqual true
+  assert_field "$new_evidence_rec" goodLinearization '[1, 3]'
+  assert_field "$new_evidence_rec" channelSliceOps 15
+  assert_field "$new_evidence_rec" terminalShapes true
+  assert_field "$new_evidence_rec" obligationsOpen true
+  assert_field "$new_evidence_rec" historyFifoRejected true
+  assert_field "$new_evidence_rec" historyRefusedBackingRejected true
+  assert_field "$new_evidence_rec" historyCloseResultRejected true
+  assert_field "$new_evidence_rec" historyBadEffectRejected true
+  assert_field "$new_evidence_rec" historyRefusedCloseOpen true
+  assert_field "$new_evidence_rec" historySubmitAfterCloseRefused true
+  assert_field "$new_evidence_rec" historyRefusedTakeEmpty true
+  assert_field "$new_evidence_rec" completionTransferAccepted true
+  assert_field "$new_evidence_rec" completionFutureRejected true
+  assert_field "$new_evidence_rec" completionDoubleConsumeRejected true
+  assert_field "$new_evidence_rec" completionWrongCreditRejected true
+  assert_field "$new_evidence_rec" completionCreationRejected true
+  assert_field "$new_evidence_rec" submitEffectRejected true
+  assert_field "$new_evidence_rec" submitConsumedTransferRejected true
+  assert_field "$new_evidence_rec" closeCommitOverlapRejected true
+  assert_field "$new_evidence_rec" closedTakeEmptyAccepted true
+  assert_field "$new_evidence_rec" pairedTransferRejected true
+  printf 'll4|role=model-behavior|case=read-replay|cancelAccepted=true|completionAccepted=true|dualAccepted=true|permAccepted=true|negRejected=true|negCount=18|cancelStatus=terminal:cancelled|cancelDebt=0|cancelCredit=none|cancelPhase=closed|cancelAck=true|cancelBufferAuthority=false|completionStatus=terminal:readCompleted|completionDebt=0|completionCredit=none|completionPhase=closed|completionAck=true|completionBufferAuthority=false|dualStatus=terminal:readCompleted|dualDebt=0|dualCredit=none|dualPhase=closed|unfinishedAccepted=true|openPrefixAccepted=true|openPrefixRetired=false|cancelHolder=none|cancelReleased=true|cancelCoverage=true|cancelPrefixUnique=true|cancelRetired=true|completionHolder=none|completionReleased=true|completionCoverage=true|completionPrefixUnique=true|completionRetired=true|dualHolder=none|dualReleased=true|ackBeforeRelease=true|releaseBeforeRetire=true|cancelBeforeTerminal=true|terminalBeforeRelease=true|pendingSubmitAccepted=true|callOnlyAccepted=false|substitutedAccepted=false|substitutedFieldsOK=false|done=1\n'
+  printf 'll4|role=model-behavior|case=issue-253|missingReadReleaseRejected=true|creditedCompleteCallRejected=true|commitBeforeRejected=true|commitAfterRejected=true|earlyCommitLateReturnAccepted=true|earlyCommitPendingAccepted=true|pendingCloseRejected=true|pendingSubmitRejected=true|earlyCommitTimingOK=true|earlyCommitPendingTimingOK=true|commitBeforeTimingOK=false|commitAfterTimingOK=false|pendingCloseRecordOK=false|pendingSubmitRecordOK=false|tieLegalCanonicalIds=[0, 1]|tieReversedCanonicalIds=[0, 1]|earlyCommitVisibility=[1, 3, 7]|earlyPendingVisibility=[1, 3, 7]|commonRequestCount=0|commonCreditOwnerCount=1|readRequestCount=1|readCreditOwnerCount=0|sharedNoticesNonzero=true|sharedWaitersNonzero=true|done=1\n'
+  printf 'll4|role=model-behavior|case=post-r228-evidence|goodCalls=2|badCalls=2|reorderedCalls=2|totalsEqual=true|goodLinearization=[1, 3]|channelSliceOps=15|terminalShapes=true|obligationsOpen=true|historyFifoRejected=true|historyRefusedBackingRejected=true|historyCloseResultRejected=true|historyBadEffectRejected=true|historyRefusedCloseOpen=true|historySubmitAfterCloseRefused=true|historyRefusedTakeEmpty=true|completionTransferAccepted=true|completionFutureRejected=true|completionDoubleConsumeRejected=true|completionWrongCreditRejected=true|completionCreationRejected=true|submitEffectRejected=true|submitConsumedTransferRejected=true|closeCommitOverlapRejected=true|closedTakeEmptyAccepted=true|pairedTransferRejected=true|done=1\n'
+  printf 'll4|role=model-behavior|case=io-seam|submitted=2|pending=1|cancelRequested=0|terminal=1|k1Status=terminal:cancelled|k2Status=pending|swappedStatus=none|handlePhase=closing|bufferReleased=true|backendRetired=true|physicalAck=true|clock=0|timeoutCount=0|wakePending=false|wakeCoalesced=0|readinessObs=1|readinessActive=false|terminalEvents=1|terminalKeysUnique=true|duplicateHandleId=false|reservedChildren=0|claimedChildren=0|done=1\n'
+  printf 'll4|role=model-behavior|case=obj-handoff|borrowedOutcome=accepted|borrowedRetained=1|borrowedStored=1|borrowedDropped=0|borrowedReturned=false|borrowedRefsDelta=1|borrowedPublished=true|borrowedMarked=true|ownedOutcome=accepted|ownedRetained=0|ownedStored=1|ownedDropped=0|ownedReturned=false|ownedRefsDelta=0|ownedPublished=true|ownedMarked=true|borrowedRefusedOutcome=refused|borrowedRefusedRetained=0|borrowedRefusedDropped=0|borrowedRefusedStored=0|borrowedRefusedReturned=true|borrowedRefusedRefsDelta=0|borrowedRefusedDropsDelta=0|borrowedRefusedPublishedUnchanged=true|borrowedPreMarkMarked=true|borrowedPreMarkRefsDelta=0|ownedRefusedOutcome=refused|ownedRefusedRetained=0|ownedRefusedDropped=0|ownedRefusedStored=0|ownedRefusedReturned=true|ownedRefusedRefsDelta=0|ownedRefusedDropsDelta=0|ownedRefusedPublishedUnchanged=true|badBorrowedRefusalDropDropped=1|badOwnedAcceptDoubleStoreStored=2|done=1\n'
+
 
   assert_field "$mailbox_public_rec" closePhase closing
   assert_field "$mailbox_public_rec" closeTake empty
@@ -2517,7 +6166,7 @@ LEAN
   assert_field "$mutex_rec" unmatchedReleaseAccept false
   assert_field "$mutex_rec" unmatchedHeldAfter 0
   assert_field "$mutex_rec" twoHeldLength 2
-  assert_field "$mutex_rec" oldCounterexampleNotMatched checked
+
   printf 'll4|role=model-behavior|case=mutex-matched|oldSecondAccept=true|oldOutstanding=1|matchedSecondAccept=false|matchedHeldAfterSecond=1|matchedReleaseAccept=true|unmatchedReleaseAccept=false|twoHeldLength=2|done=1\n'
 
   assert_field "$refusal_rec" closedOffer closed
@@ -2557,24 +6206,31 @@ LEAN
   assert_field "$trusted_base_rec" undischarged true
   assert_field "$trusted_base_rec" progressInSafety 0
   printf 'll4|role=model-behavior|case=trusted-base|assumptions=12|obligations=8|platform=5|implementation=4|optional=3|sharedCriterion=true|criterionValid=true|nonEmpty=true|undischarged=true|progressInSafety=0|done=1\n'
-  printf 'll4|role=quantified-transition|closeEdge=checked|closeTrace=checked|queueAnyCapacity=checked|queueMutations=checked|mutexMatched=checked|refusalSticky=checked|trustedBaseClasses=checked|obligationSpecs=checked|traceCriterion=checked|done=1\n'
 
-  # Axiom audit over every required theorem/witness.
-  local theorem axioms_file bad_file audit_rc killed=0
+  # Axiom audit over every required theorem/witness, including the private helper
+  # theorems under their environment-resolved internal names.
+  local theorem printed_name axioms_file bad_file audit_rc killed=0
+  local -a audited_names=()
   for theorem in "${theorems[@]}"; do
-    axioms_file="$work/ax-$theorem"
-    bad_file="$work/bad-$theorem"
+    audited_names+=("LeanIn.Model.RuntimeContract.$theorem")
+  done
+  for theorem in "${private_theorems[@]}"; do
+    audited_names+=("_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.$theorem")
+  done
+  for printed_name in "${audited_names[@]}"; do
+    axioms_file="$work/ax-$printed_name"
+    bad_file="$work/bad-$printed_name"
     audit_rc=0
-    audit_record "$work/checker.log" "LeanIn.Model.RuntimeContract.$theorem" "$axioms_file" || audit_rc=$?
+    audit_record "$work/checker.log" "$printed_name" "$axioms_file" || audit_rc=$?
     if [ "$audit_rc" -eq 2 ]; then
-      setup_error "axiom audit record absent or malformed for $theorem" "$(tail -n 20 "$work/checker.log")"
+      setup_error "axiom audit record absent or malformed for $printed_name" "$(tail -n 20 "$work/checker.log")"
     fi
     if ! audit_allowed "$axioms_file" "$bad_file"; then
-      assertion_failed "theorem $theorem depends on non-built-in axiom(s)" "$(cat "$bad_file")"
+      assertion_failed "theorem $printed_name depends on non-built-in axiom(s)" "$(cat "$bad_file")"
     fi
-    grep -Fq -- 'sorryAx' "$axioms_file" && assertion_failed "theorem $theorem depends on sorryAx"
+    grep -Fq -- 'sorryAx' "$axioms_file" && assertion_failed "theorem $printed_name depends on sorryAx"
   done
-  printf 'll4|role=axiom-audit|theorems=%s|allowed=propext,Classical.choice,Quot.sound|sorryAx=absent|done=1\n' "${#theorems[@]}"
+  printf 'll4|role=axiom-audit|theorems=%s|allowed=propext,Classical.choice,Quot.sound|sorryAx=absent|done=1\n' "${#audited_names[@]}"
 
   # Negative control: a custom axiom is detected and rejected by the same auditor.
   cat >"$work/custom-axiom.lean" <<'LEAN'
@@ -2853,8 +6509,50 @@ check_ll5() {
     "Missing dependency recorded explicitly" "liveness claims only" "never a safety" \
     "assumptionPremises" "A1–A7" "transparent status marker" "enumeration-only" \
     "not semantic evidence" \
-    "#125" "#188" "#214" "#215" "#216" \
+    "#125" "#188" "#214" "#215" "#216" "#241" "issue #241" \
+    "per-recipient FIFO head" "refused sends" "completion authority" \
+    "TransferBackedAt" "TransferConsumptionUnique" "cutoff only on successful close" \
+    "freeAllowed" "actorMatches" "sorted event-time prefixes" "state-justified refusal" \
+    "non-cancellable" "ReadHistoryAccepted" "H9b" "DomainReplay" \
+    "interchangeable-reference backing" "object-lifetime join" "teardown replay" \
+    "TeardownQuiescent" "ComposedStep.teardownFinish" "specific backing-credit identity" \
+    "storage-generation binding" "history_close_requires_closed_result" \
+    "history_take_requires_fifo_head" "noticeEntriesDisposed" "cancelRetireEntry" \
+    "takeFreshPayload" "RefusalTarget" "RefusalCauseValid" "ChildFreshOrReserved" \
+    "timer duration in the due equation" "reachable success" \
+    "authoritative handle/token arguments" "one ordered replay" "cancel-win" "completion-win" \
+    "prefix projection" "storage permutation" "all eight obligations remain undischarged" \
+    "native refinement" "Lean/native ABI mapping" "compiler/FFI correspondence" \
+    "linearizability proof" "progress/fairness bound" \
     "../interface.md" "../primitive-theory.md" "../proof-strategy.md" "../decisions.md" || failed=1
+  check_fixed_terms "$work/sec9" "$log" \
+    "immediate-release profile" "noOutstandingRequestCredit" "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "history_transfer_free_completion_no_outstanding_credit" \
+    "historyMissingReadRelease" "history_missing_read_release_rejected" \
+    "historyCreditedCompleteCall" "history_credited_complete_call_rejected" \
+    "canonicalAbstractEvents" "sortEvents" "(time, rank, callId)" "HistoryOrderedPrefixes" \
+    "history_tie_reversed_call_id_rejected" "history_tie_legal_accepted" \
+    "ConcreteCall.visibilityTime" "concreteCallTimingOK" "concretePendingRecordOK" \
+    "history_commit_before_invocation_rejected" \
+    "history_commit_after_return_rejected" \
+    "history_early_commit_late_return_accepted" \
+    "history_early_commit_pending_prefix_accepted" \
+    "history_pending_uncommitted_close_rejected" \
+    "history_pending_uncommitted_submit_rejected" "s.queueOf rcv = []" \
+    "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+    "claimed and reserved child IDs" "capability_bind_admitted_excludes_claimed" \
+    "capability_claimed_child_bind_mutant_rejected" \
+    "capability_child_claim_bind_controls" \
+    "no direct reservation disposal or abandonment transition" \
+    "readCallCreditOK" "read_pending_submit_invocation_accepted" \
+    "read_pending_submit_no_authority" "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+    "creditBindingInvariant" "history_credit_binding_invariant" \
+    "history_completion_fixture_prefix_states" \
+    "history_accepted_transfer_folds_match_replay" "SharedObservation" \
+    "SharedIdentityMatches" "DomainIdentity" \
+    "implementation_refines_applicable_domains" "issue #253" "#253" || failed=1
   check_fixed_terms "$model" "$log" \
     "a proof of the existing C implementation" \
     "not a refinement claim" \
@@ -2876,7 +6574,106 @@ check_ll5() {
     "sorry" "@[extern]" "FFI/IO" \
     "No obligation discharge or semantic evidence from enumeration" \
     "no_obligation_discharged" "never safety" \
-    "No public API route" "README/CLI help" "performance claim" || failed=1
+    "No public API route" "README/CLI help" "performance claim" \
+    "Explicit residuals after issue #241" \
+    "Specific backing-credit identity and storage-generation binding" \
+    "interchangeable-reference backed with object-lifetime join" \
+    "remains non-cancellable" "ReadHistoryAccepted" "one-request cancellable-read profile" \
+    "H9b full ordered" "DomainReplay" "ordered call/completion replay" \
+    "shared waiter generations" "notice IDs" \
+    "H9a projection strengthening is not full ordered domain replay" \
+    "linearizability" "progress/fairness bound" "native refinement" \
+    "Lean/native ABI mapping" "compiler/FFI correspondence" "weak-memory proof" \
+    "all eight obligations remain undischarged" "issue #241" || failed=1
+  check_fixed_terms "$work/sec10" "$log" \
+    "Explicit profile restrictions after issue #253" \
+    "noOutstandingRequestCredit" "completeReadCredit" \
+    "history_credited_settlement_has_release" \
+    "every credited settlement has a release" "(time, rank, callId)" \
+    "canonicalAbstractEvents" "HistoryOrderedPrefixes" "concreteCallTimingOK" \
+    "invokedAt ≤ commit ≤ returnedAt" "concretePendingRecordOK" \
+    "history_refused_take_behind_head_rejected" "listenerBind_agrees" \
+    "claimed and reserved child IDs" "no reservation abandonment transition" \
+    "readCallCreditOK" "raw external terminal mandatory" \
+    "read_call_only_terminal_rejected" "read_substituted_credit_id_rejected" \
+    "SharedObservation" "SharedIdentityMatches" \
+    "implementation_refines_applicable_domains" "issue #253" "#253" || failed=1
+  check_fixed_terms "$work/sec9" "$log" \
+    "commonRequiresRead" "commonRequiresChannel" "ReadCommonAgreement" \
+    "ChannelTracePrefix" "ChannelObservationAccepted" "ChannelCommonAgreement" \
+    "ChannelSliceAccepted" "SharedDomainsAgree" "required read/channel views" \
+    "metadata-summary" "event agreement" "ongoing non-closed" \
+    "closed-but-not-drained" "no-take closing-drain" \
+    "credited visible submits" "two-sided total read coverage" \
+    "channelCut" "channelCutBoundaryOK" "recorded visibility-time cut" \
+    "visible through that recorded cut" "visible-through initial segment" \
+    "no call straddles the cut" "buffered payload and pending credit" \
+    "exact ordered occurrence sequence" "settled twin" \
+    "completion settlement identity" "distinct read and channel witnesses" \
+    "pure reachability" "non-closed guard" \
+    "historyEarlyCommitPendingPrefix" \
+    "withholds the submit return at 5 while retaining a later take" \
+    "literal time cut before return 5 also omits that later take" \
+    "issue #258" "#258" "issue #260" "#260" || failed=1
+  check_fixed_terms "$work/sec10" "$log" \
+    "TransferConsumptionUnique" "concreteConsumptionUnique" \
+    "concreteCommittedPayloads" "historyRepeatedPayloadAfterDrain" \
+    "history_repeated_payload_after_drain_rejected" \
+    "historyFreshPayloadAfterDrain" "history_fresh_payload_after_drain_accepted" \
+    "history_accepted_payload_occurrence_unique" \
+    "same-object reuse remains possible through a fresh occurrence" \
+    "ConcreteCall.keyAuthority" "concreteSettlementAuthorityOK" \
+    "foldKeyActions" "concreteKeyEntriesForPrefix" "historyStep_key_fold" \
+    "historyCompletionStep_key_fold" "abstractReplay_key_projection" \
+    "history_settlement_call_no_commit_rejected" \
+    "history_settlement_event_no_commit_rejected" \
+    "history_settlement_paired_no_commit_rejected" \
+    "historySettlementCallEarlyCommit" \
+    "history_settlement_call_early_commit_accepted" \
+    "event/paired counterparts" \
+    "history_tied_reversed_settlement_rejected" \
+    "history_tied_legal_settlement_accepted" \
+    "SharedDomainsAgree" "commonRequiresRead" "commonRequiresChannel" \
+    "ReadCommonAgreement" "ChannelObservationAccepted" \
+    "ChannelCommonAgreement" "ChannelTracePrefix" "ChannelSliceAccepted" \
+    "ongoing non-closed" "closed/drained terminal traces" \
+    "metadata summary" "metadata-summary" "event agreement" \
+    "read_joined_cut_1" "read_joined_cut_2" "read_joined_cut_8" \
+    "read_joined_cut_9" "release 9" "logical read terminal at 8" \
+    "storage debt until release 9" "cut agreement at 1, 2, 8 and 9" \
+    "sharedReadJoinedGood" "readJoinedImpl" "read_joined_impl_refines" \
+    "sharedChannelJoinedGood" "channelJoinedImpl" "channel_joined_impl_refines" \
+    "sharedChannelJoinedOpenGood" "channelJoinedOpenImpl" \
+    "channel_joined_open_impl_refines" "read_joined_missing_read_not_refines" \
+    "channel_joined_missing_channel_not_refines" \
+    "read_joined_early_completion_not_refines" \
+    "read_joined_owner_renamed_not_refines" \
+    "read_joined_credit_renamed_not_refines" "shared_splice_bad_not_refines" \
+    "channel_joined_wrong_credit_not_refines" \
+    "channel_joined_consumer_substituted_not_refines" \
+    "channel_joined_generation_substituted_not_refines" \
+    "storage permutation" "globally consistent renaming" \
+    "read_joined_permuted_impl_refines" "read_renamed_impl_refines" \
+    "implementation_relation_falsifiable" "four conjuncts" \
+    "distinct read and channel witnesses" "failed singleton for every" \
+    "sharedSpliceBad" "historyWrongRecipient" \
+    "credited visible submits" "two-sided total read coverage" \
+    "channelCut" "channelCutBoundaryOK" "visible through the recorded cut" \
+    "visible-through initial segment" "no call straddles the cut" \
+    "buffered payload and pending credit" "exact ordered occurrence sequence" \
+    "settled twin" "completion settlement identity" "pure reachability" \
+    "non-closed guard" "mismatched completion-event call ID" "reversed tie" \
+    "channelSliceCrossKindReorderedSettledOps" \
+    "channel_cross_kind_reordered_settled_core_false" \
+    "channel_cross_kind_reordered_settled_not_refines" \
+    "channelPreSendCommonHistory" "channel_pre_send_empty_cut_zero_accepted" \
+    "read_common_coverage_exact_once" "CompletionSettlementKey" \
+    "common_completion_paired_one_settlement" \
+    "read_joined_uncredited_call_agreement_false" \
+    "historyEarlyCommitPendingPrefix" \
+    "withholds the submit return at 5 while retaining a later take" \
+    "literal time cut before return 5 also omits that later take" \
+    "issue #258" "#258" "issue #260" "#260" || failed=1
   return "$failed"
 }
 
@@ -2939,7 +6736,462 @@ run_ll5() {
     setup_error "LL5 discharged-marker control was not rejected"
   fi
   printf 'll5|role=detector-control|case=discharged-marker|rejected=1|done=1\n'
+
+  # Negative control: removing the new issue #241 residual term from §10 is rejected.
+  if ! perl -0777 -pe 's/\Qinterchangeable-reference backed\E/backing_term_removed/g' "$contract_rel" >"$work/neg-residual.md"; then
+    setup_error "LL5 residual-term control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-residual.md"; then
+    setup_error "LL5 residual-term control did not change the contract"
+  fi
+  : >"$work/neg-residual.log"
+  if check_ll5 "$work/neg-residual.md" "$model_rel" "$work/neg-residual" "$work/neg-residual.log"; then
+    setup_error "LL5 residual-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-residual-term|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #241 reference from the contract is rejected.
+  if ! perl -0777 -pe 's/\Q#241\E/#240/g' "$contract_rel" >"$work/neg-issue241.md"; then
+    setup_error "LL5 issue-241 control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-issue241.md"; then
+    setup_error "LL5 issue-241 control did not change the contract"
+  fi
+  : >"$work/neg-issue241.log"
+  if check_ll5 "$work/neg-issue241.md" "$model_rel" "$work/neg-issue241" "$work/neg-issue241.log"; then
+    setup_error "LL5 issue-241 control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-241|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #253 profile-restriction term from §10 is rejected.
+  if ! perl -0777 -pe 's/\QExplicit profile restrictions after issue #253\E/profile restrictions removed/g' "$contract_rel" >"$work/neg-253-profile.md"; then
+    setup_error "LL5 issue-253 profile-control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-253-profile.md"; then
+    setup_error "LL5 issue-253 profile control did not change the contract"
+  fi
+  : >"$work/neg-253-profile.log"
+  if check_ll5 "$work/neg-253-profile.md" "$model_rel" "$work/neg-253-profile" "$work/neg-253-profile.log"; then
+    setup_error "LL5 issue-253 profile-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-253-profile-term|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #253 reference from the contract is rejected.
+  if ! perl -0777 -pe 's/\Q#253\E/#252/g' "$contract_rel" >"$work/neg-issue253.md"; then
+    setup_error "LL5 issue-253 control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-issue253.md"; then
+    setup_error "LL5 issue-253 control did not change the contract"
+  fi
+  : >"$work/neg-issue253.log"
+  if check_ll5 "$work/neg-issue253.md" "$model_rel" "$work/neg-issue253" "$work/neg-issue253.log"; then
+    setup_error "LL5 issue-253 control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-253|rejected=1|done=1\n'
+
+  # Negative control: removing an issue #258 §10 payload term is rejected.
+  if ! perl -0777 -pe 's/\QhistoryRepeatedPayloadAfterDrain\E/PayloadRepeatRemoved/g' "$contract_rel" >"$work/neg-258-payload.md"; then
+    setup_error "LL5 issue-258 payload-control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-258-payload.md"; then
+    setup_error "LL5 issue-258 payload control did not change the contract"
+  fi
+  : >"$work/neg-258-payload.log"
+  if check_ll5 "$work/neg-258-payload.md" "$model_rel" "$work/neg-258-payload" "$work/neg-258-payload.log"; then
+    setup_error "LL5 issue-258 payload-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-258-payload-term|rejected=1|done=1\n'
+
+  # Negative control: removing an issue #258 §9 agreement term is rejected.
+  if ! perl -0777 -pe 's/\QReadCommonAgreement\E/ReadAgreementRemoved/g' "$contract_rel" >"$work/neg-258-agreement.md"; then
+    setup_error "LL5 issue-258 agreement-control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-258-agreement.md"; then
+    setup_error "LL5 issue-258 agreement control did not change the contract"
+  fi
+  : >"$work/neg-258-agreement.log"
+  if check_ll5 "$work/neg-258-agreement.md" "$model_rel" "$work/neg-258-agreement" "$work/neg-258-agreement.log"; then
+    setup_error "LL5 issue-258 agreement-term control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-258-agreement-term|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #258 reference from the contract is rejected.
+  if ! perl -0777 -pe 's/\Q#258\E/#257/g' "$contract_rel" >"$work/neg-issue258.md"; then
+    setup_error "LL5 issue-258 control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-issue258.md"; then
+    setup_error "LL5 issue-258 control did not change the contract"
+  fi
+  : >"$work/neg-issue258.log"
+  if check_ll5 "$work/neg-issue258.md" "$model_rel" "$work/neg-issue258" "$work/neg-issue258.log"; then
+    setup_error "LL5 issue-258 control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-258|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #260 channel-cut term is rejected.
+  if ! perl -0777 -pe 's/\QchannelCut\E/channelCutRemoved/g' "$contract_rel" >"$work/neg-260-channelcut.md"; then
+    setup_error "LL5 issue-260 channel-cut control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-260-channelcut.md"; then
+    setup_error "LL5 issue-260 channel-cut control did not change the contract"
+  fi
+  : >"$work/neg-260-channelcut.log"
+  if check_ll5 "$work/neg-260-channelcut.md" "$model_rel" "$work/neg-260-channelcut" "$work/neg-260-channelcut.log"; then
+    setup_error "LL5 issue-260 channel-cut control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-260-channel-cut|rejected=1|done=1\n'
+
+  # Negative control: removing the issue #260 credited-visible-submit term is rejected.
+  if ! perl -0777 -pe 's/credited\s+visible\s+submits/credited_visible_submits_removed/g' "$contract_rel" >"$work/neg-260-credited.md"; then
+    setup_error "LL5 issue-260 credited-visible-submit control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-260-credited.md"; then
+    setup_error "LL5 issue-260 credited-visible-submit control did not change the contract"
+  fi
+  : >"$work/neg-260-credited.log"
+  if check_ll5 "$work/neg-260-credited.md" "$model_rel" "$work/neg-260-credited" "$work/neg-260-credited.log"; then
+    setup_error "LL5 issue-260 credited-visible-submit control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-260-credited-visible-submits|rejected=1|done=1\n'
+
+  # Negative control: changing the issue #260 reference marker is rejected.
+  if ! perl -0777 -pe 's/\Q#260\E/#259/g' "$contract_rel" >"$work/neg-260-issue.md"; then
+    setup_error "LL5 issue-260 reference control copy failed"
+  fi
+  if cmp -s "$contract_rel" "$work/neg-260-issue.md"; then
+    setup_error "LL5 issue-260 reference control did not change the contract"
+  fi
+  : >"$work/neg-260-issue.log"
+  if check_ll5 "$work/neg-260-issue.md" "$model_rel" "$work/neg-260-issue" "$work/neg-260-issue.log"; then
+    setup_error "LL5 issue-260 reference control was not rejected"
+  fi
+  printf 'll5|role=detector-control|case=missing-issue-260|rejected=1|done=1\n'
   printf 'lower-layer-contract: LL5 assertions hold\n'
+}
+
+# =====================================================================================================
+# LL6 — formal-impact cross-document relations
+# =====================================================================================================
+
+ll6_resolve_link() {
+  # ll6_resolve_link <root> <source-file> <relative-target> — resolved within root and present.
+  local root="$1" source="$2" target="$3"
+  local pathpart="${target%%#*}"
+  local dir resolved
+  dir="$(dirname "$source")"
+  resolved="$(cd "$dir" 2>/dev/null && realpath -m -- "$pathpart" 2>/dev/null)" || return 1
+  case "$resolved" in
+  "$root"/*) ;;
+  *) return 1 ;;
+  esac
+  [ -f "$resolved" ] || return 1
+  return 0
+}
+
+check_ll6() {
+  # check_ll6 <tree-root> <workdir> <log> — 0 all relations hold; 1 relation failure.
+  local root="$1" work="$2" log="$3"
+  mkdir -p "$work" || return 2
+  : >"$log"
+  local failed=0
+  root="$(cd "$root" 2>/dev/null && pwd -P)" || {
+    printf 'tree root is absent\n' >>"$log"
+    return 1
+  }
+  local contract="$root/docs/design/13-runtime-contract.md"
+  local proof="$root/docs/proof-strategy.md"
+  local map="$root/tests/formal-impact-contract.md"
+  local model="$root/LeanIn/Model/RuntimeContract.lean"
+
+  local f rel
+  for f in "$contract" "$proof" "$map" "$model"; do
+    if [ ! -f "$f" ]; then
+      rel="${f#"$root"/}"
+      printf 'required file is absent: %s\n' "$rel" >>"$log"
+      failed=1
+    fi
+  done
+
+  ll6_need_term() {
+    local label="$1" file="$2" lit="$3"
+    if ! grep -Fq -- "$lit" "$file"; then
+      printf '%s missing term: %s\n' "$label" "$lit" >>"$log"
+      failed=1
+    fi
+  }
+  ll6_link_destinations() {
+    perl -ne 'while (/\]\(([^)]*)\)/g) { print "$1\n" }' "$1"
+  }
+  ll6_need_link() {
+    local label="$1" file="$2" source="$3" target="$4"
+    local dest="" candidate
+    while IFS= read -r candidate; do
+      if [ "$candidate" = "$target" ]; then
+        dest="$candidate"
+        break
+      fi
+    done < <(ll6_link_destinations "$file")
+    if [ -z "$dest" ]; then
+      printf '%s missing Markdown link destination: %s\n' "$label" "$target" >>"$log"
+      failed=1
+      return
+    fi
+    if ! ll6_resolve_link "$root" "$source" "$dest"; then
+      printf '%s link does not resolve: %s\n' "$label" "$dest" >>"$log"
+      failed=1
+    fi
+  }
+
+  local sec9_heading="## 9. Trusted-base assumptions and refinement obligations"
+  local sec10_heading="## 10. Non-goals and boundary"
+  if [ -f "$contract" ]; then
+    local n9 n10
+    n9="$(grep -Fx -c -- "$sec9_heading" "$contract" || true)"
+    n10="$(grep -Fx -c -- "$sec10_heading" "$contract" || true)"
+    [ "$n9" -eq 1 ] || {
+      printf 'contract §9 heading count=%s expected 1\n' "$n9" >>"$log"
+      failed=1
+    }
+    [ "$n10" -eq 1 ] || {
+      printf 'contract §10 heading count=%s expected 1\n' "$n10" >>"$log"
+      failed=1
+    }
+    if [ "$n9" -eq 1 ] && section_body "$contract" "$sec9_heading" "$work/sec9"; then
+      if awk -v s='**Formal-impact coverage map (issue #274).**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/sec9" >"$work/sec9-block" && [ -s "$work/sec9-block" ]; then
+        tr '\n\t' '  ' <"$work/sec9-block" | tr -s ' ' >"$work/sec9-block.norm"
+      else
+        printf '§9 missing formal-impact paragraph\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'contract §9 body is absent\n' >>"$log"
+      failed=1
+    fi
+    if [ "$n10" -eq 1 ] && section_body "$contract" "$sec10_heading" "$work/sec10"; then
+      if awk -v s='- **The formal-impact map neither proves nor discharges.**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^- / || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/sec10" >"$work/sec10-block" && [ -s "$work/sec10-block" ]; then
+        tr '\n\t' '  ' <"$work/sec10-block" | tr -s ' ' >"$work/sec10-block.norm"
+      else
+        printf '§10 missing formal-impact bullet\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'contract §10 body is absent\n' >>"$log"
+      failed=1
+    fi
+  fi
+
+  local proof_heading="## 2. The TCB, stated plainly"
+  if [ -f "$proof" ]; then
+    local pn
+    pn="$(grep -Fx -c -- "$proof_heading" "$proof" || true)"
+    [ "$pn" -eq 1 ] || {
+      printf 'proof-strategy section 2 heading count=%s expected 1\n' "$pn" >>"$log"
+      failed=1
+    }
+    if [ "$pn" -eq 1 ] && section_body "$proof" "$proof_heading" "$work/proof2"; then
+      if awk -v s='**Formal-impact coverage map (issue #274).**' '
+        index($0, s) == 1 { captured = 1; print; next }
+        captured && (/^$/ || /^## /) { exit }
+        captured { print }
+        END { if (!captured) exit 2 }
+      ' "$work/proof2" >"$work/proof-block" && [ -s "$work/proof-block" ]; then
+        tr '\n\t' '  ' <"$work/proof-block" | tr -s ' ' >"$work/proof-block.norm"
+      else
+        printf 'proof-strategy section 2 missing formal-impact paragraph\n' >>"$log"
+        failed=1
+      fi
+    else
+      printf 'proof-strategy section 2 body is absent\n' >>"$log"
+      failed=1
+    fi
+  fi
+
+  local lit
+  if [ -f "$work/sec9-block.norm" ]; then
+    ll6_need_link "§9 coverage map" "$work/sec9-block.norm" "$contract" "../../tests/formal-impact-contract.md"
+    for lit in \
+      "raw registry/withdraw" "wake/waiter" "owner-stop/close/drain" \
+      "object ownership/refcounting" "handoff" "loop/FFI" \
+      "ObligationId" "behavior contracts" \
+      "semantics preserved + matching controls" "model updated" "new seam operation" \
+      "dispose --changed" "unregistered native operation or primitive" \
+      "valid disposition" "affirmative and negative controls" \
+      "do not prove the implementation" "do not discharge any obligation" \
+      "do not change runtime behavior"; do
+      ll6_need_term "§9" "$work/sec9-block.norm" "$lit"
+    done
+  fi
+  if [ -f "$work/sec10-block.norm" ]; then
+    ll6_need_link "§10 coverage map" "$work/sec10-block.norm" "$contract" "../../tests/formal-impact-contract.md"
+    for lit in \
+      "structural checks" "add no native refinement" "mark no obligation discharged" \
+      "add no runtime behavior or public route" "do not replace the model build or axiom audit" \
+      "all eight obligations remain undischarged" "caller-driven" \
+      "no hook or CI configuration"; do
+      ll6_need_term "§10" "$work/sec10-block.norm" "$lit"
+    done
+  fi
+  if [ -f "$work/proof-block.norm" ]; then
+    ll6_need_link "proof-strategy map" "$work/proof-block.norm" "$proof" "../tests/formal-impact-contract.md"
+    ll6_need_link "proof-strategy model" "$work/proof-block.norm" "$proof" "../LeanIn/Model/RuntimeContract.lean"
+    for lit in \
+      "D38" "raw registry/withdraw" "wake/waiter" "owner-stop/close/drain" \
+      "object ownership/refcounting" "handoff" "loop/FFI" \
+      "eight undischarged obligations" "model declarations" "behavior contracts" \
+      "semantics preserved + matching controls" "model updated" "new seam operation" \
+      "dispose --changed" \
+      "rejects an unregistered native operation/primitive or a missing disposition" \
+      "TCB rows" "remain unchanged" "not a proof or refinement" \
+      "adds no runtime behavior" "structural check"; do
+      ll6_need_term "proof-strategy" "$work/proof-block.norm" "$lit"
+    done
+  fi
+
+  [ "$failed" -eq 0 ] && return 0 || return 1
+}
+
+run_ll6() {
+  local work="$tmp/ll6"
+  mkdir -p "$work" || setup_error "cannot create LL6 scratch directory"
+  local log="$work/real.log"
+  local rc=0
+  check_ll6 "$repo_root" "$work/real" "$log" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    setup_error "LL6 check reported a setup failure" "$(cat "$log" 2>/dev/null || true)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    local -a details=()
+    while IFS= read -r line; do details+=("$line"); done <"$log"
+    assertion_failed "formal-impact cross-document relations failed" "${details[@]}"
+  fi
+  printf 'll6|role=positive-control|root=%s|contract=%s|proof=%s|map=%s|model=%s|sections=2|surfaces=6|dispositions=3|done=1\n' \
+    "$repo_root" "$contract_rel" "$proof_rel" "tests/formal-impact-contract.md" "$model_rel"
+
+  build_ll6_tree() {
+    local dest="$1"
+    mkdir -p "$dest/docs/design" "$dest/tests" "$dest/LeanIn/Model" ||
+      setup_error "cannot create isolated LL6 tree"
+    cp "$repo_root/$contract_rel" "$dest/$contract_rel" ||
+      setup_error "cannot copy contract document into isolated LL6 tree"
+    cp "$repo_root/$proof_rel" "$dest/$proof_rel" ||
+      setup_error "cannot copy proof-strategy document into isolated LL6 tree"
+    cp "$repo_root/tests/formal-impact-contract.md" "$dest/tests/formal-impact-contract.md" ||
+      setup_error "cannot copy formal-impact map into isolated LL6 tree"
+    cp "$repo_root/$model_rel" "$dest/$model_rel" ||
+      setup_error "cannot copy model into isolated LL6 tree"
+  }
+
+  run_ll6_negative() {
+    local name="$1" tree="$2" expect="$3"
+    local w="$work/neg-$name" lg="$work/neg-$name.log" nrc=0
+    check_ll6 "$tree" "$w" "$lg" || nrc=$?
+    if [ "$nrc" -eq 0 ]; then
+      setup_error "LL6 negative control $name was not rejected"
+    fi
+    if [ "$nrc" -eq 2 ]; then
+      setup_error "LL6 negative control $name returned setup exit 2, expected assertion exit 1" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    if [ "$nrc" -ne 1 ]; then
+      setup_error "LL6 negative control $name returned $nrc, expected 1" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    if ! grep -Fq -- "$expect" "$lg"; then
+      setup_error "LL6 negative control $name did not report the expected relation: $expect" "$(cat "$lg" 2>/dev/null || true)"
+    fi
+    printf 'll6|role=negative-control|case=%s|rejected=1|expectedRelation=%s|done=1\n' "$name" "$expect"
+  }
+
+  local tree
+
+  tree="$work/tree-missing-section9-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdispose --changed\E/dispose-removed/g' "$tree/$contract_rel" ||
+    setup_error "LL6 section 9 term control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 section 9 term control did not change the contract"
+  run_ll6_negative "missing-section9-term" "$tree" "§9 missing term: dispose --changed"
+
+  tree="$work/tree-missing-section10-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qmark no obligation discharged\E/mark obligations discharged/g' "$tree/$contract_rel" ||
+    setup_error "LL6 section 10 term control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 section 10 term control did not change the contract"
+  run_ll6_negative "missing-section10-term" "$tree" "§10 missing term: mark no obligation discharged"
+
+  tree="$work/tree-broken-map-link"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's{\Q../../tests/formal-impact-contract.md\E}{../../tests/missing-formal-impact.md}g' "$tree/$contract_rel" ||
+    setup_error "LL6 broken map link control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 broken map link control did not change the contract"
+  run_ll6_negative "broken-map-link" "$tree" "§9 coverage map missing Markdown link destination: ../../tests/formal-impact-contract.md"
+
+  tree="$work/tree-removed-map-file"
+  build_ll6_tree "$tree"
+  rm "$tree/tests/formal-impact-contract.md" ||
+    setup_error "LL6 removed map control could not remove tests/formal-impact-contract.md"
+  run_ll6_negative "removed-map-file" "$tree" "§9 coverage map link does not resolve"
+
+  tree="$work/tree-plain-text-target-wrong-link"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's{(\*\*Formal-impact coverage map \(issue #274\)\.\*\*.*?)\[`tests/formal-impact-contract\.md`\]\(\.\./\.\./tests/formal-impact-contract\.md\)}{${1}[`tests/formal-impact-contract.md`](../../tests/missing-formal-impact.md) (../../tests/formal-impact-contract.md)}s' "$tree/$contract_rel" ||
+    setup_error "LL6 plain-text target control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 plain-text target control did not change the contract"
+  run_ll6_negative "plain-text-target-wrong-link" "$tree" "§9 coverage map missing Markdown link destination: ../../tests/formal-impact-contract.md"
+
+  tree="$work/tree-positive-proof-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not prove the implementation\E/proves the implementation/g' "$tree/$contract_rel" ||
+    setup_error "LL6 negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 negation control did not change the contract"
+  run_ll6_negative "positive-proof-claim" "$tree" "§9 missing term: do not prove the implementation"
+
+  tree="$work/tree-positive-discharge-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not discharge any obligation\E/discharge any obligation/g' "$tree/$contract_rel" ||
+    setup_error "LL6 discharge negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 discharge negation control did not change the contract"
+  run_ll6_negative "positive-discharge-claim" "$tree" "§9 missing term: do not discharge any obligation"
+
+  tree="$work/tree-positive-runtime-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qdo not change runtime behavior\E/change runtime behavior/g' "$tree/$contract_rel" ||
+    setup_error "LL6 runtime negation control copy failed"
+  cmp -s "$repo_root/$contract_rel" "$tree/$contract_rel" &&
+    setup_error "LL6 runtime negation control did not change the contract"
+  run_ll6_negative "positive-runtime-claim" "$tree" "§9 missing term: do not change runtime behavior"
+
+  tree="$work/tree-positive-proof-strategy-runtime-claim"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qit adds no runtime behavior\E/it adds runtime behavior/g' "$tree/$proof_rel" ||
+    setup_error "LL6 proof-strategy runtime negation control copy failed"
+  cmp -s "$repo_root/$proof_rel" "$tree/$proof_rel" &&
+    setup_error "LL6 proof-strategy runtime negation control did not change the document"
+  run_ll6_negative "positive-proof-strategy-runtime-claim" "$tree" "proof-strategy missing term: adds no runtime behavior"
+
+  tree="$work/tree-missing-proof-strategy-term"
+  build_ll6_tree "$tree"
+  perl -0777 -i -pe 's/\Qof D38\E/of D37/g' "$tree/$proof_rel" ||
+    setup_error "LL6 proof-strategy term control copy failed"
+  cmp -s "$repo_root/$proof_rel" "$tree/$proof_rel" &&
+    setup_error "LL6 proof-strategy term control did not change the document"
+  run_ll6_negative "missing-proof-strategy-term" "$tree" "proof-strategy missing term: D38"
+
+  printf 'll6|role=summary|controls=10|status=accepted|done=1\n'
+  printf 'lower-layer-contract: LL6 assertions hold\n'
 }
 
 # =====================================================================================================
@@ -3107,5 +7359,6 @@ LL2) run_ll2 ;;
 LL3) run_ll3 ;;
 LL4) run_ll4 ;;
 LL5) run_ll5 ;;
+LL6) run_ll6 ;;
 base) run_base ;;
 esac

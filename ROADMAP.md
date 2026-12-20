@@ -1,15 +1,6 @@
-# Roadmap: 0.26.0 echo profile follow-ups
+# Roadmap: 0.27.0 performance and verified-core start
 
-The v0.25.0 CPU-time profile of the async echo put most remaining user-space cost above the native
-seam: Lean heap/refcount/GC is still the largest bucket, with remaining lock/syscall and
-scheduler/executor work next. This line starts three follow-ups from that profile: D254 makes
-single-owner direct delivery usable on the ordinary `serveShared`/echo route and includes the bounded
-#232 S2 pinned-body-await measurement; A255 reduces remaining per-suspension Lean
-allocation/refcount/shared-marking cost; L256 reduces remaining lock/syscall and scheduler/executor
-hot-path cost. All preserve observable semantics, owner-lane/stop/close/no-loss contracts and the
-benchmark protocol; R248 is pulled in after L256 as a bounded triage/fix item for the native-registration
-NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-runtime expectations first;
-#232 S2 is not a separate parallel implementation item.
+The accepted C218 bounded abstract freeze is already merged into this release. This wave keeps the next release balanced and bounded: P264 starts pure-Lean concrete refinement for one serialized core slice; S273 is a time-boxed Sealean/C-proof-route spike with no toolchain commitment; C275 profiles the 64-connection/multi-worker saturation regime after the v0.26.1 #261 slice-A patch lands; F274 adds a small formal-impact map/CI disposition after P264. The separate v0.26.1 patch lane carries the raw-registry speedup; it is merged into 0.27 before release.
 
 ```json
 {
@@ -17,163 +8,251 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
   "amendments": [
     {
       "revision": 2,
-      "source": "#proposal",
-      "reason": "L256 needs a focused lock/executor contract pair and raw benchmark records",
+      "source": "#user",
+      "reason": "C275 adds §20 to PERFORMANCE; authorize EA1/MD7 doc-pin updates",
       "changes": [
         {
-          "item": "L256",
+          "item": "C275",
           "field": "ownedPaths",
           "kind": "scope",
           "from": [
-            "LeanIn/Sched/Executor.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Task/Sync.lean",
-            "LeanIn/Runtime/Io.lean",
-            "c/netuv.c",
-            "LeanIn/Test/Control.lean",
-            "LeanIn/Exe/Controls.lean",
-            "docs/PERFORMANCE.md"
+            "docs/PERFORMANCE.md",
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results"
           ],
           "to": [
-            "LeanIn/Sched/Executor.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Task/Sync.lean",
-            "LeanIn/Runtime/Io.lean",
-            "c/netuv.c",
-            "LeanIn/Test/Control.lean",
-            "LeanIn/Exe/Controls.lean",
             "docs/PERFORMANCE.md",
-            "tests/lock-executor-hotpath-contract.md",
-            "tests/lock-executor-hotpath-contract.sh",
-            "bench/results"
+            "bench/run.sh",
+            "bench/PROTOCOL.md",
+            "bench/results",
+            "tests/echo-allocation-contract.md",
+            "tests/echo-allocation-contract.sh",
+            "tests/machine-direct-connection-contract.md",
+            "tests/machine-direct-connection-contract.sh"
           ]
         }
       ]
     },
     {
       "revision": 3,
-      "source": "#proposal",
-      "reason": "D254 ordinary serveShared direct delivery makes two design-doc fallback passages stale; authorize correction and matching MD7 pins",
+      "source": "#user",
+      "reason": "P264 wiki identified summary/history omissions in decisions/glossary/interface; authorize doc updates",
       "changes": [
         {
-          "item": "D254",
+          "item": "P264",
           "field": "ownedPaths",
-          "kind": "scope",
+          "kind": "ownership",
           "from": [
-            "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
-            "docs/PERFORMANCE.md",
-            "docs/interface.md",
-            "docs/async-guide.md"
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md"
           ],
           "to": [
-            "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
-            "docs/PERFORMANCE.md",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md"
-          ]
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md",
+            "docs/decisions.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md"
+          ],
+          "basis": "boundary"
         }
       ]
     },
     {
       "revision": 4,
-      "source": "#proposal",
-      "reason": "D254 MD8/MD9 fixture lines change DC1 M3b totals; authorize census re-pin",
+      "source": "#user",
+      "reason": "C265 wiki found unowned stale claims and contract index omissions; authorize docs updates",
       "changes": [
         {
-          "item": "D254",
+          "item": "C265",
           "field": "ownedPaths",
-          "kind": "scope",
+          "kind": "ownership",
           "from": [
-            "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
-            "docs/PERFORMANCE.md",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md"
+            "tests/sync-core-channel-trace-contract.md",
+            "tests/sync-core-channel-trace-contract.sh",
+            "tests/sync-core-channel-trace-driver.c",
+            "c/sync_core.c",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/design/00-glossary.md",
+            "docs/interface.md"
           ],
           "to": [
-            "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
-            "docs/PERFORMANCE.md",
+            "tests/sync-core-channel-trace-contract.md",
+            "tests/sync-core-channel-trace-contract.sh",
+            "tests/sync-core-channel-trace-driver.c",
+            "c/sync_core.c",
+            "LeanIn/Model/RuntimeContract.lean",
+            "tests/lower-layer-contract.md",
+            "tests/lower-layer-contract.sh",
+            "docs/design/13-runtime-contract.md",
+            "docs/proof-strategy.md",
+            "docs/design/00-glossary.md",
             "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md",
-            "tests/dogfood-census-contract.md",
-            "tests/dogfood-census-contract.sh"
-          ]
+            "docs/decisions.md",
+            "docs/primitive-theory.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/design/03-synchronization.md"
+          ],
+          "basis": "boundary"
         }
       ]
     },
     {
       "revision": 5,
       "source": "#proposal",
-      "reason": "D254 census re-pin also changes DM6's hardcoded M3b census consistency pin",
+      "reason": "E276 wiki doc-gap: update stale sharedPush wake claim in design/02-sharing and drifted Basic.lean line citation in decisions.md",
       "changes": [
         {
-          "item": "D254",
+          "item": "E276",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "E276 census re-pin: LH5/contract marker lines changed DC1 M3a/M3b",
+      "changes": [
+        {
+          "item": "E276",
           "field": "ownedPaths",
           "kind": "scope",
           "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
             "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
             "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
             "docs/PERFORMANCE.md",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md"
+          ],
+          "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "E276 census re-pin: include DM6 census consistency pins",
+      "changes": [
+        {
+          "item": "E276",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
+            "LeanIn/Runtime/Io.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
+            "LeanIn/Exe/DefuncEcho.lean",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
+            "docs/PERFORMANCE.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
             "tests/dogfood-census-contract.md",
             "tests/dogfood-census-contract.sh"
           ],
           "to": [
+            "LeanIn/Sched/Executor.lean",
+            "LeanIn/Runtime/Basic.lean",
             "LeanIn/Runtime/Io.lean",
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Async.lean",
+            "LeanIn/Task/Basic.lean",
+            "LeanIn/Task/Sync.lean",
+            "c/netuv.c",
             "LeanIn/Exe/DefuncEcho.lean",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/caller-multicarrier-serve-contract.md",
-            "tests/caller-multicarrier-serve-contract.sh",
+            "LeanIn/Test/Control.lean",
+            "LeanIn/Exe/Controls.lean",
+            "tests/lock-executor-hotpath-contract.md",
+            "tests/lock-executor-hotpath-contract.sh",
+            "tests/multi-carrier.sh",
+            "bench/results",
             "docs/PERFORMANCE.md",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md",
+            "docs/design/02-sharing.md",
+            "docs/decisions.md",
             "tests/dogfood-census-contract.md",
             "tests/dogfood-census-contract.sh",
             "tests/direct-machine-fast-path-contract.md",
@@ -181,139 +260,10 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
           ]
         }
       ]
-    },
-    {
-      "revision": 6,
-      "source": "#proposal",
-      "reason": "A255 eligible-raw-effect helper emission makes design/compiled-machine docs stale; authorize docs and matching doc pins",
-      "changes": [
-        {
-          "item": "A255",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "LeanIn/Async.lean",
-            "LeanIn/Async/Machine.lean",
-            "LeanIn/Task/Basic.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/echo-allocation-contract.md",
-            "tests/echo-allocation-contract.sh",
-            "docs/PERFORMANCE.md"
-          ],
-          "to": [
-            "LeanIn/Async.lean",
-            "LeanIn/Async/Machine.lean",
-            "LeanIn/Task/Basic.lean",
-            "LeanIn/Exe/DefuncEcho.lean",
-            "tests/echo-allocation-contract.md",
-            "tests/echo-allocation-contract.sh",
-            "docs/PERFORMANCE.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md",
-            "docs/async-guide.md",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    },
-    {
-      "revision": 7,
-      "source": "#proposal",
-      "reason": "L256 integration with merged D254/A255 requires updating doc pins and Executor line-range links",
-      "changes": [
-        {
-          "item": "L256",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "LeanIn/Sched/Executor.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Task/Sync.lean",
-            "LeanIn/Runtime/Io.lean",
-            "c/netuv.c",
-            "LeanIn/Test/Control.lean",
-            "LeanIn/Exe/Controls.lean",
-            "docs/PERFORMANCE.md",
-            "tests/lock-executor-hotpath-contract.md",
-            "tests/lock-executor-hotpath-contract.sh",
-            "bench/results"
-          ],
-          "to": [
-            "LeanIn/Sched/Executor.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Task/Sync.lean",
-            "LeanIn/Runtime/Io.lean",
-            "c/netuv.c",
-            "LeanIn/Test/Control.lean",
-            "LeanIn/Exe/Controls.lean",
-            "docs/PERFORMANCE.md",
-            "tests/lock-executor-hotpath-contract.md",
-            "tests/lock-executor-hotpath-contract.sh",
-            "bench/results",
-            "tests/echo-allocation-contract.md",
-            "tests/echo-allocation-contract.sh",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "docs/design/02-sharing.md"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    },
-    {
-      "revision": 8,
-      "source": "#proposal",
-      "reason": "P259 new public servePinned io row and accepted-pinned root-verb docs require doc/pin/census updates",
-      "changes": [
-        {
-          "item": "P259",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Exe/Controls.lean",
-            "LeanIn/Test/Control.lean",
-            "tests/pinned-caller-owned-serve-contract.md",
-            "tests/pinned-caller-owned-serve-contract.sh",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md"
-          ],
-          "to": [
-            "LeanIn/Runtime/Net.lean",
-            "LeanIn/Runtime/Basic.lean",
-            "LeanIn/Exe/Controls.lean",
-            "LeanIn/Test/Control.lean",
-            "tests/pinned-caller-owned-serve-contract.md",
-            "tests/pinned-caller-owned-serve-contract.sh",
-            "docs/interface.md",
-            "docs/async-guide.md",
-            "docs/design/07-compiled-machines.md",
-            "docs/design/12-machine-spec.md",
-            "tests/machine-direct-connection-contract.md",
-            "tests/machine-direct-connection-contract.sh",
-            "tests/compiled-item-guard-contract.md",
-            "tests/compiled-item-guard-contract.sh",
-            "tests/direct-machine-fast-path-contract.md",
-            "tests/direct-machine-fast-path-contract.sh",
-            "tests/dogfood-census-contract.md",
-            "tests/dogfood-census-contract.sh",
-            "docs/design/04-pinning.md",
-            "docs/pinned-conn.md",
-            "docs/decisions.md",
-            "docs/design/06-io-and-timers.md"
-          ],
-          "basis": "boundary"
-        }
-      ]
     }
   ],
-  "collector": "dag/0.26",
-  "base": "b79cb0d482c651a50b30d4999c8f9fa90b429cb0",
+  "collector": "dag/0.27",
+  "base": "8e75510b78165c89c7d1f1207c4e1de42dc093f8",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
@@ -321,178 +271,239 @@ NR8-timeout/NR9/NR13/NR24-NR26 gate failures (#248), deciding fixture-versus-run
   "interfaces": [],
   "items": [
     {
-      "id": "D254",
-      "title": "Post-v0.25 echo profile: ordinary single-owner direct delivery and pinned-body-await measurement (#254)",
-      "outcome": "The ordinary single-owner serveShared/echo route can use direct connection delivery without a separate public entry point, preserving the shared Conn/Async.Op.Interface contract, owner-lane/stop/close/abort/no-loss semantics and deterministic fallback for cross-thread or control events; callgrind and CPU-time profile deltas plus paired throughput evidence are recorded with limits and no timing threshold. As a bounded part, the compiled pinned-body-await / owner-origin-commit shape from #232 S2 is profiled; if material the lower-cost await is implemented through the same owner-lane/direct-delivery mechanism preserving #217/#224/#233 semantics, otherwise evidence is recorded and S2 remains deferred/closed.",
+      "id": "P264",
+      "title": "sync_core channel: concrete Lean state machine and refinement/mutation proofs (#264)",
+      "outcome": "A pure Lean concrete state/transition model for the c/sync_core.c channel operation family is defined and proved to refine the accepted C218 channel/close/waiter obligations under the single-mutex serialization assumption, with mutation controls for wrong waiter/wake/close/credit behavior. The result is a concrete-model proof, not a claim that the C source is proved or that weak-memory behavior is covered; explicit trust assumptions and limits are recorded.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/Runtime/Io.lean",
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Async.lean",
-        "LeanIn/Exe/DefuncEcho.lean",
-        "tests/machine-direct-connection-contract.md",
-        "tests/machine-direct-connection-contract.sh",
-        "tests/caller-multicarrier-serve-contract.md",
-        "tests/caller-multicarrier-serve-contract.sh",
+        "LeanIn/Model/RuntimeContract.lean",
+        "tests/lower-layer-contract.md",
+        "tests/lower-layer-contract.sh",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/primitive-theory.md",
+        "docs/decisions.md",
+        "docs/design/00-glossary.md",
+        "docs/interface.md"
+      ],
+      "overlap": "advisory",
+      "order": 1,
+      "overlapNote": "Pure-Lean model/docs work; shares docs/tests with S273/F274 and is integrated by the conductor. No runtime/C change.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "concrete Lean state/transition model for the sync_core channel slice with kernel-checked refinement to the accepted abstract model and named mutation controls",
+        "lake build and LL4 axiom audit green with no sorry and only the allowed axioms; lower-layer contract/evidence docs updated with the explicit concrete-model-only limit",
+        "no C-source or weak-memory refinement claim added"
+      ],
+      "commit": "model: add sync_core channel concrete state machine and refinement proofs"
+    },
+    {
+      "id": "S273",
+      "title": "Sealean/C-proof-route spike: fit for the verified native core (#273)",
+      "outcome": "A time-boxed spike evaluates Sealean as a C-source proof route for the verified native core without committing the release to it. It records exactly what Sealean can and cannot cover today, attempts or performs one minimal sequential-helper/slice translation or proof check, and produces a go/no-go recommendation among Sealean-style C semantics, another C verifier/C semantics, or verified codegen for the #273 route, with gaps and costs stated.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/decisions.md",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/design/15-native-verification-spike.md"
+      ],
+      "overlap": "advisory",
+      "order": 2,
+      "overlapNote": "Research/decision spike; no runtime or C implementation changes. Shares design/decision docs with P264/F274 and is integrated by the conductor.",
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "written Sealean/C-proof-route fit map against the verified-core issue list with observed evidence from the public sealean revision and one minimal prototype or attempted translation/proof",
+        "explicit gaps for the concurrent cores (globals, structs, pointer depth, pthread/C11 atomics, FFI/GC), a go/no-go recommendation and a cost/scope statement; no toolchain commitment",
+        "no production code changes and no refactor of LeanIn to Sealean; docs record the decision and open questions"
+      ],
+      "commit": "docs: spike Sealean fit for native C refinement"
+    },
+    {
+      "id": "C275",
+      "title": "Capacity profile: 64-connection and multi-worker saturation on the 0.27 tree (#275)",
+      "outcome": "The 64-connection/multi-worker saturation regime is profiled on the 0.27 tree with the v0.26.1 #261 slice-A patch included, separating per-symbol/bucket costs for Lean heap/refcount/GC, locks/syscalls, scheduler/executor and loop/libuv/FFI. Raw records and a PERFORMANCE section state commits, commands, load and limits; the evidence decides whether #261 slice B, another bounded optimization or #188 is next.",
+      "dependsOn": [],
+      "ownedPaths": [
         "docs/PERFORMANCE.md",
-        "docs/interface.md",
-        "docs/async-guide.md",
-        "docs/design/07-compiled-machines.md",
-        "docs/design/12-machine-spec.md",
+        "bench/run.sh",
+        "bench/PROTOCOL.md",
+        "bench/results",
+        "tests/echo-allocation-contract.md",
+        "tests/echo-allocation-contract.sh",
+        "tests/machine-direct-connection-contract.md",
+        "tests/machine-direct-connection-contract.sh"
+      ],
+      "overlap": "advisory",
+      "order": 3,
+      "overlapNote": "Starts after the v0.26.1 R261A patch is merged into the 0.27 tree; shares PERFORMANCE only with the patch and is integrated by the conductor.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "raw 64-connection/multi-worker saturation profile records with commit/date/commands/load/limits and no timing threshold; CPU-time and Callgrind buckets/symbols where available",
+        "server capacity separated from client/ceiling; scaling shapes and existing contracts untouched",
+        "decision note for #261 slice B vs another bounded optimization vs #188 recorded on the issues"
+      ],
+      "commit": "perf: profile 64-connection saturation on the 0.27 tree"
+    },
+    {
+      "id": "F274",
+      "title": "Formal-impact map and CI disposition for native-seam changes (#274)",
+      "outcome": "A checked coverage map links native-seam/runtime subsystems and operations to C218 model obligations and behavior contracts, and a lightweight formal-impact disposition is required for changes touching raw registry/withdraw, wake/waiter, owner-stop/close/drain, ownership, handoff or loop/FFI. Missing dispositions or unregistered primitives are detected without changing runtime behavior.",
+      "dependsOn": [
+        "P264"
+      ],
+      "ownedPaths": [
+        "tests/lower-layer-contract.md",
+        "tests/lower-layer-contract.sh",
+        "tests/formal-impact-contract.md",
+        "tests/formal-impact-contract.sh",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md"
+      ],
+      "overlap": "advisory",
+      "order": 4,
+      "overlapNote": "Follows P264; shares docs/lower-layer checks with P264 and is integrated by the conductor. No runtime code changes.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "machine-checkable coverage map/inventory linking subsystems and operations to model obligations and contract tests",
+        "self-control rejects an unregistered operation or missing disposition; existing lower-layer/model checks stay green",
+        "docs explain the disposition without workflow jargon in runtime source"
+      ],
+      "commit": "test: map native-seam formal impact and require dispositions"
+    },
+    {
+      "id": "E276",
+      "title": "Shared-executor and multi-carrier dispatch/wake optimization after the 64-connection capacity profile (#276)",
+      "outcome": "The dominant shared-executor/multi-carrier dispatch, wake and owner-route cost identified by C275 is attributed and reduced with bounded changes, preserving public APIs and exact no-lost-wake, owner-lane, stop/close/abort, gate-eligibility and formal-impact semantics. Before/after w1/w2/w4/w8 evidence records instructions/locks/buckets and paired medians/ranges without timing thresholds.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "LeanIn/Sched/Executor.lean",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Io.lean",
+        "LeanIn/Task/Basic.lean",
+        "LeanIn/Task/Sync.lean",
+        "c/netuv.c",
+        "LeanIn/Exe/DefuncEcho.lean",
+        "LeanIn/Test/Control.lean",
+        "LeanIn/Exe/Controls.lean",
+        "tests/lock-executor-hotpath-contract.md",
+        "tests/lock-executor-hotpath-contract.sh",
+        "tests/multi-carrier.sh",
+        "bench/results",
+        "docs/PERFORMANCE.md",
+        "docs/design/02-sharing.md",
+        "docs/decisions.md",
         "tests/dogfood-census-contract.md",
         "tests/dogfood-census-contract.sh",
         "tests/direct-machine-fast-path-contract.md",
         "tests/direct-machine-fast-path-contract.sh"
       ],
       "overlap": "advisory",
-      "order": 1,
-      "overlapNote": "Shared runtime and performance-doc surfaces with A255/L256 are integrated by the conductor; D254 owns the ordinary direct-delivery path and the #232 S2 measurement decision.",
+      "order": 5,
+      "overlapNote": "Starts after C275's decision (C275 merged); shares Executor/Io/controls with D247 and is integrated by the conductor. No API/contract change.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "focused contract pins ordinary single-owner route selection, direct delivery, fallback on cross-thread/control events and preserved owner/stop/close/no-loss semantics",
-        "recorded callgrind instruction/lock counts and post-v0.25 CPU-time profile deltas on echo/H1 with raw records and stated limits; no timing threshold",
-        "bounded pinned-body-await / owner-origin-commit measurement with a clear material/not-material disposition for #232 S2",
-        "existing PR/MA/MB/LI/CMS/PA/SC/MD contracts remain green; no separate public API requirement"
+        "before/after raw 64-connection/multi-worker w1/w2/w4/w8 evidence with commit/date/commands/load/limits, bucket/symbol attribution and paired medians/ranges; no timing threshold",
+        "focused contract for changed dispatch/wake semantics and limits plus existing PR/MA/LI/CMS/PA/SC/SD/TO/RM/raw-registry/multi-carrier checks green",
+        "formal-impact disposition for any touched native seam/raw registry/wake/owner-stop path; no owner-lane/stop/close/abort/no-lost-wake regression"
       ],
-      "commit": "runtime: extend single-owner direct delivery to ordinary serveShared route"
+      "commit": "perf: reduce shared-executor multi-carrier dispatch and wake cost"
     },
     {
-      "id": "A255",
-      "title": "Post-v0.25 echo profile: reduce remaining per-suspension Lean allocation, refcount and shared-marking costs (#255)",
-      "outcome": "An inclusive callgraph and allocation-site profile identifies the remaining per-operation Lean allocation/refcount/GC paths in the compiled async echo, and the avoidable per-suspension state/capture/closure, owner-local/shared-marking and temporary-object costs are measurably reduced without changing machine, awaitability, cancellation/abort or owner-lane contracts; before/after callgrind and allocation evidence plus paired throughput evidence are recorded with limits and no timing threshold.",
+      "id": "H188",
+      "title": "Machine-entry/native-driver spike after the 0.27 capacity profile (#188)",
+      "outcome": "A time-boxed deep spike evaluates the executor Lean-side substrate re-expressed as machine entries and/or a native machine driver, using C275's saturation attribution to decide whether moving stepping/operation dispatch below the Lean object/lock/scheduler layer is architecturally worth doing. It records one prototype or measured model, the GC/ownership/continuation boundary, costs, risks and a go/no-go recommendation; no production code commitment.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/Async.lean",
-        "LeanIn/Async/Machine.lean",
-        "LeanIn/Task/Basic.lean",
-        "LeanIn/Exe/DefuncEcho.lean",
-        "tests/echo-allocation-contract.md",
-        "tests/echo-allocation-contract.sh",
-        "docs/PERFORMANCE.md",
-        "docs/design/07-compiled-machines.md",
+        "docs/design/16-machine-entry-spike.md",
+        "docs/design/13-runtime-contract.md",
         "docs/design/12-machine-spec.md",
-        "docs/async-guide.md",
-        "tests/machine-direct-connection-contract.md",
-        "tests/machine-direct-connection-contract.sh"
+        "docs/decisions.md",
+        "docs/proof-strategy.md"
       ],
       "overlap": "advisory",
-      "order": 2,
-      "overlapNote": "A255 owns the compiled async/task allocation path; shared Async/DefuncEcho/performance-doc surfaces with D254/L256 are integrated by the conductor.",
-      "profile": "Standard",
+      "order": 6,
+      "overlapNote": "Research/decision spike; no runtime/C implementation changes. Shares design/decision docs with the native-verification track and is integrated by the conductor.",
+      "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "inclusive callgraph/allocation-site evidence on the v0.25.0 echo baseline and final tree, separating object-count reduction from allocator effects",
-        "deterministic callgrind instruction/refcount/GC evidence and paired same-host throughput with limits; no timing threshold",
-        "existing async/machine/owner-lane/stop/cancel and contract gates remain green; no observable semantic change"
+        "written machine-entry/native-driver fit map anchored in C275 buckets and current machine/await paths",
+        "one bounded prototype or executable model/measurement showing expected cost movement and explicit GC/ownership/continuation/ABI boundaries, costs and risks",
+        "go/no-go recommendation and smallest next slice; no production code or contract commitment"
       ],
-      "commit": "perf: reduce remaining compiled async echo allocation and refcount cost"
+      "commit": "docs: spike machine-entry and native-driver boundary"
     },
     {
-      "id": "L256",
-      "title": "Post-v0.25 echo profile: reduce remaining lock/syscall and scheduler/executor hot-path costs (#256)",
-      "outcome": "Inclusive callchain profiling identifies the remaining lock/syscall and executor hot paths, and owner-thread direct/borrowed paths reduce per-event mutex, wake and scheduler work with explicit fallback for foreign completions and stop/close/control events; callgrind lock counts and post-v0.25 CPU-time profile deltas plus paired throughput are recorded with limits and no timing threshold, preserving no-lost-wake, owner-lane and pinned contracts.",
+      "id": "D247",
+      "title": "Stop-drain SD18T/SD18TN/SD24 hang: lost close settlement and stop ordering (#247)",
+      "outcome": "The pre-existing stop-drain hang family (SD18T/SD18TN/SD24/SD11) is diagnosed and fixed at the root cause: a lost close settlement or stop ordering defect around PinnedClient/owner-stop settlement and drain ordering. Focused stop/close/no-lost-settlement contracts pass on the fixed tree with base observations recorded; existing cancellation/drain/owner-lane contracts stay green.",
       "dependsOn": [],
       "ownedPaths": [
         "LeanIn/Sched/Executor.lean",
-        "LeanIn/Runtime/Basic.lean",
-        "LeanIn/Task/Sync.lean",
         "LeanIn/Runtime/Io.lean",
-        "c/netuv.c",
+        "LeanIn/Runtime/Basic.lean",
+        "LeanIn/Runtime/Net.lean",
         "LeanIn/Test/Control.lean",
         "LeanIn/Exe/Controls.lean",
-        "docs/PERFORMANCE.md",
+        "tests/stop-drain-contract.md",
+        "tests/stop-drain-contract.sh",
         "tests/lock-executor-hotpath-contract.md",
         "tests/lock-executor-hotpath-contract.sh",
-        "bench/results",
-        "tests/echo-allocation-contract.md",
-        "tests/echo-allocation-contract.sh",
-        "tests/machine-direct-connection-contract.md",
-        "tests/machine-direct-connection-contract.sh",
-        "docs/design/02-sharing.md"
+        "docs/design/05-cancellation.md",
+        "docs/design/06-io-and-timers.md",
+        "docs/interface.md"
       ],
       "overlap": "advisory",
-      "order": 3,
-      "overlapNote": "L256 owns scheduler/executor and lock/waiter hot paths; shared Runtime/Io and performance-doc surfaces with D254/A255 are integrated by the conductor.",
+      "order": 7,
+      "overlapNote": "Correctness item shares Executor/Io/controls with E276; both are bounded and integrated by the conductor. Base failures SD18T/SD18TN/SD24/SD11 already reproduced on 3be602b.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "inclusive callchain evidence for remaining mutex/syscall and executor symbols with raw records and limits",
-        "focused contracts for owner-thread direct/borrowed paths and foreign/control-event fallback; existing owner-lane/stop/no-lost-wake/pinned contracts remain green",
-        "callgrind pthread/uv lock counts and post-v0.25 CPU-time profile deltas with paired throughput limits; no timing threshold"
+        "root-cause diagnosis with base/fixed observations for SD18T/SD18TN/SD24/SD11; no timeout/skip masking or assertion weakening",
+        "focused stop-drain/settlement contract and existing stop/deadline/scope/cancellation/owner-lane checks green",
+        "no runtime behavior outside stop/close settlement/order changed; docs updated for any corrected semantics"
       ],
-      "commit": "perf: reduce remaining echo lock and executor hot-path cost"
+      "commit": "runtime: fix stop-drain lost close settlement and ordering"
     },
     {
-      "id": "R248",
-      "title": "Native-registration gate triage and fix: NR8-timeout/NR9/NR13/NR24-NR26 on base 3be602b (#248)",
-      "outcome": "The native-registration failures on base 3be602b are triaged to an explicit fixture-versus-runtime disposition: legacy/ticketed raw-registry symbol expectations and unbound-context semantics are repaired either in the test/fixture contract or in runtime behavior, with base/fixed evidence; the six failing selectors NR8-timeout, NR9, NR13, NR24, NR25 and NR26 pass under the corrected contract without weakening any real owner/publication or stop-refusal assertion.",
-      "dependsOn": [
-        "L256"
-      ],
+      "id": "C265",
+      "title": "sync_core channel: C trace driver and differential conformance harness (#265)",
+      "outcome": "A test-only C driver exercises the real exported c/sync_core.c channel operations and emits a deterministic transition/state trace, and a differential harness compares it with the P264 concrete Lean model on scripted and bounded exhaustive/random schedules. The result is empirical C-to-concrete-model conformance evidence with explicit platform/mutex assumptions, not a C-source proof or weak-memory claim.",
+      "dependsOn": [],
       "ownedPaths": [
-        "tests/native-registration-contract.md",
-        "tests/native-registration-contract.sh",
-        "tests/native-registration-driver.c",
-        "LeanIn/Test/Control.lean",
-        "LeanIn/Exe/Controls.lean",
-        "LeanIn/Runtime/Io.lean",
-        "c/netuv.c"
-      ],
-      "overlap": "advisory",
-      "order": 4,
-      "overlapNote": "Queued after L256 because it shares Runtime/Io, netuv and controls surfaces; no separate native-registration feature work.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "base 3be602b and fixed-tree observations for the six failing selectors, with an explicit legacy-ticketed/unbound-context expectation decision",
-        "focused native-registration contract scenarios pass after the repair; real owner/publication and stop-refusal assertions remain unchanged",
-        "no unrelated runtime behavior change; docs state the settled expectation where relevant"
-      ],
-      "commit": "fix: reconcile native-registration expectations and unbound-context behavior"
-    },
-    {
-      "id": "P259",
-      "title": "Public pinned caller-owned serve entry for PinnedConn bodies (#259)",
-      "outcome": "A public caller-owned serve entry accepts a listener on a caller-owned CarrierLoop with count?/announce/stop-safe drain and launches each accepted connection's supplied PinnedConn -> Pinned Unit body on the accepting worker's owner lane with pinned delivery installed, without blocking the accept loop on the body handle; typed refusals for non-owner/unregistered/stopped lanes and a matching executable contract/control; existing public APIs and serveShared/servePinned/servePinnedJoin/serveSingleOwner contracts remain unchanged.",
-      "dependsOn": [
-        "L256"
-      ],
-      "ownedPaths": [
-        "LeanIn/Runtime/Net.lean",
-        "LeanIn/Runtime/Basic.lean",
-        "LeanIn/Exe/Controls.lean",
-        "LeanIn/Test/Control.lean",
-        "tests/pinned-caller-owned-serve-contract.md",
-        "tests/pinned-caller-owned-serve-contract.sh",
+        "tests/sync-core-channel-trace-contract.md",
+        "tests/sync-core-channel-trace-contract.sh",
+        "tests/sync-core-channel-trace-driver.c",
+        "c/sync_core.c",
+        "LeanIn/Model/RuntimeContract.lean",
+        "tests/lower-layer-contract.md",
+        "tests/lower-layer-contract.sh",
+        "docs/design/13-runtime-contract.md",
+        "docs/proof-strategy.md",
+        "docs/design/00-glossary.md",
         "docs/interface.md",
-        "docs/async-guide.md",
-        "docs/design/07-compiled-machines.md",
-        "docs/design/12-machine-spec.md",
-        "tests/machine-direct-connection-contract.md",
-        "tests/machine-direct-connection-contract.sh",
-        "tests/compiled-item-guard-contract.md",
-        "tests/compiled-item-guard-contract.sh",
-        "tests/direct-machine-fast-path-contract.md",
-        "tests/direct-machine-fast-path-contract.sh",
-        "tests/dogfood-census-contract.md",
-        "tests/dogfood-census-contract.sh",
-        "docs/design/04-pinning.md",
-        "docs/pinned-conn.md",
         "docs/decisions.md",
-        "docs/design/06-io-and-timers.md"
+        "docs/primitive-theory.md",
+        "README.md",
+        "AGENTS.md",
+        "docs/design/03-synchronization.md"
       ],
       "overlap": "advisory",
-      "order": 5,
-      "overlapNote": "Queued after L256; shares Runtime/Basic and controls with L256/R248 and is integrated by the conductor. Existing serveShared/servePinned/servePinnedJoin/serveSingleOwner behavior is not replaced.",
+      "order": 8,
+      "overlapNote": "Follows P264 (merged); touches tests and lower-layer docs/model alignment only, integrated by the conductor.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "focused contract proves caller-owned accept/count/announce/stop-safe drain, non-blocking per-accepted PinnedConn body launch on the accepting owner lane with pinned delivery, typed lane/registration/liveness refusals, and no accept-loop blocking",
-        "existing pinned/caller-owned/serve/owner-lane/stop/no-loss contracts stay green",
-        "docs update interface/async-guide/design pages with the exact public entry, non-awaiting launch, refusal and drain contract; awaitability/pin updates only as mechanically required"
+        "test-only C trace driver over real exported sync_core channel operations with deterministic scripted traces and a bounded generated schedule suite",
+        "differential harness compares C traces with the concrete Lean model and rejects mutation/negative controls; explicit pthread/mutex/ABI assumptions and C-source-proof limit stated",
+        "no production behavior change; existing build/LL/raw-registry/native-sync contracts green"
       ],
-      "commit": "runtime: add pinned caller-owned serve entry for PinnedConn bodies"
+      "commit": "test: add sync_core channel C trace conformance harness"
     }
   ]
 }
