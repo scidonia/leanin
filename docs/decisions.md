@@ -750,15 +750,44 @@ serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 (
 other-platform/ABI claim; scalar Lean Nat payloads and waiter descriptors,
 `-DNATIVE_SYNC_TEST` probe-only build), which is not a C-source proof, not a refinement, not a
 weak-memory proof, not a linearizability or progress/fairness proof, not a concurrent-schedule
-proof, not a Lean/native ABI or compiler/FFI proof and not semaphore or mutex model coverage, and
-discharges none of the eight obligations. Beyond that bounded empirical evidence the model adds
-no C-source proof, no weak-memory or linearizability proof, no semaphore or mutex model and no
-Lean/native ABI or compiler/FFI correspondence; refinement is
+proof, not a Lean/native ABI or compiler/FFI proof; the issue #265 channel trace evidence is
+channel-scoped and is not semaphore or mutex model coverage, while the issue #266 concrete
+semaphore/mutex/waiter model and SWT trace evidence are separate, and the channel trace evidence
+discharges none of the eight obligations. Beyond that bounded empirical evidence the channel model
+adds no C-source proof, no weak-memory or linearizability proof, no semaphore or mutex model of its
+own and no Lean/native ABI or compiler/FFI correspondence; refinement is
 restricted to the capacity-one slice, `CChanStep .destroy` requires an empty wake chain and destroy
 is outside the accepted abstract transition vocabulary, `cChanDestroy` drains only sender/receiver
 list nodes while unlinked nodes remain under cancel/node-destroy/finalizer lifecycle, owner-route
 stopping/per-entry strict cleanup stays outside native `ChanCore`, and all eight obligations remain
 undischarged (`obligationDischarged` remains false).
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged. Related issues: #125, #188, #214, #215, #216, #241, #250, #253, #258, #260, #264,
+#265 and #266.
 
 ______________________________________________________________________
 

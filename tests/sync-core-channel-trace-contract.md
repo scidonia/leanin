@@ -15,8 +15,11 @@ observable trace fields.
 **This is empirical C-to-concrete-model trace conformance evidence only under the stated
 assumptions.** It is not a C-source proof, not a refinement from C semantics or Lean ABI/compiler
 correspondence, not a weak-memory proof, not a linearizability, progress or fairness proof, not a
-concurrent or interleaved-schedule proof, not semaphore or mutex model coverage, and it discharges
-none of the eight obligations. A mismatch falsifies conformance on that trace word; success on bounded traces
+concurrent or interleaved-schedule proof. The issue #265 channel trace evidence is
+channel-scoped and is not semaphore or mutex model coverage; the issue #266 concrete
+semaphore/mutex/waiter model and SWT trace evidence
+(`tests/sync-core-semaphore-waiter-trace-contract.md`) are separate, and it discharges none of
+the eight obligations. A mismatch falsifies conformance on that trace word; success on bounded traces
 does not establish universal conformance. No production runtime behavior changes.
 
 ## Actor and boundary
@@ -284,7 +287,10 @@ scripted and deterministic generated schedules under the single-threaded, serial
 `pthread_mutex_t` and pinned Lean C ABI assumptions. It is not a C-source proof, not a
 refinement from C semantics, Lean wrappers or compiler/FFI correspondence, not a weak-memory
 proof, not an atomic-ordering proof, not a linearizability, progress or fairness proof, not a
-concurrent or interleaved-schedule proof, and not semaphore or mutex model coverage. Wake order is normalized as
+concurrent or interleaved-schedule proof. The issue #265 channel trace evidence is channel-scoped
+and is not semaphore or mutex model coverage; the issue #266 concrete semaphore/mutex/waiter
+model and SWT trace evidence (`tests/sync-core-semaphore-waiter-trace-contract.md`) are
+separate. Wake order is normalized as
 a sorted multiset because C builds its `List Waiter` in reverse chain order while the model returns
 forward list order; park result `1` collapses the model's destroyed and bad-node outcomes because
 the C ABI does not distinguish them; model ghost/shell fields, node sequence and finalizer counters

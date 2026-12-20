@@ -128,3 +128,30 @@ All four primitives keep the public split: in three of them — Mutex, Semaphore
 ## References
 
 The full reference for this material is [`docs/channels.md`](../channels.md); the Mutex, Semaphore, and Channel operation contracts are in [`docs/interface.md`](../interface.md); and the authoring surface is in [`docs/async-guide.md`](../async-guide.md). The native sync core's decision, trusted-base record and contract are [D36](../decisions.md#L660-L680), [primitive-theory — Native sync core](../primitive-theory.md#native-sync-core) and [`tests/native-sync-contract.md`](../../tests/native-sync-contract.md); the concrete channel model is in [`docs/design/13-runtime-contract.md`](13-runtime-contract.md), and the issue #265 test-only C trace driver and differential conformance harness over it are in [`tests/sync-core-channel-trace-contract.md`](../../tests/sync-core-channel-trace-contract.md) (CCT1–CCT6), supplying empirical C-to-concrete-model trace conformance evidence only under single-threaded, serialized `pthread_mutex_t` and pinned Lean C ABI assumptions on Linux x86_64 — not a C-source proof, not a refinement, not a weak-memory, linearizability or progress/fairness proof, and no obligation discharge (all eight obligations remain undischarged); the owner-route and cancellation evidence is [`tests/channel-owner-route-contract.md`](../../tests/channel-owner-route-contract.md). The lane-handoff family's contracts are [`tests/lane-handoff-core-contract.md`](../../tests/lane-handoff-core-contract.md) C1–C5, [`tests/spsc-handoff-contract.md`](../../tests/spsc-handoff-contract.md) H1–H11 with [`tests/spsc-handoff/run-bench.sh`](../../tests/spsc-handoff/run-bench.sh), [`tests/mpsc-handoff-contract.md`](../../tests/mpsc-handoff-contract.md) MH1–MH6/MHB1, [`tests/mpsc-control-contract.md`](../../tests/mpsc-control-contract.md) MH7/MC1–MC5 and [`tests/mpsc-handoff/bench.sh`](../../tests/mpsc-handoff/bench.sh). The wake-adapter and public-controls contract is [`tests/lane-integration-contract.md`](../../tests/lane-integration-contract.md) (LI1–LI5, LI8) with [`tests/lane-integration-contract.sh`](../../tests/lane-integration-contract.sh), and the lane-handoff benchmark grammar and campaign contract is [`tests/lane-benchmark-contract.md`](../../tests/lane-benchmark-contract.md) (LB1–LB8) with [`tests/lane-benchmark-contract.sh`](../../tests/lane-benchmark-contract.sh). The backend-neutral lower-layer contract, pure protocol model and trusted-base/refinement-obligation register are [13 — The lower-layer runtime contract](13-runtime-contract.md), [D38](../decisions.md#L698-L708), [primitive-theory — Lower-layer runtime contract and assumption register](../primitive-theory.md#lower-layer-runtime-contract-and-assumption-register) and [`tests/lower-layer-contract.md`](../../tests/lower-layer-contract.md).
+
+**Issue #266 concrete semaphore, mutex and waiter model.** The pure Lean concrete model now also
+covers the `sync_core` semaphore, one-permit mutex and waiter-node family (`CSemState`, `CSemInv`,
+`CSemStep`, `CSemReachable`, `cSemProject`): a full-width permit count with base-2^32 cold-limb
+representation (`cSemPermitRepr`, `cSemPermitRepr_roundtrip`, `cSemFullWidth_carry_borrow_witness`),
+a `.waiters` list and node lifecycle with invariant, live-state projection to `SemState`
+(`cSem_initial_project`, `cSemProject_inv`, `cSem_step_refines`, `cSem_reachable_refines`), a
+one-permit mutex slice (`cSemMutexSlice`) with net-count bound and matched/unmatched-release
+witnesses (`cSemMutex_net_count_bound`, `cSemMutex_matched_witness`,
+`cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`), and
+reachable witnesses with nine mutation controls rejected by the same
+`CSemInv`/`CSemModelWellFormed` predicate (`cSemGoodStates_reachable_and_inv`,
+`cSemGoodState_shapes`, `cSemMutants_rejected`) under the explicit single-mutex serialization
+premise. The native one-permit mutex has no owner check or matched-right exclusion and no
+projection to abstract `MutexState` is claimed. The LL4 checker compiles the declarations and
+examples, audits the added public and private theorem axiom dependencies against the allowed
+built-in set with no `sorry` or custom axiom, and asserts a computed concrete-semaphore behavior
+record. The issue #266 test-only C trace driver and temporary Lean differential harness
+([`tests/sync-core-semaphore-waiter-trace-contract.md`](../../tests/sync-core-semaphore-waiter-trace-contract.md),
+SWT1–SWT6) add empirical C-to-concrete-model conformance evidence only on bounded scripted and
+deterministic generated traces under single-threaded, serialized `pthread_mutex_t` and pinned Lean
+C ABI assumptions on Linux x86_64 (scalar Lean Nat waiter descriptors, `-DNATIVE_SYNC_TEST`
+probe-only build). It is not a C-source proof, not a refinement, not a weak-memory proof, not a
+global ABI or compiler/FFI correspondence claim, and not a linearizability, progress or fairness
+proof; both the model and trace evidence discharge no obligation, and all eight obligations remain
+undischarged; the issue #265 channel trace evidence remains channel-scoped and is not semaphore or
+mutex model coverage.
