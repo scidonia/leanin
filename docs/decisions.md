@@ -800,6 +800,28 @@ other-platform/ABI claim; `-DNATIVE_SYNC_TEST` probe-only build). That evidence 
 proof, not a refinement, not a weak-memory proof, not a linearizability or progress/fairness proof,
 not a concurrent-schedule proof and not a Lean/native ABI or compiler/FFI proof; all eight
 obligations remain undischarged (`obligationDischarged` remains false).
+**Concrete event-loop seam model (issue #272).** The D38 lower-layer contract also has a standalone
+pure-Lean concrete event-loop capability-seam model in
+[`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean), with the design page
+[`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md) and the focused fixture
+`tests/event-loop-seam-contract.md`/`tests/event-loop-seam-contract.sh`. It models explicit loop
+phases and iteration, the backend lock, callback record-only under the lock and drain-phase
+settlement, timers over an explicit clock, non-consuming readiness, coalesced cross-thread wake,
+handle close and generation reuse, and a capability mapping/projection into
+`RuntimeContract.CapabilityKind`/`IoSeamState`. Its own closed 12-entry
+`EventLoopAssumptionId`/`seamAssumptionRegister` register is 2 platform guarantees / 7
+implementation duties / 2 adapter assumptions / 1 empirical adaptation cue (2/7/2/1), every entry
+unverified with `no_seam_assumption_discharged`; it is separate from the shared
+`AssumptionId`/`assumptionRegister` 5/4/3 register. Reachable witnesses, refusal theorems and
+mutation controls are kernel-checked with only `propext`, `Classical.choice` and `Quot.sound`;
+the focused fixture's base observation finds the concrete model, register, page and fixture absent
+at `56fa1406853bf388fa41d2b491af3c15d4578075` while recording the pre-existing abstract
+`IoSeamStep` overlap. The design page's bounded decision note retains libuv as one adapter behind
+the backend-neutral capability seam with explicit revisit triggers. Limits: no libuv, OS, backend,
+C-source, Lean/native ABI, compiler/FFI, refinement, weak-memory, linearizability, progress,
+liveness or timing proof claim is made, no seam assumption or shared D38 assumption or obligation
+is discharged, and the 12 trusted-base assumptions, 8 refinement obligations, trusted rows and
+D38 baseline model and contract remain unchanged.
 
 ______________________________________________________________________
 

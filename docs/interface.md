@@ -1036,7 +1036,11 @@ or progress/fairness proof, not a concurrent-schedule proof and not semaphore or
 coverage; all eight obligations remain undischarged and no runtime behavior changes. This is design documentation for the
 existing lower layer and a later cleanroom native implementation, not a new public API route or a
 change to the awaitability and refusal tables above; scheduler policy, cancellation claims, typed
-outcomes, route selection and lifecycle stay in Lean (D38).
+outcomes, route selection and lifecycle stay in Lean (D38). The concrete event-loop
+capability-seam model ([`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md) and
+[`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean)) is likewise design
+documentation and model facts with no libuv or OS proof claim, no new public API route and no
+discharged assumption or obligation.
 
 **Concrete pinned-cell model.** The pinned cell's owner/foreign queue concrete model in
 `LeanIn/Model/PinnedCellCore.lean` and its bounded empirical C trace conformance harness in

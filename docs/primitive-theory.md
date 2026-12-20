@@ -273,6 +273,24 @@ ______________________________________________________________________
 
 ## Lower-layer runtime contract and assumption register
 
+**Concrete event-loop seam model (issue #272).** [`docs/design/20-event-loop-seam.md`](design/20-event-loop-seam.md)
+and [`LeanIn/Model/EventLoopSeam.lean`](../LeanIn/Model/EventLoopSeam.lean) add a standalone
+pure-Lean concrete event-loop capability-seam model (`LoopPhase`, `LoopState`, `LoopOp`,
+`LoopStep`, `LoopReachable`, `LoopInv`, `loopInitial`), reachable witnesses, refusal theorems,
+mutation controls, a capability mapping into `CapabilityKind` and a projection into `IoSeamState`,
+plus a separate closed 12-entry `EventLoopAssumptionId`/`seamAssumptionRegister` register (2
+platform guarantees / 7 implementation duties / 2 adapter assumptions / 1 empirical adaptation cue,
+all unverified with `no_seam_assumption_discharged`), distinct from the shared
+`AssumptionId`/`assumptionRegister` 5/4/3 register. The focused fixture is
+`tests/event-loop-seam-contract.md`/`tests/event-loop-seam-contract.sh` (EL1–EL8 and base absence
+at `56fa1406853bf388fa41d2b491af3c15d4578075`). The model adds no native primitive, runtime behavior
+or public runtime API route (its `LeanIn.Model.EventLoopSeam` declarations are a public Lean model
+surface under the existing `LeanIn.Model` library glob), changes no TCB row, trusted-base assumption,
+D38 model baseline or refinement obligation, and makes no libuv, OS, backend, C-source, Lean/native
+ABI, compiler/FFI, refinement, weak-memory, linearizability, progress, liveness or timing proof
+claim; all eight obligations remain undischarged and no seam assumption is discharged. The bounded
+design-page decision retains libuv as one adapter with no own-backend replacement now.
+
 The backend-neutral lower-layer contract that a later cleanroom native layer must satisfy is [`docs/design/13-runtime-contract.md`](design/13-runtime-contract.md), with the pure abstract protocol model and the trusted-base/assumption register in [`LeanIn/Model/RuntimeContract.lean`](../LeanIn/Model/RuntimeContract.lean) (`LeanIn.Model.RuntimeContract`) and the decision recorded as D38 in [`decisions.md`](decisions.md).
 
 The contract names Lean object ownership/reference counting and `lean_mark_mt`/destroy/finalizer rules, atomic publication and slot reuse, waiter registration/park/unpark/targeted wake and no-lost-wake invariants, bounded queue/lock/channel/mutex/semaphore accounting, the uniform close/drain/backpressure/refusal/result vocabulary, callback/threading and no-allocation fast-path boundaries, and an abstract event-loop/I/O capability seam (readiness registration, cancellation/close ordering, timers/clock, cross-thread wake, socket/stream connect/read/write/close) that contains no libuv types; libuv is one adapter and future epoll/io_uring/kqueue backends remain possible. Scheduler policy, cancellation claims, typed outcomes, route selection and lifecycle remain in Lean.
