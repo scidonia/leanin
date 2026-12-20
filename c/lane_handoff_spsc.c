@@ -532,3 +532,52 @@ LEAN_EXPORT uint8_t np_spsc_try_drain_wake(b_lean_obj_arg consumer_arg, uint64_t
   if (atomic_load_explicit(&ring->wake_failed, memory_order_acquire) != 0) return SPSC_WAKE_FAILED;
   return SPSC_WAKE_NO_WAKE;
 }
+
+#ifdef NATIVE_SYNC_TEST
+
+LEAN_EXPORT uint64_t np_spsc_test_capacity(b_lean_obj_arg ring_arg) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ring_arg);
+  spsc_ring_t *ring = shell != NULL ? shell->ring : NULL;
+  return ring != NULL ? ring->capacity : 0;
+}
+
+LEAN_EXPORT uint64_t np_spsc_test_head(b_lean_obj_arg ring_arg) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ring_arg);
+  spsc_ring_t *ring = shell != NULL ? shell->ring : NULL;
+  if (ring == NULL) return 0;
+  return atomic_load_explicit(&ring->head, memory_order_acquire) & SPSC_TAIL_MASK;
+}
+
+LEAN_EXPORT uint64_t np_spsc_test_tail(b_lean_obj_arg ring_arg) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ring_arg);
+  spsc_ring_t *ring = shell != NULL ? shell->ring : NULL;
+  if (ring == NULL) return 0;
+  return atomic_load_explicit(&ring->tail_armed, memory_order_acquire) & SPSC_TAIL_MASK;
+}
+
+LEAN_EXPORT uint64_t np_spsc_test_armed(b_lean_obj_arg ring_arg) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ring_arg);
+  spsc_ring_t *ring = shell != NULL ? shell->ring : NULL;
+  if (ring == NULL) return 0;
+  return (atomic_load_explicit(&ring->tail_armed, memory_order_acquire) & SPSC_ARM_BIT) != 0
+    ? 1u : 0u;
+}
+
+LEAN_EXPORT lean_object *np_spsc_test_slot_at(b_lean_obj_arg ring_arg,
+                                              uint64_t logical_index) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ring_arg);
+  spsc_ring_t *ring = shell != NULL ? shell->ring : NULL;
+  if (ring == NULL || ring->slots == NULL) return NULL;
+  uint64_t head = atomic_load_explicit(&ring->head, memory_order_acquire) & SPSC_TAIL_MASK;
+  uint64_t tail = atomic_load_explicit(&ring->tail_armed, memory_order_acquire) & SPSC_TAIL_MASK;
+  uint64_t queued = (tail - head) & SPSC_TAIL_MASK;
+  if (logical_index >= queued) return NULL;
+  return ring->slots[(head + logical_index) & ring->mask];
+}
+
+LEAN_EXPORT uint64_t np_spsc_test_ep_owner(b_lean_obj_arg ep_arg) {
+  spsc_shell_t *shell = (spsc_shell_t *)lean_get_external_data(ep_arg);
+  return shell != NULL ? shell->owner : 0;
+}
+
+#endif /* NATIVE_SYNC_TEST */
