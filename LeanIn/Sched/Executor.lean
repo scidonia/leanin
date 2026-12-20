@@ -1870,9 +1870,10 @@ def commit (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.Pin
 calling thread is the runtime's registered owner lane for this capability: the private lane registration must
 name this executor instance and this worker's normalized index. Any other caller — an unregistered thread, or
 one registered for another lane or another executor — takes the foreign `commit` instead, so the lane is made
-ready and a parked carrier woken. A caller-supplied capability therefore cannot turn a direct call into a
-no-wake owner delivery; the returned admission and the one-shot arbitration are unchanged, so a caller that
-already holds the registration sees `accepted`/`refused` exactly as before. -/
+ready, a parked carrier is woken, and the installed owner wake runs. A caller-supplied capability therefore
+cannot turn a direct call into a no-wake owner delivery; the returned admission and the one-shot arbitration
+are unchanged, so a caller that already holds the registration sees `accepted`/`refused` exactly as before.
+Each awaited operation still registers and retires its own stop hook; no no-controls fast path is taken. -/
 def commitOwner (c : Executor.OwnerStop α) (id : Nat) (x : α) : BaseIO Executor.PinnedAdmission :=
   c.commitOwnerImpl c.who id x
 
