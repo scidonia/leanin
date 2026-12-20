@@ -73,6 +73,17 @@ One gotcha, because it looks like a code failure when it happens: the flake's `l
 
 `lake build` also prints the `#print axioms` audit from `LeanIn/Theory/Bridge.lean`, reporting what the model's theorems rest on: the pure-model theorems rest on Lean's `propext`, `Quot.sound` and `Classical.choice`, and the bridge theorems additionally name the primitive specifications they consume as axioms (`clock_spec`, `lock_spec`, `unlock_spec`, `wait_spec`, `notifyOne_spec`, `notifyAll_spec`) — the trusted base that [`docs/proof-strategy.md`](docs/proof-strategy.md) describes.
 
+## Interpreter loading
+
+The Lean interpreter runs `@[extern]` declarations through a shared library. Build LeanIn's self-contained interpreter entry once, then run a Lean file with one `--load-dynlib` argument; no per-library list or load order is needed:
+
+```sh
+nix develop -c lake build LeanIn:shared
+nix develop -c lake env lean --load-dynlib=.lake/build/lib/libleanin_LeanIn.so --run <file.lean>
+```
+
+`libleanin_LeanIn.so` folds the package's production native archives (`netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `sync_core`) into one library with no LeanIn native-library `NEEDED` entries. A downstream Lake package builds it with `lake build @leanin/LeanIn:shared` and passes that package's `.lake/build/lib/libleanin_LeanIn.so` to `lake env lean --load-dynlib=... --run ...`; a copied closure holding only `libleanin_LeanIn.so` and the `.olean` tree runs without sibling native libraries, and a missing or unreadable loader path fails the run loudly. The contract is [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) (`NL1`–`NL4`; run one with `nix develop -c bash tests/interpreter-loader-contract.sh NL1`).
+
 ## Run
 
 Each executable builds on demand. No LeanIn executable serves HTTP: the `server`, `stdServer`, `hello`, `h1bench`, `stdEcho`, `streamEcho`, `dispatchBench`, `stdBench`, `compatProbe` and `h1Target` programs were removed in 0.11.0 with the library target, handler layer and benchmark harness they were built for.
@@ -94,6 +105,7 @@ nix develop -c bash tests/machine-await-contract.sh MA1     # pinned-body machin
 nix develop -c bash tests/compiled-item-guard-contract.sh CIG1  # compiled awaited-item guard for raw IO step throws from awaited caller-supplied Task.Async ops (CIG1–CIG4)
 nix develop -c bash tests/worker-observation-contract.sh WO1  # task-op worker and owner-lane observations (WO1–WO6)
 nix develop -c bash tests/native-sync-contract.sh NS1       # native sync cores and public Task.Sync boundary (NS1–NS4, NS6, stress)
+nix develop -c bash tests/interpreter-loader-contract.sh NL1  # self-contained interpreter loader and downstream/copied-closure runs (NL1–NL4)
 nix develop -c bash tests/sync-core-channel-trace-contract.sh CCT1  # sync_core channel C trace driver vs concrete model (CCT1–CCT6)
 nix develop -c bash tests/public-wake-contract.sh PWC1      # public wake/waiter contract and controls --public-wake (PARSER, PWC1–PWC8)
 nix develop -c bash tests/lane-handoff-core-contract.sh C1  # lane-handoff common core (C1–C5)
@@ -230,6 +242,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL6 and the base-absence observation)                                           |
 | [`tests/sync-core-channel-trace-contract.md`](tests/sync-core-channel-trace-contract.md) | The test-only C trace driver and differential conformance harness for the sync_core channel concrete model (CCT1–CCT6) |
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
+| [`tests/interpreter-loader-contract.md`](tests/interpreter-loader-contract.md) | Self-contained `libleanin_LeanIn.so` interpreter loading, downstream/benchmark directories, copied closures and the missing-loader failure (NL1–NL4) |
 | [`tests/compiled-item-guard-contract.md`](tests/compiled-item-guard-contract.md) | Compiled awaited-item guard for raw IO step throws (CIG1–CIG4)                                                              |
 | [`tests/worker-observation-contract.md`](tests/worker-observation-contract.md) | Public `Task.Async` worker and owner-lane observations: live carrier identity, unbound/synthetic `none`, rebound continuation, pinned monadic/compiled parity and the non-pinned compiled limit (WO1–WO6) |
 | [`tests/pinned-placement-entry-contract.md`](tests/pinned-placement-entry-contract.md) | Public pinned-lane placement entry from unpinned `Task.EAsync` and `Shared` steps: current/explicit start, typed refusals, owner-lane body invariants, settlement and cancel/drop/stop semantics, and no connection (PE1–PE13) |
