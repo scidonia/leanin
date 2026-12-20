@@ -1045,6 +1045,16 @@ struct loop_ctx {
   uint64_t direct_stamp_seq;
   uint64_t direct_hits;
   uint64_t direct_fallbacks;
+  /* Internal direct teardown gate: `direct_closing` is set once a teardown drain owns the table, and
+     `direct_active` counts owner-thread direct-table accesses in flight. Every direct entry point enters by
+     incrementing `direct_active` and re-checking `direct_closing` (refusing once closed) and leaves before
+     returning; `np_ctx_direct_take_all` sets `direct_closing` and waits for `direct_active` to reach zero
+     before touching the table, then publishes `direct_drain_done` once it has cleared the table so a live
+     query after close can read the actual emptied table without reopening admission. All gate operations are
+     sequentially consistent and lock-free, so the owner-only direct fast path takes no blocking lock. */
+  int direct_closing;
+  int direct_active;
+  int direct_drain_done;
   /* Each event records its kind, connection, argument, the private registration ticket it belongs to, and the
      loop epoch current when it was queued. The public drain still yields the established (kind, conn, arg)
      prefix; the private ticketed drain appends the ticket words, and both drop records from an earlier epoch. */
@@ -1662,6 +1672,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, u
   if (!ctx->raw_closed) {
     raw_entry_t *entry = &ctx->raw[i];
     if (entry->k == NULL) {
+      if (!lean_is_scalar(k)) lean_mark_mt(k);
       entry->k = k;
       entry->ticket = ticket;
       entry->id = conn;
@@ -1670,6 +1681,7 @@ LEAN_EXPORT lean_object *np_ctx_raw_register_t(uint64_t handle, uint32_t conn, u
       for (size_t j = 0; j < MAX_RAW_EXTRA; j++) {
         raw_extra_t *extra = &ctx->raw_extra[j];
         if (extra->k == NULL) {
+          if (!lean_is_scalar(k)) lean_mark_mt(k);
           extra->k = k;
           extra->ticket = ticket;
           extra->id = conn;
@@ -1709,7 +1721,13 @@ LEAN_EXPORT lean_object *np_ctx_raw_register(uint64_t handle, uint32_t idx, uint
     CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
   }
   uv_mutex_lock(&ctx->raw_lock);
+  if (ctx->raw_closed) {
+    uv_mutex_unlock(&ctx->raw_lock);
+    lean_dec(k);
+    CTX_RETURN(lean_io_result_mk_ok(lean_box_uint32(0)));
+  }
   lean_object *old = ctx->raw_legacy[i];
+  if (!lean_is_scalar(k)) lean_mark_mt(k);
   if (old == NULL) { ctx->raw_legacy_count++; raw_publish_locked(ctx); }
   ctx->raw_legacy[i] = k;
   uv_mutex_unlock(&ctx->raw_lock);
@@ -1875,6 +1893,10 @@ LEAN_EXPORT lean_object *np_ctx_raw_take_all(uint64_t handle) {
   size_t n = 0;
   if (ctx->raw_up && taken != NULL) {
     uv_mutex_lock(&ctx->raw_lock);
+    /* Teardown closes ticketed raw admission atomically with taking the entries, so a registration racing
+       the drain is refused rather than published after it. A complete loop destroy (`destroy_loop`) and the
+       publication of a fresh loop (`ensure_loop`) clear this again. */
+    ctx->raw_closed = 1;
     for (size_t i = 0; i < MAX_RAW; i++) {
       if (ctx->raw[i].k != NULL) {
         taken[n++] = ctx->raw[i].k;
@@ -2006,6 +2028,33 @@ static void direct_validate(loop_ctx *ctx) {
   }
 }
 
+/* **Direct teardown gate.** The owner-thread direct fast path takes no blocking lock: a direct-table access
+   increments `direct_active` and re-checks `direct_closing`, refusing new admission once a teardown drain has
+   closed it. `np_ctx_direct_take_all` closes admission with a sequentially consistent compare-exchange and
+   waits for active accesses to retire before taking the table. The owner's increment/check pair and the
+   drain's close/wait pair are all sequentially consistent, so in their single total order either the drain
+   observes the active access and waits, or the access observes closing and backs out without touching the
+   table. */
+static int direct_gate_enter(loop_ctx *ctx) {
+  if (__atomic_load_n(&ctx->direct_closing, __ATOMIC_ACQUIRE)) return 0;
+  __atomic_fetch_add(&ctx->direct_active, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&ctx->direct_closing, __ATOMIC_SEQ_CST)) {
+    __atomic_fetch_sub(&ctx->direct_active, 1, __ATOMIC_SEQ_CST);
+    return 0;
+  }
+  return 1;
+}
+
+static void direct_gate_leave(loop_ctx *ctx) {
+  __atomic_fetch_sub(&ctx->direct_active, 1, __ATOMIC_SEQ_CST);
+}
+
+static void direct_gate_reset(loop_ctx *ctx) {
+  __atomic_store_n(&ctx->direct_drain_done, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ctx->direct_active, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ctx->direct_closing, 0, __ATOMIC_SEQ_CST);
+}
+
 static int push_submit(loop_ctx *ctx, int kind, uint32_t full_id, uint64_t ticket,
                        char *p, size_t n, size_t want);
 
@@ -2097,7 +2146,12 @@ LEAN_EXPORT lean_object *np_ctx_direct_stamp(uint64_t handle) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_box_uint64(0));
   }
+  if (!direct_gate_enter(ctx)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
   uint64_t stamp = direct_mint_stamp(ctx);
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint64(stamp));
 }
@@ -2121,6 +2175,11 @@ LEAN_EXPORT lean_object *np_ctx_direct_register(uint64_t handle, uint32_t full_i
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_box_uint32(2));
   }
+  if (!direct_gate_enter(ctx)) {
+    lean_dec(k);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint32(2));
+  }
   uint32_t status = 2;
   size_t slot = 0;
   if (stamp != 0 && (stamp & DIRECT_STAMP_BIT) != 0) {
@@ -2135,6 +2194,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_register(uint64_t handle, uint32_t full_i
   }
   if (status != 1) lean_dec(k);
   direct_validate(ctx);
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint32(status));
 }
@@ -2146,6 +2206,10 @@ LEAN_EXPORT lean_object *np_ctx_direct_take(uint64_t handle, uint32_t full_id, u
   ctx_entry *ctx_ref = NULL;
   if (!ctx_acquire(handle, &ctx, &ctx_ref)) return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
   if (!ctx_owner_check(ctx_ref)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
+  }
+  if (!direct_gate_enter(ctx)) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_alloc_ctor(0, 0, 0));
   }
@@ -2164,6 +2228,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_take(uint64_t handle, uint32_t full_id, u
     }
   }
   direct_validate(ctx);
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   lean_object *r;
   if (k != NULL) {
@@ -2186,6 +2251,10 @@ LEAN_EXPORT lean_object *np_ctx_direct_clear(uint64_t handle, uint32_t full_id, 
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_box(0));
   }
+  if (!direct_gate_enter(ctx)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(0));
+  }
   int cleared = 0;
   size_t slot = 0;
   if (ctx->direct != NULL && stamp != 0 && direct_index(full_id, op, &slot)) {
@@ -2203,44 +2272,51 @@ LEAN_EXPORT lean_object *np_ctx_direct_clear(uint64_t handle, uint32_t full_id, 
     }
   }
   direct_validate(ctx);
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   return lean_io_result_mk_ok(lean_box(cleared));
 }
 
 /* Take every direct callback the context still holds, clearing the table, its deadline list and its live
-   count. The array owns the callbacks; the caller invokes each with the teardown error. */
+   count. The array owns the callbacks; the caller invokes each with the teardown error. Teardown only: any
+   admitted caller may drain, but admission closes here and the drain waits for the owner's in-flight
+   direct-table accesses to retire before taking the entries. A second drain of the same closed incarnation
+   owns nothing because the first drain takes every entry and closing refuses new admission. */
 LEAN_EXPORT lean_object *np_ctx_direct_take_all(uint64_t handle) {
   loop_ctx *ctx = NULL;
   ctx_entry *ctx_ref = NULL;
   if (!ctx_acquire(handle, &ctx, &ctx_ref))
     return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
-  if (!ctx_owner_check(ctx_ref)) {
-    ctx_release(ctx_ref);
-    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
-  }
-  if (ctx->direct == NULL || ctx->direct_live_count == 0) {
-    ctx_release(ctx_ref);
-    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
-  }
   lean_object **taken = malloc((size_t)MAX_DIRECT * sizeof(*taken));
   if (taken == NULL) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_error(lean_mk_io_user_error(
       lean_mk_string("Io: the direct slot table could not be drained at teardown")));
   }
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&ctx->direct_closing, &expected, 1, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    free(taken);
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
+  while (__atomic_load_n(&ctx->direct_active, __ATOMIC_SEQ_CST) != 0) sched_yield();
   size_t n = 0;
-  for (size_t i = 0; i < MAX_DIRECT; i++) {
-    if (ctx->direct[i].k != NULL) {
-      taken[n++] = ctx->direct[i].k;
-      ctx->direct[i].k = NULL;
-      ctx->direct[i].id = 0;
-      ctx->direct[i].stamp = 0;
-      ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+  if (ctx->direct != NULL) {
+    for (size_t i = 0; i < MAX_DIRECT; i++) {
+      if (ctx->direct[i].k != NULL) {
+        taken[n++] = ctx->direct[i].k;
+        ctx->direct[i].k = NULL;
+        ctx->direct[i].id = 0;
+        ctx->direct[i].stamp = 0;
+        ctx->direct[i].deadline = DIRECT_NO_DEADLINE;
+      }
     }
   }
   ctx->direct_live_count = 0;
   ctx->direct_deadline_n = 0;
   direct_validate(ctx);
+  __atomic_store_n(&ctx->direct_drain_done, 1, __ATOMIC_RELEASE);
   ctx_release(ctx_ref);
   lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
   for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
@@ -2258,7 +2334,15 @@ LEAN_EXPORT lean_object *np_ctx_direct_live(uint64_t handle) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_box(0));
   }
+  if (!direct_gate_enter(ctx)) {
+    while (__atomic_load_n(&ctx->direct_closing, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&ctx->direct_drain_done, __ATOMIC_ACQUIRE)) sched_yield();
+    int live = ctx->direct != NULL && ctx->direct_live_count != 0;
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box(live));
+  }
   int live = ctx->direct != NULL && ctx->direct_live_count != 0;
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   return lean_io_result_mk_ok(lean_box(live));
 }
@@ -2272,6 +2356,10 @@ LEAN_EXPORT lean_object *np_ctx_direct_next_deadline(uint64_t handle) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_box_uint64(0));
   }
+  if (!direct_gate_enter(ctx)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_box_uint64(0));
+  }
   uint64_t min = 0;
   if (ctx->direct != NULL) {
     for (size_t i = 0; i < ctx->direct_deadline_n; i++) {
@@ -2282,6 +2370,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_next_deadline(uint64_t handle) {
       if (min == 0 || e->deadline < min) min = e->deadline;
     }
   }
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint64(min));
 }
@@ -2298,13 +2387,19 @@ LEAN_EXPORT lean_object *np_ctx_direct_sweep(uint64_t handle, uint64_t now) {
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
   }
+  if (!direct_gate_enter(ctx)) {
+    ctx_release(ctx_ref);
+    return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
+  }
   if (ctx->direct == NULL || ctx->direct_deadline_n == 0) {
+    direct_gate_leave(ctx);
     ctx_release(ctx_ref);
     return lean_io_result_mk_ok(lean_mk_empty_array_with_capacity(lean_box(0)));
   }
   size_t cap = ctx->direct_deadline_n;
   lean_object **taken = malloc(cap * sizeof(*taken));
   if (taken == NULL) {
+    direct_gate_leave(ctx);
     ctx_release(ctx_ref);
     return lean_io_result_mk_error(lean_mk_io_user_error(
       lean_mk_string("Io: the direct read deadline sweep could not allocate its result")));
@@ -2327,6 +2422,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_sweep(uint64_t handle, uint64_t now) {
   }
   ctx->direct_deadline_n = keep;
   direct_validate(ctx);
+  direct_gate_leave(ctx);
   ctx_release(ctx_ref);
   lean_object *arr = lean_mk_empty_array_with_capacity(lean_box(n));
   for (size_t i = 0; i < n; i++) arr = lean_array_push(arr, taken[i]);
@@ -2373,7 +2469,18 @@ static int direct_admit_ctx(uint64_t handle, loop_ctx **out, ctx_entry **ref) {
     *ref = NULL;
     return 0;
   }
+  if (!direct_gate_enter(*out)) {
+    ctx_release(*ref);
+    *ref = NULL;
+    *out = NULL;
+    return 0;
+  }
   return 1;
+}
+
+static void direct_admit_release(loop_ctx *ctx, ctx_entry *ref) {
+  direct_gate_leave(ctx);
+  ctx_release(ref);
 }
 
 /* **Combined direct read registration + submission.** One context admission mints the high-bit stamp, takes
@@ -2414,7 +2521,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_read(uint64_t handle, uint32_t full_id, u
     lean_dec(k);
   }
   direct_validate(ctx);
-  ctx_release(ctx_ref);
+  direct_admit_release(ctx, ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint32(status));
 }
 
@@ -2529,7 +2636,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_write(uint64_t handle, uint32_t full_id, 
     lean_dec(k);
   }
   direct_validate(ctx);
-  ctx_release(ctx_ref);
+  direct_admit_release(ctx, ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint32(status));
 }
 
@@ -2573,7 +2680,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_writev(uint64_t handle, uint32_t full_id,
     lean_dec(k);
   }
   direct_validate(ctx);
-  ctx_release(ctx_ref);
+  direct_admit_release(ctx, ctx_ref);
   return lean_io_result_mk_ok(lean_box_uint32(status));
 }
 
@@ -2600,7 +2707,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_poll(uint64_t handle, uint64_t now) {
   }
   if (ctx->direct == NULL || ctx->direct_live_count == 0) {
     direct_validate(ctx);
-    ctx_release(ctx_ref);
+    direct_admit_release(ctx, ctx_ref);
     return lean_io_result_mk_ok(lean_box(0));
   }
   lean_object *due_option = lean_box(0);
@@ -2645,7 +2752,7 @@ LEAN_EXPORT lean_object *np_ctx_direct_poll(uint64_t handle, uint64_t now) {
   int live = ctx->direct_live_count != 0;
   direct_validate(ctx);
   lean_object *poll = direct_poll_result(due_option, next, live);
-  ctx_release(ctx_ref);
+  direct_admit_release(ctx, ctx_ref);
   lean_object *some = lean_alloc_ctor(1, 1, 0);
   lean_ctor_set(some, 0, poll);
   return lean_io_result_mk_ok(some);
@@ -3335,6 +3442,14 @@ static int ensure_loop(loop_ctx *ctx) {
   ctx->loop = loop;
   ctx->async_up = 1;
   ctx->wheel_timer_up = 1;
+  /* Raw and direct admission gates belong to the loop incarnation being retired: a teardown drain may close
+     them while no loop exists (a stop before the first bind or a restart), so publishing a fresh loop reopens
+     admission for its registrations. A live or partially destroyed loop's gates stay as teardown left them. */
+  uv_mutex_lock(&ctx->raw_lock);
+  ctx->raw_closed = 0;
+  uv_mutex_unlock(&ctx->raw_lock);
+  __atomic_store_n(&ctx->direct_drain_done, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ctx->direct_closing, 0, __ATOMIC_SEQ_CST);
   uv_mutex_unlock(&ctx->sub_lock);
   return 1;
 }
@@ -5637,6 +5752,7 @@ static int destroy_loop(loop_ctx *ctx) {
       ctx->raw_closed = 0;
       uv_mutex_unlock(&ctx->raw_lock);
     }
+    direct_gate_reset(ctx);
     /* A closed loop has no live request, so every callback that could consume a cancel intent has run;
        anything left belongs to the destroyed loop. */
     if (ctx->resint_up) {
@@ -5656,6 +5772,7 @@ static int destroy_loop(loop_ctx *ctx) {
     ctx->raw_closed = 0;
     uv_mutex_unlock(&ctx->raw_lock);
   }
+  direct_gate_reset(ctx);
   return 1;
 }
 

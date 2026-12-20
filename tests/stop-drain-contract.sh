@@ -17,6 +17,7 @@
 #   nix develop -c bash tests/stop-drain-contract.sh SD4N
 #   nix develop -c bash tests/stop-drain-contract.sh SD23
 #   nix develop -c bash tests/stop-drain-contract.sh SD24|SD26|SD44   (local loopback client peer)
+#   nix develop -c bash tests/stop-drain-contract.sh SD46|SD47   (foreign Runtime.Io.stop raw/direct drain)
 #   nix develop -c bash tests/stop-drain-contract.sh SD11|SD12|SD15|SD17|SD45   (local loopback peer)
 #   nix develop -c bash tests/stop-drain-contract.sh SD41   (public API boundary; compiles probe modules)
 #   nix develop -c bash tests/stop-drain-contract.sh SD42   (public owner-stop provenance; runs the worker-1 carrier)
@@ -76,6 +77,17 @@
 # SD44: a serveShared accepted body's awaited Conn.recv stays live through a stop issued from a steward thread;
 # the loopback client sends one byte after the stop flag, and the body's own recv outcome, stopping-at-return,
 # and the serving call's result are the observables.
+#
+# SD46: a foreign steward's public Runtime.Io.stop drains a pending direct Io.recvRaw on a serveSingleOwner direct
+# view and a pending general ticketed Io.recvRaw submitted from a non-owner thread, settles both callbacks with the
+# exact stopped error, closes admission so post-stop reads on both connections are refused with no live
+# registration, and leaves a public cleanup close usable. The pre-stop live detectors read 1 on the same
+# detectors that read 0 afterwards.
+#
+# SD47: the same actor and loop shape with two pending general ticketed raw reads whose callbacks throw distinct
+# sentinels and one pending direct read whose callback records its stopped error. Foreign stop must attempt both
+# raw settlements (despite the first throw) and the direct drain phase, raising the aggregate teardown error with
+# the first-thrown sentinel named by rawOrder first; post-stop live readings are 0.
 #
 # SD45: a served pinned body stops its own executor and then enters a public Pinned.sleep on a never-firing
 # clock; under Pinned.handle the computation must settle with the designated closed error exactly once on the
@@ -148,8 +160,9 @@ case "$scenario" in
   SD1 | SD8 | SD8S | SD9 | SD8T | SD11 | SD12 | SD13 | SD14 | SD15 | SD17 | SD18 | SD18T | SD18TO | SD21 | SD25E | SD27 | SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40 | SD45) ;;
   SD41) ;;
   SD42) ;;
-  SD4N | SD23 | SD24 | SD26 | SD44)
-    # The public channel, stopped-`Handle.spawn` and stopped-`serveShared` cases run on the base caller.
+  SD4N | SD23 | SD24 | SD26 | SD44 | SD46 | SD47)
+    # The public channel, stopped-`Handle.spawn` and stopped-`serveShared`/foreign-stop cases run on the base
+    # fixture machinery; SD46/SD47 compile their own public caller.
     label="$scenario" ;;
   SD18TN | SD43)
     # The capability-less leader context and carrier-driven close settlement cases run on the TCP fixture.
@@ -164,7 +177,7 @@ case "$scenario" in
     exit 2
     ;;
   *)
-    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41|SD42|SD43|SD44|SD45\n' "$0" >&2
+    printf 'setup error: usage: %s SD1|SD8|SD8S|SD9|SD8T|SD11|SD12|SD13|SD14|SD15|SD17|SD18|SD18T|SD18TN|SD18TO|SD20|SD21|SD23|SD24|SD25E|SD26|SD27|SD4N|SD2|SD3|SD4|SD4C|SD4M|SD6|SD7|SD10|SD12N|SD16|SD18TC|SD19|SD25|SD28|SD29|SD30|SD31|SD32|SD35|SD36|SD37|SD39|SD40|SD41|SD42|SD43|SD44|SD45|SD46|SD47\n' "$0" >&2
     exit 2
     ;;
 esac
@@ -1258,6 +1271,393 @@ public def main (args : List String) : IO UInt32 := do
         return 2
   | _ =>
       IO.println "sd|usage=SD24|SD26|SD44 <stop-flag> <served-flag>"
+      return 2
+LEAN
+}
+
+# The foreign-stop selectors: one caller-owned carrier loop serves the loopback connections through the public
+# single-owner direct-view route (`Runtime.serveSingleOwner`), with one pending direct `Io.recvRaw` on the owner
+# loop thread and one or two pending general ticketed `Io.recvRaw` calls submitted from a non-owner thread (the
+# direct-view fallback to the general path). A foreign steward thread invokes public `Runtime.Io.stop`; same-process
+# loopback peers hold the connections open and silent. The test-only private externs call existing production
+# exports `np_ctx_raw_live_t` (ticketed raw live) and `np_ctx_direct_live` (owner-thread direct live); no new
+# production export is added and no private registry/list is read.
+foreign_source() {
+  cat >"$tmp/StopDrainForeign.lean" <<'LEAN'
+module
+
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+
+open LeanIn
+
+@[extern "np_ctx_raw_live_t"] private opaque rawLiveT (handle : UInt64) : IO Bool
+@[extern "np_ctx_direct_live"] private opaque directLiveT (handle : UInt64) : IO Bool
+
+private abbrev Item := LeanIn.Task.Item
+
+private structure Event where
+  state : Std.Mutex Bool
+  cv    : Std.Condvar
+
+private def Event.new : IO Event := do
+  return { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+private def Event.signal (ev : Event) : IO Unit := do
+  ev.state.atomically do
+    set true
+    ev.cv.notifyAll
+
+private def Event.wait (ev : Event) : IO Unit := do
+  ev.state.atomicallyOnce ev.cv (pred := do return (← get)) (k := pure ())
+
+private def oneLine (text : String) : String := (text.replace "|" "/").replace "\n" "/"
+
+private def errorText : IO.Error → String
+  | .userError message => oneLine message
+  | other              => oneLine (toString other)
+
+private def errorKind : IO.Error → String
+  | .userError _ => "userError"
+  | _            => "other"
+
+private def liveNat (b : Bool) : Nat := if b then 1 else 0
+
+private def addrText : Std.Net.SocketAddress → String
+  | .v4 a => s!"127.0.0.1:{a.port}"
+  | .v6 _ => "127.0.0.1:0"
+
+private structure Obs46 where
+  stopWord : String := "error"
+  stopKind : String := "-"
+  stopText : String := "-"
+  rawSettled : Nat := 0
+  rawErrorKind : String := "-"
+  rawErrorText : String := "-"
+  rawLiveBefore : Nat := 0
+  rawLiveAfter : Nat := 0
+  directSettled : Nat := 0
+  directErrorKind : String := "-"
+  directErrorText : String := "-"
+  directLiveBefore : Nat := 0
+  directLiveAfter : Nat := 0
+  postRawAdmission : String := "accepted"
+  postRawErrorKind : String := "-"
+  postRawLive : Nat := 0
+  postDirectAdmission : String := "accepted"
+  postDirectErrorKind : String := "-"
+  postDirectLive : Nat := 0
+  cleanupClose : Bool := false
+  steward : String := "-"
+  directConn : Option Runtime.Conn := none
+  rawConn : Option Runtime.Conn := none
+deriving Inhabited
+
+private structure Obs47 where
+  stopWord : String := "error"
+  stopKind : String := "-"
+  stopText : String := "-"
+  rawAInvoked : Nat := 0
+  rawBInvoked : Nat := 0
+  rawFirst : String := "-"
+  directSettled : Nat := 0
+  directErrorKind : String := "-"
+  directErrorText : String := "-"
+  rawLiveBefore : Nat := 0
+  rawLiveAfter : Nat := 0
+  directLiveBefore : Nat := 0
+  directLiveAfter : Nat := 0
+  steward : String := "-"
+deriving Inhabited
+
+private def runSD46 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let obs ← Std.Mutex.new ({} : Obs46)
+  let bodySeq ← Std.Mutex.new (0 : Nat)
+  let armedDirect ← Event.new
+  let armedRaw ← Event.new
+  let settledDirect ← Event.new
+  let settledRaw ← Event.new
+  let stopDone ← Event.new
+  let record ← Runtime.withCarrierLoop fun lp => do
+    let handle := lp.nativeHandle
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      IO.println s!"sd|ready|addr={addrText addr}"
+      (← IO.getStdout).flush
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let idx ← bodySeq.atomically do
+          let n ← get
+          set (n + 1)
+          pure n
+        if idx == 0 then
+          obs.atomically do modify (fun o => { o with directConn := some c })
+          Runtime.Io.recvRaw c 64 (fun r => do
+            let (kind, text) := match r with
+              | .error err => (errorKind err, errorText err)
+              | .ok _ => ("-", "-")
+            obs.atomically do modify (fun o =>
+              { o with directSettled := o.directSettled + 1,
+                       directErrorKind := kind, directErrorText := text })
+            completion.done ()
+            Event.signal settledDirect)
+          let live ← directLiveT handle
+          obs.atomically do modify (fun o => { o with directLiveBefore := liveNat live })
+          Event.signal armedDirect
+        else if idx == 1 then
+          obs.atomically do modify (fun o => { o with rawConn := some c })
+          let _ ← IO.asTask (do
+            try
+              Runtime.Io.recvRaw c 64 (fun r => do
+                let (kind, text) := match r with
+                  | .error err => (errorKind err, errorText err)
+                  | .ok _ => ("-", "-")
+                obs.atomically do modify (fun o =>
+                  { o with rawSettled := o.rawSettled + 1,
+                           rawErrorKind := kind, rawErrorText := text })
+                completion.done ()
+                Event.signal settledRaw)
+              Event.signal armedRaw
+            catch err =>
+              obs.atomically do modify (fun o => { o with steward := oneLine (toString err) })
+              completion.fail err
+              Event.signal armedRaw) _root_.Task.Priority.dedicated
+          pure ()
+        else
+          completion.fail (IO.userError "SD46: accepted more than two connections")
+      catch err =>
+        completion.fail err
+    let steward ← IO.asTask (do
+      try
+        Event.wait armedDirect
+        Event.wait armedRaw
+        let before ← rawLiveT handle
+        obs.atomically do modify (fun o => { o with rawLiveBefore := liveNat before })
+        try
+          Runtime.Io.stop
+          obs.atomically do modify (fun o =>
+            { o with stopWord := "ok", stopKind := "-", stopText := "-" })
+        catch err =>
+          obs.atomically do modify (fun o =>
+            { o with stopWord := "error", stopKind := errorKind err, stopText := errorText err })
+        Event.signal stopDone
+      catch err =>
+        obs.atomically do modify (fun o => { o with steward := oneLine (toString err) })
+        Event.signal stopDone) _root_.Task.Priority.dedicated
+    let serve ← try
+        Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 2) announce body
+      catch err => pure (.error err)
+    let serveWord := match serve with
+      | .ok () => "ok"
+      | .error err => "error:" ++ errorKind err ++ ":" ++ errorText err
+    if serveWord != "ok" then
+      obs.atomically do modify (fun o =>
+        if o.steward == "-" then { o with steward := serveWord } else o)
+    Event.wait settledDirect
+    Event.wait settledRaw
+    Event.wait stopDone
+    match ← IO.wait steward with
+    | .ok () => pure ()
+    | .error _ => pure ()
+    let rawAfter ← rawLiveT handle
+    let directAfter ← directLiveT handle
+    obs.atomically do modify (fun o =>
+      { o with rawLiveAfter := liveNat rawAfter, directLiveAfter := liveNat directAfter })
+    let snap ← obs.atomically do pure (← get)
+    match snap.rawConn with
+    | some rc =>
+        let result ← Std.Mutex.new (none : Option (Except IO.Error Unit))
+        let doneEv ← Event.new
+        let _ ← IO.asTask (do
+          try
+            Runtime.Io.recvRaw rc 64 (fun r => do
+              result.atomically do
+                set (some (match r with | Except.error err => Except.error err | Except.ok _ => Except.ok ())))
+            let seen ← result.atomically do pure (← get)
+            match seen with
+            | some (.error err) =>
+                obs.atomically do modify (fun o =>
+                  { o with postRawAdmission := "refused", postRawErrorKind := errorKind err })
+            | _ =>
+                obs.atomically do modify (fun o =>
+                  { o with postRawAdmission := "accepted", postRawErrorKind := "-" })
+          catch err =>
+            obs.atomically do modify (fun o =>
+              { o with postRawAdmission := "refused", postRawErrorKind := errorKind err })
+          Event.signal doneEv) _root_.Task.Priority.dedicated
+        Event.wait doneEv
+    | none =>
+        obs.atomically do modify (fun o => { o with steward := "no-raw-connection" })
+    let postRaw ← rawLiveT handle
+    obs.atomically do modify (fun o => { o with postRawLive := liveNat postRaw })
+    match snap.directConn with
+    | some dc =>
+        let dres ← Std.Mutex.new (none : Option (Except IO.Error Unit))
+        Runtime.Io.recvRaw dc 64 (fun r => do
+          dres.atomically do
+            set (some (match r with | Except.error err => Except.error err | Except.ok _ => Except.ok ())))
+        let seen ← dres.atomically do pure (← get)
+        match seen with
+        | some (.error err) =>
+            obs.atomically do modify (fun o =>
+              { o with postDirectAdmission := "refused", postDirectErrorKind := errorKind err })
+        | _ =>
+            obs.atomically do modify (fun o =>
+              { o with postDirectAdmission := "accepted", postDirectErrorKind := "-" })
+    | none =>
+        obs.atomically do modify (fun o => { o with steward := "no-direct-connection" })
+    let postDirect ← directLiveT handle
+    obs.atomically do modify (fun o => { o with postDirectLive := liveNat postDirect })
+    match snap.rawConn with
+    | some rc =>
+        let closed ← Runtime.Io.closeRaw rc
+        obs.atomically do modify (fun o => { o with cleanupClose := closed })
+    | none => pure ()
+    let o ← obs.atomically do pure (← get)
+    pure (s!"sd|scenario=SD46|stop={o.stopWord}|stopErrorKind={o.stopKind}|stopErrorText={o.stopText}" ++
+      s!"|rawSettled={o.rawSettled}|rawErrorKind={o.rawErrorKind}|rawErrorText={o.rawErrorText}" ++
+      s!"|rawLiveBefore={o.rawLiveBefore}|rawLiveAfter={o.rawLiveAfter}" ++
+      s!"|directSettled={o.directSettled}|directErrorKind={o.directErrorKind}|directErrorText={o.directErrorText}" ++
+      s!"|directLiveBefore={o.directLiveBefore}|directLiveAfter={o.directLiveAfter}" ++
+      s!"|postRawAdmission={o.postRawAdmission}|postRawErrorKind={o.postRawErrorKind}|postRawLive={o.postRawLive}" ++
+      s!"|postDirectAdmission={o.postDirectAdmission}|postDirectErrorKind={o.postDirectErrorKind}|postDirectLive={o.postDirectLive}" ++
+      s!"|cleanupClose={(if o.cleanupClose then "1" else "0")}|steward={o.steward}|done=1")
+  IO.println record
+  return 0
+
+private def runSD47 : IO UInt32 := do
+  let e ← Sched.Executor.newMetered Item 256 1
+  let hooks ← Runtime.Hooks.new
+  let obs ← Std.Mutex.new ({} : Obs47)
+  let bodySeq ← Std.Mutex.new (0 : Nat)
+  let armedRawA ← Event.new
+  let armedRawB ← Event.new
+  let armedDirect ← Event.new
+  let rawADone ← Event.new
+  let rawBDone ← Event.new
+  let directDone ← Event.new
+  let stopDone ← Event.new
+  let record ← Runtime.withCarrierLoop fun lp => do
+    let handle := lp.nativeHandle
+    let announce : Std.Net.SocketAddress → Runtime.ListenerRoute → IO Unit := fun addr _ => do
+      IO.println s!"sd|ready|addr={addrText addr}"
+      (← IO.getStdout).flush
+    let body : Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit := fun c completion => do
+      try
+        let idx ← bodySeq.atomically do
+          let n ← get
+          set (n + 1)
+          pure n
+        if idx == 0 || idx == 1 then
+          let (label, sentinel, armed, doneEv) :=
+            if idx == 0 then ("A", "SD47_RAW_A", armedRawA, rawADone)
+            else ("B", "SD47_RAW_B", armedRawB, rawBDone)
+          let _ ← IO.asTask (do
+            try
+              Runtime.Io.recvRaw c 64 (fun _r => do
+                obs.atomically do modify (fun o =>
+                  if label == "A" then
+                    { o with rawAInvoked := o.rawAInvoked + 1,
+                             rawFirst := if o.rawAInvoked == 0 && o.rawBInvoked == 0 then "A" else o.rawFirst }
+                  else
+                    { o with rawBInvoked := o.rawBInvoked + 1,
+                             rawFirst := if o.rawAInvoked == 0 && o.rawBInvoked == 0 then "B" else o.rawFirst })
+                completion.done ()
+                Event.signal doneEv
+                throw (IO.userError sentinel))
+              Event.signal armed
+            catch err =>
+              obs.atomically do modify (fun o => { o with steward := oneLine (toString err) })
+              completion.fail err
+              Event.signal armed) _root_.Task.Priority.dedicated
+          pure ()
+        else if idx == 2 then
+          Runtime.Io.recvRaw c 64 (fun r => do
+            let (kind, text) := match r with
+              | .error err => (errorKind err, errorText err)
+              | .ok _ => ("-", "-")
+            obs.atomically do modify (fun o =>
+              { o with directSettled := o.directSettled + 1,
+                       directErrorKind := kind, directErrorText := text })
+            completion.done ()
+            Event.signal directDone)
+          let live ← directLiveT handle
+          obs.atomically do modify (fun o => { o with directLiveBefore := liveNat live })
+          Event.signal armedDirect
+        else
+          completion.fail (IO.userError "SD47: accepted more than three connections")
+      catch err =>
+        completion.fail err
+    let steward ← IO.asTask (do
+      try
+        Event.wait armedRawA
+        Event.wait armedRawB
+        Event.wait armedDirect
+        let before ← rawLiveT handle
+        obs.atomically do modify (fun o => { o with rawLiveBefore := liveNat before })
+        try
+          Runtime.Io.stop
+          obs.atomically do modify (fun o =>
+            { o with stopWord := "ok", stopKind := "-", stopText := "-" })
+        catch err =>
+          obs.atomically do modify (fun o =>
+            { o with stopWord := "error", stopKind := errorKind err, stopText := errorText err })
+        Event.signal stopDone
+      catch err =>
+        obs.atomically do modify (fun o => { o with steward := oneLine (toString err) })
+        Event.signal stopDone) _root_.Task.Priority.dedicated
+    let serve ← try
+        Runtime.serveSingleOwner lp e hooks (Runtime.loopback 0) (some 3) announce body
+      catch err => pure (.error err)
+    let serveWord := match serve with
+      | .ok () => "ok"
+      | .error err => "error:" ++ errorKind err ++ ":" ++ errorText err
+    if serveWord != "ok" then
+      obs.atomically do modify (fun o =>
+        if o.steward == "-" then { o with steward := serveWord } else o)
+    Event.wait rawADone
+    Event.wait rawBDone
+    Event.wait directDone
+    Event.wait stopDone
+    match ← IO.wait steward with
+    | .ok () => pure ()
+    | .error _ => pure ()
+    let rawAfter ← rawLiveT handle
+    let directAfter ← directLiveT handle
+    obs.atomically do modify (fun o =>
+      { o with rawLiveAfter := liveNat rawAfter, directLiveAfter := liveNat directAfter })
+    let o ← obs.atomically do pure (← get)
+    let order := if o.rawFirst == "A" then "A-first" else if o.rawFirst == "B" then "B-first" else "-"
+    pure (s!"sd|scenario=SD47|stop={o.stopWord}|stopErrorKind={o.stopKind}|stopErrorText={o.stopText}" ++
+      s!"|rawAInvoked={o.rawAInvoked}|rawBInvoked={o.rawBInvoked}|rawOrder={order}" ++
+      s!"|directSettled={o.directSettled}|directErrorKind={o.directErrorKind}|directErrorText={o.directErrorText}" ++
+      s!"|rawLiveBefore={o.rawLiveBefore}|rawLiveAfter={o.rawLiveAfter}" ++
+      s!"|directLiveBefore={o.directLiveBefore}|directLiveAfter={o.directLiveAfter}" ++
+      s!"|steward={o.steward}|done=1")
+  IO.println record
+  return 0
+
+private def runGuarded (name : String) (act : IO UInt32) : IO UInt32 := do
+  try
+    act
+  catch _ =>
+    IO.println s!"sd|error|{name}"
+    return 2
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | mode :: _ =>
+      if mode == "SD46" then
+        runGuarded mode runSD46
+      else if mode == "SD47" then
+        runGuarded mode runSD47
+      else
+        IO.println "sd|usage=SD46|SD47"
+        return 2
+  | _ =>
+      IO.println "sd|usage=SD46|SD47"
       return 2
 LEAN
 }
@@ -2444,6 +2844,10 @@ build_driver() {
       serve_source
       source="$tmp/StopDrainServe.lean"
       cfile="$tmp/StopDrainServe.c" ;;
+    SD46 | SD47)
+      foreign_source
+      source="$tmp/StopDrainForeign.lean"
+      cfile="$tmp/StopDrainForeign.c" ;;
     SD27)
       join_source
       source="$tmp/StopDrainJoin.lean"
@@ -3312,6 +3716,182 @@ run_serve_scenario() {
   [ -s "$result" ] ||
     setup_error "the loopback client peer recorded no connection outcomes" "$(tail -n 20 "$client_log")"
   client_record="$(head -n 1 "$result")"
+  scenario_record "$log"
+}
+
+# The silent loopback peer for the foreign-stop selectors: it opens the declared number of connections and holds
+# them open without sending any bytes until the runner retires it. Its result is only the connection count and
+# the zero-sent observation; no byte or close outcome decides the scenario.
+foreign_peer_source() {
+  cat >"$tmp/sdc-silent-peer.py" <<'PY'
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+count = int(sys.argv[2])
+result = sys.argv[3]
+conns = []
+for _ in range(count):
+    s = socket.create_connection(("127.0.0.1", port), timeout=60)
+    s.settimeout(60)
+    conns.append(s)
+with open(result, "w") as f:
+    f.write("peer|connected=%d|sent=0\n" % len(conns))
+while True:
+    time.sleep(3600)
+PY
+}
+
+# sd46_record_fields <line> — exact SD46 shape: field order, closed vocabularies, decimal counters and done=1.
+sd46_record_fields() {
+  local line="$1" i key
+  local -a toks keys
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 24 ] || return 1
+  [ "${toks[0]}" = "sd" ] || return 1
+  [ "${toks[1]}" = "scenario=SD46" ] || return 1
+  keys=(stop stopErrorKind stopErrorText rawSettled rawErrorKind rawErrorText rawLiveBefore rawLiveAfter \
+    directSettled directErrorKind directErrorText directLiveBefore directLiveAfter postRawAdmission \
+    postRawErrorKind postRawLive postDirectAdmission postDirectErrorKind postDirectLive cleanupClose steward done)
+  for i in "${!keys[@]}"; do
+    key="${keys[$i]}"
+    case "${toks[$((i + 2))]}" in
+      "$key="?*) : ;;
+      *) return 1 ;;
+    esac
+  done
+  case "$(field "$line" stop)" in ok | error) ;; *) return 1 ;; esac
+  case "$(field "$line" stopErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" rawErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" directErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" postRawAdmission)" in refused | accepted) ;; *) return 1 ;; esac
+  case "$(field "$line" postDirectAdmission)" in refused | accepted) ;; *) return 1 ;; esac
+  case "$(field "$line" postRawErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" postDirectErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" cleanupClose)" in 0 | 1) ;; *) return 1 ;; esac
+  case "$(field "$line" done)" in 1) ;; *) return 1 ;; esac
+  for key in rawSettled rawLiveBefore rawLiveAfter directSettled directLiveBefore directLiveAfter \
+      postRawLive postDirectLive; do
+    is_nat "$(field "$line" "$key")" || return 1
+  done
+  return 0
+}
+
+# sd47_record_fields <line> — exact SD47 shape: field order, closed vocabularies, decimal counters and done=1.
+sd47_record_fields() {
+  local line="$1" i key
+  local -a toks keys
+  IFS='|' read -r -a toks <<< "$line"
+  [ "${#toks[@]}" -eq 17 ] || return 1
+  [ "${toks[0]}" = "sd" ] || return 1
+  [ "${toks[1]}" = "scenario=SD47" ] || return 1
+  keys=(stop stopErrorKind stopErrorText rawAInvoked rawBInvoked rawOrder directSettled directErrorKind \
+    directErrorText rawLiveBefore rawLiveAfter directLiveBefore directLiveAfter steward done)
+  for i in "${!keys[@]}"; do
+    key="${keys[$i]}"
+    case "${toks[$((i + 2))]}" in
+      "$key="?*) : ;;
+      *) return 1 ;;
+    esac
+  done
+  case "$(field "$line" stop)" in ok | error) ;; *) return 1 ;; esac
+  case "$(field "$line" stopErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" rawAInvoked)" in 0 | 1) ;; *) return 1 ;; esac
+  case "$(field "$line" rawBInvoked)" in 0 | 1) ;; *) return 1 ;; esac
+  case "$(field "$line" rawOrder)" in A-first | B-first | -) ;; *) return 1 ;; esac
+  case "$(field "$line" directErrorKind)" in userError | other | -) ;; *) return 1 ;; esac
+  case "$(field "$line" done)" in 1) ;; *) return 1 ;; esac
+  for key in directSettled rawLiveBefore rawLiveAfter directLiveBefore directLiveAfter; do
+    is_nat "$(field "$line" "$key")" || return 1
+  done
+  return 0
+}
+
+# sd_foreign_stop_parser_control — both shape parsers on well-formed records and absent/repeated/reordered/
+# malformed near misses that must be rejected as setup errors in the same invocation.
+sd_foreign_stop_parser_control() {
+  local sd46_valid='sd|scenario=SD46|stop=ok|stopErrorKind=-|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1'
+  local sd47_valid='sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=A-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1'
+  sd46_record_fields "$sd46_valid" ||
+    setup_error "the SD46 record parser rejected a well-formed record"
+  sd46_record_fields 'sd|scenario=SD46|stop=ok|stopErrorKind=-|stopErrorText=-|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted a record with no rawSettled field"
+  sd46_record_fields 'sd|scenario=SD46|stop=ok|stop=ok|stopErrorKind=-|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted a repeated field"
+  sd46_record_fields 'sd|scenario=SD46|stopErrorKind=-|stop=ok|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted reordered fields"
+  sd46_record_fields 'sd|scenario=SD46|stop=maybe|stopErrorKind=-|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted an unknown stop value"
+  sd46_record_fields 'sd|scenario=SD46|stop=ok|stopErrorKind=-|stopErrorText=-|rawSettled=x|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted a non-numeric settlement count"
+  sd46_record_fields 'sd|scenario=SD46|stop=ok|stopErrorKind=-|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=2|steward=-|done=1' &&
+    setup_error "the SD46 record parser accepted an invalid cleanupClose value"
+  sd46_record_fields 'sd|scenario=SD46|stop=ok|stopErrorKind=-|stopErrorText=-|rawSettled=1|rawErrorKind=userError|rawErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|directLiveBefore=1|directLiveAfter=0|postRawAdmission=refused|postRawErrorKind=userError|postRawLive=0|postDirectAdmission=refused|postDirectErrorKind=userError|postDirectLive=0|cleanupClose=1|steward=-|done=0' &&
+    setup_error "the SD46 record parser accepted a missing completion marker"
+  sd47_record_fields "$sd47_valid" ||
+    setup_error "the SD47 record parser rejected a well-formed record"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted a record with no rawOrder field"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=A-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted a repeated field"
+  sd47_record_fields 'sd|scenario=SD47|stopErrorKind=userError|stop=error|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=A-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted reordered fields"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=C-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted an unknown rawOrder value"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=2|rawBInvoked=1|rawOrder=A-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted an out-of-vocabulary invoked flag"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=A-first|directSettled=x|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=1' &&
+    setup_error "the SD47 record parser accepted a non-numeric direct settlement count"
+  sd47_record_fields 'sd|scenario=SD47|stop=error|stopErrorKind=userError|stopErrorText=Io: raw drain: SD47_RAW_A; later teardown steps also failed: SD47_RAW_B|rawAInvoked=1|rawBInvoked=1|rawOrder=A-first|directSettled=1|directErrorKind=userError|directErrorText=Io: the loop was stopped while a raw operation was outstanding|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=-|done=0' &&
+    setup_error "the SD47 record parser accepted a missing completion marker"
+}
+
+run_foreign_stop_scenario() {
+  local log="$tmp/$label.log" peer_log="$tmp/$label.peer.log" peer_result="$tmp/$label.peer" ready port rc n \
+    peer_rec attempt
+  rm -f "$peer_result"
+  timeout "$watchdog" "$driver" "$label" >"$log" 2>&1 &
+  driver_pid=$!
+  ready="$(wait_for_ready "$log")"
+  case "$?" in
+    0) ;;
+    1) setup_error "the caller exited before announcing its route address" "$(tail -n 30 "$log")" ;;
+    *) setup_error "the caller did not announce its route address" "$(tail -n 30 "$log")" ;;
+  esac
+  port="$(printf '%s' "$ready" | sed -n 's/^.*addr=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p')"
+  is_nat "$port" || setup_error "the announced route address is malformed" "$ready"
+  case "$label" in
+    SD46) n=2 ;;
+    SD47) n=3 ;;
+  esac
+  foreign_peer_source
+  python3 "$tmp/sdc-silent-peer.py" "$port" "$n" "$peer_result" >"$peer_log" 2>&1 &
+  peer_pid=$!
+  for attempt in $(seq 1 3000); do
+    [ -s "$peer_result" ] && break
+    if [ -n "$peer_pid" ] && ! kill -0 "$peer_pid" 2>/dev/null; then break; fi
+    sleep 0.02
+  done
+  wait "$driver_pid"
+  rc=$?
+  driver_pid=""
+  kill "$peer_pid" 2>/dev/null || true
+  wait "$peer_pid" 2>/dev/null || true
+  peer_pid=""
+  if [ "$rc" -eq 124 ]; then
+    printf 'stop-drain-contract: SETUP ERROR: %s: the foreign-stop fixture did not return within %ss — a bounded invocation, never the scenario'"'"'s own Then\n' \
+      "$label" "$watchdog" >&2
+    exit 2
+  fi
+  [ "$rc" -eq 0 ] || setup_error "the caller exited $rc before producing a record" "$(tail -n 30 "$log")"
+  grep -q '^sd|error|' "$log" && setup_error "the caller reported an error" "$(grep '^sd|error|' "$log")"
+  [ -s "$peer_result" ] ||
+    setup_error "the silent loopback peer recorded no connection outcome" "$(tail -n 20 "$peer_log")"
+  peer_rec="$(head -n 1 "$peer_result")"
+  [ "$peer_rec" = "peer|connected=$n|sent=0" ] ||
+    setup_error "the silent loopback peer outcome is [$peer_rec], not $n silent connections" \
+      "peer: $peer_rec"
   scenario_record "$log"
 }
 
@@ -4368,6 +4948,156 @@ check_sd44() {
     "$(field "$rec" recv)"
 }
 
+# --- SD46 / SD47 -----------------------------------------------------------------------------------
+check_sd46() {
+  local rec="$1"
+  sd_foreign_stop_parser_control
+  sd46_record_fields "$rec" ||
+    setup_error "SD46 record is absent, repeated, reordered or malformed" "record: $rec"
+  require_nats "$rec" rawSettled rawLiveBefore rawLiveAfter directSettled directLiveBefore directLiveAfter \
+    postRawLive postDirectLive
+  [ "$(field "$rec" steward)" = "-" ] ||
+    setup_error "the contract steward failed before or around closing admission" \
+      "steward=$(field "$rec" steward)"
+  [ "$(field "$rec" rawLiveBefore)" = "1" ] ||
+    setup_error "the pre-stop ticketed raw live detector did not read 1" \
+      "rawLiveBefore=$(field "$rec" rawLiveBefore)" "record: $rec"
+  [ "$(field "$rec" directLiveBefore)" = "1" ] ||
+    setup_error "the owner-thread pre-stop direct live detector did not read 1" \
+      "directLiveBefore=$(field "$rec" directLiveBefore)" "record: $rec"
+
+  # The scenario's own Then: foreign stop returns cleanly with no throwing callback, both pending callbacks settle
+  # once with the exact existing stopped error, both same-detector live readings drop to 0, post-stop admissions on
+  # both connections are refused as userError with no new live registration, and cleanup close succeeds.
+  [ "$(field "$rec" stop)" = "ok" ] && [ "$(field "$rec" stopErrorKind)" = "-" ] &&
+    [ "$(field "$rec" stopErrorText)" = "-" ] ||
+    assertion_failed "the foreign Runtime.Io.stop did not return cleanly" \
+      "stop=$(field "$rec" stop)" "stopErrorKind=$(field "$rec" stopErrorKind)" \
+      "stopErrorText=$(field "$rec" stopErrorText)" "record: $rec"
+  [ "$(field "$rec" rawSettled)" = "1" ] ||
+    assertion_failed "the pending general ticketed raw callback did not settle exactly once" \
+      "rawSettled=$(field "$rec" rawSettled)" "rawErrorKind=$(field "$rec" rawErrorKind)" \
+      "rawErrorText=$(field "$rec" rawErrorText)" "record: $rec"
+  [ "$(field "$rec" rawErrorKind)" = "userError" ] &&
+    [ "$(field "$rec" rawErrorText)" = "Io: the loop was stopped while a raw operation was outstanding" ] ||
+    assertion_failed "the raw callback did not receive the exact stopped error" \
+      "rawErrorKind=$(field "$rec" rawErrorKind)" "rawErrorText=$(field "$rec" rawErrorText)" \
+      "record: $rec"
+  [ "$(field "$rec" directSettled)" = "1" ] ||
+    assertion_failed "the pending direct callback did not settle exactly once" \
+      "directSettled=$(field "$rec" directSettled)" "directErrorKind=$(field "$rec" directErrorKind)" \
+      "directErrorText=$(field "$rec" directErrorText)" "record: $rec"
+  [ "$(field "$rec" directErrorKind)" = "userError" ] &&
+    [ "$(field "$rec" directErrorText)" = "Io: the loop was stopped while a raw operation was outstanding" ] ||
+    assertion_failed "the direct callback did not receive the exact stopped error" \
+      "directErrorKind=$(field "$rec" directErrorKind)" \
+      "directErrorText=$(field "$rec" directErrorText)" "record: $rec"
+  [ "$(field "$rec" rawLiveAfter)" = "0" ] ||
+    assertion_failed "the ticketed raw detector still reported a live registration after foreign stop" \
+      "rawLiveBefore=$(field "$rec" rawLiveBefore)" "rawLiveAfter=$(field "$rec" rawLiveAfter)" \
+      "record: $rec"
+  [ "$(field "$rec" directLiveAfter)" = "0" ] ||
+    assertion_failed "the direct live detector still reported a live registration after foreign stop" \
+      "directLiveBefore=$(field "$rec" directLiveBefore)" "directLiveAfter=$(field "$rec" directLiveAfter)" \
+      "record: $rec"
+  [ "$(field "$rec" postRawAdmission)" = "refused" ] &&
+    [ "$(field "$rec" postRawErrorKind)" = "userError" ] ||
+    assertion_failed "the post-stop general raw admission was not refused with a userError" \
+      "postRawAdmission=$(field "$rec" postRawAdmission)" \
+      "postRawErrorKind=$(field "$rec" postRawErrorKind)" "record: $rec"
+  [ "$(field "$rec" postRawLive)" = "0" ] ||
+    assertion_failed "the refused post-stop raw admission left a live registration" \
+      "postRawLive=$(field "$rec" postRawLive)" "record: $rec"
+  [ "$(field "$rec" postDirectAdmission)" = "refused" ] &&
+    [ "$(field "$rec" postDirectErrorKind)" = "userError" ] ||
+    assertion_failed "the post-stop direct admission was not refused with a userError" \
+      "postDirectAdmission=$(field "$rec" postDirectAdmission)" \
+      "postDirectErrorKind=$(field "$rec" postDirectErrorKind)" "record: $rec"
+  [ "$(field "$rec" postDirectLive)" = "0" ] ||
+    assertion_failed "the refused post-stop direct admission left a live registration" \
+      "postDirectLive=$(field "$rec" postDirectLive)" "record: $rec"
+  [ "$(field "$rec" cleanupClose)" = "1" ] ||
+    assertion_failed "the public cleanup close was refused after foreign stop" \
+      "cleanupClose=$(field "$rec" cleanupClose)" "record: $rec"
+  printf 'SD46 Then holds — stop=ok|rawSettled=1|directSettled=1|rawLive=1->0|directLive=1->0|postRaw=refused|postDirect=refused|cleanupClose=1\n'
+}
+
+check_sd47() {
+  local rec="$1" first second stop_text before_first before_second
+  sd_foreign_stop_parser_control
+  sd47_record_fields "$rec" ||
+    setup_error "SD47 record is absent, repeated, reordered or malformed" "record: $rec"
+  require_nats "$rec" directSettled rawLiveBefore rawLiveAfter directLiveBefore directLiveAfter
+  [ "$(field "$rec" steward)" = "-" ] ||
+    setup_error "the contract steward failed before or around closing admission" \
+      "steward=$(field "$rec" steward)"
+  [ "$(field "$rec" rawLiveBefore)" = "1" ] ||
+    setup_error "the pre-stop ticketed raw live detector did not read 1" \
+      "rawLiveBefore=$(field "$rec" rawLiveBefore)" "record: $rec"
+  [ "$(field "$rec" directLiveBefore)" = "1" ] ||
+    setup_error "the owner-thread pre-stop direct live detector did not read 1" \
+      "directLiveBefore=$(field "$rec" directLiveBefore)" "record: $rec"
+
+  # The scenario's own Then: both throwing raw callbacks were invoked despite the first throw, the direct drain
+  # phase ran after the raw throw, the foreign stop raised the userError aggregate naming the first-thrown
+  # sentinel first according to rawOrder and carrying the other sentinel, the direct callback got the exact
+  # stopped error, and both live detectors read 0 afterwards.
+  [ "$(field "$rec" rawAInvoked)" = "1" ] && [ "$(field "$rec" rawBInvoked)" = "1" ] ||
+    assertion_failed "not both pending throwing raw callbacks were attempted" \
+      "rawAInvoked=$(field "$rec" rawAInvoked)" "rawBInvoked=$(field "$rec" rawBInvoked)" \
+      "rawOrder=$(field "$rec" rawOrder)" "record: $rec"
+  case "$(field "$rec" rawOrder)" in
+    A-first) first="SD47_RAW_A"; second="SD47_RAW_B" ;;
+    B-first) first="SD47_RAW_B"; second="SD47_RAW_A" ;;
+    *) first=""; second="" ;;
+  esac
+  [ -n "$first" ] ||
+    assertion_failed "rawOrder did not name which throwing raw callback was attempted first" \
+      "rawOrder=$(field "$rec" rawOrder)" "record: $rec"
+  [ "$(field "$rec" stop)" = "error" ] && [ "$(field "$rec" stopErrorKind)" = "userError" ] ||
+    assertion_failed "the foreign Runtime.Io.stop did not raise a userError aggregate" \
+      "stop=$(field "$rec" stop)" "stopErrorKind=$(field "$rec" stopErrorKind)" \
+      "stopErrorText=$(field "$rec" stopErrorText)" "record: $rec"
+  stop_text="$(field "$rec" stopErrorText)"
+  case "$stop_text" in
+    *"$first"*) ;;
+    *) assertion_failed "the foreign stop error text does not carry the first-thrown sentinel named by rawOrder" \
+         "rawOrder=$(field "$rec" rawOrder)" "stopErrorText=$(field "$rec" stopErrorText)" \
+         "expected first=$first" "record: $rec" ;;
+  esac
+  case "$stop_text" in
+    *"$second"*) ;;
+    *) assertion_failed "the aggregate foreign stop error text dropped the other throwing raw sentinel" \
+         "rawOrder=$(field "$rec" rawOrder)" "stopErrorText=$(field "$rec" stopErrorText)" \
+         "expected second=$second" "record: $rec" ;;
+  esac
+  before_first="${stop_text%%"$first"*}"
+  before_second="${stop_text%%"$second"*}"
+  [ "${#before_first}" -lt "${#before_second}" ] ||
+    assertion_failed "the first-thrown sentinel named by rawOrder is not first in the aggregate stop error text" \
+      "rawOrder=$(field "$rec" rawOrder)" "stopErrorText=$(field "$rec" stopErrorText)" \
+      "record: $rec"
+  [ "$(field "$rec" directSettled)" = "1" ] ||
+    assertion_failed "the direct callback did not settle once across the throwing raw drain phase" \
+      "directSettled=$(field "$rec" directSettled)" "directErrorKind=$(field "$rec" directErrorKind)" \
+      "directErrorText=$(field "$rec" directErrorText)" "record: $rec"
+  [ "$(field "$rec" directErrorKind)" = "userError" ] &&
+    [ "$(field "$rec" directErrorText)" = "Io: the loop was stopped while a raw operation was outstanding" ] ||
+    assertion_failed "the direct callback did not receive the exact stopped error" \
+      "directErrorKind=$(field "$rec" directErrorKind)" \
+      "directErrorText=$(field "$rec" directErrorText)" "record: $rec"
+  [ "$(field "$rec" rawLiveAfter)" = "0" ] ||
+    assertion_failed "the ticketed raw detector still reported a live registration after the throwing drain" \
+      "rawLiveBefore=$(field "$rec" rawLiveBefore)" "rawLiveAfter=$(field "$rec" rawLiveAfter)" \
+      "record: $rec"
+  [ "$(field "$rec" directLiveAfter)" = "0" ] ||
+    assertion_failed "the direct live detector still reported a live registration after foreign stop" \
+      "directLiveBefore=$(field "$rec" directLiveBefore)" "directLiveAfter=$(field "$rec" directLiveAfter)" \
+      "record: $rec"
+  printf 'SD47 Then holds — rawOrder=%s|rawA=1|rawB=1|stop=error:userError|directSettled=1|rawLive=1->0|directLive=1->0\n' \
+    "$(field "$rec" rawOrder)"
+}
+
 # --- SD45 ------------------------------------------------------------------------------------------
 check_sd45() {
   local rec="$1" fields
@@ -4858,6 +5588,7 @@ case "$label" in
   SD11 | SD12 | SD15 | SD17 | SD45) rec="$(run_pinned_scenario)" ;;
   SD18T | SD18TN | SD18TO | SD43) rec="$(run_tcp_scenario)" ;;
   SD24 | SD26 | SD27 | SD44) rec="$(run_serve_scenario)" ;;
+  SD46 | SD47) rec="$(run_foreign_stop_scenario)" ;;
   SD28 | SD29 | SD30 | SD31 | SD32 | SD35 | SD36 | SD37 | SD39 | SD40) rec="$(run_stop_drain_control)" ;;
   SD41) rec="$(run_sd41)" ;;
   *) rec="$(run_scenario)" ;;
@@ -4883,6 +5614,8 @@ case "$label" in
   SD18TO) check_sd18to "$rec" ;;
   SD43) check_sd43 "$rec" ;;
   SD44) check_sd44 "$rec" ;;
+  SD46) check_sd46 "$rec" ;;
+  SD47) check_sd47 "$rec" ;;
   SD45) check_sd45 "$rec" ;;
   SD25E) check_sd25e "$rec" ;;
   SD31) check_sd31 "$rec" ;;
