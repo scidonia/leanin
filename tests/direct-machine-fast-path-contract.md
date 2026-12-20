@@ -602,13 +602,13 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D40.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 449`, the page's pinned table and sum carry the
-    same four values and sum `1623` (204 scope files), the live `## DC1` Then states the same four
+    `M1 = 215`, `M2 = 228`, `M3a = 731`, `M3b = 453`, the page's pinned table and sum carry the
+    same four values and sum `1627` (205 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for the 2026-12-20 owner-lane
     wait-any-of arms fixture re-pin (`tests/owner-lane-arms-contract.lean` contributes `4/4/20/20`
     adding M1 +4, M2 +4, M3a +20 and M3b +20; new `tests/owner-lane-arms-contract.sh` `0/0/0/0`
     adds the 201st scope file; other changed scope fixtures add no marker lines; totals
-    `209/222/675/429` -> `215/228/731/449`, sum `1535` -> `1623`), the 2026-12-19 E276
+    `209/222/675/429` -> `215/228/731/453`, sum `1535` -> `1627`), the 2026-12-19 E276
     shared-push wake elision merged collector re-pin (`tests/stop-drain-contract.sh` moved
     `3/7/0/10` -> `4/9/3/11` adding M1 +1, M2 +2, M3a +3, M3b +1; new
     `tests/sync-core-channel-trace-contract.sh` `0/7/0/0` adding M2 +7 and the 194th scope file;

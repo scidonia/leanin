@@ -197,6 +197,16 @@ readonly -a merged_collector_paths=(
   tests/native-sync-contract.sh
   tests/native-sync/fixture.lean
   tests/vm-errors-contract.sh
+  c/netuv.c
+  docs/notes/LeanIn_RawRegistry_Theory.md
+  docs/releases/0.28.1.md
+  tests/native-registration-contract.md
+  tests/native-registration-contract.sh
+  tests/native-registration-driver.c
+  tests/raw-vm-multi-carrier-contract.md
+  tests/raw-vm-multi-carrier-contract.sh
+  tests/stop-drain-contract.md
+  tests/stop-drain-contract.sh
 )
 
 scenario="${1:-}"
