@@ -636,12 +636,35 @@ them; the legacy key-only registry is separate. -/
 @[extern "np_ctx_raw_take_all"] private opaque npRawCtxTakeAll (ctx : UInt64) :
   IO (Array (Except IO.Error Result → IO Unit))
 
+/-- Record one teardown step's failure without letting it skip the steps after it. Failures stay in the order
+they occurred, so the first one is the one reported. -/
+private def recordTeardownFailure (failures : IO.Ref (List IO.Error)) (step : IO Unit) : IO Unit := do
+  try
+    step
+  catch e =>
+    let seen ← failures.get
+    failures.set (seen ++ [e])
+
+/-- Report what a teardown's steps recorded: the first failure unchanged when it was the only one, and
+otherwise one message that carries it and the later ones. -/
+private def throwTeardownFailures (what : String) (failures : IO.Ref (List IO.Error)) : IO Unit := do
+  match ← failures.get with
+  | [] => pure ()
+  | [e] => throw e
+  | e :: rest =>
+      throw (.userError
+        s!"{what}: {e}; later teardown steps also failed: {String.intercalate "; " (rest.map toString)}")
+
 /-- Take every raw registration a context still holds and settle it as a failed operation. Teardown uses this so
 a raw continuation — and any `Task.Join` behind it — is refused rather than stranded when the registry is
-discarded. -/
+discarded. Every settlement is attempted even if an earlier one throws; the first failure is raised once all
+settlements have been tried. -/
 private def drainRawOn (ctx : UInt64) : IO Unit := do
+  let failures ← IO.mkRef ([] : List IO.Error)
   for resume in ← npRawCtxTakeAll ctx do
-    resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding"))
+    recordTeardownFailure failures
+      (resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding")))
+  throwTeardownFailures "Io: raw drain" failures
 
 /-! ### Direct single-owner slot table
 
@@ -717,10 +740,14 @@ direct liveness. -/
   IO (Option DirectPoll)
 
 /-- Take every direct callback a context still holds and settle it with the same teardown error the raw
-registry's drain uses, so a pending direct read or write settles instead of stranding. Teardown only. -/
+registry's drain uses, so a pending direct read or write settles instead of stranding. Teardown only. Every
+settlement is attempted even if an earlier one throws; the first failure is raised once all are tried. -/
 private def drainDirectOn (ctx : UInt64) : IO Unit := do
+  let failures ← IO.mkRef ([] : List IO.Error)
   for resume in ← npCtxDirectTakeAll ctx do
-    resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding"))
+    recordTeardownFailure failures
+      (resume (.error (.userError "Io: the loop was stopped while a raw operation was outstanding")))
+  throwTeardownFailures "Io: direct drain" failures
 
 /-- One operation parked for the loop to complete: the connection it is on, what it is, the private
 registration ticket that owns it, the cell its result lands in, and the route the loop thread delivers on —
@@ -3254,25 +3281,6 @@ def CarrierLoop.liveScheduleCancel (l : CarrierLoop) (deadline : Nat) (cancel : 
   npUvCtxWheelWake l.handle
   return (l.liveCancelTimer id : IO Unit)
 
-/-- Record one teardown step's failure without letting it skip the steps after it. Failures stay in the order
-they occurred, so the first one is the one reported. -/
-private def recordTeardownFailure (failures : IO.Ref (List IO.Error)) (step : IO Unit) : IO Unit := do
-  try
-    step
-  catch e =>
-    let seen ← failures.get
-    failures.set (seen ++ [e])
-
-/-- Report what a teardown's steps recorded: the first failure unchanged when it was the only one, and
-otherwise one message that carries it and the later ones. -/
-private def throwTeardownFailures (what : String) (failures : IO.Ref (List IO.Error)) : IO Unit := do
-  match ← failures.get with
-  | [] => pure ()
-  | [e] => throw e
-  | e :: rest =>
-      throw (.userError
-        s!"{what}: {e}; later teardown steps also failed: {String.intercalate "; " (rest.map toString)}")
-
 /-! ### Per-delivery signal watchers
 
 The parallel per-delivery watcher family sits beside the legacy single-waiter path and shares none of its
@@ -3812,6 +3820,11 @@ private def CarrierLoop.abortAllAfterGuard (l : CarrierLoop)
   -- when the owner drains (a foreign stopper gives the owner one bounded dispatch window), then each
   -- remaining watcher is cancelled with `.ok 0` and its native slot is stopped and freed.
   recordTeardownFailure failures (l.retireSignalWatchers)
+  -- Raw and direct registrations live outside the parked table; drain both so a pending operation settles with
+  -- the teardown error instead of being stranded, and close native admission so a racing registration is
+  -- refused rather than published after the drain.
+  recordTeardownFailure failures (drainRawOn l.handle)
+  recordTeardownFailure failures (drainDirectOn l.handle)
   throwTeardownFailures "Io.CarrierLoop.abortAll: teardown" failures
 
 /-- **Abort everything waiting on this loop without freeing it**: guard the table against pending spawns or
@@ -6592,6 +6605,7 @@ after the default loop's table has been guarded and published stopped. The loop 
 that follows, which is what a deadline needs: a body's close is an ordinary submission and must not be
 refused. -/
 private def abortAllAfterGuard (table? : Option (TableRef)) : IO Unit := do
+  let failures ← IO.mkRef ([] : List IO.Error)
   let mirrors ← defaultLoopMirrors
   -- A timer retired here will never fire. Run its cancellation continuation so a sleeper parked
   -- on it is aborted rather than left for a deadline that cannot arrive. This holds even when no
@@ -6605,7 +6619,7 @@ private def abortAllAfterGuard (table? : Option (TableRef)) : IO Unit := do
     LeanIn.Runtime.AtomicUInt64.storeRelease mirrors.wheelRef 0
     return w.toList.flatMap (fun (_, ts) => ts.toList)
   for t in pending ++ wheeled do
-    t.onCancel
+    recordTeardownFailure failures t.onCancel
   match table? with
   | none => pure ()
   | some table =>
@@ -6615,16 +6629,18 @@ private def abortAllAfterGuard (table? : Option (TableRef)) : IO Unit := do
         set { t with parked := [], arrived := [] }
         return ps
       for p in parked do
-        -- The default context can be a move's source: a commit-owned source refusal is left to the target's
-        -- adoption acknowledgement, while a pre-commit answer settles the abort error and clears the mark. The
-        -- answer is the durable record's, so a reused slot cannot turn a committed move into an abort.
-        let mut commitOwned := false
-        if p.op == .rehome && p.conn != 0 then
-          commitOwned := (← npUvCtxRehomeRelease 0 p.ticket 0) == 2
-        if commitOwned then
-          pure ()
-        else
-          p.settle (.error (.userError "Io: the loop aborted an operation that was parked"))
+        recordTeardownFailure failures (do
+          -- The default context can be a move's source: a commit-owned source refusal is left to the target's
+          -- adoption acknowledgement, while a pre-commit answer settles the abort error and clears the mark. The
+          -- answer is the durable record's, so a reused slot cannot turn a committed move into an abort.
+          let mut commitOwned := false
+          if p.op == .rehome && p.conn != 0 then
+            commitOwned := (← npUvCtxRehomeRelease 0 p.ticket 0) == 2
+          if commitOwned then
+            pure ()
+          else
+            p.settle (.error (.userError "Io: the loop aborted an operation that was parked")))
+  throwTeardownFailures "Io.abortAll: teardown" failures
 
 /-- **Refuse a pinned-group teardown taken in the wrong order.** Snapshots the registered carrier loops under
 the registry lock, then for each loop whose installed owning-executor read is `false` checks its table under
@@ -6690,59 +6706,67 @@ def stop : IO Unit := do
   -- childless table is published stopped under the same lock that admits a spawn.
   let table? ← loopRef.get
   if let some table := table? then guardAndStopTable table
-  abortAllAfterGuard table?
+  -- Every teardown phase is attempted even if an earlier one throws; the first failure is raised once every
+  -- phase, every carrier loop and every drain callback has been tried.
+  let failures ← IO.mkRef ([] : List IO.Error)
+  recordTeardownFailure failures (abortAllAfterGuard table?)
   -- A carrier loop's timers live on its own wheel, not the default context, so a stop that retired only the
   -- default context would leave a scoped sleep parked on a carrier. Take the registry snapshot under its lock,
   -- as `parkedResolves` does, and abort each loop outside it.
   let loops ← carrierLoops.atomically do
     return (← get).byHandle.map (fun p => p.2)
   for l in loops do
-    l.abortAll
+    recordTeardownFailure failures l.abortAll
   -- Retire the default context's per-delivery watchers before the native stop: their table is keyed by
   -- the static default context pointer and would otherwise survive a loop restart, where the epoch
   -- filter silently drops a stale armed watcher's delivery. The queue is drained under the default
   -- driver lease, which excludes the pump; a foreign session keeps the concurrent drain off and only
   -- retires the entries.
-  if ← signalWatcherArmed 0 then
-    if (← driverActive?) && !(← defaultLeaseOwnedHere) then
-      -- A foreign driver session owns the default loop: wake it and wait boundedly for one completed
-      -- ctx-0 dispatch pass, so a delivery already fired is dispatched before retirement cancels the
-      -- remaining entries. A delivery firing after that pass is the documented cancel race.
-      let before ← defaultDispatchPasses.atomically do pure (← get)
-      npUvWheelWake
-      let mut seen := before
-      let mut spins := 0
-      while seen == before && spins < 5000000 do
-        seen ← defaultDispatchPasses.atomically do pure (← get)
-        spins := spins + 1
-      retireSignalWatchersOn 0 false
-    else
-      withDefaultLease (retireSignalWatchersOn 0 true)
+  recordTeardownFailure failures (do
+    if ← signalWatcherArmed 0 then
+      if (← driverActive?) && !(← defaultLeaseOwnedHere) then
+        -- A foreign driver session owns the default loop: wake it and wait boundedly for one completed
+        -- ctx-0 dispatch pass, so a delivery already fired is dispatched before retirement cancels the
+        -- remaining entries. A delivery firing after that pass is the documented cancel race.
+        let before ← defaultDispatchPasses.atomically do pure (← get)
+        npUvWheelWake
+        let mut seen := before
+        let mut spins := 0
+        while seen == before && spins < 5000000 do
+          seen ← defaultDispatchPasses.atomically do pure (← get)
+          spins := spins + 1
+        retireSignalWatchersOn 0 false
+      else
+        withDefaultLease (retireSignalWatchersOn 0 true))
   -- Publish the stop before the drain: a ticketed registration racing this stop is then refused, while every
   -- registration admitted earlier is in the registry this drain takes.
-  npUvStop
-  -- Raw registrations are not in the parked table, and a stalled slot or an armed signal waiter would outlive
-  -- the loop being retired. Settle every one before teardown discards the old epoch's state; a still-armed
-  -- signal waiter gets the typed teardown result `.ok 0`.
-  drainRawOn 0
-  let stallMirrors ← defaultLoopMirrors
-  stallRef.atomically do
-    set (Std.TreeMap.empty : StallRegistry)
-    LeanIn.Runtime.AtomicUInt64.storeRelease stallMirrors.stallRef 0
-  resolveSignalWaiterOf signalWaiterRef none .refused (.ok 0)
-  match ← loopRef.get with
-  | none => pure ()
-  | some _table => do
-      npUvWheelWake
-      -- An active single-carrier driver owns the loop and will drain it; the stopper must not
-      -- drive a second pass on the same loop.
-      if ← driverActive? then return
-      reapPump
-      withDefaultLease do
-        let mut active ← npUvRunOnceTimeout 0
-        while active == 1 do
-          active ← npUvRunOnceTimeout 0
-      loopRef.set none
+  recordTeardownFailure failures npUvStop
+  -- Raw and direct registrations are not in the parked table, and a stalled slot or an armed signal waiter
+  -- would outlive the loop being retired. Settle every one before teardown discards the old epoch's state; a
+  -- still-armed signal waiter gets the typed teardown result `.ok 0`.
+  recordTeardownFailure failures (drainRawOn 0)
+  recordTeardownFailure failures (drainDirectOn 0)
+  recordTeardownFailure failures (do
+    let stallMirrors ← defaultLoopMirrors
+    stallRef.atomically do
+      set (Std.TreeMap.empty : StallRegistry)
+      LeanIn.Runtime.AtomicUInt64.storeRelease stallMirrors.stallRef 0)
+  recordTeardownFailure failures (resolveSignalWaiterOf signalWaiterRef none .refused (.ok 0))
+  recordTeardownFailure failures (do
+    match ← loopRef.get with
+    | none => pure ()
+    | some _table => do
+        npUvWheelWake
+        -- An active single-carrier driver owns the loop and will drain it; the stopper must not
+        -- drive a second pass on the same loop. Any recorded failures are still raised below.
+        unless ← driverActive? do
+          reapPump
+          withDefaultLease do
+            let mut active ← npUvRunOnceTimeout 0
+            while active == 1 do
+              active ← npUvRunOnceTimeout 0
+          loopRef.set none)
+  throwTeardownFailures "Io.stop: teardown" failures
 
 /-- The eight IPv6 segments of `::1`, `::`, and the v4-mapped loopback `::ffff:127.0.0.1`. -/
 private def ipv6LoopbackSegments : Array UInt16 := #[0, 0, 0, 0, 0, 0, 0, 1]

@@ -14,8 +14,10 @@ capability holder for one worker, a channel caller holding a context it built it
 using the runtime's `Handle`, a caller owning its carrier loop that awaits one stall read on a live loopback
 connection, a caller that starts a real worker-0 carrier and reads its loopback pinned closes' own outcomes
 after `Carriers.join` (SD43), a serving caller driving `Runtime.serveShared` on its own carrier loop whose
-accepted body awaits one ordinary read across a stop (SD44), and a served pinned body that stops its own
-executor and then enters a public `Pinned.sleep` on a never-firing clock (SD45). The boundary is the
+accepted body awaits one ordinary read across a stop (SD44), a served pinned body that stops its own
+executor and then enters a public `Pinned.sleep` on a never-firing clock (SD45), and a caller-owned carrier-loop
+caller with pending direct/general raw reads and a foreign steward thread invoking public `Runtime.Io.stop`
+(SD46/SD47). The boundary is the
 public surface — the executor's `newMetered`, `pushPinnedRaw`, `pushInjectRaw`, `stop`,
 `Runtime.startCarriers`/`Carriers.join`, `snapshot`, `ownerStop` and the capability's
 `register`/`cancel`/`commit`; the `Channel` operations stepped under a public `Task.Ctx`;
@@ -23,8 +25,9 @@ public surface — the executor's `newMetered`, `pushPinnedRaw`, `pushInjectRaw`
 `register`/`firesOnRegisteredLane?`/`commit`/`commitOwner` on the real worker-`1` carrier (SD42);
 `LeanIn.Net.Tcp.PinnedClient.connect`/`close` and public `Task.Ctx.at` with `Runtime.ownerIdentities` for the
 capability-less leader context; public `Pinned.sleep`/`Pinned.await`/`Pinned.handle` on a served pinned route;
-and `Runtime.withCarrierLoop`/`Runtime.serveShared`/
-`Runtime.Io.recvStall` with the `Runtime.npUvConnect` submission fill — with the snapshot's `pinned`, `inject`
+and `Runtime.withCarrierLoop`/`Runtime.serveShared`/`Runtime.serveSingleOwner`/
+`Runtime.Io.recvStall`/`Runtime.Io.recvRaw`/`Runtime.Io.closeRaw` and foreign `Runtime.Io.stop` with the
+`Runtime.npUvConnect` submission fill — with the snapshot's `pinned`, `inject`
 and `stopping`, the operations' returned results, the fill's same-run refusal, the raised `IO.Error`, the close
 outcome cells and completion counts, the body's recorded read outcome, `stopping` at its return, and the
 serving call's or route's result as the observable outcome. No scenario reads a private lane, readiness word,
@@ -67,6 +70,8 @@ nix develop -c bash tests/stop-drain-contract.sh SD42
 nix develop -c bash tests/stop-drain-contract.sh SD43
 nix develop -c bash tests/stop-drain-contract.sh SD44
 nix develop -c bash tests/stop-drain-contract.sh SD45
+nix develop -c bash tests/stop-drain-contract.sh SD46
+nix develop -c bash tests/stop-drain-contract.sh SD47
 ```
 
 The pinned settlement scenarios (SD11, SD12, SD15, SD17, SD45) serve one real local loopback peer through the
@@ -94,6 +99,14 @@ against each supported public import and reads the compiler's own answer, so it 
 no runtime state. SD42 runs the public owner-stop provenance route on one real worker-`1` carrier: a
 same-owner `commitOwner` from the carrier's genuine firing lane and a direct `commitOwner` from the
 unregistered caller thread, each measured by the public broadcast counter against its own before/after readings.
+SD46 and SD47 compile a public Lean caller on a caller-owned carrier loop serving loopback connections through
+`Runtime.serveSingleOwner` with a foreign steward thread invoking `Runtime.Io.stop`: SD46's one direct-view
+`Io.recvRaw`, one general ticketed `Io.recvRaw` (non-owner fallback) and same-process silent loopback peer observe
+settlement, admission closure, post-stop refused admissions and a usable cleanup close; SD47 adds two throwing
+general ticketed raw callbacks around one normal direct callback to observe all-settlement aggregation. Their
+test-only private externs `np_ctx_raw_live_t` and `np_ctx_direct_live` name existing production exports; no
+production export or private registry/list is added or read. The silent loopback peer records only that it held
+the declared number of connections open and sent no bytes.
 
 Exit status: `0` the selected scenario's `Then` and its staged prerequisites hold; `1` the selected scenario's
 own `Then` does not hold; `2` a setup error before the assertion (the fixture's `controls` link inputs did not
@@ -268,6 +281,23 @@ capability-bearing follower's own completions. SD45's `outcome`/`outcomeKind`/`s
 use the same labels as SD11: the body records the `Pinned.handle` outcome, `settles` counts its settlement
 continuations, `contWorker` is the carrier index that ran the settled continuation, and `routeOutcome` is the
 pinned serving route's own result.
+
+```
+sd|scenario=SD46|stop=<ok|error>|stopErrorKind=<kind|->|stopErrorText=<text|->|rawSettled=<n>|rawErrorKind=<kind|->|rawErrorText=<text|->|rawLiveBefore=<n>|rawLiveAfter=<n>|directSettled=<n>|directErrorKind=<kind|->|directErrorText=<text|->|directLiveBefore=<n>|directLiveAfter=<n>|postRawAdmission=<refused|accepted>|postRawErrorKind=<kind|->|postRawLive=<n>|postDirectAdmission=<refused|accepted>|postDirectErrorKind=<kind|->|postDirectLive=<n>|cleanupClose=<0|1>|steward=<text|->|done=1
+```
+
+```
+sd|scenario=SD47|stop=<ok|error>|stopErrorKind=<kind|->|stopErrorText=<text|->|rawAInvoked=<0|1>|rawBInvoked=<0|1>|rawOrder=<A-first|B-first|->|directSettled=<n>|directErrorKind=<kind|->|directErrorText=<text|->|rawLiveBefore=1|rawLiveAfter=0|directLiveBefore=1|directLiveAfter=0|steward=<message|->|done=1
+```
+
+`kind` is `userError` or `other`; absent text is `-`; error text and steward messages are one line with `|` and
+newlines replaced by `/`. SD46's `postRawAdmission=refused`/`postDirectAdmission=refused` mean the post-stop
+`Io.recvRaw` attempt delivered an error, whose kind is `postRawErrorKind`/`postDirectErrorKind`; `accepted` means
+it delivered success. `rawLiveBefore`/`rawLiveAfter`/`postRawLive` come from the existing production
+`np_ctx_raw_live_t` export, and `directLiveBefore`/`directLiveAfter` from the owner-thread `np_ctx_direct_live`
+query; the pre-stop readings and the post-stop absences use the same detector. SD47's `rawOrder` names which
+throwing raw callback was invoked first and `stopErrorText` carries the first-thrown sentinel first and the other
+sentinel as well. The silent loopback peer's separate record is `peer|connected=<n>|sent=0`.
 
 In SD11's `outcomeKind` (and in SD15's and SD17's), `closed` labels exactly the contract's designated closed
 message (`Pinned: the connection owner's executor closed before the awaited work settled; the pinned delivery could not reach its owner lane; redial or resume on a live connection, or catch the closed settlement with Pinned.handle`); any other user error
@@ -1628,6 +1658,97 @@ serving call returns and the body drains.
 **Limitation.** The record observes the body's own public recv outcome and the serving return; it does not
 read the provider route cell or count private settlements. The flag files synchronise the caller and client
 peer and carry no outcome.
+
+## SD46 — foreign `Runtime.Io.stop` drains raw and direct, closes admission, and leaves cleanup usable
+
+**Actor.** A temporary compiled public Lean caller owning a carrier loop through `Runtime.withCarrierLoop`,
+serving two loopback connections through `Runtime.serveSingleOwner` and ordinary public raw operations, plus a
+foreign steward thread that invokes public `Runtime.Io.stop` and same-process silent loopback peers.
+
+**Boundary.** Public `Runtime.withCarrierLoop`, `Runtime.serveSingleOwner`, `Runtime.Io.recvRaw`,
+`Runtime.Io.closeRaw`, foreign `Runtime.Io.stop`, the carrier loop's public `nativeHandle`, and the existing
+production live detectors `np_ctx_raw_live_t` and owner-thread `np_ctx_direct_live` (test-only private externs
+in the fixture); no private registry list/queue read and no live clock or external network.
+
+**Given.** One carrier loop serving two loopback connections whose silent peer holds both open and sends nothing.
+The owner-thread direct-view body registers a pending direct `Io.recvRaw`; the other connection's body submits a
+general ticketed `Io.recvRaw` from a non-owner thread (the public direct-view fallback). Before the stop the same
+detectors record `rawLiveBefore=1` from `np_ctx_raw_live_t` and `directLiveBefore=1` from the owner-thread
+`np_ctx_direct_live` query. The foreign steward waits for both registration arming events, reads the raw live
+control, then invokes `Runtime.Io.stop`.
+
+**When.** Foreign `Runtime.Io.stop` runs while both raw reads are pending; each callback records its own settled
+kind/text and settles its body, then the owner records the same live detectors, attempts one post-stop
+`Io.recvRaw` on each connection (the direct attempt on the owner thread, the general attempt from a non-owner
+thread), and calls `Runtime.Io.closeRaw` on the connection not closed by the refused admission.
+
+**Then.** Parse one structured record and the silent peer record, and assert in this order:
+
+- *Staged prerequisites (exit `2`):* the record shape and exact field order; `steward=-`; `rawLiveBefore=1` and
+  `directLiveBefore=1`; decimal counters; the silent peer held exactly two connections and sent no bytes.
+- `stop=ok` with `stopErrorKind=-` and `stopErrorText=-`: foreign stop itself returns cleanly because no callback
+  throws in SD46.
+- `rawSettled=1`, `rawErrorKind=userError`, `rawErrorText=Io: the loop was stopped while a raw operation was
+  outstanding`; `directSettled=1`, `directErrorKind=userError`, the same exact stopped text.
+- `rawLiveAfter=0` and `directLiveAfter=0`: the same detectors that read `1` before the stop read no live
+  registration afterwards.
+- `postRawAdmission=refused` with `postRawErrorKind=userError` and `postRawLive=0`;
+  `postDirectAdmission=refused` with `postDirectErrorKind=userError` and `postDirectLive=0`.
+- `cleanupClose=1`: the public cleanup close on the connection not closed by the refused admission was accepted.
+
+**Controls.** The pre-stop live readings (`1`) are the affirmative control for the post-stop absence readings
+(`0`) using the very same detectors; the post-stop admission attempt is the same public operation that succeeded
+pre-stop. Parser/shape controls run in the same invocation and reject absent, repeated, reordered or malformed
+record fields as setup errors (`2`). A watchdog timeout is invocation-only setup evidence, never a Then pass or a
+red.
+
+**Limitation.** The record observes the public callback outcomes, the two existing live detectors, the public
+admission refusals and the public cleanup close on a same-process loopback fixture; it does not read the native
+registries or any private queue/route. The silent peer carries no outcome beyond its held-connection count.
+
+**Base observation (`boundary-hang`).** On the isolated pre-Slice-2 tree (base `b99e894f1af982c73e08485ae515a83efd967e69` plus the three Slice 1 `lean_mark_mt` lines in `c/netuv.c`, without the #287 admission fence, direct gate or Lean abort drains; the same fixture bytes), `LEANIN_SDC_WATCHDOG=15 LEANIN_SDC_BUILD_WATCHDOG=600 nix develop -c bash tests/stop-drain-contract.sh SD46` exited `2` after the fixture's bounded 15s invocation watchdog reported `the foreign-stop fixture did not return within 15s — a bounded invocation, never the scenario's own Then`. No `sd|scenario=SD46` record was produced: the pending raw and direct callbacks never settled and the serving/settlement wait never returned. That genuine unbounded hang at the driven boundary is the base observation; the watchdog is invocation-only setup evidence, never a Then red, and no cut is staged. The same fixture bytes run green on the fixed tree.
+
+## SD47 — every drain callback settlement and later phase is attempted before the first failure is raised
+
+**Actor.** The same public caller shape as SD46: a caller-owned carrier loop serving three loopback connections
+through `Runtime.serveSingleOwner` with a foreign steward thread invoking public `Runtime.Io.stop` and
+same-process silent loopback peers.
+
+**Boundary.** Public `Runtime.withCarrierLoop`, `Runtime.serveSingleOwner`, `Runtime.Io.recvRaw`, foreign
+`Runtime.Io.stop`, the carrier loop's public `nativeHandle`, and the existing production live detectors
+`np_ctx_raw_live_t` and owner-thread `np_ctx_direct_live` (test-only private externs); no private registry
+list/queue read and no live clock or external network.
+
+**Given.** Two pending general ticketed raw reads on two connections, submitted from a non-owner thread, whose
+callbacks each record their invocation and then throw distinct user errors `SD47_RAW_A`/`SD47_RAW_B`; one pending
+direct read on the owner-thread direct-view connection whose callback records its exact stopped error and returns
+normally. Before the stop the same detectors record `rawLiveBefore=1` and owner-thread `directLiveBefore=1`.
+
+**When.** The foreign steward invokes `Runtime.Io.stop`, catches the raised aggregate error and records its
+kind/text; each raw callback records invocation and order then throws its sentinel; the direct callback records
+its stopped error; the owner records the post-stop live readings after all three callbacks have been attempted.
+
+**Then.** Parse one structured record and the silent peer record, and assert in this order:
+
+- *Staged prerequisites (exit `2`):* the record shape and exact field order; `steward=-`; `rawLiveBefore=1` and
+  `directLiveBefore=1`; decimal counters; the silent peer held exactly three connections and sent no bytes.
+- `rawAInvoked=1` and `rawBInvoked=1`: both throwing raw callbacks were attempted despite the first throw.
+- `rawOrder` is `A-first` or `B-first`; `stop=error` with `stopErrorKind=userError`; `stopErrorText` carries the
+  sentinel named by `rawOrder` first and also carries the other sentinel.
+- `directSettled=1`, `directErrorKind=userError`, `directErrorText=Io: the loop was stopped while a raw operation
+  was outstanding`: the direct drain phase ran despite the throwing raw phase.
+- `rawLiveAfter=0` and `directLiveAfter=0`.
+
+**Controls.** The two throwing callbacks are same-run negative controls for a failure skipping later callback
+settlements; the direct normal callback is the cross-phase control; pre-stop live readings are affirmative
+controls for the post-stop absence readings. Parser/shape controls run in the same invocation. A watchdog
+timeout is invocation-only setup evidence, never a Then pass or a red.
+
+**Limitation.** The record observes the callbacks' public invocations/order, the aggregate error from foreign
+stop, the direct callback's exact stopped error and the two existing live detectors on a same-process loopback
+fixture; it does not read private registries or queues.
+
+**Base observation (`boundary-hang`).** On the same isolated pre-Slice-2 tree and same fixture bytes, `LEANIN_SDC_WATCHDOG=15 LEANIN_SDC_BUILD_WATCHDOG=600 nix develop -c bash tests/stop-drain-contract.sh SD47` exited `2` after the fixture's bounded 15s invocation watchdog reported `the foreign-stop fixture did not return within 15s — a bounded invocation, never the scenario's own Then`. No `sd|scenario=SD47` record was produced: the throwing raw callbacks and the direct callback were not invoked and the settlement wait was unbounded. That genuine unbounded hang at the driven boundary is the base observation; the watchdog is invocation-only setup evidence, never a Then red, and no cut is staged. The same fixture bytes run green on the fixed tree.
 
 ## SD45 — a pinned await entered after the owner close settles closed instead of retaining an undrained hook
 

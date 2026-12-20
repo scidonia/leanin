@@ -409,15 +409,20 @@ The D38 contract states the required rules for any published machine entry or ru
   queued payload is marked before C takes it and stores/releases outside its lock
   ([`c/pinned_cell.c`](../../c/pinned_cell.c):1-38). The native external route/value cells in
   `c/netuv.c` mark published descriptors before release CAS and report children in `foreach`
-  ([`c/netuv.c`](../../c/netuv.c):542-630,636-727,729-837). By contrast,
-  `np_ctx_raw_register_t` takes an owned closure and stores it under `raw_lock` without a
-  visible `lean_mark_mt` call ([`c/netuv.c`](../../c/netuv.c):1629-1693), while the direct
-  slot path marks (`c/netuv.c`:2030-2040), and the raw-registry note states the C table is
-  not a Lean reference so stored continuations stay single-threaded/exclusive
-  ([`docs/notes/LeanIn_RawRegistry_Theory.md`](../notes/LeanIn_RawRegistry_Theory.md):43-47).
-  A native machine-entry/waiter boundary must settle explicitly whether its stored
-  continuations are single-threaded/exclusive or marked shared; it must not assume one path
-  covers the other.
+  ([`c/netuv.c`](../../c/netuv.c):542-630,636-727,729-837). The raw registration paths mark
+  explicitly: an accepted non-scalar callback stored in a ticketed primary or overflow slot
+  (`np_ctx_raw_register_t`) or in the legacy key-only table (`np_ctx_raw_register`) is
+  marked with `lean_mark_mt` under `raw_lock` before publication, while scalar and
+  refused/discarded callbacks are not marked, and the direct slot path also marks
+  (`direct_insert_checked_locked`). At the pinned research tree,
+  `np_ctx_raw_register_t` stored an owned closure under `raw_lock` without a visible
+  `lean_mark_mt` call ([`c/netuv.c`](../../c/netuv.c):1629-1693) and the raw-registry note
+  described stored continuations as single-threaded/exclusive
+  ([`docs/notes/LeanIn_RawRegistry_Theory.md`](../notes/LeanIn_RawRegistry_Theory.md):43-47);
+  the registry remains an ownership/refcount boundary rather than a Lean reference, and its
+  ownership invariants are unchanged. A native machine-entry/waiter boundary must settle
+  explicitly whether its stored continuations are single-threaded/exclusive or marked
+  shared; it must not assume one path covers the other.
 
 ### 5.2 Continuation capture, rebinding, stack/rooting and callback reentrancy
 
