@@ -14,6 +14,7 @@ public import LeanIn.Runtime.AwaitSlot
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Runtime.Clock
+public import LeanIn.Runtime.InlineStart
 public import LeanIn.Runtime.Io
 public import LeanIn.Runtime.Leaf
 public import LeanIn.Runtime.Net
