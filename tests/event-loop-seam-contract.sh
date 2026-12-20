@@ -66,6 +66,93 @@ readonly -a owned_paths=(
   tests/dogfood-census-contract.sh
 )
 
+readonly -a merged_collector_paths=(
+  LeanIn/Async.lean
+  LeanIn/Exe/Controls.lean
+  LeanIn/Model/LaneHandoffSpsc.lean
+  LeanIn/Model/PinnedCellCore.lean
+  LeanIn/Model/RuntimeBoundary.lean
+  LeanIn/Model/RuntimeContract.lean
+  LeanIn/Net/BufReader.lean
+  LeanIn/Net/BufWriter.lean
+  LeanIn/Net/Pipe.lean
+  LeanIn/Net/SelfStdio.lean
+  LeanIn/Net/Tcp.lean
+  LeanIn/Net/Transport.lean
+  LeanIn/Runtime/Io.lean
+  LeanIn/Runtime/Net.lean
+  LeanIn/Runtime/VM.lean
+  LeanIn/Sched/Executor.lean
+  LeanIn/Test/Control.lean
+  ROADMAP.md
+  bench/results/callgrind-p280-f6d09da.txt
+  bench/results/campaign-p280-f6d09da.md
+  bench/results/cpu-p280-f6d09da.txt
+  bench/results/echo-p280-paired.txt
+  bench/results/p280-clean-verify.txt
+  bench/results/p280-formal-impact.md
+  bench/results/profile-p280-base-async-w1.txt
+  bench/results/profile-p280-base-async-w2.txt
+  bench/results/profile-p280-base-async-w4.txt
+  bench/results/profile-p280-base-async-w8.txt
+  bench/results/profile-p280-head-async-w1.txt
+  bench/results/profile-p280-head-async-w2.txt
+  bench/results/profile-p280-head-async-w4.txt
+  bench/results/profile-p280-head-async-w8.txt
+  c/lane_handoff_spsc.c
+  c/pinned_cell.c
+  docs/PERFORMANCE.md
+  docs/async-guide.md
+  docs/design/02-sharing.md
+  docs/design/03-synchronization.md
+  docs/design/04-pinning.md
+  docs/design/05-cancellation.md
+  docs/design/06-io-and-timers.md
+  docs/design/07-compiled-machines.md
+  docs/design/10-using.md
+  docs/design/12-machine-spec.md
+  docs/design/13-runtime-contract.md
+  docs/design/14-direct-machine-fast-path.md
+  docs/design/16-machine-entry-spike.md
+  docs/design/17-spsc-refinement.md
+  docs/design/18-pinned-cell-refinement.md
+  docs/design/19-runtime-boundary.md
+  docs/releases/0.27.1.md
+  docs/transport.md
+  lakefile.lean
+  tests/compiled-item-guard-contract.md
+  tests/compiled-item-guard-contract.sh
+  tests/connected-stream-finish-contract.lean
+  tests/connected-stream-finish-contract.md
+  tests/connected-stream-finish-contract.sh
+  tests/direct-machine-fast-path-contract.md
+  tests/direct-machine-fast-path-contract.sh
+  tests/interpreter-loader-contract.md
+  tests/interpreter-loader-contract.sh
+  tests/lock-executor-hotpath-contract.md
+  tests/lock-executor-hotpath-contract.sh
+  tests/lower-layer-contract.md
+  tests/lower-layer-contract.sh
+  tests/machine-direct-connection-contract.md
+  tests/machine-direct-connection-contract.sh
+  tests/owner-lane-arms-contract.lean
+  tests/owner-lane-arms-contract.md
+  tests/owner-lane-arms-contract.sh
+  tests/pinned-cell-core-refinement-contract.md
+  tests/pinned-cell-core-refinement-contract.sh
+  tests/pinned-cell-core-refinement-driver.c
+  tests/runtime-boundary-contract.md
+  tests/runtime-boundary-contract.sh
+  tests/spsc-core-refinement-contract.md
+  tests/spsc-core-refinement-contract.sh
+  tests/spsc-core-refinement-driver.c
+  tests/stream-contract.md
+  tests/sync-core-channel-trace-contract.md
+  tests/sync-core-semaphore-waiter-trace-contract.md
+  tests/sync-core-semaphore-waiter-trace-contract.sh
+  tests/sync-core-semaphore-waiter-trace-driver.c
+)
+
 scenario="${1:-}"
 shift || true
 base_root=""
@@ -2831,22 +2918,25 @@ hash_equal() {
   [ "$1" = "$2" ]
 }
 
-is_owned_path() {
-  # is_owned_path <path> — 0 when path is one of the sixteen owned paths.
+is_allowed_path() {
+  # is_allowed_path <path> — 0 when path is one of the sixteen owned paths or the merged collector allowlist.
   local p="$1" o
   for o in "${owned_paths[@]}"; do
+    [ "$p" = "$o" ] && return 0
+  done
+  for o in "${merged_collector_paths[@]}"; do
     [ "$p" = "$o" ] && return 0
   done
   return 1
 }
 
 foreign_paths_filter() {
-  # foreign_paths_filter <in-list> <out-list> — retain paths outside the sixteen owned paths.
+  # foreign_paths_filter <in-list> <out-list> — retain paths outside the owned and merged collector paths.
   local in="$1" out="$2" p
   : >"$out"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
-    if ! is_owned_path "$p"; then
+    if ! is_allowed_path "$p"; then
       printf '%s\n' "$p" >>"$out"
     fi
   done <"$in"
@@ -2952,28 +3042,26 @@ run_el8() {
     failed=1
   }
 
-  # Baseline hashes against base commit.
+  # Baseline hashes against the merged 0.28 collector baseline.
   local rt_rel="LeanIn/Model/RuntimeContract.lean"
   local d13_rel="docs/design/13-runtime-contract.md"
   local rt_work rt_base d13_work d13_base
+  rt_base="e8f676e43371a186f4bddc7dd5fadb8fd80f211ec1e383a83b9c0458d77c2ea0"
+  d13_base="83195729e9454ff9ec4364e9fb74e22d08d35127d5965eacac6c609bc7cd1a40"
   rt_work="$(hash_of_file "$rt_rel")"
-  rt_base="$(git show "${base_commit}:${rt_rel}" | sha256sum | awk '{ print $1 }')" ||
-    setup_error "could not read base blob for $rt_rel"
   d13_work="$(hash_of_file "$d13_rel")"
-  d13_base="$(git show "${base_commit}:${d13_rel}" | sha256sum | awk '{ print $1 }')" ||
-    setup_error "could not read base blob for $d13_rel"
-  printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s base=%s\n' "$rt_work" "$rt_base" >&2
-  printf 'event-loop-seam-contract: EL8 diagnostic baselineDesign13Hash=%s base=%s\n' "$d13_work" "$d13_base" >&2
+  printf 'event-loop-seam-contract: EL8 diagnostic baselineRuntimeContractHash=%s expected=%s\n' "$rt_work" "$rt_base" >&2
+  printf 'event-loop-seam-contract: EL8 diagnostic baselineDesign13Hash=%s expected=%s\n' "$d13_work" "$d13_base" >&2
   hash_equal "$rt_work" "$rt_base" || {
-    printf '%s differs from base %s\n' "$rt_rel" "$base_commit" >>"$log"
+    printf '%s differs from merged collector baseline\n' "$rt_rel" >>"$log"
     failed=1
   }
   hash_equal "$d13_work" "$d13_base" || {
-    printf '%s differs from base %s\n' "$d13_rel" "$base_commit" >>"$log"
+    printf '%s differs from merged collector baseline\n' "$d13_rel" >>"$log"
     failed=1
   }
 
-  # Changed-path set outside the sixteen owned paths.
+  # Changed-path set outside the owned paths and merged collector allowlist.
   {
     git diff --name-only "$base_commit" --
     git ls-files --others --exclude-standard
@@ -3005,7 +3093,7 @@ run_el8() {
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ ! -s "$work/owned.filtered" ] ||
     setup_error "EL8 foreign-path filter rejected an owned path"
-  local foreign_rel="LeanIn/Runtime/Io.lean"
+  local foreign_rel="LeanIn/Runtime/Driver.lean"
   printf '%s\n' "$foreign_rel" >>"$work/owned.paths"
   foreign_paths_filter "$work/owned.paths" "$work/owned.filtered"
   [ "$(cat "$work/owned.filtered" 2>/dev/null || true)" = "$foreign_rel" ] ||

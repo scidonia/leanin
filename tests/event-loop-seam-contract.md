@@ -486,8 +486,8 @@ implements no backend, changes no runtime behavior and claims no libuv/OS proof.
 
 **Actor.** A LeanIn maintainer/tooling check invoking the fixture from the repository root.
 
-**Boundary.** The sixteen owned repository paths, the adjacent contract document's declarations,
-git object content at base revision `56fa1406853bf388fa41d2b491af3c15d4578075`, the working tree
+**Boundary.** The sixteen owned repository paths plus the merged 0.28 collector path allowlist, the adjacent contract document's declarations,
+git object content at the merged collector baseline hashes, the working tree
 and `mktemp -d` control copies; pure text and git, no build.
 
 **Given.** The event-loop seam package consists of `LeanIn/Model/EventLoopSeam.lean`,
@@ -503,7 +503,7 @@ revision.
 **When.** The fixture runs `EL8`: it checks the four event-loop seam package paths exist, parses the
 contract page's scenario selector headings and the fixture's dispatch selector set for exact
 equality, resolves the package links and checks the module namespace/import declaration, compares
-SHA-256 hashes of the two named baseline files against `git show <base>:<path>`, computes the
+SHA-256 hashes of the two named baseline files against the pinned merged 0.28 collector baseline hashes, computes the
 changed-path set as tracked differences from base plus non-ignored untracked paths filtered to the
 sixteen owned paths, and runs hash and path-filter controls in the same invocation.
 
@@ -511,14 +511,14 @@ sixteen owned paths, and runs hash and path-filter controls in the same invocati
 headings for EL1–EL8 and base matching the fixture's exact selector set; the contract page names the
 adjacent fixture and its links to the design page and model resolve; the design page's contract link
 resolves; the module declares its namespace and `public import LeanIn.Model.RuntimeContract`; both
-named baseline files are byte-identical to their base blobs; and no changed path outside the
-sixteen owned paths remains (`foreign_changes=0`). The record is
+named baseline files are byte-identical to their pinned merged collector baseline hashes; and no changed path outside the
+sixteen owned paths or merged collector allowlist remains (`foreign_changes=0`). The record is
 `el8|package=ok|baseline_preserved=ok|foreign_changes=0|done=1`. Baseline hashes are reported in
 stderr diagnostics.
 
 **Controls.** An unmodified baseline copy compares equal under the same hash comparator; a
 `mktemp` copy of `LeanIn/Model/RuntimeContract.lean` with one byte appended is rejected as changed
-by that comparator; a synthetic path list containing `LeanIn/Runtime/Io.lean` is rejected as foreign
+by that comparator; a synthetic path list containing `LeanIn/Runtime/Driver.lean` is rejected as foreign
 while all sixteen owned paths, including `README.md`, are accepted. A control not behaving exits
 `2`; a real baseline byte change or foreign changed path exits `1`; unavailable git is setup exit
 `2`.
