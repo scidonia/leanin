@@ -9,11 +9,12 @@
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH3
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH4
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
+#   nix develop -c bash tests/lock-executor-hotpath-contract.sh LH6
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh EVIDENCE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
 #   nix develop -c bash tests/lock-executor-hotpath-contract.sh all
 #
-# The shell builds `controls` once, runs the strict record-detector self-test (accepting the five canonical
+# The shell builds `controls` once, runs the strict record-detector self-test (accepting the six canonical
 # LH records and the PWC4 record shape, rejecting structural and relational near-misses), then invokes
 # `lake exe controls --lock-hotpath <case>` under an external watchdog. Each live record must print exactly one
 # line after the controls baseline header, in the exact field order below, and satisfy the case's relations.
@@ -22,8 +23,11 @@
 # instead of building or running `controls`; it checks the documented measurement/evidence claims and historical
 # §1-§17 boundary without git or a live clock. `SCOPE` pins the protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact union of L256's paths, merged release/0.26.0 paths, the
-# authorized integration paths, and the 14 E276 evidence paths); without `.git` metadata it runs the file
+# path allowlist against the base commit (the exact 115-entry union of the 11 original L256 paths plus
+# LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
+# stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
+# evidence paths and the 14 P280 evidence paths); without `.git`
+# metadata it runs the file
 # and symbol checks only.
 #
 # Exit status: 0 the scenario's Then and all same-run controls hold (for EVIDENCE, every evidence assertion holds);
@@ -73,9 +77,9 @@ assertion_failed() {
 }
 
 case "$scenario" in
-  PARSER | LH1 | LH2 | LH3 | LH4 | LH5 | EVIDENCE | SCOPE | all) ;;
+  PARSER | LH1 | LH2 | LH3 | LH4 | LH5 | LH6 | EVIDENCE | SCOPE | all) ;;
   *)
-    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|LH5|EVIDENCE|SCOPE|all" \
+    setup_error "usage: $0 PARSER|LH1|LH2|LH3|LH4|LH5|LH6|EVIDENCE|SCOPE|all" \
       "got '${scenario}'"
     ;;
 esac
@@ -92,6 +96,7 @@ expected_fields_for() {
     LH3) printf '%s' "case parkedBeforeClose receiverResult closeWokeReceiver preStopAdmission admittedAfterStopRan postStopAdmission heldAfter stopping" ;;
     LH4) printf '%s' "case nestedOwnerDrive foreignStartedBeforeRelease foreignDrive sessionReleased postReleaseDrive errors" ;;
     LH5) printf '%s' "case offLaneParked offLaneValue offLaneDelivered onLanePushAccepted onLaneDelivered onLaneValue stoppedAdmission stoppedDelivered heldAfter parkedAfter stopping" ;;
+    LH6) printf '%s' "case multiCarrierWorkers sharedRounds sharedDispatchDelivered sharedDispatchValue sharedDispatchValuesMatch parkedBeforeShared wakeSentinel wakeDelivered ownerLaneParked ownerLaneAdmission ownerLaneValue ownerLaneDelivered ownerLaneBroadcastDelta stopPreAdmission stopPreDelivered stopPostAdmission stopPostDelivered stopPostRegister stopHookDrained stopHookValue canceledHookDrained channelParkedBeforeClose channelCloseValue channelCloseResult heldAfter parkedAfter stopping" ;;
     *) return 1 ;;
   esac
 }
@@ -103,6 +108,7 @@ canonical_record_for() {
     LH3) printf '%s' "record:lockhotpath|case=LH3|parkedBeforeClose=yes|receiverResult=closed|closeWokeReceiver=yes|preStopAdmission=accepted|admittedAfterStopRan=yes|postStopAdmission=refused|heldAfter=0|stopping=yes" ;;
     LH4) printf '%s' "record:lockhotpath|case=LH4|nestedOwnerDrive=ok|foreignStartedBeforeRelease=yes|foreignDrive=ok|sessionReleased=yes|postReleaseDrive=ok|errors=none" ;;
     LH5) printf '%s' "record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes" ;;
+    LH6) printf '%s' "record:lockhotpath|case=LH6|multiCarrierWorkers=4|sharedRounds=8|sharedDispatchDelivered=8|sharedDispatchValue=102|sharedDispatchValuesMatch=yes|parkedBeforeShared=yes|wakeSentinel=101|wakeDelivered=1|ownerLaneParked=yes|ownerLaneAdmission=accepted|ownerLaneValue=103|ownerLaneDelivered=1|ownerLaneBroadcastDelta=1|stopPreAdmission=accepted|stopPreDelivered=1|stopPostAdmission=refused|stopPostDelivered=0|stopPostRegister=none|stopHookDrained=1|stopHookValue=104|canceledHookDrained=0|channelParkedBeforeClose=yes|channelCloseValue=105|channelCloseResult=closed|heldAfter=0|parkedAfter=0|stopping=yes" ;;
     *) return 1 ;;
   esac
 }
@@ -270,6 +276,83 @@ check_case_relations() {
         onLanePushAccepted=yes onLaneDelivered=1 onLaneValue=72 \
         stoppedAdmission=refused stoppedDelivered=0 heldAfter=0 parkedAfter=0 stopping=yes || return 1
       ;;
+    LH6)
+      local k
+      for k in multiCarrierWorkers sharedRounds sharedDispatchDelivered sharedDispatchValue \
+          wakeSentinel wakeDelivered ownerLaneValue ownerLaneDelivered ownerLaneBroadcastDelta \
+          stopPreDelivered stopPostDelivered stopHookDrained stopHookValue canceledHookDrained \
+          channelCloseValue heldAfter parkedAfter; do
+        numeric_field "$k" || return 1
+      done
+      local workers_v=$((10#${REC[multiCarrierWorkers]}))
+      local rounds_v=$((10#${REC[sharedRounds]}))
+      local delivered_v=$((10#${REC[sharedDispatchDelivered]}))
+      if [ "$workers_v" -ne 4 ]; then
+        CHECK_ERROR="multiCarrierWorkers=$workers_v, expected requested 4"; return 1
+      fi
+      if [ "$rounds_v" -ne 8 ]; then
+        CHECK_ERROR="sharedRounds=$rounds_v, expected requested 8"; return 1
+      fi
+      if [ "$delivered_v" -ne "$rounds_v" ]; then
+        CHECK_ERROR="sharedDispatchDelivered=$delivered_v, expected sharedRounds=$rounds_v"; return 1
+      fi
+      local wake_v=$((10#${REC[wakeSentinel]}))
+      local shared_v=$((10#${REC[sharedDispatchValue]}))
+      local owner_v=$((10#${REC[ownerLaneValue]}))
+      local hook_v=$((10#${REC[stopHookValue]}))
+      local channel_v=$((10#${REC[channelCloseValue]}))
+      if [ "$wake_v" -ne 101 ]; then
+        CHECK_ERROR="wakeSentinel=$wake_v, expected 101"; return 1
+      fi
+      if [ "$shared_v" -ne 102 ]; then
+        CHECK_ERROR="sharedDispatchValue=$shared_v, expected 102"; return 1
+      fi
+      if [ "$owner_v" -ne 103 ]; then
+        CHECK_ERROR="ownerLaneValue=$owner_v, expected 103"; return 1
+      fi
+      if [ "$hook_v" -ne 104 ]; then
+        CHECK_ERROR="stopHookValue=$hook_v, expected 104"; return 1
+      fi
+      if [ "$channel_v" -ne 105 ]; then
+        CHECK_ERROR="channelCloseValue=$channel_v, expected 105"; return 1
+      fi
+      if [ "$wake_v" -eq "$shared_v" ] || [ "$wake_v" -eq "$owner_v" ] || \
+         [ "$wake_v" -eq "$hook_v" ] || [ "$wake_v" -eq "$channel_v" ] || \
+         [ "$shared_v" -eq "$owner_v" ] || [ "$shared_v" -eq "$hook_v" ] || \
+         [ "$shared_v" -eq "$channel_v" ] || [ "$owner_v" -eq "$hook_v" ] || \
+         [ "$owner_v" -eq "$channel_v" ] || [ "$hook_v" -eq "$channel_v" ]; then
+        CHECK_ERROR="phase sentinels are not distinct"; return 1
+      fi
+      if [ "$((10#${REC[wakeDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="wakeDelivered=${REC[wakeDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[ownerLaneDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="ownerLaneDelivered=${REC[ownerLaneDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[ownerLaneBroadcastDelta]}))" -ne 1 ]; then
+        CHECK_ERROR="ownerLaneBroadcastDelta=${REC[ownerLaneBroadcastDelta]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[stopPreDelivered]}))" -ne 1 ]; then
+        CHECK_ERROR="stopPreDelivered=${REC[stopPreDelivered]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[stopPostDelivered]}))" -ne 0 ]; then
+        CHECK_ERROR="stopPostDelivered=${REC[stopPostDelivered]}, expected 0"; return 1
+      fi
+      if [ "$((10#${REC[stopHookDrained]}))" -ne 1 ]; then
+        CHECK_ERROR="stopHookDrained=${REC[stopHookDrained]}, expected 1"; return 1
+      fi
+      if [ "$((10#${REC[canceledHookDrained]}))" -ne 0 ]; then
+        CHECK_ERROR="canceledHookDrained=${REC[canceledHookDrained]}, expected 0"; return 1
+      fi
+      if [ "${REC[stopPreAdmission]}" = "${REC[stopPostAdmission]}" ]; then
+        CHECK_ERROR="stopPreAdmission and stopPostAdmission are both ${REC[stopPreAdmission]}, expected accepted/refused"
+        return 1
+      fi
+      expect_pairs sharedDispatchValuesMatch=yes parkedBeforeShared=yes ownerLaneParked=yes \
+        ownerLaneAdmission=accepted stopPreAdmission=accepted stopPostAdmission=refused \
+        stopPostRegister=none channelParkedBeforeClose=yes channelCloseResult=closed \
+        heldAfter=0 parkedAfter=0 stopping=yes || return 1
+      ;;
     *)
       CHECK_ERROR="unknown case $case_id"
       return 1
@@ -287,7 +370,7 @@ check_record() {
 
 run_parser_selftest() {
   local c line expected rejected=0
-  for c in LH1 LH2 LH3 LH4 LH5; do
+  for c in LH1 LH2 LH3 LH4 LH5 LH6; do
     line="$(canonical_record_for "$c")"
     expected="$(expected_fields_for "$c")"
     if ! check_record_structural "$c" "$line"; then
@@ -312,12 +395,13 @@ run_parser_selftest() {
     fi
   done
 
-  local lh1 lh2 lh3 lh4 lh5
+  local lh1 lh2 lh3 lh4 lh5 lh6
   lh1="$(canonical_record_for LH1)"
   lh2="$(canonical_record_for LH2)"
   lh3="$(canonical_record_for LH3)"
   lh4="$(canonical_record_for LH4)"
   lh5="$(canonical_record_for LH5)"
+  lh6="$(canonical_record_for LH6)"
 
   expect_reject_structural() {
     local name="$1" case_id="$2" candidate="$3" fields
@@ -419,8 +503,96 @@ run_parser_selftest() {
   mut="${lh5/stopping=yes/stopping=no}"
   [ "$mut" != "$lh5" ] || setup_error "PARSER: could not build LH5 wrong stopping mutation"
   expect_reject_relation "LH5-wrong-stopping" LH5 "$mut"
+  mut="${lh6/|ownerLaneDelivered=1/}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 missing-field mutation"
+  expect_reject_structural "LH6-missing-field" LH6 "$mut"
+  expect_reject_structural "LH6-extra-field" LH6 "$lh6|extra=1"
+  mut="${lh6/|ownerLaneValue=103|ownerLaneDelivered=1/|ownerLaneDelivered=1|ownerLaneValue=103}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 reordered-field mutation"
+  expect_reject_structural "LH6-reordered-fields" LH6 "$mut"
+  mut="${lh6/multiCarrierWorkers=4/multiCarrierWorkers=3}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong workers mutation"
+  expect_reject_relation "LH6-wrong-workers" LH6 "$mut"
+  mut="${lh6/sharedRounds=8/sharedRounds=7}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong rounds mutation"
+  expect_reject_relation "LH6-wrong-rounds" LH6 "$mut"
+  mut="${lh6/sharedDispatchDelivered=8/sharedDispatchDelivered=7}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared delivered mutation"
+  expect_reject_relation "LH6-wrong-shared-delivered" LH6 "$mut"
+  mut="${lh6/sharedDispatchValuesMatch=yes/sharedDispatchValuesMatch=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared match mutation"
+  expect_reject_relation "LH6-wrong-shared-match" LH6 "$mut"
+  mut="${lh6/sharedDispatchValue=102/sharedDispatchValue=101}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong shared sentinel mutation"
+  expect_reject_relation "LH6-wrong-shared-sentinel" LH6 "$mut"
+  mut="${lh6/wakeSentinel=101/wakeSentinel=102}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate wake sentinel mutation"
+  expect_reject_relation "LH6-duplicate-wake-sentinel" LH6 "$mut"
+  mut="${lh6/wakeDelivered=1/wakeDelivered=2}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong wake delivered mutation"
+  expect_reject_relation "LH6-wrong-wake-delivered" LH6 "$mut"
+  mut="${lh6/parkedBeforeShared=yes/parkedBeforeShared=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong parked mutation"
+  expect_reject_relation "LH6-wrong-parkedBeforeShared" LH6 "$mut"
+  mut="${lh6/ownerLaneParked=yes/ownerLaneParked=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane parked mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneParked" LH6 "$mut"
+  mut="${lh6/ownerLaneAdmission=accepted/ownerLaneAdmission=refused}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane admission mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneAdmission" LH6 "$mut"
+  mut="${lh6/ownerLaneValue=103/ownerLaneValue=104}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate owner lane sentinel mutation"
+  expect_reject_relation "LH6-duplicate-owner-lane-sentinel" LH6 "$mut"
+  mut="${lh6/ownerLaneDelivered=1/ownerLaneDelivered=2}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong owner lane delivered mutation"
+  expect_reject_relation "LH6-wrong-ownerLaneDelivered" LH6 "$mut"
+  mut="${lh6/ownerLaneBroadcastDelta=1/ownerLaneBroadcastDelta=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong broadcast delta mutation"
+  expect_reject_relation "LH6-wrong-broadcast-delta" LH6 "$mut"
+  mut="${lh6/stopPreAdmission=accepted/stopPreAdmission=refused}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong pre-stop admission mutation"
+  expect_reject_relation "LH6-wrong-stopPreAdmission" LH6 "$mut"
+  mut="${lh6/stopPreDelivered=1/stopPreDelivered=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong pre-stop delivered mutation"
+  expect_reject_relation "LH6-wrong-stopPreDelivered" LH6 "$mut"
+  mut="${lh6/stopPostAdmission=refused/stopPostAdmission=accepted}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop admission mutation"
+  expect_reject_relation "LH6-wrong-stopPostAdmission" LH6 "$mut"
+  mut="${lh6/stopPostDelivered=0/stopPostDelivered=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop delivered mutation"
+  expect_reject_relation "LH6-wrong-stopPostDelivered" LH6 "$mut"
+  mut="${lh6/stopPostRegister=none/stopPostRegister=some}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong post-stop register mutation"
+  expect_reject_relation "LH6-wrong-stopPostRegister" LH6 "$mut"
+  mut="${lh6/stopHookDrained=1/stopHookDrained=0}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong stop hook drained mutation"
+  expect_reject_relation "LH6-wrong-stopHookDrained" LH6 "$mut"
+  mut="${lh6/stopHookValue=104/stopHookValue=103}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate stop hook sentinel mutation"
+  expect_reject_relation "LH6-duplicate-stop-hook-sentinel" LH6 "$mut"
+  mut="${lh6/canceledHookDrained=0/canceledHookDrained=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong canceled hook mutation"
+  expect_reject_relation "LH6-wrong-canceledHookDrained" LH6 "$mut"
+  mut="${lh6/channelParkedBeforeClose=yes/channelParkedBeforeClose=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong channel parked mutation"
+  expect_reject_relation "LH6-wrong-channelParkedBeforeClose" LH6 "$mut"
+  mut="${lh6/channelCloseValue=105/channelCloseValue=104}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 duplicate channel sentinel mutation"
+  expect_reject_relation "LH6-duplicate-channel-sentinel" LH6 "$mut"
+  mut="${lh6/channelCloseResult=closed/channelCloseResult=value}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong channel result mutation"
+  expect_reject_relation "LH6-wrong-channelCloseResult" LH6 "$mut"
+  mut="${lh6/heldAfter=0/heldAfter=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong heldAfter mutation"
+  expect_reject_relation "LH6-wrong-heldAfter" LH6 "$mut"
+  mut="${lh6/parkedAfter=0/parkedAfter=1}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong parkedAfter mutation"
+  expect_reject_relation "LH6-wrong-parkedAfter" LH6 "$mut"
+  mut="${lh6/stopping=yes/stopping=no}"
+  [ "$mut" != "$lh6" ] || setup_error "PARSER: could not build LH6 wrong stopping mutation"
+  expect_reject_relation "LH6-wrong-stopping" LH6 "$mut"
 
-  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 5 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
+  printf 'lock-executor-hotpath-contract: PARSER ok: accepted 6 canonical records and the PWC4 record shape; rejected %d near-misses\n' "$rejected"
 }
 
 ensure_controls_built() {
@@ -1159,6 +1331,21 @@ IODIRECTCALLERS
     scope_allow[bench/results/campaign-e276-eece6363.md]=1
     scope_allow[bench/results/e276-formal-impact.md]=1
     scope_allow[bench/results/e276-clean-verify.txt]=1
+    # P280 shared-executor optimization evidence paths.
+    scope_allow[bench/results/callgrind-p280-f6d09da.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w1.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w2.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w4.txt]=1
+    scope_allow[bench/results/profile-p280-base-async-w8.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w1.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w2.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w4.txt]=1
+    scope_allow[bench/results/profile-p280-head-async-w8.txt]=1
+    scope_allow[bench/results/cpu-p280-f6d09da.txt]=1
+    scope_allow[bench/results/echo-p280-paired.txt]=1
+    scope_allow[bench/results/campaign-p280-f6d09da.md]=1
+    scope_allow[bench/results/p280-formal-impact.md]=1
+    scope_allow[bench/results/p280-clean-verify.txt]=1
     # Integration with merged release/0.26.0 (D254/A255) and the newly authorized integration paths.
     scope_allow[LeanIn/Async.lean]=1
     scope_allow[LeanIn/Runtime/Net.lean]=1
@@ -1687,7 +1874,7 @@ fi
 run_parser_selftest
 
 if [ "$scenario" = "all" ]; then
-  for c in LH1 LH2 LH3 LH4 LH5; do
+  for c in LH1 LH2 LH3 LH4 LH5 LH6; do
     run_one_case "$c"
   done
   exit 0

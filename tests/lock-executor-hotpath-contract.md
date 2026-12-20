@@ -9,7 +9,10 @@ task/channel and default-context driver surfaces at the `controls` boundary:
 * stop/close/admission refusal, typed channel close settlement and post-stop admitted item drain (`LH3`);
 * default-context driver lease owner reentrancy and foreign driver serialization (`LH4`);
 * shared-route delivery from an off-lane native-loop-idle carrier, from a lane-bound step and after stop
-  (`LH5`, focused regression check).
+  (`LH5`, focused regression check);
+* multi-worker shared-cell dispatch/wake, owner-lane pinned delivery, registered stop-hook drain, stop-hook
+  cancel, accepted/refused stop admission and parked channel-close settlement with no residue (`LH6`, focused
+  regression check).
 
 The `EVIDENCE` selector additionally pins the committed §19 measurement record, campaign sidecar and
 parameterized harness against the documented evidence claims and the historical §1–§17 boundary; it reads
@@ -40,6 +43,7 @@ nix develop -c bash tests/lock-executor-hotpath-contract.sh LH2
 nix develop -c bash tests/lock-executor-hotpath-contract.sh LH3
 nix develop -c bash tests/lock-executor-hotpath-contract.sh LH4
 nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5
+nix develop -c bash tests/lock-executor-hotpath-contract.sh LH6
 nix develop -c bash tests/lock-executor-hotpath-contract.sh EVIDENCE
 nix develop -c bash tests/lock-executor-hotpath-contract.sh SCOPE
 nix develop -c bash tests/lock-executor-hotpath-contract.sh all
@@ -50,7 +54,7 @@ self-test) before the selected case, then invokes `lake exe controls --lock-hotp
 `LEANIN_LOCK_HOTPATH_WATCHDOG` (default 300 seconds). `LEANIN_LOCK_HOTPATH_BUILD_WATCHDOG` (default 1800 seconds)
 bounds the single build. `EVIDENCE` neither builds nor runs `controls`: it checks the committed measurement
 record, campaign sidecar, harness script and `docs/PERFORMANCE.md` §19 directly. `all` runs `PARSER` and
-`LH1`–`LH5` only. `SCOPE` also neither builds nor runs `controls`: it hashes and greps source files and, when
+`LH1`–`LH6` only. `SCOPE` also neither builds nor runs `controls`: it hashes and greps source files and, when
 `.git` metadata is present at the repository root, queries git against the base commit; without that metadata
 it runs the file and symbol checks only.
 
@@ -79,13 +83,16 @@ syntax and then checks the relational assertions on the parsed fields.
 
 Each invocation runs the detector control before the control executable and on the produced record:
 
-* accepts the five canonical LH1–LH5 records embedded in the shell;
+* accepts the six canonical LH1–LH6 records embedded in the shell;
 * rejects structural near-misses — missing field, extra field, duplicate key, reordered fields, wrong case ID,
-  malformed delimiter, trailing delimiter, empty value, extra `=` and whitespace in a value (including LH5
-  missing/extra/reordered fields);
-* rejects relation near-misses (`ownerCycles=31` against `completed=96`, `heldAfter=1` in LH2, and for LH5
+  malformed delimiter, trailing delimiter, empty value, extra `=` and whitespace in a value (including LH5 and
+  LH6 missing/extra/reordered fields);
+* rejects relation near-misses (`ownerCycles=31` against `completed=96`, `heldAfter=1` in LH2, for LH5
   wrong `offLaneParked`/`offLaneValue`/`offLaneDelivered`/`onLanePushAccepted`/`onLaneDelivered`/`onLaneValue`,
-  duplicate sentinels, `stoppedAdmission=accepted`, `stoppedDelivered=1` and `heldAfter=1`);
+  duplicate sentinels, `stoppedAdmission=accepted`, `stoppedDelivered=1` and `heldAfter=1`, and for LH6
+  wrong worker/round/delivery counts, wrong or duplicated phase sentinels, wrong admissions and delivery counts,
+  `stopPostRegister=some`, `stopHookDrained=0`, `canceledHookDrained=1`, `channelCloseResult=value`,
+  `heldAfter=1`, `parkedAfter=1` and `stopping=no`);
 * parses the existing public-wake PWC4 record shape (`record:publicwake|case=PWC4|...`) with the same reader and
   binds its fields to the base-observed values;
 * on the live record, removes its final field and requires the same reader to reject that mutated copy.
@@ -98,7 +105,10 @@ test command, or live clock used for ordering or assertion. In-process public `T
 handshakes. Dedicated OS threads created with `IO.asTask ... .dedicated` stand in only for the foreign-thread
 arms (a non-carrier maker/resolver/closer and a foreign driver entry). Ordering is established by explicit gate
 handshakes and observable public state (`Executor.snapshot.parked`, an event after the receiver settles) rather
-than elapsed time. No private field or test-only production seam is used.
+than elapsed time. LH6 additionally uses public `Runtime.startCarriers` and `Carriers.join`,
+public `Executor.ownerStop` register/cancel, public `Executor.tryPushPinnedRaw`/`tryPushInjectRaw`/`stop`, and
+public `Runtime.runCarriers` on fresh plain executors; its bounded waits are setup handshakes (a stall is exit 2,
+never an assertion result). No private field or test-only production seam is used.
 
 ## Base observation and `new surface` classification
 
@@ -391,6 +401,104 @@ record is deterministic: ordering comes from the explicit native-poll handshake,
 quiescence and mutex counters, with no elapsed-time or timing threshold; it asserts public delivery, refusal
 and snapshot outcomes, not the internal skip decision.
 
+## LH6 — Focused multi-worker shared-cell regression across dispatch/wake, owner-lane, stop-hook and close boundaries
+
+**Regression scope.** LH6 is a focused regression check of the changed shared-inject cell across multi-worker
+dispatch/wake, owner-lane pinned delivery, registered stop-hook drain, stop-hook cancellation, stop admission
+refusal and parked channel-close settlement. The optimization is performance-only, so the public outcomes are
+intentionally unchanged; the contract binds each phase's sentinel to its own field and carries no timing
+assertion.
+
+**Actor and boundary.** A driver program running `lake exe controls --lock-hotpath LH6` (through
+`nix develop -c bash tests/lock-executor-hotpath-contract.sh LH6`) uses fresh plain
+`Sched.Executor LeanIn.Task.Item 256` executors and public `LeanIn.Runtime`/`LeanIn.Task` operations; the
+observable outcome is one `record:lockhotpath|case=LH6|...` stdout record plus the shell's relational checks on
+its parsed fields.
+
+**Given, when and then.** Four phases run on fresh executors:
+
+1. **Parked-owner shared-route wake.** On a fresh single-worker executor under `Runtime.run`, the program
+   parks awaiting a Join gate; a dedicated foreign thread waits for the recorded park (`snapshot.parked > 0`
+   with the phase set), records that park, and pushes one shared-route item carrying sentinel `101` which
+   increments a delivery counter and resolves the gate. The awaited value must be `101`, the counter `1`, and
+   the park-before-push observation `yes`.
+2. **Multi-worker shared dispatch.** A fresh four-worker executor runs `Runtime.runCarriers` with a program that
+   pushes eight shared-route items, each incrementing a delivery counter and resolving its own Join cell with
+   sentinel `102`, then awaits every cell through `Task.Async.await`. The matched count must be eight, the
+   delivered counter eight (`sharedDispatchDelivered` equals `sharedRounds`), and `sharedDispatchValue` must be
+   `102`.
+3. **Owner-lane delivery, stop-hook drain, cancel and stop admission.** A fresh two-worker executor starts two
+   carriers and waits for a recorded park; it then pushes one item to worker 1's pinned lane through public
+   `Executor.tryPushPinnedRaw` carrying sentinel `103` (observed in the Join cell and a counter of `1`), with
+   the public snapshot's `pinnedBroadcasts` increasing by one. Before stop, the driver registers one stop hook
+   on worker 0 carrying sentinel `104` and one cancel hook on worker 1 then retires it through public
+   `OwnerStop.cancel`; it pushes one pre-stop shared-admission item carrying sentinel `106` through
+   `Executor.tryPushInjectRaw` (accepted and delivered once), calls `Executor.stop` and joins the carriers. The
+   registered stop hook drains exactly once with `stopHookValue=104`; the canceled hook never runs
+   (`canceledHookDrained=0`). After stop the same `tryPushInjectRaw` operation is refused with zero delivery,
+   and a post-stop `OwnerStop.register` answers `none`.
+4. **Parked channel-receiver close settlement.** A fresh single-worker driver runs a program that sends and
+   receives sentinel `105` through a `Task.Sync.Channel`, sets its phase and parks in a second `recv`; a
+   dedicated foreign thread waits for the recorded park, closes the channel, and the receiver settles
+   `.closed`; the program signals an event the foreign thread awaits.
+
+Every post-run public snapshot is read after the phase quiesces (join for the stopped carriers): `heldAfter=0`
+and `parkedAfter=0` sum those snapshots, and the stopped executor reports `stopping=yes`.
+
+**Record shape and relations.** One record in exact field order:
+
+```text
+record:lockhotpath|case=LH6|multiCarrierWorkers=4|sharedRounds=8|sharedDispatchDelivered=8|sharedDispatchValue=102|sharedDispatchValuesMatch=yes|parkedBeforeShared=yes|wakeSentinel=101|wakeDelivered=1|ownerLaneParked=yes|ownerLaneAdmission=accepted|ownerLaneValue=103|ownerLaneDelivered=1|ownerLaneBroadcastDelta=1|stopPreAdmission=accepted|stopPreDelivered=1|stopPostAdmission=refused|stopPostDelivered=0|stopPostRegister=none|stopHookDrained=1|stopHookValue=104|canceledHookDrained=0|channelParkedBeforeClose=yes|channelCloseValue=105|channelCloseResult=closed|heldAfter=0|parkedAfter=0|stopping=yes
+```
+
+The shell validates every value syntax and asserts `multiCarrierWorkers=4`, `sharedRounds=8`,
+`sharedDispatchDelivered == sharedRounds == 8`, `sharedDispatchValuesMatch=yes`; the phase sentinels
+`wakeSentinel=101`, `sharedDispatchValue=102`, `ownerLaneValue=103`, `stopHookValue=104`,
+`channelCloseValue=105` are each bound to their own phase field and pairwise distinct; `parkedBeforeShared=yes`,
+`wakeDelivered=1`; `ownerLaneParked=yes`, `ownerLaneAdmission=accepted`, `ownerLaneDelivered=1`,
+`ownerLaneBroadcastDelta=1`; the same-run admission detector produces both `stopPreAdmission=accepted` with
+`stopPreDelivered=1` and `stopPostAdmission=refused` with `stopPostDelivered=0`, plus
+`stopPostRegister=none`; the registered hook drains once (`stopHookDrained=1`) and the canceled hook never runs
+(`canceledHookDrained=0`); the parked receiver observes `channelParkedBeforeClose=yes` and settles
+`channelCloseResult=closed`; and the post-run snapshots give `heldAfter=0`, `parkedAfter=0`, `stopping=yes`.
+
+**Why.** Splitting the shared cell's hot dispatch/wake state from its cold control state under one lock must
+preserve exact multi-worker dispatch/wake, owner-lane delivery, stop-hook registration/cancel/drain,
+admission refusal and channel close settlement with no lost delivery and no residue.
+
+**Limit.** The bounded waits are setup handshakes and a stall is a setup error (`exit 2`), never an assertion;
+no elapsed-time or timing threshold is asserted. The contract does not assert which carrier takes a shared
+item or that a wake was emitted; it records the public delivery, refusal, settlement and snapshot outcomes.
+
+**Base observation and `new surface` classification.** At base revision `f6d09da`
+(`f6d09dae536d347972850f9231f586212bb702a4`), in an isolated `git archive f6d09da` extraction outside the
+repository (no `.git`/`.lake` before the clean build), the intended boundary is absent under any name, so LH6 is
+classified **`new surface`** with no assertion red and no staged cut:
+
+1. **Absence evidence (role: absence).** The source search over the extracted tree,
+   `grep -rnE 'LH6|multiCarrierWorkers|sharedRounds|sharedDispatchDelivered|sharedDispatchValue|sharedDispatchValuesMatch|parkedBeforeShared|wakeSentinel|wakeDelivered|ownerLaneParked|ownerLaneAdmission|ownerLaneValue|ownerLaneDelivered|ownerLaneBroadcastDelta|stopPreAdmission|stopPreDelivered|stopPostAdmission|stopPostDelivered|stopPostRegister|stopHookDrained|stopHookValue|canceledHookDrained|channelParkedBeforeClose|channelCloseValue|channelCloseResult' LeanIn tests`,
+   exits `1` and prints zero lines: `LeanIn/Test/Control.lean` has no LH6 branch, and
+   `tests/lock-executor-hotpath-contract.{md,sh}` has no LH6 case, record or field. The invocation
+   `nix develop -c lake exe controls --lock-hotpath LH6` in the extracted tree prints the baseline header and
+   the refusal `controls --lock-hotpath takes LH1, LH2, LH3, LH4 or LH5` on stderr, exits `2`, and emits zero
+   `record:lockhotpath|case=LH6|` lines; that refusal is the absent-dispatch observation, not an assertion red.
+   The equivalent-exposure check over the same base `LeanIn/` and `tests/` finds only the existing LH1–LH5
+   records (`record:lockhotpath|case=LH1..LH5`), which cover parts of the surface but carry none of LH6's
+   multi-worker dispatch, owner-lane, stop-hook-drain and channel-close fields together under another name.
+2. **Detector-validity controls (role: detector-validity-control, separate from absence).** On the same
+   extraction and the same detectors: the source-search detector on the known-present `LH5`/`lockhotpath`
+   terms (`grep -rnE 'LH5|lockhotpath' LeanIn tests`) finds matching lines (five files), proving the search
+   detector finds present artifacts; and `nix develop -c lake exe controls --lock-hotpath LH5` exits `0` and
+   emits exactly one LH5 record
+   `record:lockhotpath|case=LH5|offLaneParked=yes|offLaneValue=71|offLaneDelivered=1|onLanePushAccepted=yes|onLaneDelivered=1|onLaneValue=72|stoppedAdmission=refused|stoppedDelivered=0|heldAfter=0|parkedAfter=0|stopping=yes`,
+   which the base shell's strict parser accepts in the same invocation
+   (`nix develop -c bash tests/lock-executor-hotpath-contract.sh LH5` exits `0`: `PARSER ok: accepted 5
+   canonical records and the PWC4 record shape; rejected 28 near-misses` and `LH5: focused-alternative check
+   holds`).
+
+The fixed implementation provides the `--lock-hotpath` LH6 branch and matches this record shape; the same
+contract bytes then run green on the final bytes.
+
 ## EVIDENCE — committed measurement record and §19 evidence pin
 
 **Actor.** A reader of `docs/PERFORMANCE.md` §19 and the committed `bench/results/` evidence, verifying that the
@@ -617,44 +725,66 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 76 paths (the original 11 L256 paths, the exact 16 additional paths from merged
-  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, and forty-five baseline branch
-  paths already changed at base `eece636`): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
-  `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
-  `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
-  `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
-  `bench/results/lock-hotpath-harness-14a0ea4.sh`, `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`,
-  `ROADMAP.md`, `docs/async-guide.md`, `docs/design/07-compiled-machines.md`,
-  `docs/design/12-machine-spec.md`, `docs/interface.md`, `docs/design/02-sharing.md`,
-  `tests/direct-machine-fast-path-contract.md`, `tests/direct-machine-fast-path-contract.sh`,
-  `tests/dogfood-census-contract.md`, `tests/dogfood-census-contract.sh`,
-  `tests/echo-allocation-contract.md`, `tests/echo-allocation-contract.sh`,
-  `tests/machine-direct-connection-contract.md`, `tests/machine-direct-connection-contract.sh`,
-  `tests/stop-drain-contract.md`, `tests/stop-drain-contract.sh`,
-  `docs/design/05-cancellation.md`, `docs/design/06-io-and-timers.md`,
-  `LeanIn/Model/RuntimeContract.lean`, `README.md`, `bench/results/c275-buckets.py`,
-  `bench/results/c275-cpu-probe.py`, `bench/results/c275-profile-harness-3bd6967.sh`,
-  `bench/results/callgrind-c275-3bd6967.txt`, `bench/results/campaign-c275-3bd6967.md`,
-  `bench/results/cpu-c275-3bd6967.txt`, `bench/results/echo-c275-3bd6967-w1.txt`,
-  `bench/results/echo-c275-3bd6967-w2.txt`, `bench/results/echo-c275-3bd6967-w4.txt`,
-  `bench/results/echo-c275-3bd6967-w8.txt`, `bench/results/profile-c275-async-w1.txt`,
-  `bench/results/profile-c275-async-w2.txt`, `bench/results/profile-c275-async-w4.txt`,
-  `bench/results/profile-c275-async-w8.txt`, `bench/results/profile-c275-ceiling-server.txt`,
-  `bench/results/profile-c275-client-async-w8.txt`, `bench/results/profile-c275-client-ceiling.txt`,
-  `bench/results/profile-c275-cps-w1.txt`, `bench/results/profile-c275-cps-w8.txt`,
-  `bench/results/profile-c275-vm-w1.txt`, `docs/decisions.md`, `docs/design/00-glossary.md`,
-  `docs/design/04-pinning.md`, `docs/design/13-runtime-contract.md`,
-  `docs/design/15-native-verification-spike.md`, `docs/notes/LeanIn_RawRegistry_Theory.md`,
-  `docs/pinned-conn.md`, `docs/primitive-theory.md`, `docs/proof-strategy.md`,
-  `docs/releases/0.26.0.md`, `docs/releases/0.26.1.md`, `lakefile.lean`,
-  `tests/compiled-item-guard-contract.md`, `tests/compiled-item-guard-contract.sh`,
-  `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
-  `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
-  `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
-  `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
-  `tests/pinned-caller-owned-serve-contract.sh`, plus the E276 shared-push wake code/evidence paths
-  (`LeanIn/Runtime/Basic.lean` and the fourteen `bench/results/*-e276-*` files). Any path outside it fails
-  the Then (`exit 1`).
+  the script's exact 115-path `scope_allow` map:
+  * the 11 original L256 paths plus `LeanIn/Runtime/Basic.lean` (E276 shared-push wake code), 12 paths:
+    `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Basic.lean`, `LeanIn/Runtime/Io.lean`,
+    `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
+    `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
+    `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
+    `bench/results/lock-hotpath-harness-14a0ea4.sh`;
+  * the 14 E276 evidence paths: `bench/results/callgrind-e276-eece6363.txt`,
+    `bench/results/profile-e276-base-async-w1.txt`, `bench/results/profile-e276-base-async-w2.txt`,
+    `bench/results/profile-e276-base-async-w4.txt`, `bench/results/profile-e276-base-async-w8.txt`,
+    `bench/results/profile-e276-head-async-w1.txt`, `bench/results/profile-e276-head-async-w2.txt`,
+    `bench/results/profile-e276-head-async-w4.txt`, `bench/results/profile-e276-head-async-w8.txt`,
+    `bench/results/cpu-e276-eece6363.txt`, `bench/results/echo-e276-paired.txt`,
+    `bench/results/campaign-e276-eece6363.md`, `bench/results/e276-formal-impact.md`,
+    `bench/results/e276-clean-verify.txt`;
+  * the 14 P280 shared-executor optimization evidence paths: `bench/results/callgrind-p280-f6d09da.txt`,
+    `bench/results/profile-p280-base-async-w1.txt`, `bench/results/profile-p280-base-async-w2.txt`,
+    `bench/results/profile-p280-base-async-w4.txt`, `bench/results/profile-p280-base-async-w8.txt`,
+    `bench/results/profile-p280-head-async-w1.txt`, `bench/results/profile-p280-head-async-w2.txt`,
+    `bench/results/profile-p280-head-async-w4.txt`, `bench/results/profile-p280-head-async-w8.txt`,
+    `bench/results/cpu-p280-f6d09da.txt`, `bench/results/echo-p280-paired.txt`,
+    `bench/results/campaign-p280-f6d09da.md`, `bench/results/p280-formal-impact.md`,
+    `bench/results/p280-clean-verify.txt`;
+  * the 16 additional merged `release/0.26.0` and authorized integration paths:
+    `LeanIn/Async.lean`, `LeanIn/Runtime/Net.lean`, `ROADMAP.md`, `docs/async-guide.md`,
+    `docs/design/07-compiled-machines.md`, `docs/design/12-machine-spec.md`, `docs/interface.md`,
+    `docs/design/02-sharing.md`, `tests/direct-machine-fast-path-contract.md`,
+    `tests/direct-machine-fast-path-contract.sh`, `tests/dogfood-census-contract.md`,
+    `tests/dogfood-census-contract.sh`, `tests/echo-allocation-contract.md`,
+    `tests/echo-allocation-contract.sh`, `tests/machine-direct-connection-contract.md`,
+    `tests/machine-direct-connection-contract.sh`;
+  * the 4 stop-drain-owned paths: `tests/stop-drain-contract.md`, `tests/stop-drain-contract.sh`,
+    `docs/design/05-cancellation.md`, `docs/design/06-io-and-timers.md`;
+  * the 55 baseline branch paths already changed at base `eece636`:
+    `LeanIn/Model/RuntimeContract.lean`, `README.md`, `bench/results/c275-buckets.py`,
+    `bench/results/c275-cpu-probe.py`, `bench/results/c275-profile-harness-3bd6967.sh`,
+    `bench/results/callgrind-c275-3bd6967.txt`, `bench/results/campaign-c275-3bd6967.md`,
+    `bench/results/cpu-c275-3bd6967.txt`, `bench/results/echo-c275-3bd6967-w1.txt`,
+    `bench/results/echo-c275-3bd6967-w2.txt`, `bench/results/echo-c275-3bd6967-w4.txt`,
+    `bench/results/echo-c275-3bd6967-w8.txt`, `bench/results/profile-c275-async-w1.txt`,
+    `bench/results/profile-c275-async-w2.txt`, `bench/results/profile-c275-async-w4.txt`,
+    `bench/results/profile-c275-async-w8.txt`, `bench/results/profile-c275-ceiling-server.txt`,
+    `bench/results/profile-c275-client-async-w8.txt`, `bench/results/profile-c275-client-ceiling.txt`,
+    `bench/results/profile-c275-cps-w1.txt`, `bench/results/profile-c275-cps-w8.txt`,
+    `bench/results/profile-c275-vm-w1.txt`, `docs/decisions.md`, `docs/design/00-glossary.md`,
+    `docs/design/04-pinning.md`, `docs/design/13-runtime-contract.md`,
+    `docs/design/15-native-verification-spike.md`, `docs/design/16-machine-entry-spike.md`,
+    `docs/design/09-proofs.md`, `docs/introduction.md`, `docs/releases/0.27.0.md`,
+    `AGENTS.md`, `c/sync_core.c`, `docs/design/03-synchronization.md`,
+    `tests/sync-core-channel-trace-contract.md`, `tests/sync-core-channel-trace-contract.sh`,
+    `tests/sync-core-channel-trace-driver.c`, `docs/notes/LeanIn_RawRegistry_Theory.md`,
+    `docs/pinned-conn.md`, `docs/primitive-theory.md`, `docs/proof-strategy.md`,
+    `docs/releases/0.26.0.md`, `docs/releases/0.26.1.md`, `lakefile.lean`,
+    `tests/compiled-item-guard-contract.md`, `tests/compiled-item-guard-contract.sh`,
+    `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
+    `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
+    `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
+    `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
+    `tests/pinned-caller-owned-serve-contract.sh`.
+  Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git
@@ -683,13 +813,16 @@ reaches no network service, model, clock or external system and runs no build or
 
 ## Interface boundary
 
-The controls live in `LeanIn/Test/Control.lean` as `--lock-hotpath <LH1|LH2|LH3|LH4|LH5>` and use only public
+The controls live in `LeanIn/Test/Control.lean` as `--lock-hotpath <LH1|LH2|LH3|LH4|LH5|LH6>` and use only public
 imports and public operations: `Sched.Executor` (`new`, `snapshot`, `observe`, `carrierSnapshots`,
 `tryPushInjectRaw`, `stop`, `ownerStop`, `ownerStop.register`, `isStopping`,
 `snapshot.held/parked/stopping`), `Runtime.run`, `Runtime.startCarriers`, `Runtime.runCarriers`,
 `Runtime.Spawn.spawn`, `Runtime.sharedPush`, `Runtime.Hooks.new`, `Runtime.Leaf.awaitSignal`,
 `Runtime.Io.takeover/driveOnce/releaseDriver`, `Carriers.loopObservations`,
 `LeanIn.Task.Async.spawn/await`, `LeanIn.Task.Join.new/value?/resolve`, `LeanIn.Task.Cancel.new`,
-`LeanIn.Task.Sync.Channel.new/send/recv/close`, and `LeanIn.Task.Item.ofAction`. `LeanIn/Exe/Controls.lean`
+`LeanIn.Task.Sync.Channel.new/send/recv/close`, and `LeanIn.Task.Item.ofAction`; LH6 additionally uses public
+`Runtime.startCarriers`, `Carriers.join`, `Executor.ownerStop` register/cancel,
+`Executor.tryPushPinnedRaw`, `Executor.tryPushInjectRaw`, `Executor.stop`, `Runtime.runCarriers` and
+`Executor.snapshot`. `LeanIn/Exe/Controls.lean`
 documents the mode and routes it through the existing fall-through to `LeanIn.Test.main`. No production
 behavior seam is added for the controls.

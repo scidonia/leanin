@@ -24,11 +24,13 @@ set_option linter.unusedSectionVars false
 `Sched.Pool` is one worker's queue and `Sched.Scheduler` is the wake protocol's abstract state; this file is
 where a *set* of them is held together, and the shape follows from one decision: **a worker's queue is its
 own, and the inject is shared**. So each worker's pool has one `OwnerCell` (a `BaseMutex` and one state reference),
-while the shared cell has one `Std.Mutex` holding the inject's items *and* the idle bookkeeping — the parked count,
-the carrier count and the stopping
-flag. The parked count lives with the inject's contents because a push that must unpark and a park that must
-re-check the inject are then the *same* critical section: that is what makes a cross-carrier wake impossible
-to lose between the check and the wait. A carrier's pinned lane is a native cell (`LeanIn.Runtime.PinnedCell`):
+while the shared cell holds its fields behind one `Std.BaseMutex` in two state references: a compact hot state
+(the inject's items, the parked count, the stopping flag, the served count and the wake tokens) and a cold
+control and diagnostic state (the carrier count, the completion flag, the stop registrations, the owner-poll
+sink and the broadcast counter). The parked count lives with the inject's contents because a push that must
+unpark and a park that must re-check the inject are then the *same* critical section: that is what makes a
+cross-carrier wake impossible to lose between the check and the wait. A carrier's pinned lane is a native
+cell (`LeanIn.Runtime.PinnedCell`):
 its queued payloads live in C memory outside Lean's marking traversal, its owner append and its owner-only
 foreign backlog take no mutex, and its foreign submission path takes one cell-local submission mutex across
 admission, marking, append and the readiness release-store. The owner's take pops its owner FIFO and its
@@ -48,7 +50,7 @@ delivery needs an outcome can tell an accepted item from one the close left out.
 | queue | lock | transactions |
 |---|---|---|
 | worker `i`'s pool | its `OwnerCell` lock | take slot/flush/ring; a local submit into the ring; a local spawn into the slot; the tick; one thief's steal; a metrics read |
-| the shared inject and its idle counters | the inject's own mutex | push one and unpark one parked worker; pop one; park (re-check the inject, record the park, wait); stop (set the flag, notify all); append or pop one owner-poll prompt; a metrics read |
+| the shared inject and its idle counters | the inject cell's one mutex | push one and unpark one parked worker; pop one; park (re-check the inject, record the park, wait); stop (set the flag, notify all); append or pop one owner-poll prompt; a metrics read |
 
 **Lock order: pool → inject, everywhere.** The paths that take both are a local push whose placement
 overflows and a take whose allowance has run out with the slot occupied; each takes its pool first. Nothing
@@ -305,7 +307,13 @@ structure WorkerId where
 
 end Executor
 
-/-- **The shared cell**: the inject's items and the idle bookkeeping, under one lock.
+/-- **The fields one shared executor cell carries**: the inject's items and the idle bookkeeping, under one
+lock.
+
+The live cell in `Executor` keeps the hot fields (`items`, `parked`, `stopping`, `served`, `wakes`) in one
+compact state reference and the cold control and diagnostic fields in a second, guarded by the same
+`Std.BaseMutex`, so a per-item push or pop transaction loads and stores only the compact hot state. This
+structure remains the named declaration of the cell's fields.
 
 `served` is what this cell has handed out, so the composition's own take count is the sum of the places an
 item can be taken from — every worker's pool, and here. -/
@@ -371,6 +379,97 @@ stale completion. Overlapping runs therefore neither erase each other's wake nor
   Offers are gated per key (see `offerOwnerItem`); this flag is only the drain's exit condition. -/
   pollClosed : Bool := true
 deriving Inhabited
+
+/-- **The compact hot state of the shared cell**: the fields every per-item push, pop, wake and park
+transaction reads or writes. -/
+private structure InjectHot (α : Type) where
+  /-- The shared queue: external wakes and every worker's overflow. -/
+  items    : Deque α := {}
+  /-- Waiters parked now: every wait records itself, and a push tests this count before it notifies. -/
+  parked   : Nat := 0
+  /-- Set by `stop`. -/
+  stopping : Bool := false
+  /-- Items this cell has served. -/
+  served   : Nat := 0
+  /-- Completion wake tokens for the driver's shared-cell wait. -/
+  wakes    : Nat := 0
+deriving Inhabited
+
+/-- **The cold control and diagnostic state of the shared cell**: the carrier count, the completion level
+flag, the stop registrations, the owner-poll sink and the foreign-broadcast counter. -/
+private structure InjectCold (α : Type) where
+  /-- Carriers in total. Constant: carriers neither arrive nor leave. -/
+  total            : Nat := 0
+  /-- The level-triggered completion condition a `waitFinished` poll reads. -/
+  finished         : Bool := false
+  /-- How many foreign pinned enqueues broadcast to a parked waiter. -/
+  pinnedBroadcasts : Nat := 0
+  /-- Stop-time settlement items, `(number, owner WorkerId, item)`, keyed by owner. -/
+  stopHooks        : List (Nat × Executor.WorkerId × α) := []
+  /-- The next stop registration number. -/
+  stopHookNext     : Nat := 0
+  /-- The owner-poll sink: prompts and items only an owner driver fires. -/
+  pollItems        : Deque (Nat × α) := {}
+  /-- The live owner poll sessions, each under the key `beginOwnerPoll` minted. -/
+  pollSessions     : List Nat := []
+  /-- The next unused owner poll session key. -/
+  pollNext         : Nat := 0
+  /-- Whether the live session set is empty. -/
+  pollClosed       : Bool := true
+deriving Inhabited
+
+/-- **The shared executor cell**: one `BaseMutex` guarding a compact hot state reference and a cold control and
+diagnostic state reference. Every transaction still takes the one lock; a hot or cold transaction loads and
+stores only its own reference, and one that spans both fields loads and stores both under the same lock. -/
+private structure InjectCell (α : Type) where
+  /-- The one lock every shared-cell transaction takes. -/
+  mutex : Std.BaseMutex
+  /-- The compact hot dispatch and wake state. -/
+  hot   : IO.Ref (InjectHot α)
+  /-- The cold control and diagnostic state. -/
+  cold  : IO.Ref (InjectCold α)
+
+/-- Create one shared cell with the given carrier count and all other fields at their defaults. -/
+private def InjectCell.new {α : Type} (workers : Nat) : IO (InjectCell α) := do
+  let mutex ← Std.BaseMutex.new
+  let hot ← IO.mkRef (default : InjectHot α)
+  let cold ← IO.mkRef ({ total := workers } : InjectCold α)
+  return ⟨mutex, hot, cold⟩
+
+/-- Take the cell's one lock and release it in `finally`, the same `BaseMutex` pair `OwnerCell` uses. -/
+private def InjectCell.withLock {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (action : m β) : m β := do
+  try
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) cell.mutex.lock : m Unit)
+    action
+  finally
+    (MonadLiftT.monadLift (m := BaseIO) (n := m) cell.mutex.unlock : m Unit)
+
+/-- Run a transition over the hot state under the cell's one lock. -/
+private def InjectCell.atomicallyHot {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (k : Std.AtomicT (InjectHot α) m β) : m β :=
+  cell.withLock (m := m) (k cell.hot)
+
+/-- Run a transition over the cold state under the cell's one lock. -/
+private def InjectCell.atomicallyCold {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (k : Std.AtomicT (InjectCold α) m β) : m β :=
+  cell.withLock (m := m) (k cell.cold)
+
+/-- Run a transition that spans the hot and cold states under the cell's one lock. -/
+private def InjectCell.atomicallyBoth {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α)
+    (k : IO.Ref (InjectHot α) → IO.Ref (InjectCold α) → m β) : m β :=
+  cell.withLock (m := m) (k cell.hot cell.cold)
+
+/-- Wait on the condition variable until a hot-state predicate holds, then run the hot-state action, all
+under the cell's one lock and released in `finally`, mirroring `Std.Mutex.atomicallyOnce`. -/
+private def InjectCell.atomicallyOnceHot {α : Type} {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
+    [MonadFinally m] (cell : InjectCell α) (cv : Std.Condvar)
+    (pred : Std.AtomicT (InjectHot α) m Bool) (k : Std.AtomicT (InjectHot α) m β) : m β :=
+  let _ : MonadLift BaseIO (Std.AtomicT (InjectHot α) m) := ⟨liftM⟩
+  cell.atomicallyHot (m := m) do
+    cv.waitUntil cell.mutex pred
+    k
 
 /-- The composition's own accounting, read component by component: every worker's pool and pinned lane, the shared
 list, the owner-poll sink's pending items, and the two counters that say what has left. `held` uses the same sum
@@ -488,9 +587,11 @@ structure Executor (α : Type) (cap : Nat) where
   private boundary : Array (LeanIn.Runtime.AtomicUInt64 × LeanIn.Runtime.AtomicUInt64)
   /-- The boundary-counter array is built from the same count and is therefore nonempty. -/
   private boundaryPos : 0 < boundary.size
-  /-- The shared list and the idle counters. The *cell* says a carrier is parked; only the condvar makes a
-  thread sleep, and a push notifies under the same lock a park re-checks its predicate under. -/
-  private inject            : Std.Mutex (InjectState α)
+  /-- The shared cell: one mutex guarding a compact hot state reference (list, parked count, stopping flag,
+  served count, wake tokens) and a cold control and diagnostic state reference. The *cell* says a carrier is
+  parked; only the condvar makes a thread sleep, and a push notifies under the same lock a park re-checks its
+  predicate under. -/
+  private inject            : InjectCell α
   private cv                : Std.Condvar
   /-- **Lock-free read mirrors of the polling predicates**, updated under the inject mutex and published with
   release stores: `stopping`, `finished`, and the pending owner-poll item count. Readers acquire the mirror so
@@ -582,6 +683,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
   let finishedMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let injectPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
+  let inject ← InjectCell.new (α := α) n
   return { workers           := ws
            pinned            := ps
            localReady        := ls
@@ -591,8 +693,7 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            poolBitsPos       := hq
            boundary          := bs
            boundaryPos       := hb
-           inject            := ← Std.Mutex.new
-             { items := {}, parked := 0, total := n, stopping := false, served := 0 }
+           inject            := inject
            cv                := ← Std.Condvar.new
            stoppingMirror    := stoppingMirror
            finishedMirror    := finishedMirror
@@ -714,7 +815,7 @@ This is the drain's own sink and stays open after `stop`: a flush has already re
 work the drain had accepted. Admission is decided at the two doors into the list — the foreign pinned push and
 `tryPushInjectRaw` — not at this append. -/
 def Executor.pushItems (e : Executor α cap) (xs : List α) : BaseIO Unit :=
-  e.inject.atomically do
+  e.inject.atomicallyHot do
     let st ← get
     let items := xs.foldl (fun d x => d.push x) st.items
     set { st with items := items }
@@ -757,7 +858,7 @@ private def Executor.signalLocalReady (e : Executor α cap) (i : Nat) : BaseIO U
     pure ()
   else
     LeanIn.Runtime.AtomicUInt64.storeRelease word 1
-    e.inject.atomically do
+    e.inject.atomicallyHot do
       let st ← get
       if 0 < st.parked then e.cv.notifyAll
 
@@ -778,7 +879,7 @@ step's own lane and the drain, may take it, and the drain this executor is runni
 for a chain it admitted. A thread that is on no lane of this executor is not admitted, so its post-close push is
 refused exactly as before. -/
 def Executor.tryPushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
-  e.inject.atomically do
+  e.inject.atomicallyHot do
     let st ← get
     if st.stopping then
       unless ← e.callerIsAdmitted do
@@ -820,7 +921,7 @@ def Executor.popInject (e : Executor α cap) : IO (Option α) := do
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.injectPendingMirror) == 0 then
     return none
   else
-    e.inject.atomically do
+    e.inject.atomicallyHot do
       let st ← get
       let r := st.items.pop
       match r.1 with
@@ -857,7 +958,7 @@ session that happens to be open on the same executor. A live key notifies the sh
 that section and runs the installed owner wake outside it, because an owner parked in a native loop poll is not
 reached by the condition variable. -/
 def Executor.offerOwnerItem (e : Executor α cap) (key : Nat) (x : α) : BaseIO Unit := do
-  let live ← e.inject.atomically do
+  let live ← e.inject.atomicallyCold do
     let st ← get
     if st.pollSessions.contains key then
       set { st with pollItems := st.pollItems.push (key, x) }
@@ -876,7 +977,7 @@ An offer may now release a loop parked in its native poll, and the sink accepts 
 closed. Runtime-internal, bracketed with `endOwnerPoll` by the serving route; the key is not a lease and not an
 admission count. -/
 def Executor.beginOwnerPoll (e : Executor α cap) : BaseIO Nat :=
-  e.inject.atomically do
+  e.inject.atomicallyCold do
     let st ← get
     let key := st.pollNext
     set { st with pollNext := key + 1, pollSessions := key :: st.pollSessions, pollClosed := false }
@@ -891,7 +992,7 @@ the section and is in the returned batch, or after it and is refused by the clos
 returned list, so the caller processes each item exactly once and a failure while firing one cannot discard the
 rest. Runtime-internal, the partner of `beginOwnerPoll`. -/
 def Executor.endOwnerPoll (e : Executor α cap) (key : Nat) : BaseIO (List α) :=
-  e.inject.atomically do
+  e.inject.atomicallyCold do
     let st ← get
     if st.pollSessions.contains key then
       let (mine, others) := st.pollItems.toList.partition (fun p => p.1 == key)
@@ -909,7 +1010,7 @@ def Executor.endOwnerPoll (e : Executor α cap) (key : Nat) : BaseIO (List α) :
 state in which no offer can land behind the take it just made. Private to this module: `Executor.drainAfterStop`
 is its only reader. -/
 private def Executor.ownerPollClosed (e : Executor α cap) : IO Bool :=
-  e.inject.atomically do return (← get).pollClosed
+  e.inject.atomicallyCold do return (← get).pollClosed
 
 /-- The first entry whose session is still live, dropping the entries of retired sessions ahead of it: a retired
 session's prompt is a hint with nothing left to release, so it retires here instead of being fired or handed to
@@ -931,7 +1032,7 @@ def Executor.takeOwnerPoll (e : Executor α cap) (i : Nat) : IO (Option α) := d
     if (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) == 0 then
       return none
     else
-      e.inject.atomically do
+      e.inject.atomicallyCold do
         let st ← get
         match takeLiveItem (fun key => st.pollSessions.contains key) st.pollItems.toList with
         | some (x, rest) =>
@@ -999,7 +1100,7 @@ def Executor.pushPinnedOwnerRaw (e : Executor α cap) (i : Nat) (x : α) : BaseI
     LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
   else
     -- The same flag read as `Executor.isStopping`, kept in `BaseIO` so the gate needs no error channel.
-    let stopping ← e.inject.atomically do return (← get).stopping
+    let stopping ← e.inject.atomicallyHot do return (← get).stopping
     if stopping then
       LeanIn.Runtime.PinnedCell.pushOwner (e.pinnedCell i) x
     else
@@ -1069,10 +1170,11 @@ def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
   -- refusal consumes the owned reference exactly once and touches nothing else.
   let admitted ← LeanIn.Runtime.PinnedCell.tryPushForeign (e.pinnedCell i) x
   if admitted ≠ 0 then
-    e.inject.atomically do
-      let st ← get
-      if 0 < st.parked then
-        set { st with pinnedBroadcasts := st.pinnedBroadcasts + 1 }
+    e.inject.atomicallyBoth fun hotRef coldRef => do
+      let hot ← hotRef.get
+      if 0 < hot.parked then
+        let cold ← coldRef.get
+        coldRef.set { cold with pinnedBroadcasts := cold.pinnedBroadcasts + 1 }
         e.cv.notifyAll
     -- A carrier parked in its native loop poll is not counted in `parked` and the shared cell's condition
     -- variable does not reach it; run the installed wake after the readiness store and broadcast so a woken
@@ -1130,9 +1232,11 @@ It sets the polling condition `finished` and adds one wake token for the driver'
 the one section the park predicate reads them in, so a driver either sees the token before it parks or is
 woken after it. -/
 def Executor.noteFinished (e : Executor α cap) : IO Unit :=
-  e.inject.atomically do
-    let st ← get
-    set { st with finished := true, wakes := st.wakes + 1 }
+  e.inject.atomicallyBoth fun hotRef coldRef => do
+    let hot ← hotRef.get
+    let cold ← coldRef.get
+    hotRef.set { hot with wakes := hot.wakes + 1 }
+    coldRef.set { cold with finished := true }
     LeanIn.Runtime.AtomicUInt64.storeRelease e.finishedMirror 1
     e.cv.notifyAll
 
@@ -1142,7 +1246,7 @@ its own completion, and clearing them here is what let one run's start erase ano
 finished run left behind is consumed by the next wait without parking, so a stale one costs one re-check at
 most. -/
 def Executor.clearFinished (e : Executor α cap) : IO Unit :=
-  e.inject.atomically do
+  e.inject.atomicallyCold do
     let st ← get
     set { st with finished := false }
     LeanIn.Runtime.AtomicUInt64.storeRelease e.finishedMirror 0
@@ -1175,15 +1279,16 @@ that called `stop`. The registrant must remain idempotent with its waiter's own 
 settlement of the same cell. -/
 private def Executor.onStopItem (e : Executor α cap) (who : Executor.WorkerId) (x : α) : BaseIO (Option Nat) := do
   if e.identifies who who.index then
-    e.inject.atomically do
-      let st ← get
+    e.inject.atomicallyBoth fun hotRef coldRef => do
+      let hot ← hotRef.get
       -- The lane provenance is consulted only after the close is observed, inside the shared section: an
       -- admitted caller may register after the close, and a caller on no lane of this executor may not.
-      if st.stopping then
+      if hot.stopping then
         unless ← e.callerIsAdmitted do
           return none
-      let id := st.stopHookNext
-      set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
+      let cold ← coldRef.get
+      let id := cold.stopHookNext
+      coldRef.set { cold with stopHookNext := id + 1, stopHooks := cold.stopHooks ++ [(id, who, x)] }
       return some id
   else
     return none
@@ -1196,12 +1301,13 @@ keeps `Executor.onStopItem`. -/
 private def Executor.onStopItemStrict (e : Executor α cap) (who : Executor.WorkerId)
     (x : α) : BaseIO (Option Nat) := do
   if e.identifies who who.index then
-    e.inject.atomically do
-      let st ← get
-      if st.stopping then
+    e.inject.atomicallyBoth fun hotRef coldRef => do
+      let hot ← hotRef.get
+      if hot.stopping then
         return none
-      let id := st.stopHookNext
-      set { st with stopHookNext := id + 1, stopHooks := st.stopHooks ++ [(id, who, x)] }
+      let cold ← coldRef.get
+      let id := cold.stopHookNext
+      coldRef.set { cold with stopHookNext := id + 1, stopHooks := cold.stopHooks ++ [(id, who, x)] }
       return some id
   else
     return none
@@ -1233,7 +1339,7 @@ state mutation, so one worker's capability cannot retire another worker's settle
 private def Executor.cancelStop (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) : IO Unit := do
   unless e.identifies who who.index do
     throw (IO.userError "Executor.cancelStop: the identity does not name this executor's worker")
-  e.inject.atomically do
+  e.inject.atomicallyCold do
     let st ← get
     match Executor.removeStopHook st.stopHooks id who with
     | some (_, rest) => set { st with stopHooks := rest }
@@ -1278,11 +1384,12 @@ exactly once — so a repeated or retired id is refused without a queue mutation
 private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.WorkerId) (id : Nat) (x : α)
     (ownerOrigin : Bool) (admitted? : Option Bool) : BaseIO Executor.PinnedAdmission := do
   let ownerOk := e.identifies who who.index
-  let accepted ← e.inject.atomically do
-    let st ← get
+  let accepted ← e.inject.atomicallyBoth fun hotRef coldRef => do
+    let hot ← hotRef.get
+    let cold ← coldRef.get
     let refused ←
       if !ownerOk then pure true
-      else if st.stopping then
+      else if hot.stopping then
         match admitted? with
         | some admitted => pure (!admitted)
         | none => pure (!(← e.callerIsAdmitted))
@@ -1292,14 +1399,14 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
     else
       -- One-shot: the registration must be live and name this very owner. A retired, absent or mismatched id is
       -- refused without touching the queues, so a second commit cannot duplicate the settlement.
-      match Executor.removeStopHook st.stopHooks id who with
+      match Executor.removeStopHook cold.stopHooks id who with
       | some (_, rest) =>
           -- Only a delivery that can reach a parked carrier notifies, and only the branch that notifies
           -- counts a broadcast. An owner-made delivery wakes nobody because its carrier is running.
-          let notify := !ownerOrigin && 0 < st.parked
-          set { st with
+          let notify := !ownerOrigin && 0 < hot.parked
+          coldRef.set { cold with
             stopHooks := rest
-            pinnedBroadcasts := if notify then st.pinnedBroadcasts + 1 else st.pinnedBroadcasts }
+            pinnedBroadcasts := if notify then cold.pinnedBroadcasts + 1 else cold.pinnedBroadcasts }
           -- The owner's own delivery takes the private append; a delivery that may arrive on another thread
           -- takes the submission-mutex-protected append and its readiness publication. The shared cell is
           -- held here, so the nesting is the existing inject → queue order, never the reverse.
@@ -1380,13 +1487,15 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
   -- item on that owner's carrier. A registration arriving after this section is retained only when the caller
   -- is a step on one of this executor's lanes (the admitted-lane exception); a registration from a thread on
   -- no lane reads `stopping`, is answered `none`, and settles immediately instead.
-  e.inject.atomically do
-    let st ← get
-    for (_, who, x) in st.stopHooks do
+  e.inject.atomicallyBoth fun hotRef coldRef => do
+    let hot ← hotRef.get
+    let cold ← coldRef.get
+    for (_, who, x) in cold.stopHooks do
       unless e.identifies who who.index do
         throw (IO.userError "Executor.stop: a registered settlement names another executor's worker")
       LeanIn.Runtime.PinnedCell.pushAfterClose (e.pinnedCell who.index) x
-    set { st with stopping := true, stopHooks := [] }
+    hotRef.set { hot with stopping := true }
+    coldRef.set { cold with stopHooks := [] }
     LeanIn.Runtime.AtomicUInt64.storeRelease e.stoppingMirror 1
     e.cv.notifyAll
   -- **A carrier parked in its own native loop poll is woken here**, outside the shared cell. The condition
@@ -1569,12 +1678,13 @@ def Executor.park (e : Executor α cap) (i : Nat) : IO Bool := do
   if !empty then return false
   else
     let recorded ← IO.mkRef false
-    e.inject.atomicallyOnce e.cv
+    e.inject.atomicallyOnceHot e.cv
       (pred := do
         let st ← get
         let ready ← e.pinnedReady i
         let localReady ← e.localReadySet i
-        if st.stopping ∨ st.items.size ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨ (i = 0 ∧ st.pollItems.size ≠ 0) then
+        if st.stopping ∨ st.items.size ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨
+            (i = 0 ∧ (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) != 0) then
           return true
         else
           -- Every waiter records itself, once per wait. The predicate is re-evaluated after every wake, and a
@@ -1621,12 +1731,13 @@ here: a token recorded before this park is still seen, and the one this park con
 unfinished driver cannot spin on a completion that was not its own. -/
 def Executor.waitForWork (e : Executor α cap) : IO Unit := do
   let recorded ← IO.mkRef false
-  e.inject.atomicallyOnce e.cv
+  e.inject.atomicallyOnceHot e.cv
     (pred := do
       let st ← get
       let ready ← e.pinnedReady 0
       let localReady ← e.localReadySet 0
-      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨ st.pollItems.size ≠ 0 ∨ st.stopping then
+      if st.items.size ≠ 0 ∨ st.wakes ≠ 0 ∨ ready ≠ 0 ∨ localReady ≠ 0 ∨
+          (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.pollPendingMirror) != 0 ∨ st.stopping then
         return true
       else
         -- Every waiter records itself, once per wait, the driver included: a wait that did not record itself
@@ -2004,12 +2115,15 @@ def Executor.snapshot (e : Executor α cap) : IO (Snapshot α cap) := do
     -- One scalar depth and one take count per lane, read atomically and without a payload reader or owner lock.
     pins := pins ++ [(← LeanIn.Runtime.PinnedCell.depth (e.pinnedCell i)).toNat]
     pinTakes := pinTakes ++ [(← LeanIn.Runtime.PinnedCell.taken (e.pinnedCell i)).toNat]
-  let st ← e.inject.atomically do return (← get)
+  let (hot, cold) ← e.inject.atomicallyBoth fun hotRef coldRef => do
+    let hot ← hotRef.get
+    let cold ← coldRef.get
+    pure (hot, cold)
   return { workers := ps, pinned := pins, pinnedTaken := pinTakes,
-           inject := st.items.toList, injectServed := st.served,
-           ownerPoll := st.pollItems.toList.map (fun p => p.2),
-           parked := st.parked, pinnedBroadcasts := st.pinnedBroadcasts,
-           total := st.total, stopping := st.stopping }
+           inject := hot.items.toList, injectServed := hot.served,
+           ownerPoll := cold.pollItems.toList.map (fun p => p.2),
+           parked := hot.parked, pinnedBroadcasts := cold.pinnedBroadcasts,
+           total := cold.total, stopping := hot.stopping }
 
 /-- **What the executor currently holds and how many carriers are parked**: the composition's own two numbers,
 read as a sequence of component snapshots rather than one atomic view — diagnostic readings, not a reachable
