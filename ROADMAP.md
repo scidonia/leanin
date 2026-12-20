@@ -71,9 +71,9 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 2,
-      "overlapNote": "All five downstream performance items share LeanIn/Runtime/Io.lean, Net.lean, Sched/Executor.lean and docs/PERFORMANCE.md; they land serially in order to avoid semantic conflicts and re-pin churn.",
+      "overlapNote": "All five downstream performance items share LeanIn/Runtime/Io.lean, Net.lean, Sched/Executor.lean and docs/PERFORMANCE.md; they run concurrently and the conductor integrates textual conflicts and re-pins at acceptance.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -96,9 +96,9 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 3,
-      "overlapNote": "Shared Runtime/Net, Io, Executor and PERFORMANCE surfaces with the other downstream performance items; serial order preserves semantic review.",
+      "overlapNote": "Shared Runtime/Net, Io, Executor and PERFORMANCE surfaces with the other downstream performance items; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -120,9 +120,9 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 4,
-      "overlapNote": "Shared Runtime/Net, Async.lean, Test/Control.lean and docs/PERFORMANCE.md with the other downstream asks; serial order avoids conflicting semantics and pins.",
+      "overlapNote": "Shared Runtime/Net, Async.lean, Test/Control.lean and docs/PERFORMANCE.md with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -145,9 +145,9 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 5,
-      "overlapNote": "Shared Runtime/Net, Io, Basic, Executor and docs/PERFORMANCE surfaces with the other downstream asks; serial order avoids conflicting placement/lifecycle semantics.",
+      "overlapNote": "Shared Runtime/Net, Io, Basic, Executor and docs/PERFORMANCE surfaces with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -170,9 +170,9 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
         "AGENTS.md",
         "README.md"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 6,
-      "overlapNote": "Shared Task/Basic, Executor, Runtime/Basic, Io and docs/PERFORMANCE surfaces with the other downstream asks; serial order preserves concurrency/stop semantics and pins.",
+      "overlapNote": "Shared Task/Basic, Executor, Runtime/Basic, Io and docs/PERFORMANCE surfaces with the other downstream asks; concurrent work is integrated by the conductor, with semantic conflicts sent back to the owning item.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
