@@ -22914,7 +22914,191 @@ private def lhLH5 : IO UInt32 := do
   IO.println s!"record:lockhotpath|case=LH5|offLaneParked={if offLaneParked then "yes" else "no"}|offLaneValue={offLaneValue}|offLaneDelivered={offLaneDelivered}|onLanePushAccepted={if onLaneAccepted then "yes" else "no"}|onLaneDelivered={onLaneDelivered}|onLaneValue={onLaneValue}|stoppedAdmission={lhpAdmissionText stoppedAdmission}|stoppedDelivered={stoppedDelivered}|heldAfter={s.held}|parkedAfter={s.parked}|stopping={if s.stopping then "yes" else "no"}"
   return 0
 
-/-- Run one test-only lock/executor hot-path contract case (LH1-LH5). The shell fixture owns the parsed
+/-- **LH6 — focused multi-worker shared-cell regression across dispatch/wake, owner-lane delivery,
+stop-hook drain, channel close and stop/cancel boundaries.** Four phases run on fresh plain executors:
+(1) a parked owner is woken by a foreign shared-route push and its awaited Join carries sentinel 101;
+(2) a fresh four-worker executor runs carriers that dispatch eight shared-route items through the inject and
+await each Join, with sentinel 102 bound to every delivery and exact delivered counts; (3) a fresh two-carrier
+executor parks, receives a foreign pinned-lane owner delivery carrying sentinel 103 while a carrier is parked
+(with one broadcast), registers one stop hook carrying sentinel 104 and one canceled hook, takes one accepted
+pre-stop shared admission carrying sentinel 106, stops and joins its carriers so the registered hook drains
+once and the canceled hook never drains, then observes a refused post-stop admission and a refused post-stop
+registration; (4) a fresh one-worker driver parks a channel receiver, observes sentinel 105 from a queued send,
+then closes the channel from a foreign thread and records the `.closed` settlement. Every post-run snapshot
+shows no held or parked residue; the stopped executor reports stopping. No timing relation is asserted. -/
+private def lhLH6 : IO UInt32 := do
+  let wakeSentinel := 101
+  let sharedSentinel := 102
+  let ownerLaneSentinel := 103
+  let stopHookSentinel := 104
+  let channelSentinel := 105
+  let preStopSentinel := 106
+  let multiWorkers := 4
+  let sharedRoundsRequested := 8
+
+  -- Phase 1: parked-owner shared-route wake handshake on a fresh single-worker executor.
+  let eWake ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let wakeGate ← LeanIn.Task.Join.new (α := Nat)
+  let wakePhase ← Std.Mutex.new (0 : Nat)
+  let parkedBeforeSharedRef ← Std.Mutex.new false
+  let wakeCount ← Std.Mutex.new (0 : Nat)
+  let foreignWake ← IO.asTask (do
+    lhWaitPhaseParked eWake wakePhase 1
+    parkedBeforeSharedRef.atomically do set true
+    let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+      lhCounterInc wakeCount
+      LeanIn.Task.Join.resolve wakeGate (Runtime.sharedPush eWake) wakeSentinel
+    Runtime.sharedPush eWake item) _root_.Task.Priority.dedicated
+  let wakeProgram : LeanIn.Task.Async Nat := do
+    monadLift (lhPhaseSet wakePhase 1)
+    let token ← LeanIn.Task.Cancel.new
+    let task : LeanIn.Task.Task Nat := ⟨wakeGate, token⟩
+    LeanIn.Task.Async.await task
+  let wakeValue ← Runtime.run eWake wakeProgram
+  lhWaitExcept foreignWake
+  let parkedBeforeSharedYes ← parkedBeforeSharedRef.atomically do return (← get)
+  let wakeDelivered ← lhCounterGet wakeCount
+  let sWake ← eWake.snapshot
+
+  -- Phase 2: multi-worker shared dispatch no-loss on a fresh four-worker executor.
+  let eMulti ← Sched.Executor.new LeanIn.Task.Item 256 multiWorkers
+  let sharedDeliveredRef ← Std.Mutex.new (0 : Nat)
+  let sharedCells ← (List.range sharedRoundsRequested).mapM fun _ =>
+    LeanIn.Task.Join.new (α := Nat)
+  let multiProgram : LeanIn.Task.Async (Nat × Nat) := do
+    for cell in sharedCells do
+      let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+        lhCounterInc sharedDeliveredRef
+        LeanIn.Task.Join.resolve cell (Runtime.sharedPush eMulti) sharedSentinel
+      let _ ← monadLift (Runtime.sharedPush eMulti item)
+    let mut matched := 0
+    let mut lastValue := 0
+    for cell in sharedCells do
+      let token ← LeanIn.Task.Cancel.new
+      let task : LeanIn.Task.Task Nat := ⟨cell, token⟩
+      let v ← LeanIn.Task.Async.await task
+      if v == sharedSentinel then matched := matched + 1
+      lastValue := v
+    return (matched, lastValue)
+  let (_cMulti, multiResult) ← Runtime.runCarriers eMulti multiWorkers multiProgram
+  let (sharedMatched, sharedValue) := multiResult
+  let sharedDelivered ← lhCounterGet sharedDeliveredRef
+  let sharedValuesMatch :=
+    sharedMatched == sharedRoundsRequested && sharedDelivered == sharedRoundsRequested
+  let sMulti ← eMulti.snapshot
+
+  -- Phase 3: owner-lane delivery, stop-hook drain, cancel and post-stop refusal on a fresh two-carrier executor.
+  let eLane ← Sched.Executor.new LeanIn.Task.Item 256 2
+  let cLane ← Runtime.startCarriers eLane 2
+  lhWaitBounded "LH6 owner-lane parked handshake" 120000 do
+    let snap ← eLane.snapshot
+    pure (snap.parked > 0)
+  let laneBeforePush ← eLane.snapshot
+  let ownerLaneParkedYes := laneBeforePush.parked > 0
+  let ownerLaneCount ← Std.Mutex.new (0 : Nat)
+  let ownerLaneCell ← LeanIn.Task.Join.new (α := Nat)
+  let ownerLaneItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+    lhCounterInc ownerLaneCount
+    LeanIn.Task.Join.resolve ownerLaneCell (Runtime.sharedPush eLane) ownerLaneSentinel
+  let ownerLaneAdmission ← eLane.tryPushPinnedRaw 1 ownerLaneItem
+  lhWaitBounded "LH6 owner-lane pinned delivery" 120000 do
+    match ← LeanIn.Task.Join.value? ownerLaneCell with
+    | some v => pure (v == ownerLaneSentinel)
+    | none => pure false
+  let ownerLaneValueOpt ← LeanIn.Task.Join.value? ownerLaneCell
+  let ownerLaneValue := ownerLaneValueOpt.getD 0
+  let ownerLaneDelivered ← lhCounterGet ownerLaneCount
+  let laneAfterPush ← eLane.snapshot
+  let ownerLaneBroadcastDelta :=
+    laneAfterPush.pinnedBroadcasts - laneBeforePush.pinnedBroadcasts
+
+  let stopCap0 := Sched.Executor.ownerStop eLane (Sched.Executor.workerId eLane 0)
+  let stopCap1 := Sched.Executor.ownerStop eLane (Sched.Executor.workerId eLane 1)
+  let stopHookCount ← Std.Mutex.new (0 : Nat)
+  let canceledHookCount ← Std.Mutex.new (0 : Nat)
+  let postRegisterCount ← Std.Mutex.new (0 : Nat)
+  let stopHookCell ← LeanIn.Task.Join.new (α := Nat)
+  let stopHookItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+    lhCounterInc stopHookCount
+    LeanIn.Task.Join.resolve stopHookCell (Runtime.sharedPush eLane) stopHookSentinel
+  let stopReg ← stopCap0.register stopHookItem
+  unless stopReg.isSome do
+    throw (IO.userError "controls --lock-hotpath LH6: pre-stop stop-hook registration was refused")
+  let canceledHookItem : LeanIn.Task.Item :=
+    LeanIn.Task.Item.ofAction (lhCounterInc canceledHookCount)
+  let canceledReg ← stopCap1.register canceledHookItem
+  let canceledId ←
+    match canceledReg with
+    | some id => pure id
+    | none =>
+        throw (IO.userError "controls --lock-hotpath LH6: cancel-hook registration was refused")
+  stopCap1.cancel canceledId
+
+  let preStopCount ← Std.Mutex.new (0 : Nat)
+  let preStopCell ← LeanIn.Task.Join.new (α := Nat)
+  let preStopItem : LeanIn.Task.Item := LeanIn.Task.Item.ofAction do
+    lhCounterInc preStopCount
+    LeanIn.Task.Join.resolve preStopCell (Runtime.sharedPush eLane) preStopSentinel
+  let preStopAdmission ← eLane.tryPushInjectRaw preStopItem
+  lhWaitBounded "LH6 pre-stop admitted delivery" 120000 do
+    match ← LeanIn.Task.Join.value? preStopCell with
+    | some v => pure (v == preStopSentinel)
+    | none => pure false
+  let preStopDelivered ← lhCounterGet preStopCount
+  eLane.stop
+  cLane.join
+  let stopHookValueOpt ← LeanIn.Task.Join.value? stopHookCell
+  let stopHookValue := stopHookValueOpt.getD 0
+  let stopHookDrained ← lhCounterGet stopHookCount
+  let canceledHookDrained ← lhCounterGet canceledHookCount
+  let postStopCount ← Std.Mutex.new (0 : Nat)
+  let postStopItem : LeanIn.Task.Item :=
+    LeanIn.Task.Item.ofAction (lhCounterInc postStopCount)
+  let postStopAdmission ← eLane.tryPushInjectRaw postStopItem
+  let postStopDelivered ← lhCounterGet postStopCount
+  let postRegItem : LeanIn.Task.Item :=
+    LeanIn.Task.Item.ofAction (lhCounterInc postRegisterCount)
+  let postStopRegister ← stopCap0.register postRegItem
+  let postRegisterRan ← lhCounterGet postRegisterCount
+  let postStopRegisterText :=
+    if postStopRegister.isSome || postRegisterRan != 0 then "some" else "none"
+  let sLane ← eLane.snapshot
+
+  -- Phase 4: parked channel-receiver close settlement on a fresh one-worker driver.
+  let eChan ← Sched.Executor.new LeanIn.Task.Item 256 1
+  let ch ← LeanIn.Task.Sync.Channel.new Nat 1
+  let chanPhase ← Std.Mutex.new (0 : Nat)
+  let chanParkedBeforeCloseRef ← Std.Mutex.new false
+  let chanValueRef ← IO.mkRef ""
+  let chanResultRef ← IO.mkRef ""
+  let chanSettled ← lhpEventNew
+  let foreignChan ← IO.asTask (do
+    lhWaitPhaseParked eChan chanPhase 1
+    chanParkedBeforeCloseRef.atomically do set true
+    LeanIn.Task.Sync.Channel.close ch
+    lhpEventWait chanSettled) _root_.Task.Priority.dedicated
+  let chanProgram : LeanIn.Task.Async Unit := do
+    let _ ← LeanIn.Task.Sync.Channel.send ch channelSentinel
+    let first ← LeanIn.Task.Sync.Channel.recv ch
+    chanValueRef.set (lhRecvNatText first)
+    monadLift (lhPhaseSet chanPhase 1)
+    let second ← LeanIn.Task.Sync.Channel.recv ch
+    chanResultRef.set (lhRecvNatText second)
+    lhpEventSignal chanSettled
+  Runtime.run eChan chanProgram
+  lhWaitExcept foreignChan
+  let chanParkedBeforeCloseYes ← chanParkedBeforeCloseRef.atomically do return (← get)
+  let chanValue ← chanValueRef.get
+  let chanResult ← chanResultRef.get
+  let sChan ← eChan.snapshot
+
+  let heldAfter := sWake.held + sMulti.held + sLane.held + sChan.held
+  let parkedAfter := sWake.parked + sMulti.parked + sLane.parked + sChan.parked
+  let stoppingText := if sLane.stopping then "yes" else "no"
+  IO.println s!"record:lockhotpath|case=LH6|multiCarrierWorkers={eMulti.workerCount}|sharedRounds={sharedRoundsRequested}|sharedDispatchDelivered={sharedDelivered}|sharedDispatchValue={sharedValue}|sharedDispatchValuesMatch={if sharedValuesMatch then "yes" else "no"}|parkedBeforeShared={if parkedBeforeSharedYes then "yes" else "no"}|wakeSentinel={wakeValue}|wakeDelivered={wakeDelivered}|ownerLaneParked={if ownerLaneParkedYes then "yes" else "no"}|ownerLaneAdmission={lhpAdmissionText ownerLaneAdmission}|ownerLaneValue={ownerLaneValue}|ownerLaneDelivered={ownerLaneDelivered}|ownerLaneBroadcastDelta={ownerLaneBroadcastDelta}|stopPreAdmission={lhpAdmissionText preStopAdmission}|stopPreDelivered={preStopDelivered}|stopPostAdmission={lhpAdmissionText postStopAdmission}|stopPostDelivered={postStopDelivered}|stopPostRegister={postStopRegisterText}|stopHookDrained={stopHookDrained}|stopHookValue={stopHookValue}|canceledHookDrained={canceledHookDrained}|channelParkedBeforeClose={if chanParkedBeforeCloseYes then "yes" else "no"}|channelCloseValue={chanValue}|channelCloseResult={chanResult}|heldAfter={heldAfter}|parkedAfter={parkedAfter}|stopping={stoppingText}"
+  return 0
+
+/-- Run one test-only lock/executor hot-path contract case (LH1-LH6). The shell fixture owns the parsed
 relational assertions and the record-detector control; a setup failure is reported with exit 2. -/
 def lockHotpathControl (args : List String) : IO UInt32 := do
   let caseName := args.head?.getD ""
@@ -22925,8 +23109,9 @@ def lockHotpathControl (args : List String) : IO UInt32 := do
     | "LH3" => lhLH3
     | "LH4" => lhLH4
     | "LH5" => lhLH5
+    | "LH6" => lhLH6
     | _ =>
-        IO.eprintln "controls --lock-hotpath takes LH1, LH2, LH3, LH4 or LH5"
+        IO.eprintln "controls --lock-hotpath takes LH1, LH2, LH3, LH4, LH5 or LH6"
         return 2
   catch e =>
     let msg := lhEscape (toString e)

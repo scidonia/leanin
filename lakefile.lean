@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 package leanin where
-  version := v!"0.27.0"
+  version := v!"0.27.1"
   description := "A concurrency runtime and work-stealing scheduler for Lean 4: Tokio's algorithms, an async that compiles to data rather than closures, and machine-checked proofs for the properties that matter."
   keywords := #["concurrency", "scheduler", "async", "runtime", "software-verification", "ffi"]
   license := "Apache-2.0"
@@ -12,9 +12,27 @@ package leanin where
   toolchain the library cannot build on. -/
   fixedToolchain := true
 
+/-- The package's production native archives, folded into `libleanin_LeanIn.so` so a Lean interpreter
+run needs one `--load-dynlib` entry rather than a hand-maintained library list. A new production
+`extern_lib` adds its name here (downstream scripts do not change); the benchmark-only
+`pinned_cell_bench` archive is deliberately excluded. -/
+private def productionNativeLibs : Array String :=
+  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core"]
+
+/-- The shared library's link arguments: every production native archive is linked whole into the
+Lean library, next to the Lean module objects, and the Lean toolchain supplies libuv and the other
+runtime libraries. -/
+private def interpreterLinkArgs : Array String :=
+  let cfg := _package.config
+  let libDir := __dir__ / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
+  #["-Wl,--whole-archive"] ++
+    productionNativeLibs.map (fun name => (libDir / s!"lib{name}.a").toString) ++
+    #["-Wl,--no-whole-archive"]
+
 /-- The **library**: the concurrency toolkit — runtime, scheduler, task/async, data structures, and the model and
 theory that verify them. It imports nothing from `LeanIn/Examples/` or `LeanIn/Exe/`. -/
 @[default_target] lean_lib LeanIn where
+  moreLinkArgs := interpreterLinkArgs
   globs := #[.one `LeanIn,
              .one `LeanIn.Async, .submodules `LeanIn.Async,
              .submodules `LeanIn.Data,

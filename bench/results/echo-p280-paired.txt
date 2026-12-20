@@ -1,0 +1,130 @@
+# Paired interleaved echo (base vs head) for P280 — clean-build measurements
+# measured base: f6d09dae536d347972850f9231f586212bb702a4 (f6d09da); base binary sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4 (clean base build)
+# measured head: de2c552881bf11df27de983cfa6626356fb74a2c (de2c552); head binary sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898 (clean head build)
+# base source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean be4a92f3e6b07254d79567a212fdbe3d09532256150eec2ab51f0e7aaacdf5c7
+#     LeanIn/Test/Control.lean f79fe8c2bd6cdf696932c41d91cc2f5476f3620bb5b75c34f7a8a61f7d5964fb
+#     LeanIn/Exe/Controls.lean b34cf6caef6db5c2b4a949cfb0d372368b5fdbc524612a3fbcbea7cce22af547
+# head source sha256:
+#     LeanIn/Runtime/Basic.lean 3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#     LeanIn/Runtime/Io.lean 805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#     LeanIn/Sched/Executor.lean 5e1ffca5b03088e672adf0a8bafa56ff8b94622e849858a999acd2d28fde253f
+#     LeanIn/Test/Control.lean 90a34a468dcc96986b0f956c53817c1768a165347694856e29d9f824b416dcb8
+#     LeanIn/Exe/Controls.lean b7a3c3c7c5140deb26353fa19fa4255c315630bdc3a9049155f8cca22ba69825
+#   (Test/Control.lean is test-only and Exe/Controls.lean is documentation-only; neither affects the defuncEcho binary.)
+# client binary sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; client source bench/echo-client.rs sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118
+# date: 2026-12-20 UTC. Paired sweep window 01:18:48Z-01:20:04Z (base clean binary vs head clean binary, same session);
+#   w1 01:18:48Z-01:19:00Z, w2 01:19:00Z-01:19:21Z, w4 01:19:21Z-01:19:41Z, w8 01:19:41Z-01:20:04Z.
+# host shape: shared host guanyin; kernel 6.18.68; NixOS 27.05 (Axolotl); AMD Ryzen 9 7950X3D 16-Core Processor;
+#   32 online logical CPUs; 124.9 GiB RAM (MemTotal 130,977,068 kB); loopback 127.0.0.1; no CPU pinning; no cloud worker created, reused or deleted.
+# tools: rustc /nix/store/y5xlpz5g3vvg6xm0brsp7s0h7hjld4zp-rust-default-1.103.0-nightly-2026-12-19/bin/rustc (rustc 1.103.0-nightly (f80689d74 2026-12-18)); perf /nix/store/vc6vmrbd28j9hwq4gqr6f9dbz9nyv0w5-perf-linux-7.3.9/bin/perf (perf version 7.3.9, perf_event_paranoid=2); valgrind 3.27.1 /nix/store/px7wv2vfgzjagdqx2709qx5v9167gyj1-valgrind-3.27.1/bin/valgrind; callgrind_annotate 3.27.1; Lean 4.35.0 (leanprover/lean4:v4.35.0; commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc); nix 2.35.6; Python 3.13.18. No Node or Tokio measurement was run for P280.
+# build state: base clean archive of f6d09da (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; base defuncEcho sha256 329a860d461845467e4d74c0f6706ae4f2fbe9bd13ac96c33850243c2d0551e4);
+#   head clean archive of de2c552 (no .git or .lake before build; nix develop -c lake build defuncEcho controls -> Build completed successfully (149 jobs), exit 0; head defuncEcho sha256 3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898);
+#   compiled client built from base bench/echo-client.rs with the pinned rustc (sha256 f3acef582dedf49b1c1903e9a59cf8d85e4929967c39102a5ff9b08c33a3dd62; source sha256 35d2ccab3641976d118a780a939d8c93cc6ecf54a0da0321e235f1e957e2d118); no warmed .lake was cited.
+# workload (paired): 64 connections x 2000 rounds x 1024 bytes = 128000 requests per arm, async, workers 1/2/4/8,
+#   cycles=5 per worker, alternating base/head order (base-head on odd cycles, head-base on even cycles), fresh server per arm.
+# exact paired commands (clean binaries/client; ports 29500/29520/29540/29560):
+#   bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 1 64 2000 5 29500 /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 2 64 2000 5 29520 /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 4 64 2000 5 29540 /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+#   bash bench/results/lock-hotpath-harness-14a0ea4.sh paired 8 64 2000 5 29560 /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552/.lake/build/bin/defuncEcho /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo-client
+# load ranges (1/5/15-minute): 13.18-16.81 / 14.47-15.29 / 14.10-14.39; shared host with other jobs active.
+# No Node/Tokio/ceiling same-session sweep was run in P280; only the base/head LeanIn paired echo is recorded here.
+#
+# Paired headOverBase medians and ranges (5 cycles per worker; unit: ×; construction: headRps/baseRps per paircycle):
+#   w1 cycles [0.7027, 0.7750, 1.1750, 0.8355, 1.2681] median 0.8355 range 0.7027-1.2681 (unit: ×; construction: headRps/baseRps per paircycle)
+#   w2 cycles [0.9958, 1.6826, 1.2789, 0.7886, 1.1947] median 1.1947 range 0.7886-1.6826 (unit: ×; construction: headRps/baseRps per paircycle)
+#   w4 cycles [0.9661, 1.2433, 1.0620, 0.9642, 1.2701] median 1.0620 range 0.9642-1.2701 (unit: ×; construction: headRps/baseRps per paircycle)
+#   w8 cycles [1.0908, 1.0201, 0.9260, 1.0484, 1.0271] median 1.0271 range 0.9260-1.0908 (unit: ×; construction: headRps/baseRps per paircycle)
+# Paired arm rps medians and ranges (unit: requests/s; computed from the raw pair arms below):
+#   w1 base median 146013.3 [121011.6-157396.3] requests/s; head median 123316.5 [110595.0-153454.3] requests/s
+#   w2 base median 79246.7 [43862.9-86257.9] requests/s; head median 73804.0 [62497.7-98214.9] requests/s
+#   w4 base median 67652.0 [59938.1-76304.4] requests/s; head median 73575.4 [64667.1-85752.5] requests/s
+#   w8 base median 62422.3 [52425.9-69732.7] requests/s; head median 64113.1 [57184.4-66123.9] requests/s
+# Limits: shared and loaded host; loopback only; 5 paired cycles per worker; ranges cross 1 on this host;
+#   no single-session speedup claim; no cross-run ratio; no timing threshold or throughput claim; ranges are
+#   reported as observed; no cloud worker was used; no Node/Tokio same-session sweep was run here.
+#
+# ==============================================================================
+# Paired base/head raw streams
+# ==============================================================================
+
+== paired-w1 ==
+pairrun|mode=async|workers=1|conns=64|rounds=2000|cycles=5|start=2026-12-20T01:18:48Z|load=14.98 14.86 14.21 7/3410 3076448
+pair|mode=async|workers=1|conns=64|rounds=2000|i=1|order=base-head|side=base|loadBefore=14.98 14.86 14.21 6/3411 3076450|loadAfter=14.98 14.86 14.21 8/3410 3076588|rc=0|client=client|rounds=128000|elapsedUs=813234|rps=157396.3
+pair|mode=async|workers=1|conns=64|rounds=2000|i=1|order=base-head|side=head|loadBefore=14.98 14.86 14.21 7/3411 3076593|loadAfter=14.58 14.78 14.19 7/3405 3076799|rc=0|client=client|rounds=128000|elapsedUs=1157376|rps=110595.0
+paircycle|mode=async|workers=1|conns=64|rounds=2000|i=1|order=base-head|baseRps=157396.3|headRps=110595.0|headOverBase=0.7027
+pair|mode=async|workers=1|conns=64|rounds=2000|i=2|order=head-base|side=head|loadBefore=14.58 14.78 14.19 9/3405 3076804|loadAfter=14.58 14.78 14.19 6/3413 3076946|rc=0|client=client|rounds=128000|elapsedUs=1131125|rps=113161.7
+pair|mode=async|workers=1|conns=64|rounds=2000|i=2|order=head-base|side=base|loadBefore=14.58 14.78 14.19 5/3413 3076950|loadAfter=14.58 14.78 14.19 5/3416 3077126|rc=0|client=client|rounds=128000|elapsedUs=876633|rps=146013.3
+paircycle|mode=async|workers=1|conns=64|rounds=2000|i=2|order=head-base|baseRps=146013.3|headRps=113161.7|headOverBase=0.7750
+pair|mode=async|workers=1|conns=64|rounds=2000|i=3|order=base-head|side=base|loadBefore=14.58 14.78 14.19 5/3416 3077131|loadAfter=14.58 14.78 14.19 8/3397 3077272|rc=0|client=client|rounds=128000|elapsedUs=1039415|rps=123146.2
+pair|mode=async|workers=1|conns=64|rounds=2000|i=3|order=base-head|side=head|loadBefore=14.58 14.78 14.19 7/3397 3077276|loadAfter=13.89 14.64 14.15 8/3418 3077455|rc=0|client=client|rounds=128000|elapsedUs=884609|rps=144696.7
+paircycle|mode=async|workers=1|conns=64|rounds=2000|i=3|order=base-head|baseRps=123146.2|headRps=144696.7|headOverBase=1.1750
+pair|mode=async|workers=1|conns=64|rounds=2000|i=4|order=head-base|side=head|loadBefore=13.89 14.64 14.15 7/3418 3077460|loadAfter=13.89 14.64 14.15 10/3407 3077621|rc=0|client=client|rounds=128000|elapsedUs=1037980|rps=123316.5
+pair|mode=async|workers=1|conns=64|rounds=2000|i=4|order=head-base|side=base|loadBefore=13.89 14.64 14.15 8/3407 3077625|loadAfter=13.89 14.64 14.15 5/3384 3077760|rc=0|client=client|rounds=128000|elapsedUs=867189|rps=147603.3
+paircycle|mode=async|workers=1|conns=64|rounds=2000|i=4|order=head-base|baseRps=147603.3|headRps=123316.5|headOverBase=0.8355
+pair|mode=async|workers=1|conns=64|rounds=2000|i=5|order=base-head|side=base|loadBefore=13.89 14.64 14.15 7/3384 3077767|loadAfter=13.89 14.64 14.15 6/3388 3077897|rc=0|client=client|rounds=128000|elapsedUs=1057750|rps=121011.6
+pair|mode=async|workers=1|conns=64|rounds=2000|i=5|order=base-head|side=head|loadBefore=13.89 14.64 14.15 6/3388 3077901|loadAfter=13.18 14.47 14.10 5/3384 3078000|rc=0|client=client|rounds=128000|elapsedUs=834125|rps=153454.3
+paircycle|mode=async|workers=1|conns=64|rounds=2000|i=5|order=base-head|baseRps=121011.6|headRps=153454.3|headOverBase=1.2681
+pairrun|mode=async|workers=1|conns=64|rounds=2000|end=2026-12-20T01:19:00Z|load=13.18 14.47 14.10 8/3383 3078005
+
+== paired-w2 ==
+pairrun|mode=async|workers=2|conns=64|rounds=2000|cycles=5|start=2026-12-20T01:19:00Z|load=13.18 14.47 14.10 6/3383 3078015
+pair|mode=async|workers=2|conns=64|rounds=2000|i=1|order=base-head|side=base|loadBefore=13.18 14.47 14.10 6/3384 3078017|loadAfter=13.18 14.47 14.10 7/3364 3078603|rc=0|client=client|rounds=128000|elapsedUs=1483922|rps=86257.9
+pair|mode=async|workers=2|conns=64|rounds=2000|i=1|order=base-head|side=head|loadBefore=13.18 14.47 14.10 10/3366 3078615|loadAfter=13.18 14.47 14.10 8/3348 3080602|rc=0|client=client|rounds=128000|elapsedUs=1490190|rps=85895.1
+paircycle|mode=async|workers=2|conns=64|rounds=2000|i=1|order=base-head|baseRps=86257.9|headRps=85895.1|headOverBase=0.9958
+pair|mode=async|workers=2|conns=64|rounds=2000|i=2|order=head-base|side=head|loadBefore=13.18 14.47 14.10 8/3348 3080607|loadAfter=14.69 14.77 14.19 53/3573 3081369|rc=0|client=client|rounds=128000|elapsedUs=1734324|rps=73804.0
+pair|mode=async|workers=2|conns=64|rounds=2000|i=2|order=head-base|side=base|loadBefore=14.69 14.77 14.19 60/3576 3081379|loadAfter=14.69 14.77 14.19 33/3445 3082739|rc=0|client=client|rounds=128000|elapsedUs=2918186|rps=43862.9
+paircycle|mode=async|workers=2|conns=64|rounds=2000|i=2|order=head-base|baseRps=43862.9|headRps=73804.0|headOverBase=1.6826
+pair|mode=async|workers=2|conns=64|rounds=2000|i=3|order=base-head|side=base|loadBefore=14.69 14.77 14.19 38/3444 3082747|loadAfter=16.31 15.10 14.31 20/3474 3084276|rc=0|client=client|rounds=128000|elapsedUs=2358563|rps=54270.3
+pair|mode=async|workers=2|conns=64|rounds=2000|i=3|order=base-head|side=head|loadBefore=16.31 15.10 14.31 23/3476 3084292|loadAfter=16.31 15.10 14.31 25/3498 3086479|rc=0|client=client|rounds=128000|elapsedUs=1844247|rps=69405.0
+paircycle|mode=async|workers=2|conns=64|rounds=2000|i=3|order=base-head|baseRps=54270.3|headRps=69405.0|headOverBase=1.2789
+pair|mode=async|workers=2|conns=64|rounds=2000|i=4|order=head-base|side=head|loadBefore=16.31 15.10 14.31 22/3498 3086484|loadAfter=16.69 15.20 14.34 19/3501 3086893|rc=0|client=client|rounds=128000|elapsedUs=2048075|rps=62497.7
+pair|mode=async|workers=2|conns=64|rounds=2000|i=4|order=head-base|side=base|loadBefore=16.69 15.20 14.34 18/3501 3086897|loadAfter=16.69 15.20 14.34 18/3421 3087767|rc=0|client=client|rounds=128000|elapsedUs=1615209|rps=79246.7
+paircycle|mode=async|workers=2|conns=64|rounds=2000|i=4|order=head-base|baseRps=79246.7|headRps=62497.7|headOverBase=0.7886
+pair|mode=async|workers=2|conns=64|rounds=2000|i=5|order=base-head|side=base|loadBefore=16.69 15.20 14.34 14/3420 3087778|loadAfter=16.69 15.20 14.34 11/3417 3090518|rc=0|client=client|rounds=128000|elapsedUs=1557061|rps=82206.1
+pair|mode=async|workers=2|conns=64|rounds=2000|i=5|order=base-head|side=head|loadBefore=16.69 15.20 14.34 11/3418 3090527|loadAfter=16.39 15.16 14.33 9/3390 3092431|rc=0|client=client|rounds=128000|elapsedUs=1303264|rps=98214.9
+paircycle|mode=async|workers=2|conns=64|rounds=2000|i=5|order=base-head|baseRps=82206.1|headRps=98214.9|headOverBase=1.1947
+pairrun|mode=async|workers=2|conns=64|rounds=2000|end=2026-12-20T01:19:21Z|load=16.39 15.16 14.33 8/3389 3092444
+
+== paired-w4 ==
+pairrun|mode=async|workers=4|conns=64|rounds=2000|cycles=5|start=2026-12-20T01:19:21Z|load=16.39 15.16 14.33 8/3389 3092642
+pair|mode=async|workers=4|conns=64|rounds=2000|i=1|order=base-head|side=base|loadBefore=16.39 15.16 14.33 8/3390 3092646|loadAfter=16.39 15.16 14.33 16/3354 3094570|rc=0|client=client|rounds=128000|elapsedUs=1912220|rps=66937.9
+pair|mode=async|workers=4|conns=64|rounds=2000|i=1|order=base-head|side=head|loadBefore=16.39 15.16 14.33 14/3367 3094590|loadAfter=16.44 15.19 14.35 10/3346 3097433|rc=0|client=client|rounds=128000|elapsedUs=1979367|rps=64667.1
+paircycle|mode=async|workers=4|conns=64|rounds=2000|i=1|order=base-head|baseRps=66937.9|headRps=64667.1|headOverBase=0.9661
+pair|mode=async|workers=4|conns=64|rounds=2000|i=2|order=head-base|side=head|loadBefore=16.44 15.19 14.35 12/3347 3097445|loadAfter=16.44 15.19 14.35 8/3311 3099295|rc=0|client=client|rounds=128000|elapsedUs=1492667|rps=85752.5
+pair|mode=async|workers=4|conns=64|rounds=2000|i=2|order=head-base|side=base|loadBefore=16.44 15.19 14.35 8/3311 3099304|loadAfter=16.44 15.19 14.35 8/3313 3101994|rc=0|client=client|rounds=128000|elapsedUs=1855830|rps=68971.8
+paircycle|mode=async|workers=4|conns=64|rounds=2000|i=2|order=head-base|baseRps=68971.8|headRps=85752.5|headOverBase=1.2433
+pair|mode=async|workers=4|conns=64|rounds=2000|i=3|order=base-head|side=base|loadBefore=16.44 15.19 14.35 8/3312 3102007|loadAfter=16.81 15.29 14.39 12/3334 3104276|rc=0|client=client|rounds=128000|elapsedUs=1892036|rps=67652.0
+pair|mode=async|workers=4|conns=64|rounds=2000|i=3|order=base-head|side=head|loadBefore=16.81 15.29 14.39 12/3334 3104284|loadAfter=16.81 15.29 14.39 9/3333 3106470|rc=0|client=client|rounds=128000|elapsedUs=1781646|rps=71843.7
+paircycle|mode=async|workers=4|conns=64|rounds=2000|i=3|order=base-head|baseRps=67652.0|headRps=71843.7|headOverBase=1.0620
+pair|mode=async|workers=4|conns=64|rounds=2000|i=4|order=head-base|side=head|loadBefore=16.81 15.29 14.39 9/3333 3106485|loadAfter=16.42 15.24 14.37 7/3309 3110037|rc=0|client=client|rounds=128000|elapsedUs=1739713|rps=73575.4
+pair|mode=async|workers=4|conns=64|rounds=2000|i=4|order=head-base|side=base|loadBefore=16.42 15.24 14.37 8/3310 3110045|loadAfter=16.42 15.24 14.37 7/3309 3111989|rc=0|client=client|rounds=128000|elapsedUs=1677491|rps=76304.4
+paircycle|mode=async|workers=4|conns=64|rounds=2000|i=4|order=head-base|baseRps=76304.4|headRps=73575.4|headOverBase=0.9642
+pair|mode=async|workers=4|conns=64|rounds=2000|i=5|order=base-head|side=base|loadBefore=16.42 15.24 14.37 6/3309 3111994|loadAfter=16.42 15.24 14.37 6/3309 3113059|rc=0|client=client|rounds=128000|elapsedUs=2135538|rps=59938.1
+pair|mode=async|workers=4|conns=64|rounds=2000|i=5|order=base-head|side=head|loadBefore=16.42 15.24 14.37 5/3309 3113067|loadAfter=15.91 15.15 14.35 6/3313 3115401|rc=0|client=client|rounds=128000|elapsedUs=1681453|rps=76124.6
+paircycle|mode=async|workers=4|conns=64|rounds=2000|i=5|order=base-head|baseRps=59938.1|headRps=76124.6|headOverBase=1.2701
+pairrun|mode=async|workers=4|conns=64|rounds=2000|end=2026-12-20T01:19:41Z|load=15.91 15.15 14.35 6/3312 3115414
+
+== paired-w8 ==
+pairrun|mode=async|workers=8|conns=64|rounds=2000|cycles=5|start=2026-12-20T01:19:41Z|load=15.91 15.15 14.35 7/3311 3115599
+pair|mode=async|workers=8|conns=64|rounds=2000|i=1|order=base-head|side=base|loadBefore=15.91 15.15 14.35 9/3313 3115602|loadAfter=15.91 15.15 14.35 9/3298 3116332|rc=0|client=client|rounds=128000|elapsedUs=2441543|rps=52425.9
+pair|mode=async|workers=8|conns=64|rounds=2000|i=1|order=base-head|side=head|loadBefore=15.91 15.15 14.35 7/3298 3116336|loadAfter=15.59 15.10 14.34 8/3310 3117625|rc=0|client=client|rounds=128000|elapsedUs=2238372|rps=57184.4
+paircycle|mode=async|workers=8|conns=64|rounds=2000|i=1|order=base-head|baseRps=52425.9|headRps=57184.4|headOverBase=1.0908
+pair|mode=async|workers=8|conns=64|rounds=2000|i=2|order=head-base|side=head|loadBefore=15.59 15.10 14.34 9/3310 3117630|loadAfter=15.59 15.10 14.34 7/3303 3118535|rc=0|client=client|rounds=128000|elapsedUs=2047585|rps=62512.7
+pair|mode=async|workers=8|conns=64|rounds=2000|i=2|order=head-base|side=base|loadBefore=15.59 15.10 14.34 7/3303 3118539|loadAfter=14.99 14.98 14.30 6/3315 3119795|rc=0|client=client|rounds=128000|elapsedUs=2088817|rps=61278.7
+paircycle|mode=async|workers=8|conns=64|rounds=2000|i=2|order=head-base|baseRps=61278.7|headRps=62512.7|headOverBase=1.0201
+pair|mode=async|workers=8|conns=64|rounds=2000|i=3|order=base-head|side=base|loadBefore=14.99 14.98 14.30 10/3318 3119809|loadAfter=14.99 14.98 14.30 6/3311 3122913|rc=0|client=client|rounds=128000|elapsedUs=1835582|rps=69732.7
+pair|mode=async|workers=8|conns=64|rounds=2000|i=3|order=base-head|side=head|loadBefore=14.99 14.98 14.30 6/3310 3122922|loadAfter=15.15 15.01 14.32 28/3324 3126536|rc=0|client=client|rounds=128000|elapsedUs=1982363|rps=64569.4
+paircycle|mode=async|workers=8|conns=64|rounds=2000|i=3|order=base-head|baseRps=69732.7|headRps=64569.4|headOverBase=0.9260
+pair|mode=async|workers=8|conns=64|rounds=2000|i=4|order=head-base|side=head|loadBefore=15.15 15.01 14.32 21/3313 3126550|loadAfter=15.15 15.01 14.32 10/3351 3129742|rc=0|client=client|rounds=128000|elapsedUs=1935759|rps=66123.9
+pair|mode=async|workers=8|conns=64|rounds=2000|i=4|order=head-base|side=base|loadBefore=15.15 15.01 14.32 8/3349 3129751|loadAfter=14.65 14.91 14.29 9/3353 3133048|rc=0|client=client|rounds=128000|elapsedUs=2029410|rps=63072.5
+paircycle|mode=async|workers=8|conns=64|rounds=2000|i=4|order=head-base|baseRps=63072.5|headRps=66123.9|headOverBase=1.0484
+pair|mode=async|workers=8|conns=64|rounds=2000|i=5|order=base-head|side=base|loadBefore=14.65 14.91 14.29 13/3354 3133059|loadAfter=14.65 14.91 14.29 12/3341 3136252|rc=0|client=client|rounds=128000|elapsedUs=2050550|rps=62422.3
+pair|mode=async|workers=8|conns=64|rounds=2000|i=5|order=base-head|side=head|loadBefore=14.65 14.91 14.29 13/3340 3136260|loadAfter=14.65 14.91 14.29 9/3357 3139406|rc=0|client=client|rounds=128000|elapsedUs=1996472|rps=64113.1
+paircycle|mode=async|workers=8|conns=64|rounds=2000|i=5|order=base-head|baseRps=62422.3|headRps=64113.1|headOverBase=1.0271
+pairrun|mode=async|workers=8|conns=64|rounds=2000|end=2026-12-20T01:20:04Z|load=14.65 14.91 14.29 11/3356 3139420
+
+# Raw scratch paths (external to the repository; not committed): /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/echo/echo-paired-records.txt; clean archive roots /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/base-f6d09da, /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/head-de2c552.
