@@ -5647,8 +5647,9 @@ route; Windows is unsupported (`scidonia/leanin#60`).
 A connection belongs to the loop that accepted it. The accept loop's own continuation and every body's first
 step are enqueued on that loop's owner-only pinned lane, named by the bootstrap's explicit worker index, and the
 connection's delivery route is that same lane, installed before its body starts; so the accept chain, the first
-step and every later completion stay on the accepting carrier, and `Conn.deliver` wakes that loop natively
-after enqueueing. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
+step and every later completion stay on the accepting carrier, and a foreign delivery wakes that loop natively
+after enqueueing, while an owner-made raw delivery runs on the loop thread and takes the lane alone without a
+native wake. The bootstrap tasks are placed in each worker's own LIFO slot before the carriers start, so
 the owner that binds a loop is fixed by placement rather than by a wake that cannot target it.
 
 The handler is the route's `Pinned Unit` body over a `PinnedConn`. A typed handler failure travels through the
@@ -6613,93 +6614,107 @@ The finish path applies the loop's queue twice as before. -/
 private def blockOnPinnedCarrierLoop (e : Executor cap) (lp : Io.CarrierLoop) (now : IO Nat)
     (finished : IO Bool) : IO Unit :=
   LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId 0 do
-    e.setCarrierWake wakeOwnerLoops
-    let fire : Task.Item → IO Unit := fun it => do
-      if e.isMetered then
-        let t0 ← now
-        it.fire
-        let t1 ← now
-        e.accrueAt 0 (t1 - t0)
-      else it.fire
-    let mut go := true
-    while go do
-      if ← finished then
-        let _ ← npUvCtxRunNowait lp.nativeHandle
-        let _ ← npUvCtxRunNowait lp.nativeHandle
-        go := false
-      else
-        match ← e.takeFor 0 with
-        | some it => fire it
-        | none =>
-          let drove ← lp.driveOnce true
-          if !drove then
-            if ← e.isStopping then
-              let _ ← npUvCtxRunNowait lp.nativeHandle
-              IO.sleep 1
-            else
-              e.waitForWork
+    -- Worker `0`'s targeted wake is this loop's raw native wheel wake: a close or an accepted foreign commit
+    -- for this lane ends that poll without touching any other lane or layer. The previous slot is restored on
+    -- exit, so a nested or sequential driver restores its outer wake.
+    let wakePrev ← e.setWorkerWake 0 (some (npUvCtxWheelWake lp.nativeHandle))
+    try
+      let fire : Task.Item → IO Unit := fun it => do
+        if e.isMetered then
+          let t0 ← now
+          it.fire
+          let t1 ← now
+          e.accrueAt 0 (t1 - t0)
+        else it.fire
+      let mut go := true
+      while go do
+        if ← finished then
+          let _ ← npUvCtxRunNowait lp.nativeHandle
+          let _ ← npUvCtxRunNowait lp.nativeHandle
+          go := false
+        else
+          match ← e.takeFor 0 with
+          | some it => fire it
+          | none =>
+            let drove ← lp.driveOnce true
+            if !drove then
+              if ← e.isStopping then
+                let _ ← npUvCtxRunNowait lp.nativeHandle
+                IO.sleep 1
+              else
+                e.waitForWork
+    finally
+      let _ ← e.setWorkerWake 0 wakePrev
+      pure ()
 
 /-- **Drive the pinned serving program on the calling loop's worker-0 owner lane.** Installs the caller-loop
-owner wake and the runtime's complete owner wake, opens the owner-poll session the program and its root's shared
+owner wake and worker `0`'s targeted native wake, opens the owner-poll session the program and its root's shared
 route share, spawns the wrapper on worker `0`'s pinned lane with `Spawn.spawnCallerLaneOn`, and drives the loop
 until the wrapper records the program's result in a locked cell. A refused root push is the stopped-lane race
 path: the program never ran, and the caller retires the bound listener once. -/
 private def runOnPinned (lp : Io.CarrierLoop) (e : Executor cap)
     (program : Nat → Task.EAsync IO.Error ServeOutcome) :
     IO (Except PinnedServeFailure Unit) := do
-  e.setCarrierWake wakeOwnerLoops
-  lp.installOwnerWake (do
-    let item := Task.Item.ofAction (pure ())
-    let _ ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val
-    pure ())
-  let session ← (Sched.Executor.beginOwnerPoll e : BaseIO Nat)
+  -- Worker `0`'s targeted wake is the caller loop's raw native wheel wake; the loop driver saves and restores
+  -- the same slot around its own drive, and this outer save/restore leaves no stale callback after the launch
+  -- or its failures return.
+  let wakePrev ← e.setWorkerWake 0 (some (npUvCtxWheelWake lp.nativeHandle))
   try
-    let done ← Std.Mutex.new (none : Option (Except PinnedServeFailure Unit))
-    let wrapper : Task.Async Unit := ⟨fun k ctx => do
-      let callbackStarted ← IO.mkRef false
-      try
-        (program session).step (fun r ctx' => do
-          callbackStarted.set true
-          let result : Except PinnedServeFailure Unit :=
-            match r with
-            | .ok .served => .ok ()
-            | .ok .closedAdmission => .error (.refused .stoppedLane)
-            | .error err => .error (.failed err)
-          done.atomically do
-            if (← get).isNone then set (some result)
-          k () ctx') ctx
-      catch err =>
-        if ← callbackStarted.get then
-          -- The program already recorded its terminal; a failure in the launch continuation belongs to the
-          -- settlement path, so it is rethrown unchanged and the recorded result is not replaced.
-          throw err
-        else
-          let result : Except PinnedServeFailure Unit := .error (.failed err)
-          done.atomically do
-            if (← get).isNone then set (some result)
-          k () ctx⟩
-    let launched ←
-      try
-        let _ ← Spawn.spawnCallerLaneOn e (some session) wrapper
-        pure true
-      catch err =>
-        match err with
-        | .userError message =>
-            if message == Spawn.spawnCallerLaneClosedMessage then pure false else throw err
-        | _ => throw err
-    if !launched then
-      pure (.error (.refused .stoppedLane))
-    else
-      let finished : IO Bool := do
-        return (← done.atomically do pure (← get)).isSome
-      blockOnPinnedCarrierLoop e lp IO.monoNanosNow finished
-      match ← done.atomically do pure (← get) with
-      | some result => pure result
-      | none =>
-          throw (.userError
-            "Runtime.servePinned: the pinned serving program stopped before recording a result")
+    lp.installOwnerWake (do
+      let item := Task.Item.ofAction (pure ())
+      let _ ← Sched.Executor.tryPushPinnedRaw e 0 (Task.Item.sendable item).val
+      pure ())
+    let session ← (Sched.Executor.beginOwnerPoll e : BaseIO Nat)
+    try
+      let done ← Std.Mutex.new (none : Option (Except PinnedServeFailure Unit))
+      let wrapper : Task.Async Unit := ⟨fun k ctx => do
+        let callbackStarted ← IO.mkRef false
+        try
+          (program session).step (fun r ctx' => do
+            callbackStarted.set true
+            let result : Except PinnedServeFailure Unit :=
+              match r with
+              | .ok .served => .ok ()
+              | .ok .closedAdmission => .error (.refused .stoppedLane)
+              | .error err => .error (.failed err)
+            done.atomically do
+              if (← get).isNone then set (some result)
+            k () ctx') ctx
+        catch err =>
+          if ← callbackStarted.get then
+            -- The program already recorded its terminal; a failure in the launch continuation belongs to the
+            -- settlement path, so it is rethrown unchanged and the recorded result is not replaced.
+            throw err
+          else
+            let result : Except PinnedServeFailure Unit := .error (.failed err)
+            done.atomically do
+              if (← get).isNone then set (some result)
+            k () ctx⟩
+      let launched ←
+        try
+          let _ ← Spawn.spawnCallerLaneOn e (some session) wrapper
+          pure true
+        catch err =>
+          match err with
+          | .userError message =>
+              if message == Spawn.spawnCallerLaneClosedMessage then pure false else throw err
+          | _ => throw err
+      if !launched then
+        pure (.error (.refused .stoppedLane))
+      else
+        let finished : IO Bool := do
+          return (← done.atomically do pure (← get)).isSome
+        blockOnPinnedCarrierLoop e lp IO.monoNanosNow finished
+        match ← done.atomically do pure (← get) with
+        | some result => pure result
+        | none =>
+            throw (.userError
+              "Runtime.servePinned: the pinned serving program stopped before recording a result")
+    finally
+      finishOwnerPollIO e session
   finally
-    finishOwnerPollIO e session
+    let _ ← e.setWorkerWake 0 wakePrev
+    pure ()
 
 /-- **Serve one listener on the caller's own carrier loop with pinned per-connection bodies.** The caller creates
 and registers `lp` through `Runtime.withCarrierLoop`; this route binds `addr` on that same loop, announces the

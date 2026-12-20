@@ -613,18 +613,22 @@ structure Executor (α : Type) (cap : Nat) where
   carrier, mutates nothing and notifies nobody; holding the counters lock can nevertheless contend with
   and delay a carrier's accrual. -/
   private counters          : Std.Mutex (List CarrierCounters)
-  /-- **The wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll offer,
-  or an accepted foreign pinned push**, installed by the runtime before carriers start and by the caller-driven
-  loop entries before they drive. An owner may be parked in a native loop poll, which the shared cell's
-  notification does not reach, so every such event ends that park through the installed wake: `stop` runs it
-  after the flag and the registered settlements are published, an accepted foreign commit runs it after the lane
-  publication, `offerOwnerItem` runs it when its offer finds a live session, and `tryPushPinnedRaw` runs it on
-  its accepted path after the readiness store and broadcast. The installed callback is the runtime's complete
-  owner wake — every registered carrier loop and the default context a `blockOnIo` driver owns, neither of which
-  this struct holds a handle to — so it is installed on any carrier start, including a zero-carrier one, where it
-  is simply never needed, and by the loop-driving entries, the default-context driver included, before they
-  drive. Empty until such an installation; harmless for an executor with no native-park owner. -/
+  /-- **The public compatibility wake this executor runs whenever installed**, kept for a bare executor whose
+  owner installs `Executor.setCarrierWake` — a counting wake in a bare-executor fixture or the runtime's
+  process-wide `wakeOwnerLoops` compatibility callback. The runtime-driven entries install a per-worker raw
+  native wheel wake through `Executor.setWorkerWake` alongside it, so an accepted foreign push, commit or poll
+  offer runs the target lane's wake and, when installed, this wake as well; `stop` runs every installed lane
+  wake and then this wake when installed. Production installs no `carrierWake`, so only this executor's lanes
+  are woken there. Empty until such an installation; harmless for an executor with no native-park owner. -/
   private carrierWake       : IO.Ref (Option (BaseIO Unit))
+  /-- **One targeted wake slot per worker**, installed through `Executor.setWorkerWake`: a carrier registers its
+  loop's raw native wheel wake for its own worker index, and a caller-driven worker-`0` loop registers its loop's
+  wake before driving. Each slot is independent, so an accepted foreign push or commit runs only the target
+  lane's wake (plus `carrierWake` when installed). Built from the same carrier count as `workers`, so a
+  normalized index is always in range. -/
+  private workerWakes      : Array (IO.Ref (Option (BaseIO Unit)))
+  /-- The per-worker wake array is built from the same count and is therefore nonempty. -/
+  private workerWakesPos   : 0 < workerWakes.size
   /-- **This executor's stable identity**, minted once by `Executor.new`. The runtime puts it on every `Ctx` it
   fires, so an owner-only operation can distinguish this executor's worker `i` from the same index of another
   executor; a worker index alone cannot. -/
@@ -675,12 +679,14 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
     let p ← LeanIn.Runtime.AtomicUInt64.new 0
     let u ← LeanIn.Runtime.AtomicUInt64.new 0
     pure (p, u))
+  let ⟨wakes, hwakes⟩ ← buildCells n (IO.mkRef (none : Option (BaseIO Unit)))
   have hn : 0 < n := Nat.lt_of_lt_of_le Nat.zero_lt_one (Nat.le_max_left 1 workers)
   have hw : 0 < ws.size := by rw [hws]; exact hn
   have hp : 0 < ps.size := by rw [hps]; exact hn
   have hl : 0 < ls.size := by rw [hls]; exact hn
   have hq : 0 < qb.size := by rw [hqb]; exact hn
   have hb : 0 < bs.size := by rw [hbs]; exact hn
+  have hwk : 0 < wakes.size := by rw [hwakes]; exact hn
   let stoppingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let finishedMirror ← LeanIn.Runtime.AtomicUInt64.new 0
   let pollPendingMirror ← LeanIn.Runtime.AtomicUInt64.new 0
@@ -704,6 +710,8 @@ def Executor.new (α : Type) (cap : Nat) (workers : Nat) : IO (Executor α cap) 
            metered           := false
            counters          := ← Std.Mutex.new ((List.range n).map (fun _ => ({} : CarrierCounters)))
            carrierWake       := ← IO.mkRef (none : Option (BaseIO Unit))
+           workerWakes       := wakes
+           workerWakesPos    := hwk
            token             := token
            instanceId        := instanceId }
 
@@ -760,6 +768,45 @@ private def Executor.pinnedReady (e : Executor α cap) (i : Nat) : BaseIO UInt64
 /-- Worker `i`'s local-ready word, resolved at the same modulo-normalized index as its pool. -/
 private def Executor.localReadyWord (e : Executor α cap) (i : Nat) : LeanIn.Runtime.AtomicUInt64 :=
   e.localReady[i % e.localReady.size]'(Nat.mod_lt _ e.localReadyPos)
+
+/-- Worker `i`'s targeted wake slot, resolved at the same modulo-normalized index its lane uses. -/
+private def Executor.workerWakeSlot (e : Executor α cap) (i : Nat) :
+    IO.Ref (Option (BaseIO Unit)) :=
+  e.workerWakes[i % e.workerWakes.size]'(Nat.mod_lt _ e.workerWakesPos)
+
+/-- **Run worker `i`'s installed targeted wake and the installed carrier wake.** Internal runtime plumbing for
+an accepted foreign push, commit or poll offer: the targeted per-worker wake runs when installed, and the
+public `Executor.setCarrierWake` wake runs whenever installed as well, so a bare executor whose owner installed
+only `setCarrierWake` keeps that callback's counting and wake behavior while a production executor with no
+`carrierWake` runs only the target lane's native wake. Each runs at most once. -/
+private def Executor.runWorkerWake (e : Executor α cap) (i : Nat) : BaseIO Unit := do
+  match ← (e.workerWakeSlot i).get with
+  | some wake => wake
+  | none      => pure ()
+  match ← e.carrierWake.get with
+  | some wake => wake
+  | none      => pure ()
+
+/-- **Run every installed worker wake once, then the installed carrier wake once.** Internal runtime plumbing for
+the stop path and for an accepted off-lane shared push: a stop ends every lane's native park on this executor,
+and an off-lane shared delivery reaches whichever of this executor's lanes is parked in one; neither wakes
+another executor's loops. The traversal of `workerWakes` is an allocation-free index loop. A bare executor with
+no installed worker wakes keeps the `Executor.setCarrierWake` behavior, and a runtime executor that installed
+the compatibility callback runs it alongside its per-worker wakes. -/
+private partial def Executor.runWorkerWakesFrom (e : Executor α cap) (i : Nat) : BaseIO Unit := do
+  if h : i < e.workerWakes.size then
+    match ← (e.workerWakes[i]'h).get with
+    | some wake => wake
+    | none      => pure ()
+    e.runWorkerWakesFrom (i + 1)
+  else
+    pure ()
+
+def Executor.wakeOwnerLanes (e : Executor α cap) : BaseIO Unit := do
+  e.runWorkerWakesFrom 0
+  match ← e.carrierWake.get with
+  | some wake => wake
+  | none      => pure ()
 
 /-- Read worker `i`'s local-ready word with acquire semantics, for a park predicate under the inject mutex. -/
 private def Executor.localReadySet (e : Executor α cap) (i : Nat) : BaseIO UInt64 :=
@@ -953,8 +1000,8 @@ post-stop append, no counted admission, and no second sink.
 and a served body's post-close outcome are its only producers. The live-key test and the append are the same
 section: a key that has already retired appends nothing, so a stale prompt can never be injected into another
 session that happens to be open on the same executor. A live key notifies the shared cell's condition variable in
-that section and runs the installed owner wake outside it, because an owner parked in a native loop poll is not
-reached by the condition variable. -/
+that section and runs worker `0`'s targeted wake outside it plus the installed carrier wake when present,
+because an owner parked in a native loop poll is not reached by the condition variable. -/
 def Executor.offerOwnerItem (e : Executor α cap) (key : Nat) (x : α) : BaseIO Unit := do
   let live ← e.inject.atomicallyCold do
     let st ← get
@@ -965,10 +1012,7 @@ def Executor.offerOwnerItem (e : Executor α cap) (key : Nat) (x : α) : BaseIO 
       return true
     else
       return false
-  if live then
-    match ← e.carrierWake.get with
-    | some wake => wake
-    | none      => pure ()
+  if live then e.runWorkerWake 0
 
 /-- **Open one owner poll session before its drain can park**, answering the session key the route retires with.
 An offer may now release a loop parked in its native poll, and the sink accepts again after a previous session
@@ -1170,12 +1214,13 @@ makes it empty is about to take ordinary work or park, and a park re-reads the w
 
 **A third leg: a carrier parked in its native loop poll.** A carrier parked in `driveOnce`'s wired bound wait
 is not counted in `parked` and is not reached by the shared cell's condition variable, so a push that finds
-`parked = 0` still owes it a wake. The accepted foreign path therefore runs the installed carrier wake
-(`setCarrierWake`, the loop layer's process-wide wake) once, outside the shared cell and after the readiness
-store and the broadcast inside it, so a woken carrier re-reads the lane. That is the same wake the accepted
-foreign owner-stop commit and a live owner-poll offer run, and it is unconditional on the accepted path: no
-gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push (the owner
-fast path above, or `pushPinnedOwnerRaw`) issues no wake. -/
+`parked = 0` still owes it a wake. The accepted foreign path therefore runs worker `i`'s installed targeted wake
+(`Executor.setWorkerWake`) once, outside the shared cell and after the readiness store and the broadcast inside
+it, so a woken carrier re-reads the lane; the public `setCarrierWake` wake also runs whenever installed. That is
+the same targeted wake the accepted foreign owner-stop commit (for
+its own `who.index`) and a live owner-poll offer (for worker `0`) run, and it is unconditional on the accepted
+path: no gate reaches a native-poll-parked carrier. The refused path wakes nobody, and an owner-origin push
+(the owner fast path above, or `pushPinnedOwnerRaw`) issues no wake. -/
 def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
     BaseIO Executor.PinnedAdmission := do
   -- Owner-lane fast path: the registered driver for worker `i`, on an executor that is not stopping, appends to
@@ -1197,11 +1242,9 @@ def Executor.tryPushPinnedRaw (e : Executor α cap) (i : Nat) (x : α) :
         coldRef.set { cold with pinnedBroadcasts := cold.pinnedBroadcasts + 1 }
         e.cv.notifyAll
     -- A carrier parked in its native loop poll is not counted in `parked` and the shared cell's condition
-    -- variable does not reach it; run the installed wake after the readiness store and broadcast so a woken
-    -- carrier re-reads the lane.
-    match ← e.carrierWake.get with
-    | some wake => wake
-    | none      => pure ()
+    -- variable does not reach it; run the target lane's installed wake after the readiness store and broadcast
+    -- so a woken carrier re-reads the lane (plus the installed carrier wake when present).
+    e.runWorkerWake i
     return .accepted
   else
     return .refused
@@ -1391,11 +1434,12 @@ registration before it states the owner origin.
 
 Both origins share the one-shot arbitration above, so a registration is settled exactly once either way.
 
-A **foreign** commit also runs the executor's installed owner wake once the section has published the item: the
+A **foreign** commit also runs the target lane's installed wake once the section has published the item: the
 lane it appended to may belong to an owner parked in a native loop poll — a registered carrier loop or the
 default context a `blockOnIo` driver owns — which the shared cell's condition variable does not reach, so the
 wake is what ends that park. It runs outside the shared cell, after the lane push and the readiness store inside
-it, so a woken owner re-reads the lane and takes the item.
+it, so a woken owner re-reads the lane and takes the item; the public `setCarrierWake` wake also runs whenever
+installed.
 An **owner** commit issues no such wake: its carrier is the running thread that will take the lane itself.
 
 `refused` means the caller does not append anything and does not need to: the stop section has taken the
@@ -1439,12 +1483,11 @@ private def Executor.commitStopItemCore (e : Executor α cap) (who : Executor.Wo
       | none => return false
   if accepted then
     -- A foreign delivery may have landed on a carrier parked in its own native loop poll, which the shared
-    -- cell's condition variable does not reach. The wake runs after the section, and after the lane push and
-    -- readiness store inside it, so a woken carrier re-reads the lane. The owner origin makes no such wake.
+    -- cell's condition variable does not reach. The target lane's wake runs after the section, and after the
+    -- lane push and readiness store inside it, so a woken carrier re-reads the lane; the installed carrier wake
+    -- also runs when present. The owner origin makes no such wake.
     unless ownerOrigin do
-      match ← e.carrierWake.get with
-      | some wake => wake
-      | none      => pure ()
+      e.runWorkerWake who.index
     return .accepted
   else
     return .refused
@@ -1472,13 +1515,22 @@ private def Executor.commitStopItem (e : Executor α cap) (who : Executor.Worker
     BaseIO Executor.PinnedAdmission :=
   e.commitStopItemCore who id x false none
 
-/-- **Install the wake this executor runs after a close, an accepted foreign owner-stop commit, a live owner-poll
-offer, or an accepted foreign pinned push.** An owner parked in a native loop poll is not reached by the shared
-cell's condition variable, so every such event also ends that park through this callback. The runtime installs
-its complete owner wake — every registered carrier loop and the default context — before it starts any carrier
-thread and from the loop-driving entries before they drive; the executor itself does not know the loop layer. -/
+/-- **Install the public compatibility wake this executor runs whenever installed.** Kept as the public wake
+seam for a bare executor and as the runtime's process-wide compatibility callback; a runtime-driven lane
+registers its own raw native wheel wake through `Executor.setWorkerWake`, and the installed carrier wake still
+runs alongside it. -/
 def Executor.setCarrierWake (e : Executor α cap) (wake : BaseIO Unit) : IO Unit :=
   e.carrierWake.set (some wake)
+
+/-- **Install or clear worker `i`'s targeted native wake.** Internal runtime plumbing: a carrier or a
+caller-driven loop entry installs its loop's raw wheel wake for the worker it drives and restores the previous
+slot value in `try/finally` when the driven loop leaves, so a returned or stopped driver leaves no stale
+callback. `i` is normalized modulo the worker count. Returns the previous slot value so a nested or sequential
+driver restores its outer wake. The callback must be a raw native wheel wake, never a path that re-enters the
+executor's pinned push. -/
+def Executor.setWorkerWake (e : Executor α cap) (i : Nat) (wake : Option (BaseIO Unit)) :
+    IO (Option (BaseIO Unit)) :=
+  (e.workerWakeSlot i).modifyGet fun prev => (prev, wake)
 
 /-- **Shutdown: close foreign pinned admission, then set the flag under the shared lock and wake every parked
 carrier.**
@@ -1490,11 +1542,11 @@ stop-path drain either follows the append or, when it came first, the push's own
 close and refuses. The flag itself is set under the shared lock, so a park either sees it or is refused.
 
 Two wakes follow the published close: the shared cell's `notifyAll`, for a carrier parked on this executor, and
-the loop layer's process-wide carrier-loop wake (`Executor.setCarrierWake`), which ends the native poll of every
-loop in that layer's registry — the executor has no per-instance handle to it — so a carrier parked in the loop
-it owns is reached too. Both run after `stopping` and the registered settlements are published, so a woken
-carrier re-checks the flag and drains what the close queued, including any item a take already detached into
-its owner-only backlog. The wake runs outside the shared cell. -/
+every installed per-worker wake (`Executor.setWorkerWake`) and the installed `Executor.setCarrierWake`
+compatibility wake when present, which ends the native poll of each lane this executor owns — and no other
+executor's loops. Both run after `stopping` and the registered settlements are published, so a woken carrier
+re-checks the flag and drains what the close queued, including any item a take already detached into its
+owner-only backlog. The wake runs outside the shared cell. -/
 def Executor.stop (e : Executor α cap) : IO Unit := do
   -- Every cell closes its own admission under its submission mutex before any settlement is queued and before
   -- `stopping` is published. A foreign push that accepted before its cell closed holds the mutex and appended, so
@@ -1519,12 +1571,13 @@ def Executor.stop (e : Executor α cap) : IO Unit := do
     coldRef.set { cold with stopHooks := [] }
     LeanIn.Runtime.AtomicUInt64.storeRelease e.stoppingMirror 1
     e.cv.notifyAll
-  -- **A carrier parked in its own native loop poll is woken here**, outside the shared cell. The condition
+  -- **Every lane parked in its own native loop poll is woken here**, outside the shared cell. The condition
   -- variable above releases a carrier parked on the executor, but not one parked in the I/O loop it owns, so
-  -- the close runs the wake the loop layer installed when it started carriers. It runs after the flag and the
-  -- registered settlements are published, so every woken carrier re-checks `stopping` and takes what the close
-  -- queued rather than observing a half-published close.
-  if let some wake ← e.carrierWake.get then (liftM wake : IO Unit)
+  -- the close runs every installed per-worker wake once and the installed carrier wake when present, and no
+  -- other executor's loops. It runs after the flag and the registered settlements
+  -- are published, so every woken carrier re-checks `stopping` and takes what the close queued rather than
+  -- observing a half-published close.
+  (liftM e.wakeOwnerLanes : IO Unit)
 
 /-! ### A worker's own queue -/
 
