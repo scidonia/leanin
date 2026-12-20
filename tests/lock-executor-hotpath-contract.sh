@@ -917,7 +917,7 @@ run_scope_pin() {
     "8640699e954b510c76f81248d15c5b302cebb2a2da1cb5869d8f2f022f4293c7"
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
-    "3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f"
+    "3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60"
     "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
   )
   local -a scope_forbidden=(
@@ -1236,6 +1236,16 @@ IODIRECTCALLERS
     scope_allow[tests/native-registration-driver.c]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.md]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.sh]=1
+    scope_allow[LeanIn/Model/PinnedCellCore.lean]=1
+    scope_allow[LeanIn/Model/RuntimeBoundary.lean]=1
+    scope_allow[c/pinned_cell.c]=1
+    scope_allow[docs/design/18-pinned-cell-refinement.md]=1
+    scope_allow[docs/design/19-runtime-boundary.md]=1
+    scope_allow[tests/pinned-cell-core-refinement-contract.md]=1
+    scope_allow[tests/pinned-cell-core-refinement-contract.sh]=1
+    scope_allow[tests/pinned-cell-core-refinement-driver.c]=1
+    scope_allow[tests/runtime-boundary-contract.md]=1
+    scope_allow[tests/runtime-boundary-contract.sh]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

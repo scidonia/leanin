@@ -153,6 +153,24 @@ correspondence, no weak-memory or linearizability proof and no obligation discha
 obligations remain undischarged and P8 remains open. Related issues: #125, #188, #214, #215, #216,
 #241, #250, #253, #258, #260, #264 and #265.
 
+**Concrete pinned-cell model (issue #270).** The pure-Lean concrete model in
+`LeanIn/Model/PinnedCellCore.lean` (`State`, `View`, `spec`, `Step`, `apply`, `Trace`, `Inv`) covers
+the pinned cell's owner-only FIFO, foreign inbound FIFO, owner-only backlog, readiness word,
+counters, admission/tombstone flags and ghost ownership ledgers, with kernel-checked invariant
+preservation, view refinement, ownership/lifecycle theorems, three reachable witnesses and seven
+mutation controls under an explicit single-threaded serialized operation premise (not an axiom).
+The issue #270 test-only C trace driver and temporary Lean differential harness
+(`tests/pinned-cell-core-refinement-contract.md`, PCC1–PCC7 plus the `new surface` base observation)
+supply empirical C-to-concrete-model conformance evidence only on bounded scripted, exhaustive and
+seeded schedules under single-threaded serialized `uv_mutex_t` and pinned Lean C ABI assumptions on
+Linux x86_64 (no other-platform/ABI claim; `-DPINNED_CELL_TEST` probe-only build). That empirical
+trace conformance is not a C-source proof, not a refinement, not a weak-memory proof, not a
+linearizability or progress/fairness proof, not a concurrent-schedule proof and not a Lean/native
+ABI or compiler/FFI proof; the concrete model is not a proof of `c/pinned_cell.c`, it adds no
+weak-memory or refinement proof and discharges none of the eight obligations; all eight obligations
+remain undischarged and P8 remains open. The TCB rows, the 12 trusted-base assumptions and the 8
+refinement obligations are unchanged.
+
 **C-source proof-route spike (issue #273).** The time-boxed spike documented in
 [`docs/design/15-native-verification-spike.md`](design/15-native-verification-spike.md) evaluates Sealean at public
 revision `9d819f10411d02c2c7890bd1e1f6517597b5310e` for the native C cores (whole-unit adapter versus source-pinned
