@@ -24,7 +24,7 @@ The one explicit hypothesis this section names is `Rep.NonAliasing`: the bridge'
 
 ## Reading path
 
-This introduction opens a seventeen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
+This introduction opens an eighteen-page series. The chapters build on each other, but each one explains the terms it introduces in its own prose — you do not need to have memorized the glossary first. Chapter 00 is a lookup table: skim it if you like, or skip it and come back when a chapter uses a name you want the exact declaration for.
 
 1. [00 — Glossary](design/00-glossary.md): a lookup table, not required reading — come back to it when you want a term's exact declaration.
 1. [01 — Mental model](design/01-mental-model.md): the executor and the task layer.
@@ -44,6 +44,7 @@ This introduction opens a seventeen-page series. The chapters build on each othe
 1. [14 — Direct-machine fast path](design/14-direct-machine-fast-path.md): the synchronous spawn/select/channel/timer lowering design, M227 measurement and limits.
 1. [15 — Native verification spike](design/15-native-verification-spike.md): the Sealean C-source proof-route evaluation, observed gaps and bounded no-go.
 1. [16 — Machine-entry spike](design/16-machine-entry-spike.md): the machine-entry/native-driver feasibility report, cost and boundary analysis and bounded no-go.
+1. [19 — The Lean runtime ABI boundary](design/19-runtime-boundary.md): the bounded concrete/contract model for borrowed/owned reference handoff, reference counting, mark-MT before publication, external-class registration, `foreach` child-root reporting, destroy/finalizer quiescence and GC-root discipline, with its named assumption and limit registers and stated non-proof limits.
 
 ## Where the detail lives
 

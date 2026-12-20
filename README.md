@@ -227,6 +227,7 @@ Every row is printed, never asserted, and `docs/PERFORMANCE.md` §1 states the d
 | [`docs/design/14-direct-machine-fast-path.md`](docs/design/14-direct-machine-fast-path.md) | The direct-machine fast-path design and evaluation: synchronous spawn/select/channel/timer lowering, M227 measurement and limits |
 | [`docs/design/15-native-verification-spike.md`](docs/design/15-native-verification-spike.md) | The native verification spike: Sealean as a C-source proof route, observed gaps and bounded no-go |
 | [`docs/design/16-machine-entry-spike.md`](docs/design/16-machine-entry-spike.md) | The machine-entry and native-driver spike: cost fit, GC/ownership/continuation boundaries, model and bounded no-go |
+| [`docs/design/19-runtime-boundary.md`](docs/design/19-runtime-boundary.md) | The bounded Lean runtime ABI, GC/refcount, mark-MT and external-class boundary model, its named assumption/limit registers and non-proof limits |
 | [`tests/lower-layer-contract.md`](tests/lower-layer-contract.md)   | The lower-layer contract and Lean model fixture (LL1–LL6 and the base-absence observation)                                           |
 | [`tests/sync-core-channel-trace-contract.md`](tests/sync-core-channel-trace-contract.md) | The test-only C trace driver and differential conformance harness for the sync_core channel concrete model (CCT1–CCT6) |
 | [`tests/formal-impact-contract.md`](tests/formal-impact-contract.md) | Native-seam formal-impact coverage map and disposition checks (FI1–FI2)                                                           |
