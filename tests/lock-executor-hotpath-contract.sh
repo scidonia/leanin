@@ -918,7 +918,7 @@ run_scope_pin() {
     "b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388"
     "d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc"
     "3e26dd2b34e1e2cfceed2d3cb544b78820ea98f93c4e297c3692164ae5466d2f"
-    "9554fd11dcbd4822415ca3079977486c532d3911db5b858c8507af2573de8025"
+    "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
   )
   local -a scope_forbidden=(
     "np_uv_default_driver"
@@ -1092,8 +1092,8 @@ rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c
 readDone|c35a6ad99f4ca3a07d1ee4986cdd20d77a555c665a7dc5a1027d6ea3ef15456a
 opDone|f830fbc74bf20799bd1014d4739af1e84243991906ea702562479aa157725e68
 CarrierLoop.driveOnce|d5865763a550b00337db3b8abf770139f0e1e8d106a9bd23ddf292d06f1a0889
-connectPipePinnedAttempt|4a42c8c3866289f9419ecc6cb1ba2dc32284ccd7e830075da1f82f034d87507c
-connectPinnedAttempt|6403cdaf9b2e9eed2fa7fb9f0d444b8a5881dd6bd7e077be64c3c544ba48185f
+connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
+connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
 recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
 recvStallRaw|1175cb798bbc66a0f19c319438765354357f59bd1dda5fbf66b56cf37c8d9695
 sendRaw|374b454ac76544528f25349ab5073dc9c448f818dcc7e3d7d320b29327260586
@@ -1208,6 +1208,16 @@ IODIRECTCALLERS
     scope_allow[docs/design/04-pinning.md]=1
     scope_allow[docs/design/13-runtime-contract.md]=1
     scope_allow[docs/design/15-native-verification-spike.md]=1
+    scope_allow[docs/design/16-machine-entry-spike.md]=1
+    scope_allow[docs/design/09-proofs.md]=1
+    scope_allow[docs/introduction.md]=1
+    scope_allow[docs/releases/0.27.0.md]=1
+    scope_allow[AGENTS.md]=1
+    scope_allow[c/sync_core.c]=1
+    scope_allow[docs/design/03-synchronization.md]=1
+    scope_allow[tests/sync-core-channel-trace-contract.md]=1
+    scope_allow[tests/sync-core-channel-trace-contract.sh]=1
+    scope_allow[tests/sync-core-channel-trace-driver.c]=1
     scope_allow[docs/notes/LeanIn_RawRegistry_Theory.md]=1
     scope_allow[docs/pinned-conn.md]=1
     scope_allow[docs/primitive-theory.md]=1
