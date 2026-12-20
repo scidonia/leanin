@@ -7,6 +7,36 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "P292 needs append-only native symbols in c/pinned_cell.c for owner-lane non-MT cell; W291 owns c/netuv.c",
+      "changes": [
+        {
+          "item": "P292",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn",
+            "tests",
+            "docs",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "to": [
+            "LeanIn",
+            "tests",
+            "docs",
+            "AGENTS.md",
+            "README.md",
+            "c/pinned_cell.c"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/0.29",
   "base": "b99e894f1af982c73e08485ae515a83efd967e69",
   "merge": "merge",
@@ -114,11 +144,12 @@ The bounded sequential sync_core Sealean formalization (#278) is deferred to the
       "outcome": "Contract-verified pinned owner-lane primitives are available or evaluated with explicit limits: PinnedConn.liftIO, direct recvWithPinned, no-controls receive fast path, owner-lane raw send/recv with deadline/stop/cancel/close settlement and borrowed vectored sendAll, owner-lane non-MT mutable cell/mark-on-publish, and Pinned combinator/representation overhead reductions. Focused owner-lane/lifetime/error-precedence contracts and paired measurements are recorded.",
       "dependsOn": [],
       "ownedPaths": [
-        "LeanIn/",
-        "tests/",
-        "docs/",
+        "LeanIn",
+        "tests",
+        "docs",
         "AGENTS.md",
-        "README.md"
+        "README.md",
+        "c/pinned_cell.c"
       ],
       "overlap": "advisory",
       "order": 4,
