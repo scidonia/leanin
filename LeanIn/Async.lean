@@ -144,15 +144,16 @@ generic operand path (no new top-level classifier pattern or effect-naming group
 and arms terms once, scans `arm :: arms` in list order with the public `Task.Join.value?` over the `.cell`
 arms, continues directly with the first ready cell's mapped value, and skips `.timer` arms because a timer
 becomes ready only through its executor-delivered fire (an earlier timer therefore does not beat an
-already-resolved later cell). When no cell arm is ready it falls back to the existing `Runtime.select`
-wrapper on the same bound locals through `Machine.awaitOp` or, in a pinned body,
+already-resolved later cell); `.submitted` and `.deadline` arms are also skipped by the synchronous scan
+and handled by the fallback. When no cell arm is ready it falls back to the existing
+`Runtime.select` wrapper on the same bound locals through `Machine.awaitOp` or, in a pinned body,
 `(LeanIn.Runtime.PinnedConn.route c).awaitOp`; the ready scan registers, withdraws and claims nothing,
 while the fallback preserves first-completion claim, loser withdrawal, producer retention, cancellation,
-timer retirement and owner-lane commit. Limits: `selectRaw` is unchanged (no public `RawCell` readiness
-probe is added), standalone timer lowering is not implemented (#220 NO-GO; a timer arm exists only inside
-the `Runtime.select` fallback), and timer arms are not synchronously ready-scanned. These ready paths add
-no public declaration, awaitability row, effect verb or generated declaration name; the existing wrappers
-stay on every fallback. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
+timer retirement, deadline retirement and owner-lane commit. Limits: `selectRaw` is unchanged (no public `RawCell`
+readiness probe is added), standalone timer lowering is not implemented (#220 NO-GO; a timer arm exists
+only inside the `Runtime.select` fallback), and timer arms are not synchronously ready-scanned
+(submitted/deadline arms likewise). These ready paths add no public declaration, awaitability row, effect verb or generated
+declaration name; the existing wrappers stay on every fallback. A spawned machine `Foo.spawn push c args` — recognized by the spawn provenance tag — binds its completion cell at the machine's
 result type `LeanIn.Runtime.RawCell (Except ε R)`, where `Except ε R` is read from the spawn declaration's own
 `IO (LeanIn.Runtime.RawCell (Except ε R))` type, so the cell crosses suspensions as a typed field
 without an ascription; compiled lowering starts the child through the generated internal `spawnWithAbort`
@@ -2391,11 +2392,13 @@ private meta def readyOpTerm (ctx : Ctx) (eff : Eff) (k : Term) : CompileM Term 
 
 /-- The in-step ready lowering for an awaited `Runtime.select arm arms`: bind push, arm and arms
 once, scan `arm :: arms` in list order with the public `Task.Join.value?` over the `.cell` arms —
-`.timer` arms are skipped by the synchronous scan because a timer becomes ready only through an
-executor-delivered fire, so an already-resolved later cell still wins — and continue directly with
+`.timer`, `.submitted` and `.deadline` arms are skipped by the synchronous scan because a timer or
+deadline becomes ready only through an executor-delivered fire and the scan does not probe retained
+submissions or deadlines, so an already-resolved later cell still wins — and continue directly with
 the first ready cell's mapped value. When no cell is ready, fall back to the existing `Runtime.select`
 wrapper on the same bound locals through the neutral or pinned-body `awaitOp`. No select registration,
-withdrawal or claim runs in the ready scan; the fallback carries all of that behaviour. -/
+withdrawal or claim runs in the ready scan; the fallback preserves first-completion claim, loser
+withdrawal, retention, cancellation, timer/deadline retirement and owner-lane commit. -/
 private meta def readySelectTerm (ctx : Ctx) (fail : Term) (k : Term)
     (push arm arms : Term) : CompileM Term := do
   let pId ← freshTermIdent ctx
@@ -2416,7 +2419,8 @@ private meta def readySelectTerm (ctx : Ctx) (fail : Term) (k : Term)
               match v? with
               | some v => pure (some (onValue v))
               | none => pure none
-          | .timer _ _ _ => pure none)
+          | .timer _ _ _ => pure none
+          | .submitted _ _ | .deadline _ _ _ => pure none)
       none) >>= fun $foundId =>
       (match $foundId:term with
        | some $vId => $k $vId
@@ -2574,7 +2578,9 @@ private meta def suspendTerm (ctx : Ctx) (eff : Eff) (bnd : Option Name) (ty? : 
   | .selectOp push arm arms =>
     -- Scan the select's cell arms in list order in-step on operands bound once; the first ready cell
     -- continues directly with its mapped value, and no ready cell falls back to the existing
-    -- `Runtime.select` wrapper (pinned bodies keep their route `awaitOp`).
+    -- `Runtime.select` wrapper (pinned bodies keep their route `awaitOp`), which preserves
+    -- first-completion claim, withdrawal, retention, cancellation, timer/deadline retirement and
+    -- owner-lane commit while the ready scan skips `.timer`/`.submitted`/`.deadline` arms.
     let bv := bnd.getD `v
     let k ← annot bv
     let fail ← ioFailTerm ctx
