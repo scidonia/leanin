@@ -260,6 +260,43 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#user",
+      "reason": "V272 wiki identified shared index/glossary/decision/formal-impact inventory omissions for chapter 20",
+      "changes": [
+        {
+          "item": "V272",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "LeanIn/Model/EventLoopSeam.lean",
+            "tests/event-loop-seam-contract.md",
+            "tests/event-loop-seam-contract.sh",
+            "docs/design/20-event-loop-seam.md"
+          ],
+          "to": [
+            "LeanIn/Model/EventLoopSeam.lean",
+            "tests/event-loop-seam-contract.md",
+            "tests/event-loop-seam-contract.sh",
+            "docs/design/20-event-loop-seam.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/introduction.md",
+            "docs/design/00-glossary.md",
+            "docs/decisions.md",
+            "docs/proof-strategy.md",
+            "docs/primitive-theory.md",
+            "docs/interface.md",
+            "tests/formal-impact-contract.md",
+            "tests/formal-impact-contract.sh",
+            "tests/dogfood-census-contract.md",
+            "tests/dogfood-census-contract.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/0.28",
@@ -421,7 +458,19 @@ Initial scope is the next unblocked native-verification/conformance slices: sync
         "LeanIn/Model/EventLoopSeam.lean",
         "tests/event-loop-seam-contract.md",
         "tests/event-loop-seam-contract.sh",
-        "docs/design/20-event-loop-seam.md"
+        "docs/design/20-event-loop-seam.md",
+        "README.md",
+        "AGENTS.md",
+        "docs/introduction.md",
+        "docs/design/00-glossary.md",
+        "docs/decisions.md",
+        "docs/proof-strategy.md",
+        "docs/primitive-theory.md",
+        "docs/interface.md",
+        "tests/formal-impact-contract.md",
+        "tests/formal-impact-contract.sh",
+        "tests/dogfood-census-contract.md",
+        "tests/dogfood-census-contract.sh"
       ],
       "overlap": "advisory",
       "order": 5,
