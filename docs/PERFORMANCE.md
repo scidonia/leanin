@@ -5587,9 +5587,11 @@ blobs at those commits: `LeanIn/Runtime/Basic.lean`
   streams in [`bench/results/echo-p280-paired.txt`](../bench/results/echo-p280-paired.txt);
   formal-impact disposition in
   [`bench/results/p280-formal-impact.md`](../bench/results/p280-formal-impact.md); and
-  the final clean-tree verification receipt planned at
-  [`bench/results/p280-clean-verify.txt`](../bench/results/p280-clean-verify.txt) (to be
-  written by the final clean-tree verification pass on the final reviewed bytes). Raw callgrind
+  the clean-tree verification receipt at
+  [`bench/results/p280-clean-verify.txt`](../bench/results/p280-clean-verify.txt), which
+  exists and records the clean no-git/no-`.lake` snapshot verification on the final
+  reviewed bytes with 48 serial verification/selector steps (all exit 0), separate from
+  this measurement capture. Raw callgrind
   dumps/annotations, perf `.data` files, logs and clean archives stayed in external
   scratch outside the repository:
 
@@ -5796,10 +5798,12 @@ same-session echo sweep was run for P280.
   `LH1`–`LH6`, `SD9`/`SD18`, `PWC3`/`PWC4`, lane-integration `LI1`/`LI2`,
   caller-multicarrier `CMS1`/`CMS2`, executor `SC17`/`SC18`/`SC22`, `TO1`, carrier
   snapshot `CS1`–`CS3`, formal-impact `FI1`/`FI2`/`dispose`, dogfood census `DC1`–`DC5`,
-  echo allocation `EA1` and machine-direct `MD7` — is planned for the final clean-tree
+  echo allocation `EA1` and machine-direct `MD7` — is recorded in the clean-tree
   verification receipt [`bench/results/p280-clean-verify.txt`](../bench/results/p280-clean-verify.txt)
-  and has not been run as part of this measurement record; checks not listed as run
-  above are not claimed here.
+  (48 serial selector/verification steps, all exit 0, on the final reviewed bytes),
+  separate from this measurement capture; the six focused checks listed as run above are
+  the measurement-record checks. Checks not listed as run in the receipt or above are
+  not claimed here.
 
 ### P280.6 Required prior evidence, decision, next-bottleneck note, trigger and limits
 

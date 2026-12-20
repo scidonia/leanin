@@ -10,9 +10,10 @@ the clean head archive of `de2c552`. Every build, measurement and focused check 
 ran serially in its own
 `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- <command>` scope; no
 two build or measurement processes ran concurrently, and no cloud worker was created,
-reused or deleted. The final clean-tree verification receipt is planned at
-`bench/results/p280-clean-verify.txt`, to be produced on the final reviewed bytes by the
-clean-tree verification pass; it is not part of this measurement capture.
+reused or deleted. The clean-tree verification receipt at
+`bench/results/p280-clean-verify.txt` exists and records the clean-snapshot verification
+on the final reviewed bytes (48 serial selector/verification steps, all exit 0); it is a
+separate verification receipt, not part of this measurement capture.
 
 ## Provenance
 
@@ -558,4 +559,6 @@ rows describe only measured base `f6d09da` and head `de2c552` bytes.
   test-only and `LeanIn/Exe/Controls.lean` is documentation-only; neither affects the
   `defuncEcho` binary. The binary hashes above identify the measured executables.
   Focused check results for this record are recorded in `docs/PERFORMANCE.md` P280.5 and
-  the planned final clean-tree verification receipt `bench/results/p280-clean-verify.txt`.
+  the clean-tree verification receipt `bench/results/p280-clean-verify.txt` (48 serial
+  selector/verification steps, all exit 0, on the final reviewed bytes), a separate
+  verification receipt, not part of this measurement capture.

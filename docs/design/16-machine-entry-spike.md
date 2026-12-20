@@ -226,19 +226,19 @@ it and no state machine can supply it for itself:
   inject list/deque, per-worker pinned lanes and the owner-poll sink; admission closes under
   `stopping` in `tryPushInjectRaw`, `popInject` pops with a mirror fast check, and pinned
   admission is guarded by `PinnedCell` under its submission mutex
-  ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):780-835,1352-1379,1510-1580;
+  ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):881-936,1459-1486,1619-1690;
   [`c/pinned_cell.c`](../../c/pinned_cell.c):1-38).
 - **Atomic completion registration and right-carrier wake:** `Join.onReady`/`deliver` and the
   native value cell publish first-wins with release/acquire and hand a waiter item to the
   resolver's or recorded owner's route; `signalLocalReady`, `commitStopItemCore` and
   `PinnedCell` publish readiness and wake the parked owner
   ([`LeanIn/Task/Basic.lean`](../../LeanIn/Task/Basic.lean):1527-1535,1604-1611,1703-1745;
-  [`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):741-763,1224-1305;
+  [`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):842-864,1330-1412;
   [`c/netuv.c`](../../c/netuv.c):636-727).
 - **Carrier park and loop wake:** a carrier parks on the executor condition variable in
   `Executor.park` or drives/polls its native loop and parks in `Driver.carrierShift`; a
   cross-thread wake reaches a loop parked in libuv through `np_uv_ctx_wheel_wake` and the
-  installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1549-1580;
+  installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1658-1690;
   [`LeanIn/Runtime/Driver.lean`](../../LeanIn/Runtime/Driver.lean):63-88;
   [`c/netuv.c`](../../c/netuv.c):6158-6174).
 - **libuv/native I/O, raw registry and ticketed submissions:** the shim records libuv events
@@ -517,14 +517,14 @@ off-lane" at `:144`; MA1–MA11 pin the public behavior in
   `PinnedCell` under its submission mutex, then in one shared-cell section pushes every
   `stopHooks` settlement onto its owner's pinned lane via `PinnedCell.pushAfterClose`, sets
   `stopping` and clears the hook list, publishes the mirror and notifies all parked carriers;
-  outside that section it runs the installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1352-1379).
+  outside that section it runs the installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1459-1486).
   `onStopItem` registers while not stopping, or from an admitted lane after close; other
-  callers get `none` and settle inline ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1154-1189).
+  callers get `none` and settle inline ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1258-1294).
   `commitStopItemCore` retires the registration and appends the item in one transition; a
   pre-close registration already taken by stop is gone, so the late commit is refused and
   exactly one settlement reaches the owner; owner-origin commit uses the lock-free private
   append and no wake, foreign-origin uses the submission mutex, readiness publication,
-  broadcast and installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1224-1305).
+  broadcast and installed carrier wake ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1330-1412).
 - **Close/stop/cancel after claim and late completion:** a typed/abort claim is first-wins;
   after a stop claims settlement, a late completion commit is refused and invokes no caller
   code; MA8/MA10/MA11 pin stop while parked on op-route await, spawn join and spawn-await with
@@ -537,13 +537,13 @@ off-lane" at `:144`; MA1–MA11 pin the public behavior in
   raw/timer/parked work ([`LeanIn/Runtime/Io.lean`](../../LeanIn/Runtime/Io.lean):6464-6542).
 - **Drain/exit:** `Executor.drainAfterStop` drains through `takeFor`/`fireMetered` until
   empty, then destroys the worker's `PinnedCell` at owner exit; the shell finalizer is the
-  fallback at quiescence ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1830-1852;
+  fallback at quiescence ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1941-1963;
   [`c/pinned_cell.c`](../../c/pinned_cell.c):35-38). A caller-driven loop that does not reach
-  owner exit is reclaimed by the finalizer (`Executor.lean`:1826-1829).
+  owner exit is reclaimed by the finalizer (`Executor.lean`:1937-1940).
 - **Carrier park is a different operation from machine suspension.** `Executor.park` records
   the parked thread on the executor condition variable after checking pool, pinned-ready and
   local-ready words, shared list and stopping under that cell; `Driver.carrierShift` calls
-  `takeFor`/`fireMetered`, drives the loop once, then parks ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1549-1580;
+  `takeFor`/`fireMetered`, drives the loop once, then parks ([`LeanIn/Sched/Executor.lean`](../../LeanIn/Sched/Executor.lean):1658-1690;
   [`LeanIn/Runtime/Driver.lean`](../../LeanIn/Runtime/Driver.lean):63-88). A carrier parked in
   its native loop poll is woken by `np_uv_ctx_wheel_wake`, which shares the loop lifecycle
   lock and sends `uv_async_send` only when live ([`c/netuv.c`](../../c/netuv.c):6158-6174).

@@ -1,0 +1,236 @@
+# P280 clean-tree verification receipt — final reviewed source at 1cc2555
+# base commit: f6d09dae536d347972850f9231f586212bb702a4 (f6d09da)
+# measured head commit: de2c552881bf11df27de983cfa6626356fb74a2c (de2c552)
+# final reviewed commit: 1cc25553a00a0b60b394f98fb6d532ec9bac47cc (1cc2555)
+# clean snapshot: /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/clean-1cc2555
+#   created by `git -C /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/worktrees/P280 archive
+#   1cc25553a00a0b60b394f98fb6d532ec9bac47cc | tar -x -C <snapshot>`;
+#   confirmed no .git and no .lake before build.
+# date: 2026-12-20 UTC. Clean build closed 02:08:34Z; verification steps ran
+#   02:08:46Z-02:18:27Z.
+# host shape: shared host guanyin; kernel 6.18.68; NixOS 27.05 (Axolotl);
+#   AMD Ryzen 9 7950X3D 16-Core Processor; 32 online logical CPUs;
+#   124.9 GiB RAM; loopback 127.0.0.1; no CPU pinning; no cloud worker created,
+#   reused or deleted.
+# tools: Lean 4.35.0 (leanprover/lean4:v4.35.0), valgrind 3.27.1,
+#   callgrind_annotate 3.27.1, nix 2.35.6, rustc 1.103.0-nightly, perf 7.3.9.
+# execution rule: every build and verification step below ran serially, each in its
+#   own `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- <cmd>`
+#   scope. No cloud worker was used. No unrelated full-suite target was run.
+#
+# clean build command:
+#   cd <snapshot> && nix develop -c lake build defuncEcho perfBench controls
+# build result: exit 0, Build completed successfully (152 jobs)
+#   build log: /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/clean-1cc2555-build.log
+#
+# final source/binary hashes in the clean snapshot and worktree:
+#   LeanIn/Runtime/Basic.lean                     3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#   LeanIn/Runtime/Io.lean                        805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#   LeanIn/Sched/Executor.lean                    5e1ffca5b03088e672adf0a8bafa56ff8b94622e849858a999acd2d28fde253f
+#   LeanIn/Test/Control.lean                      90a34a468dcc96986b0f956c53817c1768a165347694856e29d9f824b416dcb8
+#   LeanIn/Exe/Controls.lean                      b7a3c3c7c5140deb26353fa19fa4255c315630bdc3a9049155f8cca22ba69825
+#   tests/lock-executor-hotpath-contract.md       7499ef03acdfc36d514c5399cb67c30a57382708877005d16f4a93c0bee9c29c
+#   tests/lock-executor-hotpath-contract.sh       266f56c6d8f09edaa0ce3aee302672efe3648592fa4881cb3920b4263d1d5241
+#   tests/dogfood-census-contract.md              95d194914841009c9090f7cc41f87f4cd9116711ec806b209b287657059b2abe
+#   tests/dogfood-census-contract.sh              644ceb0193a101f44f7d829cd0534d3c1feef214690ae423de4afb77fe51fda0
+#   docs/PERFORMANCE.md                           330efe5d36a1f0d119aa07a2dff9880faa9d16455a533d9026db56588582f119
+#   defuncEcho binary                             3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898
+#   controls binary                               40bed426e3df6c7ee425c927c127e2b3407540ebede862716cca97fbe0ff87c2
+#
+# verification steps (each exit 0; each ran in its own systemd-run scope):
+# 01 tests/lock-executor-hotpath-contract.sh PARSER
+#    PARSER ok: accepted 6 canonical records and the PWC4 record shape; rejected 58 near-misses
+# 02 tests/lock-executor-hotpath-contract.sh LH1
+#    LH1: Then holds (ownerCycles=32 completed=96; heldAfter=0 parkedAfter=0 stopping=no)
+# 03 tests/lock-executor-hotpath-contract.sh LH2
+#    LH2: Then holds (local/shared parked wake values 41/42; heldAfter=0 parkedAfter=0)
+# 04 tests/lock-executor-hotpath-contract.sh LH3
+#    LH3: Then holds (close woke receiver; pre accepted/post refused; heldAfter=0 stopping=yes)
+# 05 tests/lock-executor-hotpath-contract.sh LH4
+#    LH4: Then holds (nested/foreign drive released; errors=none)
+# 06 tests/lock-executor-hotpath-contract.sh LH5
+#    LH5: focused-alternative check holds (off-lane/on-lane values 71/72; stopped refused; residue 0)
+# 07 tests/lock-executor-hotpath-contract.sh LH6
+#    LH6: Then holds (4 workers, 8 shared rounds, sentinels 101-105, owner lane, stop hook, channel close, residue 0)
+# 08 tests/lock-executor-hotpath-contract.sh EVIDENCE
+#    EVIDENCE: Then holds — evidence pin checked lock-hotpath raw/sidecar/harness and docs/PERFORMANCE.md
+# 09 tests/lock-executor-hotpath-contract.sh INJECT-EVIDENCE
+#    INJECT-EVIDENCE: Then holds — P280 record, raw callgrind/perf/CPU/paired records, campaign sidecar,
+#    formal-impact rows and required citations verified
+# 10 tests/lock-executor-hotpath-contract.sh SCOPE
+#    SCOPE: Then holds — protected file hashes, c/netuv.c uv_async_send count 23 and removed-driver-hook
+#    absence verified (no .git metadata: changed-path allowlist check skipped)
+# 11 tests/lock-executor-hotpath-contract.sh all
+#    PARSER ok; LH1-LH6 all hold
+# 12 tests/stop-drain-contract.sh SD9
+#    exit 0 (SD9 stop-drain scenario holds)
+# 13 tests/stop-drain-contract.sh SD18
+#    SD18 Then holds — wrongOwnerCommit=refused|ownerCommit=accepted|repeatCommit=refused|postStopRegister=none
+# 14 tests/stop-drain-contract.sh SD42
+#    SD42 Then holds — ownerMatch=some:true|ownerAdmission=accepted|ownerWakeDelta=0|foreignWakeDelta=1
+# 15 tests/public-wake-contract.sh PWC3
+#    PWC3: Then holds — owner/foreign/cancel/stop admission and wake deltas bound
+# 16 tests/public-wake-contract.sh PWC4
+#    PWC4: Then holds — shared/local/pinned park returns and broadcast delta bound
+# 17 tests/scope-cancel.sh
+#    scope-cancel: ok
+# 18 tests/multi-carrier.sh
+#    multi-carrier: ok
+# 19 tests/queue-scaling.sh
+#    queue-scaling: ok
+# 20 tests/caller-loop-serve-contract.sh CL1
+#    CL1|ok (owner/handler/client operation on loop owner)
+# 21 tests/caller-loop-serve-contract.sh CL2
+#    CL2|ok (parked seen; downstream job result bound)
+# 22 tests/lane-integration-contract.sh LI1
+#    lane-integration-contract|LI1|ok|routeKind=pinned|done=1
+# 23 tests/lane-integration-contract.sh LI2
+#    lane-integration-contract|LI2|scheduler ok|native ok|done=1
+# 24 tests/lane-integration-contract.sh LI3
+#    lane-integration-contract|LI3|ok|spscDeliver1=ownerAccepted|done=1
+# 25 tests/lane-integration-contract.sh LI4
+#    lane-integration-contract|LI4|ok|cases=5|done=1
+# 26 tests/lane-integration-contract.sh LI5
+#    lane-integration-contract|LI5|ok|cases=9|done=1
+# 27 tests/caller-multicarrier-serve-contract.sh CMS1
+#    CMS1|ok (loop owner/body/ready send/recv/response on one owner)
+# 28 tests/caller-multicarrier-serve-contract.sh CMS2
+#    CMS2|ok (loop owner/body/ready send/recv/response on one owner)
+# 29 tests/executor-contract.sh SC17
+#    SC17 ok (3 invocations; control rejected on-thread work and duplicate token)
+# 30 tests/executor-contract.sh SC18
+#    SC18 ok (4 distinct carriers; stolen victim=1; inFlightAfter=0 remaining=0)
+# 31 tests/executor-contract.sh SC22
+#    SC22 ok (route and crossing; heldAfterStop=0)
+# 32 tests/per-carrier-loop-contract.sh SC28
+#    SC28 Then holds (two carriers own distinct native loop handles; polls positive; signal ok:15)
+# 33 tests/per-carrier-loop-contract.sh SC29
+#    exit 0 (per-carrier loop scenario holds)
+# 34 tests/per-carrier-loop-contract.sh SC31
+#    exit 0 (per-carrier loop scenario holds)
+# 35 tests/teardown-order-contract.sh TO1
+#    TO1 wrong-order preflight refused with stable message; stoppingAfter=0; cleanup=ok
+# 36 tests/carrier-snapshot-contract.sh CS1
+#    carrier-snapshot-contract|CS1|ok
+# 37 tests/carrier-snapshot-contract.sh CS2
+#    carrier-snapshot-contract|CS2|ok
+# 38 tests/carrier-snapshot-contract.sh CS3
+#    carrier-snapshot-contract|CS3|ok
+# 39 tests/formal-impact-contract.sh FI1
+#    map closure surfaces=6 obligations=8 modelDeclarations=2975 contractRefs=27;
+#    primitive registry cPrimitives=241 leanPrimitives=233 registryRows=241 exactEquality=1
+# 40 tests/formal-impact-contract.sh FI2
+#    fi2|role=summary|controls=27|status=accepted|done=1
+# 41 tests/formal-impact-contract.sh dispose --changed <22 changed paths including this receipt>
+#    --disposition bench/results/p280-formal-impact.md
+#    dispose|role=summary|changed=22|mappedPairs=3|unrelated=21|status=accepted|done=1
+# 42 tests/dogfood-census-contract.sh DC1
+#    dc1 ok: M1=209 M2=199 M3a=675 M3b=429; ported-file arms and affirmative needles hold
+# 43 tests/dogfood-census-contract.sh DC2
+#    dc2 ok: LeanIn/**/*.lean absence 0/0; contract-script absence 0; retirement reason recorded; controls hold
+# 44 tests/dogfood-census-contract.sh DC3
+#    dc3 ok: TcpClient machine declarations 7/7, plain-def absence 7/7, marker arm 7/5/8/4
+# 45 tests/dogfood-census-contract.sh DC4
+#    dc4 ok: StreamContract machine declarations 3/3, plain-def absence 3/3, marker arm 3/3/13/1
+# 46 tests/dogfood-census-contract.sh DC5
+#    dc5 ok: migrated-surface arms 7/5/8/4 and 3/3/13/1, subset 10/8/21/5
+# 47 tests/echo-allocation-contract.sh EA1
+#    EA1 ok: numberedSections=20/20 heading=A255 metadata=12/12 subsections=6/6 asyncRows=12/12
+#    asyncSymbolTables=3/3 awaitMetrics=6/6 awaitSymbols=10/10 perAwait=12/12 pairedCycles=6/6
+#    pairedLoads=6/6 residualRows=12/12 commands=17/17 rawFiles=31/31
+# 48 tests/machine-direct-connection-contract.sh MD7
+#    MD7 Then holds — docs/interface io rows and direct/VM contracts, async-guide/spec/07 surfaces,
+#    cancellation scoped wording, PERFORMANCE sections 1-20 structure, sections 17-20 pinned by text identity
+#
+# not applicable or not run at this boundary:
+#   NETUV_RAW_CHECK: c/netuv.c and LeanIn/Runtime/Io.lean are byte-identical to base, so the
+#     raw-registry check is not applicable.
+#   Known base-identical failures not in this receipt and not rerun: LI8, PA-api, CL3 arm B,
+#     SD27, SD11/SD18T/SD18TN/SD24, and the intermittent executor-contract SC29 case.
+#   No unrelated full-suite target was run.
+#
+# full raw command/output log outside the repository:
+#   /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/clean-verify-raw.log
+#   per-command outputs: /home/maren/.omp/wt/dag-0.27.1-5e824a3-run/scratch/P280/clean-verify-out/
+#
+# This receipt file was added after the clean snapshot was taken; it is a measurement
+# and verification record only, and no runtime, test-control or contract byte changed
+# after the snapshot.
+#
+# ==============================================================================
+# Doc-only addendum (2026-12-20) — receipt-status wording correction
+# ==============================================================================
+# This addendum is doc-only work on top of the reviewed clean snapshot commit
+# 1cc25553a00a0b60b394f98fb6d532ec9bac47cc (1cc2555). It records the current wording
+# correction that names this existing clean-tree verification receipt in the P280
+# record, campaign sidecar, contract prose and formal-impact prose. The four changed
+# document/contract paths supersede their 1cc2555 blobs as listed below and are NOT
+# claimed to match those 1cc2555 blobs; all runtime, test-control, contract-script and
+# measurement bytes remain unchanged from 1cc2555. No re-measurement or full clean
+# rebuild was required.
+#
+# superseding doc/contract hashes after the wording correction:
+#   docs/PERFORMANCE.md                         a283e0fb6b1b4f29097c81e8d432217acfb1800b26b0536f6b1192a6eac68e14
+#   bench/results/campaign-p280-f6d09da.md      e2d2d5e79f00efc4cb77e277efdede4e28c784bd07ebbf2e58d7fa8408a84b0d
+#   tests/lock-executor-hotpath-contract.md     3678f782ec6b26bd40bb66597597a136c5dc278d44bbd3c2b07768a18b388d73
+#   bench/results/p280-formal-impact.md         53a56c5c3ebebcb7593d2e4468b4a5fdaed5501b8ce5977d6a55115d2cda134b
+#
+# unchanged 1cc2555 hashes (verified):
+#   tests/lock-executor-hotpath-contract.sh      266f56c6d8f09edaa0ce3aee302672efe3648592fa4881cb3920b4263d1d5241
+#   LeanIn/Sched/Executor.lean                   5e1ffca5b03088e672adf0a8bafa56ff8b94622e849858a999acd2d28fde253f
+#   LeanIn/Test/Control.lean                     90a34a468dcc96986b0f956c53817c1768a165347694856e29d9f824b416dcb8
+#   LeanIn/Exe/Controls.lean                     b7a3c3c7c5140deb26353fa19fa4255c315630bdc3a9049155f8cca22ba69825
+#   tests/dogfood-census-contract.md             95d194914841009c9090f7cc41f87f4cd9116711ec806b209b287657059b2abe
+#   tests/dogfood-census-contract.sh             644ceb0193a101f44f7d829cd0534d3c1feef214690ae423de4afb77fe51fda0
+#   LeanIn/Runtime/Basic.lean                    3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede
+#   LeanIn/Runtime/Io.lean                       805baafa93fb66cf8334aca69ffb90f4f61219bd27dc406725d0d1f8aeaf6c1e
+#   defuncEcho binary                            3edfce3b73989caf0d1c3f5187a1039370d35aa29a4ca356be5b6c5bd7735898
+#   controls binary                              40bed426e3df6c7ee425c927c127e2b3407540ebede862716cca97fbe0ff87c2
+#   and all other P280 raw/profile/CPU/paired/campaign measurement records unchanged.
+#
+# serial systemd-run re-run exits after the wording correction (all exit 0):
+#   coder: EA1, MD7, EVIDENCE
+#   contract runner: PARSER (6 canonical + PWC4, 58 near-misses rejected),
+#     INJECT-EVIDENCE, EVIDENCE, SCOPE (allowlist verified), all (LH1-LH6 hold)
+#   formal-impact: FI1, FI2, dispose --changed <22 paths including this receipt>
+#     --disposition bench/results/p280-formal-impact.md
+#     (dispose|role=summary|changed=22|mappedPairs=3|unrelated=21|status=accepted|done=1)
+#   No selector or assertion failed; E280/INJECT-EVIDENCE remains green with the receipt
+#   excluded from its required inputs, and the receipt remains separate from the
+#   measurement capture. The terminal commit id is recorded in the item report.
+#
+# ==============================================================================
+# Wiki-stage documentation addendum (2026-12-20)
+# ==============================================================================
+# This addendum is documentation-only work on top of the reviewed clean snapshot
+# commit 1cc25553a00a0b60b394f98fb6d532ec9bac47cc (1cc2555) and the doc-only wording
+# addendum above. The reader-facing documentation audit updated 11 tracked docs to
+# describe the private InjectCell (one Std.BaseMutex plus hot/cold IO.Refs) and to
+# refresh Executor.lean line anchors moved by the hot/cold split. No runtime,
+# test-control, contract-script or measurement byte changed; no re-measurement or
+# clean rebuild was required, and the original 48-step receipt above remains intact.
+#
+# wiki-stage doc hashes (superseding prior blobs; not claimed to match 1cc2555):
+#   docs/primitive-theory.md                    4e6dae3a606d25cc077235a65812b4e64605b36886b972f48f79c07a402f7207
+#   docs/decisions.md                           a8efbbf9e6bb19d21dd8c79e8d83d7c24403400b5ad529b632018f7dc76efed5
+#   docs/design/00-glossary.md                  2873d951f760fe26218fe2d9063a3e47a7bcc13dac9ac8e11b016ee3cfb29d41
+#   docs/design/02-sharing.md                   b4d3f105e11b6fa1d3e5dd3b212630e6a2fdc00faea2d9922b1c3ebff6cde26e
+#   docs/design/04-pinning.md                   be2e2fc75de63f0bcad3a87a18f0d73650695e95a3622ea8ba130632112a0b5b
+#   docs/design/06-io-and-timers.md             65ebe16b1b1adf26011692471cf82f2b8480e3fb6d84a212019442d277f3dc06
+#   docs/design/12-machine-spec.md              97a557a9503a56c8eb7c680d4f0037260b1e0dd75fa442d0a9b1bf2abcaa28be
+#   docs/design/16-machine-entry-spike.md       e2e5f1f64ae8f2f231ed340e669185485ada762c9e56be7d29a836a7085b3493
+#   docs/interface.md                           152c37bbadb7105948b04fa02361d26a902312568f007fc1fc5f72dce31a4a3e
+#   docs/introduction.md                        46586ef30eea116e7a5e6a576080d748cfd286ccc36488f59264ab2d92b902fc
+#   docs/proof-strategy.md                      98c4ca1de019bcddad0369e579b4db86d1606a33bdd1098be2ff794cbc23edcb
+#
+# wiki-stage doc-pin re-runs (serial systemd-run, all exit 0):
+#   lock-executor-hotpath: SCOPE, EVIDENCE, INJECT-EVIDENCE, PARSER, all (LH1-LH6 hold)
+#   echo-allocation EA1, machine-direct MD7, formal-impact FI1, FI2,
+#   and dispose --changed <33 paths vs base, including all 11 wiki docs and this
+#   receipt> --disposition bench/results/p280-formal-impact.md
+#   (dispose|role=summary|changed=33|mappedPairs=3|unrelated=32|status=accepted|done=1)
+#   Unchanged runtime/control/script/measurement hashes remain those listed in the
+#   addendum above.
+#   Reported coverage gaps left unchanged outside the allowlist: docs/tokio-workplan.md
+#   (old helper name text), docs/design/01-mental-model.md and the pre-L1 historical
+#   docs/notes/LeanIn_Executor_Composition_Bridge.md carry unshifted/old anchors.

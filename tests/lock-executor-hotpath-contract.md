@@ -635,9 +635,9 @@ running the pure file-text `INJECT-EVIDENCE` selector (no build, controls execut
 `docs/PERFORMANCE.md`, `bench/results/callgrind-p280-f6d09da.txt`,
 `bench/results/profile-p280-{base,head}-async-w{1,2,4,8}.txt`, `bench/results/cpu-p280-f6d09da.txt`,
 `bench/results/echo-p280-paired.txt`, `bench/results/campaign-p280-f6d09da.md` and
-`bench/results/p280-formal-impact.md`; no build or controls executable is run, and the planned
-`bench/results/p280-clean-verify.txt` receipt belongs to the separate clean-tree verification pass and is not
-required by this pin.
+`bench/results/p280-formal-impact.md`; no build or controls executable is run, and the existing
+`bench/results/p280-clean-verify.txt` clean-tree verification receipt (produced on the final reviewed bytes)
+is a separate verification record from this measurement capture and is not required by this pin.
 
 **Given.** `docs/PERFORMANCE.md` carries numbered sections `§1`–`§20`, the intact `## E276:` and `## A255:`
 headings, and one `## P280:` section between E276 and A255; the committed P280 raw, profile, CPU, paired,
@@ -757,8 +757,8 @@ external system, runs no build or controls executable, and uses only pure file-t
 
 **Limit.** `INJECT-EVIDENCE` pins the committed P280 record, raw/profile/CPU/paired/sidecar/formal-impact files
 and their internal relations; it does not re-run callgrind, perf, the CPU probe or the paired echo sweep (they
-need a full toolchain and measurement host), and it does not require the planned `bench/results/p280-clean-verify.txt`
-receipt produced by the separate clean-tree verification pass.
+need a full toolchain and measurement host), and it does not require the existing `bench/results/p280-clean-verify.txt`
+clean-tree verification receipt (produced on the final reviewed bytes), which is separate from this measurement capture.
 
 **Why.** The P280 record must remain visibly positioned before A255, consistent with its committed raw evidence
 and formal-impact disposition, citing prior evidence with the correct scope and limits, and free of unsupported

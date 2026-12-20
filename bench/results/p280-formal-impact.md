@@ -43,8 +43,9 @@ in `tests/executor-contract.sh`, `TO1` in `tests/teardown-order-contract.sh`,
 `tests/formal-impact-contract.sh`, `DC1`–`DC5` in
 `tests/dogfood-census-contract.sh`, `EA1` in `tests/echo-allocation-contract.sh` and
 `MD7` in `tests/machine-direct-connection-contract.sh`. The final clean-tree
-verification receipt `bench/results/p280-clean-verify.txt` is planned to record the
-complete re-run on the final reviewed bytes.
+verification receipt `bench/results/p280-clean-verify.txt` records the clean-tree
+verification on the final reviewed bytes (48 serial selector/verification steps, all
+exit 0), separate from the measurement capture.
 
 The remaining changed paths are unmapped test, contract, documentation and
 measurement surfaces and carry no disposition row: `LeanIn/Test/Control.lean`
