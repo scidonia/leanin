@@ -29,12 +29,44 @@ The four totals over the scope are:
 
 | marker | pinned total |
 | --- | --- |
-| M1 | 209 |
-| M2 | 199 |
-| M3a | 675 |
+| M1 | 211 |
+| M2 | 201 |
+| M3a | 711 |
 | M3b | 426 |
 
-Sum of the four marker-line counts: 1509.
+Sum of the four marker-line counts: 1549.
+
+### Re-pin (2026-12-20) — CF13 released-loop failed-finish scenario census
+
+The CF13 released-loop failed-finish scenario added to the connected-stream directional-finish contract moves
+the M3a total on 2026-12-20, measured with the unchanged detector over `LeanIn/Exe/*.lean LeanIn/Test/*.lean
+tests/*.lean tests/*.sh` under `LC_ALL=C` (196 scope files; the contract pages and documentation are outside
+the detector scope and add no marker lines). Measured final totals: `196 211 201 711 426`. Old → new pinned
+values: M1 `211 → 211`, M2 `201 → 201`, M3a `710 → 711`, M3b `426 → 426`, sum `1548 → 1549` (totals
+`211/201/710/426` -> `211/201/711/426`, sum `1548` -> `1549`); the old values remain recorded in the
+re-pin history below as withdrawn rather than erased. The provenance is the two scope files:
+`tests/connected-stream-finish-contract.lean` contributes `2/2/36/0` (moved from `2/2/35/0`), adding M3a +1
+from the CF13 released-loop failed-finish scenario's typed `Task.EAsync` declaration at `:1324`, and
+`tests/connected-stream-finish-contract.sh` remains `0/0/0/0`. The scope file count is unchanged at 196 and
+the sum delta is +1 (`1548` -> `1549`). The detector, affirmative needles, ported files and migrated-surface
+arms are unchanged and still hold. Measured on 2026-12-20; `DC1` exits 0 with
+`M1=211 M2=201 M3a=711 M3b=426`.
+
+### Re-pin (2026-12-20) — connected-stream directional-finish contract fixture census
+
+The connected-stream directional-finish contract adds two new scope files on 2026-12-20,
+`tests/connected-stream-finish-contract.lean` and `tests/connected-stream-finish-contract.sh`, measured
+with the unchanged detector over `LeanIn/Exe/*.lean LeanIn/Test/*.lean tests/*.lean tests/*.sh` under
+`LC_ALL=C` (196 scope files; the contract pages and documentation are outside the detector scope and
+add no marker lines). Measured final totals: `196 211 201 710 426`. Old → new pinned values: M1
+`209 → 211`, M2 `199 → 201`, M3a `675 → 710`, M3b `426 → 426`, sum `1509 → 1548` (totals
+`209/199/675/426` -> `211/201/710/426`, sum `1509` -> `1548`); the old values remain recorded in the
+re-pin history below as withdrawn rather than erased. The provenance is the two new scope files:
+`tests/connected-stream-finish-contract.lean` contributes `2/2/35/0` (the `⟨fun` continuations, `.step `
+calls and `Task.EAsync` annotations of the standalone linked caller) and
+`tests/connected-stream-finish-contract.sh` contributes `0/0/0/0`. The sum delta is +39
+(`1509` -> `1548`). The detector, affirmative needles, ported files and migrated-surface arms are
+unchanged and still hold. Measured on 2026-12-20; `DC1` exits 0 with `M1=211 M2=201 M3a=710 M3b=426`.
 
 ### Re-pin (2026-12-19) — E276 shared-push wake elision merged collector census
 
@@ -1049,7 +1081,7 @@ remaining tree-wide counted lines keep the reason statements above, unchanged.
 
 **When.** The fixture runs the detector once over the scope, sums the four per-marker line counts, evaluates the four affirmative needles with the same detector, and then reads the totals and the ported-file arms.
 
-**Then.** The four totals equal their pinned values (`M1 = 209`, `M2 = 199`, `M3a = 675`, `M3b = 426`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
+**Then.** The four totals equal their pinned values (`M1 = 211`, `M2 = 201`, `M3a = 711`, `M3b = 426`); `LeanIn/Exe/AsyncFailure.lean` and `LeanIn/Exe/AsyncRelay.lean` are zero for all four markers; `LeanIn/Exe/HandlerService.lean` has `M1 = 0`, `M2 = 0`, `M3a = 7`, `M3b = 1`; and all four affirmative needles report their stated hits. On any divergence the fixture exits 1 with its own message naming the marker class (or needle) and the count it found against the count it expected - it never just prints a count. It exits 0 only when every total, arm and needle matches.
 
 **Why.** The census claims a complete end state for the internal CPS programs that fit the compiled machine form. A pinned count makes that claim durable: an unrecorded port, a reverted program, or an edit touching a counted line diverges from the contract and names itself in the failure instead of silently changing the residue.
 
@@ -1130,9 +1162,9 @@ The fixture exits 0 only when assertions 1–4 all hold. Assertion failures are 
 
 **Reachability — Classification: `red`.**
 
-**Base observation.** At base `236d214f32ff0eb432106a4fd5a706d10918a521`: `LeanIn/Runtime/Net.lean:1119` defines `def race2` inside `namespace Pinned` (docstring and private `onOwnerLane` at `:1071–1148`); `LeanIn/Exe/TcpClient.lean` calls `Runtime.Pinned.race2` at `:1110`, `:1196`, `:1281`, advertises the `pinnedrace2` mode in the header at `:42–43`, defines race2 helpers at `:471–577`, defines `runPinnedRace2` at `:1064–1370`, and dispatches `pinnedrace2` in `main`; `tests/tcp-client-contract.md` has the `PRS2` section at `:471–561` and no `## Retired: PRS2` heading; `tests/tcp-client-contract.sh` carries `PRS2` usage at `:27`, the PRS2 detector/self-test/function at `:1597–1813`, and dispatch at `:2074`. The same-run positive controls already hold at base (`Pinned.spawn` is present in `LeanIn/Runtime/Net.lean`; `PRS1` is present in `tests/tcp-client-contract.sh`), as do the synthetic detector controls.
+**Base observation.** At base `236d214f32ff0eb432106a4fd5a706d10918a521`: `LeanIn/Runtime/Net.lean:1120` defines `def race2` inside `namespace Pinned` (docstring and private `onOwnerLane` at `:1071–1148`); `LeanIn/Exe/TcpClient.lean` calls `Runtime.Pinned.race2` at `:1110`, `:1196`, `:1281`, advertises the `pinnedrace2` mode in the header at `:42–43`, defines race2 helpers at `:471–577`, defines `runPinnedRace2` at `:1064–1370`, and dispatches `pinnedrace2` in `main`; `tests/tcp-client-contract.md` has the `PRS2` section at `:471–561` and no `## Retired: PRS2` heading; `tests/tcp-client-contract.sh` carries `PRS2` usage at `:27`, the PRS2 detector/self-test/function at `:1597–1813`, and dispatch at `:2074`. The same-run positive controls already hold at base (`Pinned.spawn` is present in `LeanIn/Runtime/Net.lean`; `PRS1` is present in `tests/tcp-client-contract.sh`), as do the synthetic detector controls.
 
-**Expected own-Then failure.** Running DC2 against an isolated copy of base `236d214f32ff0eb432106a4fd5a706d10918a521` with only these contract bytes added exits **1** from assertions 1–4, naming the positive absence hits (for example `race2` at `LeanIn/Runtime/Net.lean:1119` and the `LeanIn/Exe/TcpClient.lean` call sites/mode/runner lines, the `PRS2`/`prs2` hits in `tests/tcp-client-contract.sh`, and the missing retirement-reason content in `tests/tcp-client-contract.md`). Exit 2, a skip, a missing fixture or any failure before these assertions is not a valid red.
+**Expected own-Then failure.** Running DC2 against an isolated copy of base `236d214f32ff0eb432106a4fd5a706d10918a521` with only these contract bytes added exits **1** from assertions 1–4, naming the positive absence hits (for example `race2` at `LeanIn/Runtime/Net.lean:1120` and the `LeanIn/Exe/TcpClient.lean` call sites/mode/runner lines, the `PRS2`/`prs2` hits in `tests/tcp-client-contract.sh`, and the missing retirement-reason content in `tests/tcp-client-contract.md`). Exit 2, a skip, a missing fixture or any failure before these assertions is not a valid red.
 
 **Limits.**
 

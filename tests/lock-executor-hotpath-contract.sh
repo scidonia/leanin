@@ -53,7 +53,7 @@ readonly evidence_raw="bench/results/lock-hotpath-14a0ea4.txt"
 readonly evidence_sidecar="bench/results/campaign-lock-hotpath-14a0ea4.md"
 readonly evidence_harness="bench/results/lock-hotpath-harness-14a0ea4.sh"
 readonly evidence_docs="docs/PERFORMANCE.md"
-readonly evidence_docs_prefix_sha256="ee5d72c559d0c335544de58b9df69bae8ebd0ce5ef1656f9c23f79615106ebdd"
+readonly evidence_docs_prefix_sha256="b1ed540400d5c1df744c27cf87eb0e3dda9dd77142f56688f7c72ce0b19be7d6"
 readonly scope_base_full="c4373a601aeeeda8db413209c01520cfdc202e79"
 readonly scope_netuv="c/netuv.c"
 readonly scope_io="LeanIn/Runtime/Io.lean"
@@ -980,7 +980,7 @@ run_scope_pin() {
   scope_expect_lineset "$scope_netuv" "direct" 236 \
     "4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f" "D254 direct token"
   scope_expect_lineset "$scope_io" "direct" 212 \
-    "9635e425ae4e45172841f16a3be07e71456ddb01c2e68d85119cfff9781e0019" "D254 direct token"
+    "3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada" "D254 direct token"
   scope_expect_lineset "$scope_io" "setDelivery" 15 \
     "bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed" "D254 setDelivery token"
   scope_expect_lineset "$scope_netuv" "direct_entry_t" 12 \
@@ -1089,8 +1089,8 @@ NETUVDIRECT
   done <<'IODIRECTCALLERS'
 npCtxDirectPoll|0cb57f1e6da7da3d054ab938423d8cebcd4e014f5799fe0d7bb4a6968aa568da
 rawRegistrySelfTest|0b287ba7d5f23bd7ce6509d4c8ccf2e2ba6566f6b78e6514d778f15f597c2de4
-readDone|c35a6ad99f4ca3a07d1ee4986cdd20d77a555c665a7dc5a1027d6ea3ef15456a
-opDone|f830fbc74bf20799bd1014d4739af1e84243991906ea702562479aa157725e68
+readDone|6fe9b0f80860bfa3a331ce7d13569f98e7855bf41289415fd4dc845de327d49e
+opDone|ea25f33ba26c1c9a20f81d1a3e141058f685a03de1b2ed27f2e28bf5c59c7c3d
 CarrierLoop.driveOnce|d5865763a550b00337db3b8abf770139f0e1e8d106a9bd23ddf292d06f1a0889
 connectPipePinnedAttempt|3b7195beaefb264f96c3a0a185e4f1a4ccd0ad6f509381edaf5f6b41a711fb82
 connectPinnedAttempt|0c68acbb99888f094eb268bbd43081634989e7a0dad58be5674b75c72aa98978
@@ -1098,7 +1098,7 @@ recvRaw|276da1f7949cd7d447b5da16262f6f03dffaa525cf9240370636af7f6fb00960
 recvStallRaw|1175cb798bbc66a0f19c319438765354357f59bd1dda5fbf66b56cf37c8d9695
 sendRaw|374b454ac76544528f25349ab5073dc9c448f818dcc7e3d7d320b29327260586
 sendAllRaw|7546cd2e06892ed9093cce2acded12788544d3beeb13dc9a7eb07e6b99042629
-processSpawnPinned|190c6a002fce4297eb6df800b7f220dce5d3702cdaf1ac24dcaaadef8c2b954c
+processSpawnPinned|58771f5f4b79d9e997cef96132b52790826e749356f263d666ed692544804a1a
 IODIRECTCALLERS
   git_checked="no"
   if [ -e "$repo_root/.git" ]; then
@@ -1236,6 +1236,18 @@ IODIRECTCALLERS
     scope_allow[tests/native-registration-driver.c]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.md]=1
     scope_allow[tests/pinned-caller-owned-serve-contract.sh]=1
+    # #284 directional finish paths and accompanying pin updates.
+    scope_allow[LeanIn/Net/BufReader.lean]=1
+    scope_allow[LeanIn/Net/BufWriter.lean]=1
+    scope_allow[LeanIn/Net/Pipe.lean]=1
+    scope_allow[LeanIn/Net/SelfStdio.lean]=1
+    scope_allow[LeanIn/Net/Tcp.lean]=1
+    scope_allow[LeanIn/Net/Transport.lean]=1
+    scope_allow[docs/transport.md]=1
+    scope_allow[tests/connected-stream-finish-contract.lean]=1
+    scope_allow[tests/connected-stream-finish-contract.md]=1
+    scope_allow[tests/connected-stream-finish-contract.sh]=1
+    scope_allow[tests/stream-contract.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

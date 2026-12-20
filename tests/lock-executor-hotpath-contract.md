@@ -542,7 +542,7 @@ working tree/index and untracked nonignored files.
   - `c/netuv.c` `uv_async_send`: 23 lines, `1c410eb6c0a10622c96f2975340b2957aeb671efa5e8aebd129a056bbd0b42b8`;
     `LeanIn/Runtime/Io.lean` `uv_async_send`: 0 lines.
   - `c/netuv.c` `direct`: 236 lines, `4fff32526942face3d642c4d142517c3040641840876b8c8bd2cc09a27d36b2f`;
-    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `9635e425ae4e45172841f16a3be07e71456ddb01c2e68d85119cfff9781e0019`
+    `LeanIn/Runtime/Io.lean` `direct`: 212 lines, `3f584e0f2c5c8af2bb125c1450995310b20d23afcf9f705406a93d57f3085ada`
     (includes the merged D254 doc-comment lines; direct function bodies stay byte-identical).
   - `LeanIn/Runtime/Io.lean` `setDelivery`: 15 lines,
     `bebf742704045d98b3a024b24e24b1f28a3521c56b374819f6185e042dae4bed`; `c/netuv.c` `setDelivery`: 0 lines.
@@ -587,8 +587,12 @@ working tree/index and untracked nonignored files.
     (`directReadAttempt`/`directWriteAttempt` dispatch arms including `.taken`/`.fallback`). All added blocks are
     byte-identical at base and final except `recvStallRaw`, whose base differs only in the L256 stall-mirror
     lines (`defaultLoopMirrors`/`defaultStallInsert`/`defaultStallErase`) while its direct dispatch lines are
-    unchanged, and `CarrierLoop.driveOnce`, whose base differs only in the E276 `drainAcceptRegs` result return
-    while its direct call and poll-result handoff lines are unchanged; each pinned hash is the final full block.
+    unchanged, `CarrierLoop.driveOnce`, whose base differs only in the E276 `drainAcceptRegs` result return
+    while its direct call and poll-result handoff lines are unchanged, and `processSpawnPinned`, whose base
+    differs by the #284 directional-finish `finishCapable := false` arguments on its three managed stdio `connOf`
+    calls while its `setDelivery` and `ownerLegRoute` lines are unchanged (re-pinned from
+    `190c6a002fce4297eb6df800b7f220dce5d3702cdaf1ac24dcaaadef8c2b954c` to
+    `58771f5f4b79d9e997cef96132b52790826e749356f263d666ed692544804a1a`); each pinned hash is the final full block.
     Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
@@ -616,10 +620,10 @@ working tree/index and untracked nonignored files.
 * **Changed-path allowlist (git metadata present).** The union of `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
-  c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  exactly these 76 paths (the original 11 L256 paths, the exact 16 additional paths from merged
-  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, and forty-five baseline branch
-  paths already changed at base `eece636`): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
+  `c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
+  exactly these 87 paths (the original 11 L256 paths, the exact 16 additional paths from merged
+  `release/0.26.0` and the authorized integration set, four stop-drain-owned paths, forty-five baseline branch
+  paths already changed at base `eece636`, and eleven directional-finish #284 paths): `LeanIn/Exe/Controls.lean`, `LeanIn/Runtime/Io.lean`,
   `LeanIn/Sched/Executor.lean`, `LeanIn/Test/Control.lean`, `c/netuv.c`, `docs/PERFORMANCE.md`,
   `tests/lock-executor-hotpath-contract.md`, `tests/lock-executor-hotpath-contract.sh`,
   `bench/results/campaign-lock-hotpath-14a0ea4.md`, `bench/results/lock-hotpath-14a0ea4.txt`,
@@ -652,7 +656,11 @@ working tree/index and untracked nonignored files.
   `tests/lower-layer-contract.md`, `tests/lower-layer-contract.sh`,
   `tests/native-registration-contract.md`, `tests/native-registration-contract.sh`,
   `tests/native-registration-driver.c`, `tests/pinned-caller-owned-serve-contract.md`,
-  `tests/pinned-caller-owned-serve-contract.sh`, plus the E276 shared-push wake code/evidence paths
+  `tests/pinned-caller-owned-serve-contract.sh`, `LeanIn/Net/BufReader.lean`,
+  `LeanIn/Net/BufWriter.lean`, `LeanIn/Net/Pipe.lean`, `LeanIn/Net/SelfStdio.lean`, `LeanIn/Net/Tcp.lean`,
+  `LeanIn/Net/Transport.lean`, `docs/transport.md`, `tests/connected-stream-finish-contract.lean`,
+  `tests/connected-stream-finish-contract.md`, `tests/connected-stream-finish-contract.sh`,
+  `tests/stream-contract.md`, plus the E276 shared-push wake code/evidence paths
   (`LeanIn/Runtime/Basic.lean` and the fourteen `bench/results/*-e276-*` files). Any path outside it fails
   the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit

@@ -213,9 +213,15 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   bracket guarantee, the unchanged limits, and the `withSpawnPinned` unguarded hand-written
   `Async.finallyWith` / raw IO-lift step-`throw` boundary.
 - The `docs/interface.md` awaitability table block (same extraction as `direct-machine-fast-path-contract.sh`
-  `DM6`) has exactly `591` table rows and sha256
-  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`; its refusal table has exactly `82`
-  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The machine-awaitable
+  `DM6`) has exactly `594` table rows and sha256
+  `3e8dc327806ae6ccdcf9d2d09bf6cc1ac183a3f2b9de9d55988fff167395b99c`; its refusal table has exactly `82`
+  rows and sha256 `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`. The directional finish
+  addition (#284) adds the `LeanIn.Net.BufferedWriter.finish` and `LeanIn.Net.ConnectedStream.finish`
+  `machine-op` rows and the `LeanIn.Runtime.PinnedStream.finish` `pinned` row plus the §4 finish paragraph in
+  `docs/interface.md`, moving the extraction from the 591-row /
+  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value to the 594-row /
+  `3e8dc327806ae6ccdcf9d2d09bf6cc1ac183a3f2b9de9d55988fff167395b99c` value while the 10 class headings,
+  21 machine-direct rows and 82-row refusal table/hash remain unchanged. The machine-awaitable
   pinned send addition added the two `LeanIn.Runtime.PinnedConn.sendAsync`/`sendAllAsync` `machine-op` rows
   beside the retained `recvAsync`/`recvWith?` rows and the C225 `LeanIn.Task.Async.finallyWith` row note,
   while the 10 class headings, 21 machine-direct rows and 82-row refusal table/hash are unchanged. The
@@ -236,11 +242,12 @@ channel-matrix row prefix, which is matched raw on a line prefix exactly once.
   21 machine-direct rows and 82-row refusal table/hash remained unchanged. The pinned caller-owned serve
   addition adds the one `io` row `LeanIn.Runtime.servePinned`, moving the extraction from the withdrawn
   590-row / `ed918fd3ae5326677437b5c894fc41471888b2fdf8b01994d11b378a33cb830f` value to the 591-row /
-  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value; the 10 class headings,
-  21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
-  the awaitability table count/hash (591 rows,
-  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`) and the unchanged refusal table
-  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-18 with
+  `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` value, and then from that 591-row
+  value to the 594-row / `3e8dc327806ae6ccdcf9d2d09bf6cc1ac183a3f2b9de9d55988fff167395b99c` value; the 10
+  class headings, 21 machine-direct rows and 82-row refusal table/hash remain unchanged. CIG4 asserts only
+  the awaitability table count/hash (594 rows,
+  `3e8dc327806ae6ccdcf9d2d09bf6cc1ac183a3f2b9de9d55988fff167395b99c`) and the unchanged refusal table
+  (82 rows, `1908c85047ba3591a8b2a0f37fdeff873e44cae29b477b81abc7a5d29e2fb719`), measured on 2026-12-20 with
   the unchanged extraction command
   `awk '/^### Awaitability table$/{f=1;next} f && /^### /{exit} f && (/^#### / || /^\| /){print}' docs/interface.md`
   after the prior 582-row / `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8`,
@@ -308,15 +315,18 @@ setup error, timeout or hang. The external watchdog bounds only unintended hangs
 `git archive` of that commit outside the repository; no cut is staged. There the shared detector self-controls
 accept the canonical set and reject every near miss, and the retained PR-g row prefix together with the
 interface refusal (`82` rows) table control hold. The interface awaitability table control now pins the
-current 591-row table (`79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1`), while that
+current 594-row table (`3e8dc327806ae6ccdcf9d2d09bf6cc1ac183a3f2b9de9d55988fff167395b99c`), while that
 pre-C224 base carries the historical 573-row table
 (`92290806803e7a96b15317a19f2e53168e2c0fe4c87ae88dfb978f1d49ca7a1f`), so that control also fails there.
-The prior 582-row pin `2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8` remains recorded as
+The prior 591-row pin `79785ded90413ab9c3d53c7cf83a4f6856e0036cc2c359718ec08d930c6f42e1` remains recorded as
+the pre-directional-finish table value, the prior 582-row pin
+`2ee3f4b83cd299f2c42b9dca6c274dbc9242f4690c928d88a41bb0d92fe995d8` remains recorded as
 the pre-placement-entry table value, and the prior 576-row pin
 `aaee66cc341f51af79f0510d500423eaf13d35a3ba0d836b3165863d5a52a43d` remains recorded as the
 pre-UDP-control table value; the 2026-12-18 re-pin added the two controlled UDP receive rows, the
-two worker/owner-lane observation rows and the two F246 single-owner direct-path `io` rows, and the
-pinned-lane placement entry re-pin added the eight pinned placement entry rows.
+two worker/owner-lane observation rows and the two F246 single-owner direct-path `io` rows, the
+pinned-lane placement entry re-pin added the eight pinned placement entry rows, and the 2026-12-20
+directional-finish re-pin added the three finish rows.
 The scenario's own Then fails with exit 1 because the S2 documentation claims (guard scope, route/cancel-less
 coverage, limits, trusted-base qualification and `Process.lean` bracket qualification) are absent from the
 five owned files, listing each missing claim and file. This is an assertion red, not a skip, setup error,
