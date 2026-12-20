@@ -10,6 +10,7 @@ public import LeanIn.Model.Multi
 public import LeanIn.Model.Pool
 public import LeanIn.Model.Scheduler
 public import LeanIn.Model.Service
+public import LeanIn.Runtime.AwaitSlot
 public import LeanIn.Runtime.Basic
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Runtime.Clock
@@ -30,6 +31,7 @@ public import LeanIn.Task.Select
 public import LeanIn.Task.Registry
 public import LeanIn.Task.Send
 public import LeanIn.Task.Set
+public import LeanIn.Task.Slot
 public import LeanIn.Task.Sync
 public import LeanIn.Theory.Bridge
 public import LeanIn.Theory.World
