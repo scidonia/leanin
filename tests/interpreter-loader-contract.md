@@ -3,16 +3,18 @@
 `lake env lean --run` interprets Lean code and resolves LeanIn's `@[extern]` declarations through shared
 library symbols. A LeanIn interpreter run loads one library, `.lake/build/lib/libleanin_LeanIn.so`; the
 package does not require a downstream script to name each native archive or to load them in a particular
-order. The shared library folds the package's production native archives (`netuv`, `pinned_cell`,
-`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`, `sync_core`) into the Lean module objects at
-link time. The benchmark-only `pinned_cell_bench` archive is not folded. Compiled executables keep their
-existing static-archive links; this change is the interpreter path only, with no runtime semantics or
-initialization change.
+order. The shared library folds the root package's production native archives (`netuv`, `pinned_cell`,
+`lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`) and the required `«leanin-core»` package's
+`sync_core` archive (`leanin-core/.lake/build/lib/libsync_core.a`) into the Lean module objects, including
+the dependency `LeanInCore` objects, at link time. The benchmark-only `pinned_cell_bench` archive is not
+folded. Compiled executables keep their existing static-archive links; this change is the interpreter path
+only, with no runtime semantics or initialization change.
 
-The loader is built by the package's own Lake configuration (`lakefile.lean`, `lean_lib LeanIn`): the
-`moreLinkArgs` entry links the production archives from the package build directory and uses the Lean
-toolchain's normal shared-library link flags. A future production native archive is added on the LeanIn build
-side (`productionNativeLibs` in `lakefile.lean`); downstream scripts, which only name the one shared library,
+The loader is built by the package's own Lake configuration (`lakefile.lean`, `lean_lib LeanIn`) and the
+quoted core package's `extern_lib sync_core` declaration (`leanin-core/lakefile.lean`): the `moreLinkArgs`
+entry links the production archives from the root and core build directories and uses the Lean toolchain's
+normal shared-library link flags. A future production native archive is added on the LeanIn build side
+(`productionNativeLibs` in `lakefile.lean`); downstream scripts, which only name the one shared library,
 need no edit. Adding a new archive without folding it leaves its symbols unresolved and is caught by the
 archive-symbol check below.
 
@@ -66,7 +68,9 @@ their records, the archive/ELF checks hold, and the documentation phrases are pr
 symbol and archive inspections over the built library.
 
 **Boundary.** `lake env lean --load-dynlib=.lake/build/lib/libleanin_LeanIn.so --run <probe>`, the shared
-library's dynamic symbol table and `NEEDED` entries, and the production `.lake/build/lib/lib*.a` archives.
+library's dynamic symbol table and `NEEDED` entries, the production root `.lake/build/lib/lib*.a` archives and
+the core `leanin-core/.lake/build/lib/libsync_core.a` archive, plus the root and quoted core `lakefile.lean`
+`extern_lib` declarations.
 
 **Given.** A built `LeanIn:shared` and its non-benchmark production native archives. The probe imports
 `LeanIn.Runtime.AtomicUInt64`, `LeanIn.Runtime.PinnedCell`, `LeanIn.Runtime.LaneHandoff.Core`,
@@ -76,9 +80,10 @@ native-backed operation from each archive: `AtomicUInt64.new`/`loadAcquire`/`sto
 `SpscRing.new`/`attachProducer` with `SpscProducer.close`, `Mpsc.new`/`destroy`, and
 `Channel.new`/`tryRecv`/`close`.
 
-**When.** The fixture builds the library and every non-benchmark `extern_lib` archive named in `lakefile.lean`,
-runs the probe from the repository root with the one `--load-dynlib` argument, and inspects the library's
-`nm` and `readelf -d` output against those archives.
+**When.** The fixture parses both `lakefile.lean` and the quoted `«leanin-core»` package lakefile, builds the
+library and every non-benchmark `extern_lib` archive named in either lakefile (including the core archive at
+`leanin-core/.lake/build/lib/libsync_core.a`), runs the probe from the repository root with the one
+`--load-dynlib` argument, and inspects the library's `nm` and `readelf -d` output against those archives.
 
 **Then.**
 
@@ -86,10 +91,12 @@ runs the probe from the repository root with the one `--load-dynlib` argument, a
   `loader|atomic=7,9,9,14|pinned=0|slot=2,1|mpsc=ok|channel=empty|done=1`. A load failure naming an unresolved
   symbol is the scenario's own `Then` failure; a failure to compile or run the probe for another reason is a
   setup error.
-- `nm -D --undefined-only libleanin_LeanIn.so` has no `np_*` or `uv_*` symbol; `readelf -d` has no `NEEDED`
-  entry naming `libnetuv`, `libpinned_cell`, `liblane_handoff_*` or `libsync_core`.
-- Every global symbol defined by each non-benchmark production `.lake/build/lib/lib*.a` archive named in
-  `lakefile.lean` is defined in the shared library's dynamic symbol table and is not left unresolved there.
+- `nm -D --undefined-only libleanin_LeanIn.so` has no `np_*`, `uv_*` or `lp_leanin_x2dcore_*` symbol;
+  `readelf -d` has no `NEEDED` entry naming `libnetuv`, `libpinned_cell`, `liblane_handoff_*`, `libsync_core`
+  or a dependency `LeanInCore` shared library.
+- Every global symbol defined by each non-benchmark production archive named in the root or core lakefile
+  (`.lake/build/lib/lib*.a` for the root archives and `leanin-core/.lake/build/lib/libsync_core.a` for the
+  core archive) is defined in the shared library's dynamic symbol table and is not left unresolved there.
   The shared library defines no `np_pinned_bench_cell_*` or `np_pinned_probe_*` benchmark symbol.
 
 ## NL2 — downstream and benchmark package directories run with one loader entry
@@ -101,9 +108,9 @@ requiring LeanIn from a copied source tree at an arbitrary temporary path.
 `lake env lean --load-dynlib=<copied LeanIn>/.lake/build/lib/libleanin_LeanIn.so --run <probe>` from each
 package's own directory.
 
-**Given.** A copy of `LeanIn/`, `c/`, `leanin-core/` source package files (excluding `.lake`),
-`LeanIn.lean`, `lakefile.lean`, `lean-toolchain` and `lake-manifest.json` in a temporary
-directory outside the repository; two downstream packages whose lakefiles
+**Given.** A copy of `LeanIn/`, `c/`, `leanin-core/` source package files including `leanin-core/c/`
+(excluding `.lake`), `LeanIn.lean`, `lakefile.lean`, `lean-toolchain` and `lake-manifest.json` in a
+temporary directory outside the repository; two downstream packages whose lakefiles
 `require leanin from` that copy; the NL1 probe in each package directory.
 
 **When.** The fixture builds `@leanin/LeanIn:shared` from the downstream package directory and runs the probe
@@ -122,9 +129,10 @@ an absent loader path.
 **Boundary.** `lean --load-dynlib=<closure>/lib/libleanin_LeanIn.so --run <probe>` and
 `lean --load-dynlib=<closure>/lib/missing/libleanin_LeanIn.so --run <probe>`.
 
-**Given.** After building `LeanIn:shared`, the fixture copies `libleanin_LeanIn.so` and
-`.lake/build/lib/lean` into a temporary closure directory and asserts that the closure contains no other `.so`
-or `.a` file.
+**Given.** After building `LeanIn:shared`, the fixture copies `libleanin_LeanIn.so`, the root
+`.lake/build/lib/lean` tree and the core `leanin-core/.lake/build/lib/lean` tree merged into one directory
+into a temporary closure directory, and asserts that the closure contains no other `.so` or `.a` file and
+holds the compiled `LeanInCore` oleans.
 
 **When.** The fixture runs the probe from an unrelated directory with the closure on `LEAN_PATH`, then runs
 it again with the loader path under `missing/`.
@@ -162,8 +170,10 @@ absent phrase is the scenario's own `Then` failure. The fixture's synthetic dete
   entries. It does not change LeanIn's Lean runtime, scheduler, lowering, ABI, initialization order or
   compiled-executable archive links.
 - `NL2` uses a copied source dependency, not a network dependency or a real Nix store binary cache; `NL3`
-  copies the built `.so` and `.olean` tree rather than invoking Nix. Both exercise the artifact shape a Nix
+  copies the built `.so` and the merged root and core `.olean` trees rather than invoking Nix. Both exercise the artifact shape a Nix
   closure or offline worker carries: one loader file and the compiled Lean tree, with no sibling LeanIn
   native libraries.
 - The copied-closure and downstream runs invoke the single loader entry only; static native archives are
-  still built for NL1's archive-symbol check and for compiled executables.
+  still built for NL1's archive-symbol check and for compiled executables. Dependency package build artifacts
+  (`leanin-core/.lake/build/lib/libsync_core.so` or a dependency shared library) are not loader entries and
+  do not enter the copied closure.

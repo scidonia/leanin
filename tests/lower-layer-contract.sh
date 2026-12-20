@@ -2234,13 +2234,13 @@ run_ll4() {
     assertion_failed "model source contains a forbidden token (sorry/axiom/@[extern]/FFI/IO/libuv/uv_)" "$sorry_ax_ffi_io_libuv"
   fi
 
-  # Affirmative source-detector controls: @[extern] in Task/Sync.lean and sorry in a synthetic file.
-  require_file "LeanIn/Task/Sync.lean" "LeanIn/Task/Sync.lean"
-  strip_lean_comments "LeanIn/Task/Sync.lean" "$work/sync.stripped"
+  # Affirmative source-detector controls: @[extern] in the core native seam and sorry in a synthetic file.
+  require_file "leanin-core/LeanInCore/Native/SyncCore.lean" "leanin-core/LeanInCore/Native/SyncCore.lean"
+  strip_lean_comments "leanin-core/LeanInCore/Native/SyncCore.lean" "$work/sync.stripped"
   local sync_extern control_sorry
   sync_extern="$(grep -cF -- '@[extern' "$work/sync.stripped" || true)"
   [ "$sync_extern" -gt 0 ] ||
-    setup_error "source detector failed to find @[extern] in LeanIn/Task/Sync.lean"
+    setup_error "source detector failed to find @[extern] in leanin-core/LeanInCore/Native/SyncCore.lean"
   printf 'theorem syntheticSorry : True := by sorry\n' >"$work/synthetic-sorry.lean"
   strip_lean_comments "$work/synthetic-sorry.lean" "$work/synthetic-sorry.stripped"
   control_sorry="$(grep -Ec '(^|[^[:alnum:]_])sorry([^[:alnum:]_]|$)' "$work/synthetic-sorry.stripped" || true)"

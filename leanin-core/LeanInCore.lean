@@ -1,6 +1,8 @@
 module
 
 public import LeanInCore.Model.RuntimeContract
+public import LeanInCore.Native.SyncCore
+public import LeanInCore.Sync.Ops
 
 /-!
 # `LeanInCore`

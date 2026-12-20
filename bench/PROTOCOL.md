@@ -559,9 +559,9 @@ builds on demand in a temporary directory:
 
 ```bash
 export TMP="$(mktemp -d)"
-nix develop -c lake build LeanIn:static netuv sync_core
+nix develop -c lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export
 nix develop -c bash -c 'lake env lean --stdin -c "$TMP/native-sync-direct.c" < tests/lane-benchmark/native-sync-direct.lean'
-nix develop -c bash -c 'lake env leanc -o "$TMP/native-sync-direct" "$TMP/native-sync-direct.c" -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread'
+nix develop -c bash -c 'lake env leanc -o "$TMP/native-sync-direct" "$TMP/native-sync-direct.c" -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/libnetuv.a -luv -pthread'
 ```
 
 Shape/attribution limits: the helper's C calls are synchronous at the C layer, so `--mode
@@ -680,8 +680,8 @@ unsupported pairs/values are filtered with stderr notes, erroring only when noth
 `--build` set, it runs `nix develop -c lake build perfDispatch` with build output on stderr; the
 binary must exist and be executable afterwards. For native-sync c-direct rows the driver builds
 `tests/lane-benchmark/native-sync-direct.lean` once into its temporary directory (`mktemp -d`, removed
-on exit) with `lake build LeanIn:static netuv sync_core`, `lake env lean --stdin -c`, and `lake env
-leanc ... -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread`; helper build output
+on exit) with `lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export`, `lake env lean --stdin -c`, and `lake env
+leanc ... -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/libnetuv.a -luv -pthread`; helper build output
 goes to stderr and a build/setup failure exits 2. The driver prepends `<repo-root>/.lake/build/lib`
 to `LD_LIBRARY_PATH` for every child (preserving any existing value and leaving the caller's
 environment unchanged) and applies the same pinning and optional perf-stat wrapper to the helper.

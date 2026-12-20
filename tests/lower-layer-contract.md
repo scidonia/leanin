@@ -705,7 +705,7 @@ source/axiom controls.
 **Then.** The module builds with no errors or `sorry`; the stripped-source detector finds zero
 `sorry`, zero `axiom` declarations, zero `@[extern]`/FFI, zero `IO` tokens and zero `libuv`/`uv_`
 identifiers in the abstract and concrete model files, with affirmative controls finding `@[extern]` in
-`LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms the declarations
+`leanin-core/LeanInCore/Native/SyncCore.lean` and `sorry` in a synthetic file. The checker confirms the declarations
 listed in the fixture's `vocab` and `theorems` arrays (not every theorem or definition in the
 module) and the required witness/invariant names for object ownership, slots, wake routing,
 bounded primitives, refusal/close, threading/fast path, capability/I/O seam and the registers,

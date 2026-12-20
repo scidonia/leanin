@@ -847,13 +847,15 @@ working tree/index and untracked nonignored files.
     Token-free caller-arm mutations (for example `recvRaw`
     `.taken` → `.fallback`) fail in both git and no-git modes because these block checks run before the git
     branch.
-* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (eight equal the
-  `c4373a6` base digest; `LeanIn/Async.lean` is pinned at the merged `release/0.28.0` W283 digest
+* **Protected file hashes.** The SHA-256 digest of each file equals its pinned digest (seven equal the
+  `c4373a6` base digest; `LeanIn/Task/Sync.lean` is pinned at the C285 Slice 2 policy-migration digest
+  `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`; `LeanIn/Async.lean` is pinned at the
+  merged `release/0.28.0` W283 digest
   `83940ece261ab8e2f7ccd0d01479be69112d91cd6ff8ae6d371d9ee03de95660`, and L256 does not modify it;
   `LeanIn/Runtime/Basic.lean` is pinned at the E276 digest
   `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`):
   `LeanIn/Runtime/Basic.lean` `3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede`;
-  `LeanIn/Task/Sync.lean` `bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e`;
+  `LeanIn/Task/Sync.lean` `3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db`;
   `LeanIn/Sched/OwnerCell.lean` `cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5`;
   `LeanIn/Sched/Pool.lean` `739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804`;
   `LeanIn/Runtime/Driver.lean` `b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc`;
@@ -861,7 +863,7 @@ working tree/index and untracked nonignored files.
   `LeanIn/Task/Basic.lean` `b1c0b9f6e9780bd0785539ad3eecdd0bec81c9b91873cb24e42e77fd049dc388`;
   `LeanIn/Exe/DefuncEcho.lean` `d4dc1d19cb2c2b0c5b35a5660bdfa32449f9e93dbac3fc129dcbf3eda831b1bc`;
   `c/pinned_cell.c` `3c2afb79ef71324240b69f28f4f88175bb6a4e12acabe7dfe6c66b8de44f0a60`;
-  `c/sync_core.c` `9554fd11dcbd4822415ca3079977486c532d3911db5b858c8507af2573de8025`.
+  `leanin-core/c/sync_core.c` `1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a`.
 * **Submission wakes and removed hooks.** `grep -c uv_async_send c/netuv.c` is exactly `23`; the same
   fixed-string detector finds `uv_async_send` nonempty as its positive control and, when git metadata is present,
   `git show c4373a601aeeeda8db413209c01520cfdc202e79:c/netuv.c` also yields `23`. The tokens
@@ -872,7 +874,7 @@ working tree/index and untracked nonignored files.
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --cached --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 --`, `git diff --name-only
   c4373a601aeeeda8db413209c01520cfdc202e79 HEAD --` and `git ls-files --others --exclude-standard` is a subset of
-  the script's exact 172-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices and the P280 LH6/evidence paths). Any path outside it fails the Then (`exit 1`).
+  the script's exact 197-path `scope_allow` map (defined in `tests/lock-executor-hotpath-contract.sh`: the union of the v0.27.0/v0.27.1 patch history, the L256/LH hot-path allowlist, the 0.28 refinement slices, the P280 LH6/evidence paths and the C285 core-package/sync-core migration paths). Any path outside it fails the Then (`exit 1`).
 * **Isolated-archive setup difference.** When `.git` is absent, the changed-path allowlist and base-commit
   count check are skipped and the selector still passes the protected-hash, `c/netuv.c` count-23 and
   removed-hook checks; its success line states that the allowlist check was skipped. When `.git` exists, git

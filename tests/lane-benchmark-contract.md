@@ -490,8 +490,8 @@ The three roles are separate and named:
   c-direct|both|public,c-direct` and directly invoking the built C-direct helper.
 - **Boundary:** driver stdout/stderr/exit and helper stdout/stderr/exit; helper built from
   `tests/lane-benchmark/native-sync-direct.lean` by the documented compile/link commands
-  (`lake build LeanIn:static netuv sync_core`; `lake env lean --stdin -c`; `lake env leanc ... -L
-  .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread`).
+  (`lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export`; `lake env lean --stdin -c`; `lake env leanc ... -L
+  .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/libnetuv.a -luv -pthread`).
 - **Given:** built `perfDispatch`, driver, and the helper built into scratch.
 - **When:** the operator builds and runs the helper across families/cases/waiters/modes, runs driver
   `--native-path c-direct`, `both` and comma-list selections, and exercises helper and driver refusals.

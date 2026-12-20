@@ -27,7 +27,7 @@
 # raw/sidecar/formal-impact records and derives its expected values from the raw records. `SCOPE` pins the
 # protected-file hashes, the unchanged submission
 # wake count, absence of the removed default-driver hooks, and - when `.git` metadata is present - the changed
-# path allowlist against the base commit (the exact 172-entry union of the 11 original L256 paths plus
+# path allowlist against the base commit (the exact 197-entry union of the 11 original L256 paths plus
 # LeanIn/Runtime/Basic.lean, the 16 merged release/0.26.0 and authorized integration paths, the 4
 # stop-drain-owned paths, the 55 baseline branch paths already changed at base eece636, the 14 E276
 # evidence paths and the 14 P280 evidence paths); without `.git`
@@ -1095,11 +1095,11 @@ run_scope_pin() {
     "LeanIn/Task/Basic.lean"
     "LeanIn/Exe/DefuncEcho.lean"
     "c/pinned_cell.c"
-    "c/sync_core.c"
+    "leanin-core/c/sync_core.c"
   )
   local -a protected_hashes=(
     "3c97eaf5702b46c70ecd63f1c637432c4d15bae6116e2bab2e4013d1618c4ede"
-    "bbbb3da413e83de33fc592c9e45df52247353a6d1d4847e60747771e41449d3e"
+    "3c150ffbbda97650224a65242cf1094545336f22040075a7af65f57a3f9717db"
     "cf6ba54c06989156281fc7af6792963ab1270e3ae40a780b013e28b0d12243c5"
     "739ce151f20483a361629eeb85be7d05a01bb0d5a05aeef7ea344b968fae4804"
     "b8bfb3239f91ae4e166eb3214c48f9b630b2be3f6465bfd61f2efbe471b1a3bc"
@@ -1497,6 +1497,31 @@ IODIRECTCALLERS
     scope_allow[leanin-core-proofs/lake-manifest.json]=1
     scope_allow[leanin-core-proofs/lakefile.lean]=1
     scope_allow[leanin-core-proofs/lean-toolchain]=1
+    scope_allow[LeanIn/Task/Sync.lean]=1
+    scope_allow[bench/PROTOCOL.md]=1
+    scope_allow[bench/dispatch.sh]=1
+    scope_allow[docs/channels.md]=1
+    scope_allow[leanin-core/LeanInCore/Native/SyncCore.lean]=1
+    scope_allow[leanin-core/LeanInCore/Sync/Ops.lean]=1
+    scope_allow[leanin-core/c/sync_core.c]=1
+    scope_allow[tests/core-package-contract.md]=1
+    scope_allow[tests/core-package-contract.sh]=1
+    scope_allow[tests/effect-naming-contract.sh]=1
+    scope_allow[tests/lane-benchmark-contract.md]=1
+    scope_allow[tests/lane-benchmark-contract.sh]=1
+    scope_allow[tests/lane-integration-contract.md]=1
+    scope_allow[tests/lane-integration-contract.sh]=1
+    scope_allow[tests/mpsc-handoff-contract.sh]=1
+    scope_allow[tests/mpsc-handoff-contract.md]=1
+    scope_allow[tests/mpsc-handoff/bench.sh]=1
+    scope_allow[tests/native-sync-contract.md]=1
+    scope_allow[tests/native-sync-contract.sh]=1
+    scope_allow[tests/native-sync/fixture.lean]=1
+    scope_allow[tests/vm-errors-contract.sh]=1
+    scope_allow[tests/channel-mailbox-contract.sh]=1
+    scope_allow[tests/channel-mailbox-contract.md]=1
+    scope_allow[tests/channel-owner-route-contract.sh]=1
+    scope_allow[tests/channel-owner-route-contract.md]=1
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       if [ -z "${scope_allow[$path]+x}" ]; then

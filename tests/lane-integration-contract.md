@@ -66,11 +66,11 @@ nix develop -c bash tests/lane-integration-contract.sh base
 ```
 
 The fixture builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`,
-`lane_handoff_spsc`, and `sync_core`, compiles `tests/lane-integration/LaneIntegration.lean` with
+`lane_handoff_spsc`, `sync_core`, and `@leanin-core/LeanInCore:static.export`, compiles `tests/lane-integration/LaneIntegration.lean` with
 `lake env lean --stdin -c` into a file under a `mktemp -d` workspace removed on exit, and links with:
 
 ```text
-lake env leanc -o <exe> <caller.c> -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_spsc -lsync_core -llane_handoff_common -lpinned_cell -lnetuv -luv
+lake env leanc -o <exe> <caller.c> -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_spsc.a leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv
 ```
 
 ## LI1 — pinned connection owner-lane wake adapter

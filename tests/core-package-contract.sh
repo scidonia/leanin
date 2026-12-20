@@ -9,22 +9,31 @@
 #   nix develop -c bash tests/core-package-contract.sh CP3
 #   nix develop -c bash tests/core-package-contract.sh CP4
 #   nix develop -c bash tests/core-package-contract.sh CP5
+#   nix develop -c bash tests/core-package-contract.sh CP6
+#   nix develop -c bash tests/core-package-contract.sh CP7
+#   nix develop -c bash tests/core-package-contract.sh CP8
 #   nix develop -c bash tests/core-package-contract.sh base
 #   nix develop -c bash tests/core-package-contract.sh base --base-root /absolute/path/to/isolated/base/archive
+#   nix develop -c bash tests/core-package-contract.sh base-slice2
+#   nix develop -c bash tests/core-package-contract.sh base-slice2 --base-root /absolute/path/to/isolated/base/archive
 #
 # CP1 checks the root require/manifest graph and clean-copy root builds. CP2 checks the standalone
 # dependency-light leanin-core package and its build. CP3 checks the separate leanin-core-proofs
 # package, its core-only dependency and concrete sync_core payload. CP4 checks the RuntimeContract
 # split migration paths/namespaces and absence of shims. CP5 checks the trace-driver path migration.
+# CP6 checks the core native seam, generic extern bindings, operation/callback contract and
+# dependency boundary. CP7 checks the sync_core.c/native-extern path and ownership migration. CP8
+# checks the single loader, flat static archive and copied closure over the dependency package.
 # `base` reports the absence observation on an isolated archive of
-# 9c87618209d35921148e57cb36ec710165b488b9.
+# 9c87618209d35921148e57cb36ec710165b488b9. `base-slice2` reports the Slice 2 base absence
+# observation on an isolated archive of 5b3506461a787b28b23e7356db11b8e7c6e02bc6.
 #
 # Every scratch file lives under `mktemp -d` outside the repository and is removed on exit. No
 # tracked file is written; no network service, language model, live clock or entropy is reached.
 # Exit 0: every relation of the selected scenario holds; exit 1: the selected scenario's own
 # relation failed on real files/artifacts; exit 2: setup, build, malformed/missing/repeated record,
-# watchdog or same-invocation control failure; exit 3: base absence observation complete with the
-# three named role records.
+# watchdog or same-invocation control failure; exit 3: base or base-slice2 absence observation
+# complete with the three named role records.
 
 set -uo pipefail
 
@@ -49,6 +58,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" ||
 cd "$repo_root" || setup_error "cannot enter $repo_root"
 
 readonly base_commit="9c87618209d35921148e57cb36ec710165b488b9"
+readonly slice2_base_commit="5b3506461a787b28b23e7356db11b8e7c6e02bc6"
 readonly watchdog="${LEANIN_CORE_PACKAGE_WATCHDOG:-300}"
 readonly build_watchdog="${LEANIN_CORE_PACKAGE_BUILD_WATCHDOG:-1800}"
 
@@ -66,6 +76,10 @@ readonly old_model_rel="LeanIn/Model/RuntimeContract.lean"
 readonly event_loop_rel="LeanIn/Model/EventLoopSeam.lean"
 readonly channel_driver_rel="leanin-core-proofs/C/sync-core-channel-trace-driver.c"
 readonly semaphore_driver_rel="leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c"
+readonly core_native_rel="leanin-core/LeanInCore/Native/SyncCore.lean"
+readonly core_ops_rel="leanin-core/LeanInCore/Sync/Ops.lean"
+readonly core_sync_c_rel="leanin-core/c/sync_core.c"
+readonly old_sync_c_rel="c/sync_core.c"
 
 scenario="${1:-}"
 shift || true
@@ -85,28 +99,40 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$scenario" in
-CP1 | CP2 | CP3 | CP4 | CP5 | base) ;;
-*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|base [--base-root <absolute path>]" ;;
+CP1 | CP2 | CP3 | CP4 | CP5 | CP6 | CP7 | CP8 | base | base-slice2) ;;
+*) setup_error "usage: nix develop -c bash tests/core-package-contract.sh CP1|CP2|CP3|CP4|CP5|CP6|CP7|CP8|base|base-slice2 [--base-root <absolute path>]" ;;
 esac
 
-if [ "$scenario" != "base" ] && [ -n "$base_root" ]; then
-  setup_error "--base-root is accepted only with the base selector"
-fi
+case "$scenario" in
+base | base-slice2) ;;
+*)
+  if [ -n "$base_root" ]; then
+    setup_error "--base-root is accepted only with the base and base-slice2 selectors"
+  fi
+  ;;
+esac
 
-# CP4, CP5 and base run their whole scenario path under the watchdog; CP1-CP3 bound each build
-# individually under the larger build watchdog.
+# CP4, CP5, CP7 and the base selectors run their whole scenario path under the watchdog; CP1-CP3,
+# CP6 and CP8 bound each build individually under the larger build watchdog.
 if [ "${LEANIN_CORE_PACKAGE_WATCHDOG_INNER:-0}" != "1" ]; then
   watchdog_path=0
   case "$scenario" in
-  CP4 | CP5 | base) watchdog_path=1 ;;
+  CP4 | CP5 | CP7 | base | base-slice2) watchdog_path=1 ;;
   esac
   if [ "$watchdog_path" -eq 1 ]; then
-    if [ "$scenario" = "base" ] && [ -n "$base_root" ]; then
-      LEANIN_CORE_PACKAGE_WATCHDOG_INNER=1 timeout "$watchdog" bash "$script_abs" \
-        "$scenario" --base-root "$base_root"
-    else
+    case "$scenario" in
+    base | base-slice2)
+      if [ -n "$base_root" ]; then
+        LEANIN_CORE_PACKAGE_WATCHDOG_INNER=1 timeout "$watchdog" bash "$script_abs" \
+          "$scenario" --base-root "$base_root"
+      else
+        LEANIN_CORE_PACKAGE_WATCHDOG_INNER=1 timeout "$watchdog" bash "$script_abs" "$scenario"
+      fi
+      ;;
+    *)
       LEANIN_CORE_PACKAGE_WATCHDOG_INNER=1 timeout "$watchdog" bash "$script_abs" "$scenario"
-    fi
+      ;;
+    esac
     wd_rc=$?
     if [ "$wd_rc" -eq 124 ]; then
       setup_error "$scenario exceeded its watchdog ($watchdog s)"
@@ -376,6 +402,43 @@ control_cp1_artifacts() {
   fi
 }
 
+core_forbidden_artifact() {
+  # core_forbidden_artifact <root> — first LeanInCoreProofs/leanin-core-proofs/Sealean path under root, if any.
+  local root="$1"
+  find "$root" \( -iname '*leanin-core-proofs*' -o -iname '*LeanInCoreProofs*' -o -iname '*sealean*' \) \
+    -print 2>/dev/null | head -n 1 || true
+}
+
+control_core_forbidden_artifacts() {
+  # control_core_forbidden_artifacts <workdir> — positive/near-miss controls for the core absence detectors.
+  local work="$1"
+  mkdir -p "$work/clean/.lake/build/lib/lean/LeanInCore" ||
+    setup_error "cannot create CP6 core artifact clean control image"
+  printf 'olean\n' >"$work/clean/.lake/build/lib/lean/LeanInCore/LeanInCore.olean" ||
+    setup_error "cannot write CP6 core artifact clean control olean"
+  local hit=""
+  hit="$(core_forbidden_artifact "$work/clean")"
+  [ -z "$hit" ] ||
+    setup_error "core-forbidden-artifact detector rejected a clean synthetic core build image" "$hit"
+
+  local label rel body
+  for spec in \
+    "proof-module|LeanInCoreProofs/Model/SyncCoreConcrete.olean" \
+    "proof-package|leanin-core-proofs/.lake/build/lib/lean/Artifact.olean" \
+    "sealean|Sealean/Artifact.olean"; do
+    label="${spec%%|*}"
+    rel="${spec#*|}"
+    local hitimg="$work/hit-$label"
+    mkdir -p "$hitimg/$(dirname "$rel")" ||
+      setup_error "cannot create CP6 core artifact hit control directory for $label"
+    printf 'artifact\n' >"$hitimg/$rel" ||
+      setup_error "cannot write CP6 core artifact hit control file for $label"
+    hit="$(core_forbidden_artifact "$hitimg")"
+    [ -n "$hit" ] ||
+      setup_error "core-forbidden-artifact detector accepted a synthetic image with $rel"
+  done
+}
+
 control_sealean_artifacts() {
   # control_sealean_artifacts <workdir> — positive/near-miss controls for the Sealean artifact detector.
   local work="$1"
@@ -393,6 +456,24 @@ control_sealean_artifacts() {
     setup_error "sealean-artifact detector accepted a control image containing a sealean-named artifact"
 }
 
+slice2_detect() {
+  # slice2_detect <detector-command> <root> <tag> — run one Slice 2 base detector; print its exit status.
+  local cmd="$1" root="$2" tag="$3" rc=0
+  python3 "$detector_py" "$cmd" "$root" >"$tmp/slice2-$tag.facts" 2>"$tmp/slice2-$tag.err" || rc=$?
+  printf '%s' "$rc"
+}
+
+watched_cmd() {
+  # watched_cmd <label> <cmd...> — run a non-build command under the scenario watchdog; expiry is setup exit 2.
+  local label="$1" rc=0
+  shift
+  timeout "$watchdog" "$@" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "$scenario exceeded its watchdog ($watchdog s) during $label"
+  fi
+  return "$rc"
+}
+
 # =====================================================================================================
 # Embedded package/source detectors
 # =====================================================================================================
@@ -405,6 +486,7 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from pathlib import Path
 
 BASE_COMMIT = "9c87618209d35921148e57cb36ec710165b488b9"
@@ -429,6 +511,86 @@ SEMAPHORE_DRIVER_NAME = "sync-core-semaphore-waiter-trace-driver.c"
 CHANNEL_DRIVER_NEW = "leanin-core-proofs/C/sync-core-channel-trace-driver.c"
 SEMAPHORE_DRIVER_NEW = "leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c"
 PRUNE_DIRS = {".git", ".lake", ".direnv", "node_modules", "target", "result"}
+
+SLICE2_BASE_COMMIT = "5b3506461a787b28b23e7356db11b8e7c6e02bc6"
+CORE_NATIVE = "leanin-core/LeanInCore/Native/SyncCore.lean"
+CORE_OPS = "leanin-core/LeanInCore/Sync/Ops.lean"
+CORE_SYNC_C = "leanin-core/c/sync_core.c"
+OLD_SYNC_C = "c/sync_core.c"
+SYNC_C_SHA256 = "1a41f7e415047c57e2257c0917dc1f13cf2d7a4bd83c7181cc99f8cce8d7036a"
+SYNC_C_LINES = 1148
+PINNED_NP_SYNC_EXTERNS = sorted([
+    "np_sync_chan_attach_node",
+    "np_sync_chan_cancel_node",
+    "np_sync_chan_close",
+    "np_sync_chan_destroy",
+    "np_sync_chan_lock",
+    "np_sync_chan_new",
+    "np_sync_chan_park_recv_locked",
+    "np_sync_chan_park_send_locked",
+    "np_sync_chan_recv_ready_locked",
+    "np_sync_chan_send_ready_locked",
+    "np_sync_chan_try_recv",
+    "np_sync_chan_try_send",
+    "np_sync_chan_unlock",
+    "np_sync_node_destroy",
+    "np_sync_node_new",
+    "np_sync_sem_attach_node",
+    "np_sync_sem_cancel_node",
+    "np_sync_sem_destroy",
+    "np_sync_sem_lock",
+    "np_sync_sem_new",
+    "np_sync_sem_park_locked",
+    "np_sync_sem_release",
+    "np_sync_sem_try_acquire",
+    "np_sync_sem_try_acquire_locked",
+    "np_sync_sem_unlock",
+])
+ROOT_EXTERN_LIBS_SLICE2 = sorted([
+    "netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc",
+    "lane_handoff_spsc", "pinned_cell_bench",
+])
+CORE_EXTERN_LIBS_SLICE2 = ["sync_core"]
+CORE_PUBLIC_IMPORTS_SLICE2 = [
+    "LeanInCore.Model.RuntimeContract",
+    "LeanInCore.Native.SyncCore",
+    "LeanInCore.Sync.Ops",
+]
+NATIVE_GENERIC_BINDINGS = {
+    "chanTrySend": ("np_sync_chan_try_send", r"ChanSendFast\s+w\b"),
+    "chanTryRecv": ("np_sync_chan_try_recv", r"ChanRecvFast\s+α\s+w\b"),
+    "chanClose": ("np_sync_chan_close", r"List\s+w\b"),
+    "chanAttachNode": ("np_sync_chan_attach_node", r"waiter\s*:\s*w\b"),
+    "chanCancelNode": ("np_sync_chan_cancel_node", r"Option\s+w\b"),
+    "semRelease": ("np_sync_sem_release", r"List\s+w\b"),
+    "semAttachNode": ("np_sync_sem_attach_node", r"waiter\s*:\s*w\b"),
+    "semCancelNode": ("np_sync_sem_cancel_node", r"Option\s+w\b"),
+}
+NATIVE_FORBIDDEN_EXACT = [
+    "ChanWaiter", "SemWaiter", "Item", "Join", "Cancel", "Ctx",
+    "OwnerStop", "PinnedAdmission",
+]
+CORE_POLICY_SUBSTRING_TOKENS = [
+    "LeanIn.Task", "LeanIn.Sched", "LeanIn.Runtime", "LeanIn.Model",
+    "Task.Join", "Sched.Executor", "Runtime.Io", "PinnedConn", "OwnerStop",
+    "PinnedAdmission", "ChanWaiter", "SemWaiter",
+]
+CORE_POLICY_EXACT_TOKENS = ["Item", "Join", "Cancel", "Ctx"]
+CP8_PRODUCTION_ARCHIVES = [
+    ("netuv", ".lake/build/lib/libnetuv.a"),
+    ("pinned_cell", ".lake/build/lib/libpinned_cell.a"),
+    ("lane_handoff_common", ".lake/build/lib/liblane_handoff_common.a"),
+    ("lane_handoff_mpsc", ".lake/build/lib/liblane_handoff_mpsc.a"),
+    ("lane_handoff_spsc", ".lake/build/lib/liblane_handoff_spsc.a"),
+    ("sync_core", "leanin-core/.lake/build/lib/libsync_core.a"),
+]
+CP8_CLOSURE_LOADER = "lib/libleanin_LeanIn.so"
+CP8_CLOSURE_OLEANS = [
+    "lib/lean/LeanInCore/Model/RuntimeContract.olean",
+    "lib/lean/LeanInCore/Native/SyncCore.olean",
+    "lib/lean/LeanInCore/Sync/Ops.olean",
+    "lib/lean/LeanIn/Task/Sync.olean",
+]
 
 ABSENCE_PATHS = [
     CORE_LAKEFILE,
@@ -792,6 +954,148 @@ def roadmap_counts(root):
 
 def file_present(root, rel):
     return 1 if os.path.exists(Path(root) / rel) else 0
+
+
+TOP_DECL_ENTRY_RE = re.compile(
+    r"(?m)^(?:@\[[^\n\]]*\][ \t]*)*"
+    r"(?P<mods>(?:(?:private|protected|noncomputable|partial|unsafe|nonrec)[ \t]+)*)"
+    r"(?P<kind>opaque|inductive|structure|class|def|abbrev|lemma|theorem|instance)[ \t]+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_'.]*)"
+)
+EXTERN_ATTR_RE = re.compile(r'@\[\s*extern\s+"([^"]+)"\s*\]')
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def exact_token_count(text, tok):
+    return len(re.findall(
+        r"(?<![A-Za-z0-9_'])" + re.escape(tok) + r"(?![A-Za-z0-9_'])", text
+    ))
+
+
+def top_level_decl_entries(stripped):
+    matches = list(TOP_DECL_ENTRY_RE.finditer(stripped))
+    entries = []
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(stripped)
+        entries.append({
+            "kind": m.group("kind"),
+            "mods": m.group("mods").strip(),
+            "name": m.group("name"),
+            "block": stripped[m.start():end],
+            "line": line_of(stripped, m.start()),
+        })
+    return entries
+
+
+def has_private_mod(entry):
+    return "private" in entry["mods"].split()
+
+
+def lakefile_extern_lib_blocks(stripped):
+    counts = {}
+    blocks = {}
+    lines = stripped.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^[ \t]*extern_lib[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b", lines[i])
+        if not m:
+            i += 1
+            continue
+        name = m.group(1)
+        counts[name] = counts.get(name, 0) + 1
+        block_lines = [lines[i]]
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j]
+            if nxt.strip() == "":
+                break
+            if nxt[0] in " \t":
+                block_lines.append(nxt)
+                j += 1
+            else:
+                break
+        blocks.setdefault(name, "\n".join(block_lines))
+        i = j
+    return counts, blocks
+
+
+def parse_production_native_libs(stripped):
+    m = re.search(
+        r"productionNativeLibs\s*:\s*Array\s+String\s*:=\s*#\[([^\]]*)\]",
+        stripped,
+        re.S,
+    )
+    if not m:
+        return None
+    return re.findall(r'"([^"]*)"', m.group(1))
+
+
+def parse_root_sync_core_link(stripped):
+    core_lib_dir_decl = bool(re.search(
+        r'coreLibDir\s*:=\s*__dir__\s*/\s*"leanin-core"\s*/', stripped
+    ))
+    routes_to_core = bool(re.search(
+        r'if\s+name\s*==\s*"sync_core"\s+then\s+coreLibDir\s+else\s+libDir', stripped
+    ))
+    base_root_map = bool(re.search(
+        r'productionNativeLibs\.map\s*\(fun\s+name\s*=>\s*\(libDir\s*/\s*s!"lib\{name\}\.a"\)',
+        stripped,
+    ))
+    uses_root_lib_dir = base_root_map or bool(re.search(r"else\s+libDir\b", stripped))
+    if core_lib_dir_decl and routes_to_core and uses_root_lib_dir:
+        source = "core-package-build-dir"
+    elif (not core_lib_dir_decl) and base_root_map:
+        source = "root-build-dir"
+    else:
+        source = "unknown"
+    return {
+        "source": source,
+        "coreLibDirDeclared": 1 if core_lib_dir_decl else 0,
+        "syncCoreRoutedToCoreLib": 1 if routes_to_core else 0,
+        "productionLibsUseRootLibDir": 1 if uses_root_lib_dir else 0,
+    }
+
+
+def sync_core_block_facts(block):
+    return {
+        "present": 1 if block else 0,
+        "sourceExact": 1 if re.search(r'pkg\.dir\s*/\s*"c"\s*/\s*"sync_core\.c"', block) else 0,
+        "archiveExact": 1 if re.search(
+            r'pkg\.buildDir\s*/\s*"lib"\s*/\s*nameToStaticLib\s+"sync_core"', block
+        ) else 0,
+        "fPIC": 1 if re.search(r'"?-fPIC"?', block) else 0,
+        "pthread": 1 if re.search(r'"?-pthread"?', block) else 0,
+        "leanInclude": 1 if re.search(r'-I\{←\s*getLeanIncludeDir\}', block) else 0,
+        "O2": 1 if re.search(r'"?-O2"?', block) else 0,
+    }
+
+
+def extern_attr_names(stripped):
+    return EXTERN_ATTR_RE.findall(stripped)
+
+
+def np_sync_extern_names(stripped):
+    return [n for n in extern_attr_names(stripped) if n.startswith("np_sync_")]
+
+
+def policy_token_hits(text):
+    hits = []
+    for tok in CORE_POLICY_SUBSTRING_TOKENS:
+        n = text.count(tok)
+        if n:
+            hits.append((tok, n))
+    for tok in CORE_POLICY_EXACT_TOKENS:
+        n = exact_token_count(text, tok)
+        if n:
+            hits.append((tok, n))
+    return hits
+
+
+def production_policy_text_ok(text):
+    return len(policy_token_hits(text)) == 0
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1772,6 +2076,1109 @@ def check_base_equivalent_status(root):
 
 
 # ---------------------------------------------------------------------------------------------------
+# CP6 core native seam / operation callback contract / dependency boundary detector
+# ---------------------------------------------------------------------------------------------------
+
+HANDLE_NAMES = ("ChanCore", "SemCore", "WaitNode")
+
+
+def handle_ctor_names(block):
+    names = []
+    for m in re.finditer(r"\|\s*([A-Za-z_][A-Za-z0-9_']*)", block):
+        names.append(m.group(1))
+    lines = block.splitlines()
+    for idx, line in enumerate(lines):
+        if idx == 0 or not line[:1].isspace():
+            continue
+        s = line.strip()
+        if not s or s.startswith("|") or s.startswith("deriving") or s.startswith("@["):
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_']*)\s*(?:$|[({:\[])", s)
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def handle_field_names(block):
+    names = []
+    lines = block.splitlines()
+    if lines:
+        m = re.search(r"\bwhere\b(.*)$", lines[0])
+        if m and m.group(1).strip():
+            fm = re.match(r"^([A-Za-z_][A-Za-z0-9_']*)\s*:", m.group(1).strip())
+            if fm:
+                names.append(fm.group(1))
+    for idx, line in enumerate(lines):
+        if idx == 0 or not line[:1].isspace():
+            continue
+        s = line.strip()
+        if not s or s.startswith("deriving") or s.startswith("|"):
+            continue
+        prev = ""
+        for back in range(idx - 1, -1, -1):
+            if lines[back].strip():
+                prev = lines[back].strip()
+                break
+        if prev.endswith((":", "→", "->", "(", "{", "|", ",", ":=")):
+            continue
+        m = re.match(
+            r"^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)(?:\s+|$))*"
+            r"([A-Za-z_][A-Za-z0-9_']*)\s*(?::|\{|\(|$)",
+            s,
+        )
+        if m:
+            names.append(m.group(1))
+    return names
+
+
+def check_cp6_source(root):
+    rootp = Path(root)
+    lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    manifest_path = rootp / CORE_MANIFEST
+    manifest = parse_manifest(manifest_path)
+    pkgs = manifest_packages(manifest, manifest_path)
+
+    package_name_exact = 1 if (
+        len(lake["packages"]) == 1 and lake["packages"][0]["name"] == "«leanin-core»"
+    ) else 0
+    require_count = len(lake["requires"])
+    default_libs = lake["default_libs"]
+    default_lib_exact = 1 if (
+        len(default_libs) == 1
+        and default_libs[0]["name"] == "LeanInCore"
+        and "LeanInCore" in default_libs[0]["one"]
+        and "LeanInCore" in default_libs[0]["submodules"]
+    ) else 0
+    manifest_name_exact = 1 if manifest_name(manifest, manifest_path) == "«leanin-core»" else 0
+    manifest_package_count = len(pkgs)
+    manifest_sealean = 1 if any(
+        isinstance(p, dict) and "sealean" in json.dumps(p).lower() for p in pkgs
+    ) else 0
+
+    files = package_lean_files(root, CORE_DIR, "LeanInCore")
+    imports = []
+    core_policy_hits = []
+    for path in files:
+        raw = read_text(path)
+        stripped = strip_lean_comments_only(raw)
+        policy_text = strip_lean(raw)
+        rel = rel_posix(path, rootp)
+        for imp in imports_in_text(stripped):
+            imp["file"] = rel
+            imports.append(imp)
+        for tok, n in policy_token_hits(policy_text):
+            core_policy_hits.append((rel, tok, n))
+
+    def core_import_allowed(tok):
+        return tok in ("Std", "Init", "LeanInCore") or tok.startswith("LeanInCore.")
+
+    def import_forbidden(tok):
+        return tok.startswith("LeanIn.") or tok.startswith("LeanInCoreProofs") or "sealean" in tok.lower()
+
+    import_count = len(imports)
+    imports_allowed = 1 if all(core_import_allowed(i["token"]) for i in imports) else 0
+    forbidden_count = sum(1 for i in imports if import_forbidden(i["token"]))
+
+    core_root_stripped = strip_lean_comments_only(read_text(rootp / CORE_ROOT))
+    public_imports = [
+        i["token"] for i in imports_in_text(core_root_stripped) if i["public"]
+    ]
+    core_root_public_exact = 1 if (
+        len(public_imports) == len(CORE_PUBLIC_IMPORTS_SLICE2)
+        and sorted(public_imports) == sorted(CORE_PUBLIC_IMPORTS_SLICE2)
+        and all(public_imports.count(t) == 1 for t in CORE_PUBLIC_IMPORTS_SLICE2)
+    ) else 0
+
+    native_present = 1 if (rootp / CORE_NATIVE).is_file() else 0
+    ops_present = 1 if (rootp / CORE_OPS).is_file() else 0
+    native_raw = read_text(rootp / CORE_NATIVE) if native_present else ""
+    ops_raw = read_text(rootp / CORE_OPS) if ops_present else ""
+    native_stripped = strip_lean_comments_only(native_raw) if native_present else ""
+    ops_stripped = strip_lean_comments_only(ops_raw) if ops_present else ""
+
+    native_entries = top_level_decl_entries(native_stripped) if native_present else []
+    opaque_exact = 1
+    for nm in ("ChanCore", "SemCore", "WaitNode"):
+        ents = [e for e in native_entries if e["kind"] == "opaque" and e["name"] == nm]
+        if not (
+            len(ents) == 1
+            and not has_private_mod(ents[0])
+            and re.search(r"(?m)^\s*opaque\s+" + nm + r"\s*:\s*Type\b", ents[0]["block"])
+        ):
+            opaque_exact = 0
+    wrong_handle_decls = sum(
+        1 for e in native_entries
+        if e["kind"] in ("structure", "inductive", "class", "def", "abbrev")
+        and (
+            e["name"] in HANDLE_NAMES
+            or e["name"].split(".")[0] in HANDLE_NAMES
+            or e["name"].split(".")[-1] in HANDLE_NAMES
+        )
+    )
+    ctor_field_handles = 0
+    for e in native_entries:
+        if e["kind"] == "inductive":
+            ctor_field_handles += sum(
+                1 for c in handle_ctor_names(e["block"]) if c in HANDLE_NAMES
+            )
+        elif e["kind"] in ("structure", "class"):
+            ctor_field_handles += sum(
+                1 for f in handle_field_names(e["block"]) if f in HANDLE_NAMES
+            )
+    opaque_handles_exact = 1 if (opaque_exact == 1 and wrong_handle_decls == 0 and ctor_field_handles == 0) else 0
+
+    send_entries = [e for e in native_entries if e["kind"] == "inductive" and e["name"] == "ChanSendFast"]
+    recv_entries = [e for e in native_entries if e["kind"] == "inductive" and e["name"] == "ChanRecvFast"]
+    send_fast_exact = 1 if (
+        len(send_entries) == 1
+        and not has_private_mod(send_entries[0])
+        and re.search(r"(?m)^\s*inductive\s+ChanSendFast\s*\(\s*w\s*:\s*Type\s*\)", send_entries[0]["block"])
+    ) else 0
+    recv_fast_exact = 1 if (
+        len(recv_entries) == 1
+        and not has_private_mod(recv_entries[0])
+        and re.search(r"(?m)^\s*inductive\s+ChanRecvFast\s*\(\s*α\s+w\s*:\s*Type\s*\)", recv_entries[0]["block"])
+    ) else 0
+
+    native_externs = np_sync_extern_names(native_stripped) if native_present else []
+    native_extern_counts = Counter(native_externs)
+    extern_set_exact = 1 if (
+        len(native_externs) == len(PINNED_NP_SYNC_EXTERNS)
+        and sorted(native_externs) == PINNED_NP_SYNC_EXTERNS
+        and all(native_extern_counts[n] == 1 for n in PINNED_NP_SYNC_EXTERNS)
+    ) else 0
+
+    generic_ok = 0
+    for name, (ext, use_pat) in NATIVE_GENERIC_BINDINGS.items():
+        ents = [e for e in native_entries if e["kind"] == "opaque" and e["name"] == name]
+        if len(ents) != 1 or has_private_mod(ents[0]):
+            continue
+        block = ents[0]["block"]
+        has_w_param = bool(re.search(
+            r"[({]\s*(?:[^\s:(){}]+[ \t]+)*w\s*:\s*Type\b", block
+        ))
+        uses_w = bool(re.search(use_pat, block))
+        has_ext = bool(re.search(r'@\[\s*extern\s+"' + re.escape(ext) + r'"\s*\]', block))
+        if has_w_param and uses_w and has_ext:
+            generic_ok += 1
+    generic_bindings_exact = 1 if generic_ok == len(NATIVE_GENERIC_BINDINGS) else 0
+
+    native_code = strip_lean(native_raw) if native_present else ""
+    native_forbidden_count = sum(
+        exact_token_count(native_code, tok) for tok in NATIVE_FORBIDDEN_EXACT
+    ) if native_present else 0
+
+    ops_imports = imports_in_text(ops_stripped) if ops_present else []
+    ops_imports_only_std = 1 if (
+        len(ops_imports) == 1 and ops_imports[0]["token"] == "Std"
+    ) else 0
+    ops_entries = top_level_decl_entries(ops_stripped) if ops_present else []
+    cp_entries = [
+        e for e in ops_entries
+        if e["kind"] == "structure" and e["name"] == "CancelPort" and not has_private_mod(e)
+    ]
+    cancelport_fields_exact = 0
+    if len(cp_entries) == 1:
+        fields = []
+        malformed = 0
+        for line in cp_entries[0]["block"].splitlines()[1:]:
+            if not line.strip():
+                continue
+            if not line[0].isspace():
+                break
+            m = re.match(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$", line)
+            if not m:
+                malformed = 1
+                break
+            fields.append((m.group(1), re.sub(r"\s+", " ", m.group(2).strip())))
+        expected_fields = {
+            "isSet": "BaseIO Bool",
+            "watch": "IO Unit → IO (Option Nat)",
+            "unwatch": "Nat → IO Unit",
+        }
+        if malformed == 0 and len(fields) == 3 and dict(fields) == expected_fields:
+            cancelport_fields_exact = 1
+
+    po_entries = [
+        e for e in ops_entries
+        if e["kind"] == "inductive" and e["name"] == "ParkOutcome" and not has_private_mod(e)
+    ]
+    park_constructors_exact = 0
+    if len(po_entries) == 1:
+        ctors = []
+        for line in po_entries[0]["block"].splitlines()[1:]:
+            if not line.strip():
+                continue
+            if not line[0].isspace():
+                break
+            m = re.match(r"^\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)", line)
+            if m:
+                ctors.append(m.group(1))
+        if len(ctors) == 3 and sorted(ctors) == ["cancelled", "parked", "served"]:
+            park_constructors_exact = 1
+
+    wo_entries = [
+        e for e in ops_entries
+        if e["kind"] == "def" and e["name"] == "CancelPort.watchOr" and not has_private_mod(e)
+    ]
+    watchor_exact = 0
+    if len(wo_entries) == 1:
+        sig_part = wo_entries[0]["block"].split(":=", 1)[0]
+        sig_norm = re.sub(r"\s+", " ", sig_part.strip())
+        if sig_norm == "def CancelPort.watchOr (p : CancelPort) (onCancel onCancelled : IO Unit) : IO (Option Nat)":
+            watchor_exact = 1
+
+    policy_hits_total = sum(n for _, _, n in core_policy_hits)
+    policy_names = sorted({tok for _, tok, _ in core_policy_hits})
+    facts = [
+        ("cp6CorePackageNameExact", package_name_exact),
+        ("cp6CoreRequireCount", require_count),
+        ("cp6CoreDefaultLibExact", default_lib_exact),
+        ("cp6CoreManifestNameExact", manifest_name_exact),
+        ("cp6CoreManifestPackageCount", manifest_package_count),
+        ("cp6CoreManifestSealeanEntry", manifest_sealean),
+        ("cp6CoreLeanFileCount", len(files)),
+        ("cp6CoreImportCount", import_count),
+        ("cp6CoreImportsAllowed", imports_allowed),
+        ("cp6CoreForbiddenImportCount", forbidden_count),
+        ("cp6CoreRootPublicImportCount", len(public_imports)),
+        ("cp6CoreRootPublicImportsExact", core_root_public_exact),
+        ("cp6NativePresent", native_present),
+        ("cp6OpsPresent", ops_present),
+        ("cp6OpaqueHandlesExact", opaque_handles_exact),
+        ("cp6OpaqueWrongShapeCount", wrong_handle_decls + ctor_field_handles),
+        ("cp6ChanSendFastExact", send_fast_exact),
+        ("cp6ChanRecvFastExact", recv_fast_exact),
+        ("cp6ExternNameCount", len(native_externs)),
+        ("cp6ExternSetExact", extern_set_exact),
+        ("cp6GenericBindingsExact", generic_bindings_exact),
+        ("cp6NativeForbiddenTokenCount", native_forbidden_count),
+        ("cp6OpsImportsOnlyStd", ops_imports_only_std),
+        ("cp6CancelPortFieldsExact", cancelport_fields_exact),
+        ("cp6ParkOutcomeConstructorsExact", park_constructors_exact),
+        ("cp6WatchOrSignatureExact", watchor_exact),
+        ("cp6CorePolicyTokenCount", policy_hits_total),
+        ("cp6CorePolicyTokens", ",".join(policy_names) if policy_names else "none"),
+    ]
+    status = 0 if (
+        package_name_exact == 1
+        and require_count == 0
+        and default_lib_exact == 1
+        and manifest_name_exact == 1
+        and manifest_package_count == 0
+        and manifest_sealean == 0
+        and imports_allowed == 1
+        and forbidden_count == 0
+        and core_root_public_exact == 1
+        and native_present == 1
+        and ops_present == 1
+        and opaque_handles_exact == 1
+        and send_fast_exact == 1
+        and recv_fast_exact == 1
+        and extern_set_exact == 1
+        and generic_bindings_exact == 1
+        and native_forbidden_count == 0
+        and ops_imports_only_std == 1
+        and cancelport_fields_exact == 1
+        and park_constructors_exact == 1
+        and watchor_exact == 1
+        and policy_hits_total == 0
+    ) else 1
+    return status, facts
+
+
+# ---------------------------------------------------------------------------------------------------
+# CP7 sync_core.c and native-extern path/ownership migration detector
+# ---------------------------------------------------------------------------------------------------
+
+def waiter_instantiation_paths(stripped):
+    sites = []
+    pattern = re.compile(r"\(\s*w\s*:=\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
+    for m in pattern.finditer(stripped):
+        i = m.start()
+        while True:
+            j = i
+            while j > 0 and stripped[j - 1] in " \t\r\n":
+                j -= 1
+            if j > 0 and stripped[j - 1] == ")":
+                depth = 0
+                k = j - 1
+                while k >= 0:
+                    if stripped[k] == ")":
+                        depth += 1
+                    elif stripped[k] == "(":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k -= 1
+                if k < 0:
+                    break
+                i = k
+                continue
+            break
+        j = i
+        while j > 0 and stripped[j - 1] in " \t\r\n":
+            j -= 1
+        k = j
+        while k > 0 and (stripped[k - 1].isalnum() or stripped[k - 1] in "_'"):
+            k -= 1
+        while k > 0 and stripped[k - 1] == ".":
+            k2 = k - 1
+            while k2 > 0 and (stripped[k2 - 1].isalnum() or stripped[k2 - 1] in "_'"):
+                k2 -= 1
+            if k2 == k - 1:
+                break
+            k = k2
+        sites.append({
+            "callee": stripped[k:j],
+            "waiter": m.group(1),
+            "line": stripped.count("\n", 0, m.start()) + 1,
+        })
+    return sites
+
+
+def check_cp7(root, expected_sha=SYNC_C_SHA256, expected_lines=SYNC_C_LINES):
+    rootp = Path(root)
+    sync_paths = sorted(
+        rel_posix(p, rootp)
+        for p in walk_files(rootp, pruned=True)
+        if p.is_file() and p.name == "sync_core.c"
+    )
+    old_present = 1 if (rootp / OLD_SYNC_C).exists() else 0
+    new_present = 1 if (rootp / CORE_SYNC_C).is_file() else 0
+    new_nonempty = 0
+    new_lines = 0
+    new_sha = "none"
+    if new_present:
+        data = read_bytes(rootp / CORE_SYNC_C)
+        new_nonempty = 1 if len(data) > 0 else 0
+        new_lines = len(data.splitlines())
+        new_sha = sha256_bytes(data)
+    path_exact = 1 if sync_paths == [CORE_SYNC_C] else 0
+    sha_exact = 1 if new_sha == expected_sha else 0
+    lines_exact = 1 if new_lines == expected_lines else 0
+    forbidden_prefixes = ("LeanIn/", "tests/", "bench/", "leanin-core-proofs/", "c/")
+    forbidden_copies = sum(
+        1 for p in sync_paths
+        if p != CORE_SYNC_C and any(p.startswith(pref) for pref in forbidden_prefixes)
+    )
+    path_facts = [
+        ("syncCorePathCount", len(sync_paths)),
+        ("syncCorePaths", ",".join(sync_paths) if sync_paths else "none"),
+        ("syncCorePathExact", path_exact),
+        ("oldSyncCorePresent", old_present),
+        ("newSyncCorePresent", new_present),
+        ("newSyncCoreNonempty", new_nonempty),
+        ("newSyncCoreLineCount", new_lines),
+        ("newSyncCoreSha256Exact", sha_exact),
+        ("forbiddenSyncCoreCopyCount", forbidden_copies),
+    ]
+    if not (
+        path_exact == 1
+        and old_present == 0
+        and new_present == 1
+        and new_nonempty == 1
+        and lines_exact == 1
+        and sha_exact == 1
+        and forbidden_copies == 0
+    ):
+        return 1, path_facts
+
+    core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    root_lake = parse_lakefile(rootp / "lakefile.lean")
+    core_counts, core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
+    root_counts, _root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
+    core_extern_exact = 1 if core_counts == {"sync_core": 1} else 0
+    expected_root_counts = {name: 1 for name in ROOT_EXTERN_LIBS_SLICE2}
+    root_extern_exact = 1 if root_counts == expected_root_counts else 0
+    block_facts = sync_core_block_facts(core_blocks.get("sync_core", ""))
+    core_block_ok = 1 if all(block_facts[k] == 1 for k in (
+        "present", "sourceExact", "archiveExact", "fPIC", "pthread", "leanInclude", "O2"
+    )) else 0
+
+    task_stripped = strip_lean_comments_only(read_text(rootp / "LeanIn/Task/Sync.lean"))
+    task_entries = top_level_decl_entries(task_stripped)
+    task_extern_attr_count = len(re.findall(r"@\[\s*extern\b", task_stripped))
+    task_native_ns_count = sum(
+        1 for ns in namespaces_in_text(task_stripped) if "Native" in ns["name"].split(".")
+    )
+    task_imports = imports_in_text(task_stripped)
+    task_public_imports = {i["token"] for i in task_imports if i["public"]}
+    task_public_imports_core = 1 if (
+        "LeanInCore.Native.SyncCore" in task_public_imports
+        and "LeanInCore.Sync.Ops" in task_public_imports
+    ) else 0
+    task_private_opaque_handles = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] == "opaque"
+        and e["name"] in ("ChanCore", "SemCore", "WaitNode")
+    )
+    task_private_fast = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] in ("opaque", "inductive", "structure", "def", "abbrev", "class")
+        and e["name"] in ("ChanSendFast", "ChanRecvFast")
+    )
+
+    native_present = 1 if (rootp / CORE_NATIVE).is_file() else 0
+    native_stripped = strip_lean_comments_only(read_text(rootp / CORE_NATIVE)) if native_present else ""
+    native_externs = np_sync_extern_names(native_stripped) if native_present else []
+    native_extern_counts = Counter(native_externs)
+    native_extern_exact = 1 if (
+        len(native_externs) == len(PINNED_NP_SYNC_EXTERNS)
+        and sorted(native_externs) == PINNED_NP_SYNC_EXTERNS
+        and all(native_extern_counts[n] == 1 for n in PINNED_NP_SYNC_EXTERNS)
+    ) else 0
+    native_matches_base = 1 if sorted(set(native_externs)) == PINNED_NP_SYNC_EXTERNS else 0
+    native_concrete_waiter_count = (
+        exact_token_count(native_stripped, "ChanWaiter")
+        + exact_token_count(native_stripped, "SemWaiter")
+    ) if native_present else 0
+
+    cancel_entries = [e for e in task_entries if e["kind"] == "def" and e["name"] == "cancelPort"]
+    cancel_exact = 0
+    if len(cancel_entries) == 1:
+        parts = cancel_entries[0]["block"].split(":=", 1)
+        sig = re.sub(r"\s+", " ", parts[0]).strip()
+        body = parts[1] if len(parts) > 1 else ""
+        sig_ok = bool(re.match(
+            r"^(?:@\[[^\]]*\] )?(?:(?:private|protected|noncomputable|partial|unsafe|nonrec) )*"
+            r"def cancelPort \(c : Cancel\) : CancelPort$",
+            sig,
+        ))
+        field_names = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:=", body)
+        fields_ok = len(field_names) == 3 and set(field_names) == {"isSet", "watch", "unwatch"}
+        is_set_ok = bool(re.search(r"\bisSet\s*:=\s*(?:c\.isSet|Cancel\.isSet\s+c\b)", body))
+        watch_ok = bool(re.search(
+            r"\bwatch\s*:=\s*fun\s+[A-Za-z_][A-Za-z0-9_]*\s*=>\s*Cancel\.watch\s+c\b", body
+        ))
+        unwatch_ok = bool(re.search(
+            r"\bunwatch\s*:=\s*fun\s+[A-Za-z_][A-Za-z0-9_]*\s*=>\s*Cancel\.unwatch\s+c\b", body
+        ))
+        if sig_ok and fields_ok and is_set_ok and watch_ok and unwatch_ok:
+            cancel_exact = 1
+
+    inst_sites = waiter_instantiation_paths(task_stripped)
+    inst_types = [s["waiter"] for s in inst_sites]
+    inst_callees = [s["callee"] for s in inst_sites]
+    inst_counts = Counter(inst_types)
+    inst_callee_counts = Counter(inst_callees)
+    inst_callee_exact = 1 if (
+        set(inst_callees) == set(NATIVE_GENERIC_BINDINGS)
+        and all(c in NATIVE_GENERIC_BINDINGS for c in inst_callees)
+    ) else 0
+    inst_exact = 1 if (
+        dict(inst_counts) == {"ChanWaiter": 12, "SemWaiter": 3}
+        and len(inst_sites) == 15
+        and inst_callee_exact == 1
+    ) else 0
+    task_w_assign_total = len(re.findall(r"\bw\s*:=", task_stripped))
+
+    prod_dirs = ["LeanIn", "leanin-core", "leanin-core-proofs"]
+    extern_files = {}
+    leanin_sync_count = 0
+    proofs_sync_count = 0
+    for d in prod_dirs:
+        base = rootp / d
+        if not base.is_dir():
+            continue
+        for p in walk_files(base, pruned=True):
+            if p.suffix != ".lean" or not p.is_file():
+                continue
+            rel = rel_posix(p, rootp)
+            if "tests" in Path(rel).parts:
+                continue
+            stripped = strip_lean_comments_only(read_text(p))
+            names = np_sync_extern_names(stripped)
+            if names:
+                extern_files[rel] = names
+                if d == "LeanIn":
+                    leanin_sync_count += len(names)
+                elif d == "leanin-core-proofs":
+                    proofs_sync_count += len(names)
+    total_prod_externs = sum(len(v) for v in extern_files.values())
+    native_file_externs = extern_files.get(CORE_NATIVE, [])
+    native_externs_prod_only = 1 if (
+        sorted(extern_files) == [CORE_NATIVE]
+        and len(native_file_externs) == len(PINNED_NP_SYNC_EXTERNS)
+        and sorted(native_file_externs) == PINNED_NP_SYNC_EXTERNS
+        and all(Counter(native_file_externs)[n] == 1 for n in PINNED_NP_SYNC_EXTERNS)
+    ) else 0
+
+    sync_ns_files = []
+    for p in walk_files(rootp, pruned=True):
+        if p.suffix != ".lean" or not p.is_file():
+            continue
+        stripped = strip_lean(read_text(p))
+        if any(ns["name"] == "LeanInCore.Native.SyncCore" for ns in namespaces_in_text(stripped)):
+            sync_ns_files.append(rel_posix(p, rootp))
+    sync_ns_files.sort()
+    sync_ns_exact = 1 if sync_ns_files == [CORE_NATIVE] else 0
+
+    facts = path_facts + [
+        ("coreExternLibSetExact", core_extern_exact),
+        ("coreExternLibNames", ",".join(sorted(core_counts)) if core_counts else "none"),
+        ("rootExternLibSetExact", root_extern_exact),
+        ("rootExternLibNames", ",".join(sorted(root_counts)) if root_counts else "none"),
+        ("coreSyncBlockSourceExact", block_facts["sourceExact"]),
+        ("coreSyncBlockArchiveExact", block_facts["archiveExact"]),
+        ("coreSyncBlockFlagsExact", core_block_ok),
+        ("taskSyncExternAttrCount", task_extern_attr_count),
+        ("taskSyncNativeNamespaceCount", task_native_ns_count),
+        ("taskSyncPublicImportsCore", task_public_imports_core),
+        ("taskSyncPrivateOpaqueHandleCount", task_private_opaque_handles),
+        ("taskSyncPrivateFastTypeCount", task_private_fast),
+        ("coreNativePresent", native_present),
+        ("coreNativeExternCount", len(native_externs)),
+        ("coreNativeExternSetExact", native_extern_exact),
+        ("coreNativeExternMatchesBasePinned", native_matches_base),
+        ("coreNativeConcreteWaiterCount", native_concrete_waiter_count),
+        ("taskSyncCancelPortMappingExact", cancel_exact),
+        ("taskSyncWaiterInstantiationTotal", sum(inst_counts.values())),
+        ("taskSyncChanWaiterInstantiations", inst_counts.get("ChanWaiter", 0)),
+        ("taskSyncSemWaiterInstantiations", inst_counts.get("SemWaiter", 0)),
+        ("taskSyncOtherWaiterInstantiations", sum(v for k, v in inst_counts.items() if k not in ("ChanWaiter", "SemWaiter"))),
+        ("taskSyncWaiterAssignTotal", task_w_assign_total),
+        ("taskSyncGenericInstantiationsCalleeExact", inst_callee_exact),
+        ("taskSyncGenericInstantiationCallees", ",".join(
+            f"{k}:{v}" for k, v in sorted(inst_callee_counts.items())
+        ) if inst_callee_counts else "none"),
+        ("taskSyncGenericInstantiationsExact", inst_exact),
+        ("productionSyncExternTotal", total_prod_externs),
+        ("productionSyncExternFiles", ",".join(sorted(extern_files)) if extern_files else "none"),
+        ("productionSyncExternNativeOnly", native_externs_prod_only),
+        ("productionSyncExternLeanInCount", leanin_sync_count),
+        ("productionSyncExternProofsCount", proofs_sync_count),
+        ("coreNativeNamespaceFilesExact", sync_ns_exact),
+        ("coreNativeNamespaceFiles", ",".join(sync_ns_files) if sync_ns_files else "none"),
+    ]
+    status = 0 if (
+        core_extern_exact == 1
+        and root_extern_exact == 1
+        and core_block_ok == 1
+        and task_extern_attr_count == 0
+        and task_native_ns_count == 0
+        and task_public_imports_core == 1
+        and task_private_opaque_handles == 0
+        and task_private_fast == 0
+        and native_present == 1
+        and native_extern_exact == 1
+        and native_matches_base == 1
+        and native_concrete_waiter_count == 0
+        and cancel_exact == 1
+        and inst_exact == 1
+        and inst_callee_exact == 1
+        and task_w_assign_total == 15
+        and total_prod_externs == 25
+        and native_externs_prod_only == 1
+        and leanin_sync_count == 0
+        and proofs_sync_count == 0
+        and sync_ns_exact == 1
+    ) else 1
+    return status, facts
+
+
+# ---------------------------------------------------------------------------------------------------
+# CP8 single loader / flat static archive / copied closure detectors
+# ---------------------------------------------------------------------------------------------------
+
+def cp8_root_sync_archive_absent(root):
+    archive = Path(root) / ".lake/build/lib/libsync_core.a"
+    present = 1 if archive.exists() else 0
+    facts = [
+        ("rootSyncArchiveAbsent", 1 if present == 0 else 0),
+        ("rootSyncArchivePresent", present),
+    ]
+    return (0 if present == 0 else 1), facts
+
+
+def check_cp8_source(root):
+    rootp = Path(root)
+    core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    root_lake = parse_lakefile(rootp / "lakefile.lean")
+    core_counts, core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
+    root_counts, _root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
+    core_sync_count = core_counts.get("sync_core", 0)
+    core_block = sync_core_block_facts(core_blocks.get("sync_core", ""))
+    root_sync_count = root_counts.get("sync_core", 0)
+    prod_libs = parse_production_native_libs(root_lake["stripped"])
+    prod_includes = 1 if prod_libs is not None and "sync_core" in prod_libs else 0
+    link = parse_root_sync_core_link(root_lake["stripped"])
+    facts = [
+        ("cp8CoreSyncExternCount", core_sync_count),
+        ("cp8CoreSyncSourceExact", core_block["sourceExact"] if core_sync_count == 1 else 0),
+        ("cp8CoreSyncArchiveExact", core_block["archiveExact"] if core_sync_count == 1 else 0),
+        ("cp8RootSyncExternCount", root_sync_count),
+        ("cp8RootProductionNativeLibs", ",".join(prod_libs) if prod_libs else "none"),
+        ("cp8RootProductionNativeIncludesSync", prod_includes),
+        ("cp8RootSyncLinkSource", link["source"]),
+        ("cp8RootCoreLibDirDeclared", link["coreLibDirDeclared"]),
+        ("cp8RootSyncCoreRoutedToCoreLib", link["syncCoreRoutedToCoreLib"]),
+        ("cp8RootProductionLibsUseRootLibDir", link["productionLibsUseRootLibDir"]),
+    ]
+    status = 0 if (
+        core_sync_count == 1
+        and core_block["sourceExact"] == 1
+        and core_block["archiveExact"] == 1
+        and root_sync_count == 0
+        and prod_includes == 1
+        and link["source"] == "core-package-build-dir"
+        and link["coreLibDirDeclared"] == 1
+        and link["syncCoreRoutedToCoreLib"] == 1
+        and link["productionLibsUseRootLibDir"] == 1
+    ) else 1
+    return status, facts
+
+
+def cp8_filter_undefined_file(path):
+    text = read_text(path)
+    forbidden_re = re.compile(r"^(np_|uv_|lp_leanin_x2dcore_)")
+    hits = []
+    for line in text.splitlines():
+        toks = line.split()
+        if not toks:
+            continue
+        sym = toks[-1]
+        if forbidden_re.match(sym):
+            hits.append(sym)
+    facts = [
+        ("undefinedForbiddenCount", len(hits)),
+        ("undefinedForbiddenSymbols", ",".join(hits[:20]) if hits else "none"),
+    ]
+    return (0 if not hits else 1), facts
+
+
+def cp8_filter_needed_file(path):
+    text = read_text(path)
+    entries = re.findall(r"\(NEEDED\)[^\n]*\[([^\]]+)\]", text)
+    forbidden_re = re.compile(r"^lib(netuv|pinned_cell|lane_handoff_|sync_core|.*LeanInCore)")
+    hits = [e for e in entries if forbidden_re.match(e)]
+    facts = [
+        ("neededCount", len(entries)),
+        ("neededEntries", ",".join(entries) if entries else "none"),
+        ("forbiddenNeededCount", len(hits)),
+        ("forbiddenNeededEntries", ",".join(hits) if hits else "none"),
+    ]
+    return (0 if not hits else 1), facts
+
+
+def cp8_filter_bench_file(path):
+    text = read_text(path)
+    hits = []
+    for line in text.splitlines():
+        toks = line.split()
+        if not toks:
+            continue
+        sym = toks[-1]
+        if re.match(r"^(np_pinned_bench_cell_|np_pinned_probe_)", sym):
+            hits.append(sym)
+    facts = [
+        ("benchSymbolCount", len(hits)),
+        ("benchSymbols", ",".join(hits[:20]) if hits else "none"),
+    ]
+    return (0 if not hits else 1), facts
+
+
+def cp8_member_name_valid(name):
+    n = name.strip()
+    if not n:
+        return False
+    if "/" in n:
+        return False
+    if n.endswith(".a") or n.endswith(".a.export") or n.endswith(".so"):
+        return False
+    if ".a(" in n or ".so(" in n:
+        return False
+    return n.endswith(".o") or n.endswith(".o.export")
+
+
+def cp8_member_list_file(path):
+    text = read_text(path)
+    members = [line.strip() for line in text.splitlines() if line.strip()]
+    invalid = [m for m in members if not cp8_member_name_valid(m)]
+    facts = [
+        ("archiveMemberCount", len(members)),
+        ("archiveInvalidMemberCount", len(invalid)),
+        ("archiveInvalidMembers", ",".join(invalid[:20]) if invalid else "none"),
+    ]
+    status = 0 if members and not invalid else 1
+    return status, facts
+
+
+def check_cp8_closure(root):
+    rootp = Path(root)
+    if not rootp.is_dir():
+        fail_setup(f"closure directory is absent: {root}")
+    files = [p for p in walk_files(rootp, pruned=False) if p.is_file()]
+    so_files = sorted(rel_posix(p, rootp) for p in files if p.name.endswith(".so"))
+    a_files = sorted(rel_posix(p, rootp) for p in files if p.name.endswith(".a"))
+    so_exact = 1 if so_files == [CP8_CLOSURE_LOADER] else 0
+    missing_oleans = [rel for rel in CP8_CLOSURE_OLEANS if not (rootp / rel).is_file()]
+    present_oleans = len(CP8_CLOSURE_OLEANS) - len(missing_oleans)
+    facts = [
+        ("closureSoCount", len(so_files)),
+        ("closureSoPaths", ",".join(so_files) if so_files else "none"),
+        ("closureSoExact", so_exact),
+        ("closureACount", len(a_files)),
+        ("closureAPaths", ",".join(a_files) if a_files else "none"),
+        ("closureRequiredOleanCount", len(CP8_CLOSURE_OLEANS)),
+        ("closureRequiredOleansPresent", present_oleans),
+        ("closureMissingOleans", ",".join(missing_oleans) if missing_oleans else "none"),
+    ]
+    status = 0 if so_exact == 1 and len(a_files) == 0 and not missing_oleans else 1
+    return status, facts
+
+
+# ---------------------------------------------------------------------------------------------------
+# Slice 2 base role detectors
+# ---------------------------------------------------------------------------------------------------
+
+SLICE2_ABSENCE_PATHS = [CORE_NATIVE, CORE_OPS, CORE_SYNC_C, "leanin-core/c"]
+SLICE2_SEAM_NAMES = {
+    "ChanCore", "SemCore", "WaitNode", "ChanSendFast", "ChanRecvFast",
+    "CancelPort", "ParkOutcome", "watchOr",
+}
+
+
+def cancel_port_watchor_count(root):
+    rootp = Path(root)
+    total = 0
+    for d in ["LeanIn", "leanin-core"]:
+        base = rootp / d
+        if not base.is_dir():
+            continue
+        for p in walk_files(base, pruned=True):
+            if p.suffix != ".lean" or not p.is_file():
+                continue
+            raw = read_text(p)
+            if "CancelPort" not in raw and "watchOr" not in raw:
+                continue
+            stripped = strip_lean(raw)
+            total += exact_token_count(stripped, "CancelPort")
+            total += exact_token_count(stripped, "watchOr")
+    return total
+
+
+def old_model_namespace_count(root):
+    rootp = Path(root)
+    count = 0
+    for d in ["LeanIn", "leanin-core"]:
+        base = rootp / d
+        if not base.is_dir():
+            continue
+        for p in walk_files(base, pruned=True):
+            if p.suffix != ".lean" or not p.is_file():
+                continue
+            raw = read_text(p)
+            if "LeanIn.Model.RuntimeContract" not in raw:
+                continue
+            stripped = strip_lean(raw)
+            for ns in namespaces_in_text(stripped):
+                if ns["name"] == "LeanIn.Model.RuntimeContract" or ns["name"].startswith("LeanIn.Model.RuntimeContract."):
+                    count += 1
+    return count
+
+
+def check_slice2_base_absence(root):
+    rootp = Path(root)
+    required = ["lakefile.lean", "LeanIn/Task/Sync.lean", OLD_SYNC_C, CORE_LAKEFILE, CORE_ROOT, CORE_MODEL]
+    for rel in required:
+        if not (rootp / rel).is_file():
+            fail_setup(f"Slice 2 base archive lacks required file {rel}: {root}")
+    if not (rootp / CORE_DIR).is_dir():
+        fail_setup(f"Slice 2 base archive lacks required directory {CORE_DIR}: {root}")
+
+    path_fact_names = [
+        (CORE_NATIVE, "coreNativeSyncCorePresent"),
+        (CORE_OPS, "coreSyncOpsPresent"),
+        (CORE_SYNC_C, "coreSyncCPresent"),
+        ("leanin-core/c", "coreCDirPresent"),
+    ]
+    path_facts = [(key, file_present(rootp, rel)) for rel, key in path_fact_names]
+    all_absent = all(file_present(rootp, rel) == 0 for rel in SLICE2_ABSENCE_PATHS)
+
+    core_lean_paths = sorted(
+        rel_posix(p, rootp)
+        for p in walk_files(rootp / CORE_DIR, pruned=True)
+        if p.suffix == ".lean" and p.is_file()
+        and rel_posix(p, rootp) != CORE_LAKEFILE
+    )
+    expected_core_lean = sorted([CORE_ROOT, CORE_MODEL])
+    core_modules_exact = 1 if core_lean_paths == expected_core_lean else 0
+
+    core_root_stripped = strip_lean_comments_only(read_text(rootp / CORE_ROOT))
+    core_root_public = [
+        i["token"] for i in imports_in_text(core_root_stripped) if i["public"]
+    ]
+    core_root_public_exact = 1 if (
+        len(core_root_public) == 1 and core_root_public[0] == "LeanInCore.Model.RuntimeContract"
+    ) else 0
+
+    core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    core_counts, _core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
+    core_extern_lib_count = sum(core_counts.values())
+
+    core_seam_decls = 0
+    for p in walk_files(rootp / CORE_DIR, pruned=True):
+        if p.suffix != ".lean" or not p.is_file() or rel_posix(p, rootp) == CORE_LAKEFILE:
+            continue
+        stripped = strip_lean_comments_only(read_text(p))
+        for e in top_level_decl_entries(stripped):
+            parts = e["name"].split(".")
+            if parts[0] in SLICE2_SEAM_NAMES or parts[-1] in SLICE2_SEAM_NAMES:
+                core_seam_decls += 1
+
+    root_lake = parse_lakefile(rootp / "lakefile.lean")
+    root_counts, root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
+    expected_root = {name: 1 for name in sorted(ROOT_EXTERN_LIBS_SLICE2 + ["sync_core"])}
+    root_extern_set_exact = 1 if root_counts == expected_root else 0
+    root_sync_block = sync_core_block_facts(root_blocks.get("sync_core", ""))
+    prod_libs = parse_production_native_libs(root_lake["stripped"])
+    prod_includes_sync = 1 if prod_libs is not None and "sync_core" in prod_libs else 0
+    link = parse_root_sync_core_link(root_lake["stripped"])
+
+    task_stripped = strip_lean_comments_only(read_text(rootp / "LeanIn/Task/Sync.lean"))
+    task_entries = top_level_decl_entries(task_stripped)
+    task_native_ns = sum(1 for ns in namespaces_in_text(task_stripped) if ns["name"] == "Native")
+    private_handles = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] == "opaque"
+        and e["name"] in ("ChanCore", "SemCore", "WaitNode")
+        and re.search(r"(?m)^\s*private\s+opaque\s+" + e["name"] + r"\s*:\s*Type\b", e["block"])
+    )
+    fast_entries = [
+        e for e in task_entries
+        if has_private_mod(e) and e["kind"] == "inductive"
+        and e["name"] in ("ChanSendFast", "ChanRecvFast")
+    ]
+    fast_carries_chanwaiter = 1 if (
+        len(fast_entries) == 2
+        and all(re.search(r"List\s+ChanWaiter", e["block"]) for e in fast_entries)
+    ) else 0
+    task_extern_names = np_sync_extern_names(task_stripped)
+    task_extern_exact = 1 if (
+        len(task_extern_names) == len(PINNED_NP_SYNC_EXTERNS)
+        and sorted(task_extern_names) == PINNED_NP_SYNC_EXTERNS
+        and all(Counter(task_extern_names)[n] == 1 for n in PINNED_NP_SYNC_EXTERNS)
+    ) else 0
+    private_extern_count = 0
+    for e in task_entries:
+        names = np_sync_extern_names(e["block"])
+        if names and len(names) == 1 and has_private_mod(e) and e["kind"] == "opaque":
+            private_extern_count += 1
+    cancel_watchor = cancel_port_watchor_count(rootp)
+
+    facts = path_facts + [
+        ("coreLeanPaths", ",".join(core_lean_paths) if core_lean_paths else "none"),
+        ("coreModulesExact", core_modules_exact),
+        ("coreRootPublicImportCount", len(core_root_public)),
+        ("coreRootPublicImportExact", core_root_public_exact),
+        ("coreExternLibCount", core_extern_lib_count),
+        ("coreSeamDeclarationCount", core_seam_decls),
+        ("rootExternLibSetExact", root_extern_set_exact),
+        ("rootExternLibCount", sum(root_counts.values())),
+        ("rootSyncCoreBlockSourceExact", root_sync_block["sourceExact"]),
+        ("rootProductionNativeLibsIncludesSync", prod_includes_sync),
+        ("rootSyncCoreLinkSource", link["source"]),
+        ("taskSyncNativeNamespaceCount", task_native_ns),
+        ("taskSyncPrivateOpaqueHandleCount", private_handles),
+        ("taskSyncPrivateFastTypeCount", len(fast_entries)),
+        ("taskSyncPrivateFastCarriesChanWaiter", fast_carries_chanwaiter),
+        ("taskSyncExternCount", len(task_extern_names)),
+        ("taskSyncExternSetExact", task_extern_exact),
+        ("taskSyncPrivateExternCount", private_extern_count),
+        ("cancelPortWatchOrCount", cancel_watchor),
+    ]
+    status = 0 if (
+        all_absent
+        and core_modules_exact == 1
+        and core_root_public_exact == 1
+        and core_extern_lib_count == 0
+        and core_seam_decls == 0
+        and root_extern_set_exact == 1
+        and root_sync_block["sourceExact"] == 1
+        and prod_includes_sync == 1
+        and link["source"] == "root-build-dir"
+        and task_native_ns == 1
+        and private_handles == 3
+        and len(fast_entries) == 2
+        and fast_carries_chanwaiter == 1
+        and task_extern_exact == 1
+        and private_extern_count == 25
+        and cancel_watchor == 0
+    ) else 1
+    return status, facts
+
+
+def check_slice2_base_validity(root):
+    rootp = Path(root)
+    required = [CORE_LAKEFILE, CORE_ROOT, CORE_MODEL, "LeanIn/Task/Sync.lean", OLD_SYNC_C, "lakefile.lean"]
+    for rel in required:
+        if not (rootp / rel).is_file():
+            fail_setup(f"Slice 2 base detector-validity control lacks {rel}: {root}")
+
+    model_stripped = strip_lean_comments_only(read_text(rootp / CORE_MODEL))
+    model_ns_lines = [
+        ns["line"] for ns in namespaces_in_text(model_stripped)
+        if ns["name"] == "LeanInCore.Model.RuntimeContract"
+    ]
+    model_ns_line = model_ns_lines[0] if len(model_ns_lines) == 1 else 0
+    old_ns_count = old_model_namespace_count(rootp)
+
+    task_stripped = strip_lean_comments_only(read_text(rootp / "LeanIn/Task/Sync.lean"))
+    task_extern_names = np_sync_extern_names(task_stripped)
+    task_extern_exact = 1 if (
+        len(task_extern_names) == len(PINNED_NP_SYNC_EXTERNS)
+        and sorted(task_extern_names) == PINNED_NP_SYNC_EXTERNS
+        and all(Counter(task_extern_names)[n] == 1 for n in PINNED_NP_SYNC_EXTERNS)
+    ) else 0
+
+    root_lake = parse_lakefile(rootp / "lakefile.lean")
+    root_counts, root_blocks = lakefile_extern_lib_blocks(root_lake["stripped"])
+    root_sync_count = root_counts.get("sync_core", 0)
+    root_sync_block = sync_core_block_facts(root_blocks.get("sync_core", ""))
+    core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    core_counts, _core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
+    base_core_extern_count = sum(core_counts.values())
+
+    task_imports = [i["token"] for i in imports_in_text(task_stripped)]
+    expected_imports = sorted(["Std", "LeanIn.Task.Basic", "Std.Sync.Mutex"])
+    task_imports_exact = 1 if sorted(task_imports) == expected_imports else 0
+    cancel_watchor = cancel_port_watchor_count(rootp)
+
+    facts = [
+        ("baseModelNamespaceLine", model_ns_line),
+        ("baseOldModelNamespaceCount", old_ns_count),
+        ("baseTaskSyncExternCount", len(task_extern_names)),
+        ("baseTaskSyncExternSetExact", task_extern_exact),
+        ("baseRootSyncCoreExternCount", root_sync_count),
+        ("baseRootSyncCoreSourceExact", root_sync_block["sourceExact"]),
+        ("baseCoreExternLibCount", base_core_extern_count),
+        ("baseTaskSyncImportCount", len(task_imports)),
+        ("baseTaskSyncImportsExact", task_imports_exact),
+        ("baseTaskSyncImports", ",".join(sorted(task_imports)) if task_imports else "none"),
+        ("baseCancelPortWatchOrCount", cancel_watchor),
+    ]
+    status = 0 if (
+        model_ns_line == 43
+        and old_ns_count == 0
+        and task_extern_exact == 1
+        and root_sync_count >= 1
+        and root_sync_block["sourceExact"] == 1
+        and base_core_extern_count == 0
+        and task_imports_exact == 1
+        and cancel_watchor == 0
+    ) else 1
+    return status, facts
+
+
+def check_slice2_base_equivalent(root):
+    rootp = Path(root)
+    required = [CORE_LAKEFILE, CORE_ROOT, CORE_MODEL, "LeanIn/Task/Sync.lean", OLD_SYNC_C, "lakefile.lean"]
+    for rel in required:
+        if not (rootp / rel).is_file():
+            fail_setup(f"Slice 2 base equivalent-exposure check lacks {rel}: {root}")
+
+    core_lean_paths = sorted(
+        rel_posix(p, rootp)
+        for p in walk_files(rootp / CORE_DIR, pruned=True)
+        if p.suffix == ".lean" and p.is_file()
+        and rel_posix(p, rootp) != CORE_LAKEFILE
+    )
+    core_submodules = [rel for rel in core_lean_paths if rel != CORE_ROOT]
+    base_core_package_modules = len(core_submodules)
+    core_lake = parse_lakefile(rootp / CORE_LAKEFILE)
+    core_counts, _core_blocks = lakefile_extern_lib_blocks(core_lake["stripped"])
+    base_core_extern_libs = sum(core_counts.values())
+    core_native_file = 1 if (rootp / CORE_NATIVE).is_file() else 0
+    core_ops_file = 1 if (rootp / CORE_OPS).is_file() else 0
+    core_native_dir = 1 if (rootp / "leanin-core/LeanInCore/Native").is_dir() else 0
+    core_sync_dir = 1 if (rootp / "leanin-core/LeanInCore/Sync").is_dir() else 0
+    core_c_dir = 1 if (rootp / "leanin-core/c").exists() else 0
+
+    core_seam_decls = 0
+    for rel in core_lean_paths:
+        stripped = strip_lean_comments_only(read_text(rootp / rel))
+        for e in top_level_decl_entries(stripped):
+            parts = e["name"].split(".")
+            if parts[0] in SLICE2_SEAM_NAMES or parts[-1] in SLICE2_SEAM_NAMES:
+                core_seam_decls += 1
+
+    exposure_reasons = []
+    if core_native_file:
+        exposure_reasons.append("native-sync-core-module")
+    if core_ops_file:
+        exposure_reasons.append("sync-ops-module")
+    if base_core_extern_libs > 0:
+        exposure_reasons.append("core-extern-lib")
+    if core_seam_decls > 0:
+        exposure_reasons.append("core-seam-declaration")
+    exposure = 1 if exposure_reasons else 0
+
+    task_stripped = strip_lean_comments_only(read_text(rootp / "LeanIn/Task/Sync.lean"))
+    task_entries = top_level_decl_entries(task_stripped)
+    task_native_ns = sum(1 for ns in namespaces_in_text(task_stripped) if ns["name"] == "Native")
+    private_handles = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] == "opaque"
+        and e["name"] in ("ChanCore", "SemCore", "WaitNode")
+    )
+    private_fast = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] == "inductive"
+        and e["name"] in ("ChanSendFast", "ChanRecvFast")
+    )
+    private_park = sum(
+        1 for e in task_entries
+        if has_private_mod(e) and e["kind"] == "inductive"
+        and e["name"] == "ParkOutcome"
+    )
+    chan_waiter_private = any(
+        has_private_mod(e) and e["kind"] == "structure" and e["name"] == "ChanWaiter"
+        for e in task_entries
+    )
+    sem_waiter_private = any(
+        has_private_mod(e) and e["kind"] == "structure" and e["name"] == "SemWaiter"
+        for e in task_entries
+    )
+    typed_over = 1 if (
+        task_native_ns > 0
+        and "ChanWaiter" in task_stripped
+        and "SemWaiter" in task_stripped
+        and chan_waiter_private
+        and sem_waiter_private
+    ) else 0
+    if task_native_ns > 0 and typed_over == 1 and private_handles >= 3 and private_park >= 1:
+        role = "root-private-typed-over-LeanIn"
+    else:
+        role = "absent-or-other"
+    cancel_watchor = cancel_port_watchor_count(rootp)
+    facts = [
+        ("baseCorePackageModules", base_core_package_modules),
+        ("baseCoreExternLibs", base_core_extern_libs),
+        ("baseCoreNativeDirPresent", core_native_dir),
+        ("baseCoreSyncDirPresent", core_sync_dir),
+        ("baseCoreCDirPresent", core_c_dir),
+        ("baseCoreNativeSyncCoreFilePresent", core_native_file),
+        ("baseCoreSyncOpsFilePresent", core_ops_file),
+        ("baseCoreSeamDeclarationCount", core_seam_decls),
+        ("baseTaskNativeNamespaceCount", task_native_ns),
+        ("baseTaskPrivateHandleCount", private_handles),
+        ("baseTaskPrivateFastTypeCount", private_fast),
+        ("baseTaskPrivateParkOutcomeCount", private_park),
+        ("baseTaskTypedOverLeanInWaiters", typed_over),
+        ("baseTaskCancelPortWatchOrCount", cancel_watchor),
+        ("baseCancelPortContractPresent", 1 if cancel_watchor > 0 else 0),
+        ("baseNativeBindingsRole", role),
+        ("baseExposureReasons", ",".join(exposure_reasons) if exposure_reasons else "none"),
+        ("equivalentBoundary", exposure),
+        ("detected", exposure),
+        ("equivalentExposure", "core-native-seam-or-callback-contract-exposed" if exposure else "core-native-seam-and-callback-contract-absent"),
+        ("equivalentSurfaceUnderAnotherName", "core-package-native-seam-or-callback-contract" if exposure else "none"),
+    ]
+    return 0, facts
+
+
+# ---------------------------------------------------------------------------------------------------
 # Synthetic detector controls
 # ---------------------------------------------------------------------------------------------------
 
@@ -2157,6 +3564,644 @@ def controls_cp5(workdir):
     return 0
 
 
+def synthetic_native_sync_core_lean():
+    decls = [
+        ("np_sync_chan_new", "chanNew (capacity : Nat) : IO ChanCore"),
+        ("np_sync_chan_destroy", "chanDestroy (c : @& ChanCore) : BaseIO Unit"),
+        ("np_sync_chan_try_send", "chanTrySend {α w : Type} (c : @& ChanCore) (v : @& α) : BaseIO (ChanSendFast w)"),
+        ("np_sync_chan_try_recv", "chanTryRecv {α w : Type} (c : @& ChanCore) : BaseIO (ChanRecvFast α w)"),
+        ("np_sync_chan_close", "chanClose {w : Type} (c : @& ChanCore) : BaseIO (List w)"),
+        ("np_sync_chan_lock", "chanLock (c : @& ChanCore) : BaseIO Unit"),
+        ("np_sync_chan_unlock", "chanUnlock (c : @& ChanCore) : BaseIO Unit"),
+        ("np_sync_chan_send_ready_locked", "chanSendReadyLocked (c : @& ChanCore) : BaseIO UInt8"),
+        ("np_sync_chan_recv_ready_locked", "chanRecvReadyLocked (c : @& ChanCore) : BaseIO UInt8"),
+        ("np_sync_chan_park_send_locked", "chanParkSendLocked (c : @& ChanCore) (node : @& WaitNode) : BaseIO UInt8"),
+        ("np_sync_chan_park_recv_locked", "chanParkRecvLocked (c : @& ChanCore) (node : @& WaitNode) : BaseIO UInt8"),
+        ("np_sync_chan_attach_node", "chanAttachNode {w : Type} (c : @& ChanCore) (node : @& WaitNode) (waiter : w) : BaseIO UInt8"),
+        ("np_sync_chan_cancel_node", "chanCancelNode {w : Type} (c : @& ChanCore) (node : @& WaitNode) : BaseIO (Option w)"),
+        ("np_sync_sem_new", "semNew (permits : Nat) : IO SemCore"),
+        ("np_sync_sem_destroy", "semDestroy (s : @& SemCore) : BaseIO Unit"),
+        ("np_sync_sem_try_acquire", "semTryAcquire (s : @& SemCore) : BaseIO UInt8"),
+        ("np_sync_sem_release", "semRelease {w : Type} (s : @& SemCore) : BaseIO (List w)"),
+        ("np_sync_sem_lock", "semLock (s : @& SemCore) : BaseIO Unit"),
+        ("np_sync_sem_unlock", "semUnlock (s : @& SemCore) : BaseIO Unit"),
+        ("np_sync_sem_try_acquire_locked", "semTryAcquireLocked (s : @& SemCore) : BaseIO UInt8"),
+        ("np_sync_sem_park_locked", "semParkLocked (s : @& SemCore) (node : @& WaitNode) : BaseIO UInt8"),
+        ("np_sync_sem_attach_node", "semAttachNode {w : Type} (s : @& SemCore) (node : @& WaitNode) (waiter : w) : BaseIO UInt8"),
+        ("np_sync_sem_cancel_node", "semCancelNode {w : Type} (s : @& SemCore) (node : @& WaitNode) : BaseIO (Option w)"),
+        ("np_sync_node_new", "nodeNew : IO WaitNode"),
+        ("np_sync_node_destroy", "nodeDestroy (node : @& WaitNode) : BaseIO Unit"),
+    ]
+    lines = [
+        "module",
+        "public import Std",
+        "namespace LeanInCore.Native.SyncCore",
+        "opaque ChanCore : Type",
+        "opaque SemCore : Type",
+        "opaque WaitNode : Type",
+        "inductive ChanSendFast (w : Type) where",
+        "  | closed",
+        "inductive ChanRecvFast (α w : Type) where",
+        "  | empty",
+    ]
+    for ext, decl in decls:
+        lines.append(f'@[extern "{ext}"] opaque {decl}')
+    lines.append("end LeanInCore.Native.SyncCore")
+    lines.append("end")
+    return "\n".join(lines) + "\n"
+
+
+def synthetic_sync_ops_lean():
+    return """module
+
+public import Std
+
+namespace LeanInCore.Sync
+
+structure CancelPort where
+  isSet : BaseIO Bool
+  watch : IO Unit → IO (Option Nat)
+  unwatch : Nat → IO Unit
+
+inductive ParkOutcome where
+  | served
+  | cancelled
+  | parked
+
+deriving BEq, Repr
+
+def CancelPort.watchOr (p : CancelPort) (onCancel onCancelled : IO Unit) : IO (Option Nat) := do
+  pure none
+
+end LeanInCore.Sync
+end
+"""
+
+
+def cp6_valid_tree(base):
+    write_file(Path(base) / CORE_TOOLCHAIN, TOOLCHAIN_VALUE + "\n")
+    write_file(Path(base) / CORE_LAKEFILE, """import Lake
+open System Lake DSL
+
+package «leanin-core» where
+  version := v!"0.0.0"
+  fixedToolchain := true
+
+@[default_target] lean_lib LeanInCore where
+  globs := #[.one `LeanInCore, .submodules `LeanInCore]
+""")
+    write_file(Path(base) / CORE_MANIFEST, json.dumps({
+        "version": "1.3.0",
+        "packagesDir": ".lake/packages",
+        "packages": [],
+        "name": "«leanin-core»",
+        "lakeDir": ".lake",
+        "fixedToolchain": True,
+    }, indent=1))
+    write_file(Path(base) / CORE_ROOT, """module
+
+public import LeanInCore.Model.RuntimeContract
+public import LeanInCore.Native.SyncCore
+public import LeanInCore.Sync.Ops
+""")
+    write_file(Path(base) / CORE_MODEL, """module
+
+public import Std
+
+namespace LeanInCore.Model.RuntimeContract
+""")
+    write_file(Path(base) / CORE_NATIVE, synthetic_native_sync_core_lean())
+    write_file(Path(base) / CORE_OPS, synthetic_sync_ops_lean())
+
+
+def controls_cp6(workdir):
+    work = Path(workdir)
+    if work.exists():
+        shutil.rmtree(work)
+    positive = work / "positive"
+    cp6_valid_tree(positive)
+    status, facts = check_cp6_source(positive)
+    control_assert(status == 0, "CP6 positive core image was rejected: " + str(dict(facts)))
+
+    def positive_control(label, mutate):
+        copy = work / label
+        clone_tree(positive, copy)
+        mutate(copy)
+        st, fs = check_cp6_source(copy)
+        control_assert(st == 0, f"CP6 positive control {label} was rejected: {dict(fs)}")
+
+    def negative(label, mutate):
+        copy = work / label
+        clone_tree(positive, copy)
+        mutate(copy)
+        st, fs = check_cp6_source(copy)
+        control_assert(st == 1, f"CP6 negative control {label} was accepted: {dict(fs)}")
+
+    def append(path, text):
+        write_file(path, read_text(path) + text)
+
+    def replace(path, old, new, count=1):
+        text = read_text(path)
+        if old not in text:
+            fail_setup(f"CP6 control fixture lacks expected text in {path}: {old!r}")
+        write_file(path, text.replace(old, new, count))
+
+    positive_control(
+        "comment-only-cancelport-policy-mention",
+        lambda c: append(c / CORE_MODEL, "\n-- CancelPort LeanIn.Task Item Join Cancel Ctx\n/- CancelPort -/\n"),
+    )
+    negative("missing-extern-name", lambda c: replace(
+        c / CORE_NATIVE,
+        '@[extern "np_sync_sem_unlock"] opaque semUnlock (s : @& SemCore) : BaseIO Unit\n',
+        "",
+    ))
+    negative("extra-extern-name", lambda c: append(
+        c / CORE_NATIVE,
+        '@[extern "np_sync_extra"] opaque extraFn : IO Unit\n',
+    ))
+    negative("concrete-waiter-generic", lambda c: replace(
+        c / CORE_NATIVE,
+        "chanTrySend {α w : Type}",
+        "chanTrySend {α : Type} (x : ChanWaiter)",
+    ))
+    negative("structure-chan-core-instead-of-opaque", lambda c: replace(
+        c / CORE_NATIVE,
+        "opaque ChanCore : Type",
+        "structure ChanCore where\n  x : Nat",
+    ))
+    negative("cancelport-missing-unwatch", lambda c: replace(
+        c / CORE_OPS,
+        "  unwatch : Nat → IO Unit\n",
+        "",
+    ))
+    negative("cancelport-wrong-field-type", lambda c: replace(
+        c / CORE_OPS,
+        "  isSet : BaseIO Bool",
+        "  isSet : IO Bool",
+    ))
+    negative("parkoutcome-wrong-constructor", lambda c: replace(
+        c / CORE_OPS,
+        "  | parked",
+        "  | waiting",
+    ))
+    negative("forbidden-import-root", lambda c: write_file(
+        c / "leanin-core/LeanInCore/Extra.lean",
+        "module\nimport LeanIn.Runtime.Io\n",
+    ))
+    negative("forbidden-import-proof-prefix", lambda c: write_file(
+        c / "leanin-core/LeanInCore/ExtraProof.lean",
+        "module\nimport LeanInCoreProofs.Model.SyncCoreConcrete\n",
+    ))
+    negative("forbidden-import-sealean", lambda c: write_file(
+        c / "leanin-core/LeanInCore/ExtraSealean.lean",
+        "module\nimport Sealean.Foo\n",
+    ))
+    positive_control("bare-core-module-import", lambda c: write_file(
+        c / "leanin-core/LeanInCore/ExtraBare.lean",
+        "module\nimport LeanInCore\n",
+    ))
+    negative("forbidden-import-prefix-near-miss", lambda c: write_file(
+        c / "leanin-core/LeanInCore/ExtraNear.lean",
+        "module\nimport LeanInCoreExtra.Foo\n",
+    ))
+    positive_control("non-handle-constructor-and-field", lambda c: append(
+        c / CORE_NATIVE,
+        "structure ExtraLegitField where\n  value : Nat\n\n"
+        "inductive ExtraLegitCtor where\n  | ready\n",
+    ))
+    negative("handle-zero-arg-constructor", lambda c: append(
+        c / CORE_NATIVE,
+        "inductive ExtraHandleCtor where\n  | ChanCore\n",
+    ))
+    negative("handle-brace-binder-constructor", lambda c: append(
+        c / CORE_NATIVE,
+        "inductive ExtraBraceCtor where\n  | ChanCore {x : Nat}\n",
+    ))
+    negative("handle-waitnode-zero-arg-constructor", lambda c: append(
+        c / CORE_NATIVE,
+        "inductive ExtraWaitCtor where\n  | ready\n  | WaitNode\n",
+    ))
+    negative("handle-generated-field-chan-core", lambda c: append(
+        c / CORE_NATIVE,
+        "structure ExtraFieldChan where\n  ChanCore : Nat\n",
+    ))
+    negative("handle-generated-field-sem-core", lambda c: append(
+        c / CORE_NATIVE,
+        "structure ExtraFieldSem where\n  SemCore : Nat\n",
+    ))
+    negative("handle-generated-field-wait-node", lambda c: append(
+        c / CORE_NATIVE,
+        "structure ExtraFieldWait where\n  WaitNode : Nat\n",
+    ))
+    negative("handle-explicit-accessor-name", lambda c: append(
+        c / CORE_NATIVE,
+        "def ExtraAccessor.SemCore : Nat := 0\n",
+    ))
+    negative("outside-module-tree-forbidden-import", lambda c: write_file(
+        c / "leanin-core/Extra.lean",
+        "module\nimport LeanIn.Runtime.Io\n",
+    ))
+    negative("policy-token-in-code", lambda c: append(
+        c / CORE_MODEL,
+        "\ndef badPolicy := LeanIn.Task.x\n",
+    ))
+    negative("policy-exact-word-cancel-in-code", lambda c: append(
+        c / CORE_MODEL,
+        "\ndef badCancel := Cancel.x\n",
+    ))
+    negative("native-module-missing", lambda c: (c / CORE_NATIVE).unlink())
+    negative("ops-module-missing", lambda c: (c / CORE_OPS).unlink())
+    negative("core-root-extra-public-import", lambda c: append(
+        c / CORE_ROOT,
+        "public import Std\n",
+    ))
+
+    manifest_positive = work / "post-build-manifest-positive.json"
+    write_file(manifest_positive, json.dumps({
+        "version": "1.3.0", "packages": [], "name": "«leanin-core»"
+    }, indent=1))
+    st, _ = check_core_manifest_after_build(manifest_positive)
+    control_assert(st == 0, "CP6 post-build manifest detector rejected a valid zero-package manifest")
+    for label, pkgs, name in [
+        ("proof-package", [{"type": "path", "name": "«leanin-core-proofs»", "dir": "../leanin-core-proofs", "configFile": "lakefile.lean"}], "«leanin-core»"),
+        ("sealean-package", [{"type": "path", "name": "Sealean", "dir": "../sealean", "configFile": "lakefile.lean"}], "«leanin-core»"),
+        ("wrong-name", [], "«leanin-core-proofs»"),
+    ]:
+        p = work / f"post-build-manifest-{label}.json"
+        write_file(p, json.dumps({"version": "1.3.0", "packages": pkgs, "name": name}, indent=1))
+        st, _ = check_core_manifest_after_build(p)
+        control_assert(st == 1, f"CP6 post-build manifest detector accepted changed manifest {label}")
+    return 0
+
+
+def cp7_valid_tree(base, c_text):
+    write_file(Path(base) / CORE_SYNC_C, c_text)
+    write_file(Path(base) / "lakefile.lean", """import Lake
+open System Lake DSL
+
+package leanin where
+  version := v!"0.0.0"
+
+extern_lib netuv pkg := do
+  pure ()
+
+extern_lib pinned_cell pkg := do
+  pure ()
+
+extern_lib lane_handoff_common pkg := do
+  pure ()
+
+extern_lib lane_handoff_mpsc pkg := do
+  pure ()
+
+extern_lib lane_handoff_spsc pkg := do
+  pure ()
+
+extern_lib pinned_cell_bench pkg := do
+  pure ()
+""")
+    write_file(Path(base) / CORE_LAKEFILE, """import Lake
+open System Lake DSL
+
+package «leanin-core» where
+  version := v!"0.0.0"
+  fixedToolchain := true
+
+@[default_target] lean_lib LeanInCore where
+  globs := #[.one `LeanInCore, .submodules `LeanInCore]
+
+extern_lib sync_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
+    #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+""")
+    write_file(Path(base) / CORE_NATIVE, synthetic_native_sync_core_lean())
+    task_lines = [
+        "module",
+        "public import Std",
+        "public import LeanIn.Task.Basic",
+        "public import LeanInCore.Native.SyncCore",
+        "public import LeanInCore.Sync.Ops",
+        "public import Std.Sync.Mutex",
+        "",
+        "namespace LeanIn.Task.Sync",
+        "",
+        "private def cancelPort (c : Cancel) : CancelPort :=",
+        "  { isSet := c.isSet",
+        "    watch := fun act => Cancel.watch c act",
+        "    unwatch := fun id => Cancel.unwatch c id }",
+        "",
+    ]
+    waiter_channels = (
+        ["chanTrySend"] * 2
+        + ["chanTryRecv"] * 2
+        + ["chanClose"] * 1
+        + ["chanAttachNode"] * 4
+        + ["chanCancelNode"] * 3
+    )
+    waiter_semaphores = ["semRelease", "semAttachNode", "semCancelNode"]
+    for i, callee in enumerate(waiter_channels, 1):
+        task_lines.append(f"private def chanInst{i} := {callee} (w := ChanWaiter)")
+    for i, callee in enumerate(waiter_semaphores, 1):
+        task_lines.append(f"private def semInst{i} := {callee} (w := SemWaiter)")
+    task_lines.extend(["", "end LeanIn.Task.Sync", ""])
+    write_file(Path(base) / "LeanIn/Task/Sync.lean", "\n".join(task_lines))
+    write_file(Path(base) / "leanin-core-proofs/LeanInCoreProofs.lean", "module\n")
+
+
+def controls_cp7(workdir):
+    work = Path(workdir)
+    if work.exists():
+        shutil.rmtree(work)
+    positive = work / "positive"
+    c_text = "/* synthetic sync core */\nint np_sync_synthetic(void) { return 0; }\n// line 3\n"
+    c_sha = hashlib.sha256(c_text.encode("utf-8")).hexdigest()
+    c_lines = len(c_text.splitlines())
+    cp7_valid_tree(positive, c_text)
+    status, facts = check_cp7(positive, expected_sha=c_sha, expected_lines=c_lines)
+    control_assert(status == 0, "CP7 positive migrated layout was rejected: " + str(dict(facts)))
+
+    def negative(label, mutate, sha=c_sha, lines=c_lines):
+        copy = work / label
+        clone_tree(positive, copy)
+        mutate(copy)
+        st, fs = check_cp7(copy, expected_sha=sha, expected_lines=lines)
+        control_assert(st == 1, f"CP7 negative control {label} was accepted: {dict(fs)}")
+
+    def append(path, text):
+        write_file(path, read_text(path) + text)
+
+    def replace(path, old, new, count=1):
+        text = read_text(path)
+        if old not in text:
+            fail_setup(f"CP7 control fixture lacks expected text in {path}: {old!r}")
+        write_file(path, text.replace(old, new, count))
+
+    negative("old-path-restored", lambda c: write_file(c / OLD_SYNC_C, c_text))
+    negative("duplicate-under-tests", lambda c: write_file(c / "tests/sync_core.c", c_text))
+    negative("duplicate-under-leanin", lambda c: write_file(c / "LeanIn/sync_core.c", c_text))
+    negative("wrong-sha256", lambda c: write_file(c / CORE_SYNC_C, c_text.replace("synthetic", "SynthetiC")))
+    negative("wrong-line-count", lambda c: None, lines=c_lines + 1)
+    negative("root-extern-sync-core-present", lambda c: append(
+        c / "lakefile.lean",
+        "\nextern_lib sync_core pkg := do\n  pure ()\n",
+    ))
+    negative("core-extern-sync-core-missing", lambda c: write_file(c / CORE_LAKEFILE, """import Lake
+open System Lake DSL
+
+package «leanin-core» where
+  version := v!"0.0.0"
+  fixedToolchain := true
+
+@[default_target] lean_lib LeanInCore where
+  globs := #[.one `LeanInCore, .submodules `LeanInCore]
+"""))
+    negative("wrong-extern-name", lambda c: replace(
+        c / CORE_NATIVE,
+        '@[extern "np_sync_sem_unlock"]',
+        '@[extern "np_sync_sem_unlockx"]',
+    ))
+    negative("missing-extern-name", lambda c: replace(
+        c / CORE_NATIVE,
+        '@[extern "np_sync_sem_unlock"] opaque semUnlock (s : @& SemCore) : BaseIO Unit\n',
+        "",
+    ))
+    negative("extra-extern-name", lambda c: append(
+        c / CORE_NATIVE,
+        '@[extern "np_sync_extra"] opaque extraFn : IO Unit\n',
+    ))
+    negative("task-private-native-namespace", lambda c: append(
+        c / "LeanIn/Task/Sync.lean",
+        "\nnamespace Native\nend Native\n",
+    ))
+    negative("task-extern-attr", lambda c: append(
+        c / "LeanIn/Task/Sync.lean",
+        '@[extern "np_sync_extra"] opaque extraFn : IO Unit\n',
+    ))
+    negative("core-native-concrete-waiter", lambda c: append(
+        c / CORE_NATIVE,
+        "\nopaque concreteWaiter : ChanWaiter\n",
+    ))
+    negative("missing-cancelport-watch-mapping", lambda c: replace(
+        c / "LeanIn/Task/Sync.lean",
+        "    watch := fun act => Cancel.watch c act\n",
+        "",
+    ))
+    negative("wrong-waiter-instantiation-type", lambda c: replace(
+        c / "LeanIn/Task/Sync.lean",
+        "(w := ChanWaiter)",
+        "(w := OtherWaiter)",
+    ))
+    negative("missing-sem-waiter-instantiation", lambda c: replace(
+        c / "LeanIn/Task/Sync.lean",
+        "private def semInst1 := semRelease (w := SemWaiter)\n",
+        "",
+    ))
+    negative("unrelated-callee-with-waiter-type", lambda c: replace(
+        c / "LeanIn/Task/Sync.lean",
+        "private def semInst1 := semRelease (w := SemWaiter)",
+        "private def semInst1 := unrelatedCall (w := SemWaiter)",
+    ))
+    negative("cancelport-extra-parameter", lambda c: replace(
+        c / "LeanIn/Task/Sync.lean",
+        "private def cancelPort (c : Cancel) : CancelPort :=",
+        "private def cancelPort (extra : Nat) (c : Cancel) : CancelPort :=",
+    ))
+    negative("restored-private-opaque-handle", lambda c: append(
+        c / "LeanIn/Task/Sync.lean",
+        "\nprivate opaque ChanCore : Type\n",
+    ))
+    negative("restored-private-fast-send", lambda c: append(
+        c / "LeanIn/Task/Sync.lean",
+        "\nprivate inductive ChanSendFast (w : Type) where\n  | closed\n",
+    ))
+    negative("restored-private-fast-recv", lambda c: append(
+        c / "LeanIn/Task/Sync.lean",
+        "\nprivate inductive ChanRecvFast (α w : Type) where\n  | empty\n",
+    ))
+    negative("second-core-native-namespace-file", lambda c: write_file(
+        c / "LeanIn/SyncCoreAlias.lean",
+        "module\nnamespace LeanInCore.Native.SyncCore\nend LeanInCore.Native.SyncCore\n",
+    ))
+    negative("core-native-file-missing", lambda c: (c / CORE_NATIVE).unlink())
+    return 0
+
+
+def cp8_valid_tree(base):
+    write_file(Path(base) / "lakefile.lean", """import Lake
+open System Lake DSL
+
+package leanin where
+  version := v!"0.0.0"
+
+private def productionNativeLibs : Array String :=
+  #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core"]
+
+private def interpreterLinkArgs : Array String :=
+  let cfg := _package.config
+  let libDir := __dir__ / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
+  let coreLibDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
+  productionNativeLibs.map (fun name =>
+    let dir := if name == "sync_core" then coreLibDir else libDir
+    (dir / s!"lib{name}.a").toString)
+""")
+    write_file(Path(base) / CORE_LAKEFILE, """import Lake
+open System Lake DSL
+
+package «leanin-core» where
+  version := v!"0.0.0"
+  fixedToolchain := true
+
+extern_lib sync_core pkg := do
+  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true
+  let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
+    #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
+  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
+""")
+
+
+def controls_cp8(workdir):
+    work = Path(workdir)
+    if work.exists():
+        shutil.rmtree(work)
+    positive = work / "positive"
+    cp8_valid_tree(positive)
+    status, facts = check_cp8_source(positive)
+    control_assert(status == 0, "CP8 positive source image was rejected: " + str(dict(facts)))
+
+    def negative(label, mutate):
+        copy = work / label
+        clone_tree(positive, copy)
+        mutate(copy)
+        st, fs = check_cp8_source(copy)
+        control_assert(st == 1, f"CP8 negative source control {label} was accepted: {dict(fs)}")
+
+    def replace(path, old, new, count=1):
+        text = read_text(path)
+        if old not in text:
+            fail_setup(f"CP8 control fixture lacks expected text in {path}: {old!r}")
+        write_file(path, text.replace(old, new, count))
+
+    negative("core-extern-missing", lambda c: write_file(c / CORE_LAKEFILE, """import Lake
+open System Lake DSL
+package «leanin-core» where
+  version := v!"0.0.0"
+"""))
+    negative("root-extern-sync-present", lambda c: write_file(
+        c / "lakefile.lean",
+        read_text(c / "lakefile.lean") + '\nextern_lib sync_core pkg := do\n  pure ()\n',
+    ))
+    negative("production-libs-lacks-sync", lambda c: replace(
+        c / "lakefile.lean",
+        '"sync_core"',
+        '"other"',
+    ))
+    negative("link-resolves-root-build-dir", lambda c: replace(
+        c / "lakefile.lean",
+        """  let coreLibDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
+  productionNativeLibs.map (fun name =>
+    let dir := if name == "sync_core" then coreLibDir else libDir
+    (dir / s!"lib{name}.a").toString)""",
+        """  productionNativeLibs.map (fun name => (libDir / s!"lib{name}.a").toString)""",
+    ))
+    negative("core-source-path-wrong", lambda c: replace(
+        c / CORE_LAKEFILE,
+        '"c" / "sync_core.c"',
+        '"c" / "other.c"',
+    ))
+    negative("core-archive-name-wrong", lambda c: replace(
+        c / CORE_LAKEFILE,
+        'nameToStaticLib "sync_core"',
+        'nameToStaticLib "sync_core_other"',
+    ))
+
+    def filter_file(name, content):
+        p = work / name
+        write_file(p, content)
+        return p
+
+    p = filter_file("undef-valid.txt", "                 U malloc\n                 U memcpy\n")
+    st, _ = cp8_filter_undefined_file(p)
+    control_assert(st == 0, "CP8 undefined-symbol filter rejected a clean nm image")
+    for label, content in [
+        ("undef-np", "                 U np_sync_chan_new\n"),
+        ("undef-uv", "                 U uv_loop_init\n"),
+        ("undef-core-lean", "                 U lp_leanin_x2dcore_ChanCore\n"),
+    ]:
+        p = filter_file(f"undef-{label}.txt", content)
+        st, _ = cp8_filter_undefined_file(p)
+        control_assert(st == 1, f"CP8 undefined-symbol filter accepted {label}")
+
+    p = filter_file("needed-valid.txt", " 0x01 (NEEDED) Shared library: [libc.so.6]\n")
+    st, _ = cp8_filter_needed_file(p)
+    control_assert(st == 0, "CP8 NEEDED filter rejected a clean readelf image")
+    for label, lib in [
+        ("netuv", "libnetuv.so"),
+        ("sync", "libsync_core.so"),
+        ("core", "libfooLeanInCore.so"),
+        ("lane", "liblane_handoff_mpsc.so"),
+    ]:
+        p = filter_file(f"needed-{label}.txt", f" 0x01 (NEEDED) Shared library: [{lib}]\n")
+        st, _ = cp8_filter_needed_file(p)
+        control_assert(st == 1, f"CP8 NEEDED filter accepted {lib}")
+
+    p = filter_file("bench-valid.txt", "0000000000000010 T np_sync_chan_new\n")
+    st, _ = cp8_filter_bench_file(p)
+    control_assert(st == 0, "CP8 benchmark-symbol filter rejected a clean nm image")
+    for label, sym in [
+        ("bench-cell", "np_pinned_bench_cell_get"),
+        ("bench-probe", "np_pinned_probe_sample"),
+    ]:
+        p = filter_file(f"bench-{label}.txt", f"0000000000000010 T {sym}\n")
+        st, _ = cp8_filter_bench_file(p)
+        control_assert(st == 1, f"CP8 benchmark-symbol filter accepted {sym}")
+
+    p = filter_file("members-valid.txt", "LeanIn.c.o\nLeanIn.Task.Sync.c.o\n")
+    st, _ = cp8_member_list_file(p)
+    control_assert(st == 0, "CP8 archive member detector rejected an all-object member list")
+    for label, content in [
+        ("nested-a", "LeanIn.c.o\nlibsync_core.a\n"),
+        ("nested-a-export", "LeanIn.c.o\nLeanInCore.c.o.a.export\n"),
+        ("shared-so", "LeanIn.c.o\nlibnetuv.so\n"),
+        ("slash-path", "LeanIn.c.o\ndir/LeanIn.o\n"),
+        ("empty", ""),
+    ]:
+        p = filter_file(f"members-{label}.txt", content)
+        st, _ = cp8_member_list_file(p)
+        control_assert(st == 1, f"CP8 archive member detector accepted {label}")
+
+    closure_positive = work / "closure-positive"
+    write_file(closure_positive / CP8_CLOSURE_LOADER, "synthetic loader\n")
+    for rel in CP8_CLOSURE_OLEANS:
+        write_file(closure_positive / rel, "synthetic olean\n")
+    st, _ = check_cp8_closure(closure_positive)
+    control_assert(st == 0, "CP8 closure detector rejected a valid synthetic closure image")
+
+    def closure_negative(label, mutate):
+        copy = work / f"closure-{label}"
+        clone_tree(closure_positive, copy)
+        mutate(copy)
+        st, _ = check_cp8_closure(copy)
+        control_assert(st == 1, f"CP8 closure detector accepted negative image {label}")
+
+    closure_negative("sibling-so", lambda c: write_file(c / "lib/other.so", "x\n"))
+    closure_negative("sibling-a", lambda c: write_file(c / "lib/libnetuv.a", "x\n"))
+    closure_negative("missing-core-olean", lambda c: (c / "lib/lean/LeanInCore/Sync/Ops.olean").unlink())
+    closure_negative("missing-task-olean", lambda c: (c / "lib/lean/LeanIn/Task/Sync.olean").unlink())
+    closure_negative("wrong-loader-path", lambda c: (c / CP8_CLOSURE_LOADER).rename(c / "lib/other_loader.so"))
+
+    root_archive_clean = work / "root-archive-clean"
+    root_archive_clean.mkdir(parents=True, exist_ok=True)
+    st, _ = cp8_root_sync_archive_absent(root_archive_clean)
+    control_assert(st == 0, "CP8 root duplicate-archive detector rejected a clean synthetic root image")
+    root_archive_hit = work / "root-archive-hit"
+    write_file(root_archive_hit / ".lake/build/lib/libsync_core.a", "synthetic archive\n")
+    st, _ = cp8_root_sync_archive_absent(root_archive_hit)
+    control_assert(st == 1, "CP8 root duplicate-archive detector accepted a synthetic root .lake/build/lib/libsync_core.a")
+    return 0
+
+
 # ---------------------------------------------------------------------------------------------------
 # CLI entry
 # ---------------------------------------------------------------------------------------------------
@@ -2207,6 +4252,54 @@ def main():
             status, facts = check_base_equivalent_status(args[0])
             emit(facts)
             sys.exit(status)
+        if cmd == "check-cp6-source":
+            status, facts = check_cp6_source(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "check-cp7":
+            status, facts = check_cp7(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "check-cp8-source":
+            status, facts = check_cp8_source(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-filter-undefined":
+            status, facts = cp8_filter_undefined_file(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-filter-needed":
+            status, facts = cp8_filter_needed_file(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-filter-bench":
+            status, facts = cp8_filter_bench_file(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-member-list":
+            status, facts = cp8_member_list_file(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-closure":
+            status, facts = check_cp8_closure(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "cp8-root-sync-archive":
+            status, facts = cp8_root_sync_archive_absent(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "slice2-base-absence":
+            status, facts = check_slice2_base_absence(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "slice2-base-validity":
+            status, facts = check_slice2_base_validity(args[0])
+            emit(facts)
+            sys.exit(status)
+        if cmd == "slice2-base-equivalent":
+            status, facts = check_slice2_base_equivalent(args[0])
+            emit(facts)
+            sys.exit(status)
         if cmd == "controls-cp1":
             controls_cp1(args[0])
             sys.exit(0)
@@ -2221,6 +4314,15 @@ def main():
             sys.exit(0)
         if cmd == "controls-cp5":
             controls_cp5(args[0])
+            sys.exit(0)
+        if cmd == "controls-cp6":
+            controls_cp6(args[0])
+            sys.exit(0)
+        if cmd == "controls-cp7":
+            controls_cp7(args[0])
+            sys.exit(0)
+        if cmd == "controls-cp8":
+            controls_cp8(args[0])
             sys.exit(0)
         fail_setup(f"unknown detector command: {cmd}")
     except SetupError as exc:
@@ -2483,6 +4585,341 @@ run_cp5() {
 }
 
 # =====================================================================================================
+# CP6 — core native seam, generic extern bindings, callback contract and dependency boundary
+# =====================================================================================================
+
+run_cp6() {
+  local work="$tmp/cp6"
+  mkdir -p "$work" || setup_error "cannot create CP6 scratch directory"
+
+  local ctrl_rc=0
+  timeout "$watchdog" python3 "$detector_py" controls-cp6 "$work/controls" \
+    >/dev/null 2>"$work/controls.err" || ctrl_rc=$?
+  if [ "$ctrl_rc" -eq 124 ]; then
+    setup_error "CP6 controls exceeded its watchdog ($watchdog s)"
+  fi
+  [ "$ctrl_rc" -eq 0 ] ||
+    setup_error "CP6 parser/declaration/artifact detector controls did not hold" \
+      "$(cat "$work/controls.err" 2>/dev/null || true)"
+  control_core_forbidden_artifacts "$work/controls-core-artifacts"
+  control_sealean_artifacts "$work/controls-sealean-artifacts"
+
+  local facts="$work/source.facts" log="$work/source.err" rc=0
+  timeout "$watchdog" python3 "$detector_py" check-cp6-source "$repo_root" \
+    >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "CP6 source detector exceeded its watchdog ($watchdog s)"
+  fi
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "core native seam/callback contract/dependency boundary relation failed" \
+      "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP6 source detector failed" "$(cat "$log")"
+  fi
+
+  local scratch="$work/scratch"
+  mkdir -p "$scratch" || setup_error "cannot create CP6 build scratch parent"
+  copy_tree_no_lake "$repo_root/leanin-core" "$scratch/leanin-core"
+  [ -f "$repo_root/LICENSE" ] && { cp -a "$repo_root/LICENSE" "$scratch/" || setup_error "cannot copy LICENSE"; }
+  [ -f "$repo_root/NOTICE" ] && { cp -a "$repo_root/NOTICE" "$scratch/" || setup_error "cannot copy NOTICE"; }
+  if [ ! -f "$scratch/leanin-core/LeanInCore/Native/SyncCore.lean" ] ||
+    [ ! -f "$scratch/leanin-core/LeanInCore/Sync/Ops.lean" ]; then
+    setup_error "CP6 affirmative input control: new core module sources must exist in the scratch copy before build"
+  fi
+
+  bounded_build "$work/build.log" "$scratch/leanin-core" build
+
+  local olean
+  for olean in \
+    "LeanInCore.olean" \
+    "LeanInCore/Model/RuntimeContract.olean" \
+    "LeanInCore/Native/SyncCore.olean" \
+    "LeanInCore/Sync/Ops.olean"; do
+    [ -f "$scratch/leanin-core/.lake/build/lib/lean/$olean" ] ||
+      assertion_failed "standalone core build did not create $olean"
+  done
+
+  local post_facts="$work/post-build.facts" post_rc=0
+  timeout "$watchdog" python3 "$detector_py" check-core-manifest \
+    "$scratch/leanin-core/lake-manifest.json" >"$post_facts" 2>"$work/post-build.err" || post_rc=$?
+  if [ "$post_rc" -eq 124 ]; then
+    setup_error "CP6 post-build manifest check exceeded its watchdog ($watchdog s)"
+  fi
+  if [ "$post_rc" -eq 1 ]; then
+    assertion_failed "standalone core build changed the zero-package manifest" \
+      "$(cat "$work/post-build.err")" "$(cat "$post_facts")"
+  elif [ "$post_rc" -ne 0 ]; then
+    setup_error "CP6 post-build manifest detector failed" "$(cat "$work/post-build.err")"
+  fi
+  local artifact_hit
+  artifact_hit="$(core_forbidden_artifact "$scratch")"
+  [ -z "$artifact_hit" ] ||
+    assertion_failed "a LeanInCoreProofs or Sealean package/artifact appeared in the standalone core build" \
+      "$artifact_hit"
+
+  emit_record_from_facts "cp6" "$facts" \
+    "standaloneBuildExit=0" "coreOleanPresent=1" "coreModelOleanPresent=1" \
+    "coreNativeSyncCoreOleanPresent=1" "coreSyncOpsOleanPresent=1" \
+    "postBuildManifestEmpty=1" "proofOrSealeanArtifactMatches=0" "controls=ok"
+  printf 'core-package-contract: CP6 relations hold\n' >&2
+}
+
+# =====================================================================================================
+# CP7 — sync_core.c and native-extern path/ownership migration
+# =====================================================================================================
+
+run_cp7() {
+  local work="$tmp/cp7"
+  mkdir -p "$work" || setup_error "cannot create CP7 scratch directory"
+
+  local ctrl_rc=0
+  python3 "$detector_py" controls-cp7 "$work/controls" >/dev/null 2>"$work/controls.err" || ctrl_rc=$?
+  [ "$ctrl_rc" -eq 0 ] ||
+    setup_error "CP7 path/migration detector controls did not hold" \
+      "$(cat "$work/controls.err" 2>/dev/null || true)"
+
+  local facts="$work/root.facts" log="$work/root.err" rc=0
+  python3 "$detector_py" check-cp7 "$repo_root" >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "sync_core.c path and native-extern migration relation failed" \
+      "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP7 detector failed" "$(cat "$log")"
+  fi
+
+  emit_record_from_facts "cp7" "$facts" "controls=ok"
+  printf 'core-package-contract: CP7 relations hold\n' >&2
+}
+
+# =====================================================================================================
+# CP8 — single loader, flat static archive and copied closure over the dependency package
+# =====================================================================================================
+
+cp8_filter_check() {
+  # cp8_filter_check <detector-command> <input-file> <tag> <assertion-message>
+  local cmd="$1" input="$2" tag="$3" msg="$4"
+  local facts="$tmp/cp8/$tag.facts" log="$tmp/cp8/$tag.err" rc=0
+  timeout "$watchdog" python3 "$detector_py" "$cmd" "$input" >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "CP8 $tag exceeded its watchdog ($watchdog s)"
+  fi
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "$msg" "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP8 $tag detector failed" "$(cat "$log")"
+  fi
+}
+
+run_cp8() {
+  command -v nm >/dev/null 2>&1 || setup_error "required tool 'nm' is not on PATH"
+  command -v readelf >/dev/null 2>&1 || setup_error "required tool 'readelf' is not on PATH"
+  command -v ar >/dev/null 2>&1 || setup_error "required tool 'ar' is not on PATH"
+  command -v lean >/dev/null 2>&1 || setup_error "required tool 'lean' is not on PATH"
+
+  local work="$tmp/cp8"
+  mkdir -p "$work" || setup_error "cannot create CP8 scratch directory"
+
+  local ctrl_rc=0
+  timeout "$watchdog" python3 "$detector_py" controls-cp8 "$work/controls" \
+    >/dev/null 2>"$work/controls.err" || ctrl_rc=$?
+  if [ "$ctrl_rc" -eq 124 ]; then
+    setup_error "CP8 controls exceeded its watchdog ($watchdog s)"
+  fi
+  [ "$ctrl_rc" -eq 0 ] ||
+    setup_error "CP8 loader/archive/closure detector controls did not hold" \
+      "$(cat "$work/controls.err" 2>/dev/null || true)"
+
+  local facts="$work/source.facts" log="$work/source.err" rc=0
+  timeout "$watchdog" python3 "$detector_py" check-cp8-source "$repo_root" \
+    >"$facts" 2>"$log" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    setup_error "CP8 source detector exceeded its watchdog ($watchdog s)"
+  fi
+  if [ "$rc" -eq 1 ]; then
+    assertion_failed "single loader source composition relation failed" \
+      "$(cat "$log")" "$(cat "$facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "CP8 source detector failed" "$(cat "$log")"
+  fi
+
+  local scratch="$work/scratch"
+  mkdir -p "$scratch" || setup_error "cannot create CP8 build scratch parent"
+  cp -a "$repo_root/LeanIn" "$scratch/" || setup_error "cannot copy root LeanIn/"
+  cp -a "$repo_root/LeanIn.lean" "$scratch/" || setup_error "cannot copy root LeanIn.lean"
+  cp -a "$repo_root/c" "$scratch/" || setup_error "cannot copy root c/"
+  cp -a "$repo_root/lakefile.lean" "$scratch/" || setup_error "cannot copy root lakefile.lean"
+  cp -a "$repo_root/lake-manifest.json" "$scratch/" || setup_error "cannot copy root lake-manifest.json"
+  cp -a "$repo_root/lean-toolchain" "$scratch/" || setup_error "cannot copy root lean-toolchain"
+  [ -f "$repo_root/LICENSE" ] && { cp -a "$repo_root/LICENSE" "$scratch/" || setup_error "cannot copy LICENSE"; }
+  [ -f "$repo_root/NOTICE" ] && { cp -a "$repo_root/NOTICE" "$scratch/" || setup_error "cannot copy NOTICE"; }
+  copy_tree_no_lake "$repo_root/leanin-core" "$scratch/leanin-core"
+  if [ ! -f "$scratch/leanin-core/c/sync_core.c" ] || [ -e "$scratch/c/sync_core.c" ]; then
+    setup_error "CP8 affirmative input control: core sync_core.c must exist and root c/sync_core.c must be absent before build"
+  fi
+  local pre_facts="$work/prebuild.facts" pre_rc=0
+  timeout "$watchdog" python3 "$detector_py" check-cp8-source "$scratch" \
+    >"$pre_facts" 2>"$work/prebuild.err" || pre_rc=$?
+  if [ "$pre_rc" -eq 124 ]; then
+    setup_error "CP8 pre-build input control exceeded its watchdog ($watchdog s)"
+  fi
+  [ "$pre_rc" -eq 0 ] ||
+    setup_error "CP8 affirmative input control: copied root/core lakefiles do not satisfy the source composition" \
+      "$(cat "$work/prebuild.err" 2>/dev/null || true)" "$(cat "$pre_facts" 2>/dev/null || true)"
+
+  bounded_build "$work/build.log" "$scratch" build sync_core LeanIn:shared LeanIn:static
+
+  local core_archive="$scratch/leanin-core/.lake/build/lib/libsync_core.a"
+  local loader="$scratch/.lake/build/lib/libleanin_LeanIn.so"
+  local static_archive="$scratch/.lake/build/lib/libleanin_LeanIn.a"
+  [ -f "$core_archive" ] ||
+    assertion_failed "clean-copy build did not produce the dependency core archive" "$core_archive"
+  watched_cmd "ar t core sync_core archive" ar t "$core_archive" >"$work/core-sync-members.txt" ||
+    setup_error "ar t failed on $core_archive"
+  grep -Fxq 'sync_core.o' "$work/core-sync-members.txt" ||
+    assertion_failed "dependency libsync_core.a does not contain sync_core.o" "$(cat "$work/core-sync-members.txt")"
+  cp8_filter_check cp8-root-sync-archive "$scratch" root-sync-archive \
+    "root build produced a duplicate libsync_core.a at .lake/build/lib/libsync_core.a"
+  [ -f "$loader" ] ||
+    assertion_failed "clean-copy build did not produce libleanin_LeanIn.so" "$loader"
+  [ -f "$static_archive" ] ||
+    assertion_failed "clean-copy build did not produce libleanin_LeanIn.a" "$static_archive"
+
+  watched_cmd "nm undefined loader" nm -D --undefined-only "$loader" >"$work/nm-undefined.txt" ||
+    setup_error "nm -D --undefined-only failed on libleanin_LeanIn.so"
+  watched_cmd "nm defined loader" nm -D --defined-only "$loader" >"$work/nm-defined.txt" ||
+    setup_error "nm -D --defined-only failed on libleanin_LeanIn.so"
+  watched_cmd "readelf dynamic loader" readelf -d "$loader" >"$work/readelf-dynamic.txt" ||
+    setup_error "readelf -d failed on libleanin_LeanIn.so"
+
+  cp8_filter_check cp8-filter-undefined "$work/nm-undefined.txt" undefined-symbols \
+    "libleanin_LeanIn.so has unresolved native or core Lean symbols"
+  cp8_filter_check cp8-filter-needed "$work/readelf-dynamic.txt" needed-libraries \
+    "libleanin_LeanIn.so declares a LeanIn native or dependency shared-library NEEDED entry"
+  cp8_filter_check cp8-filter-bench "$work/nm-defined.txt" benchmark-symbols \
+    "libleanin_LeanIn.so carries benchmark-only pinned_cell symbols"
+
+  awk 'NF {print $3}' "$work/nm-defined.txt" | sort -u >"$work/shared-defined.txt"
+  awk 'NF {print $NF}' "$work/nm-undefined.txt" | sort -u >"$work/shared-undefined.txt"
+  local name rel archive missing unresolved
+  for spec in \
+    "netuv:.lake/build/lib/libnetuv.a" \
+    "pinned_cell:.lake/build/lib/libpinned_cell.a" \
+    "lane_handoff_common:.lake/build/lib/liblane_handoff_common.a" \
+    "lane_handoff_mpsc:.lake/build/lib/liblane_handoff_mpsc.a" \
+    "lane_handoff_spsc:.lake/build/lib/liblane_handoff_spsc.a" \
+    "sync_core:leanin-core/.lake/build/lib/libsync_core.a"; do
+    name="${spec%%:*}"
+    rel="${spec#*:}"
+    archive="$scratch/$rel"
+    [ -f "$archive" ] ||
+      assertion_failed "production native archive was not produced by the clean build" "$rel"
+    watched_cmd "nm archive $name" nm --defined-only "$archive" >"$work/archive-$name-nm.txt" ||
+      setup_error "nm --defined-only failed on $rel"
+    awk '$2 ~ /^[TDBR]$/ {print $3}' "$work/archive-$name-nm.txt" | sort -u >"$work/archive-$name-symbols.txt"
+    missing="$(comm -23 "$work/archive-$name-symbols.txt" "$work/shared-defined.txt")"
+    [ -z "$missing" ] ||
+      assertion_failed "libleanin_LeanIn.so lacks symbols defined by $rel" \
+        "$(printf '%s\n' "$missing" | head -n 12)"
+    unresolved="$(comm -12 "$work/archive-$name-symbols.txt" "$work/shared-undefined.txt")"
+    [ -z "$unresolved" ] ||
+      assertion_failed "libleanin_LeanIn.so leaves $rel symbols unresolved" \
+        "$(printf '%s\n' "$unresolved" | head -n 12)"
+  done
+
+  watched_cmd "ar t static archive" ar t "$static_archive" >"$work/static-members.txt" ||
+    setup_error "ar t failed on libleanin_LeanIn.a"
+  cp8_filter_check cp8-member-list "$work/static-members.txt" static-members \
+    "root static archive member list is not a flat object member list"
+
+  local closure="$work/closure" arbitrary="$work/arbitrary"
+  mkdir -p "$closure/lib" "$arbitrary" || setup_error "cannot create CP8 closure directories"
+  cp "$loader" "$closure/lib/libleanin_LeanIn.so" || setup_error "cannot copy loader into closure"
+  cp -R "$scratch/.lake/build/lib/lean" "$closure/lib/lean" ||
+    setup_error "cannot copy root Lean tree into closure"
+  [ -d "$scratch/leanin-core/.lake/build/lib/lean" ] ||
+    setup_error "compiled core Lean tree is absent after build"
+  cp -R "$scratch/leanin-core/.lake/build/lib/lean/." "$closure/lib/lean/" ||
+    setup_error "cannot merge compiled core Lean tree into closure"
+  cp8_filter_check cp8-closure "$closure" closure \
+    "copied closure contains a sibling native library or lacks a required olean"
+
+  local probe="$work/CorePackageProbe.lean"
+  cat >"$probe" <<'LEAN'
+import LeanInCore.Native.SyncCore
+import LeanInCore.Sync.Ops
+import LeanIn.Task.Sync
+
+def main : IO Unit := do
+  let port : LeanInCore.Sync.CancelPort :=
+    { isSet := pure false
+      watch := fun _ => pure none
+      unwatch := fun _ => pure () }
+  let watched ← LeanInCore.Sync.CancelPort.watchOr port (pure ()) (pure ())
+  let watchTag := match watched with
+    | none => "none"
+    | some _ => "some"
+  let ch ← LeanIn.Task.Sync.Channel.new Unit 2
+  let recv ← LeanIn.Task.Sync.Channel.tryRecv ch (fun _ => pure ())
+  let channelTag := match recv with
+    | .empty => "empty"
+    | .closed => "closed"
+    | .value _ => "value"
+  LeanIn.Task.Sync.Channel.close ch
+  IO.println s!"loader-core|watch={watchTag}|channel={channelTag}|done=1"
+LEAN
+  cp "$probe" "$arbitrary/CorePackageProbe.lean" ||
+    setup_error "cannot copy the core/loader probe into the unrelated directory"
+
+  local out="" prc=0
+  out="$(cd "$arbitrary" && LEAN_PATH="$closure/lib/lean" timeout "$watchdog" \
+    lean --load-dynlib="$closure/lib/libleanin_LeanIn.so" --run "$arbitrary/CorePackageProbe.lean" 2>&1)"
+  prc=$?
+  if [ "$prc" -eq 124 ]; then
+    setup_error "CP8 copied-closure probe exceeded its watchdog ($watchdog s)"
+  fi
+  if [ "$prc" -ne 0 ]; then
+    if printf '%s\n' "$out" | grep -Eq 'undefined symbol|symbol lookup error|error loading library'; then
+      assertion_failed "single shared loader could not run the core/loader probe" \
+        "status=$prc" "$(printf '%s\n' "$out" | tail -n 12)"
+    fi
+    setup_error "the core/loader probe did not run to its record" \
+      "status=$prc" "$(printf '%s\n' "$out" | tail -n 20)"
+  fi
+  local expected_rec="loader-core|watch=none|channel=empty|done=1" rec_count rec
+  rec_count="$(printf '%s\n' "$out" | grep -c '^loader-core|' || true)"
+  [ "$rec_count" -eq 1 ] ||
+    assertion_failed "copied-closure probe printed $rec_count loader-core record line(s), expected exactly one" \
+      "$(printf '%s\n' "$out" | tail -n 20)"
+  rec="$(printf '%s\n' "$out" | grep '^loader-core|' | head -n 1)"
+  [ "$rec" = "$expected_rec" ] ||
+    assertion_failed "copied-closure probe printed a different record" \
+      "found:    $rec" "expected: $expected_rec"
+
+  local missing="$closure/lib/missing/libleanin_LeanIn.so" mout="" mrc=0
+  mout="$(cd "$arbitrary" && LEAN_PATH="$closure/lib/lean" timeout "$watchdog" \
+    lean --load-dynlib="$missing" --run "$arbitrary/CorePackageProbe.lean" 2>&1)"
+  mrc=$?
+  if [ "$mrc" -eq 124 ]; then
+    setup_error "CP8 missing-loader run exceeded its watchdog ($watchdog s)"
+  fi
+  [ "$mrc" -ne 0 ] ||
+    assertion_failed "a missing loader path did not fail the run" "missing=$missing"
+  printf '%s\n' "$mout" | grep -Fq "$missing" ||
+    assertion_failed "the missing-loader failure did not name the missing path" \
+      "missing=$missing" "$(printf '%s\n' "$mout" | tail -n 6)"
+  printf '%s\n' "$mout" | grep -Fq 'error loading library' ||
+    assertion_failed "the missing-loader failure did not report a library load error" \
+      "$(printf '%s\n' "$mout" | tail -n 6)"
+
+  emit_record_from_facts "cp8" "$facts" \
+    "coreArchivePresent=1" "rootSyncCoreArchiveAbsent=1" "sharedLoaderPresent=1" \
+    "rootStaticArchivePresent=1" "undefinedForbiddenCount=0" "forbiddenNeededCount=0" \
+    "benchSymbolCount=0" "archiveMemberListValid=1" "closureSoExact=1" "closureACount=0" \
+    "closureRequiredOleansPresent=4" "probeRecordExact=1" "missingLoaderFailedLoudly=1" "controls=ok"
+  printf 'core-package-contract: CP8 relations hold\n' >&2
+}
+
+# =====================================================================================================
 # base — absence observation on an isolated base archive with three named roles
 # =====================================================================================================
 
@@ -2723,11 +5160,268 @@ run_base() {
   exit 3
 }
 
+run_base_slice2() {
+  command -v git >/dev/null 2>&1 ||
+    setup_error "git is unavailable; base-slice2 mode requires git and tar for the pinned reference extraction"
+  command -v tar >/dev/null 2>&1 ||
+    setup_error "tar is unavailable; base-slice2 mode requires git and tar for the pinned reference extraction"
+
+  local root
+  if [ -z "$base_root" ]; then
+    root="$tmp/base-slice2-archive"
+    mkdir -p "$root" || setup_error "cannot create the isolated base-slice2 archive directory"
+    if ! git archive "$slice2_base_commit" 2>"$tmp/base-slice2-archive.err" | tar -x -C "$root"; then
+      setup_error "could not extract the isolated base-slice2 archive for $slice2_base_commit" \
+        "$(cat "$tmp/base-slice2-archive.err")"
+    fi
+  else
+    root="$base_root"
+    case "$root" in
+    /*) ;;
+    *) setup_error "--base-root must be an absolute path: $root" ;;
+    esac
+    [ -d "$root" ] || setup_error "base archive directory is missing: $root"
+  fi
+  root="$(cd "$root" && pwd -P)" || setup_error "cannot resolve the base-slice2 archive directory"
+  case "$root" in
+  "$repo_real" | "$repo_real"/*) setup_error "base archive directory lies inside the repository: $root" ;;
+  esac
+
+  local reference="$tmp/base-slice2-reference"
+  mkdir -p "$reference" || setup_error "cannot create the isolated base-slice2 reference archive directory"
+  if ! git archive "$slice2_base_commit" 2>"$tmp/base-slice2-reference.err" | tar -x -C "$reference"; then
+    setup_error "could not extract the pinned base-slice2 reference archive for $slice2_base_commit" \
+      "$(cat "$tmp/base-slice2-reference.err")"
+  fi
+  reference="$(cd "$reference" && pwd -P)" || setup_error "cannot resolve the base-slice2 reference archive directory"
+
+  local root_diff
+  if ! root_diff="$(verify_base_root "$root" "$reference" "$tmp/verify-slice2-root")"; then
+    setup_error "base root differs from the pinned archive of $slice2_base_commit: $root" "$root_diff"
+  fi
+
+  # Same-invocation root-verification controls.
+  local clean="$tmp/slice2-root-control-clean"
+  cp -a "$reference" "$clean" || setup_error "cannot copy reference archive for base-slice2 clean control"
+  if ! verify_base_root "$clean" "$reference" "$tmp/verify-slice2-clean" >"$tmp/verify-slice2-clean.log" 2>&1; then
+    setup_error "base-root verification control rejected a clean archive copy" "$(cat "$tmp/verify-slice2-clean.log")"
+  fi
+  local mutated="$tmp/slice2-root-control-mutated-readme"
+  cp -a "$reference" "$mutated" || setup_error "cannot copy reference archive for base-slice2 mutated control"
+  [ -f "$mutated/README.md" ] || setup_error "base-slice2 reference archive lacks README.md for the mutated control"
+  printf 'x' >>"$mutated/README.md" || setup_error "cannot mutate README.md base-slice2 control copy"
+  if verify_base_root "$mutated" "$reference" "$tmp/verify-slice2-mutated" >"$tmp/verify-slice2-mutated.log" 2>&1; then
+    setup_error "base-root verification control accepted a copy with mutated README.md"
+  fi
+  local added="$tmp/slice2-root-control-added"
+  cp -a "$reference" "$added" || setup_error "cannot copy reference archive for base-slice2 added-file control"
+  printf 'x\n' >"$added/added-control-file.txt" || setup_error "cannot create added-file base-slice2 control copy"
+  if verify_base_root "$added" "$reference" "$tmp/verify-slice2-added" >"$tmp/verify-slice2-added.log" 2>&1; then
+    setup_error "base-root verification control accepted a copy with an added file"
+  fi
+
+  # Same-invocation absence controls on synthetic core seam/callback additions.
+  local rc
+  rc="$(slice2_detect slice2-base-absence "$clean" ctrl-absence-clean)"
+  [ "$rc" -eq 0 ] ||
+    setup_error "Slice 2 base absence detector rejected a clean base copy" \
+      "$(cat "$tmp/slice2-ctrl-absence-clean.err")" "$(cat "$tmp/slice2-ctrl-absence-clean.facts")"
+
+  local ctrl_native="$tmp/slice2-control-core-native"
+  cp -a "$reference" "$ctrl_native" || setup_error "cannot copy reference for base-slice2 core-native control"
+  mkdir -p "$ctrl_native/leanin-core/LeanInCore/Native" ||
+    setup_error "cannot create synthetic core Native directory for absence control"
+  printf 'module\npublic import Std\nnamespace LeanInCore.Native.SyncCore\nopaque ChanCore : Type\nend LeanInCore.Native.SyncCore\n' \
+    >"$ctrl_native/leanin-core/LeanInCore/Native/SyncCore.lean" ||
+    setup_error "cannot write synthetic core Native module for absence control"
+  rc="$(slice2_detect slice2-base-absence "$ctrl_native" ctrl-absence-native)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base absence detector behaved opposite on synthetic core Native module control (exit $rc)"
+
+  local ctrl_ops="$tmp/slice2-control-core-ops"
+  cp -a "$reference" "$ctrl_ops" || setup_error "cannot copy reference for base-slice2 core-ops control"
+  mkdir -p "$ctrl_ops/leanin-core/LeanInCore/Sync" ||
+    setup_error "cannot create synthetic core Sync directory for absence control"
+  printf 'module\npublic import Std\nnamespace LeanInCore.Sync\nstructure CancelPort where\n  isSet : BaseIO Bool\nend LeanInCore.Sync\n' \
+    >"$ctrl_ops/leanin-core/LeanInCore/Sync/Ops.lean" ||
+    setup_error "cannot write synthetic core Sync Ops module for absence control"
+  rc="$(slice2_detect slice2-base-absence "$ctrl_ops" ctrl-absence-ops)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base absence detector behaved opposite on synthetic core Ops module control (exit $rc)"
+
+  local ctrl_syncc="$tmp/slice2-control-core-sync-c"
+  cp -a "$reference" "$ctrl_syncc" || setup_error "cannot copy reference for base-slice2 core-sync-c control"
+  mkdir -p "$ctrl_syncc/leanin-core/c" ||
+    setup_error "cannot create synthetic core c directory for absence control"
+  printf 'int np_sync_synthetic(void) { return 0; }\n' >"$ctrl_syncc/leanin-core/c/sync_core.c" ||
+    setup_error "cannot write synthetic core sync_core.c for absence control"
+  rc="$(slice2_detect slice2-base-absence "$ctrl_syncc" ctrl-absence-syncc)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base absence detector behaved opposite on synthetic core c/sync_core.c control (exit $rc)"
+
+  local ctrl_coreextern="$tmp/slice2-control-core-extern"
+  cp -a "$reference" "$ctrl_coreextern" || setup_error "cannot copy reference for base-slice2 core-extern control"
+  printf '\nextern_lib sync_core pkg := do\n  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true\n  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[srcJob]\n' \
+    >>"$ctrl_coreextern/leanin-core/lakefile.lean" ||
+    setup_error "cannot append synthetic core extern_lib block for absence control"
+  rc="$(slice2_detect slice2-base-absence "$ctrl_coreextern" ctrl-absence-coreextern)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base absence detector behaved opposite on synthetic core extern_lib control (exit $rc)"
+
+  # Validator-validity controls: removing base root extern_lib sync_core or adding CancelPort to base Task/Sync.
+  rc="$(slice2_detect slice2-base-validity "$clean" ctrl-validity-clean)"
+  [ "$rc" -eq 0 ] ||
+    setup_error "Slice 2 base detector-validity expectation rejected a clean base copy" \
+      "$(cat "$tmp/slice2-ctrl-validity-clean.err")" "$(cat "$tmp/slice2-ctrl-validity-clean.facts")"
+
+  local ctrl_remove_rootsync="$tmp/slice2-control-remove-root-sync"
+  cp -a "$reference" "$ctrl_remove_rootsync" ||
+    setup_error "cannot copy reference for base-slice2 remove-root-sync control"
+  if ! python3 - "$ctrl_remove_rootsync/lakefile.lean" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+out = []
+i = 0
+removed = False
+while i < len(lines):
+    if re.match(r"^[ \t]*extern_lib[ \t]+sync_core\b", lines[i]):
+        i += 1
+        while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t")):
+            i += 1
+        removed = True
+        continue
+    out.append(lines[i])
+    i += 1
+if not removed:
+    sys.exit(1)
+open(path, "w", encoding="utf-8").write("".join(out))
+PY
+  then
+    setup_error "cannot remove base root extern_lib sync_core for validity control"
+  fi
+  rc="$(slice2_detect slice2-base-validity "$ctrl_remove_rootsync" ctrl-validity-remove-rootsync)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base detector-validity expectation behaved opposite on removed root extern_lib sync_core (exit $rc)"
+
+  local ctrl_add_cancelport="$tmp/slice2-control-add-cancelport"
+  cp -a "$reference" "$ctrl_add_cancelport" ||
+    setup_error "cannot copy reference for base-slice2 add-cancelport control"
+  printf '\nprivate structure CancelPort where\n  isSet : BaseIO Bool\n' \
+    >>"$ctrl_add_cancelport/LeanIn/Task/Sync.lean" ||
+    setup_error "cannot append synthetic CancelPort to base Task/Sync control"
+  rc="$(slice2_detect slice2-base-validity "$ctrl_add_cancelport" ctrl-validity-add-cancelport)"
+  [ "$rc" -eq 1 ] ||
+    setup_error "Slice 2 base detector-validity expectation behaved opposite on added CancelPort (exit $rc)"
+
+  # Equivalent-exposure near-miss controls.
+  rc="$(slice2_detect slice2-base-equivalent "$clean" ctrl-equiv-clean)"
+  [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on clean copy" \
+    "$(cat "$tmp/slice2-ctrl-equiv-clean.err")"
+  expect_fact "slice2 equiv clean control" "$tmp/slice2-ctrl-equiv-clean.facts" "equivalentBoundary" "0"
+
+  local pair_rel pair_tag
+  for pair in \
+    "ctrl_native|ctrl-equiv-native" \
+    "ctrl_ops|ctrl-equiv-ops" \
+    "ctrl_coreextern|ctrl-equiv-coreextern"; do
+    pair_rel="${pair%%|*}"
+    pair_tag="${pair#*|}"
+    rc="$(slice2_detect slice2-base-equivalent "${!pair_rel}" "$pair_tag")"
+    [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on $pair_rel" \
+      "$(cat "$tmp/slice2-$pair_tag.err")"
+    expect_fact "slice2 equiv $pair_rel" "$tmp/slice2-$pair_tag.facts" "equivalentBoundary" "1"
+  done
+
+  local ctrl_partial="$tmp/slice2-control-partial"
+  cp -a "$reference" "$ctrl_partial" || setup_error "cannot copy reference for base-slice2 partial control"
+  mkdir -p "$ctrl_partial/leanin-core/LeanInCore" ||
+    setup_error "cannot create synthetic partial core directory"
+  printf 'module\npublic import Std\n' >"$ctrl_partial/leanin-core/LeanInCore/Notes.lean" ||
+    setup_error "cannot write synthetic partial core notes module"
+  rc="$(slice2_detect slice2-base-equivalent "$ctrl_partial" ctrl-equiv-partial)"
+  [ "$rc" -eq 0 ] || setup_error "Slice 2 base equivalent-exposure detector failed on partial copy" \
+    "$(cat "$tmp/slice2-ctrl-equiv-partial.err")"
+  expect_fact "slice2 equiv partial control" "$tmp/slice2-ctrl-equiv-partial.facts" "equivalentBoundary" "0"
+
+  # Role 1: absence-evidence on the verified base-slice2 root.
+  rc="$(slice2_detect slice2-base-absence "$root" role-absence)"
+  if [ "$rc" -eq 1 ]; then
+    setup_error "base-slice2 archive exposes the intended core seam or differs from the recorded absence observation" \
+      "$(cat "$tmp/slice2-role-absence.err")" "$(cat "$tmp/slice2-role-absence.facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "Slice 2 base absence detector failed" "$(cat "$tmp/slice2-role-absence.err")"
+  fi
+  local ex
+  for ex in \
+    "coreNativeSyncCorePresent:0" "coreSyncOpsPresent:0" "coreSyncCPresent:0" "coreCDirPresent:0" \
+    "coreModulesExact:1" "coreRootPublicImportCount:1" "coreRootPublicImportExact:1" \
+    "coreExternLibCount:0" "coreSeamDeclarationCount:0" \
+    "rootExternLibSetExact:1" "rootSyncCoreBlockSourceExact:1" \
+    "rootProductionNativeLibsIncludesSync:1" "rootSyncCoreLinkSource:root-build-dir" \
+    "taskSyncNativeNamespaceCount:1" "taskSyncPrivateOpaqueHandleCount:3" \
+    "taskSyncPrivateFastTypeCount:2" "taskSyncPrivateFastCarriesChanWaiter:1" \
+    "taskSyncExternCount:25" "taskSyncExternSetExact:1" "taskSyncPrivateExternCount:25" \
+    "cancelPortWatchOrCount:0"; do
+    expect_fact "base-slice2 absence-evidence" "$tmp/slice2-role-absence.facts" "${ex%%:*}" "${ex#*:}"
+  done
+
+  # Role 2: detector-validity-control on the same archive.
+  rc="$(slice2_detect slice2-base-validity "$root" role-validity)"
+  if [ "$rc" -eq 1 ]; then
+    setup_error "base-slice2 detector-validity control did not resolve its pinned base facts" \
+      "$(cat "$tmp/slice2-role-validity.err")" "$(cat "$tmp/slice2-role-validity.facts")"
+  elif [ "$rc" -ne 0 ]; then
+    setup_error "Slice 2 base detector-validity control failed" "$(cat "$tmp/slice2-role-validity.err")"
+  fi
+  for ex in \
+    "baseModelNamespaceLine:43" "baseOldModelNamespaceCount:0" \
+    "baseTaskSyncExternCount:25" "baseTaskSyncExternSetExact:1" \
+    "baseRootSyncCoreExternCount:1" "baseRootSyncCoreSourceExact:1" \
+    "baseCoreExternLibCount:0" "baseTaskSyncImportCount:3" "baseTaskSyncImportsExact:1" \
+    "baseCancelPortWatchOrCount:0"; do
+    expect_fact "base-slice2 detector-validity-control" "$tmp/slice2-role-validity.facts" "${ex%%:*}" "${ex#*:}"
+  done
+
+  # Role 3: equivalent-exposure on the same archive.
+  rc="$(slice2_detect slice2-base-equivalent "$root" role-equivalent)"
+  if [ "$rc" -ne 0 ]; then
+    setup_error "Slice 2 base equivalent-exposure detector failed" "$(cat "$tmp/slice2-role-equivalent.err")"
+  fi
+  for ex in \
+    "equivalentBoundary:0" "detected:0" \
+    "equivalentExposure:core-native-seam-and-callback-contract-absent" \
+    "equivalentSurfaceUnderAnotherName:none" \
+    "baseNativeBindingsRole:root-private-typed-over-LeanIn" \
+    "baseCorePackageModules:1" "baseCoreExternLibs:0" \
+    "baseCoreNativeDirPresent:0" "baseCoreSyncDirPresent:0" "baseCoreCDirPresent:0" \
+    "baseCoreNativeSyncCoreFilePresent:0" "baseCoreSyncOpsFilePresent:0" \
+    "baseTaskPrivateParkOutcomeCount:1" "baseTaskCancelPortWatchOrCount:0" \
+    "baseCancelPortContractPresent:0"; do
+    expect_fact "base-slice2 equivalent-exposure" "$tmp/slice2-role-equivalent.facts" "${ex%%:*}" "${ex#*:}"
+  done
+
+  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-absence.facts" \
+    "role=absence-evidence" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
+  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-validity.facts" \
+    "role=detector-validity-control" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
+  emit_record_from_facts "core-package-contract" "$tmp/slice2-role-equivalent.facts" \
+    "role=equivalent-exposure" "baseRoot=$root" "baseRootVerified=1" "baseCommit=$slice2_base_commit"
+  printf 'core-package-contract: base-slice2 absence observation complete (not a scenario red)\n'
+  exit 3
+}
+
 case "$scenario" in
 CP1) run_cp1 ;;
 CP2) run_cp2 ;;
 CP3) run_cp3 ;;
 CP4) run_cp4 ;;
 CP5) run_cp5 ;;
+CP6) run_cp6 ;;
+CP7) run_cp7 ;;
+CP8) run_cp8 ;;
 base) run_base ;;
+base-slice2) run_base_slice2 ;;
 esac

@@ -1,6 +1,6 @@
 # Sync core semaphore, mutex-slice and waiter C trace conformance contract
 
-`c/sync_core.c` implements the native `sync_core` concrete semaphore: a full-width Lean `Nat`
+`leanin-core/c/sync_core.c` implements the native `sync_core` concrete semaphore: a full-width Lean `Nat`
 permit count held as one 64-bit fast word plus little-endian base-2^32 cold limbs above it, a
 `destroyed` flag, a `.waiters` list and the shared waiter-node shells. The pure-Lean concrete
 semaphore state machine in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CSemState`, `CSemInv`,
@@ -29,7 +29,7 @@ the pinned development shell.
 
 **External boundary.** The shell fixture invocation, its exit status and its `|`-separated
 `key=value` records. The fixture creates a temporary directory outside tracked paths and removes it
-on exit; compiles `c/sync_core.c` with `-DNATIVE_SYNC_TEST` into a temporary object; compiles the
+on exit; compiles `leanin-core/c/sync_core.c` with `-DNATIVE_SYNC_TEST` into a temporary object; compiles the
 test-only driver (`leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c`) and a temporary Lean harness
 importing `LeanInCoreProofs.Model.SyncCoreConcrete`; links the driver, test-native `sync_core.o`, Lean harness
 and Lean runtime/toolchain objects into a temporary executable; runs one selected scenario under
@@ -138,7 +138,7 @@ affirmative/negative control that does not behave as required; exit `2` is never
   `np_sync_test_sem_permits_limbs`, `np_sync_test_sem_permits_limb`,
   `np_sync_test_node_state`, `np_sync_test_node_has_waiter`, `np_sync_test_node_waiter`,
   `np_sync_test_node_list_kind`, `np_sync_test_node_linked`. The production object and the
-  production `libsync_core.a` from `lake build sync_core` expose all 25 production symbols as
+  production `leanin-core/.lake/build/lib/libsync_core.a` from `lake build sync_core` expose all 25 production symbols as
   defined text (`T`) with `missing=0` and carry zero `np_sync_test_*` symbols. Preprocessor counts
   show the 11 probes occur only with `NATIVE_SYNC_TEST` while the production control
   `np_sync_sem_new` appears in both; the same symbol detector resolves production
@@ -264,13 +264,13 @@ carries no owner/route/generation/policy metadata.
 ## Test-only probes and production boundary
 
 The eleven probes read by the differential trace are existing read-only probes inside
-`#ifdef NATIVE_SYNC_TEST` in `c/sync_core.c`: `np_sync_test_sem_destroyed`,
+`#ifdef NATIVE_SYNC_TEST` in `leanin-core/c/sync_core.c`: `np_sync_test_sem_destroyed`,
 `np_sync_test_sem_waiters`, `np_sync_test_sem_permits_low`, `np_sync_test_sem_permits_zero`,
 `np_sync_test_sem_permits_limbs`, `np_sync_test_sem_permits_limb`,
 `np_sync_test_node_state`, `np_sync_test_node_has_waiter`, `np_sync_test_node_waiter`,
 `np_sync_test_node_list_kind`, `np_sync_test_node_linked`. They allocate nothing, mutate nothing,
 take no lock (single-threaded test use) and are absent from a production compile and the production
-`libsync_core.a` archive. The production object and archive expose the 25 production
+`leanin-core/.lake/build/lib/libsync_core.a` archive. The production object and archive expose the 25 production
 `np_sync_chan_*`, `np_sync_node_*` and `np_sync_sem_*` entries as defined text and carry zero
 `np_sync_test_*` symbols.
 

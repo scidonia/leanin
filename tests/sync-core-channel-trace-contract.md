@@ -1,6 +1,6 @@
 # Sync core channel C trace driver and differential conformance contract
 
-`c/sync_core.c` implements the native `sync_core` channel ring, closed/destroyed flags, parked
+`leanin-core/c/sync_core.c` implements the native `sync_core` channel ring, closed/destroyed flags, parked
 waiter-node lists and wake batch construction. The pure-Lean concrete channel state machine in
 `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CChanState`, `CChanInv`, `cChanNew`, `cChanTrySend`,
 `cChanTryRecv`, `cChanClose`, `cChanDestroy`, `cChanNodeNew`, `cChanNodeDestroy`, `cChanParkSend`,
@@ -29,7 +29,7 @@ does not establish universal conformance. No production runtime behavior changes
 development shell.
 
 **External boundary.** The shell fixture invocation, its exit status and its `|`-separated
-`key=value` records. The fixture builds a temporary `-DNATIVE_SYNC_TEST` object of `c/sync_core.c`,
+`key=value` records. The fixture builds a temporary `-DNATIVE_SYNC_TEST` object of `leanin-core/c/sync_core.c`,
 compiles the test-only driver (`leanin-core-proofs/C/sync-core-channel-trace-driver.c`) and a temporary Lean harness
 importing `LeanInCoreProofs.Model.SyncCoreConcrete`, links them with the Lean toolchain, and runs the harness.
 The driver executes the real exported C operations in-process; the harness executes the concrete
@@ -111,7 +111,7 @@ script-parser failure and is never a scenario pass.
 - **CCT6 — test-only probe and production-archive boundary.** The test-native object compiled with
   `-DNATIVE_SYNC_TEST` defines `np_sync_test_chan_buffer_at`, `np_sync_test_node_waiter` and the
   existing `np_sync_test_chan_size` control; a production `-DNATIVE_SYNC_TEST`-less compile and the
-  production `libsync_core.a` expose all 25 required production symbols as defined text (`T`) and
+  production `leanin-core/.lake/build/lib/libsync_core.a` expose all 25 required production symbols as defined text (`T`) and
   carry zero `np_sync_test_*` symbols: the 13 channel entries `np_sync_chan_new`,
   `np_sync_chan_destroy`, `np_sync_chan_try_send`, `np_sync_chan_try_recv`, `np_sync_chan_close`,
   `np_sync_chan_lock`, `np_sync_chan_unlock`, `np_sync_chan_send_ready_locked`,
@@ -225,7 +225,7 @@ construction.
 
 ### Test-only probes
 
-Two read-only probes are added inside `#ifdef NATIVE_SYNC_TEST` in `c/sync_core.c`, after the
+Two read-only probes are added inside `#ifdef NATIVE_SYNC_TEST` in `leanin-core/c/sync_core.c`, after the
 existing probe block:
 
 - `np_sync_test_chan_buffer_at(chan, logical_index)` returns the borrowed ring payload pointer at
@@ -234,7 +234,7 @@ existing probe block:
   is attached.
 
 They allocate nothing, mutate nothing, take no lock (single-threaded test use) and are absent from
-a production compile and the production `libsync_core.a` archive. They remain excluded from
+a production compile and the production `leanin-core/.lake/build/lib/libsync_core.a` archive. They remain excluded from
 formal-impact C-export extraction by the existing `np_sync_test_` rule.
 
 ## Platform, threading, ABI and build assumptions

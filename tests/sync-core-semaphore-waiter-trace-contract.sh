@@ -11,7 +11,7 @@
 #   SWT5  documentation assumptions/limits detector with near-miss controls
 #   SWT6  test-only probe boundary and production-archive symbol check
 #
-# The fixture compiles a temporary -DNATIVE_SYNC_TEST build of c/sync_core.c, the test-only
+# The fixture compiles a temporary -DNATIVE_SYNC_TEST build of leanin-core/c/sync_core.c, the test-only
 # leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c and a temporary Lean harness importing
 # LeanInCoreProofs.Model.SyncCoreConcrete into a mktemp directory, then runs the harness. No Lake target is
 # added and no tracked file is written. Exit 2 is a setup failure (build, compile, link, parser,
@@ -1211,7 +1211,7 @@ HARNESS_LEAN
 
 build_harness() {
   [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
-  [[ -f c/sync_core.c ]] || setup_error "c/sync_core.c is absent"
+  [[ -f leanin-core/c/sync_core.c ]] || setup_error "leanin-core/c/sync_core.c is absent"
   [[ -f leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c ]] ||
     setup_error "leanin-core-proofs/C/sync-core-semaphore-waiter-trace-driver.c is absent"
   [[ -f leanin-core/LeanInCore/Model/RuntimeContract.lean ]] ||
@@ -1234,8 +1234,8 @@ build_harness() {
   inc="$(lean --print-prefix)/include" || setup_error "lean --print-prefix failed"
 
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -DNATIVE_SYNC_TEST -I"$inc" \
-    -o "$tmp/sync_core_test.o" c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
-    setup_error "the test-native build of c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
+    -o "$tmp/sync_core_test.o" leanin-core/c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
+    setup_error "the test-native build of leanin-core/c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
   [ -s "$tmp/sync_core_test.o" ] || setup_error "the test-native sync_core object is empty"
 
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -I"$inc" \
@@ -1717,11 +1717,11 @@ run_swt5() {
 # =====================================================================================================
 
 run_swt6() {
-  [[ -f c/sync_core.c ]] || setup_error "c/sync_core.c is absent"
+  [[ -f leanin-core/c/sync_core.c ]] || setup_error "leanin-core/c/sync_core.c is absent"
   bounded_build lake build sync_core >"$tmp/swt6-build.log" 2>&1 ||
     setup_error "the production sync_core archive did not build" "$(tail -n 30 "$tmp/swt6-build.log")"
 
-  local archive="$repo_root/.lake/build/lib/libsync_core.a"
+  local archive="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   [ -f "$archive" ] || setup_error "production archive is absent: $archive"
   local objects
   objects="$(ar t "$archive" 2>/dev/null)" || setup_error "ar could not read $archive"
@@ -1755,10 +1755,10 @@ run_swt6() {
   local inc
   inc="$(lean --print-prefix)/include" || setup_error "lean --print-prefix failed"
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -DNATIVE_SYNC_TEST -I"$inc" \
-    -o "$tmp/swt6-test.o" c/sync_core.c >"$tmp/swt6-test-compile.log" 2>&1 ||
+    -o "$tmp/swt6-test.o" leanin-core/c/sync_core.c >"$tmp/swt6-test-compile.log" 2>&1 ||
     setup_error "the test-native probe build did not compile" "$(tail -n 30 "$tmp/swt6-test-compile.log")"
   timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -I"$inc" \
-    -o "$tmp/swt6-prod.o" c/sync_core.c >"$tmp/swt6-prod-compile.log" 2>&1 ||
+    -o "$tmp/swt6-prod.o" leanin-core/c/sync_core.c >"$tmp/swt6-prod-compile.log" 2>&1 ||
     setup_error "the production probe-less build did not compile" "$(tail -n 30 "$tmp/swt6-prod-compile.log")"
 
   local test_syms prod_syms probe
@@ -1793,16 +1793,16 @@ run_swt6() {
   local prod_pp_test=0 test_pp_matches=0
   for probe in "${probes[@]}"; do
     local c0 c1
-    c0="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
-    c1="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
+    c0="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
+    c1="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF -- "$probe" || true)"
     [ "$c0" -eq 0 ] || assertion_failed "production preprocessor output exposes $probe ($c0 occurrences)"
     [ "$c1" -ge 1 ] || assertion_failed "test-native preprocessor output omits $probe"
     prod_pp_test=$((prod_pp_test + c0))
     test_pp_matches=$((test_pp_matches + 1))
   done
   local prod_pp_ctrl test_pp_ctrl
-  prod_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
-  test_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
+  prod_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
+  test_pp_ctrl="$(timeout 120 "${CC:-cc}" -E -P -DNATIVE_SYNC_TEST -I"$inc" leanin-core/c/sync_core.c 2>/dev/null | grep -cF 'np_sync_sem_new' || true)"
   [ "$prod_pp_ctrl" -ge 1 ] && [ "$test_pp_ctrl" -ge 1 ] ||
     setup_error "preprocessor detector affirmative control failed for np_sync_sem_new"
 

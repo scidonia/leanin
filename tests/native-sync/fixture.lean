@@ -5,7 +5,7 @@ public import Std
 /-!
 # Shared declarations for the native sync core fixtures
 
-The declarations below re-state the exported C ABI of `c/sync_core.c` and the read-only observation
+The declarations below re-state the exported C ABI of `leanin-core/c/sync_core.c` and the read-only observation
 functions compiled only with `-DNATIVE_SYNC_TEST`. The fixtures compile against a temporary native
 build of that source and link it directly; no private Lean binding or field is imported.
 

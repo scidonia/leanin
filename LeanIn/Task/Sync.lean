@@ -3,7 +3,8 @@ module
 public import Std
 public import LeanIn.Task.Basic
 
-
+public import LeanInCore.Native.SyncCore
+public import LeanInCore.Sync.Ops
 public import Std.Sync.Mutex
 public section
 /-!
@@ -17,8 +18,8 @@ operations that cannot park are `IO`.
 **The mechanism is the task layer's own, and the one idea it turns on is that a wake is a hint, never a
 hand-off.** A `Semaphore` is an arbitrary-precision permit count plus a waiter-node list, a `Mutex` is a
 semaphore of one permit, and a `Channel` is a bounded FIFO ring with sender and receiver waiter-node lists —
-all in the native sync core (`c/sync_core.c`), each under its own pthread mutex and behind private extern
-bindings.
+all in the native sync core (`leanin-core/c/sync_core.c`), each under its own pthread mutex and behind the
+core native extern bindings.
 An operation that cannot be served parks a native waiter node carrying a descriptor for the waiting computation:
 a prebuilt deferred retry item for the semaphore, mutex and channel, and a fresh `Join` cell for the wait
 group. The retry re-enters the same step through `Ctx.rebind`, so it is a step stamped with the waiting
@@ -102,6 +103,9 @@ because the runtime has no configuration surface and a default bound would be an
 until there is room — that is the back-pressure — and `recv` parks until there is a message.
 -/
 
+open LeanInCore.Native.SyncCore
+open LeanInCore.Sync
+
 namespace LeanIn.Task.Sync
 
 /-- **A parked wait-group computation's cell, and the token that decides whether it is still wanted.** This is
@@ -179,134 +183,6 @@ private structure ChanWaiter where
   /-- The `Cancel.watch` registration for this parked entry, when it was registered under a cancellable token. -/
   watchId : Option Nat := none
 
-/- The private native sync-core bindings. The shells, the channel ring, the semaphore permit count and the
-waiter nodes live in `c/sync_core.c`; the names and result shapes here follow the compiler's C ABI, and no
-binding is exported from `LeanIn`. -/
-namespace Native
-
-/-- The native state behind a `Channel`: a pthread mutex, the bounded FIFO ring, the closed bit and the
-intrusive sender and receiver waiter lists. -/
-private opaque ChanCore : Type
-
-/-- The native state behind a `Semaphore` (and a one-permit `Mutex`): a pthread mutex, an arbitrary-width
-permit count and one intrusive waiter list. -/
-private opaque SemCore : Type
-
-/-- The shell behind a parked operation's native waiter node. -/
-private opaque WaitNode : Type
-
-/-- The fast result of one native send attempt. `sentWake` carries this operation's own detached receiver
-batch. -/
-private inductive ChanSendFast where
-  | closed
-  | sentNoWake
-  | full
-  | sentWake (wakees : List ChanWaiter)
-
-/-- The fast result of one native receive attempt. A value result carries this operation's own detached sender
-batch when one was taken. -/
-private inductive ChanRecvFast (α : Type) where
-  | valueNoWake (value : α)
-  | valueWake (value : α) (wakees : List ChanWaiter)
-  | empty
-  | closed
-
-private instance : Nonempty ChanSendFast := ⟨.closed⟩
-private instance {α : Type} : Nonempty (ChanRecvFast α) := ⟨.empty⟩
-
-/-- Allocate a channel core for `capacity`, refusing zero. Allocation failure is a typed `IO.Error`. -/
-@[extern "np_sync_chan_new"] private opaque chanNew (capacity : Nat) : IO ChanCore
-
-/-- The idempotent teardown tombstone: drain the ring and waiter lists once and free nothing of the shell. -/
-@[extern "np_sync_chan_destroy"] private opaque chanDestroy (c : @& ChanCore) : BaseIO Unit
-
-/-- One native send attempt. The borrowed value is marked and retained only when the send enqueues it; a full
-or closed channel leaves the borrow untouched. -/
-@[extern "np_sync_chan_try_send"] private opaque chanTrySend {α : Type} (c : @& ChanCore)
-  (v : @& α) : BaseIO ChanSendFast
-
-/-- One native receive attempt, moving one owned value out and detaching all parked senders on success. -/
-@[extern "np_sync_chan_try_recv"] private opaque chanTryRecv {α : Type} (c : @& ChanCore) :
-  BaseIO (ChanRecvFast α)
-
-/-- Close the channel: idempotent, detaching both waiter lists into this call's own batch on the first close. -/
-@[extern "np_sync_chan_close"] private opaque chanClose (c : @& ChanCore) : BaseIO (List ChanWaiter)
-
-/-- Take the native core lock for the slow park path. -/
-@[extern "np_sync_chan_lock"] private opaque chanLock (c : @& ChanCore) : BaseIO Unit
-
-/-- Release the native core lock taken by `chanLock`. -/
-@[extern "np_sync_chan_unlock"] private opaque chanUnlock (c : @& ChanCore) : BaseIO Unit
-
-/-- Read-only send readiness under the core lock: `0` full/open, `1` closed, `2` room. -/
-@[extern "np_sync_chan_send_ready_locked"] private opaque chanSendReadyLocked (c : @& ChanCore) :
-  BaseIO UInt8
-
-/-- Read-only receive readiness under the core lock: `0` empty/open, `1` closed, `2` value. -/
-@[extern "np_sync_chan_recv_ready_locked"] private opaque chanRecvReadyLocked (c : @& ChanCore) :
-  BaseIO UInt8
-
-/-- Park a sender node under the core lock: `0` linked, `1` cancelled/destroyed, `2` closed. -/
-@[extern "np_sync_chan_park_send_locked"] private opaque chanParkSendLocked
-  (c : @& ChanCore) (node : @& WaitNode) : BaseIO UInt8
-
-/-- Park a receiver node under the core lock: `0` linked, `1` cancelled/destroyed, `2` closed. -/
-@[extern "np_sync_chan_park_recv_locked"] private opaque chanParkRecvLocked
-  (c : @& ChanCore) (node : @& WaitNode) : BaseIO UInt8
-
-/-- Attach the owned immutable waiter descriptor to a `PREPARING` node under the core lock. Returns `1` when
-stored; on any refusal the handed descriptor is dropped once and `0` is returned. -/
-@[extern "np_sync_chan_attach_node"] private opaque chanAttachNode
-  (c : @& ChanCore) (node : @& WaitNode) (waiter : ChanWaiter) : BaseIO UInt8
-
-/-- Cancel a node under the core lock, returning the removed waiter descriptor when it was parked. -/
-@[extern "np_sync_chan_cancel_node"] private opaque chanCancelNode
-  (c : @& ChanCore) (node : @& WaitNode) : BaseIO (Option ChanWaiter)
-
-/-- Allocate a semaphore core with `permits` available, preserving the full width of the Lean `Nat`.
-Allocation failure is a typed `IO.Error`. -/
-@[extern "np_sync_sem_new"] private opaque semNew (permits : Nat) : IO SemCore
-
-/-- The idempotent teardown tombstone: detach the waiter list and drop the permit storage once. -/
-@[extern "np_sync_sem_destroy"] private opaque semDestroy (s : @& SemCore) : BaseIO Unit
-
-/-- One native try-acquire: `1` acquired (count -1), `0` none. -/
-@[extern "np_sync_sem_try_acquire"] private opaque semTryAcquire (s : @& SemCore) : BaseIO UInt8
-
-/-- Return one permit and detach the whole waiter list into this call's own batch. -/
-@[extern "np_sync_sem_release"] private opaque semRelease (s : @& SemCore) : BaseIO (List SemWaiter)
-
-/-- Take the native core lock for the slow park path. -/
-@[extern "np_sync_sem_lock"] private opaque semLock (s : @& SemCore) : BaseIO Unit
-
-/-- Release the native core lock taken by `semLock`. -/
-@[extern "np_sync_sem_unlock"] private opaque semUnlock (s : @& SemCore) : BaseIO Unit
-
-/-- Try one permit under the core lock: `1` acquired (count -1), `0` none. -/
-@[extern "np_sync_sem_try_acquire_locked"] private opaque semTryAcquireLocked
-  (s : @& SemCore) : BaseIO UInt8
-
-/-- Park or serve under the core lock: `0` linked as PARKED, `1` cancelled/destroyed, `2` permit served
-(count -1). -/
-@[extern "np_sync_sem_park_locked"] private opaque semParkLocked
-  (s : @& SemCore) (node : @& WaitNode) : BaseIO UInt8
-
-/-- Attach the owned immutable waiter descriptor to a `PREPARING` node under the core lock. Returns `1` when
-stored; on any refusal the handed descriptor is dropped once and `0` is returned. -/
-@[extern "np_sync_sem_attach_node"] private opaque semAttachNode
-  (s : @& SemCore) (node : @& WaitNode) (waiter : SemWaiter) : BaseIO UInt8
-
-/-- Cancel a node under the core lock, returning the removed waiter descriptor when it was parked. -/
-@[extern "np_sync_sem_cancel_node"] private opaque semCancelNode
-  (s : @& SemCore) (node : @& WaitNode) : BaseIO (Option SemWaiter)
-
-/-- Allocate an empty `PREPARING` waiter-node shell. -/
-@[extern "np_sync_node_new"] private opaque nodeNew : IO WaitNode
-
-/-- Drop a node's owned waiter descriptor once if still attached; idempotent and unlinks a linked node. -/
-@[extern "np_sync_node_destroy"] private opaque nodeDestroy (node : @& WaitNode) : BaseIO Unit
-
-end Native
 
 /-- Whether `w` is the registration `id` on token `c`. Tokens' watch tables number independently, so both the
 token identity and the watch id are compared. -/
@@ -324,12 +200,11 @@ private def removeWatchOne (ws : List Waiter) (c : Cancel) (id : Nat) :
       | some _ => acc
     else (w :: acc.1, acc.2)) ([], none)
 
-/-- What a parking operation's final lock-time check decided. -/
-private inductive ParkOutcome where
-  | served
-  | cancelled
-  | parked
-
+/-- The cancellation port the core operation contract consumes, backed by the task token. -/
+private def cancelPort (c : Cancel) : CancelPort :=
+  { isSet := c.isSet
+    watch := fun act => Cancel.watch c act
+    unwatch := fun id => Cancel.unwatch c id }
 /-- **Commit one settlement on the origin the settling step is firing on.** `Ctx.matchesCurrentOwnerStop` alone
 decides: `some true` means the current firing identity *is* the waiter's lane and the runtime registered the
 settling thread as that lane, so the commit takes that lane alone (`commitOwner`) and issues no broadcast;
@@ -354,7 +229,7 @@ private def commitSettlement (stepCtx : Option Ctx) (cap : Sched.Executor.OwnerS
 has already unlinked the parked entry; this clears the matching Lean watch-table entry. -/
 private def retireWaiter (w : ChanWaiter) : IO Unit := do
   match w.watchId with
-  | some id => Cancel.unwatch w.token id
+  | some id => (cancelPort w.token).unwatch id
   | none    => pure ()
 
 /-- **Deliver one detached channel waiter's prebuilt retry on its settlement route, after retiring its watch.**
@@ -407,31 +282,31 @@ private def wakeAllShared (ws : List ChanWaiter) : IO Unit :=
 private native core handle; the operation steps and wake routes stay in Lean. -/
 structure Semaphore where
   private mk ::
-  private core : Native.SemCore
+  private core : SemCore
 
 /-- **An async mutex**, as a semaphore of one permit. No guard, no owner check, not reentrant. -/
 structure Mutex where
   private mk ::
-  private core : Native.SemCore
+  private core : SemCore
 
 /-- Retire a removed semaphore waiter's cancellation watch. A native cancel node has already unlinked the
 parked entry; this clears the matching Lean watch-table entry. -/
 private def retireSemWaiter (w : SemWaiter) : IO Unit :=
-  Cancel.unwatch w.token w.watchId
+  (cancelPort w.token).unwatch w.watchId
 
 /-- Cancel a semaphore waiter's native node and retire any descriptor it returned. Runs outside the native
 core lock. -/
-private def semCancelNode (core : Native.SemCore) (node : Native.WaitNode) : IO Unit := do
-  let removed ← Native.semCancelNode core node
+private def cancelSemNode (core : SemCore) (node : WaitNode) : IO Unit := do
+  let removed ← semCancelNode (w := SemWaiter) core node
   match removed with
   | some w => retireSemWaiter w
   | none   => pure ()
 
 /-- Cancel a semaphore waiter's native node and drop its attached descriptor. The node has not been linked
 (or was refused by a concurrent cancel/destroy); destroying it drops any still-attached waiter once. -/
-private def semCancelAndDropNode (core : Native.SemCore) (node : Native.WaitNode) : IO Unit := do
-  semCancelNode core node
-  Native.nodeDestroy node
+private def cancelAndDropSemNode (core : SemCore) (node : WaitNode) : IO Unit := do
+  cancelSemNode core node
+  nodeDestroy node
 
 /-- **The acquisition step**, and the retry a wake schedules. One native call tries to take a permit on the
 fast path; if none is available the parking branch creates a native node and a single cancellation watch that
@@ -441,59 +316,59 @@ link the node as `PARKED`. The cancellation watch cancels the native node and gr
 the node's watch and delivers the prebuilt retry on its own `push`, so a wake is a hint and only re-enters this
 step. The node's one-shot state decides whether a release or a cancellation takes the descriptor. Every
 continuation, wake, node drop and retry runs outside the native lock. -/
-private partial def acquireSemStep (core : Native.SemCore)
+private partial def acquireSemStep (core : SemCore)
     (k : Unit → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
-  if (← Native.semTryAcquire core) == 1 then
+  if (← semTryAcquire core) == 1 then
     k () ctx
   else
     -- The empty node is made before the lock, so no lock is taken while holding another.
-    let node ← Native.nodeNew
+    let node ← nodeNew
+    let port := cancelPort ctx.cancel
     let remove : IO Unit := do
-      semCancelNode core node
-    match ← Cancel.watch ctx.cancel remove with
+      cancelSemNode core node
+    match ← port.watchOr remove (nodeDestroy node) with
     | none =>
         -- Cancellation won before the node could link: its watcher ran synchronously, marking it cancelled.
-        Native.nodeDestroy node
         pure ()
     | some watchId =>
         let retry : Item := Item.ofDeferred ctx (fun ctx' => acquireSemStep core k ctx')
         let waiter : SemWaiter :=
           { retry := retry, token := ctx.cancel, watchId := watchId }
-        let attached ← Native.semAttachNode core node waiter
+        let attached ← semAttachNode (w := SemWaiter) core node waiter
         if attached == 0 then
-          Cancel.unwatch ctx.cancel watchId
-          semCancelAndDropNode core node
+          port.unwatch watchId
+          cancelAndDropSemNode core node
         else
-          Native.semLock core
-          let cancelled ← ctx.cancel.isSet
-          let parked ← if cancelled then pure 1 else Native.semParkLocked core node
-          Native.semUnlock core
+          semLock core
+          let cancelled ← port.isSet
+          let parked ← if cancelled then pure 1 else semParkLocked core node
+          semUnlock core
           if cancelled then
-            Cancel.unwatch ctx.cancel watchId
-            semCancelAndDropNode core node
+            port.unwatch watchId
+            cancelAndDropSemNode core node
           else if parked == 2 then
-            Cancel.unwatch ctx.cancel watchId
-            semCancelAndDropNode core node
+            port.unwatch watchId
+            cancelAndDropSemNode core node
             k () ctx
           else if parked == 0 then
             pure ()
           else
-            Cancel.unwatch ctx.cancel watchId
-            semCancelAndDropNode core node
+            port.unwatch watchId
+            cancelAndDropSemNode core node
 
 /-- Take a permit if one is available, in one native call. -/
-private def semTryAcquireCore (core : Native.SemCore) : IO Bool := do
-  return (← Native.semTryAcquire core) == 1
+private def semTryAcquireCore (core : SemCore) : IO Bool := do
+  return (← semTryAcquire core) == 1
 
 /-- **Return a permit and deliver the whole waiter list as a hint.** The native call takes and clears the
 waiter list in one transaction and returns this call's own detached batch; each taken waiter's cancellation
 watch is retired and its prebuilt retry item delivered on `push`, outside the native lock. A woken waiter
 re-checks the count, and a cancelled waiter's retry is skipped, so the wake transfers no permit. `push` is the
 releasing step's own route. -/
-private def semReleaseCore (core : Native.SemCore) (push : Item → BaseIO Unit) : IO Unit := do
-  let ws ← Native.semRelease core
+private def semReleaseCore (core : SemCore) (push : Item → BaseIO Unit) : IO Unit := do
+  let ws ← semRelease (w := SemWaiter) core
   for w in ws do
-    Cancel.unwatch w.token w.watchId
+    (cancelPort w.token).unwatch w.watchId
     push w.retry
 
 namespace Semaphore
@@ -501,7 +376,7 @@ namespace Semaphore
 /-- A semaphore with `permits` available, accepting zero and arbitrary-width `Nat` permit counts.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new (permits : Nat) : IO Semaphore := do
-  let core ← Native.semNew permits
+  let core ← semNew permits
   return ⟨core⟩
 
 /-- Request a permit, parking the computation while none is available.
@@ -529,7 +404,7 @@ namespace Mutex
 /-- A mutex is a semaphore of one permit.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def new : IO Mutex := do
-  let core ← Native.semNew 1
+  let core ← semNew 1
   return ⟨core⟩
 
 /-- Acquire the mutex, parking the computation while it is held.
@@ -558,7 +433,7 @@ parked waiters are native nodes carrying immutable Lean `ChanWaiter` descriptors
 below is the only type a caller sees. -/
 private structure ChannelImpl (α : Type) where
   /-- The native core: ring, closed bit, waiter nodes and their one mutex. -/
-  core : Native.ChanCore
+  core : ChanCore
 
 /-- The operations behind a channel, kept in a private spec so the public type has no public eliminator: no
 `cases` can reach the native core behind a channel. -/
@@ -663,22 +538,22 @@ def new (α : Type) (cap : Nat) : IO (Channel α) := do
   if cap == 0 then
     throw (IO.userError s!"Sync.Channel.new: capacity {cap} leaves no room for a value, so a sender could \
       never be served; a rendezvous needs a different shape than a buffer")
-  let core ← Native.chanNew cap
+  let core ← chanNew cap
   return Channel.ofImpl (α := α) { core := core }
 
 /-- **Cancel a native node and retire any descriptor it returned.** Runs outside the native core lock. A
 returned descriptor was parked and unlinked once, so its cancellation watch is retired before it is dropped. -/
-private def cancelNode (core : Native.ChanCore) (node : Native.WaitNode) : IO Unit := do
-  let removed ← Native.chanCancelNode core node
+private def cancelNode (core : ChanCore) (node : WaitNode) : IO Unit := do
+  let removed ← chanCancelNode (w := ChanWaiter) core node
   match removed with
   | some w => retireWaiter w
   | none   => pure ()
 
 /-- **Cancel a native node and drop its attached descriptor.** The node has not been linked (or was refused by
 a concurrent stop/cancel); cancelling marks it and destroying drops any still-attached waiter descriptor once. -/
-private def cancelAndDropNode (core : Native.ChanCore) (node : Native.WaitNode) : IO Unit := do
+private def cancelAndDropNode (core : ChanCore) (node : WaitNode) : IO Unit := do
   cancelNode core node
-  Native.nodeDestroy node
+  nodeDestroy node
 
 /-- **The send step**, and the retry a wake schedules. The one native call tries the enqueue under the core
 lock and returns this operation's own detached receiver batch on success; only when the channel is full and open
@@ -696,14 +571,15 @@ the channel as found. A node already cancelled by stop or cancellation is refuse
 linked, so no linked cancelled node can remain. -/
 private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let core := (Channel.toImpl c).core
-  match ← Native.chanTrySend core v with
+  match ← chanTrySend (α := α) (w := ChanWaiter) core v with
   | .closed => k .closed ctx
   | .sentNoWake => k .sent ctx
   | .sentWake wakees =>
       wakeAll (some ctx) ctx.resume wakees
       k .sent ctx
   | .full =>
-      let node ← Native.nodeNew
+      let node ← nodeNew
+      let port := cancelPort ctx.cancel
       let retry : Item := Item.ofDeferred ctx (fun ctx' => sendStep c v k ctx')
       let ownerWake := ctx.ownerWake?
       match ctx.ownerStop with
@@ -713,98 +589,96 @@ private partial def sendStep (c : Channel α) (v : α) (k : SendResult → Ctx �
           -- native node can become visible, and the node's cancellation watcher cancels it.
           let remove : IO Unit := do
             cancelNode core node
-          match ← Cancel.watch ctx.cancel remove with
+          match ← port.watchOr remove (cancelAndDropNode core node) with
           | none =>
               -- Cancellation won before the node could link: the watcher ran synchronously, marking it.
-              cancelAndDropNode core node
               pure ()
           | some watchId =>
               let waiter : ChanWaiter :=
                 { retry := retry, ownerWake := ownerWake, resumeShared := ctx.resumeShared,
                   token := ctx.cancel, stopCap := none, stopId := none, watchId := some watchId }
-              let attached ← Native.chanAttachNode core node waiter
+              let attached ← chanAttachNode (w := ChanWaiter) core node waiter
               if attached == 0 then
-                Cancel.unwatch ctx.cancel watchId
+                port.unwatch watchId
                 cancelAndDropNode core node
               else
-                Native.chanLock core
-                let cancelled ← ctx.cancel.isSet
-                let ready ← if cancelled then pure 2 else Native.chanSendReadyLocked core
+                chanLock core
+                let cancelled ← port.isSet
+                let ready ← if cancelled then pure 2 else chanSendReadyLocked core
                 let stoppable := ctx.executorToken.isSome
                 let parked ←
                   if cancelled || ready != 0 || stoppable then pure 2
-                  else Native.chanParkSendLocked core node
-                Native.chanUnlock core
+                  else chanParkSendLocked core node
+                chanUnlock core
                 if cancelled then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                 else if ready == 1 then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   k .closed ctx
                 else if ready == 2 then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   sendStep c v k ctx
                 else if stoppable then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   k .closed ctx
                 else if parked == 0 then
                   pure ()
                 else
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
       | some cap =>
           -- The pre-registered closed item captures the channel and the native node; when the stop takes it the
           -- item cancels the node under the core lock, unlink-and-retires any parked waiter, and settles `.closed`.
           let closedItem : Item := Item.ofDeferred ctx fun ctx' => do
-            let removed ← Native.chanCancelNode core node
+            let removed ← chanCancelNode (w := ChanWaiter) core node
             match removed with
             | some w => retireWaiter w
             | none   => pure ()
             k .closed ctx'
           match ← Sched.Executor.OwnerStop.register cap closedItem with
           | none =>
-              Native.nodeDestroy node
+              nodeDestroy node
               k .closed ctx
           | some stopId =>
               let remove : IO Unit := do
                 cancelNode core node
                 Sched.Executor.OwnerStop.cancel cap stopId
-              match ← Cancel.watch ctx.cancel remove with
+              match ← port.watchOr remove (cancelAndDropNode core node) with
               | none =>
-                  cancelAndDropNode core node
                   pure ()
               | some watchId =>
                   let waiter : ChanWaiter :=
                     { retry := retry, ownerWake := ownerWake, resumeShared := ctx.resumeShared,
                       token := ctx.cancel, stopCap := some cap, stopId := some stopId, watchId := some watchId }
-                  let attached ← Native.chanAttachNode core node waiter
+                  let attached ← chanAttachNode (w := ChanWaiter) core node waiter
                   if attached == 0 then
-                    Cancel.unwatch ctx.cancel watchId
+                    port.unwatch watchId
                     cancelAndDropNode core node
                   else
-                    Native.chanLock core
-                    let cancelled ← ctx.cancel.isSet
-                    let ready ← if cancelled then pure 2 else Native.chanSendReadyLocked core
+                    chanLock core
+                    let cancelled ← port.isSet
+                    let ready ← if cancelled then pure 2 else chanSendReadyLocked core
                     let parked ←
                       if cancelled || ready != 0 then pure 2
-                      else Native.chanParkSendLocked core node
-                    Native.chanUnlock core
+                      else chanParkSendLocked core node
+                    chanUnlock core
                     if cancelled then
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       Sched.Executor.OwnerStop.cancel cap stopId
                       cancelAndDropNode core node
                     else if ready == 1 || ready == 2 then
                       -- Read-only second check: the retry's own fast check is the only writer of channel state.
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       let _ ← commitSettlement (some ctx) cap stopId retry
                       cancelAndDropNode core node
                     else if parked == 0 then
                       pure ()
                     else
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       cancelAndDropNode core node
 
 /-- Send a value, parking the computation while the channel is full. The result is `.sent` when the value
@@ -833,7 +707,7 @@ section already owns that waiter's `.closed` settlement.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def trySend (c : Channel α) (v : α) (push : Item → BaseIO Unit) : IO SendResult := do
   let core := (Channel.toImpl c).core
-  match ← Native.chanTrySend core v with
+  match ← chanTrySend (α := α) (w := ChanWaiter) core v with
   | .closed => return .closed
   | .full => return .full
   | .sentNoWake => return .sent
@@ -854,14 +728,15 @@ so the retry's own first check is the only dequeue or close observation, and a r
 as found. A node already cancelled by stop or cancellation is refused by attach or park and never linked. -/
 private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO Unit) (ctx : Ctx) : IO Unit := do
   let core := (Channel.toImpl c).core
-  match ← Native.chanTryRecv (α := α) core with
+  match ← chanTryRecv (α := α) (w := ChanWaiter) core with
   | .valueNoWake v => k (.value v) ctx
   | .valueWake v wakees =>
       wakeAll (some ctx) ctx.resume wakees
       k (.value v) ctx
   | .closed => k .closed ctx
   | .empty =>
-      let node ← Native.nodeNew
+      let node ← nodeNew
+      let port := cancelPort ctx.cancel
       let retry : Item := Item.ofDeferred ctx (fun ctx' => recvStep c k ctx')
       let ownerWake := ctx.ownerWake?
       match ctx.ownerStop with
@@ -870,95 +745,93 @@ private partial def recvStep (c : Channel α) (k : RecvResult α → Ctx → IO 
           -- become visible, and the node's cancellation watcher cancels it.
           let remove : IO Unit := do
             cancelNode core node
-          match ← Cancel.watch ctx.cancel remove with
+          match ← port.watchOr remove (cancelAndDropNode core node) with
           | none =>
-              cancelAndDropNode core node
               pure ()
           | some watchId =>
               let waiter : ChanWaiter :=
                 { retry := retry, ownerWake := ownerWake, resumeShared := ctx.resumeShared,
                   token := ctx.cancel, stopCap := none, stopId := none, watchId := some watchId }
-              let attached ← Native.chanAttachNode core node waiter
+              let attached ← chanAttachNode (w := ChanWaiter) core node waiter
               if attached == 0 then
-                Cancel.unwatch ctx.cancel watchId
+                port.unwatch watchId
                 cancelAndDropNode core node
               else
-                Native.chanLock core
-                let cancelled ← ctx.cancel.isSet
-                let ready ← if cancelled then pure 2 else Native.chanRecvReadyLocked core
+                chanLock core
+                let cancelled ← port.isSet
+                let ready ← if cancelled then pure 2 else chanRecvReadyLocked core
                 let stoppable := ctx.executorToken.isSome
                 let parked ←
                   if cancelled || ready != 0 || stoppable then pure 2
-                  else Native.chanParkRecvLocked core node
-                Native.chanUnlock core
+                  else chanParkRecvLocked core node
+                chanUnlock core
                 if cancelled then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                 else if ready == 1 then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   k .closed ctx
                 else if ready == 2 then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   recvStep c k ctx
                 else if stoppable then
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
                   k .closed ctx
                 else if parked == 0 then
                   pure ()
                 else
-                  Cancel.unwatch ctx.cancel watchId
+                  port.unwatch watchId
                   cancelAndDropNode core node
       | some cap =>
           let closedItem : Item := Item.ofDeferred ctx fun ctx' => do
-            let removed ← Native.chanCancelNode core node
+            let removed ← chanCancelNode (w := ChanWaiter) core node
             match removed with
             | some w => retireWaiter w
             | none   => pure ()
             k .closed ctx'
           match ← Sched.Executor.OwnerStop.register cap closedItem with
           | none =>
-              Native.nodeDestroy node
+              nodeDestroy node
               k .closed ctx
           | some stopId =>
               let remove : IO Unit := do
                 cancelNode core node
                 Sched.Executor.OwnerStop.cancel cap stopId
-              match ← Cancel.watch ctx.cancel remove with
+              match ← port.watchOr remove (cancelAndDropNode core node) with
               | none =>
-                  cancelAndDropNode core node
                   pure ()
               | some watchId =>
                   let waiter : ChanWaiter :=
                     { retry := retry, ownerWake := ownerWake, resumeShared := ctx.resumeShared,
                       token := ctx.cancel, stopCap := some cap, stopId := some stopId, watchId := some watchId }
-                  let attached ← Native.chanAttachNode core node waiter
+                  let attached ← chanAttachNode (w := ChanWaiter) core node waiter
                   if attached == 0 then
-                    Cancel.unwatch ctx.cancel watchId
+                    port.unwatch watchId
                     cancelAndDropNode core node
                   else
-                    Native.chanLock core
-                    let cancelled ← ctx.cancel.isSet
-                    let ready ← if cancelled then pure 2 else Native.chanRecvReadyLocked core
+                    chanLock core
+                    let cancelled ← port.isSet
+                    let ready ← if cancelled then pure 2 else chanRecvReadyLocked core
                     let parked ←
                       if cancelled || ready != 0 then pure 2
-                      else Native.chanParkRecvLocked core node
-                    Native.chanUnlock core
+                      else chanParkRecvLocked core node
+                    chanUnlock core
                     if cancelled then
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       Sched.Executor.OwnerStop.cancel cap stopId
                       cancelAndDropNode core node
                     else if ready == 1 || ready == 2 then
                       -- Read-only second check: the retry's own fast check is the only writer of channel state.
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       let _ ← commitSettlement (some ctx) cap stopId retry
                       cancelAndDropNode core node
                     else if parked == 0 then
                       pure ()
                     else
-                      Cancel.unwatch ctx.cancel watchId
+                      port.unwatch watchId
                       cancelAndDropNode core node
 
 /-- Receive a value, parking the computation while the channel is empty and open. Queued values are delivered
@@ -1000,7 +873,7 @@ own route (the caller's `Async.push`). A closed channel still reports buffered v
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def tryRecv (c : Channel α) (push : Item → BaseIO Unit) : IO (RecvResult α) := do
   let core := (Channel.toImpl c).core
-  match ← Native.chanTryRecv (α := α) core with
+  match ← chanTryRecv (α := α) (w := ChanWaiter) core with
   | .valueNoWake v => return .value v
   | .valueWake v wakees =>
       wakeAll none push wakees
@@ -1022,7 +895,7 @@ transaction, so a sender that registers after the bit is set cannot miss it — 
 bit, and a stop that has already taken the registrations settles the waiter `.closed` without a retry.
 **Awaitability:** io — synchronous IO action; not machine-awaitable. -/
 def close (c : Channel α) : IO Unit := do
-  let wakees ← Native.chanClose (Channel.toImpl c).core
+  let wakees ← chanClose (w := ChanWaiter) (Channel.toImpl c).core
   wakeAllShared wakees
 
 end Channel
@@ -1075,7 +948,7 @@ waiter records no owner and no close hook, so its captured `resumeShared` route 
 private def wakeAllWaitGroup (ws : List Waiter) : IO Unit :=
   for w in ws do
     match w.watchId with
-    | some id => Cancel.unwatch w.token id
+    | some id => (cancelPort w.token).unwatch id
     | none    => pure ()
     Join.resolveFirst w.wake w.resumeShared ()
 
@@ -1128,17 +1001,18 @@ private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ct
   else
     let j : Join Unit ← Join.new
     let regRef ← IO.mkRef (none : Option Nat)
+    let port := cancelPort ctx.cancel
     let remove : IO Unit := do
       match ← regRef.get with
       | some id => removeWgWaiter wg ctx.cancel id
       | none    => pure ()
-    match ← Cancel.watch ctx.cancel remove with
+    match ← port.watchOr remove (pure ()) with
     | none => pure ()
     | some watchId =>
         regRef.set (some watchId)
         let outcome : ParkOutcome ← wg.state.atomically do
           let st ← get
-          if ← liftM (ctx.cancel.isSet : BaseIO Bool) then
+          if ← liftM (port.isSet : BaseIO Bool) then
             return .cancelled
           else if st.pending == 0 then
             return .served
@@ -1148,10 +1022,10 @@ private partial def waitStep (wg : WaitGroup) (k : Unit → Ctx → IO Unit) (ct
             return .parked
         match outcome with
         | .served =>
-            Cancel.unwatch ctx.cancel watchId
+            port.unwatch watchId
             k () ctx
         | .cancelled =>
-            Cancel.unwatch ctx.cancel watchId
+            port.unwatch watchId
             pure ()
         | .parked =>
             Join.onReady j ctx (fun () ctx' => waitStep wg k ctx')

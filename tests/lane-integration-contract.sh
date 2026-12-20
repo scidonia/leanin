@@ -207,7 +207,11 @@ driver=""
 library_built=""
 build_library() {
   [ -n "$library_built" ] && return 0
-  bounded_build lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core \
+  local -a build_targets=(LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc lane_handoff_spsc sync_core)
+  if [ -f leanin-core/lakefile.lean ]; then
+    build_targets+=(@leanin-core/LeanInCore:static.export)
+  fi
+  bounded_build lake build "${build_targets[@]}" \
     >"$tmp/library-build.log" 2>&1 ||
     setup_error "the LeanIn library or native link archives did not build" \
       "$(tail -n 40 "$tmp/library-build.log")"
@@ -223,8 +227,9 @@ build_driver() {
     setup_error "the lane-integration caller did not compile" "$(tail -n 60 "$tmp/lean.log")"
   [ -s "$tmp/LaneIntegration.c" ] || setup_error "the lane-integration caller produced no C output"
   bounded_build lake env leanc -o "$tmp/laneIntegration" "$tmp/LaneIntegration.c" \
-    -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_spsc -lsync_core \
-    -llane_handoff_common -lpinned_cell -lnetuv -luv >"$tmp/link.log" 2>&1 ||
+    -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export \
+    .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_spsc.a leanin-core/.lake/build/lib/libsync_core.a \
+    .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv >"$tmp/link.log" 2>&1 ||
     setup_error "the lane-integration caller did not link" "$(tail -n 40 "$tmp/link.log")"
   [ -x "$tmp/laneIntegration" ] || setup_error "the lane-integration caller executable was not produced"
   driver="$tmp/laneIntegration"

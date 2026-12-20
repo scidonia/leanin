@@ -116,9 +116,17 @@ permute_row() {
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Task/Sync.lean ]] || setup_error "LeanIn/Task/Sync.lean is absent"
-[[ -d .lake/packages ]] ||
-  setup_error ".lake/packages is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
-    "resolved local dependencies are required (no fetch, no lake update, no manifest mutation)"
+# A path-only or no-package manifest needs only a built `.lake`; `.lake/packages` exists only when
+# Lake resolves non-path dependencies.
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if all(p.get("type") == "path" for p in d.get("packages", [])) else 1)' lake-manifest.json; then
+  [[ -d .lake ]] ||
+    setup_error ".lake is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
+      "a built checkout is required (no fetch, no lake update, no manifest mutation)"
+else
+  [[ -d .lake/packages ]] ||
+    setup_error ".lake/packages is absent; run 'nix develop -c lake build tcpClient' in this checkout first" \
+      "resolved non-path dependencies are required (no fetch, no lake update, no manifest mutation)"
+fi
 
 tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
@@ -822,7 +830,7 @@ build_caller() {
     setup_error "the tcpClient executable did not build" "$(tail -n 30 "$tmp/build.log")"
   [ -f "$rsp" ] ||
     setup_error "missing link response file: $rsp" "run: nix develop -c lake build tcpClient"
-  grep -v 'LeanIn/Exe/TcpClient\.c\.o\.export' "$rsp" >"$link" ||
+  grep -v -e 'LeanIn/Exe/TcpClient\.c\.o\.export' -e '^"-lnetuv"$' "$rsp" >"$link" ||
     setup_error "could not read the link response file: $rsp"
   bounded_build lake env lean --load-dynlib="$a4_loader_so" --stdin -c "$tmp/ChannelMailboxContract.c" \
     <"$tmp/ChannelMailboxContract.lean" >"$tmp/lean.log" 2>&1 ||

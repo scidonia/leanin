@@ -290,7 +290,7 @@ sub heading_slugs {
 
 # --- C export extraction: guard-aware preprocessor over the six seam files -----------------------
 
-my @c_files = qw(c/netuv.c c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c);
+my @c_files = qw(c/netuv.c leanin-core/c/sync_core.c c/lane_handoff_common.c c/lane_handoff_spsc.c c/lane_handoff_mpsc.c c/pinned_cell.c);
 my %test_bench_macros = map { $_ => 1 } qw(NATIVE_SYNC_TEST PINNED_CELL_TEST PINNED_CELL_BENCH_ONLY);
 # Only the known target platform guard is modeled, with its explicit defined/value pair.
 # Other predefined platform/compiler macros stay unmodeled: they evaluate as undefined/0
@@ -791,24 +791,28 @@ my @fixed_lean_files = qw(
   LeanIn/Runtime/LaneHandoff/MpscControl.lean
   LeanIn/Task/Sync.lean
   LeanIn/Task/Basic.lean
+  leanin-core/LeanInCore/Native/SyncCore.lean
 );
 my %fixed_lean_set = map { $_ => 1 } @fixed_lean_files;
 
 sub extract_lean_externs {
   setup_fail("required directory is absent: LeanIn") unless -d "$root/LeanIn";
+  setup_fail("required directory is absent: leanin-core/LeanInCore") unless -d "$root/leanin-core/LeanInCore";
   for my $rel (@fixed_lean_files) {
     setup_fail("required Lean seam file is absent: $rel") unless -f "$root/$rel";
   }
   my @all_lean;
-  find({
-    no_chdir => 1,
-    wanted => sub {
-      return unless /\.lean$/;
-      my $rel = File::Spec->abs2rel($_, $root);
-      return if $rel =~ m{^LeanIn/(?:Test|Exe)/};
-      push @all_lean, $rel;
-    },
-  }, "$root/LeanIn");
+  for my $base ("$root/LeanIn", "$root/leanin-core/LeanInCore") {
+    find({
+      no_chdir => 1,
+      wanted => sub {
+        return unless /\.lean$/;
+        my $rel = File::Spec->abs2rel($_, $root);
+        return if $rel =~ m{(?:^|/)(?:Test|Exe)/};
+        push @all_lean, $rel;
+      },
+    }, $base);
+  }
   my %names;
   my %extern_files;
   for my $rel (sort @all_lean) {
@@ -1136,7 +1140,7 @@ for my $name (sort keys %$c_names) {
   my $pinned_src = read_file_or_setup("$root/c/pinned_cell.c", "c/pinned_cell.c");
   fail("affirmative exclusion source control missing NP_CELL(is_destroyed)") unless $pinned_src =~ /NP_CELL\s*\(\s*is_destroyed\s*\)\s*\(/;
   fail("affirmative exclusion source control missing np_pinned_probe_") unless $pinned_src =~ /np_pinned_probe_/;
-  my $sync_src = read_file_or_setup("$root/c/sync_core.c", "c/sync_core.c");
+  my $sync_src = read_file_or_setup("$root/leanin-core/c/sync_core.c", "leanin-core/c/sync_core.c");
   fail("affirmative exclusion source control missing np_sync_test_") unless $sync_src =~ /np_sync_test_/;
 }
 for my $d (qw(ObjInv WakeInv IoSeamInv)) {
@@ -1420,12 +1424,16 @@ run_fi1() {
 
   local pristine="$tmp/fi1-tree"
   mkdir -p "$pristine/c" "$pristine/LeanIn" "$pristine/tests" \
-    "$pristine/leanin-core/LeanInCore/Model" "$pristine/leanin-core-proofs/LeanInCoreProofs/Model" ||
+    "$pristine/leanin-core/LeanInCore" "$pristine/leanin-core/c" \
+    "$pristine/leanin-core-proofs/LeanInCoreProofs/Model" ||
     setup_error "cannot create isolated copy tree"
   cp -R "$repo_root/c/." "$pristine/c/" || setup_error "cannot copy C seam files into isolated tree"
   cp -R "$repo_root/LeanIn/." "$pristine/LeanIn/" || setup_error "cannot copy Lean files into isolated tree"
   cp "$repo_root"/tests/*.md "$pristine/tests/" || setup_error "cannot copy behavior-contract pages into isolated tree"
-  cp "$repo_root/$model_rel" "$pristine/$model_rel" || setup_error "cannot copy abstract model into isolated tree"
+  cp -R "$repo_root/leanin-core/LeanInCore/." "$pristine/leanin-core/LeanInCore/" ||
+    setup_error "cannot copy leanin-core Lean seam files into isolated tree"
+  cp -R "$repo_root/leanin-core/c/." "$pristine/leanin-core/c/" ||
+    setup_error "cannot copy leanin-core C seam files into isolated tree"
   cp "$repo_root/$proof_model_rel" "$pristine/$proof_model_rel" || setup_error "cannot copy concrete model into isolated tree"
 
   local case_dir case_work case_log case_rc
@@ -1492,7 +1500,7 @@ run_fi1() {
   # Acceptance control: a test-guarded export is recognized as non-production and accepted.
   case_dir="$tmp/fi1-case-test-guarded-export"
   cp -R "$pristine" "$case_dir" || setup_error "cannot copy isolated tree for test-guarded export control"
-  printf '\n#ifdef NATIVE_SYNC_TEST\nLEAN_EXPORT uint64_t np_f274_test_guarded_export(void) { return 0; }\n#endif\n' >>"$case_dir/c/sync_core.c"
+  printf '\n#ifdef NATIVE_SYNC_TEST\nLEAN_EXPORT uint64_t np_f274_test_guarded_export(void) { return 0; }\n#endif\n' >>"$case_dir/leanin-core/c/sync_core.c"
   case_work="$tmp/fi1-acc-test-guarded-export"
   case_log="$tmp/fi1-acc-test-guarded-export.log"
   run_detector fi1 "$case_dir" "$case_work" "$case_log" "" ""
@@ -1547,12 +1555,16 @@ write_disposition_file() {
 copy_isolated_tree() {
   local dest="$1"
   mkdir -p "$dest/c" "$dest/LeanIn" "$dest/tests" \
-    "$dest/leanin-core/LeanInCore/Model" "$dest/leanin-core-proofs/LeanInCoreProofs/Model" ||
+    "$dest/leanin-core/LeanInCore" "$dest/leanin-core/c" \
+    "$dest/leanin-core-proofs/LeanInCoreProofs/Model" ||
     setup_error "cannot create isolated tree $dest"
   cp -R "$repo_root/c/." "$dest/c/" || setup_error "cannot copy C seam files into $dest"
   cp -R "$repo_root/LeanIn/." "$dest/LeanIn/" || setup_error "cannot copy Lean files into $dest"
   cp "$repo_root"/tests/*.md "$dest/tests/" || setup_error "cannot copy contract pages into $dest"
-  cp "$repo_root/$model_rel" "$dest/$model_rel" || setup_error "cannot copy abstract model into $dest"
+  cp -R "$repo_root/leanin-core/LeanInCore/." "$dest/leanin-core/LeanInCore/" ||
+    setup_error "cannot copy leanin-core Lean seam files into $dest"
+  cp -R "$repo_root/leanin-core/c/." "$dest/leanin-core/c/" ||
+    setup_error "cannot copy leanin-core C seam files into $dest"
   cp "$repo_root/$proof_model_rel" "$dest/$proof_model_rel" || setup_error "cannot copy concrete model into $dest"
 }
 
