@@ -2416,20 +2416,48 @@ lets a completion, a refused submission and a teardown race for one slot. -/
 private def stallEraseSlot (reg : StallRegistry) (ticket : UInt64) : StallRegistry :=
   reg.erase ticket
 
+/-- The earliest pending deadline of a wheel or stall source: absent without a wrapper when nothing is pending. -/
+private inductive NextDue where
+  | none
+  | at (deadline : Nat)
+
+private def NextDue.merge : NextDue → NextDue → NextDue
+  | .none, x => x
+  | x, .none => x
+  | .at a, .at b => .at (if a ≤ b then a else b)
+
+private def NextDue.isNone : NextDue → Bool
+  | .none => true
+  | .at _ => false
+
 /-- The earliest deadline in the registry, if any: the driver folds it into its poll timeout. -/
-private def stallNextDeadline? (reg : StallRegistry) : Option Nat :=
+private def stallNextDue (reg : StallRegistry) : NextDue :=
   reg.toList.foldl (fun acc (_, s) => match acc with
-    | none => some s.deadline
-    | some d => some (if s.deadline < d then s.deadline else d)) none
+    | .none => .at s.deadline
+    | .at d => .at (if s.deadline < d then s.deadline else d)) .none
+
+/-- The registry after a sweep with its due slots, or the registry unchanged when nothing was due. -/
+private inductive StallDue where
+  | none (reg : StallRegistry)
+  | some (reg : StallRegistry) (slots : Array StallSlot)
 
 /-- Take every slot whose deadline has passed out of the registry, leaving the future ones in place. The due
 slots come back in the order the old per-index map produced — by the connection's slot index, with the unique
-ticket breaking a same-index tie — so a sweep still resumes connections in the order it always did. -/
-private def stallTakeDue (reg : StallRegistry) (now : Nat) : StallRegistry × Array StallSlot :=
-  let due := (reg.toList.foldl (fun (acc : Array StallSlot) (_, s) =>
-    if s.deadline ≤ now then acc.push s else acc) (#[] : Array StallSlot)).qsort
-    (fun a b => decide (a.idx < b.idx) || (a.idx == b.idx && decide (a.ticket < b.ticket)))
-  (due.foldl (fun reg slot => stallEraseSlot reg slot.ticket) reg, due)
+ticket breaking a same-index tie — so a sweep still resumes connections in the order it always did. No due
+array is allocated when no slot has passed. -/
+private def stallTakeDue (reg : StallRegistry) (now : Nat) : StallDue :=
+  let due? := reg.toList.foldl (fun (acc : Option (Array StallSlot)) (_, s) =>
+    if s.deadline ≤ now then
+      match acc with
+      | none => some #[s]
+      | some a => some (a.push s)
+    else acc) none
+  match due? with
+  | none => .none reg
+  | some due =>
+      let sorted := due.qsort
+        (fun a b => decide (a.idx < b.idx) || (a.idx == b.idx && decide (a.ticket < b.ticket)))
+      .some (sorted.foldl (fun reg slot => stallEraseSlot reg slot.ticket) reg) sorted
 
 /-- The signed reading of an event argument. libuv reports a failure as the negated error code; the shim carries
 the argument as a `UInt32` (an immediate scalar, where a boxed `UInt64` allocated one object per field), so the
@@ -5376,16 +5404,32 @@ private def dispatch (ctx : UInt64) (loop : TableRef)
     | 28 => udpCloseDone loop conn ticket                               -- a datagram close was acknowledged
     | k => throw (IO.userError s!"Io: unknown libuv event kind {k}")
 
+/-- A due pop: the remaining wheel with no due entry, or the remaining wheel with the due timers removed. -/
+private inductive PopDue where
+  | none (wheel : Std.TreeMap Nat (Array WheelTimer))
+  | some (wheel : Std.TreeMap Nat (Array WheelTimer)) (timers : Array WheelTimer)
+
+private instance : Nonempty PopDue :=
+  ⟨PopDue.none Std.TreeMap.empty⟩
+
 /-- Pop every wheel entry whose deadline has passed, earliest first, leaving only future timers. The map is
 keyed on the deadline, so this is one `minEntry?`/`erase` per *due* deadline — `O(k log n)` for `k` due, and a
 single `O(log n)` peek when nothing is due — never a scan of the timers still waiting. -/
-private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : Nat)
-    (acc : Array WheelTimer) : Std.TreeMap Nat (Array WheelTimer) × Array WheelTimer :=
+private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : Nat) : PopDue :=
   match wheel.minEntry? with
   | some (d, ts) =>
-    if d ≤ now then popDue (wheel.erase d) now (acc ++ ts)
-    else (wheel, acc)
-  | none => (wheel, acc)
+    if d ≤ now then
+      match popDue (wheel.erase d) now with
+      | PopDue.none w => PopDue.some w ts
+      | PopDue.some w rest => PopDue.some w (ts ++ rest)
+    else PopDue.none wheel
+  | none => PopDue.none wheel
+
+/-- What a wheel hand-off found: nothing pending, the earliest remaining deadline, or the due timers. -/
+private inductive WheelPop where
+  | empty
+  | pending (next : Nat)
+  | due (timers : Array WheelTimer)
 
 /-- Publish whether the default wheel still holds a live timer. -/
 @[inline] private def defaultWheelPublish (m : DefaultLoopMirrors)
@@ -5401,41 +5445,47 @@ private partial def popDue (wheel : Std.TreeMap Nat (Array WheelTimer)) (now : N
 /-- Move `fresh` timers into the default wheel and pop every due timer in the one wheel lock, also returning
 the earliest remaining deadline when nothing was due. -/
 private def defaultMoveAndPopDue (m : DefaultLoopMirrors) (now : Nat) (fresh : List WheelTimer) :
-    IO (Array WheelTimer × Option Nat) :=
+    IO WheelPop :=
   wheelRef.atomically do
     let w ← get
     let w1 := fresh.foldl (fun acc t =>
       match acc.get? t.deadline with
       | some ts => acc.insert t.deadline (ts.push t)
       | none    => acc.insert t.deadline #[t]) w
-    let (w2, due) := popDue w1 now #[]
-    set w2
-    defaultWheelPublish m w2
-    return (due, if due.isEmpty then w2.minKey? else none)
+    match popDue w1 now with
+    | PopDue.none w2 =>
+        set w2
+        defaultWheelPublish m w2
+        match w2.minKey? with
+        | some next => return WheelPop.pending next
+        | none => return WheelPop.empty
+    | PopDue.some w2 due =>
+        set w2
+        defaultWheelPublish m w2
+        return WheelPop.due due
 
 /-- Hand the default `timerPending` into the wheel and pop due timers, skipping both locks when the mirrors
 report both halves empty; when only the wheel holds work, its due pop and earliest-deadline peek share one
 lock. The lock order is `timerPending` then `wheelRef`, the order retirement scans take. -/
-private def defaultPopWheelDue (m : DefaultLoopMirrors) (now : Nat) :
-    IO (Array WheelTimer × Option Nat) := do
+private def defaultPopWheelDue (m : DefaultLoopMirrors) (now : Nat) : IO WheelPop := do
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.timerPending) != 0 then
     timerPending.atomically do
       let ps ← get
       if ps.isEmpty then
         LeanIn.Runtime.AtomicUInt64.storeRelease m.timerPending 0
         if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.wheelRef) == 0 then
-          return ((#[] : Array WheelTimer), (none : Option Nat))
+          return .empty
         else
-          let move : IO (Array WheelTimer × Option Nat) := defaultMoveAndPopDue m now []
+          let move : IO WheelPop := defaultMoveAndPopDue m now []
           liftM move
       else
         set ([] : List WheelTimer)
         LeanIn.Runtime.AtomicUInt64.storeRelease m.timerPending 0
         let fresh := ps.reverse
-        let move : IO (Array WheelTimer × Option Nat) := defaultMoveAndPopDue m now fresh
+        let move : IO WheelPop := defaultMoveAndPopDue m now fresh
         liftM move
   else if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.wheelRef) == 0 then
-    return ((#[] : Array WheelTimer), (none : Option Nat))
+    return .empty
   else
     defaultMoveAndPopDue m now []
 
@@ -5464,10 +5514,10 @@ private def defaultStallErase (m : DefaultLoopMirrors) (ticket : UInt64) : IO Un
     defaultStallPublish m reg'
 
 /-- The earliest slot deadline, if any: the driver folds it into its poll timeout. -/
-private def stallNext? : IO (Option Nat) := do
+private def stallNext : IO NextDue := do
   let m ← defaultLoopMirrors
-  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return none
-  stallRef.atomically do pure (stallNextDeadline? (← get))
+  if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return .none
+  stallRef.atomically do pure (stallNextDue (← get))
 
 /-- Whether any raw operation is outstanding (temporary diagnostic). -/
 private def stallLive : IO Bool := do
@@ -5481,14 +5531,22 @@ private def sweepDue : IO Bool := do
   let m ← defaultLoopMirrors
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire m.stallRef) == 0 then return false
   let now ← IO.monoNanosNow
-  let due ← stallRef.atomically do
-    let (reg, due) := stallTakeDue (← get) now
-    set reg
-    defaultStallPublish m reg
-    pure due
-  for slot in due do
-    rawResume 0 slot.id .read slot.ticket (.ok .timedOut)
-  pure (!due.isEmpty)
+  let due? ← stallRef.atomically do
+    let reg ← get
+    match stallTakeDue reg now with
+    | .none reg' =>
+        defaultStallPublish m reg'
+        pure (none : Option (Array StallSlot))
+    | .some reg' due =>
+        set reg'
+        defaultStallPublish m reg'
+        pure (some due)
+  match due? with
+  | none => return false
+  | some due =>
+      for slot in due do
+        rawResume 0 slot.id .read slot.ticket (.ok .timedOut)
+      pure true
 
 /-- How one drive of the default context's loop ended. `drove` means it did something for the loop and may be
 driven again; `idle` means there was nothing to drive, which is a decision a pump takes only after rechecking
@@ -5525,81 +5583,85 @@ private def driveOnceDefaultOutcome (ownedWorkOnly : Bool) : IO DefaultDriveOutc
   -- Same critical section and lock order as the carrier hand-off: the move into the wheel and a retirement
   -- scan cannot observe a timer that sits in neither half. Both mirrors zero skips both locks, and the returned
   -- wheel deadline is the earliest remaining one from the same lock.
-  let (due, wheelDue) ← defaultPopWheelDue mirrors now
-  for t in due do
-    if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
-  -- Firing a timer enqueued its continuation on the executor's inject. If any fired, that work is ready now, so
-  -- harvest socket events *without* parking and return: the driver runs those continuations before it would
-  -- block again. Parking here instead is the hang — the poll cannot see the executor's queue.
-  if !due.isEmpty then
-    -- The table this drive started with. The shim drops every record from an earlier loop epoch, so a restart
-    -- cannot make an event from the retired loop land in a table installed after the native call.
-    let table? ← loopRef.get
-    let active ← npUvRunNowaitDefault
-    match table? with
-    | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
-    | none => pure ()
-    noteDefaultDispatchPass
-    return (if active == 2 then .stopped else .drove)
-  let stallDue ← stallNext?
-  let nextDue := match wheelDue, stallDue with
-    | none, x => x
-    | x, none => x
-    | some a, some b => some (if a ≤ b then a else b)
-  -- What counts as "nothing to drive" depends on the driver. The **pump** exists to serve a *bound* listener for
-  -- a driver that never takes the loop over (`blockOnWith`, the virtual-clock entries): it must keep pumping
-  -- while a listener is bound, because the accept that gives it work is registered by a task the pump itself
-  -- has not yet run — parking on an empty `parked` table here would strand that accept forever. The
-  -- **single-carrier driver** (`blockOnIo`) *has* taken the loop over, so a bound listener it does not own — one
-  -- a drained executor left behind — is not work for it: it must condvar-park on its own executor's empty
-  -- queues (a bare `Join` wait, like the handlebench's), not loop-park on another executor's listener, or a
-  -- reader of the parked count spins on it.
-  -- A child the loop owns is work for it even when no operation is parked: the exit is delivered by a loop
-  -- iteration, and a `wait` is awaiting the child's termination cell rather than a parked entry.
-  let watchersArmed ← signalWatcherArmed 0
-  let nothingOne ← if ownedWorkOnly then
-      match ← loopRef.get with
-      | none => pure (!watchersArmed)
-      | some table =>
-          if !(← table.isBusy) then
-            pure (!watchersArmed)
-          else table.atomically do
-              let t ← get
-              pure (t.parked.isEmpty && !t.processLive && !watchersArmed)
-    else do
-      let processLive ← match ← loopRef.get with
-        | some table =>
-            if !(← table.isBusy) then pure false
-            else table.atomically do pure (← get).processLive
-        | none => pure false
-      pure (!(← hasListener) && !processLive && !watchersArmed)
-  -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
-  -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
-  -- claimed there was nothing to drive would strand it until the executor happened to wake again.
-  let status ← npUvCtxPollStatus 0
-  let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
-  let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
-  let nothing := nothingOne && !rawLive && resolveLive == 0
-  if nothing && nextDue.isNone then
-    return .idle
-  -- A single-carrier driver must return to its executor: its program can finish on another carrier,
-  -- and a stop arrives from another thread, neither of which a poll blocked until a far timer would
-  -- observe. Bound its park; socket events and the wheel wake still cut it short.
-  let capMs : Nat := if ownedWorkOnly then 100 else 60000
-  let timeoutMs : UInt32 := match nextDue with
-    | some d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
-    -- With no deadline but raw work outstanding, block until an event: a raw completion is delivered by the
-    -- loop, so an event is what ends the wait. Polling at 1 ms here cost one extra syscall per request — the
-    -- write wait, which carries no stall slot — and measured 10 % of C=1 throughput; spinning at zero burns the
-    -- core instead.
-    | none => if nothing then 0 else (min capMs 1000).toUInt32
-  let table? ← loopRef.get
-  let active ← npUvRunOnceTimeout timeoutMs
-  match table? with
-  | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
-  | none => pure ()
-  noteDefaultDispatchPass
-  return (if active == 2 then .stopped else .drove)
+  let wheel ← defaultPopWheelDue mirrors now
+  match wheel with
+  | .due due =>
+      for t in due do
+        if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
+      -- Firing a timer enqueued its continuation on the executor's inject. If any fired, that work is ready now,
+      -- so harvest socket events *without* parking and return: the driver runs those continuations before it
+      -- would block again. Parking here instead is the hang — the poll cannot see the executor's queue.
+      --
+      -- The table this drive started with. The shim drops every record from an earlier loop epoch, so a restart
+      -- cannot make an event from the retired loop land in a table installed after the native call.
+      let table? ← loopRef.get
+      let active ← npUvRunNowaitDefault
+      match table? with
+      | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
+      | none => pure ()
+      noteDefaultDispatchPass
+      return (if active == 2 then .stopped else .drove)
+  | .empty | .pending _ =>
+      let wheelNext : NextDue := match wheel with
+        | .pending next => .at next
+        | _ => .none
+      let stallDue ← stallNext
+      let nextDue := NextDue.merge wheelNext stallDue
+      -- What counts as "nothing to drive" depends on the driver. The **pump** exists to serve a *bound* listener
+      -- for a driver that never takes the loop over (`blockOnWith`, the virtual-clock entries): it must keep
+      -- pumping while a listener is bound, because the accept that gives it work is registered by a task the pump
+      -- itself has not yet run — parking on an empty `parked` table here would strand that accept forever. The
+      -- **single-carrier driver** (`blockOnIo`) *has* taken the loop over, so a bound listener it does not own —
+      -- one a drained executor left behind — is not work for it: it must condvar-park on its own executor's empty
+      -- queues (a bare `Join` wait, like the handlebench's), not loop-park on another executor's listener, or a
+      -- reader of the parked count spins on it.
+      -- A child the loop owns is work for it even when no operation is parked: the exit is delivered by a loop
+      -- iteration, and a `wait` is awaiting the child's termination cell rather than a parked entry.
+      let watchersArmed ← signalWatcherArmed 0
+      let table? ← loopRef.get
+      let nothingOne ← if ownedWorkOnly then
+          match table? with
+          | none => pure (!watchersArmed)
+          | some table =>
+              if !(← table.isBusy) then
+                pure (!watchersArmed)
+              else table.atomically do
+                  let t ← get
+                  pure (t.parked.isEmpty && !t.processLive && !watchersArmed)
+        else do
+          let processLive ← match table? with
+            | some table =>
+                if !(← table.isBusy) then pure false
+                else table.atomically do pure (← get).processLive
+            | none => pure false
+          pure (!table?.isSome && !processLive && !watchersArmed)
+      -- A raw operation is loop work even though it is not in the Join-based parked table. So is a native
+      -- resolution libuv still holds: its callback is delivered only by a loop iteration, and a driver that
+      -- claimed there was nothing to drive would strand it until the executor happened to wake again.
+      let status ← npUvCtxPollStatus 0
+      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+      let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
+      let nothing := nothingOne && !rawLive && resolveLive == 0
+      if nothing && nextDue.isNone then
+        return .idle
+      -- A single-carrier driver must return to its executor: its program can finish on another carrier,
+      -- and a stop arrives from another thread, neither of which a poll blocked until a far timer would
+      -- observe. Bound its park; socket events and the wheel wake still cut it short.
+      let capMs : Nat := if ownedWorkOnly then 100 else 60000
+      let timeoutMs : UInt32 := match nextDue with
+        | .at d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
+        -- With no deadline but raw work outstanding, block until an event: a raw completion is delivered by the
+        -- loop, so an event is what ends the wait. Polling at 1 ms here cost one extra syscall per request — the
+        -- write wait, which carries no stall slot — and measured 10 % of C=1 throughput; spinning at zero burns
+        -- the core instead.
+        | .none => if nothing then 0 else (min capMs 1000).toUInt32
+      let table? ← loopRef.get
+      let active ← npUvRunOnceTimeout timeoutMs
+      match table? with
+      | some table => dispatch 0 table signalWaiterRef none (← npUvCtxEventsTicketed 0)
+      | none => pure ()
+      noteDefaultDispatchPass
+      return (if active == 2 then .stopped else .drove)
 
 /-- `driveOnceDefaultOutcome` as the `Bool` `Io.driveOnce` returns: `true` after a drive that did something,
 `false` when there was nothing to drive or the shim reported the loop stopped, so a driver with its own park
@@ -5609,60 +5671,97 @@ private def driveOnceDefault (ownedWorkOnly : Bool) : IO Bool := do
   | .drove => pure true
   | .idle | .stopped => pure false
 
+/-- What a carrier stall sweep found: not armed or nothing due with no remaining deadline, nothing due with the
+earliest remaining deadline, or slots that were due and resumed. -/
+private inductive StallSweep where
+  | idle
+  | pending (next : Nat)
+  | due
+
+/-- The stall sweep's inner outcome, carrying the due slots to resume outside the registry lock. -/
+private inductive StallSweepState where
+  | idle
+  | pending (next : Nat)
+  | due (slots : Array StallSlot)
+
+/-- Direct-poll handling for one drive: no direct slot was armed (or the native call returned none), or a poll
+ran with whether it had due callbacks, direct liveness, and the earliest remaining direct deadline. -/
+private inductive DirectDue where
+  | absent
+  | present (due : Bool) (live : Bool) (next : NextDue)
+
 /-- Close the expired stalled-read slots of `l`, resuming each on this loop's own raw registry, and answer
-whether any slot was due together with the earliest deadline remaining (computed in the same lock). `now` is
-the reading the driver already took — the loop's own when a harness clock drives it — so the whole owner step
-reads one clock, and a harness run never falls back to the live one here. -/
-private def CarrierLoop.sweepDue (l : CarrierLoop) (now : Nat) : IO (Bool × Option Nat) := do
+whether any slot was due or the earliest deadline remaining (computed in the same lock). `now` is the reading
+the driver already took — the loop's own when a harness clock drives it — so the whole owner step reads one
+clock, and a harness run never falls back to the live one here. -/
+private def CarrierLoop.sweepDue (l : CarrierLoop) (now : Nat) : IO StallSweep := do
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.stallArmed) == 0 then
-    return (false, none)
-  let (due, next) ← l.stallRef.atomically do
-    let (reg, due) := stallTakeDue (← get) now
-    set reg
-    LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg.size.toUInt64
-    pure (due, stallNextDeadline? reg)
-  for slot in due do
-    rawResume l.handle slot.id .read slot.ticket (.ok .timedOut)
-  return (!due.isEmpty, next)
+    return .idle
+  let state ← l.stallRef.atomically do
+    let reg ← get
+    match stallTakeDue reg now with
+    | .none reg' =>
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg'.size.toUInt64
+        match stallNextDue reg' with
+        | .at d => pure (StallSweepState.pending d)
+        | .none => pure StallSweepState.idle
+    | .some reg' slots =>
+        set reg'
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.stallArmed reg'.size.toUInt64
+        pure (StallSweepState.due slots)
+  match state with
+  | .idle => return .idle
+  | .pending d => return .pending d
+  | .due slots =>
+      for slot in slots do
+        rawResume l.handle slot.id .read slot.ticket (.ok .timedOut)
+      return .due
 
 /-- Move `fresh` timers into the wheel and pop every due timer in the one wheel lock, also returning the
 earliest remaining deadline when nothing was due. -/
 private def CarrierLoop.moveAndPopDue (l : CarrierLoop) (now : Nat) (fresh : List WheelTimer) :
-    IO (Array WheelTimer × Option Nat) :=
+    IO WheelPop :=
   l.wheel.atomically do
     let w ← get
     let w1 := fresh.foldl (fun acc t =>
       match acc.get? t.deadline with
       | some ts => acc.insert t.deadline (ts.push t)
       | none    => acc.insert t.deadline #[t]) w
-    let (w2, due) := popDue w1 now #[]
-    set w2
-    LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
-      (if w2.size == 0 then (0 : UInt64) else 1)
-    return (due, if due.isEmpty then w2.minKey? else none)
+    match popDue w1 now with
+    | PopDue.none w2 =>
+        set w2
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
+          (if w2.size == 0 then (0 : UInt64) else 1)
+        match w2.minKey? with
+        | some next => return WheelPop.pending next
+        | none => return WheelPop.empty
+    | PopDue.some w2 due =>
+        set w2
+        LeanIn.Runtime.AtomicUInt64.storeRelease l.wheelArmed
+          (if w2.size == 0 then (0 : UInt64) else 1)
+        return WheelPop.due due
 
 /-- Hand `timerPending` into the wheel and pop due timers, skipping both locks when the mirrors report both
 halves empty; when only the wheel holds work, its due pop and earliest-deadline peek share one lock. -/
-private def CarrierLoop.popWheelDue (l : CarrierLoop) (now : Nat) :
-    IO (Array WheelTimer × Option Nat) := do
+private def CarrierLoop.popWheelDue (l : CarrierLoop) (now : Nat) : IO WheelPop := do
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.timerPendingArmed) != 0 then
     l.timerPending.atomically do
       let ps ← get
       if ps.isEmpty then
         LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 0
         if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.wheelArmed) == 0 then
-          return ((#[] : Array WheelTimer), (none : Option Nat))
+          return .empty
         else
-          let move : IO (Array WheelTimer × Option Nat) := l.moveAndPopDue now []
+          let move : IO WheelPop := l.moveAndPopDue now []
           liftM move
       else
         set ([] : List WheelTimer)
         LeanIn.Runtime.AtomicUInt64.storeRelease l.timerPendingArmed 0
         let fresh := ps.reverse
-        let move : IO (Array WheelTimer × Option Nat) := l.moveAndPopDue now fresh
+        let move : IO WheelPop := l.moveAndPopDue now fresh
         liftM move
   else if (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.wheelArmed) == 0 then
-    return ((#[] : Array WheelTimer), (none : Option Nat))
+    return .empty
   else
     l.moveAndPopDue now []
 
@@ -5694,95 +5793,103 @@ def CarrierLoop.driveOnce (l : CarrierLoop) (ownedWorkOnly : Bool) : IO Bool := 
   -- The next stall deadline comes from the sweep's own lock. A concurrent stall insert submits a native read,
   -- whose async wake ends any poll using this reading, so the fresh deadline is seen on the next drive; an
   -- erase can only make the cached deadline earlier, which just shortens the poll.
-  let (stallDueNow, stallDue) ← l.sweepDue now
+  let stall ← l.sweepDue now
+  let stallDueNow := match stall with
+    | .due => true
+    | .idle | .pending _ => false
   -- Direct read deadlines use the same owner reading as the loop's wheel; one combined native poll returns
   -- `none` without allocating when no direct slot is live, otherwise sweeps due callbacks and reports the
   -- earliest remaining deadline and direct liveness. A due callback is invoked with the timeout result on this
   -- owner thread, and its own mutations are seen on the next drive.
   let directArmed ← LeanIn.Runtime.AtomicUInt64.loadAcquire l.directArmed
-  let directPoll? ← if directArmed == 0 then pure none else npCtxDirectPoll l.handle now.toUInt64
-  match directPoll? with
-  | some p =>
-      if !p.live then
-        LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
-      match p.due with
-      | some arr =>
-          for k in arr do
-            k (.ok .timedOut)
-      | none => pure ()
-      let hasDue := match p.due with
-        | some arr => !arr.isEmpty
-        | none => false
-      if stallDueNow || hasDue then return true
-  | none =>
-      if directArmed != 0 then
-        LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
-      if stallDueNow then return true
+  let direct ←
+    if directArmed == 0 then pure DirectDue.absent
+    else do
+      match ← npCtxDirectPoll l.handle now.toUInt64 with
+      | none =>
+          LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
+          pure DirectDue.absent
+      | some p =>
+          if !p.live then
+            LeanIn.Runtime.AtomicUInt64.storeRelease l.directArmed 0
+          let hasDue ← match p.due with
+            | some arr =>
+                for k in arr do
+                  k (.ok .timedOut)
+                pure (!arr.isEmpty)
+            | none => pure false
+          let next : NextDue :=
+            if p.nextDeadline == 0 then .none else .at p.nextDeadline.toNat
+          pure (DirectDue.present hasDue p.live next)
+  let directDueNow := match direct with
+    | .present true _ _ => true
+    | _ => false
+  if stallDueNow || directDueNow then return true
   -- The hand-off from `timerPending` into the wheel is one critical section, in the same lock order a
   -- retirement takes (`timerPending` then `wheel`), so every timer sits in one of the two halves while a
   -- cancellation scans them.
-  let (due, wheelDue) ← l.popWheelDue now
-  for t in due do
-    if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
-  if !due.isEmpty then
-    let active ← npUvCtxRunNowait l.handle
-    match ← l.tableRef.get with
-    | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
-    | none => pure ()
-    l.notePoll
-    return active != 2
-  let directNextRaw : UInt64 := match directPoll? with
-    | some p => p.nextDeadline
-    | none => 0
-  let directDue : Option Nat := if directNextRaw == 0 then none else some directNextRaw.toNat
-  let nextDue := match wheelDue, stallDue with
-    | none, x => x
-    | x, none => x
-    | some a, some b => some (if a ≤ b then a else b)
-  let nextDue := match nextDue, directDue with
-    | none, x => x
-    | x, none => x
-    | some a, some b => some (if a ≤ b then a else b)
-  let directLive := match directPoll? with
-    | some p => p.live
-    | none => false
-  let signalArmed := (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.signalWaiterArmed) != 0
-  let watchersArmed ← signalWatcherArmed l.handle
-  let table? ← l.tableRef.get
-  -- A live child keeps the owner driving even when nothing is parked: its exit event is what resolves the
-  -- termination cell a `wait` is awaiting.
-  let nothingOne ← if ownedWorkOnly then
+  let wheel ← l.popWheelDue now
+  match wheel with
+  | .due due =>
+      for t in due do
+        if ← Task.Cancel.isSet t.cancel then t.onCancel else t.fire
+      let active ← npUvCtxRunNowait l.handle
+      match ← l.tableRef.get with
+      | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
+      | none => pure ()
+      l.notePoll
+      return active != 2
+  | .empty | .pending _ =>
+      let wheelNext : NextDue := match wheel with
+        | .pending next => .at next
+        | _ => .none
+      let stallNext : NextDue := match stall with
+        | .pending next => .at next
+        | _ => .none
+      let directNext : NextDue := match direct with
+        | .present _ _ next => next
+        | .absent => .none
+      let nextDue := NextDue.merge (NextDue.merge wheelNext stallNext) directNext
+      let directLive := match direct with
+        | .present _ live _ => live
+        | .absent => false
+      let signalArmed := (← LeanIn.Runtime.AtomicUInt64.loadAcquire l.signalWaiterArmed) != 0
+      let watchersArmed ← signalWatcherArmed l.handle
+      let table? ← l.tableRef.get
+      -- A live child keeps the owner driving even when nothing is parked: its exit event is what resolves the
+      -- termination cell a `wait` is awaiting.
+      let nothingOne ← if ownedWorkOnly then
+          match table? with
+          | none => pure true
+          | some table =>
+              if !(← table.isBusy) then
+                pure (!signalArmed && !watchersArmed)
+              else
+                table.atomically do
+                  let t ← get
+                  pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
+        else
+          pure (table?.isNone && !signalArmed && !watchersArmed)
+      let status ← npUvCtxPollStatus l.handle
+      let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
+      let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
+      let nothing := nothingOne && !rawLive && resolveLive == 0 && !directLive
+      if nothing && nextDue.isNone then
+        return false
+      let capMs : Nat := if ownedWorkOnly then 100 else 60000
+      let timeoutMs : UInt32 := match nextDue with
+        | .at d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
+        | .none => if nothing then 0 else (min capMs 1000).toUInt32
+      let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
+      -- Dispatch into the table this drive already read for its idle test: only the owner drives the loop, and
+      -- the one writer of `tableRef` (`shutdownAndFree`) runs on the owner's way out, so the reference cannot
+      -- change between that read and this dispatch. The table's contents are read under their own lock inside
+      -- `dispatch`.
       match table? with
-      | none => pure true
-      | some table =>
-          if !(← table.isBusy) then
-            pure (!signalArmed && !watchersArmed)
-          else
-            table.atomically do
-              let t ← get
-              pure (t.parked.isEmpty && !t.processLive && !signalArmed && !watchersArmed)
-    else
-      pure (table?.isNone && !signalArmed && !watchersArmed)
-  let status ← npUvCtxPollStatus l.handle
-  let rawLive := ((status >>> 32) &&& 1) != 0 || ((status >>> 33) &&& 1) != 0
-  let resolveLive := (status &&& 0xFFFFFFFF).toUInt32
-  let nothing := nothingOne && !rawLive && resolveLive == 0 && !directLive
-  if nothing && nextDue.isNone then
-    return false
-  let capMs : Nat := if ownedWorkOnly then 100 else 60000
-  let timeoutMs : UInt32 := match nextDue with
-    | some d => if d > now then (min capMs (max 1 ((d - now) / 1000000))).toUInt32 else 1
-    | none => if nothing then 0 else (min capMs 1000).toUInt32
-  let active ← npUvCtxRunOnceTimeout l.handle timeoutMs
-  -- Dispatch into the table this drive already read for its idle test: only the owner drives the loop, and
-  -- the one writer of `tableRef` (`shutdownAndFree`) runs on the owner's way out, so the reference cannot
-  -- change between that read and this dispatch. The table's contents are read under their own lock inside
-  -- `dispatch`.
-  match table? with
-  | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
-  | none => pure ()
-  l.notePoll
-  return active != 2
+      | some table => dispatch l.handle table l.signalWaiter (some l.signalWaiterOutcome) (← npUvCtxEventsTicketed l.handle) (some l.signalWaiterArmed)
+      | none => pure ()
+      l.notePoll
+      return active != 2
 
 /-- **Begin stopping this loop and drain the committed deliveries still reserved on it.** Marking `stopping`
 refuses new reservations; the owner then keeps driving its loop, with read admission still open, until every

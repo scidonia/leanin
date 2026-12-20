@@ -3,6 +3,7 @@ module
 public import Std
 public import LeanIn.Data.Deque
 public import LeanIn.Sched.Pool
+import LeanIn.Sched.PoolStep
 public import LeanIn.Sched.OwnerCell
 public import LeanIn.Model.Multi
 public import LeanIn.Sched.Scheduler
@@ -837,6 +838,16 @@ private def Executor.noteBoundaryUnpark (e : Executor α cap) (i : Nat) : BaseIO
 
 /-! ### The shared cell's transactions -/
 
+/-- Append one item to the shared list and unpark one parked carrier, in the same section `pushItems` uses. -/
+private def Executor.pushOne (e : Executor α cap) (x : α) : BaseIO Unit :=
+  e.inject.atomicallyHot do
+    let st ← get
+    let items := st.items.push x
+    set { st with items := items }
+    LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
+      (if items.size = 0 then 0 else 1)
+    if 0 < st.parked then e.cv.notifyOne
+
 /-- **Append to the shared list and unpark one parked carrier**, in the one section every shared-list wake
 passes through. A foreign maker's append to a worker's own pool wakes through the same shared cell in
 `signalLocalReady`; it does not append here.
@@ -950,24 +961,32 @@ best-effort Unit producers; this verb does not convert a refusal into a success.
 def Executor.pushInjectRaw (e : Executor α cap) (x : α) : BaseIO Executor.PinnedAdmission :=
   e.tryPushInjectRaw x
 
-/-- Pop one item off the front of the shared list. -/
+/-- Pop one item off the front of the shared list. The front list is read directly, and when it is empty the
+back is reversed in the same step `Deque.pop` performs; the state is stored only when an item was removed. -/
 def Executor.popInject (e : Executor α cap) : IO (Option α) := do
   if (← LeanIn.Runtime.AtomicUInt64.loadAcquire e.injectPendingMirror) == 0 then
     return none
   else
     e.inject.atomicallyHot do
       let st ← get
-      let r := st.items.pop
-      match r.1 with
-      | some x =>
-          set { st with items := r.2, served := st.served + 1 }
+      match st.items.front with
+      | x :: rest =>
+          let items := { st.items with front := rest, size := st.items.size - 1 }
+          set { st with items := items, served := st.served + 1 }
           LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
-            (if r.2.size = 0 then 0 else 1)
+            (if items.size = 0 then 0 else 1)
           return (some x)
-      | none =>
-          set st
-          LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror 0
-          return none
+      | [] =>
+          match st.items.back.reverse with
+          | x :: rest =>
+              let items := { front := rest, back := [], size := st.items.size - 1 }
+              set { st with items := items, served := st.served + 1 }
+              LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror
+                (if items.size = 0 then 0 else 1)
+              return (some x)
+          | [] =>
+              LeanIn.Runtime.AtomicUInt64.storeRelease e.injectPendingMirror 0
+              return none
 
 /-! ### The owner poll
 
@@ -1237,23 +1256,30 @@ enters the shared cell or releases a reference under the mutex. -/
 private def Executor.popPinnedRaw (e : Executor α cap) (i : Nat) : IO (Option α) :=
   LeanIn.Runtime.PinnedCell.take (e.pinnedCell i)
 
+/-- One first pinned-lane attempt: the lane served an item, was preferred and empty, or ordinary work is
+preferred and the next take prefers the lane. -/
+private inductive PinnedAttempt (α : Type) where
+  | served (x : α)
+  | empty
+  | deferred
+
 /-- **The first pinned attempt of a take.** The lane is consulted only when `prefer` names it; an ordinary
 take flips `prefer` back so the two ready lanes are served in turn.
 
-* `some (some x)` — the lane was preferred and served `x`.
-* `some none` — the lane was preferred and empty (owner FIFO and owner-only backlog drained, readiness clear), so
+* `.served x` — the lane was preferred and served `x`.
+* `.empty` — the lane was preferred and empty (owner FIFO and owner-only backlog drained, readiness clear), so
   ordinary work goes first; the cell's readiness word is already consistent with an empty inbound foreign queue,
   so a park that reads it cannot spin.
-* `none` — ordinary work is preferred; `prefer` was flipped to the pinned lane for the next take. -/
-private def Executor.attemptPinned (e : Executor α cap) (i : Nat) : IO (Option (Option α)) := do
+* `.deferred` — ordinary work is preferred; `prefer` was flipped to the pinned lane for the next take. -/
+private def Executor.attemptPinned (e : Executor α cap) (i : Nat) : IO (PinnedAttempt α) := do
   let cell := e.pinnedCell i
   if (← LeanIn.Runtime.PinnedCell.preferPinned cell) ≠ 0 then
     match ← LeanIn.Runtime.PinnedCell.take cell with
-    | none => return some (none : Option α)
-    | some x => return some (some x)
+    | none => return .empty
+    | some x => return .served x
   else
     LeanIn.Runtime.PinnedCell.setPreferPinned cell 1
-    return none
+    return .deferred
 
 /-- Take one entry from worker `i`'s pinned lane if it has one, for the fall-through after ordinary work
 found nothing. -/
@@ -1631,6 +1657,20 @@ private def Executor.takeOrdinaryReport (e : Executor α cap) (i : Nat) : IO (Ta
   cell.unlockOwner
   return rep
 
+/-- **The ordinary take for worker `i` without its report**: the compact pool decision, with any flush
+appended to the shared list inside the same pool section. -/
+private def Executor.takeOrdinaryStep (e : Executor α cap) (i : Nat) : IO (Option α) := do
+  let cell := e.cell i
+  cell.lockOwner
+  let p ← cell.getOwner
+  let step := p.takeStep
+  cell.setOwner step.pool
+  e.storePoolBits i step.pool
+  -- Keep the flush append inside the pool lock to preserve the existing pool → inject accounting window.
+  if let some x := step.flushed then e.pushOne x
+  cell.unlockOwner
+  return step.item
+
 /-- **The ordinary take for worker `i`**: its own queue first — the slot while the allowance lasts, else the
 slot cleared for the shared list and then the ring — then one steal attempt against one other worker,
 round-robin, then the shared list. The flush runs inside this pool's section and appends to the shared list
@@ -1641,13 +1681,14 @@ private def Executor.takeOrdinary (e : Executor α cap) (i : Nat) : IO (Option �
     if bits == 0 then
       pure (none : Option α)
     else
-      pure (← e.takeOrdinaryReport i).item
+      e.takeOrdinaryStep i
   match item with
-  | some x => return some x
+  | some _ => return item
   | none =>
     if 1 < e.workers.size then
-      match ← e.stealInto i ((i + 1) % e.workers.size) with
-      | some x => return some x
+      let stolen ← e.stealInto i ((i + 1) % e.workers.size)
+      match stolen with
+      | some _ => return stolen
       | none   => pure ()
     e.popInject
 
@@ -1671,20 +1712,23 @@ prompt appended behind a failed lane/pool/list take cannot be missed, and no oth
 @[inline]
 def Executor.takeFor (e : Executor α cap) (i : Nat) : IO (Option α) := do
   match ← e.attemptPinned i with
-  | some (some x) => return some x
-  | some none =>
+  | .served x => return some x
+  | .empty =>
       -- The preferred lane was inspected and empty. A foreign push that lands after this point sets the
       -- readiness word, which keeps `park` from sleeping; the next take serves it. So the ordinary path is the
       -- whole take here, with no second pinned-cell inspection.
-      match ← e.takeOrdinary i with
-      | some x => return some x
+      let ordinary ← e.takeOrdinary i
+      match ordinary with
+      | some _ => return ordinary
       | none   => e.takeOwnerPoll i
-  | none =>
-      match ← e.takeOrdinary i with
-      | some x => return some x
+  | .deferred =>
+      let ordinary ← e.takeOrdinary i
+      match ordinary with
+      | some _ => return ordinary
       | none   =>
-          match ← e.takePinned i with
-          | some x => return some x
+          let pinned ← e.takePinned i
+          match pinned with
+          | some _ => return pinned
           | none   => e.takeOwnerPoll i
 
 /-- **S3, park worker `i`**: refused while its own queue, its pinned lane, the shared list, or (for worker `0`)
@@ -1933,6 +1977,12 @@ def Executor.fireMetered (e : Executor α cap) (i : Nat) (fire : Nat → α → 
         (← get))
   else fire i x
 
+/-- **Record one carrier's own TID at its normalized worker index.** The internal path for a carrier binding
+that has already read its own thread id: one counters section, and no lane lookup or second thread-id read. -/
+def Executor.recordCarrierTidAt (e : Executor α cap) (index : Nat) (tid : UInt64) : IO Unit :=
+  e.counters.atomically do
+    set (countersAt index (fun c => { c with tid := tid }) (← get))
+
 /-- **Record the calling thread's own lane TID in its per-carrier counters.** The only metric write reachable
 without the runtime's loops, and it takes no lane or thread id: it reads the private firing-lane binding the
 runtime installed for the calling thread and writes that lane's TID at that index — and only when the binding
@@ -1944,8 +1994,7 @@ def Executor.recordCarrierTid (e : Executor α cap) : IO Unit := do
   | some (inst, index) =>
       if inst == e.instanceId then
         let tid ← IO.getTID
-        e.counters.atomically do
-          set (countersAt index (fun c => { c with tid := tid }) (← get))
+        e.recordCarrierTidAt index tid
 
 /-- **One worker's owner-keyed close-hook capability.** Its representation is private and the only value is the
 one `Executor.ownerStop` mints for a worker of this executor, so the capability is reached through its
@@ -2191,21 +2240,22 @@ decision, or the pinned lane. The decision carries the allowance's refresh, so t
 `takeFor` read one transaction and one bound. -/
 def Executor.takeReport (e : Executor α cap) : IO (TakeReport α cap) := do
   match ← e.attemptPinned 0 with
-  | some (some x) => return (← e.pinnedReport x)
-  | some none     =>
+  | .served x => return (← e.pinnedReport x)
+  | .empty =>
       -- The preferred lane was inspected and empty. A foreign push that lands after this point sets the
       -- readiness word, which keeps `park` from sleeping; the next take serves it, so ordinary work is the
       -- whole take.
       return (← e.ordinaryReport)
-  | none          =>
+  | .deferred =>
       let rep ← e.ordinaryReport
       match rep.item with
       | some _ =>
           -- Ordinary work was preferred and served; the lane is next (`attemptPinned` flipped `prefer`).
           return rep
       | none =>
-          match ← e.takePinned 0 with
-          | some x => return { rep with item := some x, served := .pinned }
+          let pinned ← e.takePinned 0
+          match pinned with
+          | some _ => return { rep with item := pinned, served := .pinned }
           | none   => return rep
 
 /-- **Take one item of work**: the decision without its report, from worker `0`'s own sources — its pinned

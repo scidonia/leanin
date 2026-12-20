@@ -10,8 +10,8 @@ public section
 
 A lane's provenance is installed here, by the concrete loop that runs it: the carrier shift binds the worker it
 was launched for, and the caller-thread driver entries bind fixed worker `0`, each for exactly its own loop and
-no caller continuation. `LaneProvenance.withLane` is the only writer of that binding; these entries are its only
-callers.
+no caller continuation. The `LaneProvenance` binding entries are the only writers of that binding; these entries
+are their only callers.
 
 This module is internal. It is not imported by `LeanIn` and `LeanIn.Runtime.Basic` imports it with a plain
 `import`, so its names are not on any supported public surface; the public runtime entries in
@@ -62,9 +62,9 @@ the lane; there is no other way to write that metric.
 **Awaitability:** driver — runtime/executor driver or lifecycle entry; not machine-awaitable. -/
 def carrierShift (e : Sched.Executor Task.Item cap) (fire : Nat → Task.Item → IO Unit) (i : Nat)
     (lp : Io.CarrierLoop) : IO Unit :=
-  LeanIn.Sched.LaneProvenance.withLane e.ownerInstanceId (e.workerId i).index do
-    e.recordCarrierTid
-    let owner := e.workerId i
+  let owner := e.workerId i
+  LeanIn.Sched.LaneProvenance.withLaneTid e.ownerInstanceId owner.index fun tid => do
+    e.recordCarrierTidAt owner.index tid
     let mut go := true
     while go do
       match ← e.takeFor i with

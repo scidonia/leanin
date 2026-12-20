@@ -41,11 +41,11 @@ public def currentLane? : BaseIO (Option (Nat × Nat)) := do
     return ((← get).find? (fun e => e.tid == tid)).map (fun e => (e.inst, e.index))
 
 /-- **Run `k` while the calling thread is the firing lane `(instance, index)` of a runtime loop**, restoring the
-binding the thread had before. The thread id recorded is the calling thread's own, read here; there is no
-thread-id parameter, so this cannot name another thread, and the binding is removed when `k` returns, so a lane's
-provenance cannot outlive the loop that installed it. Only concrete runtime driver entries call this; it is not
-on any supported public surface. -/
-public def withLane (inst index : Nat) (k : IO β) : IO β := do
+binding the thread had before, and pass `k` the calling thread's own tid read once for the binding. The thread id
+recorded is the calling thread's own, read here; there is no thread-id parameter, so this cannot name another
+thread, and the binding is removed when `k` returns, so a lane's provenance cannot outlive the loop that
+installed it. Only concrete runtime driver entries call this; it is not on any supported public surface. -/
+public def withLaneTid (inst index : Nat) (k : UInt64 → IO β) : IO β := do
   let tid ← IO.getTID
   let previous ← laneEntries.atomically do
     let entries ← get
@@ -54,13 +54,21 @@ public def withLane (inst index : Nat) (k : IO β) : IO β := do
     set (⟨tid, inst, index⟩ :: entries.filter (fun e => e.tid != tid))
     return previous
   try
-    k
+    k tid
   finally
     laneEntries.atomically do
       let entries := (← get).filter (fun e => e.tid != tid)
       set (match previous with
         | some (inst, index) => (⟨tid, inst, index⟩ : LaneEntry) :: entries
         | none                   => entries)
+
+/-- **Run `k` while the calling thread is the firing lane `(instance, index)` of a runtime loop**, restoring the
+binding the thread had before. The thread id recorded is the calling thread's own, read here; there is no
+thread-id parameter, so this cannot name another thread, and the binding is removed when `k` returns, so a lane's
+provenance cannot outlive the loop that installed it. Only concrete runtime driver entries call this; it is not
+on any supported public surface. -/
+public def withLane (inst index : Nat) (k : IO β) : IO β :=
+  withLaneTid inst index fun _ => k
 
 end LaneProvenance
 end LeanIn.Sched
