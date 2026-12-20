@@ -593,8 +593,8 @@ Fixture paths: `tests/direct-machine-fast-path-contract.md` (this page) and
     D33, D36 and D38 headings and stable pre-existing statement phrases remain present and
     unrenumbered, and the register's last-entry sentence names D39.
   - The census fixture and page agree on the current fixture totals: the script's pinned totals are
-    `M1 = 209`, `M2 = 199`, `M3a = 675`, `M3b = 426`, the page's pinned table and sum carry the
-    same four values and sum `1509` (194 scope files), the live `## DC1` Then states the same four
+    `M1 = 209`, `M2 = 222`, `M3a = 675`, `M3b = 429`, the page's pinned table and sum carry the
+    same four values and sum `1535` (199 scope files), the live `## DC1` Then states the same four
     values, and the page retains the old-to-new provenance history for the 2026-12-19 E276
     shared-push wake elision merged collector re-pin (`tests/stop-drain-contract.sh` moved
     `3/7/0/10` -> `4/9/3/11` adding M1 +1, M2 +2, M3a +3, M3b +1; new

@@ -30,23 +30,25 @@ The four totals over the scope are:
 | marker | pinned total |
 | --- | --- |
 | M1 | 209 |
-| M2 | 213 |
+| M2 | 222 |
 | M3a | 675 |
 | M3b | 429 |
 
-Sum of the four marker-line counts: 1526.
+Sum of the four marker-line counts: 1535.
 
 ### Re-pin (2026-12-20) — merged v0.27.1 patch and 0.28 refinement slices
 
-The merged collector combines the A271/P270/L268 0.28 census (197 scope files; M1=209 M2=213
-M3a=675 M3b=426) with the P280 LH6 focused regression control and the v0.27.1 patch history.
-Measured final totals: `209/213/675/429` (sum `1526`). Provenance: the pinned-cell refinement
-fixture contributes M2 +8; the SPSC refinement fixture contributes M2 +6; `LeanIn/Test/Control.lean`
-LH6 adds M3b +3 (`wakeProgram`, `multiProgram` and `chanProgram`), while M1/M2/M3a stay 209/213/675.
-The v0.27.1 patch's D279 interpreter-loader fixtures and docs add no marker lines. The prior
-1523/1512 and 1509 totals remain recorded above as withdrawn rather than erased; the detector,
-affirmative needles, ported files and migrated-surface arms are unchanged and still hold.
-Measured on 2026-12-20; `DC1` exits 0 with `M1=209 M2=213 M3a=675 M3b=429`.
+The merged collector combines the A271/P270/L268/V272 0.28 census with the P280 LH6 focused
+regression control, the S266 semaphore/waiter trace contract and the v0.27.1 patch history
+(199 scope files). Measured final totals: `209/222/675/429` (sum `1535`). Provenance: the
+pinned-cell refinement fixture contributes M2 +8; the SPSC refinement fixture contributes M2 +6;
+`LeanIn/Test/Control.lean` LH6 adds M3b +3 (`wakeProgram`, `multiProgram` and `chanProgram`); the
+S266 `sync-core-semaphore-waiter-trace-contract.sh` fixture contributes M2 +9; V272's event-loop
+fixture and the v0.27.1 D279/P280 history add the recorded M3b/LH6 and no newer marker deltas.
+The prior 1526/1523/1512 and 1509 totals remain recorded above as withdrawn rather than erased;
+the detector, affirmative needles, ported files and migrated-surface arms are unchanged and still
+hold. Current fixture totals: `M1 = 209`, `M2 = 222`, `M3a = 675`, `M3b = 429`.
+Measured on 2026-12-20; `DC1` exits 0 with `M1=209 M2=222 M3a=675 M3b=429`.
 
 ### Re-pin (2026-12-19) — E276 shared-push wake elision merged collector census
 
