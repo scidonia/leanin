@@ -3,8 +3,8 @@
 This page pins a machine-checked coverage map and native primitive registry for the
 in-scope native-seam and runtime subsystems. The map links six required surface ids to
 C and Lean source paths, C218 refinement obligations declared in
-`LeanIn/Model/RuntimeContract.lean`, existing model declarations and relations from
-`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`, and existing
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, existing model declarations and relations from
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` and `LeanIn/Model/EventLoopSeam.lean`, and existing
 behavior-contract scenarios. The registry enumerates every production native
 primitive exported from the six C seam files and every Lean `@[extern "..."]` name in
 the production Lean seam files, including a closure scan of non-`Test` and non-`Exe`
@@ -59,7 +59,7 @@ required surface ids exactly: `raw-registry-withdraw`, `wake-waiter`,
 the repository. Obligation tokens resolve against the constructors of `ObligationId`
 and agree with `obligationRegister`, and every declared constructor appears at least
 once. Model declaration tokens resolve against top-level declarations in
-`LeanIn/Model/RuntimeContract.lean` and `LeanIn/Model/EventLoopSeam.lean`. Behavior-contract
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` and `LeanIn/Model/EventLoopSeam.lean`. Behavior-contract
 tokens use the form
 `tests/<file>.md#<anchor>`, where the file exists and the anchor equals the GitHub-style
 heading slug of an ATX heading in that page: lowercase ASCII letters, digits, hyphens
@@ -70,7 +70,7 @@ The primitive registry is the table under the `## Primitive registry` heading wi
 columns `Primitive`, `C source`, `Lean source` and `Surface`. Each row names one
 primitive exactly once and maps it to exactly one surface id. A source cell holds either
 `none` or comma-separated backtick-quoted paths. The fixture extracts production
-`LEAN_EXPORT` symbols from `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_common.c`,
+`LEAN_EXPORT` symbols from `c/netuv.c`, `leanin-core/c/sync_core.c`, `c/lane_handoff_common.c`,
 `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c` and `c/pinned_cell.c` with a
 guard-aware preprocessor pass that joins backslash-continued logical lines and evaluates
 `#ifdef`, `#ifndef`, `#if`, `#elif`, `#else` and `#endif` with `defined(X)`, tracked
@@ -132,10 +132,10 @@ contract](lane-handoff-core-contract.md) and the [pinned receive contract](pinne
 | Surface | Scope and operations | Source and Lean paths | Obligations | Model declarations and relations | Behavior contracts |
 | --- | --- | --- | --- | --- | --- |
 | `raw-registry-withdraw` | raw registration, withdrawal, live-count, take and direct slot sweep operations on the native loop context | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Task/Basic.lean` | `atomicPublication`, `closeDrainVocabulary`, `ioCapabilitySeam` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `SlotCreditBound`, `HandoffStep` | `tests/native-registration-contract.md#nr2--distinct-raw-keys-remain-distinct`, `tests/native-registration-contract.md#nr3--context-identities-are-nonzero-monotone-and-never-reused`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers` |
-| `wake-waiter` | waiter park and unpark, targeted owner wake, no-lost-wake arm projection and cross-thread wake delivery | `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Task/Sync.lean` | `waiterProtocol`, `atomicPublication` | `WaiterPhase`, `WakeState`, `WakeOp`, `WakeStep`, `WakeInv`, `WakeReachable`, `WakeState.NoLostWake`, `WakeState.StrictNoFallback`, `WakeProtoState`, `WakeProtoOp`, `WakeProtoStep`, `WakeProtoInv`, `WakeProtoReachable`, `SpscArmState`, `SpscArmState.WakeProjection` | `tests/lane-handoff-core-contract.md#c1--wake-target-routes-to-the-recorded-owner-and-falls-back-exactly-once-on-refusal`, `tests/spsc-handoff-contract.md#h5--wake-target-owner-routing-without-shared-fallback`, `tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement`, `tests/channel-owner-route-contract.md#co2--close-wakes-both-waiter-kinds-on-their-owner-an-ownerless-waiter-keeps-the-shared-route` |
-| `owner-stop-close-drain` | owner stop, close, cancel, shutdown, teardown, drain settlement and post-close refusal | `c/netuv.c`, `c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Task/Sync.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/PinnedCell.lean` | `closeDrainVocabulary`, `boundedPrimitives`, `leanPolicyBoundary`, `objectOwnership` | `ClosePhase`, `MailboxState`, `MailboxOp`, `MailboxStep`, `MailboxInv`, `MailboxReachable`, `ResourceState`, `ResourceReachable`, `RefusalClass`, `Outcome`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration`, `tests/stop-drain-contract.md#sd9--the-drain-owned-sink-stays-open-after-the-close`, `tests/lane-handoff-core-contract.md#c4--close-and-destroy-tombstones-refuse-publication-drain-ready-slots-and-drop-residual-references-once-at-quiescence`, `tests/mpsc-control-contract.md#mc3--drain-settled-predicate-and-control-priority-shutdown-arbitration` |
+| `wake-waiter` | waiter park and unpark, targeted owner wake, no-lost-wake arm projection and cross-thread wake delivery | `c/netuv.c`, `leanin-core/c/sync_core.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Task/Sync.lean`, `leanin-core/LeanInCore/Native/SyncCore.lean` | `waiterProtocol`, `atomicPublication` | `WaiterPhase`, `WakeState`, `WakeOp`, `WakeStep`, `WakeInv`, `WakeReachable`, `WakeState.NoLostWake`, `WakeState.StrictNoFallback`, `WakeProtoState`, `WakeProtoOp`, `WakeProtoStep`, `WakeProtoInv`, `WakeProtoReachable`, `SpscArmState`, `SpscArmState.WakeProjection` | `tests/lane-handoff-core-contract.md#c1--wake-target-routes-to-the-recorded-owner-and-falls-back-exactly-once-on-refusal`, `tests/spsc-handoff-contract.md#h5--wake-target-owner-routing-without-shared-fallback`, `tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement`, `tests/channel-owner-route-contract.md#co2--close-wakes-both-waiter-kinds-on-their-owner-an-ownerless-waiter-keeps-the-shared-route` |
+| `owner-stop-close-drain` | owner stop, close, cancel, shutdown, teardown, drain settlement and post-close refusal | `c/netuv.c`, `leanin-core/c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Task/Sync.lean`, `leanin-core/LeanInCore/Native/SyncCore.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/PinnedCell.lean` | `closeDrainVocabulary`, `boundedPrimitives`, `leanPolicyBoundary`, `objectOwnership` | `ClosePhase`, `MailboxState`, `MailboxOp`, `MailboxStep`, `MailboxInv`, `MailboxReachable`, `ResourceState`, `ResourceReachable`, `RefusalClass`, `Outcome`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable` | `tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration`, `tests/stop-drain-contract.md#sd9--the-drain-owned-sink-stays-open-after-the-close`, `tests/lane-handoff-core-contract.md#c4--close-and-destroy-tombstones-refuse-publication-drain-ready-slots-and-drop-residual-references-once-at-quiescence`, `tests/mpsc-control-contract.md#mc3--drain-settled-predicate-and-control-priority-shutdown-arbitration` |
 | `ownership` | reference ownership, marking, retain and release, cell publication, atomic counters and owner binding | `c/netuv.c`, `c/pinned_cell.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/PinnedCell.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Task/Basic.lean` | `objectOwnership`, `callbackBoundary` | `ObjState`, `ObjOp`, `ObjStep`, `ObjInv`, `ObjReachable`, `HandoffOutcome`, `HandoffResult`, `HandoffStep`, `HandoffInv`, `ComposedOwnership`, `ComposedOp`, `ComposedStep`, `ComposedInv`, `ComposedReachable`, `CreditLedger`, `CreditLedgerInv`, `SlotCreditBound` | `tests/lane-handoff-core-contract.md#c3--native-slot-publication-retains-and-marks-before-publication-moves-on-take-and-hands-back-owned-refusals`, `tests/mpsc-handoff-contract.md#mh5--native-ownership-mt-marking-refusal-take-tombstone-and-finalizer`, `tests/native-sync-contract.md#ns1--native-channel-abi-ownership-marking-capacity-growth-and-teardown`, `tests/pinned-recv-contract.md#pr-a--swept-stall-read-withdrawal-and-refusal-on-an-owner-carrier-loop`, `tests/spsc-handoff-contract.md#h3--borrowed-publication-marking-reference-ownership-take-movement-and-capacity-one-reuse` |
-| `handoff` | lane handoff slot publication and take, bounded SPSC and MPSC FIFO queues, bounded channel, semaphore and mutex accounting | `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `c/sync_core.c`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, `LeanIn/Task/Sync.lean` | `boundedPrimitives`, `atomicPublication`, `waiterProtocol`, `objectOwnership` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `QueueState`, `QueueInv`, `QueueReachable`, `SemState`, `SemInv`, `MutexState`, `MutexInv`, `SpscArmState`, `ChannelState`, `ChannelOp`, `ChannelStep`, `ChannelInv`, `ChannelReachable` | `tests/spsc-handoff-contract.md#h1--endpoint-ownership-and-misuse-refusal-on-every-endpoint-operation`, `tests/spsc-handoff-contract.md#h2--capacity-validation-bounded-fullness-and-refill-preservation`, `tests/mpsc-handoff-contract.md#mh1--multi-producer-per-producer-fifo-and-ticketless-hot-path`, `tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated`, `tests/mpsc-control-contract.md#mc1--independent-capacities-bounded-control-prefix-before-data-fifo-and-flood-resistance` |
+| `handoff` | lane handoff slot publication and take, bounded SPSC and MPSC FIFO queues, bounded channel, semaphore and mutex accounting | `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`, `leanin-core/c/sync_core.c`, `LeanIn/Runtime/Net.lean`, `LeanIn/Sched/Executor.lean`, `LeanIn/Runtime/LaneHandoff/Core.lean`, `LeanIn/Runtime/LaneHandoff/Spsc.lean`, `LeanIn/Runtime/LaneHandoff/Mpsc.lean`, `LeanIn/Runtime/LaneHandoff/MpscControl.lean`, `LeanIn/Task/Sync.lean`, `leanin-core/LeanInCore/Native/SyncCore.lean` | `boundedPrimitives`, `atomicPublication`, `waiterProtocol`, `objectOwnership` | `SlotState`, `SlotTable`, `SlotOp`, `SlotStep`, `SlotInv`, `SlotReachable`, `QueueState`, `QueueInv`, `QueueReachable`, `SemState`, `SemInv`, `MutexState`, `MutexInv`, `SpscArmState`, `ChannelState`, `ChannelOp`, `ChannelStep`, `ChannelInv`, `ChannelReachable` | `tests/spsc-handoff-contract.md#h1--endpoint-ownership-and-misuse-refusal-on-every-endpoint-operation`, `tests/spsc-handoff-contract.md#h2--capacity-validation-bounded-fullness-and-refill-preservation`, `tests/mpsc-handoff-contract.md#mh1--multi-producer-per-producer-fifo-and-ticketless-hot-path`, `tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated`, `tests/mpsc-control-contract.md#mc1--independent-capacities-bounded-control-prefix-before-data-fifo-and-flood-resistance` |
 | `loop-ffi` | event-loop context lifecycle, sockets, listeners, resolver, processes, UDP, pipes, signals, timers and FFI completion cells | `c/netuv.c`, `LeanIn/Runtime/Io.lean`, `LeanIn/Runtime/Leaf.lean`, `LeanIn/Runtime/Driver.lean`, `LeanIn/Runtime/VM.lean`, `LeanIn/Runtime/AtomicUInt64.lean`, `LeanIn/Task/Basic.lean`, `LeanIn/Model/EventLoopSeam.lean` | `ioCapabilitySeam`, `callbackBoundary`, `leanPolicyBoundary`, `closeDrainVocabulary` | `IoSeamState`, `IoSeamStep`, `IoSeamInv`, `IoSeamReachable`, `CapabilityKind`, `CapabilitySeam`, `CapabilityLaw`, `IoHandleState`, `IoOp`, `IoStep`, `IoInv`, `IoReachable`, `ThreadingState`, `ThreadOp`, `ThreadStep`, `ThreadingInv`, `ThreadReachable`, `HistoryState`, `HistoryStep`, `HistoryMatches`, `HistoryAccepted`, `Implementation`, `ImplementationRefines`, `RefusalCauseValid`, `OutcomeAgrees`, `PolicyBoundaryState`, `PolicyBoundaryInv`, `PolicyBoundaryReachable`, `LoopPhase`, `LoopState`, `LoopOp`, `LoopStep`, `LoopReachable`, `LoopInv`, `loopInvB`, `loopInitial`, `loop_step_inv`, `loop_reachable_inv`, `projectLoopState`, `projectLoopState_fields`, `mapped_capability_member`, `SeamAssumptionClass`, `EventLoopAssumptionId`, `SeamAssumptionEntry`, `seamAssumptionRegister`, `seamAssumptionClass_counts`, `no_seam_assumption_discharged`, `handle_reuse_invalidates_readiness`, `LoopHandle`, `TimerEntry`, `ReadinessEntry`, `RequestEntry`, `CallbackRecord`, `seamAssumptionClass` | `tests/awaitable-contract.md#aa1--a-foreign-threads-serve-completes-a-parked-awaited-receive-on-the-carrier-thread`, `tests/resolver-contract.md#r1--an-injected-resolver-replaces-the-native-lookup-and-supplies-the-connected-address`, `tests/signal-contract.md#sg1--a-delivery-resolves-a-parked-watcher-exactly-once`, `tests/udp-contract.md#ud1--a-datagram-submitted-by-a-bound-client-arrives-at-its-loopback-peer-intact-and-with-the-senders-endpoint`, `tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers`, `tests/caller-loop-serve-contract.md#cl4--an-accepted-foreign-pinned-push-runs-the-installed-carrier-wake` |
 
 ## Primitive registry
@@ -254,31 +254,31 @@ export `np_uv_pipe_test_configure_next_pair` in `c/netuv.c` is registered under
 | `np_spsc_try_offer` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
 | `np_spsc_try_take` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `handoff` |
 | `np_spsc_wake_failed` | `c/lane_handoff_spsc.c` | `LeanIn/Runtime/LaneHandoff/Spsc.lean` | `wake-waiter` |
-| `np_sync_chan_attach_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_cancel_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_close` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
-| `np_sync_chan_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
-| `np_sync_chan_lock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_chan_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_chan_park_recv_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_park_send_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_recv_ready_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_send_ready_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_chan_try_recv` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_chan_try_send` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_chan_unlock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_node_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_node_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_sem_attach_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_sem_cancel_node` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_sem_destroy` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` |
-| `np_sync_sem_lock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_sem_new` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_sem_park_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `wake-waiter` |
-| `np_sync_sem_release` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_sem_try_acquire` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_sem_try_acquire_locked` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
-| `np_sync_sem_unlock` | `c/sync_core.c` | `LeanIn/Task/Sync.lean` | `handoff` |
+| `np_sync_chan_attach_node` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_cancel_node` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_close` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `owner-stop-close-drain` |
+| `np_sync_chan_destroy` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `owner-stop-close-drain` |
+| `np_sync_chan_lock` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_chan_new` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_chan_park_recv_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_park_send_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_recv_ready_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_send_ready_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_chan_try_recv` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_chan_try_send` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_chan_unlock` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_node_destroy` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_node_new` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_sem_attach_node` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_sem_cancel_node` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_sem_destroy` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `owner-stop-close-drain` |
+| `np_sync_sem_lock` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_sem_new` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_sem_park_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` |
+| `np_sync_sem_release` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_sem_try_acquire` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_sem_try_acquire_locked` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
+| `np_sync_sem_unlock` | `leanin-core/c/sync_core.c` | `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` |
 | `np_uv_affinity_get` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_uv_affinity_set` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `loop-ffi` |
 | `np_uv_close` | `c/netuv.c` | `LeanIn/Runtime/Io.lean` | `owner-stop-close-drain` |
@@ -417,6 +417,16 @@ which uses the same heading and table format.
 
 | Changed path | Surface | Disposition | Evidence |
 | --- | --- | --- | --- |
+| `LeanIn/Model/EventLoopSeam.lean` | `loop-ffi` | `semantics preserved + matching controls` | `scenario:tests/raw-vm-multi-carrier-contract.md#rv1--a-raw-cell-a-fake-clock-sleep-and-a-cancellation-token-cross-two-carriers` |
+| `leanin-core/c/sync_core.c` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `leanin-core/c/sync_core.c` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `leanin-core/c/sync_core.c` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `leanin-core/LeanInCore/Native/SyncCore.lean` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
+| `LeanIn/Task/Sync.lean` | `wake-waiter` | `semantics preserved + matching controls` | `scenario:tests/native-sync-contract.md#ns2--native-waiter-node-lifecycle-and-public-channel-route-settlement` |
+| `LeanIn/Task/Sync.lean` | `owner-stop-close-drain` | `semantics preserved + matching controls` | `scenario:tests/stop-drain-contract.md#sd18--the-owner-stop-capability-arbitrates-one-settlement-per-registration` |
+| `LeanIn/Task/Sync.lean` | `handoff` | `semantics preserved + matching controls` | `scenario:tests/lane-handoff-core-contract.md#c2--common-offertakeclosebackpressure-conventions-classify-every-value-as-stated` |
 
 ## FI1 — coverage map, contracts and primitive registry closure
 
@@ -425,15 +435,15 @@ which uses the same heading and table format.
 behavior-contract files.
 
 **Boundary.** The tracked files on disk: `tests/formal-impact-contract.md`,
-`LeanIn/Model/RuntimeContract.lean`, `LeanIn/Model/EventLoopSeam.lean`, the six C seam
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`, `LeanIn/Model/EventLoopSeam.lean`, the six C seam
 files, the production Lean seam files, and the referenced behavior-contract pages. No
 network service, model call or live clock is reached.
 
 **Given.** The six surface ids and primitive registry are present; the fixture parses
 the `## Coverage map`, `## Primitive registry` and `## Disposition table` tables, the
 `ObligationId` constructors and `obligationRegister` from
-`LeanIn/Model/RuntimeContract.lean`, requires `LeanIn/Model/EventLoopSeam.lean` present
-and parses top-level declarations from both model files, heading slugs of contract
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, requires `LeanIn/Model/EventLoopSeam.lean` present
+and parses top-level declarations from the abstract, concrete and event-loop model files, heading slugs of contract
 pages, guard-aware production C `LEAN_EXPORT` symbols, and Lean externs from the
 closure scan.
 
@@ -446,12 +456,12 @@ platform-guarded `np_uv_affinity_set` and `np_uv_affinity_get`, the unguarded
 (`np_pinned_cell_is_destroyed`, `np_sync_test_*`, `np_pinned_probe_*`) are not
 extracted, and checks model declarations and scenario headings; executes a same-detector
 acceptance control on an isolated copy injecting a test-guarded export under
-`#ifdef NATIVE_SYNC_TEST` into copied `c/sync_core.c` (accepted, not registered); and
+`#ifdef NATIVE_SYNC_TEST` into copied `leanin-core/c/sync_core.c` (accepted, not registered); and
 executes same-detector negative self-controls on isolated copies under `mktemp -d`: an
 unregistered synthetic C export injected into copied `c/netuv.c`, an unregistered
 synthetic Lean extern injected into a copied production Lean file, an obligation removed
 from the copied map, a mapped model declaration (`SlotInv`) removed from the copied
-`LeanIn/Model/RuntimeContract.lean`, a mapped model declaration (`LoopStep`) removed
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`, a mapped model declaration (`LoopStep`) removed
 from the copied `LeanIn/Model/EventLoopSeam.lean`, a referenced contract scenario
 heading removed from its copied page, an export under
 `#ifdef F274_UNKNOWN_GUARD` injected into copied `c/netuv.c`, and an export under the

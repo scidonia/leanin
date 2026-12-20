@@ -2,7 +2,7 @@
 
 This page fixes the checks on the backend-neutral lower-layer runtime contract in
 `docs/design/13-runtime-contract.md` and the pure Lean protocol model and trusted-base register in
-`LeanIn/Model/RuntimeContract.lean` (`LeanIn.Model.RuntimeContract`). It covers the contract's
+`leanin-core/LeanInCore/Model/RuntimeContract.lean` (`LeanInCore.Model.RuntimeContract`), with the concrete `sync_core` model in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`LeanInCoreProofs.Model.SyncCoreConcrete`). It covers the contract's
 required sections and section-scoped normative wording, the backend-neutral capability seam
 (`CapabilitySeam`/`CapabilityKind`), the linked owned documents (`docs/interface.md`,
 `docs/primitive-theory.md`, `docs/proof-strategy.md`, `docs/decisions.md`), the model build,
@@ -11,8 +11,8 @@ assumption/obligation register plus non-goals.
 
 Every scenario acts on an external file, build or compile boundary. LL1, LL2, LL3, LL5 and LL6
 read tracked documentation and Lean source files through named parsers and synthetic copies; LL4
-builds `LeanIn.Model.RuntimeContract` under the pinned Lean toolchain and compiles a temporary
-Lean checker that imports the module. No scenario reaches a network service, a language model or a
+builds `LeanInCore.Model.RuntimeContract` and `LeanInCoreProofs.Model.SyncCoreConcrete` under the pinned Lean toolchain and compiles a temporary
+Lean checker that imports the modules. No scenario reaches a network service, a language model or a
 live clock.
 All temporary copies, extracted sections, checker source and logs live under a `mktemp -d`
 directory removed on exit; no tracked file is written outside this fixture and its Markdown page.
@@ -38,7 +38,9 @@ The base selector either creates an isolated archive with
 or reads the absolute directory supplied by `--base-root`. It never mutates the repository and
 stages no cut.
 
-LL4 builds `LeanIn.Model.RuntimeContract` with `lake build LeanIn.Model.RuntimeContract` under the
+LL4 builds `LeanInCore.Model.RuntimeContract` with `lake build LeanInCore.Model.RuntimeContract` from
+`leanin-core/` and `LeanInCoreProofs.Model.SyncCoreConcrete` with
+`lake build LeanInCoreProofs.Model.SyncCoreConcrete` from `leanin-core-proofs/` under the
 pinned development-shell toolchain, bounded by the build watchdog, and compiles the temporary checker
 with `lake env lean` bounded by the same watchdog. The source detector strips Lean comments and
 strings before searching the source bytes.
@@ -432,7 +434,7 @@ contradicted by old wording.
 model's abstract capabilities.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §8 capability seam definitions/table and
-`LeanIn/Model/RuntimeContract.lean`'s `CapabilitySeam`/`CapabilityKind` region.
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`'s `CapabilitySeam`/`CapabilityKind` region.
 
 **Given.** The contract §8 and model capability region are present; the fixture splits §8 at its
 `What is not in the seam.` note, has an adapter-library identifier detector (`uv_*`, `libuv`) and an
@@ -528,7 +530,7 @@ documents, and runs same-run controls on temporary copies.
 
 **Then.**
 - `docs/interface.md` has the lower-layer runtime contract paragraph linking
-  `design/13-runtime-contract.md` and `../LeanIn/Model/RuntimeContract.lean`, both resolving to
+  `design/13-runtime-contract.md` and `../leanin-core/LeanInCore/Model/RuntimeContract.lean`, both resolving to
   existing files; it states design documentation, not a new public API route, that scheduler policy,
   cancellation claims, typed outcomes, route selection and lifecycle stay in Lean, and that libuv is
   only one adapter with no libuv types in the seam and no libuv replacement claim; the no-replacement
@@ -560,8 +562,8 @@ documents, and runs same-run controls on temporary copies.
   interchangeable backing/object-lifetime join and legal teardown replay premise, the explicit
   specificity/H9b/common-cancellation residuals, issue #241, and the undischarged native
   refinement/ABI/compiler/weak-memory limits.
-- `docs/decisions.md` has headings D0–D39 present once each in order with D38 after D37 and D39 after
-  D38 (D37 and D38 remain historical entries); D38 links the contract
+- `docs/decisions.md` has headings D0–D40 present once each in order with D38 after D37 and D39 after
+  D38 and D40 after D39 (D37 and D38 remain historical entries); D38 links the contract
   and model paths, records the categorized 12 assumptions/8 obligation ids/specifications and trace
   criterion, non-goals (no Sealean/zigolean, no scheduler/cancellation policy moved out of Lean,
   no libuv replacement, libuv one adapter, no libuv types in the seam), missing dependencies,
@@ -569,8 +571,8 @@ documents, and runs same-run controls on temporary copies.
   `#188`, `#214`, `#215`, `#216` and `#241`, contains the corrected per-route/strict-owner fallback
   wording and preserves the historical #235/#236 paragraphs while adding the issue #241 post-review
   paragraph (with the channel, capability, ordered-read-replay, common-history H9a/H9b, ownership
-  and residual scope); D39 is the last `Dxx` heading before `## Open`, and the `## Open` note names
-  D39 as the register's last entry. The fallback-phrase helper requires
+  and residual scope); D40 is the last `Dxx` heading before `## Open`, and the `## Open` note names
+  D40 as the register's last entry. The fallback-phrase helper requires
   the corrected phrase `targeted wake with per-route fallback/refusal (strict owner routes never
   shared fallback)` and rejects the retired phrase `targeted wake with shared fallback/refusal`.
 - The glossary table rows `Lower-layer runtime contract`, `Capability seam` and `History relation`
@@ -592,10 +594,10 @@ documents, and runs same-run controls on temporary copies.
   rejected; a copy of a glossary row removing an issue #241 required term is rejected by the same
   row matcher while the real rows are accepted. A categorized-register control accepts the real decisions copy through the fixed-term
   checker and rejects a copy with the `platformGuarantee` class term removed. A decisions copy with
-  the D38 heading removed is rejected by the heading-order helper, a copy with the D39 heading
+  the D38 heading removed is rejected by the heading-order helper, a copy with the D40 heading
   removed is rejected by the heading-order and last-entry helpers, a copy with a later `Dxx` heading
   before `## Open` is rejected by the heading-order and last-entry helpers, and a copy whose
-  `## Open` last-entry literal names D38 instead of D39 is rejected by the last-entry helper,
+  `## Open` last-entry literal names D39 instead of D40 is rejected by the last-entry helper,
   while a valid decisions copy is accepted by both helpers. The real `docs/interface.md` paragraph
   and `docs/decisions.md` are run through the helpers for the positive-control check, and each
   control record is printed only after its helper result is observed.
@@ -603,7 +605,7 @@ documents, and runs same-run controls on temporary copies.
 The issue #250 repair updates the linked owned pages' lower-layer/D38 text for the resolved model repairs (same-gen
 cancellation/repark disposition and closing drain, read coverage/refusal/endpoint/order, completion
 replay/commit cutoff/closed-take/profile restriction, capability child claims and the residual-credit
-root guard) while the fixed terms, anchors, D0–D39 order, fallback wording and same-run controls stay
+root guard) while the fixed terms, anchors, D0–D40 order, fallback wording and same-run controls stay
 as stated above.
 
 The issue #253 repair extends the deterministic fixed-term checks on `docs/primitive-theory.md`,
@@ -630,7 +632,7 @@ read-profile visibility and raw-terminal choices (`readCallCreditOK`,
 (`history_credit_binding_invariant`, `history_completion_fixture_prefix_states`,
 `history_accepted_transfer_folds_match_replay`), the shared-observation gate
 (`SharedObservation`, `SharedIdentityMatches`, `implementation_refines_applicable_domains`) and
-`issue #253`, while keeping D0–D39 order, historical D38 paragraphs, fallback wording, anchors,
+`issue #253`, while keeping D0–D40 order, historical D38 paragraphs, fallback wording, anchors,
 issue links including `#253` and all existing same-run controls. A same-run control removes a new
 required term from a temporary glossary row and D38 copy and shows the same matcher rejects both
 while accepting the real files.
@@ -659,7 +661,7 @@ exact ordered occurrence sequence, settled twin, completion settlement identity,
 non-closed guard, mismatched completion-event call ID, reversed tie, the settled-twin/pre-send/
 read-coverage fixture and theorem names, `CompletionSettlementKey`, `read_common_coverage_exact_once`,
 `common_completion_paired_one_settlement`, and `read_joined_uncredited_call_agreement_false`.
-D0–D39 order, historical D38 paragraphs, fallback
+D0–D40 order, historical D38 paragraphs, fallback
 wording, anchors, issue links including `#258`/`#260` and all existing same-run controls remain;
 new same-run controls remove `historyRepeatedPayloadAfterDrain` or `channelCut` from temporary
 decisions copies and `credited visible submits` from a temporary glossary copy, confirm the same
@@ -670,7 +672,7 @@ zero-target collision control, explicit-presence encoding, and the close-only re
 control rejecting a close-only common history with no channel view through
 `channel_close_capture_requires_channel` and `channel_close_only_missing_channel_not_refines`)
 remain within the shared-history settlement scope of the owned pages; they add no new public API or
-replacement claim and leave the existing link, anchor, D0-D39, fallback-phrase and same-run
+replacement claim and leave the existing link, anchor, D0-D40, fallback-phrase and same-run
 controls unchanged. The owned-page issue #258 wording is read with the corrected consumer
 attribution: projected sends encode producer, notice and target identity with receiver `none` and
 no fresh-registration consumer, takes match the consumer owner route and waiter/generation, and
@@ -679,7 +681,7 @@ on call ID, `RequestId`, credit, holder, actor and visible/commit/return times w
 `RequestKey` event binding remains the separate read-side `readFullKeyBindingOK` check.
 
 **Why.** The owned docs must agree with the contract and model without weakening existing public
-promises, axioms, TCB rows, the D0–D39 heading order or the D37/D38 historical checks; link-target
+promises, axioms, TCB rows, the D0–D40 heading order or the D37/D38 historical checks; link-target
 resolution and heading/register bindings establish agreement rather than token presence.
 
 ## LL4 — Model build, required declarations/behavior and built-in-only axiom audit
@@ -687,21 +689,23 @@ resolution and heading/register bindings establish agreement rather than token p
 **Actor.** A LeanIn maintainer/checker building the repository model and compiling a temporary Lean
 checker against it.
 
-**Boundary.** The `LeanIn.Model.RuntimeContract` module built through the pinned toolchain and a
-temporary Lean checker under `mktemp -d` importing the module and inspecting declarations, axioms
+**Boundary.** The `LeanInCore.Model.RuntimeContract` and `LeanInCoreProofs.Model.SyncCoreConcrete`
+modules built through the pinned toolchain and a
+temporary Lean checker under `mktemp -d` importing the modules and inspecting declarations, axioms
 and pure definitions.
 
-**Given.** The pure model module is present under the `LeanIn.Model` library glob; the fixture has a
+**Given.** The pure model modules are present under the `LeanInCore` and `LeanInCoreProofs` library globs; the fixture has a
 temporary checker template, an axiom-record parser and a stripped-source detector.
 
-**When.** The fixture runs `LL4`: `lake build LeanIn.Model.RuntimeContract` with the build watchdog,
+**When.** The fixture runs `LL4`: `lake build LeanInCore.Model.RuntimeContract` from `leanin-core/` and
+`lake build LeanInCoreProofs.Model.SyncCoreConcrete` from `leanin-core-proofs/` with the build watchdog,
 compiles the temporary checker with `lake env lean`, evaluates the behavior records and runs the
 source/axiom controls.
 
 **Then.** The module builds with no errors or `sorry`; the stripped-source detector finds zero
 `sorry`, zero `axiom` declarations, zero `@[extern]`/FFI, zero `IO` tokens and zero `libuv`/`uv_`
-identifiers in `RuntimeContract.lean`, with affirmative controls finding `@[extern]` in
-`LeanIn/Task/Sync.lean` and `sorry` in a synthetic file. The checker confirms the declarations
+identifiers in the abstract and concrete model files, with affirmative controls finding `@[extern]` in
+`leanin-core/LeanInCore/Native/SyncCore.lean` and `sorry` in a synthetic file. The checker confirms the declarations
 listed in the fixture's `vocab` and `theorems` arrays (not every theorem or definition in the
 module) and the required witness/invariant names for object ownership, slots, wake routing,
 bounded primitives, refusal/close, threading/fast path, capability/I/O seam and the registers,
@@ -887,7 +891,8 @@ fields. The axiom audit confirms every theorem/witness in the `theorems` array a
 theorem in the `private_theorems` array depends only on a subset of
 `{propext, Classical.choice, Quot.sound}` and contains no `sorryAx`. Private helpers are resolved
 through the Lean environment under their internal names
-(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`) and their axioms
+(`_private.LeanInCore.Model.RuntimeContract.0.LeanInCore.Model.RuntimeContract.<name>` or
+`_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete.<name>`) and their axioms
 are collected per declaration; a missing private declaration fails checker compilation. Same-run controls: a
 synthetic custom axiom is detected and rejected by the same auditor; a synthetic `sorry` reports
 `sorryAx` and is rejected; a nonexistent theorem probe fails compilation. Missing/failed
@@ -1514,9 +1519,9 @@ checks, records or controls. The LL4 `vocab` array appends the public declaratio
 `cSemMutex_unmatched_release_witness`, `cSemMutex_unmatched_release_two_acquires_witness`,
 `cSemGoodStates_reachable_and_inv`, `cSemGoodState_shapes`, `cSemMutants_rejected`); and the
 `private_theorems` array appends every private helper theorem from the final appended concrete
-semaphore/mutex/waiter section of `LeanIn/Model/RuntimeContract.lean` under its
+semaphore/mutex/waiter section of `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` under its
 environment-resolved internal name
-(`_private.LeanIn.Model.RuntimeContract.0.LeanIn.Model.RuntimeContract.<name>`):
+(`_private.LeanInCoreProofs.Model.SyncCoreConcrete.0.LeanInCoreProofs.Model.SyncCoreConcrete.<name>`):
 `cSemNode?_mem`, `cSemNode?_id`, `cSemNode?_unique`, `cSemFind?_map_update_ne`,
 `cSemNodeUpdate_get_same`, `cSemNodeUpdate_get_ne`, `cSemNodeUpdate_ids`,
 `cSemNodeUpdate_mem`, `cSemNodeUpdate_mem_iff`, `cWaitPush_head_eq`, `cWaitPush_tail_eq`,
@@ -1594,7 +1599,7 @@ with a negative control establishes the boundary.
 non-goals with the Lean model register and issue requirements.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §9–§10 and
-`LeanIn/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
+`leanin-core/LeanInCore/Model/RuntimeContract.lean`'s `AssumptionClass`/`assumptionClass`/`AssumptionId`/
 `assumptionRegister`/`ObligationId`/`obligationRegister`/`ObligationSpec`/`obligationSpec`/
 `TraceRefinementCriterion`/`obligationDischarged` declarations and model docstring non-claims.
 
@@ -1648,7 +1653,7 @@ profile and full common-history keyed cancellation open; H9b full ordered `Domai
 minimal projection strengthening only); no native refinement, Lean/native ABI mapping, compiler/FFI
 correspondence, weak-memory proof, linearizability proof or progress/fairness bound; all eight
 obligations remain undischarged. §9 references issue #241 alongside `#125`, `#188`, `#214`, `#215`
-and `#216`, keeps the missing-dependency/liveness-only/never-safety/A1–A7/D39-last wording, and the
+and `#216`, keeps the missing-dependency/liveness-only/never-safety/A1–A7/D40-last wording, and the
 existing removed-row, class-mismatch, model-class-mismatch and discharged-marker controls remain.
 
 The issue #250 repair keeps the register sizes, classes, ids and undischarged facts unchanged and extends the
@@ -1737,7 +1742,7 @@ item-for-item.
 formal-impact map pages through the fixture's section and paragraph parsers.
 
 **Boundary.** `docs/design/13-runtime-contract.md` §9–§10, `docs/proof-strategy.md` §2,
-`tests/formal-impact-contract.md` and `LeanIn/Model/RuntimeContract.lean` on disk, plus isolated
+`tests/formal-impact-contract.md` and `leanin-core/LeanInCore/Model/RuntimeContract.lean` on disk, plus isolated
 `mktemp -d` trees holding copies of those files. No network service, model call or live clock is
 reached.
 
@@ -1772,7 +1777,7 @@ structural checks, add no native refinement, mark no obligation discharged, add 
 behavior or public route, do not replace the model build or axiom audit, all eight obligations
 remain undischarged, caller-driven behavior and no hook or CI configuration. Proof-strategy §2
 (before §3) contains its Formal-impact paragraph naming D38, the resolved map link
-`../tests/formal-impact-contract.md` and model link `../LeanIn/Model/RuntimeContract.lean`, the
+`../tests/formal-impact-contract.md` and model link `../leanin-core/LeanInCore/Model/RuntimeContract.lean`, the
 six surfaces, eight undischarged obligations, model declarations, behavior contracts, all three
 dispositions, `dispose --changed`, rejection of an unregistered native operation/primitive or a
 missing disposition, unchanged TCB rows, that it is not a proof or refinement, `adds no runtime

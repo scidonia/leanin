@@ -66,11 +66,11 @@ nix develop -c bash tests/lane-integration-contract.sh base
 ```
 
 The fixture builds `LeanIn:static`, `netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`,
-`lane_handoff_spsc`, and `sync_core`, compiles `tests/lane-integration/LaneIntegration.lean` with
+`lane_handoff_spsc`, `sync_core`, and `@leanin-core/LeanInCore:static.export`, compiles `tests/lane-integration/LaneIntegration.lean` with
 `lake env lean --stdin -c` into a file under a `mktemp -d` workspace removed on exit, and links with:
 
 ```text
-lake env leanc -o <exe> <caller.c> -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc -llane_handoff_spsc -lsync_core -llane_handoff_common -lpinned_cell -lnetuv -luv
+lake env leanc -o <exe> <caller.c> -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export .lake/build/lib/liblane_handoff_mpsc.a .lake/build/lib/liblane_handoff_spsc.a leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv
 ```
 
 ## LI1 — pinned connection owner-lane wake adapter
@@ -515,7 +515,9 @@ modules and the existing controls mode are present at base, so their behavior is
 surface rather than a pre-fix assertion red; no staged cut or reconstructed snapshot is used. The `base` selector
 extracts the committed base tree into a fresh temporary directory outside the repository, copies the contract files
 into it, builds base `controls` there, runs the detectors and prints three separate `surface=lane-handoff` role
-records before exiting 3:
+records before exiting 3. Base `controls` invocations run with `LD_LIBRARY_PATH` set to the isolated base tree's
+`.lake/build/lib`, so a seeded build cache containing shared libraries such as `libnetuv.so` resolves them from the
+isolated tree; this supplies isolated build runtime resolution and changes no assertion.
 
 - **Role 1 — absence evidence.** The grep/file detector scoped to the controls surface (base
   `LeanIn/Test/Control.lean` and `LeanIn/Exe/Controls.lean`) finds zero matches for `record:lanehandoff`,
@@ -556,7 +558,7 @@ involved.
 **Boundary.** The public prose surface of exactly those seven documents: the awaitability table rows and
 `### Lane handoffs and wake adapters` section of `docs/interface.md`; the `### Lane handoffs and wake adapters` section of
 `docs/async-guide.md`; the `**Lane handoffs and wake adapters add no compiler form.**` paragraph of
-`docs/design/12-machine-spec.md`; the eight added rows of `docs/design/00-glossary.md`; decision `D37` and the
+`docs/design/12-machine-spec.md`; the eight added rows of `docs/design/00-glossary.md`; decisions `D37`, `D38`, `D39`, `D40` and the
 modified `## Open` paragraph of `docs/decisions.md`; the atomics bullet and `## Lane-handoff native cores and wake
 adapters` section of `docs/primitive-theory.md`; the added trusted-base row, `(D37)` paragraph and not-proved bullet of
 `docs/proof-strategy.md`. Other docs are outside this scenario; a relative link from an added passage to another existing
@@ -606,20 +608,20 @@ mutate temporary copies under a `mktemp -d` workspace removed on exit; no produc
    symbol and summary relations: `Lane handoff`, `Wake target`, `Wake registration`, `Slot table`, `SPSC ring`,
    `MPSC queue and control priority`, `Shared wake` and `External worker`. Every link in these rows resolves from
    `docs/design/`, with declaration anchors within ±20 lines.
-6. **`docs/decisions.md` `D37`, `D38`, `D39` and `Open`.** The exact level-3 `D37 — Lane-handoff cores are native
+6. **`docs/decisions.md` `D37`, `D38`, `D39`, `D40` and `Open`.** The exact level-3 `D37 — Lane-handoff cores are native
    trusted state machines behind private externs, with public adapters and controls exposing SPSC/MPSC without
-   changing ParkedLane or Channel.` heading exists once after `D36` and before `D38`; the `D38` and `D39` headings
-   exist in order after `D37` and before `## Open`, with `D39` the last `Dxx` heading before `## Open` (`D37` and
+   changing ParkedLane or Channel.` heading exists once after `D36` and before `D38`; the `D38`, `D39` and `D40` headings
+   exist in order after `D37` and before `## Open`, with `D40` the last `Dxx` heading before `## Open` (`D37` and
    `D38` remain historical entries). Its `**What it decides.**`, `**HCORE common core (C1–C5).**`, `**SPSC lock-free
    hot path and explicit slow paths (H1–H11).**`, `**MPSC bounded queue, independent control, strict owner target
    and control turn (MH1–MH6/MHB1, MH7/MC1–MC5).**`, `**Public adapters and controls (LI1–LI5).**`, `**Trusted
    native rows (C11 atomics, eventfd, pthread mutex, external class/refcount/mark_mt).**` and `**Limits.**`
    paragraphs bind their stated semantics, evidence and limits. The `## Open` paragraph contains
-   `D39 is this register's last entry`, records D37's limits, and retains the D30 follow-up and D36 limits text.
-   Missing, duplicated or misordered `D37`/`D38`/`D39` headings, a later `Dxx` heading before `## Open`, or a
+   `D40 is this register's last entry`, records D37's limits, and retains the D30 follow-up and D36 limits text.
+   Missing, duplicated or misordered `D37`/`D38`/`D39`/`D40` headings, a later `Dxx` heading before `## Open`, or a
    changed Open last-entry or limit literal exits 1.
 7. **`docs/primitive-theory.md` atomics bullet and section.** In section 6 the `- **Atomics.**` bullet carries
-   `**Current exceptions (D36, D37):**` and binds both exceptions behind private bindings with no Lean atomics
+   `**Current exceptions (D36, D37):**` and records the sync core's generic bindings in `LeanInCore.Native.SyncCore` with the lane-handoff bindings private to their Lean adapters and neither part of the public `Task.Sync` API, with no Lean atomics
    primitive or axiom. The `## Lane-handoff native cores and wake adapters` heading exists once; its introduction,
    six `**Trusted external primitives and assumptions.**` bullets, `**Controls, and what they do not show.**`
    paragraph and closing paragraph bind the C file roles, trusted native facts, evidence limits and unchanged

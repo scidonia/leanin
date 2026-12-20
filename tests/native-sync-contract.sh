@@ -3,7 +3,7 @@
 # Native sync core contract checks. See tests/native-sync-contract.md.
 #
 # The selected scenario compiles the fixture under tests/native-sync against a temporary -DNATIVE_SYNC_TEST
-# build of c/sync_core.c, runs it, and checks its records together with the production archive's exported
+# build of leanin-core/c/sync_core.c, runs it, and checks its records together with the production archive's exported
 # symbols and absence of test-only probe symbols. NS4 compiles the public-surface consumer and probes the
 # narrowed representation names against the selected Sync build. The stress selector runs the public
 # Task.Sync stress fixture against the production archive. NS6 is a literal documentation check over the
@@ -418,7 +418,7 @@ run_ns6() {
 
   local -a required_specs=(
     'docs/decisions.md|d36-heading|### D36 — The Task.Sync hot state and waiter storage are a native C core behind private externs; public operations stay in Lean.'
-    'docs/decisions.md|sync-core-file|c/sync_core.c'
+    'docs/decisions.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/decisions.md|np-sync-chan-family|np_sync_chan_*'
     'docs/decisions.md|np-sync-sem-family|np_sync_sem_*'
     'docs/decisions.md|np-sync-node-family|np_sync_node_*'
@@ -432,7 +432,7 @@ run_ns6() {
     'docs/decisions.md|control-stress|`stress` (public multi-carrier channel/semaphore/mutex contention'
     'docs/decisions.md|limits|**Limits.**'
     'docs/primitive-theory.md|native-sync-section|## Native sync core'
-    'docs/primitive-theory.md|sync-core-file|c/sync_core.c'
+    'docs/primitive-theory.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/primitive-theory.md|np-sync-chan-family|np_sync_chan_*'
     'docs/primitive-theory.md|np-sync-sem-family|np_sync_sem_*'
     'docs/primitive-theory.md|np-sync-node-family|np_sync_node_*'
@@ -447,7 +447,7 @@ run_ns6() {
     'docs/primitive-theory.md|no-new-axiom|No new Lean axiom or theorem is added'
     'docs/primitive-theory.md|limits|**Limits.**'
     'docs/proof-strategy.md|d36-trusted-row|**The native sync core adds one bounded trusted row (D36).**'
-    'docs/proof-strategy.md|sync-core-file|c/sync_core.c'
+    'docs/proof-strategy.md|sync-core-file|leanin-core/c/sync_core.c'
     'docs/proof-strategy.md|np-sync-chan-family|np_sync_chan_*'
     'docs/proof-strategy.md|np-sync-sem-family|np_sync_sem_*'
     'docs/proof-strategy.md|np-sync-node-family|np_sync_node_*'
@@ -623,7 +623,7 @@ fi
 [[ -f lakefile.lean ]] || setup_error "lakefile.lean is absent"
 [[ -f lake-manifest.json ]] || setup_error "lake-manifest.json is absent"
 [[ -f LeanIn/Task/Sync.lean ]] || setup_error "LeanIn/Task/Sync.lean is absent"
-[[ -f c/sync_core.c ]] || setup_error "c/sync_core.c is absent"
+[[ -f leanin-core/c/sync_core.c ]] || setup_error "leanin-core/c/sync_core.c is absent"
 [[ -f tests/native-sync/fixture.lean ]] || setup_error "tests/native-sync/fixture.lean is absent"
 [[ -f "tests/native-sync/$(printf '%s' "$scenario" | tr 'NS12' 'ns12').lean" ]] ||
   setup_error "the selected fixture file is absent"
@@ -633,7 +633,7 @@ NS1)
   build_targets=(sync_core)
   ;;
 NS2 | NS3 | stress)
-  build_targets=(LeanIn:static lane_handoff_common pinned_cell netuv sync_core LeanIn.Runtime.AtomicUInt64:c.o.export)
+  build_targets=(LeanIn:static lane_handoff_common pinned_cell netuv sync_core LeanIn.Runtime.AtomicUInt64:c.o.export @leanin-core/LeanInCore:static.export)
   ;;
 esac
 
@@ -641,7 +641,7 @@ timeout "$build_watchdog" lake build "${build_targets[@]}" >"$tmp/build.log" 2>&
   setup_error "the required build targets did not build" "$(tail -n 40 "$tmp/build.log")"
 
 check_production_archive() {
-  local archive="$repo_root/.lake/build/lib/libsync_core.a"
+  local archive="$repo_root/leanin-core/.lake/build/lib/libsync_core.a"
   [ -f "$archive" ] || setup_error "production archive is absent: $archive" "run: nix develop -c lake build sync_core"
   local objects
   objects="$(ar t "$archive" 2>/dev/null)" || setup_error "ar could not read $archive"
@@ -681,8 +681,8 @@ check_production_archive
 
 inc="$(lean --print-prefix)/include" || setup_error "lean --print-prefix failed"
 timeout 300 "${CC:-cc}" -c -O2 -fPIC -pthread -DNATIVE_SYNC_TEST -I"$inc" \
-  -o "$tmp/sync_core_test.o" c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
-  setup_error "the test-native build of c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
+  -o "$tmp/sync_core_test.o" leanin-core/c/sync_core.c >"$tmp/sync-core-compile.log" 2>&1 ||
+  setup_error "the test-native build of leanin-core/c/sync_core.c did not compile" "$(tail -n 30 "$tmp/sync-core-compile.log")"
 [ -s "$tmp/sync_core_test.o" ] || setup_error "the test-native build produced no object"
 
 cat >"$tmp/sentinel.c" <<'SENTINEL_C'
@@ -769,8 +769,8 @@ if [ "$scenario" = stress ]; then
   LEAN_PATH="$tmp:${LEAN_PATH:-}" timeout "$build_watchdog" lake env lean --load-dynlib="$a4_loader_so" --root="$tmp" \
     -c "$tmp/stress.c" "$tmp/stress.lean" >"$tmp/stress-lean.log" 2>&1 ||
     setup_error "the stress fixture did not compile" "$(tail -n 40 "$tmp/stress-lean.log")"
-  timeout 600 lake env leanc -o "$tmp/stress" "$tmp/stress.c" \
-    -L .lake/build/lib -lleanin_LeanIn -lsync_core -llane_handoff_common -lpinned_cell -lnetuv -luv -pthread \
+    timeout 600 lake env leanc -o "$tmp/stress" "$tmp/stress.c" \
+      -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv -pthread \
     >"$tmp/stress-link.log" 2>&1 ||
     setup_error "the stress fixture did not link" "$(tail -n 30 "$tmp/stress-link.log")"
   fixture_exe="$tmp/stress"
@@ -791,8 +791,8 @@ else
       -c "$tmp/$scenario.c" "$tmp/$(printf '%s' "$scenario" | tr 'NS12' 'ns12').lean" \
       >"$tmp/$scenario-lean.log" 2>&1 ||
       setup_error "the $scenario fixture did not compile" "$(tail -n 40 "$tmp/$scenario-lean.log")"
-    timeout 600 lake env leanc -o "$tmp/$scenario" "$tmp/$scenario.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" \
-      -L .lake/build/lib -lleanin_LeanIn -llane_handoff_common -lpinned_cell -lnetuv -luv -pthread \
+      timeout 600 lake env leanc -o "$tmp/$scenario" "$tmp/$scenario.c" "$tmp/fixture.c" "$tmp/sync_core_test.o" "$tmp/sentinel.o" \
+        -L .lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv -pthread \
       >"$tmp/$scenario-link.log" 2>&1 ||
       setup_error "the $scenario fixture did not link" "$(tail -n 30 "$tmp/$scenario-link.log")"
     fixture_exe="$tmp/$scenario"

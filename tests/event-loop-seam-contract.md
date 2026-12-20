@@ -6,8 +6,8 @@ page [`docs/design/20-event-loop-seam.md`](../docs/design/20-event-loop-seam.md)
 checks in the adjacent fixture [`tests/event-loop-seam-contract.sh`](event-loop-seam-contract.sh).
 
 The model is a pure Lean concrete state/transition system over loop state with a twelve-entry named
-assumption register, a capability mapping into the shared `RuntimeContract.CapabilityKind` register
-and a projection into `RuntimeContract.IoSeamState`. Every assumption is unverified and no
+assumption register, a capability mapping into the shared `LeanInCore.Model.RuntimeContract.CapabilityKind` register
+and a projection into `LeanInCore.Model.RuntimeContract.IoSeamState`. Every assumption is unverified and no
 assumption or shared contract obligation is discharged. These checks establish source structure,
 build, kernel-checked model declarations, evaluated model traces and register values, axiom
 dependencies, design-page consistency and package/baseline preservation only. They make no libuv,
@@ -316,7 +316,7 @@ capability mapping, projection and near-miss projection; synthetic checker-recor
 **When.** The fixture runs `EL4`: it builds the module serially and compiles a temporary checker
 that builds the iteration/callback trace, evaluates its fields, instantiates the record/drain and
 refusal theorems, evaluates mapped and unmapped capability operations against
-`RuntimeContract.capabilityRegister`, projects a non-empty concrete state and evaluates the near-miss
+`LeanInCore.Model.RuntimeContract.capabilityRegister`, projects a non-empty concrete state and evaluates the near-miss
 projection.
 
 **Then.** Iteration moves idle→applying→polling→draining→idle with the backend-lock rules;
@@ -486,8 +486,8 @@ implements no backend, changes no runtime behavior and claims no libuv/OS proof.
 
 **Actor.** A LeanIn maintainer/tooling check invoking the fixture from the repository root.
 
-**Boundary.** The sixteen owned repository paths plus the merged 0.28 collector path allowlist, the adjacent contract document's declarations,
-git object content at the merged collector baseline hashes, the working tree
+**Boundary.** The sixteen owned repository paths plus the pinned collector path allowlist (including exact package-boundary documentation and `sync_core` package paths added after the package documentation update), the adjacent contract document's declarations,
+git object content at the pinned baseline hashes (the design/13 page re-pinned after the package-boundary documentation update), the working tree
 and `mktemp -d` control copies; pure text and git, no build.
 
 **Given.** The event-loop seam package consists of `LeanIn/Model/EventLoopSeam.lean`,
@@ -497,27 +497,30 @@ and `mktemp -d` control copies; pure text and git, no build.
 `docs/proof-strategy.md`, `docs/primitive-theory.md`, `docs/interface.md`,
 `tests/formal-impact-contract.md`, `tests/formal-impact-contract.sh`,
 `tests/dogfood-census-contract.md` and `tests/dogfood-census-contract.sh`; the baseline files
-`LeanIn/Model/RuntimeContract.lean` and `docs/design/13-runtime-contract.md` are tracked at the base
-revision.
+`leanin-core/LeanInCore/Model/RuntimeContract.lean` and `docs/design/13-runtime-contract.md` are tracked at the base
+revision. `docs/design/13-runtime-contract.md` carries a re-pinned baseline hash after the package-boundary documentation update, and the package-boundary documentation and `sync_core` package paths are exact-path allowlist entries; the hash comparator controls are unchanged. The exact path `docs/releases/0.28.0.md` is in the allowlist because it exists at
+the base revision `9c87618` and is absent at the EL8 `base_commit` `56fa140`, a pre-existing EL8
+changed-path difference; it is an exact-path entry, not a wildcard, and the EL8 hash and path
+controls are unchanged.
 
 **When.** The fixture runs `EL8`: it checks the four event-loop seam package paths exist, parses the
 contract page's scenario selector headings and the fixture's dispatch selector set for exact
 equality, resolves the package links and checks the module namespace/import declaration, compares
-SHA-256 hashes of the two named baseline files against the pinned merged 0.28 collector baseline hashes, computes the
+SHA-256 hashes of the two named baseline files against their pinned baseline hashes (the `RuntimeContract` baseline hash and the re-pinned design/13 hash), computes the
 changed-path set as tracked differences from base plus non-ignored untracked paths filtered to the
 sixteen owned paths, and runs hash and path-filter controls in the same invocation.
 
 **Then.** All four event-loop seam package paths exist; the contract document declares selector
 headings for EL1–EL8 and base matching the fixture's exact selector set; the contract page names the
 adjacent fixture and its links to the design page and model resolve; the design page's contract link
-resolves; the module declares its namespace and `public import LeanIn.Model.RuntimeContract`; both
-named baseline files are byte-identical to their pinned merged collector baseline hashes; and no changed path outside the
-sixteen owned paths or merged collector allowlist remains (`foreign_changes=0`). The record is
+resolves; the module declares its namespace and `public import LeanInCore.Model.RuntimeContract`; both
+named baseline files are byte-identical to their pinned baseline hashes (with design/13 re-pinned after the package-boundary documentation update); and no changed path outside the
+sixteen owned paths or pinned collector allowlist remains (`foreign_changes=0`). The record is
 `el8|package=ok|baseline_preserved=ok|foreign_changes=0|done=1`. Baseline hashes are reported in
 stderr diagnostics.
 
 **Controls.** An unmodified baseline copy compares equal under the same hash comparator; a
-`mktemp` copy of `LeanIn/Model/RuntimeContract.lean` with one byte appended is rejected as changed
+`mktemp` copy of `leanin-core/LeanInCore/Model/RuntimeContract.lean` with one byte appended is rejected as changed
 by that comparator; a synthetic path list containing `LeanIn/Runtime/Driver.lean` is rejected as foreign
 while all sixteen owned paths, including `README.md`, are accepted. A control not behaving exits
 `2`; a real baseline byte change or foreign changed path exits `1`; unavailable git is setup exit

@@ -14,6 +14,8 @@ record and the status
 cross-references in [`docs/design/13-runtime-contract.md`](13-runtime-contract.md),
 [`docs/proof-strategy.md`](../proof-strategy.md) and [`docs/decisions.md`](../decisions.md) (D38 follow-up).
 
+**Package note (2026-12-20).** The `c/sync_core.c` studied below now lives at `leanin-core/c/sync_core.c`; the runtime seam and abstract contract are in `leanin-core/`, the concrete models and C trace harnesses are in `leanin-core-proofs/`, and the #263/#278 formal route targets `leanin-core-proofs`. The historical observations and pins below are unchanged.
+
 **Pins.**
 
 - LeanIn worktree base: `8e91ef711646867d9caa0e7604570e57f973c553` (`wi/s273`), with the C cores

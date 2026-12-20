@@ -855,14 +855,14 @@ if ((has_native_sync)) && ((native_cdirect)); then
   helper_binary="$tmpdir/native-sync-direct"
   helper_src="$tmpdir/native-sync-direct.c"
   printf 'dispatch.sh: building native-sync-direct helper\n' >&2
-  if ! nix develop -c bash -c 'lake build LeanIn:static netuv sync_core' >&2; then
+  if ! nix develop -c bash -c 'lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export' >&2; then
     setup_error "native-sync-direct helper library build failed"
   fi
   if ! nix develop -c bash -c "lake env lean --stdin -c '$helper_src' < '$repo_root/tests/lane-benchmark/native-sync-direct.lean'" >&2; then
     setup_error "native-sync-direct helper compile failed"
   fi
   [[ -s "$helper_src" ]] || setup_error "native-sync-direct helper produced no C output"
-  if ! nix develop -c bash -c "lake env leanc -o '$helper_binary' '$helper_src' -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread" >&2; then
+  if ! nix develop -c bash -c "lake env leanc -o '$helper_binary' '$helper_src' -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/libnetuv.a -luv -pthread" >&2; then
     setup_error "native-sync-direct helper link failed"
   fi
   [[ -x "$helper_binary" ]] || setup_error "native-sync-direct helper executable was not produced"

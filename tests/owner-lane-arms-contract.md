@@ -88,8 +88,9 @@ nix develop -c bash tests/owner-lane-arms-contract.sh OA8
 nix develop -c bash tests/owner-lane-arms-contract.sh OA9
 ```
 
-The fixture builds `LeanIn:static` and the native archives (`netuv`, `pinned_cell`, `lane_handoff_common`,
-`lane_handoff_mpsc`, `lane_handoff_spsc`, `sync_core`), compiles `tests/owner-lane-arms-contract.lean` from
+The fixture builds `LeanIn:static`, the core exported archive (`@leanin-core/LeanInCore:static.export`) and the
+native archives (`netuv`, `pinned_cell`, `lane_handoff_common`, `lane_handoff_mpsc`, `lane_handoff_spsc`,
+`sync_core`), compiles `tests/owner-lane-arms-contract.lean` from
 stdin with `lake env lean --stdin -c` into a temporary directory, and links it there with `lake env leanc`
 against the tree's static libraries. It tracks no executable and adds no Lake target. The selector names the
 scenario; no argument or an unknown selector is a setup error. The driver reports observations; every claim is

@@ -12,6 +12,8 @@ package leanin where
   toolchain the library cannot build on. -/
   fixedToolchain := true
 
+require «leanin-core» from "leanin-core"
+
 /-- The package's production native archives, folded into `libleanin_LeanIn.so` so a Lean interpreter
 run needs one `--load-dynlib` entry rather than a hand-maintained library list. A new production
 `extern_lib` adds its name here (downstream scripts do not change); the benchmark-only
@@ -19,14 +21,32 @@ run needs one `--load-dynlib` entry rather than a hand-maintained library list. 
 private def productionNativeLibs : Array String :=
   #["netuv", "pinned_cell", "lane_handoff_common", "lane_handoff_mpsc", "lane_handoff_spsc", "sync_core"]
 
+/-- The dependency package's exported Lean objects, linked directly into the root shared loader.
+The core library's shared facet builds these objects during `LeanIn:shared`; listing them rather than
+its static archive keeps the root static archive free of a nested archive member. -/
+private def coreLeanObjectPaths : Array String :=
+  let cfg := _package.config
+  let irDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / "ir"
+  #[
+    (irDir / "LeanInCore.c.o.export").toString,
+    (irDir / "LeanInCore" / "Model" / "RuntimeContract.c.o.export").toString,
+    (irDir / "LeanInCore" / "Native" / "SyncCore.c.o.export").toString,
+    (irDir / "LeanInCore" / "Sync" / "Ops.c.o.export").toString
+  ]
+
 /-- The shared library's link arguments: every production native archive is linked whole into the
-Lean library, next to the Lean module objects, and the Lean toolchain supplies libuv and the other
-runtime libraries. -/
+Lean library, next to the Lean module objects and the dependency's exported Lean object files, and
+the Lean toolchain supplies libuv and the other runtime libraries. The `sync_core` archive belongs
+to the required `leanin-core` package and is folded from that package's build directory. -/
 private def interpreterLinkArgs : Array String :=
   let cfg := _package.config
   let libDir := __dir__ / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
-  #["-Wl,--whole-archive"] ++
-    productionNativeLibs.map (fun name => (libDir / s!"lib{name}.a").toString) ++
+  let coreLibDir := __dir__ / "leanin-core" / cfg.buildDir.normalize / cfg.nativeLibDir.normalize
+  coreLeanObjectPaths ++
+    #["-Wl,--whole-archive"] ++
+    productionNativeLibs.map (fun name =>
+      let dir := if name == "sync_core" then coreLibDir else libDir
+      (dir / s!"lib{name}.a").toString) ++
     #["-Wl,--no-whole-archive"]
 
 /-- The **library**: the concurrency toolkit — runtime, scheduler, task/async, data structures, and the model and
@@ -87,13 +107,6 @@ extern_lib lane_handoff_spsc pkg := do
     #["-fPIC", s!"-I{← getLeanIncludeDir}"] #["-O2"]
   buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "lane_handoff_spsc") #[oJob]
 
-/-- The sync core's native state and waiter storage: `c/sync_core.c` compiled and archived the same way,
-into `.lake/build/lib/libsync_core.a`. A Lake-built executable includes the package's extern archives itself. -/
-extern_lib sync_core pkg := do
-  let srcJob ← inputFile (pkg.dir / "c" / "sync_core.c") true
-  let oJob ← buildO (pkg.buildDir / "c" / "sync_core.o") srcJob
-    #["-fPIC", "-pthread", s!"-I{← getLeanIncludeDir}"] #["-O2"]
-  buildStaticLib (pkg.buildDir / "lib" / nameToStaticLib "sync_core") #[oJob]
 
 /-- The benchmark's variant object: the same C source compiled with the bench-only guard, so it carries a second
 copy of the cell under `np_pinned_bench_cell_*` plus the `np_pinned_probe_*` helpers, including the MT sample

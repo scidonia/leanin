@@ -245,7 +245,7 @@ ma17_value() {
     ctlDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     ctlDesign06ControlledReceive) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
     ctlDecisionsD39) ma17_bit "$decisions" '### D39 —' ;;
-    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D39 is this register's last entry" ;;
+    ctlDecisionsLastEntry) ma17_bit "$decisions" "and D40 is this register's last entry" ;;
     ifaceSendAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendAllAsyncRow) ma17_exact_bit "$iface" '| `LeanIn.Runtime.PinnedConn.sendAllAsync` | machine-op | await via Machine.awaitOp push; monadic via Task.Async.await. |' ;;
     ifaceSendNoteHeading) ma17_bit "$iface" "$ifaceNote" ;;
@@ -382,7 +382,7 @@ ma17_value() {
     retainedConnPlainSection) ma17_bit "$conn" '## The plain, machine-awaitable receive (PinnedConn.recvAsync)' ;;
     retainedDesign04StreamNote) ma17_bit "$pinning" '**A pinned connection exposes a `Pinned`-typed stream record, with a buffered-reader twin.**' ;;
     retainedDesign06Controlled) ma17_bit "$iotimers" '**The controlled pinned receive is `PinnedConn.recvWith?`.**' ;;
-    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D39 is this register's last entry" ;;
+    retainedDecisionsLastEntry) ma17_bit "$decisions" "and D40 is this register's last entry" ;;
     done) printf 1 ;;
     *) printf 0 ;;
   esac
@@ -446,7 +446,7 @@ run_ma17() {
   ma17_assert ctlDesign04StreamNote 1 "docs/design/04-pinning.md does not contain the existing pinned stream record note"
   ma17_assert ctlDesign06ControlledReceive 1 "docs/design/06-io-and-timers.md does not contain the existing controlled pinned receive note"
   ma17_assert ctlDecisionsD39 1 "docs/decisions.md does not contain the retained D39 heading"
-  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D39 last-entry sentence"
+  ma17_assert ctlDecisionsLastEntry 1 "docs/decisions.md does not retain the D40 last-entry sentence"
 
   # Pass 2: required new rows, notes, claims and the S2 deferral.
   ma17_assert ifaceSendAsyncRow 1 "docs/interface.md is missing the exact PinnedConn.sendAsync machine-op row"
@@ -587,7 +587,7 @@ run_ma17() {
   ma17_assert retainedConnPlainSection 1 "docs/pinned-conn.md lost the retained plain pinned receive section"
   ma17_assert retainedDesign04StreamNote 1 "docs/design/04-pinning.md lost the retained pinned stream record note"
   ma17_assert retainedDesign06Controlled 1 "docs/design/06-io-and-timers.md lost the retained controlled pinned receive note"
-  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D39 last-entry sentence"
+  ma17_assert retainedDecisionsLastEntry 1 "docs/decisions.md lost the retained D40 last-entry sentence"
   ma17_assert done 1 "the MA17 detector record did not complete"
   printf 'machine-await-contract|MA17|ok=1\n'
 }

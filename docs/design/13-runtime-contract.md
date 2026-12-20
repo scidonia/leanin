@@ -6,10 +6,10 @@ itself. It is a design and prerequisite document: it introduces no public API ro
 implementation, and no benchmark claim.
 
 The contract is paired with the pure Lean model and assumption register in
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) (`LeanIn.Model.RuntimeContract`).
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean) (`LeanInCore.Model.RuntimeContract`).
 The model is an abstract protocol model with checkable invariants, reachability witnesses and
 breaking controls. It is **not** a proof of the current C implementation
-(`c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`,
+(`leanin-core/c/sync_core.c`, `c/lane_handoff_common.c`, `c/lane_handoff_spsc.c`, `c/lane_handoff_mpsc.c`,
 `c/pinned_cell.c`), not a refinement claim for the Lean wrappers, and not a weak-memory proof. The
 concrete assumptions and the refinement obligations are the register in section 9 and in the Lean
 module.
@@ -74,7 +74,7 @@ bounded rings and the event-loop backend, and it exposes those through the seams
 **Task-layer wait-any-of arms stay in Lean.** The owner-lane select surface (`Submitted.start`/`take?`/`waiterCount`, `SelectArm.submitted`/`deadline`, and `selectOwner` returning typed `OwnerArmRefusal` values) is Lean task-layer code over the existing executor/loop seams: a retained submission uses a one-shot `Task.Join` cell and captured owner-route admission, `selectOwner` checks owner capability/identity/route and submitted-arm affinity before any registration with no shared fallback, and losing-arm withdrawal removes only Lean waiter/timer registrations. `Submitted.take?` and select winners share one atomic consumption claim over the slot, so exactly one consumer receives a retained value and a second gets `none` or refuses, never a duplicate; a submitted ready-barrier arm claims atomically under the select state mutex before committing a claimed pending winner, so a committed submitted winner cannot lose later and cancellation after that claim cannot flip it back to cancelled; a parked ready callback claims only while the outcome is `pending`; cancelled or losing selectors never consume; a lost claim in plain `select` leaves the outcome pending — skipping that arm and continuing list order at the barrier or keeping already-registered arms eligible if parked — so no ready registered arm is dropped and no duplicate is delivered (if no other arm becomes ready it never does), while a `selectOwner` whose claim loses withdraws all its other arms/timers and settles `.error (.spentSubmitted "selectOwner")`. A spent `Submitted` slot is skipped by plain `select` and refused by `selectOwner` (`.spentSubmitted`); a losing arm or cancelling selecting task never cancels an accepted native read or submitted operation or consumes a losing result; `stop` and a receive `deadline` remain the underlying operation's teardown controls with `recvFromWith?`'s existing non-consumption behavior; and no public lossless-cancelable receive promise, C-source/weak-memory/FFI claim, native ABI change, compiler form, classifier-recognized name, `Awaitable` instance or `select!` behavior is added; the four new public verbs carry awaitability-table rows, and the shared atomic claim is a private helper adding no public declaration, awaitability row or effect verb. Arbitrary `Task.Async`/`Task.EAsync` operations are retained through `Submitted` only, with no arity-indexed arbitrary-awaitable form. The contract is [`tests/owner-lane-arms-contract.md`](../../tests/owner-lane-arms-contract.md) OA1–OA9; the 12 assumptions and 8 obligations in section 9 remain unchanged and undischarged.
 
 **Existing evidence, cited not prescribed.** LeanIn's current implementations are recorded for
-orientation: the sync core in `c/sync_core.c` behind `LeanIn/Task/Sync.lean`, the lane-handoff
+orientation: the sync core in `leanin-core/c/sync_core.c` behind the generic bindings `LeanInCore.Native.SyncCore`/`LeanInCore.Sync.Ops` and the public `LeanIn.Task.Sync` policy surface, the lane-handoff
 native cores in `c/lane_handoff_{common,spsc,mpsc}.c` behind
 `LeanIn/Runtime/LaneHandoff/{Core,Spsc,Mpsc,MpscControl}.lean`, the pinned lane cell in
 `c/pinned_cell.c`, the executor in `LeanIn/Sched/Executor.lean`, and the shim/loop in
@@ -87,6 +87,9 @@ native cores in `c/lane_handoff_{common,spsc,mpsc}.c` behind
 [`tests/lane-integration-contract.md`](../../tests/lane-integration-contract.md). The contract
 describes requirements for a future layer; it does not copy those implementations' internals into
 normative wording.
+
+**Package layout and build separation (D40).** Root package `leanin` requires only the sibling path package `«leanin-core»` (`leanin-core/`); `«leanin-core-proofs»` (`leanin-core-proofs/`) requires `«leanin-core»`. A normal `lake build` or `lake build LeanIn` resolves and builds `«leanin-core»` only and never resolves or builds `«leanin-core-proofs»`, a Sealean dependency or proof-package modules; the proof package builds separately with `nix develop -c bash -c 'cd leanin-core-proofs && lake build'` and the core package builds standalone with `nix develop -c bash -c 'cd leanin-core && lake build'`. The `sync_core` family places `leanin-core/c/sync_core.c` and its `extern_lib sync_core` block in `leanin-core/lakefile.lean`, generic bindings in `LeanInCore.Native.SyncCore` (`leanin-core/LeanInCore/Native/SyncCore.lean`), the callback contract in `LeanInCore.Sync.Ops` (`leanin-core/LeanInCore/Sync/Ops.lean`) and the abstract model `LeanInCore.Model.RuntimeContract` in `leanin-core/LeanInCore/Model/RuntimeContract.lean`; the concrete model `LeanInCoreProofs.Model.SyncCoreConcrete` (`leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`) and trace drivers in `leanin-core-proofs/C/` live in the proof package. `LeanIn.Task.Sync` stays the public module and namespace and keeps its policy, while the old `LeanIn/Model/RuntimeContract.lean`, root `c/sync_core.c` and old trace paths are removed with no alias modules or re-export shims; `LeanIn.Model.EventLoopSeam` stays in `LeanIn` and imports the abstract contract from `leanin-core`. The package boundary does not isolate Lean ABI, GC, reference counting or `lean_mark_mt`: those remain explicit contracts and trusted assumptions. No C-source proof, weak-memory proof, concurrency/linearizability/progress/fairness proof or Lean/native ABI and compiler/FFI correspondence proof is claimed; all eight obligations remain undischarged, and the #263 and #278 formal routes target `leanin-core-proofs` while the runtime seam stays in `leanin-core`.
+
 
 ## 2. Lean object ownership and reference counting
 
@@ -1227,7 +1230,7 @@ cancellable-read ordered replay `ReadOp`, `ReadTarget`, `ReadCallResult`, `ReadC
 
 The lower layer trusts a small named substrate and owes explicit implementation duties. The register
 is both the tables below and the Lean data `AssumptionClass`, `AssumptionId`, `assumptionRegister`
-and `assumptionClass` in `LeanIn/Model/RuntimeContract.lean` (12 entries: 5 platform guarantees,
+and `assumptionClass` in `leanin-core/LeanInCore/Model/RuntimeContract.lean` (12 entries: 5 platform guarantees,
 4 implementation duties and 3 optional adapter choices; `assumptionRegister_nodup`,
 `assumptionRegister_complete`, `assumptionClass_counts`). A `platformGuarantee` is a substrate
 property trusted for every implementation; an `implementationDuty` is something the implementation
@@ -1877,7 +1880,7 @@ are additive: [`docs/interface.md`](../interface.md), [`docs/primitive-theory.md
 [`docs/proof-strategy.md`](../proof-strategy.md), and [`docs/decisions.md`](../decisions.md) D38.
 
 **Concrete channel model (issue #264).** The pure Lean model now includes a concrete state machine
-for the `sync_core` channel family in `LeanIn/Model/RuntimeContract.lean` (`CNodeState`, `NodeId`,
+for the `sync_core` channel family in `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean` (`CNodeState`, `NodeId`,
 `CListKind`, `CWaitDesc`, `CNode`, `CWaiterList`, `CChanWakeKind`, `CChanState`, `CChanInv`),
 covering creation (`cChanNew`, `cChanInitial1`), ring send and take (`cChanTrySend`,
 `cChanTryRecv`), park/attach/cancel (`cChanParkSend`, `cChanParkRecv`, `cChanAttach`,
@@ -1978,7 +1981,7 @@ lane-handoff SPSC ring's fields and 13 exported operations (`SpscState`, `SpscIn
 preservation, ownership precedence, arm/doorbell, cut/drain, attach and quiescent-release
 obligations, eight reachable witnesses and five mutation controls under explicit single-threaded
 operation-order and ordered-atomic assumptions. It has no import edge to
-[`LeanIn/Model/RuntimeContract.lean`](../../LeanIn/Model/RuntimeContract.lean) and claims no projection
+[`leanin-core/LeanInCore/Model/RuntimeContract.lean`](../../leanin-core/LeanInCore/Model/RuntimeContract.lean) and claims no projection
 or refinement relation to the abstract `SpscArmState`/`RingState` protocol models. The standalone
 design page is [17 — Lane-handoff SPSC concrete refinement](17-spsc-refinement.md), and the issue
 #268 test-only C trace driver and temporary Lean differential harness in
@@ -2014,11 +2017,12 @@ invocation. The caller-driven command `tests/formal-impact-contract.sh dispose -
 - **No libuv replacement and no libuv types in the backend seam.** Libuv is one adapter of the
   backend-neutral capability seam, not part of the contract. Epoll/io_uring/kqueue backends remain
   future options.
-- **No runtime implementation edits** beyond the pure model `LeanIn/Model/RuntimeContract.lean`;
-  no changes to `c/`, `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net`, or
-  benchmarks; the later issue #264, #265 and #266 formal/conformance work changes only its named
-  owned test and documentation paths (including `tests/lower-layer-contract.*` and the trace
-  conformance contracts), not runtime implementation code.
+- **No runtime implementation edits in the D38 model work** beyond the pure models `leanin-core/LeanInCore/Model/RuntimeContract.lean`
+  and `leanin-core-proofs/LeanInCoreProofs/Model/SyncCoreConcrete.lean`; at D38 no changes were made to `c/`,
+  `LeanIn/Runtime`, `LeanIn/Sched`, `LeanIn/Task`, `LeanIn/Net` or benchmarks; the later issue #264, #265 and #266
+  formal/conformance work changes only its named test and documentation paths (including `tests/lower-layer-contract.*`
+  and the trace conformance contracts), not runtime implementation code. The later package split and
+  native-seam migration recorded in D40 (`leanin-core/c/sync_core.c`, `leanin-core/LeanInCore/Native/SyncCore.lean`, `leanin-core/LeanInCore/Sync/Ops.lean`) is separate from this model-only design contract and preserves the public `LeanIn.Task.Sync` API and runtime behavior.
 - **No new Lean axioms** beyond Lean built-ins (`propext`, `Classical.choice`, `Quot.sound`); no
   `sorry`, no `@[extern]`, no FFI/IO side effects, and no weak-memory or refinement proof of the C
   implementation is claimed. The pure models prove abstract protocol invariants,

@@ -99,8 +99,19 @@ tmp="$(mktemp -d)" || setup_error "cannot create a temporary directory"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- build the repository library targets and the temporary benchmark driver -----------------------
-
-timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc $( [ -f c/sync_core.c ] && printf '%s' sync_core ) \
+sync_core_target=""
+sync_core_archive=".lake/build/lib/libsync_core.a"
+core_lean_archive=""
+core_lean_target=""
+if [ -f leanin-core/c/sync_core.c ]; then
+  sync_core_target=sync_core
+  sync_core_archive="leanin-core/.lake/build/lib/libsync_core.a"
+  core_lean_archive="leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export"
+  core_lean_target="@leanin-core/LeanInCore:static.export"
+elif [ -f c/sync_core.c ]; then
+  sync_core_target=sync_core
+fi
+timeout "$build_watchdog" lake build LeanIn:static netuv pinned_cell lane_handoff_common lane_handoff_mpsc $sync_core_target $core_lean_target \
   >"$tmp/build.log" 2>&1 ||
   setup_error "the library targets did not build" "$(tail -n 40 "$tmp/build.log")"
 
@@ -915,7 +926,7 @@ timeout "$build_watchdog" lake env lean --stdin -c "$tmp/bench.c" <"$tmp/MpscHan
 [ -s "$tmp/bench.c" ] || setup_error "the temporary benchmark driver produced no C output"
 
 timeout "$build_watchdog" lake env leanc -o "$tmp/mpsc-handoff-bench" "$tmp/bench.c" \
-  -L .lake/build/lib -lleanin_LeanIn -llane_handoff_mpsc $( [ -f c/sync_core.c ] && printf '%s' -lsync_core ) -llane_handoff_common -lpinned_cell -lnetuv -luv \
+  -L .lake/build/lib .lake/build/lib/libleanin_LeanIn.a $core_lean_archive .lake/build/lib/liblane_handoff_mpsc.a "$sync_core_archive" .lake/build/lib/liblane_handoff_common.a .lake/build/lib/libpinned_cell.a .lake/build/lib/libnetuv.a -luv \
   >"$tmp/link.log" 2>&1 ||
   setup_error "the temporary benchmark driver did not link" "$(tail -n 40 "$tmp/link.log")"
 [ -x "$tmp/mpsc-handoff-bench" ] || setup_error "the temporary benchmark driver executable was not produced"

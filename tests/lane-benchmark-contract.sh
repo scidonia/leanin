@@ -1418,9 +1418,9 @@ run_LB5() {
 
 build_native_sync_direct() {
   command -v lake >/dev/null 2>&1 || setup_error "LB6 setup: lake is not on PATH"
-  run_with_limit "$build_watchdog_seconds" lake build LeanIn:static netuv sync_core
+  run_with_limit "$build_watchdog_seconds" lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export
   if [ "$LAST_STATUS" -ne 0 ]; then
-    setup_error "LB6 setup: lake build LeanIn:static netuv sync_core failed (exit $LAST_STATUS)" "$(tail -n 20 "$LAST_ERR")"
+    setup_error "LB6 setup: lake build LeanIn:static netuv sync_core @leanin-core/LeanInCore:static.export failed (exit $LAST_STATUS)" "$(tail -n 20 "$LAST_ERR")"
   fi
   local csrc="$tmp/native-sync-direct.c"
   HELPER_BIN="$tmp/native-sync-direct"
@@ -1429,7 +1429,7 @@ build_native_sync_direct() {
     setup_error "LB6 setup: helper compile failed (exit $LAST_STATUS)" "$(tail -n 20 "$LAST_ERR")"
   fi
   [ -s "$csrc" ] || setup_error "LB6 setup: helper compile produced no C output"
-  run_with_limit "$build_watchdog_seconds" lake env leanc -o "$HELPER_BIN" "$csrc" -L .lake/build/lib -lleanin_LeanIn -lsync_core -lnetuv -luv -pthread
+  run_with_limit "$build_watchdog_seconds" lake env leanc -o "$HELPER_BIN" "$csrc" -L .lake/build/lib -L leanin-core/.lake/build/lib .lake/build/lib/libleanin_LeanIn.a leanin-core/.lake/build/lib/libleanin_x2dcore_LeanInCore.a.export leanin-core/.lake/build/lib/libsync_core.a .lake/build/lib/libnetuv.a -luv -pthread
   if [ "$LAST_STATUS" -ne 0 ]; then
     setup_error "LB6 setup: helper link failed (exit $LAST_STATUS)" "$(tail -n 20 "$LAST_ERR")"
   fi

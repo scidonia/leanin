@@ -6241,7 +6241,7 @@ EOF
     then_failed "DM6 historical decisions Then: D38 heading is missing or changed"
   dm6_need_phrase "DM6 historical decisions" "$decisions" \
     '**Convention.** The public effect surface is named by how a form can be awaited.' "$decisions"
-  dm6_need_phrase "DM6 historical decisions" "$decisions" 'c/sync_core.c' "$decisions"
+  dm6_need_phrase "DM6 historical decisions" "$decisions" 'leanin-core/c/sync_core.c' "$decisions"
   dm6_need_phrase "DM6 historical decisions" "$decisions" \
     'docs/design/13-runtime-contract.md' "$decisions"
   printf 'dm6|control=decisions-historical-register|d33=present|d36=present|d38=present\n'
@@ -6852,9 +6852,9 @@ EOF
       then_failed "DM6 decisions historical preservation Then: historical heading is missing or changed" \
         "heading=[$needle]"
   done
-  grep -Fq "and D39 is this register's last entry" "$decisions" ||
-    then_failed "DM6 decisions register Then: the last-entry sentence does not name D39"
-  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D39|status=ok\n'
+  grep -Fq "and D40 is this register's last entry" "$decisions" ||
+    then_failed "DM6 decisions register Then: the last-entry sentence does not name D40"
+  printf 'dm6|decisions|d39=present|d33-d36-d38=preserved|last-entry=D40|status=ok\n'
 
   # --- 10. Census pin consistency, module docstring and process-free prose --------------------
   dm6_require_file "DM6 census fixture" "$census_sh"

@@ -620,7 +620,7 @@ LEAN
   emit_checked_record 'rb1|role=detector-control|case=missing-theorem|rejected=1|done=1' rb1 detector-control rejected=1
 
   cp "$model_rel" "$ctl/wrong-import.lean"
-  perl -0pi -e 's/^public import Std$/public import LeanIn.Model.RuntimeContract/m' "$ctl/wrong-import.lean"
+  perl -0pi -e 's/^public import Std$/public import LeanInCore.Model.RuntimeContract/m' "$ctl/wrong-import.lean"
   cdr=0
   source_detector "$ctl/wrong-import.lean" "$ctl/wrong-import-out" || cdr=$?
   if [ "$cdr" -eq 0 ]; then
@@ -1512,7 +1512,7 @@ limit_descriptions_eval() {
   : >"$log"
   local req="$ddir/required-limit-descriptions.tsv"
   cat >"$req" <<'EOF'
-noCSourceProof	No C-source proof: the model does not prove `c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.
+noCSourceProof	No C-source proof: the model does not prove `leanin-core/c/sync_core.c`, `c/lane_handoff_*.c`, `c/pinned_cell.c`, `c/netuv.c`, or any other C implementation.
 noNativeRuntimeProof	No native implementation proof: the model does not prove a native runtime, shell, external-class, reference-count, GC or finalizer implementation.
 noCompilerBoundaryProof	No Lean runtime/ABI/compiler/FFI semantics proof: the model does not prove Lean runtime ABI mapping, compiler lowering, wrapper refinement, or FFI semantics.
 noWeakMemoryProof	No weak-memory, linearizability, progress/fairness or concurrent-interleaving proof; atomic once-registration and mark-before-publication are model transitions under named assumptions.
@@ -1607,7 +1607,7 @@ document_requirements_eval() {
     "09-proofs.md"
     "../proof-strategy.md"
     "../decisions.md"
-    "../../LeanIn/Model/RuntimeContract.lean"
+    "../../leanin-core/LeanInCore/Model/RuntimeContract.lean"
   )
   local resolvedLinks=0 t
   for t in "${req_links[@]}"; do

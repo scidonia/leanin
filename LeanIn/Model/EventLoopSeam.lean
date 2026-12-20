@@ -1,7 +1,7 @@
 module
 
 public import Std
-public import LeanIn.Model.RuntimeContract
+public import LeanInCore.Model.RuntimeContract
 
 
 public section
@@ -33,7 +33,7 @@ backend and the Lean wrapper remain outside this model.
 
 namespace LeanIn.Model.EventLoopSeam
 
-open LeanIn.Model.RuntimeContract
+open LeanInCore.Model.RuntimeContract
 
 /-! ## Concrete loop state -/
 
@@ -1108,8 +1108,8 @@ theorem loopInvB_sound {s : LoopState} (h : loopInvB s = true) : LoopInv s := by
 /-- FC-V272-2: a callback record is enqueued only under the polling lock without settling or
 executing Lean code under that lock. -/
 theorem callback_record_only_under_lock {s t : LoopState}
-    {key : LeanIn.Model.RuntimeContract.RequestKey}
-    {kind : LeanIn.Model.RuntimeContract.IoTerminalKind}
+    {key : LeanInCore.Model.RuntimeContract.RequestKey}
+    {kind : LeanInCore.Model.RuntimeContract.IoTerminalKind}
     (h : LoopStep (.recordCallback key kind) s t) :
     s.phase = .polling ∧ s.backendLockHeld = true ∧ t.backendLockHeld = true ∧
       t.callbackExecutionsInLock = 0 ∧
@@ -1284,9 +1284,9 @@ theorem projectLoopStateNearMiss_rejected (s : LoopState) :
 
 /-- FC-V272-5: mapped loop operations land in the shared capability register. -/
 theorem mapped_capability_member {op : LoopOp}
-    {k : LeanIn.Model.RuntimeContract.CapabilityKind}
+    {k : LeanInCore.Model.RuntimeContract.CapabilityKind}
     (h : opCapability? op = some k) :
-    k ∈ LeanIn.Model.RuntimeContract.capabilityRegister := by
+    k ∈ LeanInCore.Model.RuntimeContract.capabilityRegister := by
   unfold opCapability? LoopOp.capabilityKind? at h
   cases op <;> simp_all <;> exact capabilityRegister_complete k
 

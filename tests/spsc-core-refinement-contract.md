@@ -296,7 +296,7 @@ interleaved-schedule proof. The scalar Lean `Nat` driver does not observe non-sc
 controls cover probe payloads); the driver does not inject eventfd faults (`wakeFailed` transitions
 are model-only); GC scheduling and finalizer timing are not claimed; the native ring has no public
 destroy export and model-level shell release is tested in the model obligations; the concrete
-module has no import edge to `LeanIn.Model.RuntimeContract` and claims no relation to its abstract
+module has no import edge to `LeanInCore.Model.RuntimeContract` and claims no relation to its abstract
 `SpscArmState`/`RingState` models. All eight runtime-contract obligations remain undischarged. A
 mismatch falsifies conformance on that trace word only; success on these bounded traces does not
 establish universal conformance.
